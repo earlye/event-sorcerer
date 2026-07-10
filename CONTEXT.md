@@ -1,0 +1,136 @@
+# Event Sorcerer
+
+A windowed-event-sourcing service: publish events, subscribe to them, project
+derived state, and read that state back — replicated via RAFT, deployable
+from a single laptop up to a multi-region enterprise fleet.
+
+## Language
+
+**Instance**:
+An installation of event-sorcerer — a specific `embedded-sdk` layer bound to
+a specific persistent storage location and a specific UUID identifier,
+executing somewhere, that joins zero, one, or many groups.
+_Avoid_: deployment, node (when what's meant is the whole installation, not
+a group member)
+
+**Group**:
+A RAFT consensus unit — the thing with exactly one authoritative writer,
+owning a named collection of topics and their projections. An instance
+declares which groups it joins at startup (`rafts=`) and can be a voting
+member of several unrelated groups at once.
+_Avoid_: cluster, region (when used in this sense — see Flagged
+ambiguities)
+
+**Region** (geographic sense):
+A physical location where hardware is running a specific software stack
+(e.g. "US-East," a specific datacenter). Distinct from, and may host,
+multiple instances and multiple groups.
+_Avoid_: nothing — this is the correct, retained sense of the word.
+
+**Projection**:
+The derived, current state of an entity, computed by an external projector
+from events and readable back — both the write side (`PUT
+/projections/v1/{group}/{type}/{id}`) and the read side (`GET
+/projections/v1/{group}/{type}[/{id}]`) are the same concept, addressed two
+ways.
+_Avoid_: snapshot (retired — see Flagged ambiguities)
+
+**Checkpoint**:
+RAFT's own internal log-compaction artifact — used to truncate a group's
+log and bring a new or lagging member up to date without replaying from
+genesis. Purely an implementation detail of consensus; never exposed
+through any API.
+_Avoid_: snapshot (retired — see Flagged ambiguities)
+
+**Member**:
+Umbrella term for any instance participating in a group's replication —
+covers both **Voting member** and **Learner**. Use the specific term
+whenever the distinction actually matters (anything touching quorum,
+elections, or the joint-consensus membership-change protocol); "member"
+alone is fine for statements true of both (e.g. serving a read, receiving
+log replication).
+
+**Voting member**:
+A member that counts toward a group's quorum and can participate in
+leader election. What `rafts=` joins an instance to today. Adding or
+removing one goes through RAFT's joint-consensus membership-change
+protocol, since it's safety-critical to quorum math.
+
+**Learner**:
+A member that replicates a group's log and checkpoints but does not vote
+and is not counted toward quorum — intended to be fully supported (e.g.
+for read-scaling or staged catch-up before promotion to voter), but not
+yet designed: `rafts=` has no syntax today for joining as a learner
+rather than a voting member, and it's not yet decided whether
+adding/removing a learner needs the same joint-consensus protocol voting
+membership changes require (most RAFT-with-learners systems don't require
+it, since learners don't affect quorum).
+_Avoid_: read replica (acceptable as a plain-English gloss, not as the
+canonical term)
+
+**Event identity**:
+An event's UUID — logical, permanent, and shared across every copy of
+the event, including foreign replicas. Never changes on replication.
+_Avoid_: conflating with position (below) — this was an actual bug in
+earlier drafts of this doc, not a hypothetical one.
+
+**Event position**:
+Where a specific copy of an event lives — the tuple `(group, topic,
+log-index)`. Unique per copy; a replica has a different position from
+its source even though it shares the same identity. This is what
+actually changes on replication, not identity.
+_Avoid_: "identity" (as a synonym — see Event identity)
+
+**`replica-origin`**:
+The reserved causal-tracing parent-map key a replica uses to record
+its source **position** (`{group, index}`), not a different event's
+id — there isn't one, since identity doesn't change on replication.
+Just another named key in the same generic parent map used for
+everything else, not a special mechanism.
+
+## Flagged ambiguities
+
+**"Region" was overloaded across two senses; only one survives as
+"region."** It was used to mean both the geographic sense above, and
+(elsewhere, extensively) "RAFT group" — e.g. "'Region,' as used throughout
+this doc, has really meant 'RAFT group' the whole time." Resolution: the
+consensus-unit sense is retired in favor of **Group**; **Region** is
+reserved exclusively for the geographic sense going forward. Any future use
+of "region" that means a RAFT consensus unit is a bug in the prose.
+
+**"Cluster" was also used to mean "RAFT group," inconsistently with
+"instance."** E.g. "cluster topology," "a cluster that's lost quorum" —
+the latter is actually imprecise regardless of terminology, since quorum is
+a property of a **Group**, not of an **Instance** (an instance can be a
+healthy member of one group while another group it belongs to has lost
+quorum). Resolution: **Cluster** is retired entirely; occurrences are
+replaced by **Group** or **Instance** depending on which was actually
+meant in context.
+
+**"Snapshot" was overloaded across two *unrelated* concepts.** The
+projected-entity read/write concept (`GET`/`PUT` on a projection) and
+RAFT's own internal log-compaction artifact happened to share a name,
+despite having nothing to do with each other — one is a public API
+resource, the other is a consensus-protocol implementation detail. There
+was no real API surface yet to make renaming costly (nothing has shipped),
+so resolved cleanly: the projected-entity concept merges into **Projection**
+(read and write are the same concept, addressed two ways, not two separate
+terms); RAFT's internal mechanism becomes **Checkpoint**. "Snapshot" is
+fully retired from this project's vocabulary.
+
+## Example dialogue
+
+> **Dev**: Can one instance be a member of more than one group?
+> **Domain expert**: Yes — `rafts=` lists every group an instance joins at
+> startup; nothing caps it at one.
+>
+> **Dev**: So if I say "the cluster lost quorum," what do I actually mean?
+> **Domain expert**: You mean a specific *group* lost quorum. The instance
+> itself doesn't have a quorum status — it might be a healthy member of
+> three other groups at the same time.
+>
+> **Dev**: And "multi-region deployment"?
+> **Domain expert**: That's the geographic sense — spanning physical
+> locations. It's related to, but not identical with, how many groups
+> exist: one instance in one geographic region can still join several
+> groups.

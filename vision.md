@@ -1,0 +1,1865 @@
+# Vision: Event Sorcerer
+
+A single deployable service implementing windowed event sourcing:
+publish events over HTTP, subscribe to them over HTTP/WebSocket, let
+external projectors write derived state back in, and let clients read
+that state as REST/GraphQL projections or keep it live locally via
+subscription. No Kafka/Redpanda, no Postgres, no Grafana — one binary,
+forming a RAFT group for replication and availability, and designed
+for multi-region deployment from the outset: this is meant to be an
+enterprise-grade backend, not a single-group toy. The
+same model needs to scale down as well as out — to a single instance
+on a laptop in a clinic with intermittent mobile connectivity, not
+just to well-connected cloud regions (see Edge and intermittent-
+connectivity deployments, below).
+
+## What this replaces
+
+Three categories of external dependency collapse into this service:
+
+- **A log/broker** (Redpanda/Kafka) — event storage, ordering,
+  pub/sub fan-out.
+- **A database** (PostgreSQL) — projected/materialized state.
+- **A dashboard** (Grafana) — observability, though this vision
+  doesn't commit to *how* that gets replaced yet (see Open Questions).
+
+The goal isn't "reimplement those three systems" — it's a narrower
+service purpose-built for windowed event sourcing, so the pieces of
+those systems that don't serve that purpose (arbitrary SQL, general
+pub/sub topics with unbounded retention, generic dashboards) aren't in
+scope.
+
+## Core model
+
+### Windowed event sourcing
+
+Events are the system of record, but only for a bounded window —
+retention is a first-class, per-event-type setting, not an
+afterthought. This is a deliberate acceptance that eternal history is
+not the goal: projections are expected to stay caught up with the
+event window, and nothing in the design assumes replay-from-genesis is
+possible. This needs to be true and enforced from day one — there's
+no "tiered storage" escape hatch making it accidentally fully
+event-sourced. If the window closes on an event before it's
+projected, that data is gone.
+
+### Deterministic ordering (per topic)
+
+UUIDv7 is time-ordered but not *totally* ordered — multiple events
+generated within the same millisecond tie, and the tiebreak is random
+bits, not causal or arrival order. A RAFT log already assigns every
+committed entry a strictly increasing, gap-free index, decided by the
+leader at commit time. That index — not a timestamp — is the
+canonical order key for a topic. UUIDv7 (or any UUID) remains the
+event's opaque *identity* (idempotency/dedup), fully decoupled from
+ordering.
+
+The important scoping rule: this order is authoritative *only* within
+one topic, produced by one group. It says nothing about
+how that topic's events relate to any other topic's events, including
+a replicated copy of itself living in another group. That's fine —
+see below for why the core never needs a cross-topic or cross-group
+order.
+
+### Causal tracing: physical and logical parents
+
+Every event and every derived write should be traceable back to what
+caused it, without a separate tracing system. Two distinct kinds of
+"parent" matter and shouldn't be collapsed into one:
+
+- **Physical parent** — the immediate, mechanical cause: this exact
+  request/response pair, this retry of that failed attempt. Tracks
+  execution flow.
+- **Logical parent** — the business-level cause, which may be several
+  hops upstream and may cross projection boundaries: "this projection
+  update ultimately exists because of that originating event," even
+  though three other events sat in between.
+
+Rather than hardcoding exactly two parent slots, generalize this to a
+**map of `view name -> parent event id`**: each projection/view a
+downstream write participates in can record its own causal parent
+independently. A single derived event might have one parent from the
+audit view's perspective and a different (or absent) parent from a
+billing view's perspective. This produces a lineage graph queryable
+per-view instead of a single fixed causal chain, and it's the
+replacement for both physical/logical tracing and for whatever
+Grafana/tracing dashboard would otherwise visualize it.
+
+This is also the exact mechanism that ties a cross-group replica back
+to its source: when a replicator republishes an event into a mirror
+topic (see Consistency and replication, below), the event keeps its
+original identity (the same UUID) but occupies a new *position*
+(`group`, `topic`, `log-index` — identity and position are different
+things, per Deterministic ordering, above). The replica's
+`replica-origin` parent records that position — `{group:
+origin-group-id, index: origin-log-index}` — not a different event's
+id, since there isn't one; it's the same event, elsewhere. This
+doubles as exactly what a cross-group-aware projector needs to
+reconstruct a best-effort ordering later. No separate "replication
+metadata" concept is needed — it's the same parent map already used
+for everything else, just another named key in it.
+
+### Projections
+
+External projector processes subscribe to the event stream (HTTP/WS)
+and `PUT` derived entity state back into the service. The service
+itself does not run projection logic — it hosts the log, the
+subscription fan-out, and the resulting projection store. This keeps
+projection logic (which is where business complexity lives) fully
+external and independently deployable/scalable, while the service
+stays a narrow, generic primitive. This is the default for projectors
+generally — including an ordinary client acting as its own projector
+(Client model) — and stays the default even once in-process options
+exist (Core model, In-process projectors) for the minority of
+projection types that specifically want them.
+
+### TTL, in two places
+
+TTL is not one setting — it governs two independent things:
+
+1. **Event window TTL**, per event type — how long a published event
+   remains in the log before it's evicted.
+2. **Projection TTL**, per projected entity type — how long a
+   projection remains valid/served before it expires.
+
+These are independent because a fast-changing, cheap-to-recompute
+projection might want a short projection TTL even if its source events
+live long, and vice versa. Both need per-type configuration, not a
+single global value.
+
+Cross-group replication (see Consistency and replication, below)
+doesn't add a new TTL problem — it's just another instance of the
+existing one. A replicator mirroring `group1.topic1` into
+`group2.topic-g1t1` is a projector like any other: if it falls behind
+and `group1.topic1`'s TTL evicts events before the replicator has
+consumed them, those events are permanently unrecoverable in group2.
+Same rule, same consequence, just with cross-group replication as the
+projector doing the falling-behind.
+
+### Durability tiers, per topic
+
+TTL and ordering scope aren't the only things that should be
+configurable per topic — durability/commit-latency should be too, for
+the same underlying reason: windowed event sourcing already accepts
+that not everything needs eternal history, and by the same logic, not
+everything needs bank-grade durability. A game server tracking
+per-tick player position, or a parametric 3D modeler's GUI undo state,
+wants write-to-readable latency as close to zero as possible and is
+fine sacrificing durability to get there; a bank transaction log wants
+the opposite trade, all the way. The right dial is per-topic, matching
+TTL's own precedent — and it isn't a novel idea: Kafka's per-topic
+`acks`/flush settings and Redis's tunable persistence modes (no
+persistence, periodic RDB snapshot, `appendfsync always/everysec/no`)
+are both existing, widely-used examples of exactly this tradeoff
+already made in production systems this vision otherwise replaces.
+
+This decomposes into at least two largely independent axes, not one:
+
+1. **Does a write need `fsync`'d durability before being considered
+   committed, or is in-memory (or OS-page-cache-only) sufficient?**
+   Skipping `fsync` doesn't mean giving up on durability entirely — a
+   RAFT group's quorum replication already provides a weaker but real
+   durability floor even with zero disk persistence: a write survives
+   a minority of nodes crashing, just not a correlated majority-loss
+   event or a full power-loss across the group. For the use cases
+   motivating this, a correlated majority failure is already such a
+   catastrophic infrastructure event that losing the last few
+   milliseconds of unflushed writes is the least of anyone's
+   problems. This is choosing which failure domain the durability
+   guarantee protects against, not durability-or-nothing.
+2. **Does a write need to reach RAFT quorum (a network round trip)
+   before being readable, or can a reader see it optimistically,
+   straight from the leader's locally-applied state, before quorum ack
+   completes?** This is the axis that actually determines
+   write-to-readable latency, and it's different from `fsync`: even a
+   fully in-memory, `fsync`-free RAFT group still pays a quorum
+   round-trip if reads wait for commit. Genuinely near-zero
+   write-to-readable latency likely wants optimistic local reads too,
+   accepting the rare chance a value gets superseded or rolled back if
+   that specific write later fails to actually reach quorum (leader
+   failover, partition).
+
+These are orthogonal, so the interesting middle points matter as much
+as the two extremes — quorum-acknowledged but not `fsync`'d (durable
+against single-node failure, not against power loss) is a reasonable
+default for plenty of non-financial data, not just a stepping stone
+between "fast" and "safe."
+
+None of this reopens ordering: a topic's RAFT log still has a strict,
+gap-free order (Deterministic ordering) regardless of durability
+tier — order is about sequence, this is about survival and
+read-timing, separate questions.
+
+**For the tier demanding maximum correctness, "trust but verify"
+applies to the storage engine itself, not just the deployment
+target.** `ddab`'s verification tooling was framed as validating
+whether a *target* honors `fsync`. For a bank-transaction-log-grade
+topic specifically, the same discipline should extend to
+second-guessing the storage engine's own correctness claims, not just
+the OS/hardware beneath it — exactly the case where a BETA-labeled
+engine (Turso, `fab8`) is the wrong choice regardless of its
+cross-compilation advantages, and where running that verification
+suite is an ongoing operational requirement, not a one-time pre-flight
+check.
+
+**Open, not yet resolved:**
+
+- ~~Raw dials or named presets?~~ **Resolved in direction: both, and
+  the dials mostly already exist — presets are compositions, not a
+  separate thing to invent.** For the storage-engine-specific half of
+  this (the `fsync`/journal axis), SQLite already exposes exactly this
+  as granular pragmas: `synchronous` (OFF/NORMAL/FULL/EXTRA — NORMAL
+  in WAL mode *is* the "durable against app crash, not power loss"
+  middle tier this section calls out), `journal_mode`, and even the
+  macOS dial `ddab`'s PAL discussion proposed building
+  (`fullfsync`/`checkpoint_fullfsync`) — already implemented, not
+  something to write ourselves, if SQLite is the pick. **Turso's
+  current support is a real subset**, not the same set, per its own
+  `COMPAT.md`: `synchronous` only supports OFF and FULL — NORMAL and
+  EXTRA aren't implemented, meaning Turso can't currently express the
+  middle tier this section says matters as much as the extremes.
+  `fullfsync` is supported; `checkpoint_fullfsync`,
+  `wal_autocheckpoint`, and `journal_size_limit` are not — meaning
+  Turso today has no built-in way to bound its own WAL growth, in
+  direct tension with this whole vision's anti-unbounded-growth
+  stance. A concrete, dated data point for `fab8`'s BETA caution, not
+  just an abstract one. The RAFT-side axis (quorum-ack-before-read) is
+  not something either engine's pragmas touch at all — that dial is
+  entirely event-sorcerer's own, layered above whichever storage
+  engine is chosen, and still needs designing regardless of this
+  finding.
+- Can durability tier differ between a topic and its own projections?
+  E.g. a high-volume, low-durability "player movement" stream feeding
+  a low-volume, high-durability "player currency" projection derived
+  from it. Nothing here rules this out — TTL already works this way,
+  independently per event type vs. per projection type — but it
+  hasn't been stated as intentional until now.
+- Optimistic (pre-quorum) local reads need a defined rollback/
+  visibility story for the rare case a locally-visible write fails to
+  actually reach quorum — what does a reader observe when that
+  happens? Not addressed here.
+
+### In-process projectors: native or WASM, inside or outside consensus
+
+The strongest motivating case connects directly to Durability tiers,
+above: a topic tuned for near-zero write-to-readable latency doesn't
+actually deliver that end-to-end if the thing clients read (`GET
+/projections`) is a projection that still waits on an external
+projector's full network round trip (subscribe delivery, compute,
+`PUT` back). For that tier to mean anything to a client reading
+projected state, projection updates need to happen without that hop —
+which is what an in-process projector gives you.
+
+**This whole section is an opt-in addition, not a replacement of the
+default.** The baseline from Projections is unchanged: an ordinary
+external, networked projector — any process, anywhere, including a
+plain client (Client model's "Push + local projection" is exactly this
+— a client subscribing and projecting, no different in kind from a
+dedicated backend projector service) — subscribing and `PUT`-ing back
+over HTTP/WS. That remains the right default for most projection
+types, and needs none of what follows. Everything below is for the
+minority of projection types that specifically want to skip the
+network hop or need stronger-than-eventual consistency; every
+"default" stated in this section (e.g. outside-consensus over
+in-consensus) is a default *within that opt-in choice*, not a claim
+that projectors in general should move in-process.
+
+This decomposes into two genuinely independent choices, not one:
+**what runs it** (native Rust, compiled in at build time, vs. WASM,
+sandboxed and dynamically loadable) and **where it runs relative to
+consensus** (inside RAFT's replicated state machine vs. outside it).
+Every combination is a real, distinct point worth having: native
+in-consensus for a single-tenant system wanting both raw speed and
+strong consistency (e.g. a game server's authoritative match state);
+native outside consensus for raw speed without the consistency cost
+(e.g. the same game server's per-tick position updates); WASM outside
+consensus for sandboxed, dynamically-deployable projector logic in a
+shared/multi-tenant service (the case this section originally assumed
+was the only one); WASM in-consensus when a multi-tenant service needs
+*both* sandboxing and strong consistency for a specific projection
+type. Nothing here forces a single system-wide answer — like TTL,
+durability tier, and ordering scope elsewhere in this doc, this is
+another per-projection-type choice.
+
+**Where it runs relative to consensus — now three options, not two.**
+This matters given how much of this vision leans on RAFT's own safety
+guarantees:
+
+1. **Inside the replicated state machine, every replica re-executing.**
+   Every voting member independently runs the projector against the
+   same committed entry and must reach byte-identical output — full
+   determinism discipline. WASM helps more than native code here (no
+   ambient syscalls unless the host imports them, and the WASM spec
+   pins IEEE 754 float semantics precisely, avoiding cross-architecture
+   float-determinism gotchas real distributed systems have hit
+   historically), but native isn't ruled out if the projector is
+   written to be deterministic on purpose. The host's own imports are
+   where nondeterminism sneaks back in regardless of execution
+   technology — a "give me the current time" host call breaks
+   convergence; such inputs need to come from the committed event data
+   itself.
+2. **Leader computes once, replicates the result, not the
+   computation.** The middle option: the group leader runs the
+   projector a single time and appends the *output* (a projection
+   delta) as an ordinary log entry every voting member just stores —
+   no other replica ever re-executes anything. This gets full
+   RAFT-level durability and consistency for the projection (survives
+   leader failover, every replica converges) without requiring
+   cross-replica determinism at all, since only one instance ever runs
+   the code. Real costs: WASM or native execution now sits on (or just
+   after) the leader's commit path, adding latency there specifically;
+   and a leader crash mid-computation needs a retry story on failover
+   (a new leader must know to redo the projection for events that
+   committed but never got a result logged). This is the option that
+   makes "strong consistency for a specific projection" achievable
+   without paying full cross-replica determinism discipline for
+   *every* in-consensus projection.
+3. **Outside consensus entirely.** Conceptually the same relationship
+   an external projector already has to the log (consuming an
+   already-committed, already-ordered event, computing a projection),
+   just colocated in-process for latency instead of running as a
+   separate networked process. No determinism requirement, no leader
+   commit-path cost — at the price of the same per-replica
+   eventual-consistency the system already tolerates for ordinary
+   external projectors. The right default for most projection types;
+   options 1 and 2 exist for the ones that specifically need more.
+
+Only options 1 and 2 need new core mechanism — a way for a leader (or
+every replica, for option 1) to invoke a projector and have the result
+participate in replication. **Option 3 needs nothing new**: it's just
+an application using the callback API `embedded-sdk` already needs for
+local/mobile consumers (Library layering) — which is exactly why the
+mobile "native-code-via-SDK" story from an earlier draft of this
+section was already, unknowingly, describing option 3 with native
+execution.
+
+**What actually decides native vs. WASM: trust and deployment
+flexibility, not platform.** An earlier version of this section split
+native-vs-WASM along mobile-vs-server lines. That was the wrong axis.
+The real questions are: do you trust the projector's author, and do
+you need to load new projector logic at runtime without rebuilding the
+host binary? Native Rust is compiled in at build time — strictly
+faster and simpler than WASM when neither sandboxing nor dynamic
+deployment is needed, which is always true for a single developer's
+own trusted code (mobile happens to always be this, but so is a
+single-tenant server run by an operator who trusts their own
+projectors — the gaming-server case). WASM earns its overhead
+specifically when a service needs to run projector logic from a party
+it doesn't fully control (shared/multi-tenant hosting), or needs to
+hot-load new logic without a redeploy. These needs are orthogonal to
+mobile-vs-server and orthogonal to the consensus-placement axis above.
+
+**The real risk native introduces: no sandbox at all.** A panic or
+memory bug in a native projector isn't contained the way a WASM trap
+is — it can take down the *entire instance's* participation in every
+group it's a member of, not just the one projection that was buggy.
+Acceptable, even correct, for trusted first-party code where the
+operator owns the blast radius — but a deliberate trade to make, not a
+default to fall into. This is sharper for option 1/2 placements than
+option 3, since a crash on the leader's commit path affects every
+voting member waiting on that write, not just a local read path.
+
+**A clean simplification this produces: `105b` (projector-deployment
+authz) turns out to be WASM-specific, not a general concern.** Native
+projectors are compiled into the binary at build time — there's no
+runtime "deploy a projector" API surface for them at all, so nothing
+for event-sorcerer itself to authorize. That operation is ordinary
+software release engineering, entirely outside this system's scope.
+Only WASM's dynamic-loading capability creates an actual API surface
+needing its own authz gate.
+
+**Real WASM-specific advantages, still valid for the cases that want
+it:**
+
+- **Sandboxing as a security property.** Matters directly for the
+  shared-multi-tenant-hosting model flagged as an open
+  deployment-model question (`97ad`): untrusted or semi-trusted,
+  customer-authored projector logic running in-process would be a
+  severe risk as native code. WASM's memory-safe, capability-
+  restricted sandbox (no arbitrary memory access, no syscalls beyond
+  what the host explicitly imports, fuel/memory metering to bound a
+  runaway or malicious module) is a defense-in-depth layer beyond
+  authz alone — even an *authorized* but buggy or malicious module
+  can't corrupt the host process.
+- **Cross-platform portability for the WASM case specifically — with
+  one sharp exception to watch.** A single compiled WASM module runs
+  identically across targets without per-platform native builds. But
+  the *runtime* choice needs the same scrutiny given to the storage
+  engine: `wasmtime`'s default backend JIT-compiles WASM to native
+  code, and iOS prohibits runtime code generation except for Apple's
+  own JIT — moot in practice since WASM is a server-side (`api`
+  binary) capability here (mobile uses native, per the trust argument
+  above), but worth remembering if that scoping ever changes (`3101`).
+
+**Not something to build from scratch: `Extism` is purpose-built,
+adoptable prior art** for the WASM case — a plugin-hosting framework
+specifically designed for "let users write plugins in any language
+that compiles to WASM, embed them safely in a host app," with a
+defined host-function/import interface already worked out. Fastly's
+Compute@Edge and Envoy's WASM filters are real production validation
+of running untrusted-ish third-party logic, sandboxed, close to the
+data, at scale.
+
+**Secondary cost worth naming plainly, for both native and WASM:**
+crash isolation and observability of an in-process failure are real,
+additional engineering surface. WASM sandboxing contains the crash;
+native doesn't (see above) — but *observability* (which projector
+misbehaved, restarting just that one, seeing its logs) isn't solved by
+sandboxing alone, and neither gets it for free the way an
+independently-deployed external projector process does via ordinary
+process supervision.
+
+**This walks right up to, arguably past, an already-stated non-goal
+(`7610`: no projection business logic inside the service) — for
+options 1 and 2 specifically, less so for option 3.** Worth being
+honest about that rather than sliding past it. Option 3 (native or
+WASM, outside consensus) is just an application using a public
+callback API, no different in kind from any external consumer. Options
+1 and 2 are where the core gains real new capability — the
+distinction that still holds: it's a *generic execution capability*
+(a place to run externally-authored logic), not the core containing
+hardcoded business logic, the same relationship a database has to
+stored procedures or triggers. Real tension, not a clean non-issue,
+and it carries an ongoing discipline risk worth watching rather than
+resolving once: "just a generic plugin host" is exactly the kind of
+boundary that tends to erode over time as more opinionated tooling
+accretes around it.
+
+Consistent with this doc's repeated pattern of a sensible default plus
+escape hatches for what needs something different (`8245`, `c20b`) —
+now with two independent escape-hatch axes instead of one conflated
+choice.
+
+## Consistency and replication
+
+**Every topic has exactly one authoritative writer: a group.**
+(`8245`, resolved.) A group is a named collection of topics and their
+projections, and an instance declares which groups it's a voting
+member of at startup — group placement is a manual, operator-time
+decision, not something the software manages automatically:
+
+```
+event-sorcerer instance={uuidv7} \
+  rafts={peer},{peer},{peer} \
+  remote={other-instance-url},{other-instance-url}
+```
+
+`rafts=` is the set of groups this instance holds a full replica of and
+actively participates in (leader election, writes, checkpoints). One
+instance can be a voting member of several otherwise-unrelated groups
+at once — ordinary multi-raft, the same pattern a single TiKV or
+CockroachDB node uses to serve many range-based shards concurrently.
+That's what lets one topic needing global total order live in a
+geography-spanning group while everything else on the same instance
+sits in small local groups — the flexibility from the earlier
+per-topic discussion, without the automatic placement-driver machinery
+that makes unbounded per-topic multi-raft expensive at scale. It's
+most of the simplicity of "one group per instance" and most of the
+topology flexibility of "one group per topic," traded against manual
+rather than automatic placement. `rafts=` is join-time config, not a
+permanent description of the group — voting membership changes
+dynamically afterward through a runtime admin operation, not a
+restart (`7048`).
+
+**Learners are intended to be fully supported, not deferred — but not
+yet designed.** A learner replicates a group's log and checkpoints
+without voting or counting toward quorum (useful for read-scaling, or
+staging a new voter's catch-up before promotion). `rafts=` today has
+no syntax for joining as a learner rather than a voting member; that's
+an open gap, not a decision against learners. A learner is also
+distinct from a `remote=` consumer below: a learner is a real member
+receiving full log/checkpoint replication as part of the RAFT
+protocol itself, where a `remote=` consumer isn't a member at all —
+it's an ordinary subscriber at the topic/event level, ignorant of the
+source's RAFT internals entirely.
+
+`remote=` is the CLI form of the replicator relationship described
+below: this instance subscribes to (mirrors) another instance's groups
+without joining them — no vote, no write access, foreign events only.
+(Naming still open between `remote`, echoing `git remote`, and
+`foreign`, matching the term this doc already uses for the resulting
+events. They needn't be the same word — one names the config
+relationship, the other names what an event becomes once ingested.)
+
+No instance writes into a group it isn't a member of. This single
+invariant is what keeps the core simple — there is no multi-writer
+conflict resolution, no cross-group consensus, and no fold-in
+machinery anywhere in the service itself.
+
+**Foreign, not synchronized.** Every event is native to the group
+that produced it, or foreign — a replica of something produced
+elsewhere. This isn't special-cased in the core (a foreign event is
+published exactly like any other); it's called out because it rules
+out a tempting but wrong mental model. A replicator is not
+synchronizing group1 and group2 into one shared history — there is
+no shared history to synchronize. It's a subscriber, same as any
+projector, keeping its own copy of group1's view of the world.
+Group2 never tries to *become* consistent with group1; it just holds
+an opinion — continuously updated, always allowed to be stale or
+behind — about what group1 published. That framing is what makes the
+rest of this section's claims (no partition can block a write, no
+retroactive reordering, replication lag is ordinary projector lag)
+hold without qualification.
+
+- **Intra-group.** Writes commit through a topic's group leader,
+  replicate to its followers, and reads may lag slightly depending on
+  which member serves them. Local quorum, local latency — the core
+  doesn't do anything beyond group membership-awareness here at all.
+- **Inter-group, via federation, not fold-in.** To make one group's
+  topic available elsewhere, a **replicator** subscribes to it — over
+  the exact same HTTP/WS subscription interface any external projector
+  or client uses — and republishes each event into a *new, separate,
+  local* topic in the target group (e.g. `group1.topic1` mirrored
+  into `group2.topic-g1t1`). The replicated event keeps its original
+  identity (same UUID) but gets a new *position* in the target topic's
+  own local order — identity and position are different things, and
+  only the latter changes on replication. It's linked back to its
+  origin via the same causal-tracing parent map used everywhere else
+  (the replica's `replica-origin` entry records the source position,
+  `{group, index}`, not a different event's id — there isn't one).
+  This also simplifies replicator idempotency (`30ee`): since the UUID
+  travels through unchanged, a replicator that crashes and retries
+  republishes the identical UUID, which the target's dedup index
+  catches as an ordinary duplicate — no deterministic-derivation scheme
+  needed.
+
+This means federation requires **zero group-awareness in the core
+service.** A replicator is architecturally indistinguishable from any
+other projector — it's just one whose output happens to be another
+append-only topic instead of a projection. Falling out of this:
+
+- No cross-group network partition can block a write. A partitioned
+  link between two groups' instances stalls replication (the mirror
+  topic stops advancing) but never blocks either group from accepting
+  local publishes.
+- No out-of-order redelivery problem exists. A mirror topic is a
+  plain, independent, append-only stream fed by a subscription —
+  there's no shared history to retroactively reorder, so a subscriber
+  of the mirror never sees an event "inserted" behind ones it already
+  consumed.
+- A client wanting "the state of topic1 across every group" gets
+  there the same way it gets any merged view: a projector subscribes
+  to `topic1` plus every `topic-gNt1` mirror and reconciles them.
+  Conflict resolution across groups is therefore ordinary projector
+  logic, not a core concern — consistent with projection logic living
+  entirely outside the service.
+- A replicator is subject to the exact same discipline as any other
+  projector: if it falls behind and the source topic's TTL evicts
+  events it hasn't consumed yet, those events are permanently lost to
+  the target group. This isn't a new failure mode — it's the general
+  "projectors must stay ahead of TTL" rule, just applied to a
+  projector whose job is cross-group mirroring (see TTL, above, and
+  Open Questions).
+
+"Single deployable application" still holds at the unit level: the
+same binary is an instance that can be a group's RAFT node for one or
+more topics, whether running standalone for dev, joining a group for
+durability, or replicating to/from other groups. Multi-region
+deployment (spanning physical locations) is topology and replicator
+configuration — which topics get mirrored where, and which physical
+locations a group's members happen to run in — not a different build
+or a different core protocol.
+
+**What this trades away — and why that isn't actually optional.**
+There is no system-guaranteed global total order across peers, and
+this isn't a simplification chosen over a harder-but-possible
+alternative: past a certain distance and relative velocity, a single
+global order doesn't exist to guarantee. Take the extreme case: a
+generation ship traveling toward Alpha Centauri at a meaningful
+fraction of `c`. Earth and the ship each have a perfectly good local
+order for their own events. But there is no fact of the matter about
+whether some event on the ship happened "before" or "after" a
+causally-unrelated event on Earth — special relativity makes
+simultaneity frame-dependent for events like these, not merely hard to
+measure. All either side can ever honestly claim is a receipt-order
+relation: "we received the ship's event after our own event B," or
+"the ship received Earth's event C after its own event D." That's
+exactly what this architecture already produces for free — a foreign
+event lands in the receiving peer's local topic at the position
+corresponding to when it arrived, not some reconstructed notion of
+when it "really" happened. Building a core primitive for true
+cross-peer ordering wouldn't just be extra engineering effort; it
+would be chasing something that provably doesn't exist once peers are
+far/fast enough apart. Nearby peers (two cloud-hosted groups, a clinic
+and its regional hub) never hit relativistic effects, but the same
+structural fact holds regardless of distance: there is no privileged
+global "now" to order against, only "when did I receive it." Use
+cases that need strict cross-entity sequencing — the audit/ledger
+case — need a policy for handling out-of-order or conflicting local
+decisions after the fact (see Fog of war, below), the same way banks
+handle overdrafts: the customer, not some global arbiter, is
+responsible for knowing their own last-known balance when they act;
+the bank's job is to have a reconciliation policy for when that
+assumption turns out to be wrong, not to prevent the withdrawal from
+ever being physically possible.
+
+**This doesn't rule out a literal geography-spanning group, when that's
+the right trade.** Nothing in the core requires a topic's group
+membership to stay within one physical location — a topic can be
+configured with RAFT voting members spread across every time zone, all
+writes forwarded to one leader, and get genuine total ordering for that
+topic's events, exactly as any single RAFT group provides. The cost is
+real and well understood: every write waits on a round trip to a
+distant quorum, and losing quorum reachability (a transoceanic link
+down) stalls writes entirely rather than just delaying replication.
+That's a legitimate choice for a topic that needs strict total order
+badly enough to eat continent-spanning latency on every write —
+federation-by-default isn't a claim that a geography-spanning group is
+impossible, only that most topics won't want to pay for one. (It also
+sidesteps fog of war for that topic entirely, in the CAP sense: a
+voting member that can't reach quorum simply can't write, rather than writing
+locally and discovering later it acted on stale state — consistency
+traded for availability, in the same currency, for that topic
+specifically.)
+
+Where it stops being a matter of cost and becomes a matter of physics:
+a geography-spanning group assumes every voting member can eventually
+reach a live quorum and get an acknowledgment back within a tolerable
+window.
+That holds for "slow and expensive" (Earth's time zones — milliseconds
+to a few hundred of latency). It doesn't hold once round-trip time is
+measured in minutes, days, or years — a generation ship can't suspend
+its own life-support decisions pending a quorum ack from Earth, any
+more than New Orleans could have paused the battle to wait for the
+Ghent-treaty ship. Past that point, forcing synchronous consensus
+wouldn't just be slow, it would be incompatible with the thing that's
+actually required (local write availability while disconnected) —
+which is why federation, not a stretched-out group, is the only
+workable answer there. The "impossible, not just hard" claim (`e974`)
+is about that regime specifically, not about ordinary geography-
+spanning latency.
+
+## Edge and intermittent-connectivity deployments
+
+A motivating scenario for this project: a clinic in an area with only
+intermittent mobile connectivity (e.g. a public-health emergency
+response setting) runs its own local instance, pushing its own events
+upstream and pulling upstream history down whenever it happens to have
+a connection, then going fully offline for hours or days between.
+
+Nothing above requires new architecture for this — it's the same
+federation model from Consistency and replication, just at device
+scale instead of datacenter scale. A clinic's laptop is an instance
+exactly as much as a cloud deployment is — typically hosting a single,
+raft-of-one group, since there's nothing else nearby to reach
+consensus with — and it publishes a local topic and runs a replicator
+against the upstream instance whenever a connection exists. Replication here is
+bidirectional in effect but not in mechanism: the clinic is the only
+side that can dial out (mobile data, NAT), so the clinic runs both
+halves itself — a pull-style replicator subscribing to (mirroring) the
+upstream's topics via `remote=`, and a push-style replicator that
+subscribes to its *own* local topic and publishes those events into a
+foreign-mirror topic hosted at the upstream. Both are just the clinic
+acting as an ordinary outbound client of the upstream; the upstream
+never needs to dial anyone (see `e961`). A long disconnection is an
+extreme case of the
+replication-lag-vs-TTL condition already named as an open question,
+which means upstream topics a clinic depends on need TTLs wide enough
+to survive realistic field connectivity gaps — days, not minutes — a
+concrete instance of the general per-event-type TTL requirement.
+
+### 789f - Fog of war
+
+Long disconnections raise a problem replication lag alone doesn't
+cover. A clinic offline for a week may act on state that's since been
+superseded upstream — the treaty-of-Ghent problem: the generals at New
+Orleans fought a battle acting on the best information they had, only
+for the mail packet to arrive two weeks later carrying a peace treaty
+signed before the battle even started.
+
+This system doesn't try to resolve that for the application, and
+that's a deliberate boundary, not a gap: whether a locally-recorded
+decision is actually invalidated by a since-arrived upstream event is
+a domain-specific semantic judgment, not something the platform can or
+should adjudicate. The platform's job stops at making the information
+needed to detect it available — the causal-tracing parent map already
+records what state an event was based on when it was made, and
+catch-up delivery on reconnect surfaces everything that happened in
+the meantime. Walking from "what I knew when I acted" to "what's true
+now," and deciding what to do about the gap, is application work built
+on primitives the core already provides. No dedicated "fog of war"
+primitive is needed beyond that (see Non-goals).
+
+## Data storage model
+
+The deployment spread this needs to run on is unusually wide:
+Kubernetes (behind a PVC), docker compose (a bind-mount or named
+volume on one host), bare-metal laptops, and — per Edge and
+intermittent-connectivity deployments — directly on phones and
+tablets. That last category isn't just "another OS to build for." It
+changes the storage question more than it first looks like it would.
+
+**The mobile wrinkle is bigger than storage: it's process lifecycle.**
+A phone or tablet can't run event-sorcerer as an independent,
+always-alive OS daemon the way a laptop or server can. iOS in
+particular suspends or kills backgrounded processes aggressively —
+there's no keeping a persistent voting RAFT member alive in the
+background indefinitely the way a datacenter node stays up. Android is
+more permissive but trending the same direction (Doze, background
+execution limits). Practically, this means event-sorcerer has to ship
+as an embeddable library a host app links against, not a standalone
+binary, on these platforms.
+
+That sounds like it threatens the whole "raft-of-one" edge-device
+model from earlier — but it doesn't, and here's why: a single-voter
+RAFT group has no one to heartbeat or hold leader elections with. It
+degenerates to *a durable, ordered local log with a trivial, permanent
+self-leader*. There's no continuous background liveness requirement at
+all — only durable local writes when the app is active, plus
+opportunistic connectivity-driven sync through the same `remote=`
+push/pull mechanism already designed for exactly this case. A phone
+being suspended between uses isn't a problem this needs to solve; it's
+the expected steady state. Worth stating plainly since it wasn't
+obvious going in.
+
+**Embeddability requirements this implies for the storage layer:**
+
+- A linkable library, not a server process — no separate storage
+  daemon, no network hop to a colocated sidecar (which rules this out
+  by the same logic that already ruled out Postgres/Kafka, just
+  sharpened: on mobile there's no "sidecar container" to talk to in
+  the first place).
+- No raw block-device access — mobile sandboxes only expose ordinary
+  file APIs to an app's private storage directory, so the engine can
+  only assume standard buffered file I/O plus `fsync`, nothing lower-
+  level.
+- **The storage root is always a caller-supplied path, never
+  discovered internally.** Every platform has a different convention
+  for "where does an app's data live" (a k8s PVC mount, a docker
+  volume path, `~/Library/Application Support`, an iOS/Android app
+  sandbox directory obtained through host-app APIs the library has no
+  access to). The library takes a path; whoever embeds it — an
+  operator's config, or a host mobile app — is responsible for
+  supplying the right one. This is already consistent with how
+  `instance=`/`rafts=` are configured; it just needs to hold for
+  storage too.
+
+**This sharpens `fab8` (RAFT library and storage engine) rather than
+resolving it.** Cross-compiling to iOS/Android targets should be
+treated as a hard filter, not a nice-to-have: a pure-language (e.g.
+pure-Rust) embedded engine has a far more tractable cross-compilation
+story than one with a heavy C/C++ dependency (RocksDB specifically —
+widely used and proven, but a large C++ codebase to cross-compile and
+maintain toolchains for across every target here, on top of Rust's
+own). Whether an engine's I/O strategy (buffered I/O, `mmap`, page
+cache reliance) behaves well under a mobile OS's more aggressive
+memory-pressure and process-eviction behavior is an empirical
+question, not something to assume from server-side benchmarks alone.
+
+**`fsync` durability is a per-target claim to verify, not assume.**
+RAFT's safety proof depends on: once an entry is durably persisted and
+acknowledged, it survives a crash. That has to hold across wildly
+different storage stacks — datacenter NVMe, a k8s PV backed by network
+storage (where `fsync` durability guarantees have historically had
+real gaps and incidents industry-wide), a docker volume on whatever
+driver a host happens to use, a laptop SSD surviving an abrupt power
+loss, and a phone's flash storage under its own OS-managed wear
+leveling. An `fsync` that silently doesn't mean "durable" breaks
+RAFT's correctness in a way that's invisible until an actual crash —
+this needs explicit validation per target, not an assumption that
+"POSIX `fsync` means the same thing everywhere."
+
+**Resource-constrained defaults, not just resource-rich ones.** A
+phone's storage and memory budget is a small fraction of a server's,
+shared with everything else on the device. TTL defaults for
+mobile-hosted topics probably need to be more conservative than
+cloud-region defaults, and whatever engine gets picked needs its
+cache/memtable/buffer sizing to be configurable down to
+phone-appropriate scale, not just tuned for server workloads by
+default.
+
+**A promising synthesis worth exploring, not yet a decision:** RAFT
+already needs its own log-compaction-via-checkpoint mechanism (to
+truncate the log and bring lagging/new members up to speed without
+replaying from genesis — which nothing here assumes is possible
+anyway). TTL-based event eviction is conceptually the same shape:
+periodically producing a compacted, smaller state. These might be the
+same underlying mechanism rather than two separate systems — though
+their *triggers* differ (RAFT compacts based on log size/operational
+concerns; TTL evicts based on per-event-type wall-clock expiry), so
+"share the mechanism" doesn't mean "share the trigger." Worth
+prototyping rather than deciding here.
+
+**Collection-query filtering (`c2ed`) needs indexing built above
+whatever raw engine is chosen, regardless of which one wins `fab8`.**
+Embedded engines like `redb` or RocksDB are ordered key-value stores,
+not query engines — filtering a projection type's collection by an
+arbitrary field efficiently means event-sorcerer maintains its own
+secondary indexes (e.g. `(field, value) -> entity id`) on the write
+path, not something the underlying KV engine provides for free. This
+is a design layer that exists no matter which engine gets picked.
+
+**Revised: the raw event store and the projection store may
+actually want different storage technologies, not just separate
+namespaces in one.** This walks back the original claim here — see
+`fab8` for why. SQLite's relational query/index support is a strong
+enough fit for the projection store specifically (real secondary
+indexes for `c2ed`'s collection queries, TTL eviction as a literal
+indexed `DELETE`) that it may be worth the doubled
+mobile-compilability/fsync-trust surface, while the raw high-volume
+append-only event log remains a separate question with a different
+performance shape.
+
+Finally, two filesystem-correctness primitives any candidate engine
+needs to already get right, since they're easy to miss in a hand-rolled
+implementation: atomic rename (needed for crash-safe write-then-swap
+patterns; should hold on all POSIX-ish targets including mobile, worth
+explicit verification on Windows/NTFS) and directory `fsync` (durability
+of a rename/create often requires fsyncing the *containing directory*,
+not just the file — a classic, easy-to-miss correctness gap). A red
+flag for any engine choice that gets these wrong; not something to
+build from scratch if avoidable.
+
+## Library layering: embedded-sdk, api, client-sdk
+
+"Library, not server" implies a specific crate boundary, not just a
+deployment nuance:
+
+1. **`embedded-sdk`** — the actual engine: RAFT, storage,
+   windowing/TTL, ordering, causal tracing, and the
+   publish/subscribe/PUT/GET operations, exposed as a direct in-process
+   Rust API — function calls, plus callbacks for anything push-shaped
+   (a new event arriving on a subscribed topic). No networking, no
+   wire serialization for its own API surface (it still serializes for
+   on-disk storage, per Data storage model). This is what a mobile
+   host app links directly — no local HTTP server, no looping back
+   over loopback just to talk to yourself in-process, which is both
+   wasteful and friction-prone on iOS specifically.
+2. **`api`** — a thin HTTP/WS shell around `embedded-sdk`, translating
+   the wire protocol (`POST /events/v1/{group}`, `GET`/WS
+   `/events/v1/{group}/subscribe`, `PUT /projections/v1/...`, `GET
+   /projections/v1/...`) into direct calls against it. This is "the
+   event-sorcerer binary" as described
+   everywhere else in this doc — for k8s/docker-compose/laptop-as-
+   daemon deployments, `api` links `embedded-sdk` into *one*
+   binary/process. Nothing here reintroduces a sidecar or a separate
+   RAFT-holding process behind a gateway — "layer" means crate/build
+   boundary, not a separate deployable, worth being explicit about
+   since "a separate layer" could otherwise be misread as "a separate
+   service."
+3. **`client-sdk`** — the client side of `api`'s wire protocol, for
+   anyone consuming a *remote* instance rather than embedding a local
+   one.
+
+**This reuses itself: the replicator is just a `client-sdk`
+consumer.** The `remote=` push/pull replication behavior (Consistency
+and replication) — subscribe here, publish there under a foreign
+identity — doesn't need bespoke networking code; it's ordinary
+application logic built on the exact same `client-sdk` any
+third-party integrator would use. If `client-sdk` isn't good enough
+for event-sorcerer's own replication needs, it isn't good enough for
+anyone else's either, which keeps real pressure on it staying complete
+and well-designed — the same eat-your-own-dog-food property `2054`'s
+policy-docs-as-events idea had.
+
+**A real secondary benefit: this makes deterministic simulation
+testing of the core tractable.** Separating `embedded-sdk` from `api`
+means the RAFT/storage/TTL logic can be exercised via mocked clock,
+disk, and network transport against plain function calls, replaying
+randomized fault scenarios without real sockets or disk I/O in the
+way. Given how much of this vision leans on RAFT safety and `fsync`
+durability actually holding (Data storage model), that testability is
+a consequence of this layering worth calling out, not an incidental
+nicety.
+
+**Open, not yet resolved by the three-layer split:**
+
+- **Where does RAFT's own peer wire protocol live?** `rafts=` traffic
+  between members of the same group (AppendEntries and checkpoint
+  installs to voters and learners alike; RequestVote among voters
+  only) is a different trust boundary and traffic pattern than
+  `api`'s client-facing HTTP/WS surface — most
+  RAFT libraries (`openraft` included) define their own network trait
+  and transport. Expected to be an internal detail of `embedded-sdk`
+  (or a sibling crate it depends on), never exposed through `api`'s
+  port/protocol — but that's a real fork worth deciding explicitly,
+  not left implicit in "three layers."
+- **Sync or async at the `embedded-sdk` boundary?** `api` almost
+  certainly wants async (Tokio) for server-side concurrency at scale;
+  a mobile host embedding `embedded-sdk` directly may not want a full
+  async runtime running inside a battery/resource-constrained process.
+  Whether `embedded-sdk` exposes a sync API (`api` doing its own async
+  wrapping) or an async one (pushing runtime weight into every
+  embedding context, mobile included) is a real fork, not a footnote.
+- **Mobile FFI/callback threading model.** "Direct calls plus
+  callbacks" crossing a Rust-to-Swift/Kotlin FFI boundary has
+  well-trodden but nontrivial complexity: which thread callbacks fire
+  on, ownership/lifetime of callback closures across the boundary,
+  error propagation across languages. Tools like `uniffi` (proven in
+  production via Firefox) exist specifically for this pattern — worth
+  evaluating rather than hand-rolling bindings from scratch.
+- **`client-sdk` scope: Rust-only, or multi-language?** Resolving this
+  cheaply: the wire protocol itself (documented, versioned HTTP/WS) is
+  the actual interoperability boundary, usable by any language's stock
+  HTTP/WS libraries. `client-sdk` (Rust) is a convenience for Rust
+  consumers — including event-sorcerer's own replicator — not a
+  requirement for interoperability. Official SDKs in other languages,
+  if ever needed, are additive, not load-bearing.
+- **`client-sdk`/`api` wire-protocol versioning.** If `client-sdk` is
+  ever distributed independently of a specific `api` version (a
+  third-party integrator on an older SDK talking to a newer server),
+  the two need an explicit compatibility contract — a concrete
+  instance of the still-deferred schema-evolution/versioning non-goal,
+  not a new concern.
+
+## Observability
+
+`d97d`'s answer: metrics are just events, and the admin UI is just
+another `client-sdk` consumer — not a special, privileged part of the
+core. All three admin-UI views map onto capabilities this vision
+already has, with no new backend mechanism required:
+
+- **Tree-based tracing** is a UI-layer visualization of the
+  causal-tracing parent map (Core model) — the data's already modeled,
+  this is presentation.
+- **Linear event history** is a topic subscribed to (or paged through)
+  in RAFT-log order — the most basic thing this system already does.
+- **Group topology with member health/metrics graphs** is a live
+  view over a metrics topic plus a "current health" projection built
+  from it, exactly like any other projection.
+
+e982 - **Metrics as timeseries events, per group, not one shared global
+topic.** The event shape is right — `{ topic: "metrics",
+raft-group-id, members-up, members-down, lag, ... }` — but each RAFT
+group should publish into its *own* metrics topic rather than all
+groups sharing one. A single shared metrics topic needs one
+authoritative group hosting it that every other group's members must
+reach to report in, which both creates a fleet-wide bottleneck and
+makes that one group's health a single point of failure for *all*
+observability — exactly the kind of centralization this architecture
+otherwise avoids. Per-group topics keep each group's health
+independently reportable, with the admin UI aggregating across them
+the same way a client already aggregates multi-group mirrors
+(Consistency and replication) — merging many sources is UI/projector
+work, not a core concern, consistent throughout this doc.
+
+**Confirmed and extended: a central viewer subscribing across many
+independent groups is the same pattern one level up — a "poor man's
+Datadog."** Worth being precise about one distinction, though: this
+viewer doesn't need to *be* an event-sorcerer instance in the
+`remote=` sense — it isn't joining anything, doesn't need its own RAFT
+group, and doesn't need to mint new identities/parent-map entries for
+what it observes. It's a plain, stateless-if-it-wants-to-be
+`client-sdk` consumer subscribing to N groups' metrics topics, a
+strictly lighter relationship than instance-to-instance replication.
+
+If it wants real historical dashboards (not just "what's live right
+now"), it needs its own durable rollups, since source groups will
+plausibly TTL their raw per-tick metrics aggressively short (per the
+low-durability-tier point above). The clean way to get that: the
+viewer runs its own projector(s) over the incoming multi-group
+stream, producing durable, queryable, TTL'd rollup projections (hourly
+averages per group, etc.) — which means the viewer is best modeled
+as *another small instance of this same architecture*, not a bespoke
+dashboard backend. The pattern is recursively self-similar: the same
+topics/TTL/projections primitives that model one group's data also
+model a whole fleet's observability data, one level up.
+
+This also **partially softens (not resolves) the quorum-loss blind
+spot** noted below: a group that's lost quorum can't self-report its
+own failure, but a central viewer will notice that group's metrics
+feed has simply gone silent past its expected cadence — an absence-
+of-data signal that doesn't depend on the failing group's own write
+path succeeding at all. That's real and free, but weaker than it
+sounds: silence alone can't distinguish "lost quorum" from "network
+partition between viewer and group" from "the whole group is down."
+The out-of-band, non-quorum-gated healthcheck noted below still
+carries the actual diagnostic detail; this just tells you *something*
+is wrong, not *what*.
+
+Same pattern gives a genuinely distinct, useful signal for the edge
+case (Edge and intermittent-connectivity deployments): the viewer
+seeing "clinic-laptop-47 hasn't reported in 6 hours" is meaningfully
+different information from that device's own local health (which may
+be perfectly fine, just disconnected) — connectivity-from-the-viewer's-
+vantage-point and a peer's own internal health are two separate
+signals, both useful, neither a substitute for the other.
+
+**`embedded-sdk` emits, any `client-sdk` consumer (including the
+admin UI) displays.** This is exactly the Library layering split
+already established — metrics generation belongs where the raft/
+storage state actually lives (`embedded-sdk`), and the admin UI is
+just an ordinary, admin-scoped consumer of the public surface, the
+same way the replicator is just an ordinary consumer of it. No
+backdoor into the core needed. Admin-only visibility into group
+topology/health is a natural, already-covered instance of the
+existing per-topic authorization model (Authentication and
+authorization) — restrict the metrics/health topics to admin-scoped
+identities the same way any other topic gets restricted; nothing new
+required there either.
+
+**A good, concrete use case for `Durability tiers, per topic`:**
+per-tick health/metrics events are a textbook example of data wanting
+the low-durability, low-latency tier — losing an occasional health
+tick is inconsequential, unlike a bank transaction, and metrics are
+plausibly one of the highest-volume streams in the whole system if
+emitted at fine granularity. Worth using as the running example for
+that tier rather than treating it as a hypothetical.
+
+**The real gap this doesn't solve: observability during total quorum
+loss.** Metrics-as-events works cleanly for a *degraded but still
+quorate* group (one voting member down, lag climbing) — it fails exactly when
+an operator needs it most: a group that has lost quorum outright
+cannot commit *anything*, including an event describing its own
+unhealthy state. Self-hosted, consensus-gated observability is
+structurally blind at the moment total failure happens. Real
+distributed systems generally solve this with an out-of-band,
+non-quorum-gated liveness signal per node (a plain healthcheck
+endpoint that doesn't depend on consensus, the way etcd/Consul/k8s
+itself expose one) — separate from the main event-sourced metrics
+path, specifically so a broken consensus system remains observable
+while it's broken. Not addressed by "metrics are just events" alone;
+needs its own answer.
+
+## API surface
+
+Every route is versioned (`v1`) and scoped by `{group}`, since one
+instance can host multiple groups (`8245`) and every route touching a
+topic or projection needs to know which group's namespace it's
+addressing — extended consistently here from the group-scoping the
+projection routes below were specified with.
+
+- **`POST /events/v1/{group}`** — publish an event into a topic hosted
+  by `{group}`. Caller supplies event type, payload, and identity (for
+  idempotency); the service assigns the RAFT-log-ordered sequence.
+- **`GET`/WebSocket `/events/v1/{group}/subscribe`** — subscribe to
+  the event stream (filterable by type), for both projectors and
+  clients running local projections.
+- **`PUT /projections/v1/{group}/{type}/{id}`** — external projectors
+  write derived entity state, carrying the causal parent map described
+  above.
+- c2ed - **`GET /projections/v1/{group}/{type}[/{id}]`** — read
+  projected entities. With `{id}`: one entity — no selector means the
+  full denormalized entity, a selector (header or query param, see
+  below) means a sparse fieldset instead. Without `{id}`: a
+  *collection* of that type, filtered by a `?query=` selector, with
+  the same field-selection mechanism applying per entity returned.
+
+Both reads support optional response shaping: a client can request a
+subset of fields instead of the whole entity, selectable via either an
+`Accept`-style header or a query parameter — whichever fits the
+caller's tooling better (query param wins if both are given, since
+it's the more visible/debuggable choice for a `curl`-and-share
+workflow). No selector at all means "give me the whole entity."
+
+This resolves `c745` (REST vs. GraphQL): the answer is both, but not
+*full* GraphQL. Every projected entity is already a fully denormalized,
+self-contained projection — that's the projector's whole job — so by the
+time a client reads one there's no relationship graph left to
+traverse. What survives of "GraphQL" here is just its selection-set
+syntax, repurposed for two narrow jobs: picking a subset of fields off
+one entity, and filtering a collection of one entity type. There's no
+resolver graph, no cross-type joins, no N+1 problem, because there's
+nothing to resolve — consistent with the existing non-goal of no
+ad-hoc cross-projection querying (`3a49`). Standing up a full GraphQL
+server (typed schema, resolvers, introspection) would be solving a
+problem this data model doesn't have.
+
+The caveat: this only holds if projectors actually embed everything a
+consumer needs into one entity. A projector that instead stores a
+reference/ID to another entity type — to avoid duplicating something
+large, or something with a different TTL — reintroduces exactly the
+cross-type traversal this system doesn't resolve in one request.
+That's the existing non-goal (`3a49`) doing its job, not an oversight,
+but it does mean "assemble one genuinely self-contained entity,
+duplication and TTL-misalignment included" is a hard requirement for
+projector authors, not an incidental nicety.
+
+Collection filtering also means the storage engine needs to support
+querying a type's collection by field, which folds into the
+already-open storage-engine question (`fab8`) rather than being a new
+concern on its own.
+
+## Client model
+
+Two ways to consume projected state, and both should stay supported:
+
+- **Pull**: `GET` a projection directly when a client just needs
+  current state and doesn't care about staying live.
+- **Push + local projection**: `GET` an initial projection, then
+  subscribe over WebSocket and run the same kind of projector logic
+  locally to stay continuously up to date — the same subscription
+  mechanism external projectors use, just consumed client-side.
+
+## Authentication and authorization
+
+`3b25` bundled three concerns of very different urgency. Auth/authz
+can't stay deferred the way the other two can — every enterprise-grade
+claim implicitly promises "and only the right identities can do
+things," even for a single-tenant deployment. Splitting it: auth/authz
+is addressed here; multi-tenancy is addressed separately below, since
+its urgency depends on a deployment-model decision this vision hasn't
+made yet; schema evolution/versioning stays deferred as a data-model
+concern, not a security one.
+
+**Identity classes.** The API surface and the `rafts=`/`remote=` model
+produce several distinct kinds of caller, each needing to be
+identified differently: human/application clients (publish, subscribe,
+read projections); external projectors (`PUT`-ing projection state — a
+malicious or buggy one corrupts derived state everyone else reads as
+truth); peer instances within a RAFT group (`rafts=` — an unauthorized
+joiner is an availability/quorum risk, not just a data risk); and
+remote consumers/pushers (`remote=`, both directions per `e961`).
+
+**Authenticate outside, authorize inside.** Verifying *who* someone is
+(validating a token, cert, or signature) is commodity work, best
+delegated rather than reimplemented: mTLS for peer/RAFT/remote
+traffic, OIDC/API-key/bearer tokens via a fronting proxy for
+clients — the core doesn't own credential storage or signature
+verification, it trusts a verified identity handed to it. Deciding
+*what* a verified identity may do stays in the core, because it's tied
+to concepts a generic proxy can't know about (a "topic," a "projection
+type"), and it stops at the granularity the architecture already has,
+not finer:
+
+- **Publish**: identity X may publish event type T into topic Y.
+- **Subscribe**: identity X may subscribe to topic Y — checked again
+  for pushed foreign-replica writes into a mirror topic, not just
+  pulls (`e961`).
+- **Projection write**: identity X may `PUT` projection type P. The
+  same single-authoritative-writer invariant topics already have, one
+  layer up — a small, defined set of authorized identities per
+  projection type (not necessarily one physical process; horizontally
+  scaled projector replicas can share a role), not "anyone who can
+  reach the endpoint."
+- **RAFT membership**: identity X may join group G as a voting member.
+  This is what has to actually gate the runtime membership-change
+  operation `7048` needed — an unauthorized joiner isn't just a data
+  problem, it's a quorum problem. Learners need their own authz gate
+  too, once designed, for a different reason: a learner gets a full
+  replica of the group's data without touching quorum at all, so the
+  risk there is data exposure, not availability — worth not
+  overlooking just because learners can't disrupt consensus.
+
+**Correction: field-level read authorization is feasible, and the
+"no field-level ACLs" line above was too broad.** That claim conflated
+two different things: `c2ed`/`c745`'s "no graph to traverse" point is
+about not resolving relationships *between* entities, which has
+nothing to do with whether individual fields *within* one entity can
+have differential visibility; and `3a49`'s no-ad-hoc-querying non-goal
+is about not becoming a general query engine, which a fixed
+declarative per-token mask isn't. Neither actually rules this out.
+
+**Field-level read masks, carried in the bearer token.** A signed JWT
+(from a signer event-sorcerer trusts) carries `deny`/`allow` glob or
+regex patterns over field paths; allow overrides deny for anything
+matched by both (`deny: *, allow: user-name` expresses "only
+user-name," `deny: address.*, allow: address.country` expresses
+"the whole address except country is hidden"). event-sorcerer redacts
+per deny, then restores per allow, before returning data — purely
+structural key-path matching over whatever shape a projector wrote, no
+schema registry required, keeping the core stateless with respect to
+authorization *policy* (the signer decides and encodes it; the core
+just mechanically applies it). This composes with, rather than
+replaces, the topic/projection/group-level authorization above.
+
+Real edges that need resolving before this is actually a security
+boundary, not just a filter on the happy path:
+
+- d374 - ~~Must apply to the event subscription stream, not just
+  projection reads.~~ **Resolved: one shared security layer, not two
+  implementations.** A single field-mask component — takes a payload
+  plus a caller's JWT claims, returns the redacted payload — sits in
+  front of both the `GET /projections` path and the `/events/subscribe`
+  path and applies the identical rules to both. Two independent
+  redaction implementations would drift, which is exactly the kind of
+  inconsistency that turns into a bypass; one shared enforcement point
+  can't drift from itself.
+- a9b5 - ~~Precedence with client-requested field selection.~~ **Resolved:
+  security runs first, in pipeline order.** Redaction happens before
+  `c2ed`'s opt-in field selection is applied, so there's nothing
+  denied left for the selector to expand into — an ordering guarantee
+  rather than a "compute both sets and intersect them" reconciliation,
+  which is simpler to reason about and harder to get wrong.
+- df4b - ~~Filtering is a side channel around redaction.~~ **Resolved: same
+  ordering — filtering runs after the security layer too**, over the
+  already-redacted view, so a filter predicate can't reference a field
+  that isn't there anymore. Refinement on both `a9b5` and `df4b`: an
+  implementation *may* run security partially before **and** after in
+  practice — e.g. a coarse pre-check when a filter is expected to
+  reject most candidates, to avoid fully redacting entities that will
+  just be discarded — but whatever internal order is used, the result
+  must be opaque to the caller: indistinguishable from strict
+  security-then-filter semantics. Worth a flag for whoever eventually
+  implements this: reordering for efficiency should be checked for
+  timing side-channels too, not just content leaks — a filter whose
+  latency varies with how many candidates had a denied field matching
+  the predicate is itself a (weaker, but real) oracle.
+- 5a7c - ~~"Allow wins" needs a precise rule.~~ **Resolved: mark-then-apply,
+  two strict phases.** (1) Deny patterns mark matching fields
+  excluded. (2) Allow patterns then mark matching fields included,
+  unconditionally overriding any exclusion from step 1. (3) Excluded
+  fields are physically removed. This is allow-always-wins, full stop
+  — not most-specific-pattern-wins — which sidesteps having to define
+  "specificity" for arbitrary globs/regexes at all (unlike gitignore's
+  later-rule-wins, there's no ordering dependency within a phase, only
+  between the two phases). One precision needed to make the flagship
+  example actually work: marks must resolve to concrete leaf field
+  paths, not whole subtrees — `deny: address.*, allow: address.country`
+  requires reconstructing `address` as a container holding the
+  surviving `country` leaf, not deleting the `address` subtree wholesale
+  because it matched a deny pattern. **Addendum: a 4th step, recursive
+  empty-container pruning.** After physical removal, any object that's
+  now empty as a result gets pruned too, bottom-up (so emptying a
+  nested object can cascade into emptying its parent) — `deny:
+  address.*` with nothing allowed should leave no `address` key at
+  all, not a leftover `address: {}`, which is pure noise and a mild
+  leak in its own right (it confirms an address field exists at all).
+  This scoping question is object-specific and doesn't obviously
+  transfer to arrays: does an array whose elements were all redacted
+  collapse to `[]`, get pruned entirely (same as an object), or does
+  that erase real information a caller needs — `[]` legitimately means
+  "zero orders," which is a different fact than "orders exist but
+  you can't see them," and collapsing both to the same shape could
+  mislead a caller either way. Left open, untagged. Also worth a
+  boundary note: the top-level entity envelope itself shouldn't be
+  subject to this pruning — a fully-redacted entity (`deny: *`, no
+  allow) should still come back as an existing, empty-ish object,
+  since existence itself is a projection-level authz decision made
+  before field-level redaction ever runs, not something field claims
+  should be able to erase.
+- c20b - ~~Default behavior needs pinning down.~~ **Resolved: an explicit
+  policy selection at startup, not an environment guess.** Rather than
+  the service inferring "must be dev" from the absence of a JWT
+  verifier, the anonymous-access behavior is a named policy chosen on
+  purpose when the instance starts — e.g. two presets to begin with,
+  `dev-open` (no token: wide open, so getting started doesn't require
+  standing up a JWT issuer first) and `locked-down` (no token:
+  connection dropped). That's a direct, minimal fix for the earlier
+  concern about this silently defaulting to wide-open in a
+  misconfigured production deployment — there's no unconfigured state
+  that reads as "dev," only a deliberate choice between two named
+  modes (more presets, or a fully general anonymous-policy expression,
+  can wait until something actually needs them). This is scoped
+  strictly to the *unauthenticated* case and is orthogonal to the
+  separate, mode-independent rule already established: an
+  authenticated token with no field claims still means no additional
+  narrowing beyond whatever topic/projection-level authz already
+  granted, regardless of which anonymous policy is active.
+- a676 - ~~Silent regression on field rename.~~ **Resolved: explicitly out of
+  scope for event-sorcerer itself, left to ecosystem tooling.**
+  Detecting that a projector renamed a field some role's policy
+  references needs something aware of both event-sorcerer and whatever
+  IAM/JWT provider encodes the policy — that's a broader-ecosystem
+  tool, not a core concern, consistent with keeping schema/versioning
+  out of scope generally.
+- 2054 - Agreed on live-redaction cost and token size. Also surfaces a
+  concrete way to shrink `a676`: if role policy documents are
+  themselves published as events into event-sorcerer (its own
+  primitives, applied to its own security policy), then "did a field
+  rename outrun a policy that references it" stops needing an external
+  cross-system tool — it collapses to an application-level CI check
+  diffing a proposed schema change against the *current* policy
+  projection. This is a clean fit with the existing two-tier TTL model:
+  individual policy-change events are ordinary events with their own
+  (likely long) TTL, while "the current effective policy per role" is
+  exactly what a projection already is — no new mechanism, just this
+  system's own primitives applied to its own IAM data. Still an
+  application/ecosystem pattern, not a core feature — a676 stands as
+  written — but a good illustration that event-sorcerer can host its
+  own policy data using nothing but what's already in this vision.
+
+**Replication topology *is* the isolation boundary — and that's a real
+limit, not a solved problem.** Fine-grained per-event ACLs that travel
+with a foreign-replicated event and get re-checked on read would be a
+much bigger feature than anything else in this doc, which has already
+ruled against per-event mechanisms generally. So isolation between
+data that shouldn't mix is enforced mostly by *not replicating it
+there in the first place* — which topic gets mirrored to which remote
+is a deliberate operator decision, not something the core polices.
+A misconfigured `remote=` relationship is a genuine data-leak vector;
+nothing here makes replication automatically tenant-safe.
+
+**Open: is provenance itself authenticated?** `e961`'s push case and
+the causal-tracing parent map (used for lineage, fog-of-war reasoning,
+and audit) both depend on an event's claimed origin being true.
+Nothing currently stops a compromised or malicious remote from pushing
+an event with a forged `replica-origin` parent, attributing fabricated
+data to a legitimate source. If provenance needs to be trustworthy
+enough to reason about — which Fog of war and any audit/ledger use
+case both assume — origin claims likely need cryptographic signing by
+the originating group, not just self-asserted metadata. Unresolved,
+flagged rather than decided.
+
+**Multi-tenancy is narrower than it looked bundled with auth/authz —
+and resolved as "both" (`97ad`), not a product decision left open.**
+Auth/authz is needed by every deployment, even a single-tenant one.
+Multi-tenancy specifically — isolating *unrelated* customers sharing
+*one* deployment — is only forced by a particular deployment model: a
+hosted/shared service one operator runs for many customers, as opposed
+to each enterprise running its own dedicated instance (or fleet of
+instances). Both are supported by the same architecture, with
+self-hosted as the degenerate single-tenant case, not a separate code
+path. Tenancy is an identity concern, not a new core mechanism: a
+tenant is "a group of accounts with access to these groups/topics,"
+and an identity provider whose issuance policy only mints claims
+scoped to that tenant's groups/topics *is* the tenancy boundary,
+enforced by the per-topic/per-group authz model already described.
+This means "authenticate outside" needs to trust a *list* of issuers,
+not one hardcoded IDP — a single shared IDP for all tenants and
+per-tenant bring-your-own-IDP are the same capability at different
+list sizes. Tenant isolation itself is another instance of the `8245`
+topic-to-raft-group assignment flexibility (strong isolation = a
+dedicated group per tenant; cheaper isolation = a shared group with
+authz-enforced topic boundaries), composing with, not replacing, the
+IDP-as-boundary mechanism above. Worth being precise about what this
+doesn't solve: it gives the tenancy boundary exactly one line of
+defense — correctly-scoped IDP claims plus correctly-enforced core
+authz checks — with no independent structural layer underneath unless
+an operator chooses the dedicated-group isolation option, the same
+caveat already stated for replication topology ("nothing here makes
+replication automatically tenant-safe").
+
+## Non-goals (for this vision)
+
+- 3a49 - Arbitrary ad-hoc querying (SQL-like joins/filters across
+  projections) — projections are expected to be purpose-shaped by
+  their projector, not queried generically.
+- ce14 - Unbounded/eternal event retention — explicitly windowed.
+- 7610 - Running projection business logic inside the service itself.
+  **Under live tension**, not settled: see In-process projectors,
+  which proposes a generic execution capability (not hardcoded logic),
+  available as native or WASM, inside or outside consensus, as an
+  opt-in path for projection types that need in-process latency or
+  strong consistency. The tension is sharpest for the two placements
+  that need real new core mechanism (in-consensus execution, whether
+  every-replica-re-executes or leader-computes-once); an
+  outside-consensus projector, native or WASM, is just an application
+  using a public callback API, no different in kind from any external
+  consumer. Whether the in-consensus distinction holds up in practice,
+  rather than eroding into the core absorbing business-logic concerns
+  after all, is an open discipline risk, not resolved by drawing the
+  distinction once.
+- 3b25 - ~~Multi-tenancy, auth/authz, and schema evolution/versioning.~~
+  **Split: auth/authz addressed in Authentication and authorization,
+  above; multi-tenancy addressed there too but left as an open
+  deployment-model question; schema evolution/versioning remains
+  deferred** — a real need, but a data-model concern rather than a
+  security one, and not addressed by this vision yet.
+- b07b - A *required* or default single RAFT (or other consensus) group
+  spanning physical locations, and core-enforced global total order as
+  baseline behavior. Multi-region deployment defaults to federation
+  (replicators subscribing across groups) — see Consistency and
+  replication. This doesn't mean a geography-spanning RAFT group is
+  unsupported: nothing prevents configuring one topic's group
+  voting membership to span physical locations for genuine total order, at
+  the cost of synchronous-consensus latency and availability. That
+  option itself stops being viable once
+  required round-trip time or expected disconnection length makes
+  waiting on a distant quorum incompatible with local write
+  availability (the generation-ship case, `e974`) — federation is the
+  only answer there, not merely the cheaper one.
+- Detecting or resolving "fog of war" conflicts — deciding whether a
+  locally-made decision was invalidated by information that arrived
+  later. The core provides provenance (the causal-tracing parent map)
+  and delivery (catch-up on reconnect); interpreting that provenance
+  and deciding what to do about a conflict is application work — see
+  Fog of war, and `fea8`.
+
+## Open questions / tradeoffs
+
+- 5b6a - ~~How does an instance actually join a group as a learner?~~
+  **Mostly resolved: a CLI flag for the server, a config param for the
+  SDK.** For `api`, `learn-from={url},{url},{url}` alongside `rafts=`
+  and `remote=` (naming still open on the exact spelling — matching
+  the bare `key=value` style of `rafts=`/`remote=` rather than a
+  `--flag` would be more consistent, unless the verb-like form is
+  deliberate). For `embedded-sdk`, the equivalent as a direct config
+  parameter rather than a CLI string, since the SDK isn't CLI-invoked
+  at all (Library layering).
+
+  One sub-question this resurfaces rather than introduces fresh:
+  `rafts=`'s entries were already established to mean "join *these
+  different groups*," one entry per group, not multiple redundant
+  addresses for the same group (`8245`). Consistency suggests
+  `learn-from=` should follow the same convention — but that leaves
+  unresolved what happens when a listed peer is unreachable at join
+  time while the group itself is healthy. A flat comma-separated list
+  can't cleanly express "multiple candidate bootstrap addresses for
+  one group" once that's also a thing you might want. Not new to
+  `learn-from=` specifically — latent in `rafts=` already — just
+  sharper now.
+
+  Still unresolved, as before: whether adding/removing a learner needs
+  the same joint-consensus protocol `7048` requires for voting
+  members, or can be unilateral/administrative since learners don't
+  affect quorum (most RAFT-with-learners systems don't require it, but
+  this project hasn't decided).
+- 4b4a - ~~Do WASM projectors run inside RAFT's replicated state machine or
+  outside it?~~ **Broadened and mostly resolved: three placement
+  options, not two, and it's a per-projection-type choice, not a
+  system-wide one.** See In-process projectors. (1) Every replica
+  re-executes — full cross-replica determinism required, only viable
+  for multi-voting-member server-side groups (trivially moot for a
+  raft-of-one edge instance). (2) Leader computes once, replicates the
+  result as an ordinary log entry — full RAFT-level consistency for
+  the projection without cross-replica determinism, at the cost of
+  leader commit-path latency and a failover-retry story. (3) Outside
+  consensus entirely — simplest, matches ordinary external-projector
+  eventual consistency, needs no new core mechanism at all. Default
+  should be (3) for most projection types, with (1)/(2) available for
+  the ones that specifically need stronger guarantees. Still open:
+  whether (2)'s failover-retry bookkeeping (redoing a projection
+  computation whose result never got logged before the old leader
+  died) needs a dedicated mechanism or falls out of ordinary
+  log-replay.
+- 3101 - ~~Which WASM runtime, given iOS's runtime-codegen restriction?~~
+  **Dissolved by the server-only scoping.** WASM projectors never run
+  on an iOS device under the corrected scope (In-process projectors) —
+  edge devices use native projectors instead, per the trust/deployment-
+  flexibility argument there, not a platform-specific carve-out. A
+  JIT-based runtime (`wasmtime`'s default backend) is entirely fine on
+  server deployment targets; no interpreter-only fallback needed.
+- 105b - ~~Authz for deploying/updating a WASM projector module.~~
+  **Resolved: WASM-specific, not a general projector-deployment
+  concern.** See In-process projectors. Native projectors are compiled
+  into the binary at build time — there's no runtime "deploy" API
+  surface for them at all, so nothing for event-sorcerer to authorize;
+  that's ordinary release engineering, outside this system's scope.
+  Only WASM's dynamic-loading capability creates an actual API surface
+  needing its own authz gate, still not yet designed (uploading
+  executable code is a meaningfully higher-stakes operation than an
+  ordinary projection write; probably needs its own gate beyond the
+  existing single-authorized-writer-per-projection-type rule,
+  Authentication and authorization).
+- 97ad - ~~Self-hosted-per-enterprise or shared multi-tenant service?~~
+  **Resolved: both, same architecture, no fork.** See Authentication
+  and authorization. Self-hosted is the degenerate single-tenant case
+  of the same mechanism, not a different one. Tenancy is implemented
+  as an identity concern, not a new core concept: a tenant is "a group
+  of accounts with access to these groups/topics," and an identity
+  provider whose issuance policy only ever mints claims scoped to that
+  tenant's groups/topics *is* the tenancy boundary — enforced by the
+  per-topic/per-group authz model already described, no new mechanism
+  needed there. Technical implication worth pinning down: this means
+  "authenticate outside" needs to trust a *list* of issuers, not one
+  hardcoded IDP, so both a single shared IDP for all tenants and
+  per-tenant bring-your-own-IDP are the same capability at different
+  list sizes.
+
+  **Revised: this can be a genuine second independent layer, not one
+  line of defense, given a deny-by-default core-maintained group ACL.**
+  Two different designs for "the core enforces authz" were being
+  conflated: (A) the core as a pure claims-validator, trusting
+  whatever the token asserts once the signature checks out — genuinely
+  one layer, since a compromised or buggy IDP has no independent check
+  against it; versus (B) the core maintaining its *own* authoritative,
+  deny-by-default registry of which identities may touch which
+  group-id, populated through a separate administrative act rather
+  than derived from the token's own content — the token answers "who
+  is this," the core's own registry answers "what are they allowed to
+  touch." (B) is a real second layer, and it's strongest against
+  exactly the threat that matters most: IDP signing-key compromise. A
+  forged token minted with a stolen key passes signature verification
+  but was never granted anything in the core's own registry, so (B)
+  rejects it while (A) wouldn't. One condition: (B) only *additionally*
+  catches admin misconfiguration (a fat-fingered tenant scope) if the
+  core's registry is maintained through a truly separate administrative
+  process from the IDP's own tenant/claims config, rather than synced
+  from the same upstream decision — a deployment/organizational choice
+  the architecture can enable but can't force.
+
+  Clean implementation path: this registry doesn't need a new
+  mechanism — it's another instance of `2054`'s policy-as-events
+  pattern, a `group-grants` topic admin-scoped identities publish
+  grant/revoke events into, with a projection maintaining "current
+  effective ACL per group" that the core's authz check queries. This
+  also cleanly separates by granularity from the field-level JWT-claims
+  mechanism (`5a7c`) rather than conflicting with it: this is the
+  coarse can-you-touch-this-group-at-all boundary (core-maintained,
+  stateful); field-level redaction is the fine-grained refinement
+  *within* an already-authorized scope (token-carried, stateless) —
+  they stack, they don't compete. Composes with, rather than replaces,
+  the dedicated-vs-shared-group isolation dial already described:
+  claims-plus-registry checking is the access-control mechanism,
+  always present; dedicated-group-per-tenant vs. shared-group remains
+  the orthogonal physical-isolation-strength choice for tenants wanting
+  defense-in-depth beyond even that.
+- 4d36 - **Is provenance (the `replica-origin` parent-map entry) authenticated,
+  or just trusted?** See Authentication and authorization. A forged
+  origin claim from a compromised or malicious remote would poison
+  fog-of-war and audit reasoning, both of which assume provenance is
+  true. Likely needs cryptographic signing by the originating group;
+  unresolved.
+
+- 8245 - ~~RAFT group granularity: per-topic, per-instance, or
+  per-shard?~~ **Resolved: operator-declared groups, not either
+  extreme.** A group is a named collection of topics and their
+  projections; a process joins the groups it's told to via `rafts=`
+  at startup and can be a full voting member of several unrelated
+  groups at once (ordinary multi-raft). Group voting membership is a
+  manual,
+  operator-time decision rather than something the software places or
+  rebalances on its own — sidestepping the placement-driver machinery
+  that makes unbounded per-topic multi-raft expensive, while still
+  allowing one topic to sit in a continent-spanning group and
+  everything else in small local ones. See Consistency and
+  replication for the CLI shape. This resolves *who decides group
+  membership*; it doesn't by itself remove the multi-raft
+  heartbeat-overhead concern if the number of distinct groups on one
+  process grows very large — realistic deployments (a handful of
+  shard-groups) are unlikely to hit that, but it isn't structurally
+  ruled out.
+- e610 - **Topic-to-group assignment.** `8245`'s design says a group owns a
+  collection of topics, but not yet *how* a given topic ends up in a
+  particular group — implied by which group's endpoint a publisher
+  targets, an explicit mapping config, or something else? Needs
+  pinning down.
+- 7048 - ~~Static or dynamic group membership?~~ **Resolved: dynamic.**
+  Requiring downtime or a coordinated restart of existing voting
+  members just to add one new voting member to a group isn't
+  acceptable. Voting membership changes go through RAFT's dynamic
+  (joint-consensus) process instead — existing voting members keep
+  serving writes throughout. Two things fall out of this: (1) `rafts=`
+  can only describe the group(s) to join *at startup*; there needs to
+  be a separate runtime admin operation to add/remove voting members
+  from a live group afterward, since a launch flag alone can't drive a
+  change to an already-running group. (2) a newly added voting member
+  still needs a catch-up period (checkpoint plus recent log replay)
+  before it's a fully caught-up participant — "no downtime for
+  existing voting members" isn't the same as "the new voting member is
+  instantly useful," and that's fine, not a problem to solve away.
+  This also makes dynamic membership-change support a hard
+  requirement on whichever RAFT library gets picked, not a
+  nice-to-have — fold into `fab8`.
+
+  This also implies eviction — removing a now-dead or decommissioned
+  voting member — which needs the same care but splits cleanly into a
+  solved half and an unsolved half. The *mechanism* is identical to
+  adding a voting member: RAFT's membership-change machinery removes
+  exactly like it adds, no new protocol needed. The *policy* —
+  deciding a voting member is dead enough to remove, rather than just
+  disconnected and expected back — is genuinely outside RAFT's scope,
+  and every RAFT-based system either leaves it fully manual (an
+  operator explicitly removes a node) or layers a failure-detector-
+  driven auto-eviction on top after some configurable timeout
+  (Consul's/Nomad's "dead server cleanup" is the standard precedent —
+  real design/build work, not invention from scratch). Scoping that
+  matters here: eviction only applies to `rafts=` voting membership
+  among peers expected to stay reliably reachable to each other — it
+  has nothing to do with `remote=`/federation, which has no quorum or
+  membership to evict from; dropping a remote is just "stop
+  subscribing." An intermittently-connected edge peer (a clinic
+  laptop) was never a candidate for auto-eviction in the first place,
+  since it's never a voting member of some other group alongside
+  reliably-connected peers — it runs its own local group and relates
+  to everything else via federation. Auto-eviction *would* matter for
+  a group deliberately built from less-reliable voting members anyway
+  (the continent-spanning global-order group from earlier) — there the
+  timeout is a real per-group tunable: long enough to survive ordinary
+  link hiccups, short enough to actually shed a genuinely dead voting
+  member. Worth naming so it isn't mistaken for solved by the above:
+  graceful eviction only works while the surviving voting members
+  still hold quorum. A group that loses quorum outright has no
+  protocol-safe way to evict the unreachable voting members and
+  recover — that needs a separate, inherently unsafe manual
+  disaster-recovery override, a harder and different problem than
+  ordinary eviction. None of this addresses learner lifecycle
+  (join/leave/eviction) at all — that's a separate, still-undesigned
+  question, since it's not yet decided whether learners even need the
+  same joint-consensus protocol voting membership changes require.
+- e961 - ~~Outbound-only remotes for NATted/mobile peers.~~ **Resolved:
+  replication is a role, not a side.** `remote=` stays exactly as
+  narrow as it sounds — "I'm a client, subscribing/pulling from this
+  url" — it doesn't need to be bidirectional itself. What actually
+  resolves the NAT/outbound-only problem is that a replicator
+  (subscribe to a source, publish to a target under a foreign
+  identity) can run on *either* side of a relationship — nothing ties
+  it to the consuming side. For an asymmetric-connectivity pair, run
+  it on whichever side can actually dial out — always the clinic here.
+  The clinic pulls the upstream's topics via `remote=` (ordinary
+  subscribe), and separately pushes its own topic's events to the
+  upstream by running its own replicator against its own local topic
+  and publishing the results into an upstream-hosted mirror — an
+  ordinary outbound publish call, not a new mechanism, and never
+  requiring the upstream to dial the clinic. No single connection
+  needs to carry both directions; they're just two independent, both
+  clinic-initiated, relationships (they *can* share one physical
+  WebSocket connection as an implementation detail, but nothing
+  requires it). One genuinely new wrinkle this surfaces: accepting a
+  *push* of foreign-replica events means the upstream has to
+  authenticate/authorize an inbound publisher it didn't choose to dial
+  itself — a sharper version of the already-deferred auth/authz
+  non-goal (`3b25`), worth naming precisely even though it isn't
+  resolved here.
+- fea8 - ~~Fog-of-war / stale-decision detection.~~ **Resolved: handed to the
+  application layer, on purpose.** The core's job stops at provenance
+  (the parent map) and delivery (catch-up on reconnect); detecting
+  that a local decision was based on since-superseded state, and
+  deciding what to do about it, is domain-specific and belongs
+  entirely to the application. No dedicated "as-of watermark" or other
+  core primitive is needed — see Fog of war, and the corresponding
+  non-goal.
+- e974 - ~~Is core-guaranteed cross-group ordering actually
+  required?~~ **Resolved: no — and it's not merely unneeded, it's
+  impossible in general**, not just a hard engineering problem. Past
+  enough distance/relative velocity, simultaneity itself is
+  frame-dependent, so there's no global order left to guarantee (see
+  Consistency and replication for the full argument). The only thing
+  any peer can ever honestly assert is receipt order relative to its
+  own local timeline, which is exactly what this architecture already
+  produces. Use cases needing strict cross-entity sequencing need an
+  after-the-fact reconciliation policy (see Fog of war, and `fea8`),
+  not a stronger ordering primitive.
+- 2752 - ~~Resumable subscription cursors.~~ **Resolved: the cursor is just
+  the committed per-topic RAFT log index, scoped as `(group, topic,
+  index)`.** Cross-group replication is now just a subscriber, which
+  makes this load-bearing infrastructure rather than a nice-to-have,
+  but it doesn't need new design: RAFT's core safety guarantee is that
+  the *committed* prefix of a log is permanent, gap-free, and identical
+  forever across every voting member, regardless of how many leader
+  elections happen afterward — a new leader's log tail beyond the last
+  committed entry can differ from what other members have (uncommitted
+  entries from a deposed leader can get discarded/reconciled during
+  the normal AppendEntries consistency check), but a subscriber should
+  never be handed anything but committed entries in the first place, so
+  this never surfaces to a cursor. Resume means "give me committed
+  entries with index greater than N, for this group/topic." No term
+  needs to travel with the index — that's purely an internal
+  replication concern between voting members, irrelevant to an external
+  subscriber that never sees uncommitted entries. Falling out for free:
+  a cursor that's aged past the retention window (evicted by TTL, or
+  past where the group's own checkpoint has truncated the log) isn't a
+  new failure mode for this question — it's exactly `7a0d`'s
+  already-tracked "projector lag exceeding event-window TTL" case.
+- dfe3 - **Replication topology for N groups.** Full mesh (every group
+  mirrors every other group's topics) vs. hub-and-spoke or
+  hierarchical replication is a deployment/config choice this vision
+  doesn't resolve. Worth deciding before N gets large, since mesh
+  replication multiplies both replicator count and storage by roughly
+  N per topic.
+- 30ee - ~~Idempotency for replicators specifically.~~ **Resolved: dissolves
+  entirely into `d989`, no replicator-specific mechanism needed.** A
+  replica keeps the source event's original UUID rather than getting a
+  new one (Consistency and replication, Causal tracing) — identity and
+  position are different things, and only position changes on
+  replication. A replicator that crashes and retries republishes the
+  identical UUID, which the target's dedup index (scoped per-topic, so
+  no collision risk with the source's own dedup bookkeeping) catches
+  as an ordinary duplicate. No deterministic-derivation scheme, no
+  special case — whatever `d989` decides for publish-idempotency
+  generally already covers this.
+- c745 - ~~REST vs. GraphQL for projection reads.~~ **Resolved: both,**
+  but GraphQL narrowed to its selection-set syntax only (field
+  selection on one entity, filtering within one entity type's
+  collection) — no resolver graph, no cross-type traversal, because
+  fully-denormalized projections leave nothing to traverse. See the
+  `c2ed` API surface entry for the full design and its embedding
+  caveat.
+- 7a0d - **Projector lag exceeding event-window TTL.** If a projector is down
+  longer than an event type's TTL, some events are unrecoverable and
+  that projection is now permanently missing data unless it has its
+  own reconciliation path. Needs an explicit policy: reject/flag stale
+  projectors, widen TTL for types with flaky projectors, or accept the
+  gap.
+- 6924 - **Projection TTL semantics.** Absolute expiry vs. sliding/refresh-on-
+  read/write changes behavior a lot (e.g., "hot" entities never
+  expiring vs. deterministic cleanup). Not yet decided.
+- fab8 - **RAFT library and storage engine.** Rust points toward something
+  like `openraft` for consensus and an embedded engine (e.g. `redb`,
+  `rocksdb`) for the log and checkpoint store, but this hasn't been
+  evaluated against the windowed-TTL-eviction access pattern
+  specifically. Sharpened by Data storage model: cross-compilation to
+  iOS/Android is a hard filter, not a preference, which weighs toward
+  a pure-Rust engine (e.g. `redb`) over a heavy C/C++ dependency (e.g.
+  `rocksdb`) — and whichever engine wins still needs event-sorcerer to
+  build its own secondary indexing above it for `c2ed`'s collection
+  queries, since ordered-KV engines don't provide that for free.
+
+  **SQLite (or Turso, formerly Limbo) as a serious candidate, at least
+  for the projection store.** Not a novel pairing — `rqlite` and `dqlite` are
+  both real, shipping systems that replicate SQLite through a Raft log
+  (`dqlite` specifically underlies Canonical's LXD/MicroK8s clustering
+  in production), so "Raft + SQLite" is proven, not speculative.
+  SQLite is plausibly the best-tested database engine in existence
+  (its own TH3 suite targets 100% branch coverage), is the native,
+  ubiquitous local-storage engine on both iOS and Android already, and
+  its VFS layer *already solves* what the `ddab` PAL addendum proposed
+  building — including its own `F_FULLFSYNC` handling on macOS/iOS and
+  its own Windows-specific durability workarounds, hardened for two
+  decades. It also gives `c2ed`'s collection-query indexing for free
+  (real `CREATE INDEX`, a real query planner) and turns TTL eviction
+  into a literal indexed `DELETE FROM events WHERE type = ? AND
+  published_at < ?` instead of hand-built sweep logic.
+
+  Two things keep this from being a clean "yes": (1) **"very
+  performant" needs an actual number before this is decidable.** SQLite
+  is single-writer-per-file even in WAL mode — not obviously a problem
+  since RAFT already serializes writes through one leader per group
+  (one SQLite file per group matches `8245` cleanly), but raw
+  per-transaction overhead will likely lose to a purpose-built
+  append-only log for high-volume sequential event ingestion at the
+  high end, even with RAFT-style batched commits. Without a concrete
+  target (events/sec/topic, p99 publish latency), this can't be
+  resolved by intuition on either side — it needs prototyping both
+  against a real number. (2) This pulls in different directions for
+  the event log versus the projection store — SQLite's fit is much
+  stronger for the latter (query/filter-shaped, TTL-swept reads) than
+  the former (pure sequential append), which reverses the "one engine
+  for both" recommendation in Data storage model; that reversal is
+  flagged there rather than made silently. **Turso** (`tursodatabase/
+  turso` on GitHub; published as the `turso`/`turso_core` crates —
+  the project was originally called Limbo, and the `limbo`/
+  `limbo_core` crate names are dead, last published June 2025; `turso`/
+  `turso_core` are the actively maintained successors, last published
+  the day before this was written) is attractive for the same
+  pure-Rust mobile-cross-compilation reason already favoring `redb`
+  over `rocksdb`, and is better-credentialed than "new and unproven"
+  suggests: pure Rust, async I/O with `io_uring` on Linux, claims
+  SQLite file-format/C-API/SQL-dialect compatibility, tested via both
+  deterministic simulation and Antithesis fuzzing, 22.7k GitHub stars,
+  MIT licensed (no compatibility concern there), and real (if
+  caveated) production users. Its own README still
+  self-labels **BETA** with an explicit caution against mission-critical
+  use without independent backups — that's the project's own
+  assessment, not just outside caution, and should stand. Its stated
+  platform support (Linux/macOS/Windows/browser-WASM, with Go/JS/Java/
+  .NET/Python/Rust bindings) doesn't explicitly confirm native
+  iOS/Android compiled-library targets, which matters directly for
+  this vision's mobile-embedding requirement — needs verifying
+  directly, not assumed from "pure Rust" alone. Worth tracking and
+  re-evaluating empirically as it matures past BETA, not betting the
+  core durability layer on for a v1 given how much of this vision
+  leans on validated durability elsewhere (`ddab`).
+- 18a8 - **RAFT log-compaction and TTL eviction: same mechanism, different
+  triggers?** See Data storage model. RAFT already needs
+  checkpoint-based log compaction; TTL eviction produces a similarly
+  compacted, smaller state on a different (wall-clock, per-event-type)
+  trigger. Worth prototyping whether these can share machinery rather
+  than being built as two separate systems — not yet decided.
+- ddab - ~~`fsync` durability needs per-target validation, not an
+  assumption.~~ **Resolved: two different verification problems, not
+  one, plus concrete per-platform specifics that make this urgent
+  rather than theoretical.**
+
+  Known, documented ways `fsync` doesn't mean what it sounds like it
+  means: on **macOS/iOS**, `fsync` doesn't flush the drive's hardware
+  cache at all — it only pushes data to the OS, and durability across
+  real power loss requires `fcntl` with `F_FULLFSYNC` instead. That's
+  not a minor platform footnote here — iOS is an explicit target
+  platform in this vision, so this isn't optional, it's a baseline
+  requirement for the storage engine on that target. On **Linux**,
+  2018's real "fsyncgate": if writeback fails, the kernel can drop the
+  dirty pages and report success on a *subsequent* fsync call, so a
+  naive retry-on-error path can believe data is durable when it's
+  gone — PostgreSQL's fix was to treat any `fsync` I/O error as fatal
+  (panic/crash the process) rather than retry, and whatever engine
+  gets picked here needs the same discipline. **Hardware write
+  caches/RAID controllers** can report success while data still sits
+  in volatile on-device RAM — battery/capacitor-backed cache is what
+  makes that trustworthy on enterprise hardware, and consumer
+  hardware often has no such guarantee. **Network/cloud storage**
+  (NFS, cloud block volumes) can honor `fsync` at the OS level while
+  the remote/virtual backend still holds the write in volatile memory
+  — the durability contract silently changes once a filesystem is
+  network-backed.
+
+  Two different verification problems follow from this:
+
+  1. **Is our own code robust to a lying disk?** Fully answerable in
+     ordinary per-commit CI, deterministically, no real hardware
+     needed — the `embedded-sdk`/`api` split already enables this
+     (Library layering). A deterministic simulation harness (mocked
+     disk) injects torn writes, writes silently dropped after
+     acknowledgment, and reordered writes — documented real failure
+     modes, not hypotheticals (see "All File Systems Are Not Created
+     Equal," OSDI 2014, which built exactly this kind of systematic
+     crash-point injection) — and asserts the system either detects
+     corruption via checksums or never loses anything it acknowledged
+     as committed. This is the same category of testing TigerBeetle's
+     deterministic simulation and FoundationDB's simulation testing
+     are known for.
+  2. **Does a specific real target's storage actually honor `fsync`?**
+     Not answerable by simulation — requires interrupting real
+     hardware/storage at the right moment and checking what survived.
+     `SIGKILL`-ing your own process right after `fsync()` returns is
+     cheap and fully automatable, but only tests process-level
+     crash-safety (fsync'd the right fd, in the right order) — it
+     doesn't touch the OS page cache, so it would pass even on
+     genuinely lying storage. Proving the OS/device layer itself is
+     honest needs a harder interruption: a real VM hard-stop (some
+     cloud providers expose a non-graceful stop API for this), or, in
+     storage research, literal power-cut rigs. Not something to run in
+     a shared per-commit CI runner — this is a pre-flight validation
+     step an operator runs once (or periodically) against a *specific*
+     storage class/volume/device before trusting it with RAFT data.
+     Concrete deliverable worth building: a small, focused tool in the
+     spirit of the old Ceph-community `diskchecker.pl` — write a
+     pattern with `fsync`, force (or instruct the operator to force) a
+     hard interruption, verify on restart what actually survived. What
+     per-target CI *can* legitimately do short of that: verify the
+     build/link/round-trip works correctly per platform (does the
+     iOS/Android cross-compiled binary even call `F_FULLFSYNC`
+     correctly, does write-then-read work at all) — a correctness
+     check, not a durability proof.
+
+  **Addendum: a Platform Abstraction Layer (PAL) for exactly these
+  primitives.** The storage engine should never call raw OS durability
+  primitives directly — it calls a small PAL (`pal_fsync`, and its
+  siblings `pal_fsync_dir` and `pal_atomic_rename`, since Data storage
+  model already named directory-durability and atomic rename as the
+  other platform-variance points, not just `fsync` itself). Per
+  platform: iOS/macOS calls `fsync()` then `fcntl(F_FULLFSYNC)`; Linux
+  calls `fsync()`; Windows likely wants `FlushFileBuffers()` as the
+  durability primitive (generally understood to flush hardware cache,
+  unlike bare `fsync` on macOS — but that claim needs the same
+  empirical verification via the tool above before being trusted, not
+  assumed from documentation), and directory-durability specifically
+  is murkier and more platform-idiosyncratic on Windows historically —
+  SQLite's own source carries extensive, well-documented
+  Windows-specific workarounds for exactly this, real evidence this is
+  a nontrivial concern, not a throwaway line. (Whether Windows is
+  actually a committed target here, versus implied-but-unprioritized
+  under "laptop," is itself a small open scoping question.) This whole
+  pattern is exactly SQLite's VFS abstraction — a decades-proven
+  precedent for a portable engine needing pluggable, per-platform
+  durability primitives, including its own macOS `F_FULLFSYNC` and
+  Windows special-casing. Good validation this is sound practice, not
+  novel risk.
+
+  **Resolved: panic-everywhere.** "Treat a failed fsync/flush as fatal"
+  is a universal caller-side policy, not scoped to Linux — the PAL
+  itself stays a thin, honest `Result`-returning reporter per platform;
+  the storage engine panics on any durability-primitive failure on any
+  platform, since there's no equally confident evidence macOS/Windows
+  are immune to an analogous silently-lying-retry failure, and the
+  cost asymmetry (crash-and-restart vs. silent data loss) favors it.
+
+  This also sharpens the two verification problems above rather than
+  just adding a third: the PAL's trait boundary is exactly the
+  fault-injection point for problem 1's deterministic simulation (mock
+  the PAL trait itself — inject torn/dropped/reordered writes there —
+  rather than needing to intercept real OS syscalls), and problem 2's
+  verification tool should call the *same* PAL implementation the
+  production storage engine calls, not reimplement its own
+  fsync-calling logic, or it risks validating a path production code
+  doesn't actually use. Scope discipline: this PAL is specifically for
+  the durability primitives already named in Data storage model — the
+  separate open question about sync-vs-async and mobile FFI threading
+  (Library layering) is a distinct, already-tracked concern, not
+  something to fold in here.
+
+  One sharpening point worth keeping in view: **groups with multiple
+  voting members get partial, free protection against a single lying
+  disk via quorum** — a write isn't lost unless enough
+  independently-lying voting members drop the *same* entry
+  simultaneously, a much rarer,
+  less-correlated failure than one disk lying. A raft-of-one group
+  (exactly the mobile/edge shape this vision leans on hardest) has
+  none of that redundancy — it's fully exposed to its own local
+  storage's honesty, with the least real-world track record of any
+  target here. The case that needs this tool most is the case least
+  likely to get it validated by anyone else first.
+- d989 - **Idempotency/dedup on publish.** RAFT leader failover can cause
+  publisher retries; needs a defined dedup key and window, not just
+  "UUID happens to repeat."
+- d97d - ~~Observability without Grafana.~~ **Resolved in direction: see
+  Observability.** Metrics are events, per RAFT group, with the admin
+  UI as an ordinary admin-scoped `client-sdk` consumer — no new core
+  mechanism needed for tracing, event history, or health dashboards.
+  One real gap carried forward, not resolved: self-hosted,
+  consensus-gated metrics are structurally blind at exactly the moment
+  a group loses quorum outright, which is when an operator needs
+  visibility most. Needs an out-of-band, non-quorum-gated per-node
+  liveness signal as a separate mechanism from the event-sourced
+  metrics path.
