@@ -153,7 +153,7 @@ persistence, periodic RDB snapshot, `appendfsync always/everysec/no`)
 are both existing, widely-used examples of exactly this tradeoff
 already made in production systems this vision otherwise replaces.
 
-This decomposes into at least two largely independent axes, not one:
+This decomposes into at least three largely independent axes, not one:
 
 1. **Does a write need `fsync`'d durability before being considered
    committed, or is in-memory (or OS-page-cache-only) sufficient?**
@@ -178,6 +178,19 @@ This decomposes into at least two largely independent axes, not one:
    accepting the rare chance a value gets superseded or rolled back if
    that specific write later fails to actually reach quorum (leader
    failover, partition).
+3. **When does the core forward a write to *other* subscribers
+   (projectors, replicators, WebSocket clients) — optimistically
+   before consensus, after quorum but before `fsync`'d durability, or
+   only once fully durable?** This is distinct from axis 2, which is
+   about the leader's own local read path; this axis is about when
+   everyone else watching the topic gets told at all. Forwarding
+   before consensus gets a subscriber the lowest possible latency but
+   means a write that later fails to actually reach quorum was already
+   delivered and acted on downstream; waiting for full durability
+   before forwarding is the safe default for anything that can't
+   tolerate ever notifying a subscriber about a write that gets undone.
+   Same per-topic granularity as the other two axes, not a global
+   setting.
 
 These are orthogonal, so the interesting middle points matter as much
 as the two extremes — quorum-acknowledged but not `fsync`'d (durable
@@ -238,6 +251,11 @@ check.
   visibility story for the rare case a locally-visible write fails to
   actually reach quorum — what does a reader observe when that
   happens? Not addressed here.
+- The same rollback/visibility question extends to axis 3, one layer
+  further out: a subscriber that received an optimistic,
+  before-consensus notification for a write that later fails to reach
+  quorum needs a defined story too — not just the local-reader case
+  above. Not addressed here either.
 
 ### In-process projectors: native or WASM, inside or outside consensus
 
@@ -1070,6 +1088,31 @@ querying a type's collection by field, which folds into the
 already-open storage-engine question (`fab8`) rather than being a new
 concern on its own.
 
+### Carrying causal-tracing metadata over the wire
+
+The causal-tracing parent map (Causal tracing) and other per-event
+metadata (identity, type) need a concrete wire encoding, not just a
+conceptual model. **Chosen approach: carry this as headers — HTTP
+headers, and the equivalent framing on a WebSocket subscribe
+connection — not as a JSON envelope wrapping the payload.** A
+header-per-field scheme (e.g. one header per parent-map entry) keeps
+the request/response body as the caller's raw payload bytes, with
+nothing to unwrap on the way in or re-wrap on the way out — the same
+header names apply whether the transport is a REST call or a
+WebSocket frame.
+
+**One concrete pitfall to guard against from day one: header values
+must be percent-encoded whenever they carry arbitrary text.** Any
+free-text field allowed to travel as a header (an event's
+human-readable description, say) can contain non-ASCII characters —
+emoji, accented characters, non-Latin scripts — and raw UTF-8 bytes in
+an HTTP header are either rejected outright or silently mangled by
+common HTTP client libraries. Every producer of these headers needs to
+percent-encode such values before sending, and every consumer needs to
+decode them on receipt; this needs to be a shared encode/decode helper
+used on both sides of the wire (`client-sdk` and `api`), not left to
+each caller to remember individually.
+
 ## Client model
 
 Two ways to consume projected state, and both should stay supported:
@@ -1080,6 +1123,63 @@ Two ways to consume projected state, and both should stay supported:
   subscribe over WebSocket and run the same kind of projector logic
   locally to stay continuously up to date — the same subscription
   mechanism external projectors use, just consumed client-side.
+
+## Event handlers: ack, nack, and atomic follow-on events
+
+Subscribers don't just read the event stream — many of them need to
+react to a delivered event by publishing more events, and that
+reaction needs to be atomic with acknowledging the event that
+triggered it, not a separate follow-up call that could succeed or fail
+independently.
+
+**Both ack and nack may carry follow-on events, appended atomically
+with the acknowledgment itself.** When a subscriber processes an event
+and acks it, it can attach zero or more events to publish as part of
+that same ack — committed together, not as an ack followed by a
+separate publish call. The same holds for nack: a handler that can't
+process an event as-is can still atomically emit compensating or
+diagnostic events alongside the nack (a rejection event, a
+retry-scheduling event), rather than choosing between "nack silently"
+and "nack, then hope a follow-up publish also lands."
+
+This is what lets an event handler be written as a pure function —
+`event -> (ack | nack, [follow-on events])` — with no external
+transaction coordination needed to keep "I handled this" and "here's
+what handling it produced" consistent. Two consequences fall out:
+
+- **State machines become ordinary handlers.** A subscriber needs no
+  bespoke sequencing logic to move a state machine forward; each step
+  is just "on this event, ack it and emit the event(s) representing
+  the next state," using the same atomic ack-plus-emit primitive
+  throughout.
+- **Fork/join composition needs no separate mechanism.** A handler can
+  react to one event by emitting a "join" event representing work
+  that's now pending, and — separately, potentially much later — a
+  different event's handler can emit a "finished" event for that same
+  join. The join is satisfied once both exist, linked by nothing more
+  than ordinary events and the causal-tracing parent map (Causal
+  tracing). No dedicated saga/process-manager primitive is needed in
+  the core; this composes entirely out of atomic ack-plus-emit plus
+  existing lineage tracking.
+
+This is a property of the subscribe/ack contract itself (API surface),
+not of projections specifically — it applies equally to an external
+projector, a replicator (Consistency and replication), or a plain
+client running Client model's push-consumer pattern. It also doesn't
+reopen the no-in-core-business-logic non-goal: the core's job is only
+to make ack/nack-plus-emit atomic, not to decide what any handler
+emits.
+
+**Open, not yet resolved:** if a nack triggers redelivery (the
+subscriber sees the same event again later), and the handler emitted
+follow-on events atomically with that earlier nack, does the retry
+risk re-emitting those same follow-on events? A handler that emits on
+both ack and nack needs some idempotency discipline on the follow-on
+side too — likely the same event-identity/dedup mechanism the core
+already uses for ordinary publishes (Deterministic ordering: UUID as
+opaque identity, decoupled from order), letting a retried handler
+safely re-emit an event under the same UUID it used on the first,
+failed attempt — but this hasn't been worked through in detail.
 
 ## Authentication and authorization
 

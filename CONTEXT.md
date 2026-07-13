@@ -81,6 +81,16 @@ its source even though it shares the same identity. This is what
 actually changes on replication, not identity.
 _Avoid_: "identity" (as a synonym — see Event identity)
 
+**Ack / Nack**:
+The two outcomes a subscriber reports for a delivered event — ack
+means "handled," nack means "not handled, redeliver it." Either
+outcome may carry follow-on events, committed atomically with the
+ack/nack itself, never as a separate call.
+
+**Follow-on event**:
+An event a subscriber's handler emits while reacting to a delivered
+event, committed atomically together with that event's ack or nack.
+
 **`replica-origin`**:
 The reserved causal-tracing parent-map key a replica uses to record
 its source **position** (`{group, index}`), not a different event's
