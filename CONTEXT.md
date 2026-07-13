@@ -91,6 +91,15 @@ ack/nack itself, never as a separate call.
 An event a subscriber's handler emits while reacting to a delivered
 event, committed atomically together with that event's ack or nack.
 
+**BFF plugin**:
+An opt-in, in-process (native or WASM) plugin running ad-hoc,
+read-only (`SELECT`-only) queries directly against the projection
+store, including joins across projection types — the read-side
+counterpart to an in-process projector. Not exposed to ordinary
+remote clients; deployed by, and trusted by, the operator running the
+instance. Never produces a persisted projection other consumers rely
+on — its results are request-scoped, not a new projection type.
+
 **`replica-origin`**:
 The reserved causal-tracing parent-map key a replica uses to record
 its source **position** (`{group, index}`), not a different event's

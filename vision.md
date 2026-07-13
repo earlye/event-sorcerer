@@ -1086,7 +1086,100 @@ projector authors, not an incidental nicety.
 Collection filtering also means the storage engine needs to support
 querying a type's collection by field, which folds into the
 already-open storage-engine question (`fab8`) rather than being a new
-concern on its own.
+concern on its own. (A narrow, trust-scoped exception to the no-joins
+default exists — see In-process BFF plugins, below.)
+
+### In-process BFF plugins: ad-hoc read composition, opt-in and trust-scoped
+
+The non-goal above (`3a49`) is about the network-facing API's *default*
+contract — no ad-hoc joins for arbitrary remote clients, because that
+would turn the service into a general query engine and reopen the
+redaction-ordering guarantees (Authentication and authorization) for
+results that don't correspond to any single authz-scoped projection
+type. That default holds unchanged. But it's specifically a constraint
+on the client-facing wire protocol, not a claim that the projection
+store itself is incapable of more — if the projection store is a real
+relational engine (SQLite, per Data storage model), the ability to
+join across projection types already exists underneath, simply unused
+by the default API.
+
+**Opt-in exception: a trusted, in-process "BFF plugin" may run
+ad-hoc, read-only (`SELECT`-only) queries directly against the
+projection store, joining across projection types.** This reuses the
+exact execution model already established for In-process projectors,
+above — native or WASM, running in-process, chosen by the same
+trust/deployment-flexibility question (do you trust the plugin's
+author, do you need to hot-load it without a rebuild) — just applied
+to reads instead of writes. Like in-process projectors, this is opt-in
+and doesn't change the default: an ordinary remote client still only
+ever sees the narrow `GET`/field-selection surface described above;
+the BFF plugin is something an operator deploys alongside the service,
+in the same trust domain, to serve its own admin UI or internal
+tooling.
+
+**The motivation isn't only ergonomic — it's also a latency
+optimization, for the same use cases In-process projectors and
+Durability tiers already motivate.** A multiplayer game backend
+wanting one joined read across several projection types (say, a
+player's position, inventory, and match state — plausibly three
+separate projection types with different durability/TTL tiers) would
+otherwise need the client to fan out multiple `GET`s and join
+client-side, paying the same network-hop cost In-process projectors
+exists to avoid on the write side. A BFF plugin gives that same
+in-process, zero-network-hop benefit on the read side, for the
+minority of read shapes that specifically need it — without requiring
+every projection type it touches to be pre-joined by a projector into
+one denormalized entity just to serve one latency-sensitive read.
+
+**Why `SELECT`-only, and why this doesn't reopen `3a49`/`c745` for the
+general case:**
+
+- **Front-end-driven, not general-purpose.** A BFF plugin exists to
+  compose one specific presentation shape for one specific consumer —
+  the same sense the acronym implies (Backend-*For*-Frontend). That's
+  a narrower justification than trust alone: "trusted" answers *is
+  this safe to run*, but front-end-driven answers *why doesn't this
+  reopen `3a49` in principle, not merely in practice* — a BFF plugin
+  is never a general cross-domain query surface available to whichever
+  caller wants one; it's scoped to the one presentation need it was
+  written for, structurally bounded in the same way a projection type
+  is bounded to whatever one projector chose to denormalize, just
+  composed at read-time instead of write-time.
+- **Read-only.** A BFF plugin composes an ad-hoc, one-off response for
+  whoever called it — it never produces a new persisted projection
+  other consumers rely on. The "a projection must be a fully
+  self-contained, denormalized entity" discipline (`3a49`, above)
+  still applies to anything that becomes a *projection type* other
+  clients read; a BFF plugin's joined result isn't one of those — it's
+  ephemeral, request-scoped composition, closer to a stored procedure
+  than to a new read API.
+- **Trust-scoped, not client-facing.** Like native in-process
+  projectors, a BFF plugin is code the operator wrote or explicitly
+  deployed, running in the same process/trust boundary as the
+  projection store — not a capability exposed to arbitrary remote
+  callers. It doesn't automatically inherit the field-level
+  JWT-claims redaction pipeline (Authentication and authorization) the
+  standard `GET` path uses, since that pipeline is built around one
+  self-contained entity from one authz-scoped projection type, not an
+  arbitrary join; a BFF plugin is responsible for whatever authz story
+  its own endpoint needs, the same way a native in-process projector
+  is trusted not to corrupt state rather than being sandboxed against
+  it.
+
+**Open, not yet resolved:**
+
+- What does a BFF plugin's own API surface/route look like, and how
+  does an operator deploy/register one — the same "no runtime deploy
+  API for native code, WASM needs its own authz gate" split as
+  In-process projectors, or something new specific to reads?
+- Does this hold up once the projection store's engine question
+  (`fab8`) is actually decided — SQLite's real joins motivate this
+  section; a non-relational engine (`redb`, Turso) would make "ad-hoc
+  joins" either unavailable or require its own secondary-index/query
+  layer built specifically for this, not free the way it is on SQLite.
+- Whether a BFF plugin needs its own crash-isolation/observability
+  story, the same open concern already named for in-process projectors
+  generally.
 
 ### Carrying causal-tracing metadata over the wire
 
@@ -1414,7 +1507,10 @@ replication automatically tenant-safe").
 
 - 3a49 - Arbitrary ad-hoc querying (SQL-like joins/filters across
   projections) — projections are expected to be purpose-shaped by
-  their projector, not queried generically.
+  their projector, not queried generically. **Refined, not reversed:**
+  see In-process BFF plugins — a narrow, opt-in, read-only exception
+  for trusted in-process code, not a general reopening of this
+  non-goal for remote clients.
 - ce14 - Unbounded/eternal event retention — explicitly windowed.
 - 7610 - Running projection business logic inside the service itself.
   **Under live tension**, not settled: see In-process projectors,
