@@ -1,0 +1,12 @@
+# Single-member ("raft-of-one") dev config — no peers, bootstraps immediately. Exercises the
+# degenerate case vision.md's Data storage model section describes: a single-voter group with
+# no heartbeats/elections, useful standalone as a dev tool, mobile backend, or remote-clinic
+# local backend.
+procs:
+  node:
+    shell: >-
+      cargo run --manifest-path ../Cargo.toml -p api --
+      --instance 019f5ee7-e086-7042-9404-484c9cb14449
+      --storage-root ./data/single
+      --http-addr 127.0.0.1:9001
+      --bootstrap-leader

@@ -1851,19 +1851,38 @@ replication automatically tenant-safe").
 - 6924 - **Projection TTL semantics.** Absolute expiry vs. sliding/refresh-on-
   read/write changes behavior a lot (e.g., "hot" entities never
   expiring vs. deterministic cleanup). Not yet decided.
-- fab8 - **RAFT library and storage engine.** Rust points toward something
+- fab8 - **RAFT library and storage engine.** ~~Rust points toward something
   like `openraft` for consensus and an embedded engine (e.g. `redb`,
   `rocksdb`) for the log and checkpoint store, but this hasn't been
   evaluated against the windowed-TTL-eviction access pattern
-  specifically. Sharpened by Data storage model: cross-compilation to
-  iOS/Android is a hard filter, not a preference, which weighs toward
-  a pure-Rust engine (e.g. `redb`) over a heavy C/C++ dependency (e.g.
-  `rocksdb`) — and whichever engine wins still needs event-sorcerer to
-  build its own secondary indexing above it for `c2ed`'s collection
-  queries, since ordered-KV engines don't provide that for free.
+  specifically.~~ **Resolved: `openraft` (pinned to the stable `0.9.x`
+  line, not the `0.10` alpha) for consensus, `turso_core` for storage —
+  for the RAFT log, the event stream, and projections alike, not a
+  split-engine outcome.** `openraft` is pure Rust, integrates via the
+  `RaftLogStorage`/`RaftStateMachine` traits (with its own compliance
+  test suite to validate a `turso_core`-backed implementation against),
+  and has first-class learner support (`add_learner()`) matching
+  `CONTEXT.md`'s Learner concept directly. One accepted, deferred risk:
+  `openraft`, like `raft-rs`, is a single-group library with no built-in
+  cross-group multiplexing — N groups in one process means N independent
+  sets of background tasks, with none of TiKV's "3 goroutines regardless
+  of range count" efficiency for free (TiKV built that themselves, on top
+  of a single-group library). Immaterial at the "several groups per
+  instance" scale `rafts=` describes; would only bite at a multitenant,
+  thousands-of-groups-per-node scale this project isn't at. Not a
+  blocker — RAFT is well-understood enough to swap or extend `openraft`
+  later if that scale is ever reached. Sharpened by Data storage model:
+  cross-compilation to iOS/Android is a hard filter, not a preference,
+  which weighs toward a pure-Rust engine (e.g. `redb`) over a heavy C/C++
+  dependency (e.g. `rocksdb`) — and whichever engine wins still needs
+  event-sorcerer to build its own secondary indexing above it for
+  `c2ed`'s collection queries, since ordered-KV engines don't provide
+  that for free.
 
-  **SQLite (or Turso, formerly Limbo) as a serious candidate, at least
-  for the projection store.** Not a novel pairing — `rqlite` and `dqlite` are
+  **SQLite (or Turso, formerly Limbo) as a serious candidate — and the
+  one actually chosen, for all three of the log, event stream, and
+  projection store, not just the projection store as first floated
+  here.** Not a novel pairing — `rqlite` and `dqlite` are
   both real, shipping systems that replicate SQLite through a Raft log
   (`dqlite` specifically underlies Canonical's LXD/MicroK8s clustering
   in production), so "Raft + SQLite" is proven, not speculative.
@@ -1878,45 +1897,50 @@ replication automatically tenant-safe").
   into a literal indexed `DELETE FROM events WHERE type = ? AND
   published_at < ?` instead of hand-built sweep logic.
 
-  Two things keep this from being a clean "yes": (1) **"very
-  performant" needs an actual number before this is decidable.** SQLite
-  is single-writer-per-file even in WAL mode — not obviously a problem
-  since RAFT already serializes writes through one leader per group
-  (one SQLite file per group matches `8245` cleanly), but raw
-  per-transaction overhead will likely lose to a purpose-built
-  append-only log for high-volume sequential event ingestion at the
-  high end, even with RAFT-style batched commits. Without a concrete
-  target (events/sec/topic, p99 publish latency), this can't be
-  resolved by intuition on either side — it needs prototyping both
-  against a real number. (2) This pulls in different directions for
-  the event log versus the projection store — SQLite's fit is much
-  stronger for the latter (query/filter-shaped, TTL-swept reads) than
-  the former (pure sequential append), which reverses the "one engine
-  for both" recommendation in Data storage model; that reversal is
-  flagged there rather than made silently. **Turso** (`tursodatabase/
-  turso` on GitHub; published as the `turso`/`turso_core` crates —
-  the project was originally called Limbo, and the `limbo`/
-  `limbo_core` crate names are dead, last published June 2025; `turso`/
-  `turso_core` are the actively maintained successors, last published
-  the day before this was written) is attractive for the same
-  pure-Rust mobile-cross-compilation reason already favoring `redb`
-  over `rocksdb`, and is better-credentialed than "new and unproven"
-  suggests: pure Rust, async I/O with `io_uring` on Linux, claims
-  SQLite file-format/C-API/SQL-dialect compatibility, tested via both
-  deterministic simulation and Antithesis fuzzing, 22.7k GitHub stars,
-  MIT licensed (no compatibility concern there), and real (if
-  caveated) production users. Its own README still
-  self-labels **BETA** with an explicit caution against mission-critical
-  use without independent backups — that's the project's own
-  assessment, not just outside caution, and should stand. Its stated
-  platform support (Linux/macOS/Windows/browser-WASM, with Go/JS/Java/
-  .NET/Python/Rust bindings) doesn't explicitly confirm native
-  iOS/Android compiled-library targets, which matters directly for
-  this vision's mobile-embedding requirement — needs verifying
-  directly, not assumed from "pure Rust" alone. Worth tracking and
-  re-evaluating empirically as it matures past BETA, not betting the
-  core durability layer on for a v1 given how much of this vision
-  leans on validated durability elsewhere (`ddab`).
+  Two things kept this from being a clean "yes" when first raised here,
+  both accepted as known, deferred risk rather than blockers on the
+  decision actually made: (1) **"very performant" needs an actual number
+  before this is fully decidable.** SQLite is single-writer-per-file even
+  in WAL mode — not obviously a problem since RAFT already serializes
+  writes through one leader per group (one file per group matches `8245`
+  cleanly), but raw per-transaction overhead may lose to a purpose-built
+  append-only log for high-volume sequential event ingestion at the high
+  end, even with RAFT-style batched commits. Still needs prototyping
+  against a real target (events/sec/topic, p99 publish latency) — chosen
+  ahead of that number existing, on the reasoning that RAFT/storage
+  choices are swappable later if it doesn't hold up, and getting a real
+  3-member group running matters more right now than derisking
+  performance in the abstract. (2) The event log versus projection store
+  pull-in-different-directions concern (SQLite's fit being stronger for
+  query/filter-shaped, TTL-swept projection reads than pure sequential
+  event-log append) is explicitly **not** taken — one engine for both,
+  overriding the "may need different engines" instinct floated here,
+  is the actual decision. **Turso** (`tursodatabase/turso` on GitHub;
+  published as the `turso`/`turso_core` crates — the project was
+  originally called Limbo, and the `limbo`/`limbo_core` crate names are
+  dead, last published June 2025; `turso`/`turso_core` are the actively
+  maintained successors, last published the day before this was written)
+  is attractive for the same pure-Rust mobile-cross-compilation reason
+  already favoring `redb` over `rocksdb`, and is better-credentialed
+  than "new and unproven" suggests: pure Rust, async I/O with `io_uring`
+  on Linux, claims SQLite file-format/C-API/SQL-dialect compatibility,
+  tested via both deterministic simulation and Antithesis fuzzing, 22.7k
+  GitHub stars, MIT licensed (no compatibility concern there), and real
+  (if caveated) production users. Its own README still self-labels
+  **BETA** with an explicit caution against mission-critical use without
+  independent backups — that's the project's own assessment, not just
+  outside caution, and it still stands; adopted anyway for this project's
+  current pre-product stage, not a judgment that the BETA caution no
+  longer applies. Its stated platform support (Linux/macOS/Windows/
+  browser-WASM, with Go/JS/Java/.NET/Python/Rust bindings) doesn't
+  explicitly confirm native iOS/Android compiled-library targets, which
+  matters directly for this vision's mobile-embedding requirement — still
+  needs verifying directly, not assumed from "pure Rust" alone, and
+  remains open. **Concretely: this project depends on
+  `github.com/earlye-forks/turso`'s `turso_core` crate** — a preemptive
+  fork of upstream (no divergent patches yet; forked ahead of need rather
+  than in response to a current gap) — as the persistent store for the
+  RAFT log, the event stream, and projections, all three.
 - 18a8 - **RAFT log-compaction and TTL eviction: same mechanism, different
   triggers?** See Data storage model. RAFT already needs
   checkpoint-based log compaction; TTL eviction produces a similarly

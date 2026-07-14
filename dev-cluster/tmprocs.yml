@@ -1,0 +1,30 @@
+# 3-member dev RAFT cluster. Node IDs are fixed, pre-generated UUIDv7s (not auto-generated on
+# first run) so this file can reference each peer's identity without a chicken-and-egg problem.
+# Node A is the bootstrap leader — it drives cluster formation once B and C are reachable, so
+# `just run` needs no manual bootstrap step.
+#
+# tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
+# is why this lives in its own subdirectory rather than the repo root alongside dev-single/.
+procs:
+  node-a:
+    shell: >-
+      cargo run --manifest-path ../Cargo.toml -p api --
+      --instance 019f5ee7-e086-7042-9404-484c9cb14449
+      --storage-root ./data/a
+      --http-addr 127.0.0.1:9001
+      --rafts 019f5ee7-e086-7042-9404-485e6a474a0d@127.0.0.1:9002,019f5ee7-e086-7042-9404-4869b828670a@127.0.0.1:9003
+      --bootstrap-leader
+  node-b:
+    shell: >-
+      cargo run --manifest-path ../Cargo.toml -p api --
+      --instance 019f5ee7-e086-7042-9404-485e6a474a0d
+      --storage-root ./data/b
+      --http-addr 127.0.0.1:9002
+      --rafts 019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1:9001,019f5ee7-e086-7042-9404-4869b828670a@127.0.0.1:9003
+  node-c:
+    shell: >-
+      cargo run --manifest-path ../Cargo.toml -p api --
+      --instance 019f5ee7-e086-7042-9404-4869b828670a
+      --storage-root ./data/c
+      --http-addr 127.0.0.1:9003
+      --rafts 019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1:9001,019f5ee7-e086-7042-9404-485e6a474a0d@127.0.0.1:9002
