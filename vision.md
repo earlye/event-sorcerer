@@ -1098,10 +1098,10 @@ redaction-ordering guarantees (Authentication and authorization) for
 results that don't correspond to any single authz-scoped projection
 type. That default holds unchanged. But it's specifically a constraint
 on the client-facing wire protocol, not a claim that the projection
-store itself is incapable of more — if the projection store is a real
-relational engine (SQLite, per Data storage model), the ability to
-join across projection types already exists underneath, simply unused
-by the default API.
+store itself is incapable of more — the projection store *is* a real
+relational engine (`turso_core`, per Data storage model and `fab8`),
+so the ability to join across projection types already exists
+underneath, simply unused by the default API.
 
 **Opt-in exception: a trusted, in-process "BFF plugin" may run
 ad-hoc, read-only (`SELECT`-only) queries directly against the
@@ -1172,11 +1172,12 @@ general case:**
   does an operator deploy/register one — the same "no runtime deploy
   API for native code, WASM needs its own authz gate" split as
   In-process projectors, or something new specific to reads?
-- Does this hold up once the projection store's engine question
-  (`fab8`) is actually decided — SQLite's real joins motivate this
-  section; a non-relational engine (`redb`, Turso) would make "ad-hoc
-  joins" either unavailable or require its own secondary-index/query
-  layer built specifically for this, not free the way it is on SQLite.
+- ~~Does this hold up once the projection store's engine question
+  (`fab8`) is actually decided?~~ **Resolved, and it holds:** `fab8`
+  landed on `turso_core` (a SQLite-compatible, genuinely relational
+  engine, not an ordered-KV store like `redb`) for the log, event
+  stream, and projections alike — so the real joins this section
+  depends on aren't hypothetical, they're the engine actually in use.
 - Whether a BFF plugin needs its own crash-isolation/observability
   story, the same open concern already named for in-process projectors
   generally.
