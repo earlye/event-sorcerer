@@ -170,7 +170,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
- "embedded-sdk",
+ "event-sorcerer-sdk",
  "openraft",
  "reqwest",
  "serde",
@@ -674,24 +674,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
-name = "embedded-sdk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "openraft",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "turso_core",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "encoding_rs"
 version = "0.8.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -714,6 +696,24 @@ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "event-sorcerer-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "openraft",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "turso_core",
+ "url",
+ "uuid",
 ]
 
 [[package]]

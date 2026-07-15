@@ -3,7 +3,7 @@ use std::sync::Arc;
 use api::cli::Cli;
 use api::routes;
 use clap::Parser;
-use embedded_sdk::EventSorcererNode;
+use event_sorcerer_sdk::EventSorcererNode;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
     args.validate()?;
 
     // This instance's own advertised RAFT peer-RPC URL — the bind address plus wherever
-    // `routes::router` below actually mounts `embedded_sdk::raft_router` (see
+    // `routes::router` below actually mounts `event_sorcerer_sdk::raft_router` (see
     // `routes::DEFAULT_RAFT_PREFIX`), since that's what peers will dial directly.
     let self_base_url = url::Url::parse(&format!(
         "http://{}{}",

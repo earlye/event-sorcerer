@@ -345,7 +345,7 @@ guarantees:
 Only options 1 and 2 need new core mechanism — a way for a leader (or
 every replica, for option 1) to invoke a projector and have the result
 participate in replication. **Option 3 needs nothing new**: it's just
-an application using the callback API `embedded-sdk` already needs for
+an application using the callback API `event-sorcerer-sdk` already needs for
 local/mobile consumers (Library layering) — which is exactly why the
 mobile "native-code-via-SDK" story from an earlier draft of this
 section was already, unknowingly, describing option 3 with native
@@ -828,12 +828,12 @@ not just the file — a classic, easy-to-miss correctness gap). A red
 flag for any engine choice that gets these wrong; not something to
 build from scratch if avoidable.
 
-## Library layering: embedded-sdk, api, client-sdk
+## Library layering: event-sorcerer-sdk, api, client-sdk
 
 "Library, not server" implies a specific crate boundary, not just a
 deployment nuance:
 
-1. **`embedded-sdk`** — the actual engine: RAFT, storage,
+1. **`event-sorcerer-sdk`** — the actual engine: RAFT, storage,
    windowing/TTL, ordering, causal tracing, and the
    publish/subscribe/PUT/GET operations, exposed as a direct in-process
    Rust API — function calls, plus callbacks for anything push-shaped
@@ -843,13 +843,13 @@ deployment nuance:
    host app links directly — no local HTTP server, no looping back
    over loopback just to talk to yourself in-process, which is both
    wasteful and friction-prone on iOS specifically.
-2. **`api`** — a thin HTTP/WS shell around `embedded-sdk`, translating
+2. **`api`** — a thin HTTP/WS shell around `event-sorcerer-sdk`, translating
    the wire protocol (`POST /events/v1/{group}`, `GET`/WS
    `/events/v1/{group}/subscribe`, `PUT /projections/v1/...`, `GET
    /projections/v1/...`) into direct calls against it. This is "the
    event-sorcerer binary" as described
    everywhere else in this doc — for k8s/docker-compose/laptop-as-
-   daemon deployments, `api` links `embedded-sdk` into *one*
+   daemon deployments, `api` links `event-sorcerer-sdk` into *one*
    binary/process. Nothing here reintroduces a sidecar or a separate
    RAFT-holding process behind a gateway — "layer" means crate/build
    boundary, not a separate deployable, worth being explicit about
@@ -871,7 +871,7 @@ and well-designed — the same eat-your-own-dog-food property `2054`'s
 policy-docs-as-events idea had.
 
 **A real secondary benefit: this makes deterministic simulation
-testing of the core tractable.** Separating `embedded-sdk` from `api`
+testing of the core tractable.** Separating `event-sorcerer-sdk` from `api`
 means the RAFT/storage/TTL logic can be exercised via mocked clock,
 disk, and network transport against plain function calls, replaying
 randomized fault scenarios without real sockets or disk I/O in the
@@ -888,15 +888,15 @@ nicety.
   only) is a different trust boundary and traffic pattern than
   `api`'s client-facing HTTP/WS surface — most
   RAFT libraries (`openraft` included) define their own network trait
-  and transport. Expected to be an internal detail of `embedded-sdk`
+  and transport. Expected to be an internal detail of `event-sorcerer-sdk`
   (or a sibling crate it depends on), never exposed through `api`'s
   port/protocol — but that's a real fork worth deciding explicitly,
   not left implicit in "three layers."
-- **Sync or async at the `embedded-sdk` boundary?** `api` almost
+- **Sync or async at the `event-sorcerer-sdk` boundary?** `api` almost
   certainly wants async (Tokio) for server-side concurrency at scale;
-  a mobile host embedding `embedded-sdk` directly may not want a full
+  a mobile host embedding `event-sorcerer-sdk` directly may not want a full
   async runtime running inside a battery/resource-constrained process.
-  Whether `embedded-sdk` exposes a sync API (`api` doing its own async
+  Whether `event-sorcerer-sdk` exposes a sync API (`api` doing its own async
   wrapping) or an async one (pushing runtime weight into every
   embedding context, mobile included) is a real fork, not a footnote.
 - **Mobile FFI/callback threading model.** "Direct calls plus
@@ -993,10 +993,10 @@ be perfectly fine, just disconnected) — connectivity-from-the-viewer's-
 vantage-point and a peer's own internal health are two separate
 signals, both useful, neither a substitute for the other.
 
-**`embedded-sdk` emits, any `client-sdk` consumer (including the
+**`event-sorcerer-sdk` emits, any `client-sdk` consumer (including the
 admin UI) displays.** This is exactly the Library layering split
 already established — metrics generation belongs where the raft/
-storage state actually lives (`embedded-sdk`), and the admin UI is
+storage state actually lives (`event-sorcerer-sdk`), and the admin UI is
 just an ordinary, admin-scoped consumer of the public surface, the
 same way the replicator is just an ordinary consumer of it. No
 backdoor into the core needed. Admin-only visibility into group
@@ -1561,7 +1561,7 @@ replication automatically tenant-safe").
   and `remote=` (naming still open on the exact spelling — matching
   the bare `key=value` style of `rafts=`/`remote=` rather than a
   `--flag` would be more consistent, unless the verb-like form is
-  deliberate). For `embedded-sdk`, the equivalent as a direct config
+  deliberate). For `event-sorcerer-sdk`, the equivalent as a direct config
   parameter rather than a CLI string, since the SDK isn't CLI-invoked
   at all (Library layering).
 
@@ -1979,7 +1979,7 @@ replication automatically tenant-safe").
 
   1. **Is our own code robust to a lying disk?** Fully answerable in
      ordinary per-commit CI, deterministically, no real hardware
-     needed — the `embedded-sdk`/`api` split already enables this
+     needed — the `event-sorcerer-sdk`/`api` split already enables this
      (Library layering). A deterministic simulation harness (mocked
      disk) injects torn writes, writes silently dropped after
      acknowledgment, and reordered writes — documented real failure

@@ -70,7 +70,7 @@ impl FromStr for PeerSpec {
         let base_url = url::Url::parse(base_url).map_err(|e| {
             anyhow::anyhow!("expected `id@raft-base-url` (a full URL), got `{s}`: {e}")
         })?;
-        let node = embedded_sdk::types::Node::new(base_url)
+        let node = event_sorcerer_sdk::types::Node::new(base_url)
             .map_err(|e| anyhow::anyhow!("invalid `--rafts` entry `{s}`: {e}"))?;
         Ok(Self {
             id: Uuid::parse_str(id)?,

@@ -1,5 +1,5 @@
 [package]
-name = "embedded-sdk"
+name = "event-sorcerer-sdk"
 version = "0.1.0"
 edition.workspace = true
 

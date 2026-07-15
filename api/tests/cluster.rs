@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use embedded_sdk::EventSorcererNode;
+use event_sorcerer_sdk::EventSorcererNode;
 use uuid::Uuid;
 
 struct TestNode {
@@ -35,7 +35,7 @@ impl TestNode {
 }
 
 /// `raft_prefix` is deliberately a per-call parameter, not a shared constant, so tests can prove
-/// `embedded_sdk::raft_router` isn't hardcoded to any one prefix — including differing across
+/// `event_sorcerer_sdk::raft_router` isn't hardcoded to any one prefix — including differing across
 /// peers in the same cluster (see the issue's Grill Log on non-homogeneous prefixes).
 async fn spawn_node(port: u16, storage_root: &Path, raft_prefix: &str) -> TestNode {
     let id = Uuid::now_v7();

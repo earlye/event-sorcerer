@@ -7,7 +7,7 @@ from a single laptop up to a multi-region enterprise fleet.
 ## Language
 
 **Instance**:
-An installation of event-sorcerer — a specific `embedded-sdk` layer bound to
+An installation of event-sorcerer — a specific `event-sorcerer-sdk` layer bound to
 a specific persistent storage location and a specific UUID identifier,
 executing somewhere, that joins zero, one, or many groups.
 _Avoid_: deployment, node (when what's meant is the whole installation, not

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use embedded_sdk::types::Node;
-use embedded_sdk::EventSorcererNode;
+use event_sorcerer_sdk::types::Node;
+use event_sorcerer_sdk::EventSorcererNode;
 
 /// Makes `just run` self-sufficient: waits for every peer to become reachable, then
 /// initializes the cluster with the full member set in one `initialize()` call — no manual

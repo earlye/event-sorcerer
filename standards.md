@@ -32,7 +32,7 @@ its changes from scratch.
 
 `turso`/`turso_core` (per `vision.md`'s `fab8` storage-engine
 discussion) is actually depended on now — see the RAFT log/state
-machine storage layer in `embedded-sdk/src/storage/` — pulled from
+machine storage layer in `event-sorcerer-sdk/src/storage/` — pulled from
 `github.com/earlye-forks/turso` (a fork of `tursodatabase/turso`), not
 the upstream repo directly. The fork exists so that if any of the
 BETA-stage caveats already flagged in `vision.md` (missing `synchronous`

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["embedded-sdk", "api"]
+members = ["event-sorcerer-sdk", "api"]
 
 [workspace.package]
 edition = "2021"
