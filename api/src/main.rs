@@ -22,20 +22,29 @@ async fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     args.validate()?;
 
+    // This instance's own advertised RAFT peer-RPC URL — the bind address plus wherever
+    // `routes::router` below actually mounts `embedded_sdk::raft_router` (see
+    // `routes::DEFAULT_RAFT_PREFIX`), since that's what peers will dial directly.
+    let self_base_url = url::Url::parse(&format!(
+        "http://{}{}",
+        args.http_addr,
+        routes::DEFAULT_RAFT_PREFIX
+    ))?;
+
     let node = Arc::new(
-        EventSorcererNode::new(args.instance, args.http_addr.clone(), &args.storage_root).await?,
+        EventSorcererNode::new(args.instance, self_base_url.clone(), &args.storage_root).await?,
     );
 
     if args.bootstrap_leader {
         api::spawn_bootstrap(
             node.clone(),
             args.instance,
-            args.http_addr.clone(),
+            self_base_url,
             args.rafts.clone(),
         );
     }
 
-    let app = routes::router(node);
+    let app = routes::router(node, routes::DEFAULT_RAFT_PREFIX);
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
     axum::serve(listener, app).await?;

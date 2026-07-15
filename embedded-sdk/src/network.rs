@@ -58,7 +58,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
         NetworkConnection {
             client: self.client.clone(),
             target,
-            addr: node.addr.clone(),
+            base_url: node.base_url().clone(),
         }
     }
 }
@@ -66,7 +66,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
 pub struct NetworkConnection {
     client: reqwest::Client,
     target: NodeId,
-    addr: String,
+    base_url: url::Url,
 }
 
 impl NetworkConnection {
@@ -80,7 +80,10 @@ impl NetworkConnection {
         Err: std::error::Error + DeserializeOwned,
         Resp: DeserializeOwned,
     {
-        let url = format!("http://{}/raft/{}", self.addr, uri);
+        // `base_url` already includes whatever prefix this peer's own operator mounted its RAFT
+        // routes at (e.g. `http://host:port/raft`) — not necessarily `/raft`, and not
+        // necessarily the same prefix as any other peer.
+        let url = format!("{}/{}", self.base_url.as_str().trim_end_matches('/'), uri);
 
         let resp = self
             .client
@@ -94,10 +97,10 @@ impl NetworkConnection {
                 // (`RPCError::Network` does not back off at all, per openraft's replication
                 // module — only `Unreachable` does), so both are classified the same way here.
                 if e.is_connect() || e.is_timeout() {
-                    tracing::debug!(peer = %self.addr, rpc = uri, error = %e, "peer unreachable");
+                    tracing::debug!(peer = %self.base_url, rpc = uri, error = %e, "peer unreachable");
                     RPCError::Unreachable(Unreachable::new(&e))
                 } else {
-                    tracing::warn!(peer = %self.addr, rpc = uri, error = %e, "RPC send failed");
+                    tracing::warn!(peer = %self.base_url, rpc = uri, error = %e, "RPC send failed");
                     RPCError::Network(NetworkError::new(&e))
                 }
             })?;
@@ -108,17 +111,17 @@ impl NetworkConnection {
                 .text()
                 .await
                 .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
-            tracing::warn!(peer = %self.addr, rpc = uri, %status, %body, "peer returned non-success status");
+            tracing::warn!(peer = %self.base_url, rpc = uri, %status, %body, "peer returned non-success status");
             return Err(RPCError::Network(NetworkError::new(
                 &std::io::Error::other(format!(
                     "peer {} returned HTTP {status} for {uri}: {body}",
-                    self.addr
+                    self.base_url
                 )),
             )));
         }
 
         let result: Result<Resp, RaftError<NodeId, Err>> = resp.json().await.map_err(|e| {
-            tracing::warn!(peer = %self.addr, rpc = uri, error = %e, "failed to decode peer response");
+            tracing::warn!(peer = %self.base_url, rpc = uri, error = %e, "failed to decode peer response");
             RPCError::Network(NetworkError::new(&e))
         })?;
 

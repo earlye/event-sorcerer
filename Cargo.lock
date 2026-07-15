@@ -179,6 +179,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -677,6 +678,7 @@ name = "embedded-sdk"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "openraft",
  "reqwest",
  "serde",
@@ -685,6 +687,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_core",
+ "url",
  "uuid",
 ]
 
@@ -3006,6 +3009,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]

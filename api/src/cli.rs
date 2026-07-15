@@ -21,7 +21,9 @@ pub struct Cli {
     #[arg(long)]
     pub http_addr: String,
 
-    /// Peer list as `id@addr`, comma-separated. Empty means single-member mode.
+    /// Peer list as `id@raft-base-url`, comma-separated. Empty means single-member mode.
+    /// `raft-base-url` is that peer's own full RAFT peer-RPC URL (whatever prefix that peer's
+    /// operator mounted it at — not necessarily the same prefix as this instance's own).
     #[arg(long, value_delimiter = ',')]
     pub rafts: Vec<PeerSpec>,
 
@@ -55,25 +57,24 @@ impl Cli {
 #[derive(Clone, Debug)]
 pub struct PeerSpec {
     pub id: Uuid,
-    pub addr: String,
+    pub base_url: url::Url,
 }
 
 impl FromStr for PeerSpec {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (id, addr) = s
+        let (id, base_url) = s
             .split_once('@')
-            .ok_or_else(|| anyhow::anyhow!("expected `id@addr`, got `{s}`"))?;
-        if addr.contains("://") {
-            anyhow::bail!("expected `id@host:port` with no scheme, got `{s}`");
-        }
-        if addr.is_empty() || !addr.contains(':') {
-            anyhow::bail!("expected `id@host:port`, got `{s}`");
-        }
+            .ok_or_else(|| anyhow::anyhow!("expected `id@raft-base-url`, got `{s}`"))?;
+        let base_url = url::Url::parse(base_url).map_err(|e| {
+            anyhow::anyhow!("expected `id@raft-base-url` (a full URL), got `{s}`: {e}")
+        })?;
+        let node = embedded_sdk::types::Node::new(base_url)
+            .map_err(|e| anyhow::anyhow!("invalid `--rafts` entry `{s}`: {e}"))?;
         Ok(Self {
             id: Uuid::parse_str(id)?,
-            addr: addr.to_string(),
+            base_url: node.into_base_url(),
         })
     }
 }
@@ -85,35 +86,55 @@ mod tests {
     use super::PeerSpec;
 
     #[test]
-    fn parses_valid_id_at_addr() {
+    fn parses_valid_id_at_url() {
         let spec =
-            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1:9001").unwrap();
+            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft")
+                .unwrap();
         assert_eq!(spec.id.to_string(), "019f5ee7-e086-7042-9404-484c9cb14449");
-        assert_eq!(spec.addr, "127.0.0.1:9001");
+        assert_eq!(spec.base_url.as_str(), "http://127.0.0.1:9001/raft");
     }
 
     #[test]
     fn rejects_missing_at_separator() {
         let err =
-            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449-127.0.0.1:9001").unwrap_err();
-        assert!(err.to_string().contains("id@addr"));
+            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449-http://127.0.0.1:9001/raft")
+                .unwrap_err();
+        assert!(err.to_string().contains("id@raft-base-url"));
     }
 
     #[test]
     fn rejects_invalid_uuid() {
-        assert!(PeerSpec::from_str("not-a-uuid@127.0.0.1:9001").is_err());
+        assert!(PeerSpec::from_str("not-a-uuid@http://127.0.0.1:9001/raft").is_err());
     }
 
     #[test]
-    fn rejects_addr_with_scheme() {
-        let err = PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001")
+    fn rejects_addr_without_scheme() {
+        let err =
+            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1:9001").unwrap_err();
+        assert!(err.to_string().contains("a full URL"));
+    }
+
+    #[test]
+    fn rejects_non_http_scheme() {
+        let err = PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@ftp://127.0.0.1:9001")
             .unwrap_err();
-        assert!(err.to_string().contains("scheme"));
+        assert!(err.to_string().contains("http(s)"));
     }
 
     #[test]
-    fn rejects_addr_without_port() {
-        let err = PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1").unwrap_err();
-        assert!(err.to_string().contains("host:port"));
+    fn rejects_url_with_query() {
+        let err = PeerSpec::from_str(
+            "019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft?x=1",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("query"));
+    }
+
+    #[test]
+    fn rejects_url_with_fragment() {
+        let err =
+            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft#x")
+                .unwrap_err();
+        assert!(err.to_string().contains("fragment"));
     }
 }

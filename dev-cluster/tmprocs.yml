@@ -12,7 +12,7 @@ procs:
       --instance 019f5ee7-e086-7042-9404-484c9cb14449
       --storage-root ./data/a
       --http-addr 127.0.0.1:9001
-      --rafts 019f5ee7-e086-7042-9404-485e6a474a0d@127.0.0.1:9002,019f5ee7-e086-7042-9404-4869b828670a@127.0.0.1:9003
+      --rafts 019f5ee7-e086-7042-9404-485e6a474a0d@http://127.0.0.1:9002/raft,019f5ee7-e086-7042-9404-4869b828670a@http://127.0.0.1:9003/raft
       --bootstrap-leader
   node-b:
     shell: >-
@@ -20,11 +20,11 @@ procs:
       --instance 019f5ee7-e086-7042-9404-485e6a474a0d
       --storage-root ./data/b
       --http-addr 127.0.0.1:9002
-      --rafts 019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1:9001,019f5ee7-e086-7042-9404-4869b828670a@127.0.0.1:9003
+      --rafts 019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft,019f5ee7-e086-7042-9404-4869b828670a@http://127.0.0.1:9003/raft
   node-c:
     shell: >-
       cargo run --manifest-path ../Cargo.toml -p api --
       --instance 019f5ee7-e086-7042-9404-4869b828670a
       --storage-root ./data/c
       --http-addr 127.0.0.1:9003
-      --rafts 019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1:9001,019f5ee7-e086-7042-9404-485e6a474a0d@127.0.0.1:9002
+      --rafts 019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft,019f5ee7-e086-7042-9404-485e6a474a0d@http://127.0.0.1:9002/raft

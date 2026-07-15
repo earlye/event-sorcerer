@@ -1,7 +1,9 @@
 pub mod network;
 pub mod node;
+pub mod routes;
 pub mod storage;
 pub mod types;
 
 pub use node::EventSorcererNode;
+pub use routes::raft_router;
 pub use types::TypeConfig;

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use embedded_sdk::types::Node;
 use embedded_sdk::EventSorcererNode;
-use openraft::BasicNode;
 
 /// Makes `just run` self-sufficient: waits for every peer to become reachable, then
 /// initializes the cluster with the full member set in one `initialize()` call — no manual
@@ -15,22 +15,26 @@ use openraft::BasicNode;
 pub fn spawn_bootstrap(
     node: Arc<EventSorcererNode>,
     self_id: uuid::Uuid,
-    self_addr: String,
+    self_base_url: url::Url,
     peers: Vec<cli::PeerSpec>,
 ) {
     tokio::spawn(async move {
         let client = reqwest::Client::new();
         for peer in &peers {
             let mut attempts: u32 = 0;
+            // `/cluster/metrics` is an `api`-level admin route, mounted unprefixed alongside
+            // the peer's RAFT routes on the same shared router (per this milestone's scope) —
+            // same scheme/host/port as the peer's RAFT base URL, different path.
+            let mut metrics_url = peer.base_url.clone();
+            metrics_url.set_path("/cluster/metrics");
             loop {
-                let url = format!("http://{}/cluster/metrics", peer.addr);
-                match client.get(&url).send().await {
+                match client.get(metrics_url.clone()).send().await {
                     Ok(resp) if resp.status().is_success() => break,
                     Ok(resp) => {
-                        tracing::debug!(peer = %peer.addr, status = %resp.status(), attempts, "peer not ready yet");
+                        tracing::debug!(peer = %peer.base_url, status = %resp.status(), attempts, "peer not ready yet");
                     }
                     Err(e) => {
-                        tracing::debug!(peer = %peer.addr, error = %e, attempts, "peer unreachable, retrying");
+                        tracing::debug!(peer = %peer.base_url, error = %e, attempts, "peer unreachable, retrying");
                     }
                 }
                 attempts += 1;
@@ -39,21 +43,30 @@ pub fn spawn_bootstrap(
                 // bootstrap (misconfigured `--rafts` address, peer that never starts) is
                 // visible to an operator instead of retrying silently forever.
                 if attempts.is_multiple_of(25) {
-                    tracing::warn!(peer = %peer.addr, attempts, "still waiting for peer to become reachable");
+                    tracing::warn!(peer = %peer.base_url, attempts, "still waiting for peer to become reachable");
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
 
         let mut members = BTreeMap::new();
-        members.insert(self_id, BasicNode { addr: self_addr });
+        let self_node = match Node::new(self_base_url) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!("invalid self RAFT base URL, cluster bootstrap aborted: {e}");
+                return;
+            }
+        };
+        members.insert(self_id, self_node);
         for peer in &peers {
-            members.insert(
-                peer.id,
-                BasicNode {
-                    addr: peer.addr.clone(),
-                },
-            );
+            let peer_node = match Node::new(peer.base_url.clone()) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::error!(peer = %peer.base_url, "invalid peer RAFT base URL, cluster bootstrap aborted: {e}");
+                    return;
+                }
+            };
+            members.insert(peer.id, peer_node);
         }
 
         if let Err(e) = node.bootstrap(members).await {

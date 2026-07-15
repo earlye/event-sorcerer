@@ -13,7 +13,6 @@ use embedded_sdk::types::NodeId;
 use embedded_sdk::EventSorcererNode;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
-use openraft::BasicNode;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -28,19 +27,20 @@ pub fn router() -> Router<Arc<EventSorcererNode>> {
 }
 
 /// Empty body initializes a single-node cluster (this node only); a non-empty list of
-/// `(id, addr)` pairs initializes with that full member set directly — both are valid per
+/// `(id, url::Url)` pairs initializes with that full member set directly — both are valid per
 /// openraft's own `initialize()` semantics (see `EventSorcererNode::bootstrap`'s doc comment).
 async fn init(
     State(node): State<Arc<EventSorcererNode>>,
-    Json(req): Json<Vec<(Uuid, String)>>,
+    Json(req): Json<Vec<(Uuid, url::Url)>>,
 ) -> Result<Json<()>, (StatusCode, String)> {
     let mut members = BTreeMap::new();
     if req.is_empty() {
         let (id, n) = node.self_as_member();
         members.insert(id, n);
     } else {
-        for (id, addr) in req {
-            members.insert(id, BasicNode { addr });
+        for (id, base_url) in req {
+            let member = Node::new(base_url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            members.insert(id, member);
         }
     }
     match node.bootstrap(members).await {
@@ -63,16 +63,17 @@ async fn init(
 #[derive(Deserialize)]
 struct AddLearnerReq {
     id: Uuid,
-    addr: String,
+    base_url: url::Url,
 }
 
 async fn add_learner(
     State(node): State<Arc<EventSorcererNode>>,
     Json(req): Json<AddLearnerReq>,
 ) -> Result<Json<()>, (StatusCode, String)> {
+    let peer = Node::new(req.base_url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     respond(
         "cluster/add-learner",
-        node.add_learner(req.id, req.addr).await,
+        node.add_learner(req.id, peer.into_base_url()).await,
     )
 }
 
@@ -88,6 +89,6 @@ async fn change_membership(
 
 async fn metrics(
     State(node): State<Arc<EventSorcererNode>>,
-) -> Json<openraft::RaftMetrics<Uuid, BasicNode>> {
+) -> Json<openraft::RaftMetrics<Uuid, Node>> {
     Json(node.metrics())
 }

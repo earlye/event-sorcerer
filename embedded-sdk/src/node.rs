@@ -2,7 +2,7 @@
 //! instance wired to turso_core-backed storage and the HTTP network layer, and exposes
 //! higher-level, CLI-shaped operations (`submit`, `bootstrap`, `add_learner`, ...) on top of
 //! it. `raft` itself is public rather than hidden behind pass-through wrappers: the peer-RPC
-//! routes (`api/src/routes/raft.rs`) call `append_entries`/`vote`/`install_snapshot` on it
+//! routes (`crate::routes::raft_router`) call `append_entries`/`vote`/`install_snapshot` on it
 //! directly, matching openraft's own reference network layer — those three calls are pure
 //! delegation with no added logic, so wrapping them here would only add indirection.
 
@@ -28,13 +28,17 @@ use crate::types::TypeConfig;
 
 pub struct EventSorcererNode {
     pub id: NodeId,
-    pub addr: String,
+    pub base_url: url::Url,
     pub raft: Raft<TypeConfig>,
     state_machine: StateMachineStore,
 }
 
 impl EventSorcererNode {
-    pub async fn new(id: NodeId, addr: String, storage_root: &Path) -> anyhow::Result<Self> {
+    pub async fn new(id: NodeId, base_url: url::Url, storage_root: &Path) -> anyhow::Result<Self> {
+        // Validated once, here, so every later use of `self.base_url` (`self_as_member`) can
+        // rely on it already being a well-formed RAFT base URL instead of re-checking.
+        Node::new(base_url.clone()).map_err(|e| anyhow::anyhow!(e))?;
+
         // Shortened from openraft's defaults so the dev/test cluster converges and re-elects
         // quickly; still generous enough to avoid flakiness on a loaded dev machine.
         let config = Config {
@@ -53,7 +57,7 @@ impl EventSorcererNode {
 
         Ok(Self {
             id,
-            addr,
+            base_url,
             raft,
             state_machine,
         })
@@ -92,14 +96,14 @@ impl EventSorcererNode {
     pub fn self_as_member(&self) -> (NodeId, Node) {
         (
             self.id,
-            Node {
-                addr: self.addr.clone(),
-            },
+            Node::new(self.base_url.clone())
+                .expect("self.base_url was already validated in EventSorcererNode::new"),
         )
     }
 
-    pub async fn add_learner(&self, id: NodeId, addr: String) -> anyhow::Result<()> {
-        self.raft.add_learner(id, Node { addr }, true).await?;
+    pub async fn add_learner(&self, id: NodeId, base_url: url::Url) -> anyhow::Result<()> {
+        let peer = Node::new(base_url).map_err(|e| anyhow::anyhow!(e))?;
+        self.raft.add_learner(id, peer, true).await?;
         Ok(())
     }
 

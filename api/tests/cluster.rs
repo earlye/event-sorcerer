@@ -7,18 +7,17 @@
 //! does the same for one of its writes, so the actual JSON request/response handlers in
 //! `api/src/routes/` get exercised end to end, not only the node methods they delegate to.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use embedded_sdk::EventSorcererNode;
-use openraft::BasicNode;
 use uuid::Uuid;
 
 struct TestNode {
     id: Uuid,
     addr: String,
+    base_url: url::Url,
     node: Arc<EventSorcererNode>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -35,15 +34,19 @@ impl TestNode {
     }
 }
 
-async fn spawn_node(port: u16, storage_root: &Path) -> TestNode {
+/// `raft_prefix` is deliberately a per-call parameter, not a shared constant, so tests can prove
+/// `embedded_sdk::raft_router` isn't hardcoded to any one prefix — including differing across
+/// peers in the same cluster (see the issue's Grill Log on non-homogeneous prefixes).
+async fn spawn_node(port: u16, storage_root: &Path, raft_prefix: &str) -> TestNode {
     let id = Uuid::now_v7();
     let addr = format!("127.0.0.1:{port}");
+    let base_url = url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("valid URL");
     let node = Arc::new(
-        EventSorcererNode::new(id, addr.clone(), storage_root)
+        EventSorcererNode::new(id, base_url.clone(), storage_root)
             .await
             .expect("open node"),
     );
-    let app = api::routes::router(node.clone());
+    let app = api::routes::router(node.clone(), raft_prefix);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -53,6 +56,7 @@ async fn spawn_node(port: u16, storage_root: &Path) -> TestNode {
     TestNode {
         id,
         addr,
+        base_url,
         node,
         server,
     }
@@ -61,22 +65,31 @@ async fn spawn_node(port: u16, storage_root: &Path) -> TestNode {
 #[tokio::test]
 async fn three_node_convergence_and_leader_failover() {
     let dir = tempfile::tempdir().expect("tempdir");
+    // Deliberately non-homogeneous prefixes across the 3 peers — proves `raft_router`'s mount
+    // point is genuinely caller-supplied, not assumed to be `/raft` or consistent cluster-wide.
     let nodes = vec![
-        spawn_node(19101, &dir.path().join("a")).await,
-        spawn_node(19102, &dir.path().join("b")).await,
-        spawn_node(19103, &dir.path().join("c")).await,
+        spawn_node(19101, &dir.path().join("a"), "/raft").await,
+        spawn_node(19102, &dir.path().join("b"), "/internal/raft/v1").await,
+        spawn_node(19103, &dir.path().join("c"), "/x").await,
     ];
 
-    let mut members = BTreeMap::new();
-    for n in &nodes {
-        members.insert(
-            n.id,
-            BasicNode {
-                addr: n.addr.clone(),
-            },
-        );
-    }
-    nodes[0].node.bootstrap(members).await.expect("bootstrap");
+    // Drives bootstrap via the real HTTP `/cluster/init` route with a populated member list
+    // (not the in-process `bootstrap()` method) — this is the one place a broken
+    // `Vec<(Uuid, url::Url)>` JSON shape for a non-empty member list would otherwise ship
+    // untested; the single-member test below only ever exercises the empty-body case.
+    let members_body: Vec<(Uuid, url::Url)> =
+        nodes.iter().map(|n| (n.id, n.base_url.clone())).collect();
+    let init_status = reqwest::Client::new()
+        .post(format!("http://{}/cluster/init", nodes[0].addr))
+        .json(&members_body)
+        .send()
+        .await
+        .expect("http init")
+        .status();
+    assert!(
+        init_status.is_success(),
+        "cluster/init failed: {init_status}"
+    );
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -244,7 +257,12 @@ async fn read_all(nodes: &[TestNode]) -> Vec<Vec<(u64, Vec<u8>)>> {
 #[tokio::test]
 async fn single_member_mode_commits_immediately() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let node = spawn_node(19201, &dir.path().join("single")).await;
+    let node = spawn_node(
+        19201,
+        &dir.path().join("single"),
+        api::routes::DEFAULT_RAFT_PREFIX,
+    )
+    .await;
     let http_client = reqwest::Client::new();
 
     // Bootstrap via the real HTTP admin route (empty body = single-node cluster), not the
@@ -252,7 +270,7 @@ async fn single_member_mode_commits_immediately() {
     // take, and `POST /cluster/init` had no test coverage before this.
     let init_status = http_client
         .post(format!("http://{}/cluster/init", node.addr))
-        .json(&Vec::<(Uuid, String)>::new())
+        .json(&Vec::<(Uuid, url::Url)>::new())
         .send()
         .await
         .expect("http init")
@@ -306,4 +324,62 @@ async fn single_member_mode_commits_immediately() {
     let applied = node.node.read_applied().await.expect("read_applied");
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0], (log_index, b"solo".to_vec()));
+}
+
+#[tokio::test]
+async fn spawn_bootstrap_drives_a_real_cluster_to_a_leader() {
+    // Exercises `api::spawn_bootstrap` and `cli::PeerSpec` directly — the actual production
+    // `main.rs`/`--rafts`/`--bootstrap-leader` join path — rather than the in-process
+    // `node.bootstrap(members)` shortcut every other test in this file uses. Only node `a` is
+    // the bootstrap leader, matching real usage where exactly one instance sets
+    // `--bootstrap-leader`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19501, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19502, &dir.path().join("b"), "/raft").await;
+
+    api::spawn_bootstrap(
+        a.node.clone(),
+        a.id,
+        a.base_url.clone(),
+        vec![api::cli::PeerSpec {
+            id: b.id,
+            base_url: b.base_url.clone(),
+        }],
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (a_leader, b_leader) = (
+                a.node.metrics().current_leader,
+                b.node.metrics().current_leader,
+            );
+            if a_leader.is_some() && a_leader == b_leader {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("cluster driven by spawn_bootstrap never elected a leader");
+}
+
+#[tokio::test]
+async fn cluster_init_rejects_an_invalid_peer_url() {
+    // Proves `Node::new`'s validation is actually wired into the HTTP boundary, not just the
+    // CLI's `PeerSpec::from_str` — a bare struct-literal regression here would silently accept
+    // a malformed peer URL and only misbehave later, deep inside the network layer.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19601, &dir.path().join("single"), "/raft").await;
+
+    let status = reqwest::Client::new()
+        .post(format!("http://{}/cluster/init", node.addr))
+        .json(&vec![(
+            Uuid::now_v7(),
+            "http://127.0.0.1:9999/raft?x=1".to_string(),
+        )])
+        .send()
+        .await
+        .expect("http init")
+        .status();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
 }

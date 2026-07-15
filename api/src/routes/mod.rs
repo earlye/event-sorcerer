@@ -1,6 +1,5 @@
 mod admin;
 mod client;
-mod raft;
 
 use std::sync::Arc;
 
@@ -10,14 +9,21 @@ use axum::Router;
 use embedded_sdk::EventSorcererNode;
 use serde::Serialize;
 
+/// Where this instance mounts `embedded_sdk::raft_router`'s peer-RPC routes by default. Purely
+/// `api`'s own choice — the SDK has no opinion on it (see the issue's Grill Log) — and every
+/// peer's `Node.base_url` must actually match wherever that peer chose to mount, which need not
+/// be this constant.
+pub const DEFAULT_RAFT_PREFIX: &str = "/raft";
+
 /// One HTTP surface for RAFT peer traffic, admin operations, and the client harness — per the
-/// issue's resolution, not three separate servers/ports.
-pub fn router(node: Arc<EventSorcererNode>) -> Router {
+/// issue's resolution, not three separate servers/ports. `raft_prefix` is `api`'s own choice of
+/// where to `.nest()` the SDK's peer-RPC routes; the SDK itself is agnostic to it.
+pub fn router(node: Arc<EventSorcererNode>, raft_prefix: &str) -> Router {
     Router::new()
-        .merge(raft::router())
         .merge(admin::router())
         .merge(client::router())
-        .with_state(node)
+        .with_state(node.clone())
+        .nest(raft_prefix, embedded_sdk::raft_router(node))
 }
 
 /// Shared admin/client-route response mapping: unlike `Json<Result<T, String>>` (which axum
