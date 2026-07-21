@@ -1,0 +1,150 @@
+# Projections API
+
+## Context
+
+Blocker identified while grilling the "Implement admin UI" issue
+(`resolved-019f3da9-...-implement-admin-ui.md`). vision.md's API surface
+section specifies:
+
+- `PUT /projections/v1/{group}/{type}/{id}` — external projectors
+  write derived entity state, carrying the causal parent map.
+- `GET /projections/v1/{group}/{type}[/{id}]` — read projected
+  entities, with optional field-selection/sparse-fieldset support and
+  collection filtering via `?query=`.
+
+None of this exists in the codebase today — there is no projection
+store, no projector-facing write path, and no read path. The admin
+UI's "group topology with member health/metrics graphs" view is
+described in vision.md's Observability section as "a live view over a
+metrics topic plus a 'current health' projection built from it, exactly
+like any other projection" — it needs this API (and a projection
+actually populated via it) to have anything to read.
+
+Depends on the events API and causal-tracing parent map (sibling
+blocker issues) existing first — projection writes carry the parent
+map, and a projector is a subscriber of the events API.
+
+Per-projection-type storage (one `{type-id}_projections` table per
+type, in the shared per-group turso file, with placement-tier choice —
+Atomic/Durable-Relayed/External per `vision.md`'s In-process
+projectors section) is designed in
+`issue-019f67cd-...-per-group-storage-layout.md`, including a concrete
+worked example: topic/projection-type metadata itself (name, RBAC) is
+an Atomic-tier projection, not special internal state — this issue's
+`GET`/`PUT` API is exactly how that metadata would be read/written
+too.
+
+This is one of several sibling blocker issues spun out from the
+admin-UI grill (groups/topics, events API, causal-tracing parent map,
+projections API, `client-sdk` crate, metrics-as-events convention,
+minimal admin-scoped authz) — these may get consolidated as that grill
+continues.
+
+## Relevant files
+
+- `vision.md` (API surface section, ~line 1032-1090) — the target
+  route shapes, field-selection, and collection-filtering behavior.
+- `vision.md` (Core model > Projections, ~line 102-115) — external
+  projector model, and the "prefer many small projection types"
+  addendum.
+- `issues/issue-019f6c0c-...-query-filter-grammar.md` — the
+  `?query=`/field-selection grammar this issue's `GET` collection
+  filtering defers to, deliberately left as a placeholder for now.
+
+## Next steps
+
+`PUT` no longer exists as its own endpoint — projection writes (and
+deletes) are now ordinary `POST /events/v1/{group}` traffic (see Grill
+Log). Write concurrency, full-replace semantics, projection-type
+granularity, and deletion are all settled. Still open: `?query=`/
+field-selection grammar (tracked separately,
+`issue-019f6c0c-...-query-filter-grammar.md`) and the full
+consequence-check of the topics/projections unification
+(`issue-019f6c82-...-topic-projection-unification-consequences.md`).
+This issue's own design work is otherwise done — remaining work is
+implementation, not further grilling.
+
+## Grill Log
+
+### 2026-07-16
+
+- Q: Write-path concurrency — if two replicas of the same
+  horizontally-scaled projector race to `PUT` the same `{type}/{id}`,
+  what resolves it? — A: Only matters for **External**-tier writes;
+  Atomic (via `apply()`, strictly ordered, one replica's deterministic
+  pass) and Durable-Relayed (single-leader-computes) are race-free by
+  construction, no mechanism needed. For External: a **conditional
+  upsert**, not last-write-wins — `INSERT ... ON CONFLICT (id) DO
+  UPDATE SET ... WHERE excluded.source_log_index >
+  {type}_projections.source_log_index`, storing the triggering
+  source event's `log_index` alongside the entity; a stale/out-of-order
+  write silently no-ops. `source_log_index` travels as its own header
+  (e.g. `es-source-index`), not folded into `es-links` (different job —
+  ordering token vs. causal attribution) — the projector already has
+  this value for free from the triggering event's own WS delivery
+  metadata, no extra resolution hop needed. Unverified (flagged, not
+  assumed): turso's `COMPAT.md` confirms general upsert support but
+  doesn't separately call out the `DO UPDATE ... WHERE` conditional
+  form — likely fine, standard SQL, verify empirically once there's
+  code.
+- Q: Is `PUT` always a full-entity replace? — A: Yes, no PATCH
+  semantics — matches `vision.md`'s existing "assemble one genuinely
+  self-contained entity" requirement, and keeps Q1's conditional-upsert
+  mechanism clean (a field-level merge/conflict story would be far
+  messier than "does this whole write's source outrank the stored
+  one").
+- Q: What about large entities that would benefit from partial
+  updates? — A: Don't add PATCH — decompose into a tree of smaller,
+  independently-projected entities instead, each still individually
+  self-contained (doesn't reopen the `3a49` no-cross-type-traversal
+  non-goal, since combining them is either ordinary client-side
+  multi-fetch, already the pattern for merging cross-group mirrors, or
+  the BFF-plugin escape hatch — not new core capability). Generalizes
+  further: fine-grained projection types are also the right answer for
+  **subscription fan-out efficiency** (a client stays live by
+  subscribing to source events and running its own local projector,
+  Client model — a monolithic entity fed by every event type forces
+  every consumer to filter a shared firehose client-side). Recorded in
+  `vision.md`'s Projections section, including the periodic-snapshot
+  complement (an ordinary External-tier projector on a timer, needing
+  its own recorded `as-of` position per source topic so a client
+  bootstrapping from it knows where to resume live-subscribing without
+  a gap or reprocessing).
+- Q: Does `PUT` need its own `multipart/mixed` atomic-bundle mechanism
+  (mirroring `events-api`)? — A: This turned into something bigger —
+  **`PUT` disappears entirely.** Topics and projection types are the
+  same underlying concept (both `{entity}.created`-minted, addressable
+  destinations with Atomic-tier metadata) — a projection write is just
+  an ordinary event too, `es-event-kind: projection`, reusing `es-topic`
+  (which destination) and `es-id` (which entity), submitted via `POST
+  /events/v1/{group}` exactly like anything else, including the same
+  `multipart/mixed` bundling. The only real difference is `apply()`'s
+  demux behavior: append (topics, TTL'd) vs. upsert-by-`es-id`
+  (projections). Recorded in `vision.md`'s Projections section. This is
+  a big enough insight that its full consequences aren't checked yet —
+  tracked separately, deliberately unresolved, in
+  `issue-019f6c82-...-topic-projection-unification-consequences.md`
+  (does "skip RAFT consensus" become a tunable knob or fold into an
+  existing Durability-tiers axis; does `event_topic_index` need to
+  cover projection destinations too; does a projection type become
+  subscribable like a topic; does the read API merge with the event
+  point-lookup API; does the two-independent-TTLs framing still hold;
+  naming).
+- Q: Deletion semantics? — A: Same shape as the write mechanism, not a
+  separate concept — a distinct reserved kind,
+  `es-event-kind: projection-delete`, reusing `es-topic`/`es-id`, no
+  body needed. Same conditional-ordering guard as the upsert path
+  (only apply if the incoming write's source outranks what's stored),
+  so a delayed/out-of-order delete can't clobber a newer write, same
+  race Q1's conditional upsert prevents in the opposite direction.
+  Scoped to External tier only, same as the write mechanism — Atomic/
+  Durable-Relayed projections are computed in `apply()`, which just
+  decides upsert-or-delete as part of its own deterministic logic, no
+  externally-submitted wire event involved. Complementary to TTL, not
+  a replacement: TTL is ambient expiry for untouched state, explicit
+  delete is for a lifecycle ending before that window would close.
+  Recorded in `vision.md`'s Projections section.
+
+This closes out `projections-api`'s design work — remaining open items
+(`?query=` grammar, the unification consequences) live in their own
+tracked issues, not here.

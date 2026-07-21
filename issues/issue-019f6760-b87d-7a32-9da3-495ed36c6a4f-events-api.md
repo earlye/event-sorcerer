@@ -1,0 +1,260 @@
+# Events API
+
+## Context
+
+Blocker identified while grilling the "Implement admin UI" issue
+(`resolved-019f3da9-...-implement-admin-ui.md"). vision.md's API surface
+section specifies:
+
+- `POST /events/v1/{group}` — publish an event into a topic hosted by
+  `{group}`. Caller supplies event type, payload, and identity (for
+  idempotency); the service assigns the RAFT-log-ordered sequence.
+- `GET`/WebSocket `/events/v1/{group}/subscribe` — subscribe to the
+  event stream (filterable by type), for both projectors and clients
+  running local projections.
+
+Today, `api/src/routes/client.rs` only has a toy harness: `POST
+/client/write` (raw `Vec<u8>` payload, no event type/identity/topic
+concept) and `GET /client/read` (polling, no subscribe/WebSocket, no
+filtering) — explicitly called out in that file's own doc comment as
+"this milestone's toy state machine has no real event-subscribe
+feature yet."
+
+Depends on multi-group instantiation & routing (sibling blocker issue,
+`issue-019f6760-...-multi-group-instantiation-routing.md`) existing
+first, since every route here is `{group}`-scoped.
+
+Per-topic storage (how a published event actually gets demuxed into a
+durable, TTL-governed table) is designed in
+`issue-019f67cd-...-per-group-storage-layout.md` — this issue owns the
+wire-level event shape (type, payload, identity, topic tag); that one
+owns where it's stored.
+
+This is one of several sibling blocker issues spun out from the
+admin-UI grill (groups/topics, events API, causal-tracing parent map,
+projections API, `client-sdk` crate, metrics-as-events convention,
+minimal admin-scoped authz) — these may get consolidated as that grill
+continues.
+
+## Relevant files
+
+- `vision.md` (API surface section) — the target route shapes.
+- `vision.md` (Carrying causal-tracing metadata over the wire;
+  Subscribing: WebSocket, cursors, and filtering; Atomic multi-event
+  bundles: `multipart/mixed`, ack/nack as an event) — the full wire
+  design resolved by this grill.
+- `vision.md` (Durability tiers, per topic) — per-subscription
+  ack-durability knob.
+- `standards.md` (Wire header namespace: `es-` prefix).
+- `issues/issue-019f6c0c-...-query-filter-grammar.md` — the
+  `?query=` filtering grammar this issue's subscribe filtering defers
+  to, deliberately left as a placeholder for now.
+- `api/src/routes/client.rs` — current toy write/read harness to be
+  replaced/superseded.
+
+## Next steps
+
+Wire shape is fully settled (see Grill Log and the `vision.md`
+sections above); not yet broken into concrete implementation tasks
+(route handlers, `AppRequest` shape change, header parsing/validation,
+`multipart/mixed` encode/decode, WebSocket upgrade + cursor/live-tail
+logic).
+
+## Grill Log
+
+### 2026-07-15
+
+- Q: Bootstrapping — does every published event require an
+  already-existing topic, and if so how does the very first topic get
+  created? — A: `topic` is always required, never optional. A
+  group's own id is its own topic (the group-topic), which trivially
+  exists the moment the group does. Control-plane events
+  (`topic.created`, `topic.renamed`, and projection-type equivalents)
+  publish into the group-topic — no chicken-and-egg, no reserved
+  magic topic id needed. This also gives a free query pattern:
+  `topic=groupid AND event-kind=topic.created` is a group's full
+  topic-creation history; `topic=groupid AND event-kind LIKE
+  'topic.%'` is its full topic-lifecycle history.
+- Q: What does the new `AppRequest`/event shape look like? — A:
+  Header-carried (per `vision.md`'s already-chosen wire encoding, not
+  a JSON envelope): `event-kind`, `id` (opaque identity/idempotency
+  key), `topic` (required), `parent-{view}` (one per causal-tracing
+  map entry, each optional), plus a raw `body` payload. Recorded in
+  `vision.md`'s Carrying causal-tracing metadata over the wire
+  section.
+- Q: General entity-creation convention? — A: For `{entity}.created`
+  events, the event's own `id` *is* the created entity's id (a
+  `topic.created` event's id is the new topic's id, etc.) — strictly
+  enforced for event-sorcerer's own control-plane entities, merely
+  suggested (unenforceable) for application-defined ones. Recorded in
+  `vision.md`'s Causal tracing section.
+- Q: How does the causal-tracing parent map (a `map<string, id>`,
+  per Core model) fit into a header scheme? — A: Already answered by
+  `vision.md`'s existing "one header per parent-map entry" decision —
+  `parent-physical`, `parent-logical`, `parent-replica-origin`, etc.,
+  each independently optional.
+- Q: Should `parent-physical` always point at the group, for
+  `topic.created`, to make "show me topic history" queryable? — A:
+  No — that query is already free via `topic=groupid` (see above), so
+  `parent-physical`/`parent-logical` stay free to carry genuine
+  causal information (or be absent) rather than being overloaded for
+  a query-convenience role they don't need to serve. If applications
+  want topics to form trees, that's an opt-in use of `parent-logical`,
+  not a event-sorcerer-enforced rule.
+- Q: Does an acting identity (user/role) belong in the parent map? —
+  A: Yes, as its own named view (e.g. `parent-actor`) — actors/roles
+  are themselves entities created by events (per the entity-creation
+  convention above), so a reference to "who caused this" is an
+  ordinary event id, the same reference type as every other parent-map
+  entry. It records *attribution* rather than *causation*, which the
+  admin UI's causal-tracing view will likely want to render distinctly
+  even though it's stored identically. Open follow-on: whether "parent
+  map" is still the right name for a structure that now spans both
+  (see `vision.md`'s `4b7f` open note, possibly renaming to `edges`).
+- Q: Follow-on — is "parent map" the right name, and is
+  one-header-per-entry the right wire encoding? — A: Renamed to
+  **`links`**, and revised to **one header, JSON-object-valued**
+  (`links: {"physical": "...", "actor": "...", ...}`), not one header
+  per link name. Reasoning: link names are open-ended/
+  application-definable, but HTTP header *names* only tolerate a
+  narrow token charset — an arbitrary link name can't safely become
+  part of a header name. A JSON object's keys handle arbitrary Unicode
+  natively via `\uXXXX` escaping, so this also eliminates the need for
+  a separate percent-encoding pass on this field. All prior mentions
+  of "parent map"/`parent-{view}` in this log and in `vision.md` are
+  superseded by `links`/`links: {...}`.
+- Q: Idempotency — how is a duplicate publish (same `id`) detected and
+  handled? — A: Not against `raft_events` — against the target
+  topic's own `{topic-id}_events` table, whose retention matches that
+  topic's own TTL rather than RAFT's independent compaction cadence.
+  Mechanism: `id` is `UNIQUE` on `{topic-id}_events`; `apply()` inserts
+  via `INSERT ... ON CONFLICT (id) DO NOTHING RETURNING log_index`
+  when demuxing from `raft_events` (verified via turso's own
+  `COMPAT.md` that both upsert syntax and `RETURNING` are supported —
+  not assumed). Zero rows returned means a duplicate; the HTTP
+  response resolves to whichever `log_index` is canonical (queried if
+  needed), so racing duplicate submitters converge on the same answer
+  rather than each reporting their own commit's position. `raft_events`
+  itself gets **no** dedup logic — RAFT's own safety model requires
+  log storage to be an unconditional append target, so uniqueness
+  enforcement living only in `apply()`/the topic table (not the log)
+  is required, not just simpler. Validation (topic exists, structural
+  well-formedness) happens pre-commit at the API layer, using the
+  already-consistent Atomic-tier topic-metadata projection; dedup
+  happens post-commit, only in `apply()`. Residual, unverified: does
+  turso's still-experimental `BEGIN CONCURRENT` correctly enforce a
+  `UNIQUE` constraint across two concurrently-committing transactions
+  inserting the same `id`? Flag for empirical testing once there's
+  code, not assumed either way.
+- Q: Does unconditional `raft_events` acceptance make replaying the
+  same event a cheap DoS vector? — A: Yes, genuinely — dedup only
+  runs after the expensive part (a full RAFT commit) has already
+  happened, so replaying one `id` in a tight loop still burns commit
+  capacity per replay. Mitigations (rate limiting per identity;
+  anomaly-detection-driven revocation, itself just another subscriber
+  publishing an ordinary `actor.suspended` event) are deliberately
+  **deferred**, not built as part of this issue — tracked in
+  `issue-019f68f4-...-publish-path-abuse-mitigation.md`. A narrower,
+  still-unresolved detail from that discussion: whether a best-effort,
+  in-memory "ids in flight" set on the leader (short-circuiting a
+  same-`id` burst faster than one commit round-trip) belongs in this
+  issue's own scope or is deferred alongside the other two.
+- Q: Subscribe/filtering semantics — not yet resolved; queued for the
+  next grill session on this issue.
+
+### 2026-07-16
+
+- Q: Transport for subscribe — WebSocket or Server-Sent Events? — A:
+  WebSocket, after seriously considering and rejecting SSE. SSE has no
+  client-to-server channel at all, but ack/nack (Event handlers) needs
+  to travel the *same* connection as delivery; and SSE is
+  UTF-8-text-only, forcing base64 on every payload (~33% overhead),
+  which WebSocket's binary frames avoid. Recorded in `vision.md`'s new
+  "Subscribing: WebSocket, cursors, and filtering" section.
+- Q: What does `GET .../subscribe` actually mean/return? — A: Cursor-
+  based, scoped to one topic: `GET /events/v1/{group}/subscribe/{topic}
+  ?since={log_index}` (upgraded to WS) streams history after `since`,
+  then transitions to live delivery at the high-water mark, over one
+  connection — no separate paged-GET-then-WS-tail split. Optional
+  `until={log_index|iso-timestamp}`/`length={n}` bound the stream
+  (first one reached wins) for one-shot bounded reads without a
+  separate non-WS path. No automatic reconnect-resume (unlike SSE's
+  `Last-Event-ID`) — the client tracks its own last-seen `log_index`
+  and passes it as `since` on reconnect.
+- Q: What does "filterable by type" mean concretely? — A: Reuses the
+  Projections API's GraphQL-selection-set-derived `?query=` syntax
+  (`c745`) rather than a new grammar — one filter implementation for
+  both read paths; exact grammar owned wherever `?query=` itself gets
+  fully specified (`projections-api`), not duplicated here.
+- Q: Per-event wire shape over WS? — A: Two frames per event, not a
+  JSON envelope: one text frame (JSON metadata: `es-event-kind`,
+  `es-id`, `es-topic`, `es-links`, `log_index`), one binary frame (raw
+  payload) — leaning on WS's own frame boundaries, no custom
+  length-prefixed packing format needed.
+- Q: What does an ack/nack message (with follow-on events) look like?
+  — A: Fully unified with plain publish via a new mechanism —
+  **`Content-Type: multipart/mixed` bundles**, valid identically as a
+  `POST` body or a WS message payload (one parser/generator for both
+  transports). A bare ack/nack (no follow-ons) is just a single event
+  with `es-event-kind: ack|nack` — no multipart wrapper needed at all.
+  An ack/nack with follow-ons is a bundle whose first part is the
+  ack/nack event and whose remaining parts are the follow-on events,
+  each a complete independent envelope (own `es-topic`, since a
+  follow-on can target a different topic than the triggering event).
+  The acked event is referenced via an `es-links` entry (e.g. `acks`),
+  not a dedicated field — reuses the existing links mechanism, no new
+  concept. This also means "publish N events atomically" and "ack with
+  follow-ons" are the same primitive, which is why `POST` stays
+  (rejected fully collapsing to WS-only: too much integration friction
+  for simple one-shot publishers — `curl`, cron jobs, webhooks — who'd
+  otherwise need a persistent WS connection plus a hand-rolled
+  request/response correlation scheme HTTP gives for free).
+- Q: Does binary content survive being bundled? — A: Yes — each MIME
+  part carries its own headers (`es-event-kind`/`es-id`/`es-topic`/
+  `es-links` as MIME headers) and raw binary body natively; MIME
+  doesn't force 7-bit-safe/base64 encoding the way stuffing everything
+  into one JSON blob would have, so bundling doesn't reopen the
+  base64-cost problem SSE would have caused.
+- Q: Is the outer bundle itself meaningful, or just a wrapper? — A:
+  It's an event in its own right — its own `es-id`, publishes into the
+  group-topic (matching `topic.created`'s home) — and every nested
+  part's `physical` link (Causal tracing) points at the bundle's own
+  id, since the bundle *is* "this exact request/response pair," which
+  is precisely what `physical` already meant. No new link type needed.
+  The bundle's own id also works as a query/audit handle ("what
+  happened to bundle X") independent of any one part's own id, which
+  already makes each part independently retry-safe on its own (no
+  separate bundle-level dedup key needed for retry-safety).
+- Q: What happens when a bundle can't fully land — reject everything,
+  or apply what succeeds? — A: Two independent, orthogonal knobs, not
+  one combined policy (matching Durability tiers' existing
+  multi-axis-not-one-choice pattern): **atomicity** (`lenient` default
+  — each part demuxes independently, a dedup conflict on one just
+  no-ops that part; `atomic` — whole-bundle transaction, commit only on
+  full success, safe to retry since a rollback leaves nothing landed to
+  conflict against) and **failure routing** (`drop`; `dlq` — route to a
+  dead-letter topic, no new mechanism, just a different demux
+  destination; or a synthetic failure event, e.g. `bundle.rejected`,
+  with diagnostics). Can revisit if two knobs prove to be the wrong
+  granularity.
+- Q: Does a bare ack/nack (no follow-ons) need full RAFT durability? —
+  A: Made a **per-subscription tunable knob** (Durability tiers gains a
+  new axis, distinct from per-topic/per-projection) — a dashboard UI
+  tolerates ack redelivery fine; a safety-critical consumer (the
+  "injects water into a nuclear reactor" example) may not. An ack
+  bundled with follow-ons has no such choice — the follow-ons are real
+  domain events requiring durability regardless.
+- Q: Header namespace? — A: `es-` prefix on every event-sorcerer
+  header (`es-event-kind`, `es-id`, `es-topic`, `es-links`), not the
+  deprecated generic `X-` convention (RFC 6648) — ordinary
+  project-specific namespacing, kept short over `event-sorcerer-`
+  given per-header overhead multiplies across a many-part bundle.
+  Recorded in `standards.md`. `Content-Disposition` considered for
+  each MIME part, then dropped entirely — not required for
+  `multipart/mixed`, and each part's own `Content-Type` plus `es-*`
+  headers already fully describe it.
+
+This closes out `events-api`'s wire-shape grill. Remaining work is
+implementation (route handlers, `AppRequest` shape change, `apply()`
+demux logic, `multipart/mixed` codec, WS upgrade/cursor/live-tail
+logic), not further design.

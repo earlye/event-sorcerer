@@ -12,6 +12,27 @@ second design document.
 Versioning per-domain, rather than one shared version for the whole
 API, keeps each bounded context independently evolvable.
 
+## Naming design tiers/alternatives
+
+Give a fixed set of design alternatives short, descriptive names, not
+numbered "Option N" labels (e.g. `vision.md`'s in-process-projector
+placement tiers are `Atomic`/`Durable-Relayed`/`External`, not "Option
+1/2/3"). A number carries no meaning on its own and forces a reader —
+especially one context-switching back into a doc after time away — to
+hold a lookup table in their head just to follow the prose.
+
+## Wire header namespace: `es-` prefix
+
+Every event-sorcerer-specific HTTP/WebSocket/MIME-part header is
+prefixed `es-` (`es-event-kind`, `es-id`, `es-topic`, `es-links`) —
+not the generic `X-` convention, which RFC 6648 deprecated
+specifically for signaling "unstandardized"; this is ordinary
+project-specific namespacing, distinguishing our headers from standard
+HTTP/MIME ones (`Content-Type`, `Content-Length`) appearing in the same
+request or part. Chosen short over `event-sorcerer-` given how much
+repeated per-header overhead a many-part bundle on a high-volume topic
+could otherwise accumulate.
+
 ## Patching forked dependencies
 
 When a forked dependency needs a change, patch it via

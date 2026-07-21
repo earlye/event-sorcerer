@@ -1,0 +1,130 @@
+# Admin UI: Events tab
+
+## Context
+
+Spun out of scoping `resolved-019f3da9-...-implement-admin-ui.md`'s own
+implementation. Originally named as two separate views ("tree-based
+causal tracing" and "linear event history") in `vision.md`'s
+Observability section — revised to **one tab, "Events," with a mode
+selector** (`linear`, `links[{key}]`), not two separate views.
+
+**Built around a reusable `es-event-card` web component**: a header
+panel (event metadata: `es-event-kind`/`es-id`/`es-topic`/`es-links`),
+a body panel (content rendered per the event's content-type — not a
+one-size-fits-all renderer), and a children panel (events related to
+this one). Which events populate the children panel depends on the
+active mode:
+
+- **`linear` mode** — children are just the next/previous events in
+  the topic's own chronological order. Uses the already-designed
+  bounded range-read route directly
+  (`GET /events/v1/{group}/{topic}?since=&length=`,
+  `issue-019f6bef-...-event-point-lookup-api.md`) — no new capability
+  needed for this mode.
+- **`links[{key}]` mode** — children are events whose `es-links[key]`
+  points *at* this card's event (what this event caused, not what it
+  was caused by). Uses `GET /events/v1/{group}/{topic}/{id}/links/{key}`
+  (one key) or `GET /events/v1/{group}/{topic}/{id}/links` (all keys —
+  useful for populating a key-switcher UI element, since every
+  returned part carries an `es-link-key` header), both resolved in
+  `issue-019f6bef-...-global-per-group-event-store.md`. No longer
+  blocked.
+
+## Blocked on
+
+- `issue-019f8166-...-admin-ui-crate-scaffold.md` — implementation
+  sequencing dependency: needs a running admin-ui process/routing
+  skeleton to mount into. Not a design dependency — this issue's own
+  design is fully resolved below.
+
+## Relevant files
+
+- `issues/resolved/resolved-019f3da9-...-implement-admin-ui.md` — parent issue;
+  Grill Log has the separate-deployable/WebSocket/`handlebars`
+  decisions this tab's implementation builds on.
+- `issues/issue-019f6bef-...-global-per-group-event-store.md` — the
+  reverse-links capability `links[{key}]` mode depends on.
+- `issues/issue-019f6bef-...-event-point-lookup-api.md` — the
+  point-lookup/range-read routes both modes read from.
+
+## `es-event-card` component design
+
+- **Children panel is lazy, not front-loaded.** Rendered collapsed by
+  default with an explicit expand toggle; expanding fires the `hx-get`
+  against the mode's data route (see above — no new route needed,
+  both modes already read from resolved routes). Avoids fetching an
+  entire subtree eagerly for deep chains.
+- **Pagination**: fetch `LIMIT n+1`. If the extra row is present, set a
+  boolean `has_more` and render only `n`, with a "load more" control
+  carrying a cursor (last-seen `log_index`). Not `COUNT(*)` — doesn't
+  get index-accelerated and degrades as history grows.
+- **Has-children indicator**: a boolean `EXISTS(...)` check, not an
+  exact count — same reasoning as pagination.
+- **Ordering**: children ordered by `log_index`, not any per-emitter or
+  client-supplied sequence field — independent emitters can otherwise
+  produce colliding near-simultaneous values, and `log_index` is the
+  one strictly gap-free, totally-ordered field available (see
+  `vision.md`'s own UUIDv7 tie-breaking caveat).
+- **Header panel's links open in a dialog, not a navigation.** Each
+  entry in the header's rendered `es-links` list is a plain
+  `<a href="...">` (browser-default styling, no custom CSS class) with
+  `hx-get` on the same anchor targeting a shared native `<dialog>`'s
+  content slot. Opening fetches the target event via the point-lookup
+  route and renders it through the *same* `es-event-card` fragment —
+  recursion (a link inside the dialog opens another dialog-level card)
+  is automatic, no extra plumbing required. The opened card's own
+  children-panel mode defaults to whichever link key was followed to
+  reach it.
+- **Kind-aware header enrichment is explicitly out of scope for now.**
+  The header stays generic (kind/id/timestamp/`log_index`/links) with
+  no per-kind summary logic. A per-kind renderer registry is a
+  plausible future extension point but isn't needed for this tab to be
+  useful.
+
+### Keyboard navigation
+
+- **Tree/children traversal**: a lightweight, custom "roving
+  selection" — a tracked selected-event-id plus a CSS highlight class
+  — not real DOM focus/`tabindex` and not a full ARIA treegrid
+  pattern. Deliberately simpler, and it tolerates async lazy-loaded
+  children with no special-casing: an in-flight fetch just means
+  there's nothing to move into yet.
+  - **ArrowDown**: first child if expanded, else next sibling, else
+    walk up to an ancestor's next sibling.
+  - **ArrowUp**: mirror — deepest visible descendant of the previous
+    sibling, else the parent.
+  - **ArrowRight** / **ArrowLeft**: expand/collapse *and* move
+    selection, reusing the exact same toggle the mouse-click expand
+    control calls — no separate Enter/Space handler needed.
+  - Scoped to only fire when focus isn't inside a text input/textarea.
+- **Dialog focus needs no custom JS.** Native `<dialog>.showModal()`
+  traps focus and closes on Escape; closing returns focus to whatever
+  triggered it (the clicked link) automatically. Don't add custom
+  focus-management code here — the native element already does this.
+
+## Next steps
+
+No longer blocked — both modes now have a resolved data source, and
+the `es-event-card` component's structure, lazy-loading/pagination/
+ordering behavior, link-dialog interaction, and keyboard navigation
+are all designed above. Not yet scoped: exact mode-switching UX chrome
+and the admin-UI backend's own route/fragment wiring (Handlebars
+partial layout, HTMX attribute wiring specifics).
+
+## Grill Log
+
+### 2026-07-20
+
+- Q: Concrete `es-event-card` structure — lazy-loading, pagination,
+  ordering, and the header-links-open-in-dialog interaction? — A:
+  Resolved as above. Lazy children (explicit expand toggle, not
+  scroll-triggered), `LIMIT n+1`/boolean `has_more` pagination (not
+  `COUNT(*)`), boolean `EXISTS(...)` has-children check (not exact
+  count), ordering by `log_index` (not a per-emitter counter), and
+  parent/link clicks open the target event in a native `<dialog>`
+  rendered through the same card fragment (recursive for free).
+  Kind-aware header enrichment explicitly deferred.
+- Q: Keyboard navigation? — A: Custom roving-selection arrow-key
+  traversal (not ARIA treegrid, not real DOM focus) for the tree;
+  native `<dialog>` handles all dialog-related keyboard/focus behavior
+  with zero custom code.

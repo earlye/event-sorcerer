@@ -43,6 +43,16 @@ no "tiered storage" escape hatch making it accidentally fully
 event-sourced. If the window closes on an event before it's
 projected, that data is gone.
 
+**A deliberately-scoped, narrower reconsideration is tracked, not
+assumed to already comply with this:** `issue-019f80ae-...-generational-archival.md`
+proposes moving already-projected, explicitly never-evicted
+(`delete_after = NULL`) events to cold storage — not extending any
+TTL'd event's life, not a fallback anyone can rely on for
+replay-from-genesis. The line that must hold for it not to become the
+escape hatch this section rules out: windowed retention still governs
+*whether* an event survives at all; archival only ever governs *where*
+an event an operator already decided to keep forever physically lives.
+
 ### Deterministic ordering (per topic)
 
 UUIDv7 is time-ordered but not *totally* ordered — multiple events
@@ -61,25 +71,25 @@ a replicated copy of itself living in another group. That's fine —
 see below for why the core never needs a cross-topic or cross-group
 order.
 
-### Causal tracing: physical and logical parents
+### Causal tracing: physical and logical links
 
 Every event and every derived write should be traceable back to what
 caused it, without a separate tracing system. Two distinct kinds of
-"parent" matter and shouldn't be collapsed into one:
+"link" matter and shouldn't be collapsed into one:
 
-- **Physical parent** — the immediate, mechanical cause: this exact
+- **Physical link** — the immediate, mechanical cause: this exact
   request/response pair, this retry of that failed attempt. Tracks
   execution flow.
-- **Logical parent** — the business-level cause, which may be several
+- **Logical link** — the business-level cause, which may be several
   hops upstream and may cross projection boundaries: "this projection
   update ultimately exists because of that originating event," even
   though three other events sat in between.
 
-Rather than hardcoding exactly two parent slots, generalize this to a
-**map of `view name -> parent event id`**: each projection/view a
-downstream write participates in can record its own causal parent
-independently. A single derived event might have one parent from the
-audit view's perspective and a different (or absent) parent from a
+Rather than hardcoding exactly two link slots, generalize this to a
+**map of `link name -> target event id`**: each projection/view a
+downstream write participates in can record its own link
+independently. A single derived event might have one link from the
+audit view's perspective and a different (or absent) link from a
 billing view's perspective. This produces a lineage graph queryable
 per-view instead of a single fixed causal chain, and it's the
 replacement for both physical/logical tracing and for whatever
@@ -91,13 +101,55 @@ topic (see Consistency and replication, below), the event keeps its
 original identity (the same UUID) but occupies a new *position*
 (`group`, `topic`, `log-index` — identity and position are different
 things, per Deterministic ordering, above). The replica's
-`replica-origin` parent records that position — `{group:
+`replica-origin` link records that position — `{group:
 origin-group-id, index: origin-log-index}` — not a different event's
 id, since there isn't one; it's the same event, elsewhere. This
 doubles as exactly what a cross-group-aware projector needs to
 reconstruct a best-effort ordering later. No separate "replication
-metadata" concept is needed — it's the same parent map already used
+metadata" concept is needed — it's the same links map already used
 for everything else, just another named key in it.
+
+**General convention: for an event whose kind is `{entity}.created`,
+the event's own id *is* the created entity's id** — not a separate id
+carried in the payload. A `topic.created` event's id is the new
+topic's id; a `user.created` event's id is the new user's id; and so
+on for any entity type. This is strictly enforced for event-sorcerer's
+own control-plane entities (topics, projection types, actors/roles —
+see Consistency and replication and Authentication and authorization)
+and merely suggested, not enforceable, for application-defined entity
+types (an application could always ignore it, and there's no way for
+the core to check).
+
+**Actors (users, roles) are themselves entities created by events,
+which means a "who caused this" reference is an ordinary event id
+too, not a different kind of reference.** A links entry naming the
+acting identity (e.g. an `actor` link) resolves to that identity's own
+creation event, exactly the way `physical`/`logical` entries resolve
+to other events — there's only one reference namespace in this
+system, because everything addressable is addressable by the id of
+the event that created it. Unlike `physical`/`logical` (which record
+*causation* — what upstream event explains this one), `actor` records
+*attribution* — who performed the action — a different relationship
+that happens to share the same wire mechanism. Worth flagging for
+whoever builds the causal-tracing admin UI view: an attribution edge
+probably wants to render distinctly from a causation edge, even though
+both are stored identically.
+
+`4b7f` - ~~Does "parent map" remain the right name, now that entries
+span both causation and attribution?~~ **Resolved: renamed to
+`links`** — neutral to causation vs. attribution, unlike "parent."
+This also settled the wire-encoding question it exposed: link names
+are open-ended/application-definable (the `audit`/`billing` examples
+above), and HTTP header *names* are restricted to a narrow token
+charset (no arbitrary punctuation, no non-ASCII) — encoding an
+arbitrary link name as part of a header name would need its own
+escaping scheme on top of the value-escaping already needed elsewhere.
+Carrying the whole map as **one `links` header with a JSON object
+value** sidesteps that: JSON object keys accept arbitrary Unicode
+natively via `\uXXXX` escaping, so serializing with non-ASCII escaped
+keeps the header value pure ASCII with no separate percent-encoding
+pass required for this field specifically — see Carrying
+causal-tracing metadata over the wire.
 
 ### Projections
 
@@ -113,7 +165,65 @@ generally — including an ordinary client acting as its own projector
 exist (Core model, In-process projectors) for the minority of
 projection types that specifically want them.
 
-### TTL, in two places
+**Prefer many small, independently-composable projection types over
+few large ones — this is a read-complexity-vs-write-complexity trade,
+and read complexity wins.** A client that wants to stay live subscribes
+to source events and runs its own local projector (Client model), not
+to a projection directly — so a monolithic entity fed by every event
+type forces every consumer to filter a shared firehose client-side just
+to find the slice it cares about. Fine-grained decomposition (e.g. a
+game's universe state as many independently-projected per-entity types,
+not one universe-wide document) lets a client subscribe to only what it
+needs, and lets the server fan out only that slice — the same reasoning
+that already motivates per-topic TTL and durability tiers, applied to
+subscription cost specifically. A periodically-recomputed large
+composed snapshot (a new client's bootstrap read, a leaderboard) is
+fine as a *complement* — an ordinary External-tier projector running on
+a timer instead of strictly per-event, not new mechanism — but it needs
+to record its own **as-of** position (per source topic, `{topic:
+log_index}`, or `{topic: {group, index}}` for cross-group sources) as
+part of its own projected data, so a client bootstrapping from the
+snapshot knows exactly where to resume live-subscribing to each
+underlying fine-grained topic without a gap or reprocessing what the
+snapshot already reflects.
+
+**Topics and projection types turn out to be the same underlying
+concept, differing only in demux behavior — confirmed while grilling
+`projections-api`.** Both are named, addressable destinations minted
+by an `{entity}.created` event (Causal tracing), both get an
+Atomic-tier metadata projection (name, RBAC) — a topic *is* a
+projection type, registered via the same `topic.created` event with an
+`asProjection: true` field and a `fields: map<string, type>` schema
+declaration, not a parallel `projection-type.created` event kind (see
+Consistency and replication for the bootstrap-time self-registration
+this implies). A projection write is just an ordinary event too:
+`es-event-kind: projection-entry.upserted`, reusing `es-topic` for
+which destination and `es-id` for the entity being written, submitted
+the same way any other event is (`POST /events/v1/{group}`, including
+the same `multipart/mixed` atomic-bundle mechanism) — there is no
+longer a separate `PUT` endpoint. (Named `projection-entry.upserted`,
+not the shorter `projection`, specifically to avoid colliding with
+`{entity}.created`-style events *about* projection types generally.)
+The only real difference is what `apply()`'s demux step does with a
+committed entry: append it into `{topic}_events` (subject to TTL), or
+upsert it (replace-by-`es-id`) into `{type}_projections`. Explicit
+deletion follows the same shape: a distinct reserved kind,
+`es-event-kind: projection-entry.deleted`, reusing `es-topic`/`es-id`,
+no body needed. Both the upsert and delete demux paths apply the same
+conditional-ordering guard (only apply if the incoming write's source
+event outranks whatever's already stored) so a delayed or
+out-of-order write can't clobber a newer one in either direction —
+this is complementary to TTL, not a replacement for it: TTL is ambient
+expiry for state nobody's touched in a while, explicit delete is for
+an entity's lifecycle ending before that window would ever close.
+Whether an External-tier
+write should default to going through full RAFT consensus (generally
+preferable — durable, replicated) with a tunable escape hatch for
+when latency matters more than that durability, and whether that
+escape hatch is a new axis or an extreme point on an existing
+Durability tiers axis, is one of several open consequences of this
+unification not yet fully checked through — see the tracked issue for
+this.
 
 TTL is not one setting — it governs two independent things:
 
@@ -247,6 +357,15 @@ check.
   from it. Nothing here rules this out — TTL already works this way,
   independently per event type vs. per projection type — but it
   hasn't been stated as intentional until now.
+- Per-**subscription** ack-durability is a distinct axis from the two
+  above, confirmed while grilling `events-api`: the same topic can
+  have consumers with wildly different tolerance for redelivery — a
+  dashboard UI reprojecting current state doesn't care if a stale ack
+  gets redelivered, a process that (say) injects water into a nuclear
+  reactor in response to a delivered message very much does. Not a
+  per-topic or per-projection knob — the same source topic can be read
+  by consumers wanting opposite answers to "how durable does my own
+  ack need to be" at the same time.
 - Optimistic (pre-quorum) local reads need a defined rollback/
   visibility story for the rare case a locally-visible write fails to
   actually reach quorum — what does a reader observe when that
@@ -299,57 +418,74 @@ type. Nothing here forces a single system-wide answer — like TTL,
 durability tier, and ordering scope elsewhere in this doc, this is
 another per-projection-type choice.
 
-**Where it runs relative to consensus — now three options, not two.**
-This matters given how much of this vision leans on RAFT's own safety
-guarantees:
+**Where it runs relative to consensus — three named placement tiers,
+not two.** This matters given how much of this vision leans on RAFT's
+own safety guarantees. Named descriptively rather than numbered, since
+numbers alone carry no meaning to a reader who hasn't memorized the
+mapping:
 
-1. **Inside the replicated state machine, every replica re-executing.**
-   Every voting member independently runs the projector against the
-   same committed entry and must reach byte-identical output — full
-   determinism discipline. WASM helps more than native code here (no
-   ambient syscalls unless the host imports them, and the WASM spec
-   pins IEEE 754 float semantics precisely, avoiding cross-architecture
-   float-determinism gotchas real distributed systems have hit
-   historically), but native isn't ruled out if the projector is
-   written to be deterministic on purpose. The host's own imports are
-   where nondeterminism sneaks back in regardless of execution
-   technology — a "give me the current time" host call breaks
-   convergence; such inputs need to come from the committed event data
-   itself.
-2. **Leader computes once, replicates the result, not the
-   computation.** The middle option: the group leader runs the
-   projector a single time and appends the *output* (a projection
-   delta) as an ordinary log entry every voting member just stores —
-   no other replica ever re-executes anything. This gets full
-   RAFT-level durability and consistency for the projection (survives
-   leader failover, every replica converges) without requiring
-   cross-replica determinism at all, since only one instance ever runs
-   the code. Real costs: WASM or native execution now sits on (or just
-   after) the leader's commit path, adding latency there specifically;
-   and a leader crash mid-computation needs a retry story on failover
-   (a new leader must know to redo the projection for events that
-   committed but never got a result logged). This is the option that
-   makes "strong consistency for a specific projection" achievable
-   without paying full cross-replica determinism discipline for
-   *every* in-consensus projection.
-3. **Outside consensus entirely.** Conceptually the same relationship
-   an external projector already has to the log (consuming an
-   already-committed, already-ordered event, computing a projection),
-   just colocated in-process for latency instead of running as a
-   separate networked process. No determinism requirement, no leader
-   commit-path cost — at the price of the same per-replica
-   eventual-consistency the system already tolerates for ordinary
-   external projectors. The right default for most projection types;
-   options 1 and 2 exist for the ones that specifically need more.
+- **Atomic** — inside the replicated state machine, every replica
+  re-executing. Every voting member independently runs the projector
+  against the same committed entry and must reach byte-identical
+  output — full determinism discipline. WASM helps more than native
+  code here (no ambient syscalls unless the host imports them, and the
+  WASM spec pins IEEE 754 float semantics precisely, avoiding
+  cross-architecture float-determinism gotchas real distributed
+  systems have hit historically), but native isn't ruled out if the
+  projector is written to be deterministic on purpose. The host's own
+  imports are where nondeterminism sneaks back in regardless of
+  execution technology — a "give me the current time" host call breaks
+  convergence; such inputs need to come from the committed event data
+  itself. Named for what it actually buys over Durable-Relayed: the
+  projection update happens as part of the *same* deterministic
+  `apply()` that processes the triggering entry, not a subsequent,
+  separately-committed step — so there's no window where the
+  triggering event is committed but its derived state isn't yet. That
+  atomicity, not just latency, is what rules this tier in for anything
+  that can't tolerate such a gap (e.g. topic/projection-type metadata,
+  per Observability).
+- **Durable-Relayed** — leader computes once, replicates the result,
+  not the computation. The middle tier: the group leader runs the
+  projector a single time and appends the *output* (a projection
+  delta) as an ordinary log entry every voting member just stores —
+  no other replica ever re-executes anything. This gets full
+  RAFT-level durability and consistency for the projection (survives
+  leader failover, every replica converges) without requiring
+  cross-replica determinism at all, since only one instance ever runs
+  the code. Real costs: WASM or native execution now sits on (or just
+  after) the leader's commit path, adding latency there specifically;
+  and a leader crash mid-computation needs a retry story on failover
+  (a new leader must know to redo the projection for events that
+  committed but never got a result logged) — meaning, unlike Atomic,
+  there's a real window where the triggering event is committed but
+  its derived result isn't yet. This is the tier that makes "strong
+  consistency for a specific projection" achievable without paying
+  full cross-replica determinism discipline for *every* in-consensus
+  projection.
+- **External** — outside consensus entirely. Conceptually the same
+  relationship an external projector already has to the log (consuming
+  an already-committed, already-ordered event, computing a
+  projection), just colocated in-process for latency instead of
+  running as a separate networked process. No determinism requirement,
+  no leader commit-path cost — at the price of the same per-replica
+  eventual-consistency the system already tolerates for ordinary
+  external projectors. The right default for most projection types;
+  Atomic and Durable-Relayed exist for the ones that specifically need
+  more.
 
-Only options 1 and 2 need new core mechanism — a way for a leader (or
-every replica, for option 1) to invoke a projector and have the result
-participate in replication. **Option 3 needs nothing new**: it's just
-an application using the callback API `event-sorcerer-sdk` already needs for
-local/mobile consumers (Library layering) — which is exactly why the
-mobile "native-code-via-SDK" story from an earlier draft of this
-section was already, unknowingly, describing option 3 with native
-execution.
+Only Atomic and Durable-Relayed need new core mechanism — a way for a
+leader (or every replica, for Atomic) to invoke a projector and have
+the result participate in replication. **External needs nothing
+new**: it's just an application using the callback API
+`event-sorcerer-sdk` already needs for local/mobile consumers (Library
+layering) — which is exactly why the mobile "native-code-via-SDK"
+story from an earlier draft of this section was already, unknowingly,
+describing External with native execution. `api`'s own "current
+health" projector (Observability), embedded and using this same direct
+callback API rather than looping back over HTTP to itself, is the
+first concrete instance of this pattern and doubles as the reference
+implementation for how any other `event-sorcerer-sdk` consumer hooks
+in an external-but-embedded, native, in-process projector.
 
 **What actually decides native vs. WASM: trust and deployment
 flexibility, not platform.** An earlier version of this section split
@@ -373,9 +509,10 @@ is — it can take down the *entire instance's* participation in every
 group it's a member of, not just the one projection that was buggy.
 Acceptable, even correct, for trusted first-party code where the
 operator owns the blast radius — but a deliberate trade to make, not a
-default to fall into. This is sharper for option 1/2 placements than
-option 3, since a crash on the leader's commit path affects every
-voting member waiting on that write, not just a local read path.
+default to fall into. This is sharper for Atomic/Durable-Relayed
+placements than External, since a crash on the leader's commit path
+affects every voting member waiting on that write, not just a local
+read path.
 
 **A clean simplification this produces: `105b` (projector-deployment
 authz) turns out to be WASM-specific, not a general concern.** Native
@@ -429,11 +566,11 @@ process supervision.
 
 **This walks right up to, arguably past, an already-stated non-goal
 (`7610`: no projection business logic inside the service) — for
-options 1 and 2 specifically, less so for option 3.** Worth being
-honest about that rather than sliding past it. Option 3 (native or
-WASM, outside consensus) is just an application using a public
-callback API, no different in kind from any external consumer. Options
-1 and 2 are where the core gains real new capability — the
+Atomic and Durable-Relayed specifically, less so for External.** Worth
+being honest about that rather than sliding past it. External (native
+or WASM, outside consensus) is just an application using a public
+callback API, no different in kind from any external consumer. Atomic
+and Durable-Relayed are where the core gains real new capability — the
 distinction that still holds: it's a *generic execution capability*
 (a place to run externally-authored logic), not the core containing
 hardcoded business logic, the same relationship a database has to
@@ -478,6 +615,41 @@ rather than automatic placement. `rafts=` is join-time config, not a
 permanent description of the group — voting membership changes
 dynamically afterward through a runtime admin operation, not a
 restart (`7048`).
+
+**Group bootstrap is an atomic event bundle, confirmed while grilling
+`metrics-as-events-convention`.** Once RAFT's own `initialize()` forms
+the group (a different layer entirely from the events pipeline — group
+membership, not group *content*), the group-topic already trivially
+exists (Causal tracing/Carrying causal-tracing metadata over the
+wire), so the very next thing that happens is submitting one atomic
+bundle into it: `group.created {id: group-id, name, rbac}` followed by
+`topic.created` for whatever topics every group should always have
+(e.g. its own metrics topic — see `metrics-as-events-convention`), all
+via the `atomic` bundle policy specifically, not `lenient` — a group
+existing with some of its standard topics missing would be a genuinely
+broken, half-initialized state, not a case to tolerate partial
+success on. `group.created` is the same `{entity}.created` pattern
+already established for topics and projection types (its own id is the
+group's own id; it gets its own Atomic-tier metadata projection for
+name/RBAC) — a third instance of the same mechanism, not a new one.
+No deterministic/reserved ids are needed anywhere in this sequence:
+RAFT's own replication already gets every replica to agree on whatever
+id the bootstrapping submitter picked, the same as any other committed
+event, and idempotent re-bootstrap (don't create a second metrics
+topic on restart) is handled by checking topic-name uniqueness before
+submitting, not by minting a predictable id.
+
+**Only the group-topic and the global per-group event stream (Data
+storage model) trivially exist — everything else bootstraps via this
+same event bundle, with no other special-cased exception.** Those two
+are structurally required by RAFT and event-sourcing directly (a RAFT
+group needs a log; event-sourcing needs an event stream); nothing else
+gets that status just for being foundational-*feeling*. In particular,
+the topic-metadata registry itself (what `topic.created` populates)
+isn't assumed to exist either — it self-registers in the same
+bootstrap bundle, `topic.created { name: "topics", asProjection: true,
+fields: ..., rbac: ... }`, the same way any other `asProjection: true`
+topic would (Core model > Projections).
 
 **Learners are intended to be fully supported, not deferred — but not
 yet designed.** A learner replicates a group's log and checkpoints
@@ -532,7 +704,7 @@ hold without qualification.
   identity (same UUID) but gets a new *position* in the target topic's
   own local order — identity and position are different things, and
   only the latter changes on replication. It's linked back to its
-  origin via the same causal-tracing parent map used everywhere else
+  origin via the same causal-tracing links used everywhere else
   (the replica's `replica-origin` entry records the source position,
   `{group, index}`, not a different event's id — there isn't one).
   This also simplifies replicator idempotency (`30ee`): since the UUID
@@ -690,8 +862,8 @@ that's a deliberate boundary, not a gap: whether a locally-recorded
 decision is actually invalidated by a since-arrived upstream event is
 a domain-specific semantic judgment, not something the platform can or
 should adjudicate. The platform's job stops at making the information
-needed to detect it available — the causal-tracing parent map already
-records what state an event was based on when it was made, and
+needed to detect it available — the causal-tracing links already
+record what state an event was based on when it was made, and
 catch-up delivery on reconnect surfaces everything that happened in
 the meantime. Walking from "what I knew when I acted" to "what's true
 now," and deciding what to do about the gap, is application work built
@@ -906,13 +1078,28 @@ nicety.
   error propagation across languages. Tools like `uniffi` (proven in
   production via Firefox) exist specifically for this pattern — worth
   evaluating rather than hand-rolling bindings from scratch.
-- **`client-sdk` scope: Rust-only, or multi-language?** Resolving this
-  cheaply: the wire protocol itself (documented, versioned HTTP/WS) is
-  the actual interoperability boundary, usable by any language's stock
-  HTTP/WS libraries. `client-sdk` (Rust) is a convenience for Rust
-  consumers — including event-sorcerer's own replicator — not a
-  requirement for interoperability. Official SDKs in other languages,
-  if ever needed, are additive, not load-bearing.
+- **`client-sdk` scope: Rust-only, or multi-language?** ~~`client-sdk`
+  (Rust) is a convenience for Rust consumers... other languages are
+  additive, not load-bearing.~~ **Superseded, while grilling
+  `client-sdk-crate`: multi-language is a real, near-term requirement,
+  not speculative.** The admin UI needs client-side JavaScript talking
+  to the wire protocol directly, so at minimum Rust + JavaScript are
+  both needed now, with more languages likely later. The wire protocol
+  itself (documented, versioned HTTP/WS) remains the actual
+  interoperability boundary, usable by any language's stock HTTP/WS
+  libraries — that part still holds — but "official SDKs are additive"
+  undersold how soon this would actually matter. Approach: rather than
+  hand-writing or schema-codegen'ing a client per language, generate
+  each language's SDK from an LLM prompt against a shared spec, with
+  hand-maintained acceptance tests the generated SDK must pass —
+  tracked in its own issue, deliberately separate from (and not
+  blocking) hand-rolling the first, reference Rust implementation.
+  Also settled: the wire-format codec (the `es-*` header/`multipart`
+  encode-decode logic already flagged as needing to be shared between
+  `client-sdk` and `api`) becomes its own fourth crate depended on by
+  both, rather than duplicated — `event-sorcerer-sdk` deliberately does
+  not depend on it, staying wire-agnostic per its own existing design
+  principle.
 - **`client-sdk`/`api` wire-protocol versioning.** If `client-sdk` is
   ever distributed independently of a specific `api` version (a
   third-party integrator on an older SDK talking to a newer server),
@@ -928,13 +1115,30 @@ core. All three admin-UI views map onto capabilities this vision
 already has, with no new backend mechanism required:
 
 - **Tree-based tracing** is a UI-layer visualization of the
-  causal-tracing parent map (Core model) — the data's already modeled,
+  causal-tracing links (Core model) — the data's already modeled,
   this is presentation.
 - **Linear event history** is a topic subscribed to (or paged through)
   in RAFT-log order — the most basic thing this system already does.
 - **Group topology with member health/metrics graphs** is a live
   view over a metrics topic plus a "current health" projection built
-  from it, exactly like any other projection.
+  from it, exactly like any other projection. **Placement, confirmed
+  while grilling `metrics-as-events-convention`: External tier, not
+  Durable-Relayed** — chosen over the stronger tier specifically to
+  avoid building the leader-invokes-native-projector mechanism
+  Durable-Relayed would require (not yet implemented anywhere), since
+  nothing about "current health" needs that guarantee: the underlying
+  metrics events are already durable (ordinary events, same as
+  anything else), so the projection is trivially recomputable from
+  history even if a projector's own local state is lost; and no
+  operator response to a health signal (scaling in a learner replica,
+  say) happens on a timescale where microseconds-vs-milliseconds could
+  possibly matter. Composed in `api` (not `event-sorcerer-sdk` itself),
+  using the SDK's direct in-process callback API rather than looping
+  back over HTTP — so `event-sorcerer-sdk` embedders who don't want
+  metrics collection at all (avoiding its own measurement overhead)
+  never pay for it, and this becomes the reference implementation for
+  external-but-embedded native projectors generally (In-process
+  projectors).
 
 e982 - **Metrics as timeseries events, per group, not one shared global
 topic.** The event shape is right — `{ topic: "metrics",
@@ -956,7 +1160,7 @@ independent groups is the same pattern one level up — a "poor man's
 Datadog."** Worth being precise about one distinction, though: this
 viewer doesn't need to *be* an event-sorcerer instance in the
 `remote=` sense — it isn't joining anything, doesn't need its own RAFT
-group, and doesn't need to mint new identities/parent-map entries for
+group, and doesn't need to mint new identities/links entries for
 what it observes. It's a plain, stateless-if-it-wants-to-be
 `client-sdk` consumer subscribing to N groups' metrics topics, a
 strictly lighter relationship than instance-to-instance replication.
@@ -1037,15 +1241,48 @@ topic or projection needs to know which group's namespace it's
 addressing — extended consistently here from the group-scoping the
 projection routes below were specified with.
 
-- **`POST /events/v1/{group}`** — publish an event into a topic hosted
-  by `{group}`. Caller supplies event type, payload, and identity (for
-  idempotency); the service assigns the RAFT-log-ordered sequence.
-- **`GET`/WebSocket `/events/v1/{group}/subscribe`** — subscribe to
-  the event stream (filterable by type), for both projectors and
-  clients running local projections.
-- **`PUT /projections/v1/{group}/{type}/{id}`** — external projectors
-  write derived entity state, carrying the causal parent map described
-  above.
+- **`POST /events/v1/{group}`** — publish one event, or an atomic
+  bundle of several (see Atomic multi-event bundles, below), into a
+  topic hosted by `{group}`. Caller supplies event kind, topic (always
+  required — see Carrying causal-tracing metadata over the wire),
+  payload, and identity (for idempotency); the service assigns the
+  RAFT-log-ordered sequence.
+- **`GET /events/v1/{group}/subscribe/{topic}`** (upgraded to
+  WebSocket) — subscribe to one topic's event stream, cursor-based and
+  filterable (see Subscribing: WebSocket, cursors, and filtering,
+  below). The same connection carries ack/nack and follow-on events
+  back to the server (Event handlers), and can equally be used to
+  publish independently of any subscription, since a bundle publish is
+  the identical wire shape regardless of transport.
+- **`GET`/`HEAD /events/v1/{group}/{topic}/{id}`** — point-lookup one
+  event by id, plain HTTP (no WebSocket upgrade), for a client that
+  just wants a single fetch — walking `es-links` one hop at a time,
+  say — rather than a subscription. `GET` returns the full envelope
+  (`es-*` headers plus raw body, the same shape a single-event `POST`
+  or subscribe delivery already uses); `HEAD` returns the same headers
+  with no body, for a caller that only needs the metadata (an
+  event-stream viewer rendering summary cards before lazily fetching
+  bodies on demand). `404` if the event doesn't exist, whether never
+  published or already TTL-evicted.
+- **`GET`/`HEAD /events/v1/{group}/{topic}`** (no `{id}`) — the same
+  point-lookup route without an id, for a bounded *range* instead of
+  one event: `?since=`/`?until=`/`?length=`, reusing subscribe's
+  bounding vocabulary. Returns a `multipart/mixed` bundle (one part
+  per event in range — full envelope for `GET`, headers-only for
+  `HEAD`), composing three already-established mechanisms (bounding
+  params, `multipart/mixed`, the `GET`/`HEAD` distinction) rather than
+  adding new wire vocabulary. Plain HTTP, not a WebSocket upgrade —
+  deliberately not a replacement for the WS-based bounded subscribe;
+  this is for a client that wants a one-shot page and is done (a
+  `curl` call from a shell script, say), where the WS path is for a
+  client that wants history *then* a seamless transition into live
+  tailing in one continuous connection. Both are legitimate, serving
+  different intents, not redundant with each other.
+- **`PUT /projections/v1/{group}/{type}/{id}`** — ~~external projectors
+  write derived entity state~~ **removed: projection writes are now
+  ordinary `POST /events/v1/{group}` traffic** (`es-event-kind:
+  projection`/`projection-delete`, Core model > Projections) — no
+  separate route exists.
 - c2ed - **`GET /projections/v1/{group}/{type}[/{id}]`** — read
   projected entities. With `{id}`: one entity — no selector means the
   full denormalized entity, a selector (header or query param, see
@@ -1184,28 +1421,197 @@ general case:**
 
 ### Carrying causal-tracing metadata over the wire
 
-The causal-tracing parent map (Causal tracing) and other per-event
-metadata (identity, type) need a concrete wire encoding, not just a
+The causal-tracing links (Causal tracing) and other per-event metadata
+(identity, kind, topic) need a concrete wire encoding, not just a
 conceptual model. **Chosen approach: carry this as headers — HTTP
 headers, and the equivalent framing on a WebSocket subscribe
-connection — not as a JSON envelope wrapping the payload.** A
-header-per-field scheme (e.g. one header per parent-map entry) keeps
+connection — not as a JSON envelope wrapping the payload.** This keeps
 the request/response body as the caller's raw payload bytes, with
 nothing to unwrap on the way in or re-wrap on the way out — the same
 header names apply whether the transport is a REST call or a
 WebSocket frame.
 
+**Header namespace: every event-sorcerer-specific header is prefixed
+`es-`**, distinguishing it from standard HTTP/MIME headers appearing
+in the same request or part (`Content-Type`, `Content-Length`). Not
+the generic `X-` convention — RFC 6648 deprecated that specifically
+for signaling "unstandardized," which isn't the goal here; this is
+ordinary project-specific namespacing, chosen short over
+`event-sorcerer-` given how much repeated per-header overhead a
+many-part bundle on a high-volume topic could otherwise accumulate.
+
+**Concrete header set, as settled by grilling `events-api`:**
+
+- `es-event-kind` — e.g. `topic.created`, or an application-defined
+  kind.
+- `es-id` — the event's own opaque identity (idempotency/dedup key);
+  for a `{entity}.created`-kind event, also the created entity's own id
+  (see Causal tracing).
+- `es-topic` — which topic this event publishes into. **Always
+  required, never absent.** A group's own id is its own topic (the
+  group-topic), which trivially exists the moment the group does —
+  that's what control-plane events (`topic.created`, `topic.renamed`,
+  and their projection-type equivalents) publish into, closing what
+  would otherwise be a chicken-and-egg bootstrapping problem for
+  creating the very first topic.
+- `es-links` — **one header, JSON-object-valued**, not one header per
+  link name: `es-links: {"physical": "...", "logical": "...", "actor":
+  "...", "replica-origin": "..."}`, each key independently optional
+  (omit the key, or omit the whole header, if there are no links at
+  all). Chosen over one-header-per-link-name specifically because
+  link names are open-ended/application-definable (the
+  `audit`/`billing` examples in Causal tracing), and HTTP header
+  *names* only tolerate a narrow token charset — an arbitrary link
+  name can't safely become part of a header name without its own
+  escaping scheme. A JSON object's keys don't have that problem:
+  arbitrary Unicode travels natively via `\uXXXX` escaping, and
+  serializing with non-ASCII escaped keeps the whole header value pure
+  ASCII, so `es-links` needs no separate percent-encoding pass.
+- `body` — the caller's raw payload bytes, untouched by any of the
+  above.
+
 **One concrete pitfall to guard against from day one: header values
-must be percent-encoded whenever they carry arbitrary text.** Any
+must be percent-encoded whenever they carry arbitrary free text.** Any
 free-text field allowed to travel as a header (an event's
 human-readable description, say) can contain non-ASCII characters —
 emoji, accented characters, non-Latin scripts — and raw UTF-8 bytes in
 an HTTP header are either rejected outright or silently mangled by
-common HTTP client libraries. Every producer of these headers needs to
-percent-encode such values before sending, and every consumer needs to
-decode them on receipt; this needs to be a shared encode/decode helper
+common HTTP client libraries. Every producer of such headers needs to
+percent-encode the value before sending, and every consumer needs to
+decode it on receipt; this needs to be a shared encode/decode helper
 used on both sides of the wire (`client-sdk` and `api`), not left to
-each caller to remember individually.
+each caller to remember individually. Notably, none of the headers
+above actually need this today — `es-event-kind`/`es-id`/`es-topic`
+are always structurally simple ASCII values, and `es-links` gets its
+escaping for free from JSON's `\uXXXX` handling — so this pitfall
+matters the moment a *future* header carries genuine free text, not
+for anything currently in this list.
+
+### Subscribing: WebSocket, cursors, and filtering
+
+**WebSocket, not Server-Sent Events, despite subscribe traffic being
+mostly one-directional.** SSE was seriously considered — it's simpler
+than WS and a natural fit for a server-to-client-only stream — but two
+requirements it structurally can't meet ruled it out: ack/nack (Event
+handlers) needs to travel the *same* connection as delivery, not a
+separate call, and SSE has no client-to-server channel at all; and SSE
+is UTF-8-text-only, with no binary frame type, so payloads would need
+base64 encoding (~33% overhead, plus encode/decode cost) purely to fit
+the transport — an asymmetry against `POST`'s raw-bytes body that
+WebSocket's binary frames avoid entirely.
+
+**One subscribe connection is scoped to one topic**, not a whole
+group: `GET /events/v1/{group}/subscribe/{topic}` (upgraded to
+WebSocket). A client wanting several topics opens several connections
+— consistent with a topic already being the physically addressable,
+independently-queryable unit everywhere else in this design (Data
+storage model).
+
+**Cursor-based, not push-only: `?since={log_index}`.** A subscribe
+connection streams everything after `since` first (paged history,
+reusing the topic's own gap-free `log_index` ordering — no separate
+pagination-token scheme needed), then transitions to live delivery
+once it catches up to the topic's current high-water mark, all over
+the same connection. This is what "catch-up on reconnect" (Fog of war)
+actually is: a client remembers the last `log_index` it saw and
+reconnects with that as `since` — there's no protocol-level automatic
+resume (unlike SSE's `Last-Event-ID`, which WebSocket has no
+equivalent of), so this bookkeeping is the client's own responsibility.
+
+**Optional bounding: `until={log_index}`, `until={iso-timestamp}`,
+`length={n}`.** Without any of these, a connection stays open
+indefinitely (history, then live). With one or more, the server closes
+the connection once the bound is reached instead of transitioning to
+live delivery — useful for a one-shot bounded read (the admin UI's
+Linear event history view paging through a fixed window) without
+needing a separate non-WebSocket read path. If more than one bound is
+given, whichever is reached first ends the stream.
+
+**Filtering reuses the Projections API's selection-set syntax
+(`c745`), not a new grammar**: `?query=events(where: {event-kind:
+"foo"})`, the same GraphQL-selection-set-derived mechanism already
+used for collection filtering on `GET /projections/v1/{group}/{type}`.
+One filter-expression implementation serves both read paths; the exact
+grammar is specified wherever that mechanism is designed in full, not
+duplicated here.
+
+**Wire shape per delivered event: two WebSocket frames, not a JSON
+envelope.** A text frame carrying the event's metadata as JSON
+(`es-event-kind`, `es-id`, `es-topic`, `es-links`, `log_index`),
+immediately followed by a binary frame carrying the raw, untouched
+payload — leaning on WebSocket's own frame boundaries for structure
+rather than inventing a custom length-prefixed packing format.
+
+### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event
+
+**Publishing more than one event atomically — and acking an event with
+follow-ons attached (Event handlers) — are the same primitive: a
+bundle of one or more event parts, submitted as `Content-Type:
+multipart/mixed`.** This holds over both transports identically: the
+exact same bytes are valid as a `POST` request body or a WebSocket
+message payload, so one parser/generator implementation serves both,
+with no divergence between "the `POST` format" and "the WebSocket
+format." A single event never needs the `multipart` wrapper at all —
+that's purely additive once there's more than one part to bundle, so
+the common case (one event) stays exactly as already specified.
+
+**Each event's own headers (`es-event-kind`, `es-id`, `es-topic`,
+`es-links`) become that part's MIME headers**, and each part's body is
+its raw payload, untouched — MIME parts carry binary content natively,
+so this doesn't reopen the base64 problem SSE would have caused.
+
+**A bundle is itself an event, referable from its own parts' `es-links`
+— which is what lets a delivered event be traced back to physically
+arriving as part of a bundle, with no new link type needed.** The
+bundle gets its own `es-id` (via headers on the outer, non-part
+message), publishes into the group-topic (matching how `topic.created`
+and other control-plane events already live there), and each nested
+part's `physical` link (Causal tracing) points at the bundle's own id
+— the bundle *is* "this exact request/response pair," which is
+precisely what `physical` was already defined to mean. The bundle's
+own id also serves as a query/audit handle independent of any single
+part — "what happened to bundle X" — separate from each part's own
+`es-id`, which already makes every part independently idempotent/
+retry-safe on its own (resending an entire bundle after a timeout is
+safe without a separate bundle-level dedup key, since each part's own
+`ON CONFLICT DO NOTHING` handles it).
+
+**Ack/nack is just a part with `es-event-kind: ack` or `nack` — not a
+separate message shape.** A bare ack/nack with no follow-ons is a
+single event (no `multipart` wrapper needed); an ack/nack with
+follow-ons is a bundle whose first part is the ack/nack event and
+whose remaining parts are the follow-on events, referencing the acked
+event via an `es-links` entry (e.g. `acks`) rather than a dedicated
+field. Whether an ack/nack this simple (no follow-ons) needs to be
+durably published at all, or can update a subscription's cursor
+projection directly, is a **tunable, per-subscription durability-tier
+choice** (Durability tiers) — an ack bundled with follow-ons has no
+such choice, since the follow-ons are real domain events that must be
+durable and ordered regardless.
+
+**Demuxing a bundle is governed by two independent, orthogonal knobs —
+not one combined policy** (matching this vision's existing practice of
+decomposing tradeoffs into orthogonal axes rather than one conflated
+choice, e.g. Durability tiers' three axes):
+
+- **Atomicity: `atomic` or `lenient` (default).** `lenient` demuxes
+  each part independently — a dedup conflict on one part (it already
+  landed from an earlier partial attempt) just no-ops that part while
+  the rest of the bundle proceeds, the same behavior a lone duplicate
+  event already gets. `atomic` wraps the whole bundle's demux in one
+  transaction, committed only if every part succeeds — for callers
+  with a genuine cross-event invariant (a paired debit/credit, say)
+  where landing only some of the events is worse than landing none.
+  Because an atomic commit is genuinely all-or-nothing, a bundle can
+  never end up half-landed after one `apply()` pass — a retry after a
+  rollback starts clean, with nothing to dedup-conflict against.
+- **Failure routing: `drop`, `dlq`, or a synthetic failure event.**
+  What happens to whatever doesn't land — silently nothing beyond
+  `raft_events` itself; routed into a dead-letter topic (needing no
+  new mechanism at all, since a DLQ is just a different demux
+  destination than originally intended); or a synthetic event (e.g.
+  `bundle.rejected`) carrying diagnostic detail, published wherever the
+  caller's own monitoring watches.
 
 ## Client model
 
@@ -1224,7 +1630,11 @@ Subscribers don't just read the event stream — many of them need to
 react to a delivered event by publishing more events, and that
 reaction needs to be atomic with acknowledging the event that
 triggered it, not a separate follow-up call that could succeed or fail
-independently.
+independently. (The concrete wire realization — ack/nack as an
+ordinary event, follow-ons as a `multipart/mixed` bundle, sent back
+over the same WebSocket connection that delivered the original event —
+is in Atomic multi-event bundles, above; this section is the
+conceptual contract that wire shape exists to serve.)
 
 **Both ack and nack may carry follow-on events, appended atomically
 with the acknowledgment itself.** When a subscriber processes an event
@@ -1251,7 +1661,7 @@ what handling it produced" consistent. Two consequences fall out:
   that's now pending, and — separately, potentially much later — a
   different event's handler can emit a "finished" event for that same
   join. The join is satisfied once both exist, linked by nothing more
-  than ordinary events and the causal-tracing parent map (Causal
+  than ordinary events and the causal-tracing links (Causal
   tracing). No dedicated saga/process-manager primitive is needed in
   the core; this composes entirely out of atomic ack-plus-emit plus
   existing lineage tracking.
@@ -1324,6 +1734,46 @@ not finer:
   replica of the group's data without touching quorum at all, so the
   risk there is data exposure, not availability — worth not
   overlooking just because learners can't disrupt consensus.
+
+**Minimal implementation, confirmed while grilling
+`minimal-admin-scoped-authz`.** "Authenticate outside, authorize
+inside" is realized concretely as: `event-sorcerer-sdk` defines a
+`SecurityContext` type (a flat set of opaque role strings, for now) and
+depends on an injected trait, `fn(bearer_token) -> SecurityContext`,
+that it calls itself — resolving once per request and threading the
+single resolved value through the whole call stack, not re-resolving
+partway through (re-resolving mid-stack risks two calls to the same
+function disagreeing if the underlying mapping changes between them,
+a real correctness hazard, not just redundant work). `api` supplies the
+concrete implementation — today, a dumb, literal `bearer-token ->
+roles` map loaded from a YAML file for development purposes; a real
+implementation (JWT signature verification, a signer-key-rotation
+protocol talking to an actual authz provider) is a future evolution of
+the *same* trait, not a new mechanism or a separate issue, since the
+core never needs to change when the implementation does. This is a
+third instance of the pluggable, embedder-supplied native-callback
+pattern already used for in-process projectors and `api`'s own
+current-health projector (Observability).
+
+Per-topic RBAC (per the entity data already established in Data
+storage model) is a flat, opaque set of accepted role strings per
+action (read/write/delete) — not the structured, wildcard-matching
+`{topic}:{entity}:{perms}`-shaped scheme considered and set aside for
+now, since nothing needs entity-level scoping yet and localizing RBAC
+to the topic's own metadata (rather than encoding it into every issued
+role) keeps "who currently has access to topic X" answerable by
+reading one place. The check itself is a plain set-intersection
+between the caller's `SecurityContext` roles and the topic's
+accepted-role list for the requested action — no live revocation
+lookup needed for this minimal pass (a request's roles are already
+freshly resolved every time, since resolution isn't cached across
+requests); genuinely revoking a compromised identity mid-session, not
+just waiting for natural token expiry, is the larger, already-deferred
+anomaly-detection/revocation concern (Publish-path abuse mitigation).
+This mechanism is general — any topic can carry an accepted-role list,
+checked the same way for any publish/subscribe/projection-write —
+"admin-scoped" is just this same mechanism exercised for the
+metrics/health topics specifically, not a special-cased bolt-on.
 
 **Correction: field-level read authorization is feasible, and the
 "no field-level ACLs" line above was too broad.** That claim conflated
@@ -1465,10 +1915,10 @@ A misconfigured `remote=` relationship is a genuine data-leak vector;
 nothing here makes replication automatically tenant-safe.
 
 **Open: is provenance itself authenticated?** `e961`'s push case and
-the causal-tracing parent map (used for lineage, fog-of-war reasoning,
+the causal-tracing links (used for lineage, fog-of-war reasoning,
 and audit) both depend on an event's claimed origin being true.
 Nothing currently stops a compromised or malicious remote from pushing
-an event with a forged `replica-origin` parent, attributing fabricated
+an event with a forged `replica-origin` link, attributing fabricated
 data to a legitimate source. If provenance needs to be trustworthy
 enough to reason about — which Fog of war and any audit/ledger use
 case both assume — origin claims likely need cryptographic signing by
@@ -1548,7 +1998,7 @@ replication automatically tenant-safe").
   only answer there, not merely the cheaper one.
 - Detecting or resolving "fog of war" conflicts — deciding whether a
   locally-made decision was invalidated by information that arrived
-  later. The core provides provenance (the causal-tracing parent map)
+  later. The core provides provenance (the causal-tracing links)
   and delivery (catch-up on reconnect); interpreting that provenance
   and deciding what to do about a conflict is application work — see
   Fog of war, and `fea8`.
@@ -1672,7 +2122,7 @@ replication automatically tenant-safe").
   always present; dedicated-group-per-tenant vs. shared-group remains
   the orthogonal physical-isolation-strength choice for tenants wanting
   defense-in-depth beyond even that.
-- 4d36 - **Is provenance (the `replica-origin` parent-map entry) authenticated,
+- 4d36 - **Is provenance (the `replica-origin` links entry) authenticated,
   or just trusted?** See Authentication and authorization. A forged
   origin claim from a compromised or malicious remote would poison
   fog-of-war and audit reasoning, both of which assume provenance is
@@ -1781,7 +2231,7 @@ replication automatically tenant-safe").
   resolved here.
 - fea8 - ~~Fog-of-war / stale-decision detection.~~ **Resolved: handed to the
   application layer, on purpose.** The core's job stops at provenance
-  (the parent map) and delivery (catch-up on reconnect); detecting
+  (the links) and delivery (catch-up on reconnect); detecting
   that a local decision was based on since-superseded state, and
   deciding what to do about it, is domain-specific and belongs
   entirely to the application. No dedicated "as-of watermark" or other

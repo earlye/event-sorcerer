@@ -1,0 +1,305 @@
+# Global per-group event store (expanded from event_topic_index)
+
+## Context
+
+Originally spun out of grilling
+`issue-019f6761-...-causal-tracing-links.md` as `event_topic_index`, a
+thin `id -> topic` mapping so a client holding a bare `es-id` (from a
+link) could resolve which topic it lives in before fetching it. Its
+scope grew substantially while scoping `resolved-019f3da9`'s (implement
+admin UI) Events-tab UI design — see Grill Log.
+
+**Event ids are intra-group only.** A link value that's a bare `es-id`
+always refers to an event within the *same* group — cross-group
+references (`replica-origin`) already carry a full position
+(`{group, index}`, per Causal tracing), not a bare id, specifically
+because a bare id isn't resolvable across group boundaries. If a
+client follows a cross-group reference, it must connect to that other
+group directly; how a client discovers *which URL(s)* serve a given
+group id is explicitly **not event-sorcerer's concern** (consistent
+with `vision.md`'s existing stance that group placement/discovery is
+manual/operator-time) — an application-level "well-known" config layer
+mapping group-id → URL-set is a plausible answer, but it sits outside
+this system entirely.
+
+**Superseded design note (kept for history): an `AFTER DELETE` trigger
+was originally proposed here**, back when this table was a thin
+pointer needing to react to per-topic tables' own deletions, and a
+single FK constraint couldn't target the unbounded, dynamically-growing
+set of separately-named per-topic tables in either direction. That
+problem doesn't exist anymore — see "`delete-after` obsoletes the
+trigger design," below, in the Expanded scope section.
+
+## Expanded scope, reopened while scoping the admin UI's Events tab
+
+**This table is becoming a genuine global (per-group) event store, not
+just a thin pointer.** Motivated by designing the admin UI's
+`es-event-card` component (headers/body/children panels) — rendering
+"child events" (what was caused by this one) needs the *reverse* of
+everything designed so far for `es-links`: existing design only lets a
+client walk backward (read an event's own links, fetch what it points
+at); finding events that point *at* a given one needs a real reverse
+index, keyed by link name, over the full event corpus. Scanning every
+per-topic table to answer that is infeasible; one shared table with the
+full event content is what makes it tractable.
+
+**This capability ("walk forward" — find what a given event caused) is
+being elevated to a general, wire-protocol-level feature, not an
+admin-UI-internal detail.** It's proven critical for debugging
+application-level behavior in the user's own prior experience with a
+comparable system, and is expected to matter for other applications
+too — any `client-sdk` consumer should be able to query it, not just
+the admin UI.
+
+**Concrete design: a dedicated `link_edges` table** — `(link_key,
+target_id, source_id)`, one row per entry in an event's `es-links`
+map. An event with id `C` and `es-links: {"physical": "A"}` produces
+one row `(physical, A, C)` — "C points at A via physical." The reverse
+query ("what points at A via physical") is
+`SELECT source_id FROM link_edges WHERE link_key = 'physical' AND
+target_id = 'A'`.
+
+**Native `FOREIGN KEY ... ON DELETE CASCADE` actually works for this
+table, unlike the original per-topic-table problem.** That problem was
+specifically that a FK can only target one fixed, named table, and the
+per-topic split had an unbounded, dynamically-growing set of targets.
+Here both `target_id` and `source_id` reference the *same* single
+table (this global event store), so `link_edges` can declare two
+ordinary FK columns, each `ON DELETE CASCADE` against it — cleanup
+happens natively whether the source event or the target event gets
+evicted first, no custom trigger needed anywhere, including on the
+global store itself (see `delete-after`, below). Same caveat as
+elsewhere: `ON DELETE CASCADE` specifically wasn't
+separately confirmed in turso's `COMPAT.md` (only general `FOREIGN
+KEY`/`PRAGMA foreign_keys` support was) — folded into
+`issue-019f76f4-...-verify-mvcc-single-global-event-store.md`'s
+verify-don't-assume list rather than a new issue.
+
+**Wire exposure: two routes, composing already-established
+mechanisms, not new wire concepts.**
+`GET /events/v1/{group}/{topic}/{id}/links/{key}` (one specific link
+key) and `GET /events/v1/{group}/{topic}/{id}/links` (all keys, no key
+segment — matching the with/without-id convention already used for
+Projections and range-reads) both return a `multipart/mixed` bundle of
+the matching events, reusing the exact bundle-response mechanism
+already built for range reads. Every returned part carries an
+`es-link-key` header identifying which reverse-link key it matched
+under — on *both* routes, even though it's redundant on the
+single-key variant, so `es-event-card`'s rendering can treat results
+from either route identically. No separate "list of keys" part: that
+would be fully redundant information, derivable by just collecting the
+distinct `es-link-key` values already present across whatever parts
+came back — zero reverse-links just means an empty bundle, no
+special-casing.
+
+**Per-event TTL, not per-topic TTL looked up at eviction time: a
+`delete-after: timestamp` column, computed once at ingestion** from
+whatever the topic's TTL configuration was *at that moment* — not a
+join against the topic's *current* TTL setting when eviction runs.
+This resolves a real semantic ambiguity a naive design would leave
+open: if an operator changes a topic's TTL setting, already-ingested
+events keep the retention they were ingested under; only future
+ingestions see the new setting. TTL eviction becomes a single uniform
+query (`DELETE WHERE delete_after < now()`) against one table, with no
+per-topic lookup needed at eviction time at all.
+
+**`delete-after` is what obsoletes the trigger design entirely, not
+just an alternative to it.** The original trigger existed because this
+table needed to *react* to other tables' deletions (per-topic tables
+were the source of truth for eviction timing). Now the roles are
+inverted: this table is its own source of truth for eviction (via
+`delete-after`), so it doesn't react to anything — and because it's
+one fixed, named table, anything that needs to clean up alongside it
+(`link_edges`, and any per-topic ordering indexes, if those survive)
+can use a plain, native `FOREIGN KEY ... ON DELETE CASCADE` pointing
+*at* it. The trigger was a workaround for a structural problem (many
+dynamic targets) that no longer exists once everything collapses into
+one table.
+
+**`delete_after = NULL` means never-evict — no special-casing needed.**
+Standard SQL comparison semantics already do the right thing: any
+comparison against `NULL` evaluates to `NULL`, not `TRUE`, so `WHERE
+delete_after < now()` naturally excludes null-`delete_after` rows from
+eviction with no `IS NOT NULL` guard or sentinel far-future timestamp
+needed. This is ANSI SQL behavior, not a turso-specific claim — doesn't
+need the same verify-don't-assume treatment as the turso-specific
+claims elsewhere in this design. A never-evicted row can still be
+removed later by an explicit admin purge, and `link_edges`'
+FK+CASCADE still fires correctly regardless of *why* a row was
+deleted.
+
+**Retroactive TTL changes are still possible — per-event TTL isn't a
+one-way door, it just makes them explicit instead of implicit.**
+Changing a topic's TTL config alone only affects future ingestions
+(the safe default). An operator wanting existing rows to also pick up
+a new retention needs a separate, opt-in action: `topic.changed { ttl:
+..., recalculateExisting: true }` triggering a bulk `UPDATE` over the
+topic's existing rows — chunked/self-paced the same way ordinary TTL
+eviction already is (`per-group-storage-layout`), not one giant
+transaction. **The recalculation formula is itself a knob, not a
+single fixed behavior:** `relative` mode recomputes each row from *its
+own* original ingestion time (`delete_after = ingestion_time +
+new_ttl`) — for "extend/shorten the rolling retention window"; `absolute`
+mode sets every matching row to one fixed timestamp regardless of when
+it was ingested (`delete_after = fixed_timestamp`) — for a hard
+compliance deadline ("everything gone by this date"), a genuinely
+different need from a rolling window, not just an implementation
+variant of it.
+
+**Open, not yet decided: do per-topic tables (`{topic-id}_events`)
+survive, or fully disappear?** Per-event TTL removes the TTL-boundary
+reason for per-topic tables entirely. The remaining reason — an
+ordering index for per-topic cursor-based subscribe (`topic_id,
+log_index`) — could just as well be a secondary index on this one
+shared table rather than a separate table. If they do survive, their
+own cleanup is now trivial (native FK+CASCADE against this table, per
+above), not something requiring its own mechanism. Genuinely open
+pending further design; not resolved here.
+
+**Only the group-topic and this global event stream trivially exist —
+everything else, including the topic-metadata registry itself, is
+discoverable by reading the event stream, not special-cased.** Those
+two are structurally required by RAFT and event-sourcing directly (a
+RAFT group needs a log; event-sourcing needs an event stream); nothing
+else has that status. The topic-metadata registry (what `topic.created`
+populates) therefore isn't assumed to exist either — it bootstraps via
+an ordinary `topic.created { name: "topics", asProjection: true,
+fields: ..., rbac: ... }` event in the group-bootstrap bundle
+(Consistency and replication), self-registering the same way any other
+`asProjection: true` topic would, no special-casing beyond the two
+genuinely foundational things.
+
+**Entity-creation event-kind naming, to avoid colliding with the
+already-established entry-upsert marker:** the ordinary per-entity
+write marker (formerly `es-event-kind: projection`) is renamed to
+`projection-entry.upserted` — more precise, and it frees `projection`
+as a prefix from being ambiguous with events *about* projection types
+generally. Registering a new *type* (projection or otherwise) doesn't
+need a separate `projection-type.created` event kind at all, though —
+since topics and projection types are the same underlying concept
+(`projections-api`), it's just `topic.created` with an `asProjection`
+field, not a parallel mechanism. `fields: map<string, type>` is the
+schema declaration the generic admin-UI projection view
+(`issue-019f8008-...-admin-ui-generic-projection-view.md`) needs to
+introspect and render a table/detail view for any given
+`asProjection: true` topic without hardcoded per-type knowledge.
+
+**Depends on `issue-019f76f4-...-verify-mvcc-single-global-event-store.md`**
+for whether collapsing into one shared table preserves the
+non-contending concurrent-write property the original per-topic split
+was built to provide.
+
+## Relevant files
+
+- `issues/issue-019f6761-...-causal-tracing-links.md` — where the
+  original id→topic need surfaced.
+- `issues/issue-019f67cd-...-per-group-storage-layout.md` — Atomic
+  tier placement precedent; TTL-eviction chunking/pacing design; the
+  per-topic-table split this issue's expansion may simplify or replace.
+- `vision.md` (Causal tracing) — `replica-origin`'s existing
+  full-position shape, the precedent for cross-group references.
+- `issues/issue-019f6c82-...-topic-projection-unification-consequences.md`
+  — open question of whether this store needs to resolve
+  projection-type destinations too, now that a projection write is
+  just an event with its own `es-id`.
+- `issues/issue-019f76f4-...-verify-mvcc-single-global-event-store.md`
+  — the MVCC-conflict-detection verification this expansion depends on.
+- `issues/issue-019f6bef-...-event-point-lookup-api.md` — the read
+  side that uses this store to resolve bare-id lookups.
+- `issues/issue-019f80ab-...-events-evict-immediately.md` — a more
+  surgical, causal-chain-scoped sibling to the topic-scoped
+  `recalculateExisting`/GC mechanism designed here.
+
+## Next steps
+
+The reverse-links schema (`link_edges`), wire exposure (`GET
+.../{id}/links[/{key}]`), per-event TTL (`delete-after`, superseding
+the trigger design entirely), the foundational-vs-bootstrapped
+distinction, and the entity-creation naming (`projection-entry.upserted`
+vs. `topic.created { asProjection }`) are all now settled — see Grill
+Log. Still open: whether per-topic tables survive; the MVCC/FK-CASCADE
+verification this whole design depends on
+(`issue-019f76f4-...-verify-mvcc-single-global-event-store.md`).
+
+## Grill Log
+
+### 2026-07-18
+
+- Q: Should the admin UI's Events-tab design (an `es-event-card`
+  component with header/body/children panels) reopen this issue's
+  scope? — A: Yes. Rendering "children" needs a reverse-links index
+  that doesn't exist yet, and building it well motivates expanding this
+  table from a thin pointer into the full event store, with the
+  reverse-links capability itself elevated to a general, wire-protocol
+  feature rather than an admin-UI-only detail, given its proven
+  real-world debugging value. Per-event `ttl_after` (computed at
+  ingestion, not looked up per-topic at eviction time) resolves the
+  TTL-change semantic ambiguity a naive design would leave open, and
+  removes the strongest remaining reason for per-topic tables to exist
+  — though whether they fully disappear or survive as thin ordering
+  indexes is left explicitly open. Collapsing into one shared table
+  depends on verifying MVCC conflict detection still holds at row
+  granularity — tracked separately, not assumed
+  (`issue-019f76f4-...`).
+
+### 2026-07-20
+
+- Q: Concrete reverse-links schema and wire exposure? — A: A dedicated
+  `link_edges (link_key, target_id, source_id)` table, one row per
+  `es-links` entry per event. Unlike the original per-topic-table FK
+  problem, native `FOREIGN KEY ... ON DELETE CASCADE` actually works
+  here — both `target_id` and `source_id` reference the *same* single
+  table (this global store), so cleanup on either the source or target
+  event's eviction happens natively, no custom trigger needed for this
+  table specifically (verification of `ON DELETE CASCADE` itself still
+  folded into `issue-019f76f4-...`, not assumed). Wire exposure: `GET
+  /events/v1/{group}/{topic}/{id}/links/{key}` (one key) and `GET
+  /events/v1/{group}/{topic}/{id}/links` (all keys, no key segment,
+  matching the existing with/without-id convention) both return a
+  `multipart/mixed` bundle, reusing the range-read bundle mechanism.
+  Every part carries `es-link-key` identifying which key it matched —
+  on both routes, for a uniform shape `es-event-card` can render
+  identically regardless of source route. No separate "list of keys"
+  part — fully derivable from the `es-link-key` values already present;
+  zero reverse-links is just an empty bundle.
+- Q: What actually trivially exists vs. what must self-register? — A:
+  Only the group-topic and this global event stream — both
+  structurally required by RAFT/event-sourcing directly. Everything
+  else, including the topic-metadata registry itself, bootstraps via
+  an ordinary `topic.created { name: "topics", asProjection: true,
+  fields: ..., rbac: ... }` event, no special-casing beyond those two.
+- Q: Does `es-event-kind: projection` (entry-upsert) collide with
+  registering a new projection *type*? — A: Renamed the entry-upsert
+  marker to `projection-entry.upserted` (more precise, frees
+  `projection` as a prefix from ambiguity). Registering a type doesn't
+  get its own `projection-type.created` event kind, though — since
+  topics and projection types are the same underlying concept, it's
+  just `topic.created { asProjection: true, fields: map<string, type>,
+  ... }`, not a parallel mechanism. `fields` is what the generic
+  admin-UI projection view needs to introspect and render any
+  `asProjection: true` topic without hardcoded per-type knowledge.
+- Q: Does per-event TTL change anything about the trigger-based
+  cleanup design? — A: Yes, decisively — `delete-after: timestamp`
+  (renamed from `ttl_after`) doesn't just add per-event TTL, it
+  **obsoletes the trigger design entirely**. The trigger existed
+  because this table needed to react to other tables' deletions; now
+  this table is its own source of truth for eviction and reacts to
+  nothing, so anything needing to clean up alongside it (`link_edges`,
+  surviving per-topic tables) uses plain native `FOREIGN KEY ... ON
+  DELETE CASCADE` against it instead.
+- Q: Can a topic's TTL still be changed retroactively for
+  already-ingested rows, given `delete_after` is computed once at
+  ingestion? — A: Yes, but explicitly, not implicitly — changing the
+  config alone only affects future ingestions; retroactive recalculation
+  is a separate, opt-in `topic.changed { ttl, recalculateExisting: true
+  }` action, chunked/self-paced the same way ordinary TTL eviction is,
+  not one giant `UPDATE`. The recalculation formula is itself a knob:
+  `relative` (recompute from each row's own ingestion time) for
+  extending/shortening a rolling window, vs. `absolute` (one fixed
+  timestamp for every matching row) for a hard compliance deadline —
+  genuinely different needs, not two implementations of the same thing.
+- Q: How is "never evict" expressed? — A: `delete_after = NULL` —
+  standard SQL comparison semantics already exclude `NULL` rows from
+  `WHERE delete_after < now()` with zero special-casing (any comparison
+  against `NULL` is `NULL`, not `TRUE`). This is ANSI SQL behavior, not
+  a turso-specific claim needing separate verification.

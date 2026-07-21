@@ -1,0 +1,63 @@
+# Consequences of unifying topics and projection types
+
+## Context
+
+Discovered while grilling `issue-019f6761-...-projections-api.md` —
+topics and projection types turn out to be the same underlying
+concept (both are named, addressable, `{entity}.created`-minted
+destinations with an Atomic-tier metadata projection), differing only
+in `apply()`'s demux behavior: append-into-`{topic}_events` (subject
+to TTL) vs. upsert-into-`{type}_projections` (replace-by-`es-id`).
+This collapses `PUT` entirely — a projection write becomes an ordinary
+`POST /events/v1/{group}` with `es-event-kind: projection`, reusing
+`es-topic` (which destination) and `es-id` (which entity), including
+the same `multipart/mixed` atomic-bundle mechanism events already
+have.
+
+This is a deliberately **not-fully-thought-through** insight — captured
+now so nothing breaks silently, not resolved.
+
+**Open consequences to check, none decided yet:**
+
+1. Does External-tier writes' "skip RAFT consensus entirely" (today's
+   `PUT` behavior) become a tunable knob (stated preference: default to
+   going through consensus, generally preferable for durability, with
+   an opt-out for when latency matters more) — and is that opt-out a
+   genuinely new axis, or the extreme end of an existing Durability
+   tiers axis (the existing three axes — `fsync`, quorum-ack-before-
+   read, forward-before-consensus — all assume consensus happens at
+   all and tune *how*; skipping consensus entirely is a more extreme
+   point not obviously covered by any of them)?
+2. Does the global per-group event store
+   (`issue-019f6bef-...-global-per-group-event-store.md`, renamed/
+   expanded from `event_topic_index`) need to resolve projection-type
+   destinations too, not just topics, now that a projection write is
+   just an event with its own `es-id`?
+3. Does a projection type become subscribable the same way a topic is
+   (a client watching its own upsert-event-stream directly via `GET
+   .../subscribe`, instead of recomputing locally from source events
+   per Client model's Push+local-projection pattern) — and if so, does
+   that change or duplicate the existing "stay live" story?
+4. Does the read API stay split (`GET
+   /projections/v1/{group}/{type}/{id}` vs. the event point-lookup API,
+   `issue-019f6bef-...-event-point-lookup-api.md`) or merge into one,
+   now that the underlying storage concept is unified?
+5. Does `vision.md`'s TTL section ("two independent things: event
+   window TTL vs projection TTL") still hold as stated now that storage
+   is unified, or does something need reconciling?
+6. Naming: does "topic" remain the right umbrella term for both
+   append-only and overwrite destinations, or does a new general term
+   make more sense with "topic" and "projection type" as two
+   specializations?
+
+## Relevant files
+
+- `vision.md` (Core model > Projections section — the unification
+  paragraph just added).
+- `issues/issue-019f6761-...-projections-api.md` — where this
+  surfaced.
+- `issues/issue-019f6bef-...-global-per-group-event-store.md`
+- `issues/issue-019f6bef-...-event-point-lookup-api.md`
+- `issues/issue-019f76f4-...-verify-mvcc-single-global-event-store.md`
+- `issues/issue-019f67cd-...-per-group-storage-layout.md` —
+  Durability tiers axis reconciliation.
