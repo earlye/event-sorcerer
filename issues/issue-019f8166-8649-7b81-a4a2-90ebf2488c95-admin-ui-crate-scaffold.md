@@ -36,6 +36,19 @@ Scope:
 - `issues/issue-019f6762-...-minimal-admin-scoped-authz.md` —
   `SecurityContext`/trait pattern to wire in at this crate's boundary.
 
+## Blocked by
+
+- `issue-019f6760-...-multi-group-instantiation-routing.md`
+- `issue-019f6760-...-events-api.md`
+- `issue-019f6761-...-client-sdk-crate.md`
+
+All three are design-resolved only, not yet implemented — this crate
+needs a real, live `client-sdk` connection over WS to a running group,
+not a stub. These are separate infra issues, not siblings from the
+admin-ui epic's 3-way split (see Blocking, below) — shovel-ready for
+`md-issue-fix` in the order listed (routing → events-api →
+client-sdk-crate).
+
 ## Blocking
 
 - `issue-019f8008-...-admin-ui-events-tab.md` — needs a running
@@ -45,12 +58,17 @@ Scope:
 ## Next steps
 
 Paused mid-`md-issue-fix` (2026-07-21) — see Grill Log below for why.
-Re-run `/md-issue-fix` on this issue once
-`issue-019f6760-...-multi-group-instantiation-routing.md`,
-`issue-019f6760-...-events-api.md`, and
-`issue-019f6761-...-client-sdk-crate.md` have real Rust implementations
-(not just resolved designs), so this crate can be a genuine
-`client-sdk` consumer against a live WS route instead of a stub.
+Re-run `/md-issue-fix` on this issue once all three `Blocked by` issues
+above have real Rust implementations (not just resolved designs), so
+this crate can be a genuine `client-sdk` consumer against a live WS
+route instead of a stub.
+
+Open thread for next grill session: whether a partial scaffold (crate
+skeletons, handlebars base layout only, no router/WS logic) is worth
+building before the three blockers land, or whether that risks
+throwaway work given `client-sdk-crate`'s and `events-api`'s designs
+still shape `es-admin-sdk`'s router signature. Leaning toward waiting
+(see 2026-07-23 Grill Log entry) but not yet decided.
 
 ## Grill Log
 
@@ -81,3 +99,16 @@ Re-run `/md-issue-fix` on this issue once
   the three prerequisite issues above already exist and are
   shovel-ready for `md-issue-fix` in dependency order (routing →
   events-api → client-sdk-crate); no new issue needed.
+
+### 2026-07-23
+
+- Q: Is this issue one of the 3 implementation issues split from the
+  admin-ui epic, and is another of those 3 a prereq of this one? — A:
+  This issue is one of the 3 (crate scaffold, events-tab, generic-
+  projection-view), but it's upstream, not downstream — the `Blocking`
+  section lists the other two because they need this scaffold's
+  running process/routing skeleton, not the reverse. This issue's own
+  prereqs (now given an explicit `Blocked by` section) are three
+  separate, epic-adjacent infra issues — multi-group-instantiation-
+  routing, events-api, client-sdk-crate — not siblings from the 3-way
+  split.
