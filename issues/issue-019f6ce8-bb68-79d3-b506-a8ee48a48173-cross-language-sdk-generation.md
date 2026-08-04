@@ -31,17 +31,67 @@ committing to building that generalization now — noted for future
 reference only.
 
 Rust itself is intended to eventually be one of the prompt-generated
-targets too (dogfooding), not just JS — but not for the immediate
-`client-sdk-crate` issue, which hand-rolls the Rust SDK directly
-first, with an explicit plan to migrate it to the prompt-generated
-model later once this mechanism exists.
+targets too (dogfooding). **Superseded 2026-07-27:** originally this
+was deferred ("not for the immediate `client-sdk-crate` issue, which
+hand-rolls the Rust SDK directly first"), but that hand-roll-then-
+migrate plan has been dropped — see this issue's Grill Log. Rust is
+now this issue's *first* generated target, generated directly.
 
 ## Relevant files
 
 - `issues/issue-019f6761-...-client-sdk-crate.md` — where this
-  surfaced, and where the hand-rolled Rust SDK is being tracked
-  meanwhile.
+  surfaced. **Superseded 2026-07-27** (see that issue's Grill Log and
+  this issue's own below): no longer just "where the hand-rolled Rust
+  SDK is tracked meanwhile" — that issue's closed-out design (its Grill
+  Log) is now this issue's language-neutral specification input, and
+  this issue now blocks it rather than being non-blocking.
 - `standards.md` (Patching forked dependencies via NQAF) — the pattern
   this parallels.
 - `issues/resolved/resolved-019f3da9-...-implement-admin-ui.md` — the concrete
   JS-need driver.
+
+## Next steps
+
+**Blocked-by** the events API / projections API / `event-sorcerer-wire`
+crate existing (inherited transitively from `client-sdk-crate`, since
+this issue now produces that crate's actual deliverables). **Blocking**
+`client-sdk-crate` (see 2026-07-27 Grill Log below — direction flipped
+from the original non-blocking split).
+
+Concrete mechanism identified: `pdd-orchestrate` (existing tool —
+prompts in, an LLM generates a PR implementing them, running
+hand-maintained acceptance tests as part of its own iterate/retry loop
+until they pass). This covers most of "regenerate + verify" from this
+issue's original Context. Remaining open work: write the acceptance
+tests, and resolve whether `client-sdk-crate`'s Grill Log becomes a
+standalone spec doc (paused mid-question, see that issue). Rust ships
+as the first generated target (not JS first as originally implied),
+per `client-sdk-crate`'s 2026-07-27 decision to skip hand-rolling.
+
+## Grill Log
+
+### 2026-07-27
+
+- Q: Is there now a concrete mechanism for the generate→test→retry
+  loop this issue's Context calls for, or is that still conceptual? —
+  A: Concrete — `pdd-orchestrate` (existing tool the user already has:
+  takes a series of prompts, an LLM generates a PR implementing them)
+  runs the hand-maintained acceptance tests as part of its own
+  iteration loop, retrying until they pass. This is most of the
+  "regenerate + verify" mechanism this issue needed to design from
+  scratch; grilled in detail on `client-sdk-crate`'s 2026-07-27 entry,
+  since it surfaced there first.
+- Q: Does this change which language ships first? — A: Yes — Rust,
+  not JS, despite JS being the concrete original driver (admin UI).
+  Once `pdd-orchestrate` closes the loop and hand-rolling is dropped,
+  there's no reason to sequence by "which language is needed for a
+  concrete consumer first" — Rust is simply the reference target
+  since `client-sdk-crate`'s spec was written with Rust naming/idioms
+  first.
+- Open, unresolved when this session paused (grilling interrupted, to
+  resume): whether `client-sdk-crate`'s Grill Log gets promoted to a
+  standalone `client-sdk-spec.md` (or similar) as the durable
+  language-neutral input the generation prompts point at, versus
+  staying in that issue file. Leaning toward promoting it (issue files
+  eventually archive to `issues/resolved/`; a generation prompt needs a
+  reference that doesn't move), not yet confirmed.

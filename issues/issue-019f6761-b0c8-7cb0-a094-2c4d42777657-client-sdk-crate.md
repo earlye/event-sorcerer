@@ -40,9 +40,16 @@ continues.
 
 ## Next steps
 
-Scoped to the Rust side only (cross-language generation is tracked
-separately). Design work is done (see Grill Log) — remaining work is
-implementation, not further grilling.
+**Superseded 2026-07-27** (see Grill Log): no longer hand-rolling Rust
+first. Blocked-by `issue-019f6ce8-...-cross-language-sdk-generation.md`
+— this issue's design work (the Grill Log below) now serves as the
+language-neutral specification that issue's generation mechanism
+generates Rust *and* JavaScript clients from, verified against
+hand-maintained acceptance tests. Not independently actionable for
+implementation until that mechanism exists. Still open: whether this
+spec should be promoted out of this issue file into a standalone doc
+(see cross-language-sdk-generation's Grill Log) — grilling paused
+mid-question, to resume.
 
 ## Grill Log
 
@@ -151,3 +158,34 @@ implementation, not further grilling.
     without strong enums. Both reduce to the identical mechanism.
 
 This closes out `client-sdk-crate`'s design work.
+
+### 2026-07-27
+
+- Q: Does the existence of `pdd-orchestrate` (an existing tool: takes a
+  series of prompts, an LLM generates a PR implementing them, running
+  hand-maintained acceptance tests as part of its own iterate/retry
+  loop) change the "hand-roll Rust first, migrate to generation later"
+  plan? — A: Yes — go straight to generated Rust (and JS), skipping
+  the hand-rolled step entirely. The original reason to hand-roll first
+  was to avoid coupling API-design iteration with generation-mechanism-
+  building; design is now closed (this Grill Log is concrete enough to
+  write acceptance tests directly from spec), and `pdd-orchestrate`
+  already closes the generate→test→retry loop, so that reason no
+  longer applies. Mental model going forward: "here's the
+  language-neutral specification (this Grill Log), write Rust and
+  JavaScript clients [from it via pdd-orchestrate]."
+- Q: Does this flip the blocking direction with
+  `cross-language-sdk-generation`? — A: Yes, explicitly. It was
+  originally split out as *not blocking* this issue (hand-rolled Rust
+  didn't need the generation mechanism). Now this issue's actual Rust
+  deliverable can't be produced until that issue's pdd-orchestrate-
+  based mechanism and acceptance tests exist — `client-sdk-crate` is
+  now blocked-by `cross-language-sdk-generation`, not independent of
+  it. Recorded in both issues' Context/Next-steps.
+- Open, unresolved when this session paused: whether this issue's
+  Grill Log (as the language-neutral spec) should be promoted to a
+  standalone doc (e.g. `client-sdk-spec.md`) so generation prompts have
+  a durable reference outside an issue file that will eventually get
+  archived to `issues/resolved/`, or whether the issue file stays the
+  reference. Leaning toward promoting it, not yet confirmed — resume
+  here.
