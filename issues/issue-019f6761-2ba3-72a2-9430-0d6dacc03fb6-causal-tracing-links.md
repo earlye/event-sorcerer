@@ -35,10 +35,9 @@ since entries span both causation and attribution, e.g. `actor`).
 of `es-links` entirely — not part of the original scope, and a
 correction to a design later issues already built on. What remains:
 
-- Respec the `replica-origin` links key as a standalone, 1:n
-  **event-provenance** list of full position triples, forward-
-  accumulated only, carried as its own header. Header name still open
-  (`stream-position` vs `es-provenance` vs something else).
+- Respec the `replica-origin` links key as the standalone, 1:n
+  `es-positions` header — full position triples, forward-accumulated,
+  each entry timestamped (see Grill Log for the settled shape).
 - Decide whether the header is restricted to replicator-class
   identities, since a sender's claimed upstream positions are
   unverifiable by the receiving group — a thread for
@@ -240,3 +239,18 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   property. That remains worth doing *as well* — it gives an alertable
   time-series the per-event column doesn't — but it can't answer
   "why is this specific event three days stale."
+- Q: What is the header called, and how is it encoded? — A:
+  **`es-positions`**, one header with a JSON **array** value, mirroring
+  `es-links`' one-JSON-valued-header precedent (array rather than
+  object, since this is a list, not a name-keyed map). Each element is
+  `{group, topic, index, observed-at, upstream-observed-at?}`. Rejected
+  `stream-position`: `stream` already carries two loads in `vision.md`
+  (37 uses — "the event stream" as the subscribe feed at ~line 156,
+  642, 726, and "upstream/downstream" as replication direction at ~line
+  84, 827-840), so `stream-position` most naturally reads as "position
+  within the subscribe feed," i.e. bare `log_index` — narrower than the
+  `(group, topic, log-index)` triple this holds. `CONTEXT.md` also has
+  no **Stream** entry to disambiguate, while **Event position** is
+  already canonical there. The domain term stays **Event provenance**
+  (what the field is for); `es-positions` is its wire encoding, the
+  same way **Projection**'s glossary entry cites its own routes.

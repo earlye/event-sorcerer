@@ -109,10 +109,16 @@ downstream, because a group's replicated state must be derivable from
 that group's own log. Deliberately *not* a causal-tracing **Link** — a
 link references another event, provenance locates this one — so it is
 its own concept with its own storage, not a key in the links map.
+Carried on the wire as the single JSON-array-valued `es-positions`
+header, one element per entry; each entry pairs an **Event position**
+with the observing group's own receipt timestamp, and optionally the
+upstream timestamp its sender claimed (a lag measurement only — never
+an ordering key, since the two clocks are unsynchronized).
 _Avoid_: `replica-origin` (retired — it framed this as replica-only
 metadata carried as a links key, and both halves were wrong); "parent
-map" (retired with `4b7f`, superseded by **Link**). The wire/field
-name for this is not yet settled.
+map" (retired with `4b7f`, superseded by **Link**); "stream position"
+(rejected — `stream` already means both the subscribe feed and
+replication direction, and the singular misreads a 1:n field).
 
 **Link**:
 A named, directed reference from one event to **another** event, in a
