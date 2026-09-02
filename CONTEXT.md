@@ -100,12 +100,31 @@ remote clients; deployed by, and trusted by, the operator running the
 instance. Never produces a persisted projection other consumers rely
 on — its results are request-scoped, not a new projection type.
 
-**`replica-origin`**:
-The reserved causal-tracing parent-map key a replica uses to record
-its source **position** (`{group, index}`), not a different event's
-id — there isn't one, since identity doesn't change on replication.
-Just another named key in the same generic parent map used for
-everything else, not a special mechanism.
+**Event provenance**:
+The 1:n list of **Event positions** a specific copy of an event has
+travelled through — the position it was published at, plus one entry
+per upstream hop a replicator forwarded it from. Forward-accumulated
+only: a copy knows every position upstream of itself and none
+downstream, because a group's replicated state must be derivable from
+that group's own log. Deliberately *not* a causal-tracing **Link** — a
+link references another event, provenance locates this one — so it is
+its own concept with its own storage, not a key in the links map.
+_Avoid_: `replica-origin` (retired — it framed this as replica-only
+metadata carried as a links key, and both halves were wrong); "parent
+map" (retired with `4b7f`, superseded by **Link**). The wire/field
+name for this is not yet settled.
+
+**Link**:
+A named, directed reference from one event to **another** event, in a
+per-event map of `link name -> target event id`, carried on the wire as
+the single JSON-object-valued `es-links` header. Values are always
+bare event ids, always local to the event's own group. Names are
+open-ended and application-definable (`audit`, `billing`), with
+`physical` and `logical` conventional for causation and `actor` for
+attribution — a distinct relationship that shares the same mechanism,
+and one a lineage view should render distinctly.
+_Avoid_: "parent" (retired with `4b7f` — entries span both causation
+and attribution)
 
 ## Flagged ambiguities
 

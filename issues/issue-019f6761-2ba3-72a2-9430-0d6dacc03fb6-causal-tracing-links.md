@@ -31,9 +31,28 @@ since entries span both causation and attribution, e.g. `actor`).
 
 ## Next steps
 
-None remaining — see Grill Log. This issue's original scope is fully
-resolved, either directly by grilling `events-api` or by the two
-issues it spun out below.
+**Reopened 2026-09-02** (see Grill Log). Positions are being pulled out
+of `es-links` entirely — not part of the original scope, and a
+correction to a design later issues already built on. What remains:
+
+- Respec the `replica-origin` links key as a standalone, 1:n
+  **event-provenance** list of full position triples, forward-
+  accumulated only. Wire/field name still open (`stream-position` vs
+  `es-positions` vs something else).
+- Update `vision.md` — Causal tracing (~line 99-111) and Carrying
+  causal-tracing metadata over the wire (~line 1457) both still
+  describe `replica-origin` as an ordinary links entry with a string
+  value, and ~line 110's "no separate replication metadata concept is
+  needed" is now the claim being reversed.
+- Update `issue-019f6bef-...-global-per-group-event-store.md`'s
+  `link_edges` design (~line 54-76), whose two-FK-`ON DELETE CASCADE`
+  claim only holds once positions are out of the links map.
+- Update `issue-019f6760-...-events-api.md`'s header set if the
+  provenance list travels as its own header.
+
+The rest of the original scope stays resolved: the links model, its
+wire encoding, the `{entity}.created`-id convention, actors-as-entities,
+and the rejection of server-side recursive graph-walking.
 
 ## Grill Log
 
@@ -68,5 +87,60 @@ issues it spun out below.
   on the Projections API's existing `GET .../{type}/{id}` point-lookup
   precedent.
 
-This issue is now closed out — its remaining open threads live in the
-two spun-out issues above.
+That closed out the issue's original scope; its threads at the time
+moved to the two spun-out issues above. Reopened 2026-09-02, below.
+
+### 2026-09-02
+
+- Q: `link_edges`
+  (`issue-019f6bef-...-global-per-group-event-store.md`, ~line 54-76)
+  gives every `es-links` entry two `FOREIGN KEY ... ON DELETE CASCADE`
+  columns into the group's own event store, and leans on both columns
+  targeting that one table as the reason no custom cleanup trigger is
+  needed anywhere. How does that hold for `replica-origin`, whose value
+  is a `{group, index}` position in a *foreign* group? — A: It doesn't,
+  and it can't be patched by pointing at an id instead: a replica keeps
+  its source's identity (the same UUID), so `target_id` would equal
+  `source_id` — a self-link carrying no information. That's precisely
+  why the key records a position rather than an id in the first place.
+  As designed, every replicated event would FK-violate on insert.
+- Q: Fix it with a per-key exception inside `link_edges`, a second table
+  for position-valued keys, a uniform string encoding of positions, or
+  by pulling positions out of `es-links` altogether? — A: Pull them
+  out. A link references *another event*; a position locates *this*
+  event — they only ever shared a map for the convenience `vision.md`
+  (~line 110) brags about ("no separate replication metadata concept is
+  needed"), and that convenience is exactly what breaks the schema.
+  With positions gone, `es-links` is uniformly `name -> local event
+  id`, string-valued, and `link_edges`' two-FK-CASCADE design holds
+  with no exceptions.
+- Q: Locally-produced events have positions too — is this really a
+  replica-only concept? — A: No, and framing it as one was the original
+  mistake. `log_index` is already server-emitted read-side metadata on
+  subscribe delivery (`vision.md` ~line 1540) and deliberately absent
+  from the publish header set (~line 1443-1470): a publisher can't
+  supply it, since the index doesn't exist until the log appends the
+  entry. So a local position already exists in the model — just
+  unnamed, and under-specified next to `CONTEXT.md`'s canonical Event
+  position triple `(group, topic, log-index)`. The replacement concept
+  covers local and upstream positions uniformly, and carries the full
+  triple rather than `{group, index}`.
+- Q: If the provenance list is 1:n, which positions can a group actually
+  know — the ones an event came *through*, the ones it was replicated
+  *to*, or everything the local instance happens to hold across the
+  groups it joined? — A: Forward-accumulated provenance only. Each copy
+  carries the positions it came through, appended one hop at a time by
+  the replicator, plus its own: A→B→C leaves C's copy holding A's, B's
+  and C's positions, while A's copy never learns that B or C exist.
+  This is the only one of the three derivable from a group's own log,
+  which replicated state has to be — every member of a group must
+  compute an identical set. Rejected: a **downstream replica registry**
+  (needs a replica→source back-channel, mutates rows post-commit, is
+  never authoritative since a replica may exist without having
+  reported, and couples groups in exactly the way `vision.md` avoids by
+  putting group placement/discovery out of scope); and an
+  **instance-local index across joined groups** (exploits `rafts=`
+  multi-group membership so it needs no back-channel, but it isn't
+  replicated state — two members of the same group would disagree about
+  its contents — and it needs a new instance-level store outside
+  `per-group-storage-layout`'s per-group model).
