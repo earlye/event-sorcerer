@@ -37,8 +37,16 @@ correction to a design later issues already built on. What remains:
 
 - Respec the `replica-origin` links key as a standalone, 1:n
   **event-provenance** list of full position triples, forward-
-  accumulated only. Wire/field name still open (`stream-position` vs
-  `es-positions` vs something else).
+  accumulated only, carried as its own header. Header name still open
+  (`stream-position` vs `es-provenance` vs something else).
+- Decide whether the header is restricted to replicator-class
+  identities, since a sender's claimed upstream positions are
+  unverifiable by the receiving group — a thread for
+  `issue-019f6762-...-minimal-admin-scoped-authz.md`.
+- Enumerate the sender-local forwarding policies worth supporting
+  (all hops / origin only / last N / none), since sender-side
+  truncation is the only thing bounding chain growth across repeated
+  re-replication.
 - Update `vision.md` — Causal tracing (~line 99-111) and Carrying
   causal-tracing metadata over the wire (~line 1457) both still
   describe `replica-origin` as an ordinary links entry with a string
@@ -47,8 +55,11 @@ correction to a design later issues already built on. What remains:
 - Update `issue-019f6bef-...-global-per-group-event-store.md`'s
   `link_edges` design (~line 54-76), whose two-FK-`ON DELETE CASCADE`
   claim only holds once positions are out of the links map.
-- Update `issue-019f6760-...-events-api.md`'s header set if the
-  provenance list travels as its own header.
+- Update `issue-019f6760-...-events-api.md`'s header set — the
+  provenance list is its own header, so it joins `es-event-kind`,
+  `es-id`, `es-topic`, `es-links` in the concrete header set, and joins
+  `log_index` in the subscribe-delivery metadata frame (which it
+  arguably subsumes).
 
 The rest of the original scope stays resolved: the links model, its
 wire encoding, the `{entity}.created`-id convention, actors-as-entities,
@@ -144,3 +155,28 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   replicated state — two members of the same group would disagree about
   its contents — and it needs a new instance-level store outside
   `per-group-storage-layout`'s per-group model).
+- Q: Does the stored list include the copy's own position, or only the
+  upstream hops it was forwarded from? — A: The full list, own position
+  included — but the own entry is **server-appended at publication**,
+  never sender-supplied. The sender contributes only the upstream hops
+  it chose to pass along; the receiving group appends
+  `(this-group, topic, log-index)` once the log assigns the index. That
+  dissolves the chicken-and-egg (a publisher genuinely cannot know its
+  own index) without splitting the concept into a stored half and a
+  derived half. The append is deterministic in `apply()` — the entry's
+  own index, the topic from the event, the group ambient — so every
+  member of the group computes an identical list, which is what makes
+  it legal replicated state.
+- Q: Who decides what upstream provenance travels with a published
+  event? — A: The sender, by a policy local to the sender. The
+  receiving group does not curate it, and importantly *cannot* verify
+  it: validating a claimed upstream position would mean querying the
+  foreign group, and `vision.md` puts group discovery/placement out of
+  scope. Two consequences to carry forward: provenance entries are
+  **claims by the publisher**, advisory rather than authoritative
+  (consistent with the "best-effort ordering" framing at `vision.md`
+  ~line 107), so an ordinary client can forge them and authz may want
+  the header restricted to replicator-class identities; and
+  sender-local truncation is the **only** bound on chain growth, since
+  a mirror-of-a-mirror-of-a-mirror otherwise accumulates a hop per
+  re-replication forever.
