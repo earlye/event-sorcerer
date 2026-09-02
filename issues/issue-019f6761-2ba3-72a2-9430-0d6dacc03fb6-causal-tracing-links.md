@@ -180,3 +180,29 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   sender-local truncation is the **only** bound on chain growth, since
   a mirror-of-a-mirror-of-a-mirror otherwise accumulates a hop per
   re-replication forever.
+- Q: When the same event id reaches a group twice by different
+  replication paths (a diamond: `A→B→D` and `A→C→D`), dedup's
+  `ON CONFLICT (id) DO NOTHING` drops the second arrival — does its
+  provenance go with it? — A: No, merge it: dropping it is
+  destructive for no good reason. Provenance becomes an unordered
+  **set** of position entries unioned across arrivals, with each entry
+  carrying a **first-observed timestamp**, which recovers the ordering
+  information a bare set would have lost. Merge is the same conflict
+  idiom dedup already uses — `ON CONFLICT (event_id, group, topic,
+  log-index) DO NOTHING` — which makes the union idempotent and
+  "first-observed" true by construction, since an entry already present
+  is never overwritten. The event row still dedups exactly as designed;
+  only the provenance write is additionally non-deduped.
+- Q: Whose clock stamps a given entry — the group observing the event,
+  or the group that owns the position? — A: The owning group, at its
+  own publication time, thereafter travelling immutably with the entry.
+  This is what makes a diamond's second path legible: `C`'s entry can
+  read 6:00 while the observing group `D`'s own entry reads 5:02,
+  because `C` published its mirror later than `D` published its copy of
+  the `B` path — an ordering that is nonsense if the stamps all come
+  from the observer's clock at apply time (they would then all be
+  identical, since one publish applies a whole chain at once). It also
+  consolidates with storage: the timestamp on a copy's *own* entry is
+  the same ingestion time `delete_after = ingestion_time + ttl` already
+  needs (`issue-019f6bef-...-global-per-group-event-store.md` ~line
+  141), not a second clock reading.
