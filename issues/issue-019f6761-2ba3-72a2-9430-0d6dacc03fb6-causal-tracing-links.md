@@ -320,3 +320,28 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   of fragmentation. It earns an entry only if it names something the
   existing terms don't — most likely the *deployment topology* rather
   than the runtime object.
+- Q: What must an apprentice persist for its positions to be safe under
+  the merge key? — A: An **apprentice policy governed by a hard
+  invariant**, not a single fixed choice:
+
+  > An apprentice may reuse its group id across restarts **only if**
+  > its index is durably monotonic across restarts. Lacking durable
+  > monotonic indexing, it **must** mint a fresh group id at every
+  > start.
+
+  This makes the unsafe middle case structurally impossible rather than
+  merely discouraged — a stable id with a resetting counter would
+  re-emit index 0 after every restart, and `ON CONFLICT DO NOTHING`
+  would swallow the collision silently instead of failing loudly.
+  A single-voter JavaScript client with no persistent autoincrement is
+  the motivating instance of the ephemeral branch. Worth sharpening,
+  though: this is a **capability** question, not a language one — a
+  browser can persist (IndexedDB/`localStorage`), so a JS apprentice
+  takes the durable branch when it has verified durable state, and the
+  ephemeral branch otherwise (private window, cleared storage, storage
+  denied). The safe default is ephemeral until durability is confirmed.
+  Consequences to carry: a client group id is **not** guaranteed stable
+  or long-lived, so no consumer may treat one as a durable device
+  identity; and ephemeral ids appear in downstream groups' stored
+  provenance for as long as those events live, which is expected
+  retention, not a leak.
