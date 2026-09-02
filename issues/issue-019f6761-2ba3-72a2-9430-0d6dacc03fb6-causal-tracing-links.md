@@ -19,6 +19,18 @@ Originally titled "Causal-tracing parent map" — renamed to match
 `vision.md`'s own rename (`4b7f`, resolved: "parent map" → `links`,
 since entries span both causation and attribution, e.g. `actor`).
 
+**Reopened 2026-09-02 with a widened scope.** The links half is
+finished; what reopened it is that `replica-origin` was never a link at
+all. A link references *another event*; `replica-origin` records a
+*position* of the same event elsewhere — and that category error breaks
+`link_edges`' schema (`issue-019f6bef-...-global-per-group-event-store.md`),
+which FK-CASCADEs both of its id columns against the local event store.
+Pulling positions out of `es-links` into their own `es-positions`
+header resolves it, and cascaded into a design substantially larger
+than the original issue: a 1:n timestamped provenance set, replication
+lag measurement, and the recognition that a client keeping a local log
+is just a raft-of-one group. See "Resolved design" below.
+
 ## Relevant files
 
 - `vision.md` (Core model > Causal tracing: physical and logical
@@ -26,43 +38,127 @@ since entries span both causation and attribution, e.g. `actor`).
   actors-as-entities.
 - `vision.md` (Carrying causal-tracing metadata over the wire) — wire
   encoding (`es-links`, one JSON-valued header).
-- `issues/issue-019f6760-...-events-api.md` — where almost all of this
-  issue's actual design work happened (see Grill Log).
+- `issues/issue-019f6760-...-events-api.md` — where almost all of the
+  *links* design work happened (see Grill Log), plus the header set and
+  the `ON CONFLICT (id) DO NOTHING` dedup that `es-positions` merging
+  composes with.
+- `vision.md` (~line 893-903) — the raft-of-one/embedded-library model
+  that turns out to already describe a client-as-apprentice.
+- `vision.md` (~line 755-780, 846) — the no-cross-group-ordering
+  argument, and the open replication-lag-vs-TTL question the lag
+  measurement serves.
+- `issues/issue-019f6bef-...-global-per-group-event-store.md` —
+  `link_edges` (~line 54-76), whose FK claim this corrects, and
+  `ingestion_time` (~line 141), which shares the leader-assignment
+  requirement.
+- `issues/issue-019f6762-...-minimal-admin-scoped-authz.md` — the
+  `replicate` scope that gates position entries.
+- `issues/issue-019f6761-...-metrics-as-events-convention.md` — the
+  aggregate-lag counterpart to per-event lag.
+- `CONTEXT.md` — **Event provenance** and **Link** entries, both added
+  by this grill; `replica-origin` retired.
+
+## Resolved design: `es-positions`
+
+**Concept (`CONTEXT.md`: Event provenance).** The 1:n set of positions a
+specific copy of an event has travelled through. Forward-accumulated
+only: a copy knows every position upstream of itself and none
+downstream, because a group's replicated state must be derivable from
+that group's own log.
+
+**Wire.** One header, JSON-array-valued, mirroring `es-links`'
+one-JSON-header precedent:
+
+```
+es-positions: [
+  {"group": "...", "topic": "...", "index": 91,
+   "observed-at": "...", "group-observed-at": "..."},
+  ...
+]
+```
+
+**Per-entry semantics.**
+
+- `group`/`topic`/`index` — an **Event position**, the full triple, not
+  the `{group, index}` pair `replica-origin` used.
+- `observed-at` — the *observing* group's own leader-assigned reading,
+  uniform across every entry a single arrival inserts (so entries land
+  in cohorts, one per arrival).
+- `group-observed-at` — the *owning* group's own reading for that
+  position, set once and forwarded immutably. Optional, per sender
+  policy. Equal to `observed-at` on a copy's own entry.
+- `observed-at - group-observed-at` is replication lag from that group
+  to here. **A lag metric only, never an ordering key** — the clocks
+  are unsynchronized, so values are non-monotonic along a chain and a
+  lag can be negative. Surface a negative as evidence of skew.
+
+**Storage and merge.** Its own table, `event_id` FK-CASCADE'd to the
+global per-group event store. Duplicate arrivals of the same event id
+merge non-destructively via `ON CONFLICT (event_id, group, topic,
+index) DO NOTHING`, which makes the union idempotent and
+"first-observed" true by construction. The event row still dedups
+exactly as `events-api` designed; only the provenance write is
+additionally non-deduped.
+
+**Who may set it.** Position entries require a `replicate`-scoped
+identity on the target topic; the timestamp claim within them is
+accepted from anyone. A copy's own entry is always server-appended at
+publication — a publisher cannot supply it, since the index does not
+exist until the log appends the entry.
+
+**Determinism.** Every timestamp a group assigns must be
+leader-assigned pre-commit and carried inside the log entry, never
+`now()` in `apply()`, or members diverge.
+
+**Apprentices.** A client keeping a local log is a single-voter group
+(`vision.md` ~line 893-903), so its entries are ordinary triples under
+its own self-minted UUIDv7 group id. Hard invariant: an apprentice may
+reuse its group id across restarts **only if** its index is durably
+monotonic across restarts; otherwise it must mint a fresh id at every
+start.
 
 ## Next steps
 
-**Reopened 2026-09-02** (see Grill Log). Positions are being pulled out
-of `es-links` entirely — not part of the original scope, and a
-correction to a design later issues already built on. What remains:
+**Reopened 2026-09-02.** The links half stays resolved — model, wire
+encoding, the `{entity}.created`-id convention, actors-as-entities, and
+the rejection of server-side recursive graph-walking. What remains is
+propagating the design above:
 
-- Respec the `replica-origin` links key as the standalone, 1:n
-  `es-positions` header — full position triples, forward-accumulated,
-  each entry timestamped (see Grill Log for the settled shape).
-- Decide whether the header is restricted to replicator-class
-  identities, since a sender's claimed upstream positions are
-  unverifiable by the receiving group — a thread for
-  `issue-019f6762-...-minimal-admin-scoped-authz.md`.
-- Enumerate the sender-local forwarding policies worth supporting
-  (all hops / origin only / last N / none), since sender-side
-  truncation is the only thing bounding chain growth across repeated
-  re-replication.
 - Update `vision.md` — Causal tracing (~line 99-111) and Carrying
-  causal-tracing metadata over the wire (~line 1457) both still
-  describe `replica-origin` as an ordinary links entry with a string
-  value, and ~line 110's "no separate replication metadata concept is
-  needed" is now the claim being reversed.
+  causal-tracing metadata over the wire (~line 1457) still describe
+  `replica-origin` as an ordinary links entry with a string value, and
+  ~line 110's "no separate replication metadata concept is needed" is
+  the claim this reverses. Also worth reworking ~line 107 to cite
+  positions rather than clocks for "reconstruct best-effort ordering,"
+  and leading the ~line 755-780 argument with mundane clock skew rather
+  than the generation ship, since skew is what operators actually hit.
 - Update `issue-019f6bef-...-global-per-group-event-store.md`'s
-  `link_edges` design (~line 54-76), whose two-FK-`ON DELETE CASCADE`
-  claim only holds once positions are out of the links map.
-- Update `issue-019f6760-...-events-api.md`'s header set — the
-  provenance list is its own header, so it joins `es-event-kind`,
-  `es-id`, `es-topic`, `es-links` in the concrete header set, and joins
-  `log_index` in the subscribe-delivery metadata frame (which it
-  arguably subsumes).
-
-The rest of the original scope stays resolved: the links model, its
-wire encoding, the `{entity}.created`-id convention, actors-as-entities,
-and the rejection of server-side recursive graph-walking.
+  `link_edges` design — its two-FK-`ON DELETE CASCADE` claim only holds
+  once positions are out of the links map — and state the
+  leader-assignment requirement its `ingestion_time` silently needs.
+- Update `issue-019f6760-...-events-api.md`'s header set: `es-positions`
+  joins `es-event-kind`/`es-id`/`es-topic`/`es-links`, and in the
+  subscribe-delivery metadata frame it arguably subsumes bare
+  `log_index`.
+- Enumerate the sender-local forwarding policies worth supporting (all
+  hops / origin only / last N / none, and whether `group-observed-at`
+  travels), since sender-side truncation is the only bound on chain
+  growth across repeated re-replication.
+- Carry the `replicate`-scope gate to
+  `issue-019f6762-...-minimal-admin-scoped-authz.md`; until authz
+  exists, entries are accepted and treated as claims.
+- Decide whether **event-apprentice** earns a `CONTEXT.md` entry —
+  deliberately not added yet, since it would currently be a synonym for
+  a raft-of-one **Instance**. If it does, it likely names the
+  deployment topology, not the runtime object, and would give
+  `issue-019f66ea-...-mascot-sorcerers-apprentice.md` something to
+  depict.
+- `issue-019f8008-...-admin-ui-events-tab.md` consequence: its
+  `links[{key}]` mode iterates link keys generically, so with
+  `replica-origin` gone from the links map it needs a separate
+  provenance affordance.
+- Consider spinning `es-positions` out into its own issue — it is now
+  larger than the links work this file is named for.
 
 ## Grill Log
 
