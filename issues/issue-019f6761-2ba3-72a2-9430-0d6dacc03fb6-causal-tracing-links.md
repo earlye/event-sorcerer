@@ -282,3 +282,41 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   experiment, which reads as exotic. Skewed clocks between two ordinary
   cloud groups are the mundane instance of the same structural fact,
   and are what operators will actually hit — a better lead example.
+- Q: Who may supply `es-positions` on publish, given nothing can verify
+  a claimed foreign position? — A: Position entries require a
+  `replicate`-scoped identity on the target topic (a thread for
+  `issue-019f6762-...-minimal-admin-scoped-authz.md`; until authz
+  exists, accept and treat as claims). But the *timestamp* claim is
+  accepted from anyone, because a publisher's own observation time is
+  genuinely useful: "I noticed this at 5:00" against a commit at 6:00
+  localizes the problem to client-side queueing, network trouble, or
+  skew — none of which any server-side measurement can see. A scoped
+  replicator can still forge entries; accepted, since verifying would
+  mean querying the foreign group.
+- Q: A client has no position to hang its timestamp on — so is the
+  client's claim a scalar header, a position-less list entry, or folded
+  into the first entry? — A: None of those. **The client gets a real
+  position, because a client keeping a local log is a
+  single-voter group** — already in `vision.md` (~line 893-903): a
+  raft-of-one "degenerates to a durable, ordered local log with a
+  trivial, permanent self-leader," embedded as a library, syncing via
+  the same `remote=` push/pull already designed for it. So the `group`
+  slot legitimately holds the client's own group id (a self-minted
+  UUIDv7, generated before login), and its entries are ordinary
+  `(group, topic, log-index)` triples. No nullable position columns, no
+  position-less entries, no glossary violation — a single-voter group
+  is a **Group**, and `CONTEXT.md`'s **Instance** already permits
+  joining "zero, one, or many groups."
+  Consequence worth stating plainly: **the client/server distinction
+  softens into a gradient.** A publisher is either a degenerate
+  instance with its own id, log and positions, or a genuinely dumb
+  caller with none — and the wire protocol treats the first as an
+  ordinary upstream hop rather than a special case. Candidate name
+  floated: **event-apprentice** (which would also give the open mascot
+  issue, `issue-019f66ea-...-mascot-sorcerers-apprentice.md`, something
+  to actually depict). Deliberately **not** added to `CONTEXT.md` yet:
+  it would currently be a synonym for an existing raft-of-one
+  **Instance**, and the glossary's job is to prevent exactly that kind
+  of fragmentation. It earns an entry only if it names something the
+  existing terms don't — most likely the *deployment topology* rather
+  than the runtime object.
