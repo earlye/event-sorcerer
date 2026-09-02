@@ -193,35 +193,44 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   is never overwritten. The event row still dedups exactly as designed;
   only the provenance write is additionally non-deduped.
 - Q: Whose clock stamps a given entry — the group observing the event,
-  or the group that owns the position? — A: **The observer's own
-  wall-clock**, applied uniformly to every entry that arrival inserts.
-  A group never stores another group's clock reading, which keeps
-  `vision.md`'s hard line intact (~line 766: a foreign event lands at
-  the position corresponding to when it arrived, "not some reconstructed
-  notion of when it really happened") — the stamp is a pure local
-  receipt fact.
-  Consequence for the diamond: entries do not get individually
-  meaningful times; they arrive in **cohorts**, one per arrival, and the
-  cohort is what distinguishes the paths. `A`, `B` and `D`'s entries all
-  carry the first arrival's stamp (say 5:00); the late duplicate through
-  `C` inserts `C`'s entry at 6:00. So "first-observed" means first
-  observed *here*, and reading a single entry's stamp as "when that
-  group published it" is wrong.
-  Determinism constraint: the stamp must be **leader-assigned
-  pre-commit and carried inside the log entry**, never `now()` read in
-  `apply()` — otherwise every member computes a different value and
-  replicated state diverges. The same latent requirement applies to
-  `ingestion_time` in `issue-019f6bef-...-global-per-group-event-store.md`
-  (~line 141), which that issue never states; a copy's own-entry stamp
-  and its ingestion time should be the same single leader-assigned
-  reading, not two.
+  or the group that owns the position? — A: **Both, as two distinct
+  fields**, because they answer different questions:
+  - **`observed-at`** — the *observing* group's own wall-clock reading
+    when it inserted the entry, applied uniformly to every entry that
+    arrival brings in. So entries arrive in **cohorts**, one per
+    arrival, and the cohort is what distinguishes a diamond's paths:
+    `A`, `B` and `D`'s entries all carry the first arrival's stamp,
+    while the late duplicate through `C` inserts `C`'s entry
+    considerably later. Reading a single entry's `observed-at` as "when
+    that group published it" is wrong.
+  - **`group-observed-at`** — the *owning* group's own observation time
+    for that position, set once by that group and travelling immutably
+    thereafter. If `A` observed at 5:00 and `B` at 5:01, then the `A`
+    entry's `group-observed-at` stays 5:00 in every copy downstream,
+    forever. For a copy's own entry the two fields are equal by
+    construction.
+  Determinism constraint on `observed-at` (and on a copy's own
+  `group-observed-at`, being the same reading): it must be
+  **leader-assigned pre-commit and carried inside the log entry**,
+  never `now()` read in `apply()` — otherwise every member computes a
+  different value and replicated state diverges. The same latent
+  requirement applies to `ingestion_time` in
+  `issue-019f6bef-...-global-per-group-event-store.md` (~line 141),
+  which that issue never states; a copy's own-entry stamp and its
+  ingestion time should be one leader-assigned reading, not two.
+  Note this does mean a group stores *other* groups' clock readings, in
+  `group-observed-at`. That is reconciled with `vision.md` ~line 762-770
+  not by avoiding foreign clocks but by what the field may be used for
+  — see the next entry.
 - Q: Should an entry carry a second, upstream-claimed timestamp for
   latency tracking, or stay a single local stamp? — A: Two stamps.
-  `observed_at` is this group's own leader-assigned reading
-  (authoritative-local); `upstream_observed_at` is whatever the sender
-  claimed for that entry (unverifiable, **nullable** — included or not
-  per the same sender-local policy that already decides which hops
-  travel). Their difference is per-hop replication lag, which is
+  `observed-at` is this group's own leader-assigned reading
+  (authoritative-local); `group-observed-at` is the owning group's own
+  reading for that position, forwarded immutably (unverifiable by any
+  downstream group, and **nullable** — included or not per the same
+  sender-local policy that already decides which hops travel).
+  `observed-at - group-observed-at` on any entry is the replication lag
+  from *that* group to here, which is
   precisely the measurement `vision.md`'s open replication-lag-vs-TTL
   question needs (~line 846: upstream topics a clinic depends on "need
   TTLs wide enough to survive realistic field connectivity gaps — days,
@@ -243,7 +252,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   **`es-positions`**, one header with a JSON **array** value, mirroring
   `es-links`' one-JSON-valued-header precedent (array rather than
   object, since this is a list, not a name-keyed map). Each element is
-  `{group, topic, index, observed-at, upstream-observed-at?}`. Rejected
+  `{group, topic, index, observed-at, group-observed-at?}`. Rejected
   `stream-position`: `stream` already carries two loads in `vision.md`
   (37 uses — "the event stream" as the subscribe feed at ~line 156,
   642, 726, and "upstream/downstream" as replication direction at ~line
