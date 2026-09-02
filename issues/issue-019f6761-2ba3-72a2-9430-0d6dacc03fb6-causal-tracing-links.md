@@ -194,15 +194,25 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   is never overwritten. The event row still dedups exactly as designed;
   only the provenance write is additionally non-deduped.
 - Q: Whose clock stamps a given entry — the group observing the event,
-  or the group that owns the position? — A: The owning group, at its
-  own publication time, thereafter travelling immutably with the entry.
-  This is what makes a diamond's second path legible: `C`'s entry can
-  read 6:00 while the observing group `D`'s own entry reads 5:02,
-  because `C` published its mirror later than `D` published its copy of
-  the `B` path — an ordering that is nonsense if the stamps all come
-  from the observer's clock at apply time (they would then all be
-  identical, since one publish applies a whole chain at once). It also
-  consolidates with storage: the timestamp on a copy's *own* entry is
-  the same ingestion time `delete_after = ingestion_time + ttl` already
-  needs (`issue-019f6bef-...-global-per-group-event-store.md` ~line
-  141), not a second clock reading.
+  or the group that owns the position? — A: **The observer's own
+  wall-clock**, applied uniformly to every entry that arrival inserts.
+  A group never stores another group's clock reading, which keeps
+  `vision.md`'s hard line intact (~line 766: a foreign event lands at
+  the position corresponding to when it arrived, "not some reconstructed
+  notion of when it really happened") — the stamp is a pure local
+  receipt fact.
+  Consequence for the diamond: entries do not get individually
+  meaningful times; they arrive in **cohorts**, one per arrival, and the
+  cohort is what distinguishes the paths. `A`, `B` and `D`'s entries all
+  carry the first arrival's stamp (say 5:00); the late duplicate through
+  `C` inserts `C`'s entry at 6:00. So "first-observed" means first
+  observed *here*, and reading a single entry's stamp as "when that
+  group published it" is wrong.
+  Determinism constraint: the stamp must be **leader-assigned
+  pre-commit and carried inside the log entry**, never `now()` read in
+  `apply()` — otherwise every member computes a different value and
+  replicated state diverges. The same latent requirement applies to
+  `ingestion_time` in `issue-019f6bef-...-global-per-group-event-store.md`
+  (~line 141), which that issue never states; a copy's own-entry stamp
+  and its ingestion time should be the same single leader-assigned
+  reading, not two.
