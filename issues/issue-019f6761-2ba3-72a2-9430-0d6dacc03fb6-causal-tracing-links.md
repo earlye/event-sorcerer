@@ -263,3 +263,22 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   already canonical there. The domain term stays **Event provenance**
   (what the field is for); `es-positions` is its wire encoding, the
   same way **Projection**'s glossary entry cites its own routes.
+- Q: What does clock skew do to `group-observed-at` along a chain? —
+  A: It produces apparent time-travel, and that is **accepted, not a
+  bug to engineer around**: `A` may stamp 5:00 while its downstream `B`
+  stamps 4:59 and `B`'s downstream `C` stamps 4:58, so the values need
+  not be monotonic along a replication chain and a computed lag can
+  come out negative. Ordinary NTP skew is enough to produce this; the
+  relativistic case (`vision.md` ~line 755-780) is the same phenomenon
+  with no fix available even in principle. This is precisely why the
+  field is barred from being an ordering key.
+  Rules that follow for consumers: never sort by `group-observed-at`,
+  never assume monotonicity along a chain, and treat a negative lag as
+  **evidence of skew, surfaced as such** — not clamped silently to
+  zero, which would hide a real operational problem (a badly-skewed
+  member is worth knowing about), and not treated as corruption.
+  Worth noting for `vision.md`: its no-cross-group-ordering argument is
+  currently made entirely through the generation-ship thought
+  experiment, which reads as exotic. Skewed clocks between two ordinary
+  cloud groups are the mundane instance of the same structural fact,
+  and are what operators will actually hit — a better lead example.
