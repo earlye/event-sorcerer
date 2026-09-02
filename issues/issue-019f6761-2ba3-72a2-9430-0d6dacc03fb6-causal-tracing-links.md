@@ -216,3 +216,27 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   (~line 141), which that issue never states; a copy's own-entry stamp
   and its ingestion time should be the same single leader-assigned
   reading, not two.
+- Q: Should an entry carry a second, upstream-claimed timestamp for
+  latency tracking, or stay a single local stamp? — A: Two stamps.
+  `observed_at` is this group's own leader-assigned reading
+  (authoritative-local); `upstream_observed_at` is whatever the sender
+  claimed for that entry (unverifiable, **nullable** — included or not
+  per the same sender-local policy that already decides which hops
+  travel). Their difference is per-hop replication lag, which is
+  precisely the measurement `vision.md`'s open replication-lag-vs-TTL
+  question needs (~line 846: upstream topics a clinic depends on "need
+  TTLs wide enough to survive realistic field connectivity gaps — days,
+  not minutes") and which nothing in the design currently produces.
+  Per-event rather than aggregate, so one stuck event stays diagnosable
+  instead of being smoothed away.
+  **Hard rule: a lag metric only, never an ordering key** — the two
+  stamps come from unsynchronized clocks, so a difference can be
+  negative, and treating it as an order would be the cross-group
+  ordering primitive `vision.md` ~line 762-770 rejects outright.
+  Considered and not chosen: dropping the second stamp and having
+  replicators publish aggregate lag into their group's metrics topic
+  (`issue-019f6761-...-metrics-as-events-convention.md`), since a
+  replicator is an ordinary subscriber and lag is really a per-stream
+  property. That remains worth doing *as well* — it gives an alertable
+  time-series the per-event column doesn't — but it can't answer
+  "why is this specific event three days stale."
