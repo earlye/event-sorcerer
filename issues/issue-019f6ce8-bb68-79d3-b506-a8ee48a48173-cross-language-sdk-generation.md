@@ -58,6 +58,21 @@ this issue now produces that crate's actual deliverables). **Blocking**
 `client-sdk-crate` (see 2026-07-27 Grill Log below — direction flipped
 from the original non-blocking split).
 
+**Scope narrowed 2026-09-03** (see `client-sdk-crate`'s "Two tiers" and
+"Engine strategy" sections, settled while grilling
+`issue-019f6761-...-causal-tracing-links.md`). Generation applies to
+the **thin tier and the idiomatic wrappers only** — never to the
+engine. Clients turn out to be raft-of-one groups when they want
+durability, and the durable ordered log is being shared as one bound
+Rust implementation (FFI/UniFFI, plus WASM for the browser) rather than
+reimplemented per language. That keeps this issue's premise intact but
+changes what it generates: wire-protocol clients and language-idiomatic
+wrappers over a bound engine, both of which acceptance tests can
+actually pin down. It explicitly does **not** generate durable-log or
+replication implementations — an fsync-ordering or crash-consistency
+bug does not reliably surface in acceptance tests, so LLM generation is
+the wrong tool for that layer specifically.
+
 Concrete mechanism identified: `pdd-orchestrate` (existing tool —
 prompts in, an LLM generates a PR implementing them, running
 hand-maintained acceptance tests as part of its own iterate/retry loop

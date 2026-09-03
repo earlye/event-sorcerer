@@ -36,7 +36,131 @@ continues.
   `api` only).
 - `issues/issue-019f6ce8-...-cross-language-sdk-generation.md` — the
   LLM-prompt-driven multi-language generation approach, deliberately
-  tracked separately and not blocking this issue.
+  tracked separately and not blocking this issue. Its scope narrows to
+  the thin tier and the idiomatic wrappers — see "Two tiers" below.
+- `issues/issue-019f6761-...-causal-tracing-links.md` — where the
+  apprentice tier was discovered (2026-09-02/03 Grill Log), via
+  `es-positions` needing a group id for client-originated events.
+- `vision.md` (~line 885-903) — the raft-of-one/embedded-library model
+  an apprentice actually is, and the mobile-lifecycle constraints.
+- `vision.md` (~line 543-545) — "iOS forbids third-party JITs," waved
+  off as moot because WASM was assumed server-side; an
+  apprentice-in-WASM on iOS un-moots it.
+
+## Two tiers: thin client and apprentice
+
+Settled while grilling `issue-019f6761-...-causal-tracing-links.md`
+(2026-09-02/03). `vision.md`'s Library layering (~line 1005-1035)
+defines `client-sdk` as the client side of the wire protocol "for
+anyone consuming a *remote* instance rather than embedding a local
+one" — and offers exactly those two alternatives. That framing misses
+a third thing, which is what most real clients are:
+
+**An apprentice is both at once** — it embeds a local engine *and*
+consumes a remote instance. Since "the replicator is just a
+`client-sdk` consumer" (~line 1035), an apprentice is
+`event-sorcerer-sdk` + a replicator, in the target language. From its
+own perspective it is a replica of every group it subscribes to and a
+producer replicated by every group it publishes to, using the `remote=`
+push/pull mechanism already designed for the offline-clinic case
+(~line 836-843) — no new replication concept required.
+
+So `client-sdk` is two tiers, not one:
+
+1. **Thin client** — wire protocol only. No local log, no positions,
+   projections in memory and rebuilt on load. Writes go straight to the
+   group and fail when offline.
+2. **Apprentice** — a single-voter group of its own: durable ordered
+   log, `apply()`/topic demux, windowed retention, the wire codec, and
+   the `remote=` replicator. Offline writes survive restart and sync
+   opportunistically. Supplies real `es-positions` entries under its
+   own self-minted UUIDv7 group id.
+
+**Durability is an application property, not a platform one.** A web
+game takes tier 1; a PWA in the same browser takes tier 2. So the tier
+is chosen per application, and two hard requirements follow:
+
+- **One API surface across both tiers**, with the tier selected at
+  construction — otherwise moving from game to PWA means rewriting
+  against a different SDK, and the choice becomes lock-in. The
+  operations are identical either way; only durability, offline-write
+  behavior, and whether positions exist differ.
+- **The durable backend must be separately loadable**, or every tier-1
+  consumer pays for a WASM bundle and worker it never uses.
+
+This is not a new axis — it is the floor of the invariant already
+settled in `causal-tracing-links`: no durable monotonic index → no
+stable group id → no positions. Tier 1 is that continuum's degenerate
+end.
+
+**A single-voter group needs no RAFT protocol**, which bounds the
+apprentice's scope sharply: no elections, no heartbeats, no joint
+consensus, no peer replication (`vision.md` ~line 893-903 — it
+"degenerates to a durable, ordered local log with a trivial, permanent
+self-leader"). The `BEGIN CONCURRENT`/MVCC concern
+(`issue-019f76f4-...`) also evaporates at this tier: one writer.
+
+## Engine strategy: bind one engine, don't port it
+
+Also settled 2026-09-02/03. **Zero engine reimplementations.** Native
+Rust linked via FFI wherever the host allows it — UniFFI for
+Swift/Kotlin, FFI for Go and C# and desktop — and one WASM build for
+the browser's durable tier. Durability and ordering, where a bug is
+silent and unrecoverable, exist in exactly one implementation with
+identical semantics everywhere. Only the idiomatic wrapper is
+per-language.
+
+**Mobile is the case that settles it, and it settles it toward FFI.**
+WASM is the option that *breaks* on iOS, not the safe one: `wasmtime`
+JIT-compiles and iOS forbids third-party JITs (`vision.md` ~line
+543-545, which dismisses this as moot precisely because it assumed WASM
+was server-side), leaving an interpreter or AOT path. Native Rust has
+no such restriction. `matrix-rust-sdk` is the close production
+analogue — a local durable store plus a sync engine against a remote,
+shipped to both iOS and Android from one Rust core via UniFFI.
+The alternative, Swift and Kotlin apprentice ports, means hand-writing
+a crash-consistent ordered log twice on the two platforms whose
+lifecycles actively fight it (~line 885-903: iOS suspends
+aggressively, Android trending the same way via Doze) — the worst place
+to keep independent implementations of fsync-ordering logic.
+
+**Browser durable tier: WASM in a Web Worker over OPFS.** A Rust engine
+needs a file-like VFS with `fsync`; in a browser that means OPFS
+`createSyncAccessHandle`, which is synchronous and worker-only — the
+same path the official `sqlite-wasm` build takes. Rejected: a native JS
+apprentice over IndexedDB, which trades marshalling cost for
+reimplementing the most correctness-critical component over the weaker
+store, with IndexedDB's transaction-auto-close semantics to navigate
+and worse range-scan performance for exactly these read patterns.
+
+**Performance, since it comes up:** this workload is storage- and
+serialization-bound, not compute-bound, so JS-vs-WASM compute is not
+the axis. JS↔WASM *call* overhead is single-digit nanoseconds and
+irrelevant at "publish an event" granularity. The real cost is
+**marshalling** — payload bytes copied in and out of WASM linear
+memory, there being no shared heap — and it is bounded by keeping the
+API coarse (batch a bundle, read a range), which the FFI constraint
+below already forces.
+
+**Costs accepted:** a CI cross-compilation matrix (NDK and Xcode
+runners, roughly six targets), per-ABI binary size, and worse
+cross-boundary debugging.
+
+**Design constraint to honor starting now, not retrofit:**
+`event-sorcerer-sdk`'s public API must stay FFI-expressible — UniFFI
+cannot carry arbitrary generics or lifetimes across the boundary. This
+is cheap to respect while the API is unwritten and expensive to fix
+once Swift bindings are first attempted.
+
+**Verify-don't-assume list** (this project's stated practice for turso
+claims):
+
+- `turso_core` cross-compiling cleanly to `aarch64-apple-ios` and the
+  Android ABIs. Pure Rust should, but it has not been checked.
+- `turso_core`'s VFS over OPFS sync access handles, including whatever
+  COOP/COEP headers that actually requires.
+- Browser durability semantics under OPFS — there is no `fsync` in the
+  POSIX sense to lean on.
 
 ## Next steps
 

@@ -100,9 +100,15 @@ index) DO NOTHING`, which makes the union idempotent and
 exactly as `events-api` designed; only the provenance write is
 additionally non-deduped.
 
-**Who may set it.** Position entries require a `replicate`-scoped
-identity on the target topic; the timestamp claim within them is
-accepted from anyone. A copy's own entry is always server-appended at
+**Who may set it.** Any authenticated publisher, gated only by the
+per-topic publish authz that already exists. The `replicate`-scope gate
+first recorded here **collapsed** once clients turned out to be
+apprentices: an apprentice pushing its own copy upstream and a
+replicator forwarding someone else's are structurally the same
+operation — `vision.md` ~line 843 says so directly ("both are just the
+clinic acting as an ordinary outbound client of the upstream") — so
+there is no publisher class left to gate on. Entries are unverifiable
+claims either way. A copy's own entry is always server-appended at
 publication — a publisher cannot supply it, since the index does not
 exist until the log appends the entry.
 
@@ -144,9 +150,11 @@ propagating the design above:
   hops / origin only / last N / none, and whether `group-observed-at`
   travels), since sender-side truncation is the only bound on chain
   growth across repeated re-replication.
-- Carry the `replicate`-scope gate to
-  `issue-019f6762-...-minimal-admin-scoped-authz.md`; until authz
-  exists, entries are accepted and treated as claims.
+- Narrower authz thread for
+  `issue-019f6762-...-minimal-admin-scoped-authz.md`: not who may
+  supply positions (settled — anyone who may publish), but whether a
+  topic can be *configured* to reject client-supplied provenance
+  outright, for operators who would rather store nothing unverifiable.
 - Decide whether **event-apprentice** earns a `CONTEXT.md` entry —
   deliberately not added yet, since it would currently be a synonym for
   a raft-of-one **Instance**. If it does, it likely names the
@@ -441,3 +449,38 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   identity; and ephemeral ids appear in downstream groups' stored
   provenance for as long as those events live, which is expected
   retention, not a leak.
+### 2026-09-03
+
+- Q: What does clients-are-raft-of-one-groups imply for `client-sdk`? —
+  A: More than this issue can hold; written up in
+  `issue-019f6761-...-client-sdk-crate.md` under "Two tiers" and
+  "Engine strategy," with the scope narrowing recorded in
+  `issue-019f6ce8-...-cross-language-sdk-generation.md`. In brief: an
+  apprentice embeds a local engine *and* consumes a remote instance,
+  which is the third case `vision.md`'s Library layering (~line
+  1005-1035) does not contemplate — so `client-sdk` becomes two tiers
+  (thin wire client; apprentice), durability is an application property
+  rather than a platform one (a web game vs. a PWA in the same
+  browser), the two tiers must share one API surface with the durable
+  backend separately loadable, and the engine is **bound, not ported**
+  — UniFFI/FFI for mobile and server languages, WASM only for the
+  browser's durable tier.
+- Q: Does the `replicate`-scope gate recorded above survive? — A: No,
+  it **collapses**, and the entry above is corrected. It rested on
+  "only replicators forward copies," but an apprentice pushing its own
+  copy upstream and a replicator forwarding a third party's are the
+  same operation — `vision.md` ~line 843 states it outright ("both are
+  just the clinic acting as an ordinary outbound client of the
+  upstream"). There is no publisher class to gate on, so position
+  entries are governed by ordinary per-topic publish authz and remain
+  unverifiable claims. What survives for the authz issue is narrower:
+  whether a topic may be configured to refuse client-supplied
+  provenance entirely.
+- Q: Does the dumb-client tier survive the apprentice finding? — A:
+  Yes, and it does real work. A caller with no durable log supplies no
+  position entry and publishes fine, so apprentice-hood is a capability
+  tier rather than a requirement — which is what makes the per-language
+  question "N thin clients plus however many apprentices" instead of
+  "N apprentices." It is also the same continuum as the id-stability
+  invariant: no durable monotonic index → no stable group id → no
+  positions.
