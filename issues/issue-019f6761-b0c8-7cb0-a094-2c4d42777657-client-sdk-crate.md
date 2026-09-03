@@ -130,6 +130,28 @@ since an in-memory counter is monotonic *within a session*:
   writes. This is windowed retention at its floor — the window is
   memory-sized rather than time-sized.
 
+**It is a bounded window read by cursor, not a queue — and the bound is
+the knob.** One in-memory structure holds both published and received
+events, mirroring the engine's single per-group event store, so the two
+tiers differ only in backend durability. That subsumes the queue shape
+rather than competing with it: set the bound to evict on ack and a
+high-rate publisher (`vision.md` ~line 355's per-tick player-movement
+stream) gets exactly drain-and-forget, while a larger bound gives the
+admin UI's live views real local projections — which is why JavaScript
+was in scope in the first place
+(`issue-019f6ce8-...-cross-language-sdk-generation.md`'s Context).
+Retention is policy in both tiers, one mechanism.
+
+**Consequence worth stating: an apprentice position is never resolvable
+by anyone.** Nothing can fetch an event out of an apprentice's log —
+`vision.md` ~line 843 is explicit that the upstream never dials anyone,
+so a group holding a provenance entry that names a client position can
+never dereference it. Under evict-on-ack the event is gone locally the
+moment it is acknowledged, too. Those entries are therefore purely
+informational labels, which is consistent with how provenance is
+already specced (unverifiable claims, never an ordering key) but should
+be said out loud so no consumer is built expecting to follow one.
+
 **A single-voter group needs no RAFT protocol**, which bounds the
 apprentice's scope sharply: no elections, no heartbeats, no joint
 consensus, no peer replication (`vision.md` ~line 893-903 — it
