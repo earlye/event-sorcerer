@@ -108,9 +108,31 @@ replicator forwarding someone else's are structurally the same
 operation — `vision.md` ~line 843 says so directly ("both are just the
 clinic acting as an ordinary outbound client of the upstream") — so
 there is no publisher class left to gate on. Entries are unverifiable
-claims either way. A copy's own entry is always server-appended at
-publication — a publisher cannot supply it, since the index does not
-exist until the log appends the entry.
+claims either way. A copy's own entry is server-appended at publication
+rather than supplied — a publisher cannot supply it, since the index
+does not exist until the log appends the entry — except under store
+policy `none`, where it is derived on read instead of stored (see
+"Policy" below).
+
+**Policy: two knobs, at every hop.** Settled 2026-09-03. Provenance is
+not one sender-side setting but a pair, configured independently by
+each hop's operator:
+
+- **Send policy** — what an outbound publisher/replicator forwards of
+  what it holds: `all` / `origin-only` / `mine-only` / `none`. A hop
+  may *strip* entries it received, not merely decline to add its own;
+  stripping is lossy and irrecoverable downstream, which is the point.
+- **Store policy** — what a receiving group records, configured
+  **per topic** so it is replicated metadata every member agrees on
+  (necessary, since provenance writing happens in `apply()` and must be
+  deterministic): `full` / `origin-only` / `none`.
+
+Under store policy **`none`** a topic writes **zero** provenance rows,
+and the local position is derived on read from the event row's own
+`topic` and `log_index` columns — so reads keep an identical shape,
+assembled rather than stored, and a high-volume topic pays nothing at
+ingest. This is the one case where a copy's own entry is not stored
+data.
 
 **Determinism.** Every timestamp a group assigns must be
 leader-assigned pre-commit and carried inside the log entry, never
@@ -157,7 +179,16 @@ propagating the design above:
   supply positions (settled — anyone who may publish), but whether a
   topic can be *configured* to reject client-supplied provenance
   outright, for operators who would rather store nothing unverifiable.
-- Decide whether **event-apprentice** earns a `CONTEXT.md` entry —
+- Write the reference deployment topology into `vision.md` — it is
+  stated nowhere despite being the shape most deployments take:
+  many apprentices → one group per **Region** → regions replicating to
+  one another for disaster recovery. Worth noting it uses
+  `CONTEXT.md`'s **Region** (geographic) and **Group** (consensus unit)
+  correctly and distinctly, making it a good worked example against the
+  retired region-means-group ambiguity.
+- Decide whether **event-apprentice** earns a `CONTEXT.md` entry, and
+  if so whether **sorcerer group** earns one as its complement (the
+  full-fat, non-apprentice group a region runs) —
   deliberately not added yet, since it would currently be a synonym for
   a raft-of-one **Instance**. If it does, it likely names the
   deployment topology, not the runtime object, and would give
@@ -510,3 +541,29 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   case for an **origin-only** default on efficiency grounds alone: the
   origin entry is the load-bearing one for provenance, and it is the
   single entry identical across every path anyway.
+- Q: Where does forwarding policy live, given a realistic topology? —
+  A: **Two knobs, at every hop**, not one sender-side setting — see
+  "Policy" in Resolved design. The reference topology that forced this:
+  many apprentices → one group per region → regions replicating to each
+  other for DR. Each hop wants something different:
+  - **apprentice → regional group**: `mine-only`. The client's own
+    entry is the one thing only the client can observe (client→server
+    lag), and it has nothing upstream to forward anyway.
+  - **regional group → another region (DR)**: strip apprentice entries,
+    keep the origin region's. Cross-region lag matters for DR; which
+    individual client originated an event does not, and forwarding
+    thousands of ephemeral apprentice ids between regions is pure
+    overhead.
+  - **MMO hub relaying for near-realtime player updates**: provenance
+    off entirely.
+- Q: Does "off entirely" reach the own-entry append, which we had made
+  unconditional? — A: Yes — store policy `none` writes zero provenance
+  rows and derives the local position on read from the event row's
+  `topic` and `log_index`. The MMO case forced it: eliding on *forward*
+  does not help, because the cost is local — a per-tick movement stream
+  would still write a row plus two timestamps per event at ingest,
+  exactly where such a topic is most sensitive. Reads keep an identical
+  shape, assembled rather than stored. This partially reinstates the
+  derive-the-local-entry option considered and rejected at the start of
+  this session; it now applies to `none` specifically, while `full`
+  stores the own entry as specced.
