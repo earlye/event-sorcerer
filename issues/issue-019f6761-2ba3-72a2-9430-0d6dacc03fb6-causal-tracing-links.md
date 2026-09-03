@@ -121,9 +121,14 @@ not one sender-side setting but a pair, configured independently by
 each hop's operator:
 
 - **Send policy** — what an outbound publisher/replicator forwards of
-  what it holds: `all` / `origin-only` / `mine-only` / `none`. A hop
-  may *strip* entries it received, not merely decline to add its own;
-  stripping is lossy and irrecoverable downstream, which is the point.
+  what it holds: `all` / **`origin-only` (default)** / `mine-only` /
+  `none`. A hop may *strip* entries it received, not merely decline to
+  add its own; stripping is lossy and irrecoverable downstream, which
+  is the point. `origin-only` is the default on efficiency grounds: the
+  origin entry is the load-bearing one, it is identical across every
+  path anyway, and it keeps per-event size flat instead of growing with
+  chain depth. `all` is the opt-in for when per-hop lag data is
+  actually wanted.
 - **Store policy** — what a receiving group records, configured
   **per topic** so it is replicated metadata every member agrees on
   (necessary, since provenance writing happens in `apply()` and must be
@@ -135,6 +140,35 @@ and the local position is derived on read from the event row's own
 assembled rather than stored, and a high-volume topic pays nothing at
 ingest. This is the one case where a copy's own entry is not stored
 data.
+
+**Hop count.** A separate scalar, `es-hop-count`, carried on the wire
+and stored as a **column on the event row** rather than per provenance
+entry. It counts forwards, so a locally-originated event is `0`, and
+the un-stripped entry set length is always `hop-count + 1`.
+
+- It needs no new conflict mechanism: the event row's existing
+  `INSERT ... ON CONFLICT (id) DO NOTHING` already makes the **first
+  arrival's value stick**, so in a diamond the hop count is the one
+  along whichever path landed first — path-dependent and best-effort,
+  like everything else here.
+- It increments **regardless of store policy, including `none`**. Being
+  one integer with no rows attached, it survives full provenance
+  elision — so even an MMO hub relaying with provenance off retains a
+  minimal signal.
+- Its purpose is to make **stripping detectable**: without it, a group
+  holding one entry cannot distinguish "this event only ever had one
+  hop" from "four entries were stripped."
+- Comparing entry count against hop count is **diagnostic, not a
+  simple test** — the two distort in opposite directions. Merging
+  alternate paths *inflates* entries above one path's length (a diamond
+  can hold 4 entries at hop count 2), while stripping *deflates* them
+  below it. So `entries < hop-count + 1` implies stripping,
+  `entries > hop-count + 1` implies merged alternate paths, and
+  equality suggests a clean single path. Worth stating because an alert
+  built on a naive inequality would misfire on both.
+- Forgeable in the same way and to the same degree as the entries
+  themselves: sender-supplied, incremented by the receiver, never
+  verified.
 
 **Determinism.** Every timestamp a group assigns must be
 leader-assigned pre-commit and carried inside the log entry, never
@@ -170,12 +204,10 @@ propagating the design above:
   joins `es-event-kind`/`es-id`/`es-topic`/`es-links`, and in the
   subscribe-delivery metadata frame it arguably subsumes bare
   `log_index`.
-- Enumerate the sender-local forwarding policies worth supporting (all
-  hops / origin only / last N / none, and whether `group-observed-at`
-  travels). This is **overhead control, not a safety valve** — see the
-  2026-09-03 correction in the Grill Log: the set is already bounded by
-  merge idempotency, so the policy exists to cap per-event size and
-  wire amplification, not to prevent runaway growth.
+- Settle whether `group-observed-at` travels independently of the send
+  policy, or is implied by it — the only part of the policy enumeration
+  left open (the modes themselves are settled: `all` /
+  `origin-only` (default) / `mine-only` / `none`).
 - Narrower authz thread for
   `issue-019f6762-...-minimal-admin-scoped-authz.md`: not who may
   supply positions (settled — anyone who may publish), but whether a
@@ -569,3 +601,25 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   derive-the-local-entry option considered and rejected at the start of
   this session; it now applies to `none` specifically, while `full`
   stores the own entry as specced.
+- Q: What are the send-policy modes, and which is the default? — A:
+  `all` / `origin-only` / `mine-only` / `none`, defaulting to
+  **`origin-only`**. Once growth turned out to be bounded by merge
+  idempotency rather than unbounded, the policy became pure overhead
+  control — and on those grounds `origin-only` wins by default: the
+  origin entry is the load-bearing one for provenance, it is identical
+  across every path, and it holds per-event size flat rather than
+  growing with chain depth. In the reference topology (apprentices →
+  regional group → cross-region DR) that also means most hops forward
+  exactly one entry, which is what makes the O(d²) cumulative-wire
+  concern largely evaporate in practice.
+- Q: Should stripping be detectable, given it is lossy and silent? —
+  A: Yes — `es-hop-count`, a scalar on the event row. See "Hop count"
+  in Resolved design for the full shape. Three things make it cheap:
+  the event row's existing `ON CONFLICT (id) DO NOTHING` already gives
+  first-arrival-wins with no new mechanism; being one integer it
+  survives store policy `none`, so provenance-off topics keep a minimal
+  signal; and it counts forwards from `0`, so the un-stripped entry
+  count is always `hop-count + 1`.
+  The trap recorded alongside it: entry count versus hop count is
+  diagnostic but not a simple inequality, because merging inflates and
+  stripping deflates in opposite directions.
