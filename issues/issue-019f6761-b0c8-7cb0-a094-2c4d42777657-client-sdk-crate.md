@@ -90,8 +90,45 @@ is chosen per application, and two hard requirements follow:
 
 This is not a new axis — it is the floor of the invariant already
 settled in `causal-tracing-links`: no durable monotonic index → no
-stable group id → no positions. Tier 1 is that continuum's degenerate
-end.
+stable group id → no positions.
+
+**Refined 2026-09-03: tier 1 is not "no log," it is the same log with a
+non-durable backend.** For a non-durable JS client the local stream is
+an in-memory array — append on publish, a producer draining it upstream.
+That matters more than it looks: publish is then "append locally, drain
+upstream" in *both* tiers, so offline behavior no longer differs in
+shape (fail vs. queue), only in whether the queue survives a reload.
+That is what makes the one-API-surface requirement above honest rather
+than aspirational — the earlier "tier 1 writes fail when offline"
+framing was what threatened to leak into call signatures.
+
+It also makes the tiering a three-point continuum rather than a binary,
+since an in-memory counter is monotonic *within a session*:
+
+0. **Raw caller** — no local stream at all (a bare `fetch`, `curl`).
+   Supplies no `es-positions` entry; the receiving group's own entry
+   records the commit.
+1. **Ephemeral apprentice** — in-memory stream, session-scoped
+   self-minted group id, in-memory monotonic counter. Supplies real
+   positions, valid for that session only. This is the ephemeral branch
+   of `causal-tracing-links`' id-stability invariant, not a separate
+   concept.
+2. **Durable apprentice** — persisted log and id; positions stable
+   across restarts.
+
+**Three corrections the naive `array.push`/`shift` shape needs:**
+
+- **The index must not be the array index.** `shift` renumbers the
+  array, so positions would repeat and collide under the provenance
+  merge key. It needs a monotonic counter independent of array
+  position.
+- **Drop on ack, not on send.** `shift`-then-send loses the event if
+  the publish fails; it must peek, send, and drop on confirmation.
+- **The buffer needs a bound and a stated overflow policy**
+  (drop-oldest / drop-newest / fail-the-write), and overflow must be
+  *observable* by the application rather than silently discarding
+  writes. This is windowed retention at its floor — the window is
+  memory-sized rather than time-sized.
 
 **A single-voter group needs no RAFT protocol**, which bounds the
 apprentice's scope sharply: no elections, no heartbeats, no joint
