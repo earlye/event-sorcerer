@@ -45,6 +45,27 @@ remote, shipped to both mobile platforms from one Rust core via UniFFI.
   `issue-019f8c19-...-event-bundle-mechanism.md` already plan for this
   surface (`submit(Vec<u8>)` is explicitly slated to be replaced), not
   after Swift bindings are first attempted.
+- **One facade core, two binding adapters — FFI-expressible and
+  WASM-expressible are not the same thing.** The shared subset is large
+  (no generics, owned plain types, concrete errors, coarse-grained
+  calls) and is what the facade provides, but the plumbing differs:
+  UniFFI wants concrete error enums, `Arc` handles and `Send + Sync`
+  futures mapping to Swift `async`/Kotlin coroutines, while
+  wasm-bindgen wants `Result<T, JsValue>`, JS-owned
+  `#[wasm_bindgen]` structs, and futures mapping to Promises via
+  `wasm-bindgen-futures`. Two independently designed facades would
+  break the one-API-surface property per platform, so the split is one
+  facade plus thin per-binding adapters.
+- **`Send`/`Sync` on the facade's async signatures must be decided up
+  front.** Native hosts want `Send + Sync`; browser WASM futures are
+  typically `!Send` (`spawn_local`). Choosing wrong means one target
+  fights the bound continuously, and it is expensive to reverse once
+  either adapter exists.
+- **The WASM build is worker-only, and that is not a deployment
+  preference.** It follows from OPFS: `createSyncAccessHandle` is
+  worker-only and the engine's storage layer is synchronous, so there
+  is no main-thread WASM build to offer and the JS adapter is
+  inherently `postMessage`-shaped rather than a direct call interface.
 - CI needs a cross-compilation matrix (NDK and Xcode runners, roughly six targets),
   and every app pays per-ABI binary size.
 - The workload is storage- and serialization-bound, not compute-bound. JS↔WASM call

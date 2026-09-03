@@ -230,6 +230,38 @@ owned plain types instead. The cheap moment to shape it is the rework
 surface (`submit(Vec<u8>)` is explicitly slated to be replaced), not
 after Swift bindings are first attempted.
 
+**FFI-expressible and WASM-expressible are different targets — one
+facade core, two binding adapters.** Settled 2026-09-03. The shared
+subset is large and is what the facade provides: no generics, owned
+plain types, concrete errors, coarse-grained calls. The plumbing is
+not shared:
+
+| | UniFFI (Swift/Kotlin) | wasm-bindgen (browser JS) |
+|---|---|---|
+| Errors | concrete Rust error enums → native throws | `Result<T, JsValue>` |
+| Async | futures → Swift `async` / Kotlin coroutines | futures → JS `Promise` |
+| Objects | `Arc` handles, refcounted across boundary | JS-owned `#[wasm_bindgen]` structs |
+| Threading | `Send + Sync`, host may be multithreaded | single-threaded; futures typically `!Send` |
+| Data | copied via `RustBuffer` | copied across linear memory |
+
+Two independently designed facades would break the one-API-surface
+property per platform — the thing the two-tier model depends on — so
+the split is one facade plus thin per-binding adapters.
+
+Two items with real cost-of-delay, both awkward to retrofit once either
+adapter exists:
+
+- **`Send`/`Sync` on the facade's async signatures.** Native wants
+  `Send + Sync`; browser WASM futures are typically `!Send`
+  (`spawn_local`). Pick wrong and one target fights the bound
+  continuously.
+- **The WASM build is worker-only, non-negotiably.** It follows from
+  the OPFS decision rather than being a deployment preference:
+  `createSyncAccessHandle` is worker-only and the engine's storage
+  layer is synchronous. There is no main-thread WASM build to offer,
+  and the JS adapter is therefore `postMessage`-shaped rather than a
+  direct call interface.
+
 **Verify-don't-assume list** (this project's stated practice for turso
 claims):
 
