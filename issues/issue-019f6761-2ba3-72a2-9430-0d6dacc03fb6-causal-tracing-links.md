@@ -87,8 +87,9 @@ es-positions: [
   uniform across every entry a single arrival inserts (so entries land
   in cohorts, one per arrival).
 - `group-observed-at` — the *owning* group's own reading for that
-  position, set once and forwarded immutably. Optional, per sender
-  policy. Equal to `observed-at` on a copy's own entry.
+  position, set once and forwarded immutably. **Required, not
+  nullable** (revised 2026-09-03): an entry travels complete or does
+  not travel. Equal to `observed-at` on a copy's own entry.
 - `observed-at - group-observed-at` is replication lag from that group
   to here. **A lag metric only, never an ordering key** — the clocks
   are unsynchronized, so values are non-monotonic along a chain and a
@@ -122,7 +123,9 @@ each hop's operator:
 
 - **Send policy** — what an outbound publisher/replicator forwards of
   what it holds: `all` / **`origin-only` (default)** / `mine-only` /
-  `none`. A hop may *strip* entries it received, not merely decline to
+  `none`. Entry selection is the *only* dimension — entries carry their
+  timestamps unconditionally, so there is no separate
+  disclose-timestamps knob. A hop may *strip* entries it received, not merely decline to
   add its own; stripping is lossy and irrecoverable downstream, which
   is the point. `origin-only` is the default on efficiency grounds: the
   origin entry is the load-bearing one, it is identical across every
@@ -204,10 +207,6 @@ propagating the design above:
   joins `es-event-kind`/`es-id`/`es-topic`/`es-links`, and in the
   subscribe-delivery metadata frame it arguably subsumes bare
   `log_index`.
-- Settle whether `group-observed-at` travels independently of the send
-  policy, or is implied by it — the only part of the policy enumeration
-  left open (the modes themselves are settled: `all` /
-  `origin-only` (default) / `mine-only` / `none`).
 - Narrower authz thread for
   `issue-019f6762-...-minimal-admin-scoped-authz.md`: not who may
   supply positions (settled — anyone who may publish), but whether a
@@ -398,9 +397,10 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   latency tracking, or stay a single local stamp? — A: Two stamps.
   `observed-at` is this group's own leader-assigned reading
   (authoritative-local); `group-observed-at` is the owning group's own
-  reading for that position, forwarded immutably (unverifiable by any
-  downstream group, and **nullable** — included or not per the same
-  sender-local policy that already decides which hops travel).
+  reading for that position, forwarded immutably and unverifiable by
+  any downstream group. (Originally specced as nullable, per sender
+  policy — **revised 2026-09-03** to required; see the 2026-09-03
+  entry below.)
   `observed-at - group-observed-at` on any entry is the replication lag
   from *that* group to here, which is
   precisely the measurement `vision.md`'s open replication-lag-vs-TTL
@@ -424,7 +424,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   **`es-positions`**, one header with a JSON **array** value, mirroring
   `es-links`' one-JSON-valued-header precedent (array rather than
   object, since this is a list, not a name-keyed map). Each element is
-  `{group, topic, index, observed-at, group-observed-at?}`. Rejected
+  `{group, topic, index, observed-at, group-observed-at}`. Rejected
   `stream-position`: `stream` already carries two loads in `vision.md`
   (37 uses — "the event stream" as the subscribe feed at ~line 156,
   642, 726, and "upstream/downstream" as replication direction at ~line
@@ -623,3 +623,32 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   The trap recorded alongside it: entry count versus hop count is
   diagnostic but not a simple inequality, because merging inflates and
   stripping deflates in opposite directions.
+- Q: Does `group-observed-at` travel independently of the send policy,
+  or is it implied by it? — A: Neither — **the nullability itself was
+  wrong and is removed.** An entry travels complete or does not travel;
+  `group-observed-at` is required. Spending an entry's bytes and then
+  withholding the one field that makes it answer a question is a bad
+  trade: a timestamp is a few bytes against ~40+ for group id, topic
+  and index, so nullability bought almost no size saving while creating
+  a configuration where provenance is present but timelessly useless —
+  and under the `origin-only` default that would have been the *common*
+  configuration, stranding the end-to-end lag measurement
+  (`observed-at − origin's group-observed-at`) that `vision.md` ~line
+  846's TTL-sizing question actually needs.
+  The privacy argument, the only real case for it, dissolves:
+  - *Cross-org leakage* — stripping B's timestamp while keeping B's
+    entry still discloses that B touched the event, the more sensitive
+    fact. Dropping B's entry (`origin-only`) covers it properly, so
+    entry-level stripping strictly dominates field-level stripping.
+  - *Unverified apprentice clocks* — a client with its clock set to
+    1999 yields a nonsense timestamp, but that is **diagnostic, not
+    harmful**, and matches the posture already committed to when a
+    negative lag was made evidence of skew rather than something to
+    clamp.
+  Consequences: the policy model collapses back to one dimension (entry
+  selection only); the column is `NOT NULL`; a timestamp-less entry is
+  malformed and rejected in the pre-commit structural validation
+  `events-api` already performs. The invariant also holds where nothing
+  is stored — under store policy `none` the derived local entry's
+  timestamp is the ingestion time already on the event row, the same
+  single leader-assigned reading.

@@ -111,9 +111,10 @@ link references another event, provenance locates this one — so it is
 its own concept with its own storage, not a key in the links map.
 Carried on the wire as the single JSON-array-valued `es-positions`
 header, one element per entry. Each entry pairs an **Event position**
-with two timestamps: `observed-at`, the observing group's own receipt
-reading, and optionally `group-observed-at`, the owning group's own
-reading for that position, set once and forwarded immutably. Their
+with two timestamps, both required: `observed-at`, the observing
+group's own receipt reading, and `group-observed-at`, the owning
+group's own reading for that position, set once and forwarded
+immutably. An entry travels complete or does not travel. Their
 difference is a lag measurement only — never an ordering key, since
 the two clocks are unsynchronized.
 _Avoid_: `replica-origin` (retired — it framed this as replica-only
