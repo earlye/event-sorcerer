@@ -148,8 +148,10 @@ propagating the design above:
   `log_index`.
 - Enumerate the sender-local forwarding policies worth supporting (all
   hops / origin only / last N / none, and whether `group-observed-at`
-  travels), since sender-side truncation is the only bound on chain
-  growth across repeated re-replication.
+  travels). This is **overhead control, not a safety valve** — see the
+  2026-09-03 correction in the Grill Log: the set is already bounded by
+  merge idempotency, so the policy exists to cap per-event size and
+  wire amplification, not to prevent runaway growth.
 - Narrower authz thread for
   `issue-019f6762-...-minimal-admin-scoped-authz.md`: not who may
   supply positions (settled — anyone who may publish), but whether a
@@ -280,9 +282,10 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   (consistent with the "best-effort ordering" framing at `vision.md`
   ~line 107), so an ordinary client can forge them and authz may want
   the header restricted to replicator-class identities; and
-  sender-local truncation is the **only** bound on chain growth, since
-  a mirror-of-a-mirror-of-a-mirror otherwise accumulates a hop per
-  re-replication forever.
+  sender-local truncation is what caps per-event provenance size.
+  (**Corrected 2026-09-03** — this originally claimed truncation was
+  the only bound on otherwise-unbounded growth, which is wrong; see the
+  2026-09-03 entry below.)
 - Q: When the same event id reaches a group twice by different
   replication paths (a diamond: `A→B→D` and `A→C→D`), dedup's
   `ON CONFLICT (id) DO NOTHING` drops the second arrival — does its
@@ -484,3 +487,26 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   "N apprentices." It is also the same continuum as the id-stability
   invariant: no durable monotonic index → no stable group id → no
   positions.
+- Q: Can the position set grow unbounded across repeated
+  re-replication? — A: **No — corrected.** Merge idempotency bounds it:
+  the key is `(event_id, group, topic, index)` with `ON CONFLICT DO
+  NOTHING`, so re-arrivals converge rather than accumulate. A cycle
+  `A→B→A` shows the mechanism — the event dedups on id, provenance
+  merges, `B`'s entry is added once, and a second lap adds nothing
+  because every entry is already present. The set is bounded by the
+  number of distinct copies the event occupies, i.e. by (groups ×
+  topics mirrored into), and nothing leaks over time since provenance
+  rows FK-CASCADE off the event row.
+  The real costs are different, and neither is runaway growth:
+  - **Per-event overhead disproportionate to payload** — an event
+    landing in 50 groups carries ~50 entries (group id, topic, index,
+    two timestamps each), potentially multiple KB riding on a 200-byte
+    payload.
+  - **Quadratic cumulative wire bytes with chain depth** — each hop
+    forwards everything it holds plus its own entry, so a chain of
+    depth `d` transmits `1 + 2 + ... + d` entries in total, O(d²),
+    even though no single copy's set is large.
+  So sender-local policy is overhead control. That also strengthens the
+  case for an **origin-only** default on efficiency grounds alone: the
+  origin entry is the load-bearing one for provenance, and it is the
+  single entry identical across every path anyway.
