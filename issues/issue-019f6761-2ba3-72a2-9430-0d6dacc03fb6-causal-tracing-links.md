@@ -212,21 +212,28 @@ propagating the design above:
   supply positions (settled — anyone who may publish), but whether a
   topic can be *configured* to reject client-supplied provenance
   outright, for operators who would rather store nothing unverifiable.
-- Write the reference deployment topology into `vision.md` — it is
-  stated nowhere despite being the shape most deployments take:
-  many apprentices → one group per **Region** → regions replicating to
-  one another for disaster recovery. Worth noting it uses
-  `CONTEXT.md`'s **Region** (geographic) and **Group** (consensus unit)
-  correctly and distinctly, making it a good worked example against the
-  retired region-means-group ambiguity.
-- Decide whether **event-apprentice** earns a `CONTEXT.md` entry, and
-  if so whether **sorcerer group** earns one as its complement (the
-  full-fat, non-apprentice group a region runs) —
-  deliberately not added yet, since it would currently be a synonym for
-  a raft-of-one **Instance**. If it does, it likely names the
-  deployment topology, not the runtime object, and would give
-  `issue-019f66ea-...-mascot-sorcerers-apprentice.md` something to
-  depict.
+- ~~Write the reference deployment topology into `vision.md`~~ — **done
+  2026-09-03** as "Anticipated common topology," deliberately framed as
+  the shape this design *anticipates* being common rather than a claim
+  about how deployments are actually distributed: nothing has shipped,
+  so the earlier wording here ("the shape most deployments take") was an
+  overstatement.
+- ~~Decide whether **event-apprentice** earns a `CONTEXT.md` entry~~ —
+  **resolved 2026-09-03: yes.** Added as **Event apprentice**, on the
+  grounds that it carries intent the mechanics alone do not: an
+  apprentice exists to *work with* a group, not as a standalone or
+  development-only instance, which "raft-of-one **Instance**" does not
+  convey. **Sorcerer group** was rejected as its complement — it is an
+  explicit synonym for **Group**, not a distinct concept, so it went
+  into that term's `_Avoid_` list instead.
+- ~~Update `vision.md`~~ — **done 2026-09-03**: `replica-origin`
+  retired as a links key with a pointer to ADR-0001, a new "Event
+  provenance: where a copy has been" section, `es-positions` and
+  `es-hop-count` added to the concrete header set and the
+  subscribe-delivery metadata frame (where they subsume bare
+  `log_index`), the no-global-order argument now led by mundane clock
+  skew instead of the generation ship, and Library layering annotated
+  with the apprentice case it missed plus a pointer to ADR-0002.
 - `issue-019f8008-...-admin-ui-events-tab.md` consequence: its
   `links[{key}]` mode iterates link keys generically, so with
   `replica-origin` gone from the links map it needs a separate

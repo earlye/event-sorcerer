@@ -95,19 +95,18 @@ per-view instead of a single fixed causal chain, and it's the
 replacement for both physical/logical tracing and for whatever
 Grafana/tracing dashboard would otherwise visualize it.
 
-This is also the exact mechanism that ties a cross-group replica back
-to its source: when a replicator republishes an event into a mirror
-topic (see Consistency and replication, below), the event keeps its
-original identity (the same UUID) but occupies a new *position*
-(`group`, `topic`, `log-index` — identity and position are different
-things, per Deterministic ordering, above). The replica's
-`replica-origin` link records that position — `{group:
-origin-group-id, index: origin-log-index}` — not a different event's
-id, since there isn't one; it's the same event, elsewhere. This
-doubles as exactly what a cross-group-aware projector needs to
-reconstruct a best-effort ordering later. No separate "replication
-metadata" concept is needed — it's the same links map already used
-for everything else, just another named key in it.
+Cross-group replica provenance is deliberately **not** an entry in this
+map — see Event provenance, below. When a replicator republishes an
+event into a mirror topic (see Consistency and replication), the event
+keeps its original identity (the same UUID) but occupies a new
+*position* (`group`, `topic`, `log-index` — identity and position are
+different things, per Deterministic ordering, above). A position
+locates *the same event elsewhere*, whereas every entry in this map
+references *another event* — different kinds of thing, conflated in
+earlier drafts of this document as a `replica-origin` links key. That
+key is retired in favour of the `es-positions` provenance list; see
+`docs/adr/0001-event-positions-are-not-links.md` for the reasoning,
+including the storage-schema consequence that forced the split.
 
 **General convention: for an event whose kind is `{entity}.created`,
 the event's own id *is* the created entity's id** — not a separate id
@@ -150,6 +149,85 @@ natively via `\uXXXX` escaping, so serializing with non-ASCII escaped
 keeps the header value pure ASCII with no separate percent-encoding
 pass required for this field specifically — see Carrying
 causal-tracing metadata over the wire.
+
+### Event provenance: where a copy has been
+
+Distinct from Causal tracing, above, and for a different question: not
+"what caused this event" but "where has this copy of it been." An
+event carries **`es-positions`**, a 1:n set of the positions it has
+occupied, one entry per copy:
+
+```
+es-positions: [
+  {"group": "...", "topic": "...", "index": 91,
+   "observed-at": "...", "group-observed-at": "..."},
+  ...
+]
+```
+
+**Forward-accumulated only.** A copy knows every position upstream of
+itself and none downstream, because a group's replicated state has to
+be derivable from that group's own log — every member must compute an
+identical set. A source group therefore never learns which downstream
+groups mirrored its events, and deliberately does not try to: that
+would need a replica-to-source back-channel, and group placement and
+discovery are out of scope (see Consistency and replication).
+
+**Two timestamps per entry, both required.** `observed-at` is the
+*observing* group's own reading, applied uniformly to every entry a
+single arrival brings in — so entries land in cohorts, one per
+arrival. `group-observed-at` is the *owning* group's reading for that
+position, set once and forwarded immutably. An entry travels complete
+or it does not travel; there is no positions-without-times mode,
+because that would spend an entry's bytes while withholding the field
+that makes it answer anything.
+
+**`observed-at − group-observed-at` is replication lag** from that
+group to this one — the per-event measurement the
+replication-lag-vs-TTL question below needs, and one nothing else in
+this design produces. **It is a lag metric only, never an ordering
+key.** The two readings come from unsynchronized clocks, so values are
+non-monotonic along a chain (a downstream group can legitimately stamp
+*earlier* than its upstream) and a computed lag can be negative. A
+negative lag is evidence of clock skew and should be surfaced as such,
+not clamped to zero — a badly-skewed member is worth knowing about.
+
+**Duplicate arrivals merge non-destructively.** The same event
+reaching a group by two paths dedups as one event (Idempotency) but
+unions its provenance, so a diamond topology keeps both paths rather
+than discarding whichever lost the race. The merge is idempotent by
+construction, which also means the set is *bounded* — repeated
+traversal, including a replication cycle, converges instead of
+accumulating.
+
+**`es-hop-count`** is a companion scalar counting forwards, so a
+locally-originated event is `0` and an un-stripped entry set is always
+`es-hop-count + 1` long. Its purpose is to make stripping detectable:
+without it, a group holding one entry cannot distinguish "this only
+ever had one hop" from "four entries were removed." Comparing the two
+is diagnostic rather than a simple test, since merging inflates the
+entry count above the hop count while stripping deflates it below.
+
+**Policy, at every hop.** What an outbound publisher forwards is its
+own choice — `all`, `origin-only` (the default), `mine-only`, or
+`none` — and a hop may strip entries it received, not merely decline
+to add its own. `origin-only` defaults because the origin entry is the
+load-bearing one, it is identical across every path anyway, and it
+holds per-event size flat instead of growing with chain depth.
+Separately, a topic configures what a receiving group *stores*:
+`full`, `origin-only`, or `none`. Under `none` a topic writes no
+provenance at all and derives the local position on read from the event
+row itself — full elision for a high-volume stream, at no read-path
+cost.
+
+**Every entry is an unverifiable claim.** Validating a foreign
+position would mean querying the foreign group, which the previous
+paragraph's scope boundary rules out. Provenance is therefore governed
+by ordinary per-topic publish authorization and nothing stronger, and
+consumers must treat entries as assertions. An **Event apprentice**'s
+position is additionally never *dereferenceable* by anyone — nothing
+can fetch an event out of a client's log, since an upstream never dials
+a downstream — so those entries are purely informational labels.
 
 ### Projections
 
@@ -754,7 +832,17 @@ or a different core protocol.
 There is no system-guaranteed global total order across peers, and
 this isn't a simplification chosen over a harder-but-possible
 alternative: past a certain distance and relative velocity, a single
-global order doesn't exist to guarantee. Take the extreme case: a
+global order doesn't exist to guarantee.
+
+The mundane case first, since it's the one operators actually hit:
+two ordinary cloud groups with clocks a few hundred milliseconds
+apart will report observation times that disagree about which of two
+events came first, and a downstream group can stamp an event
+*earlier* than the upstream it received it from. Nothing is broken
+when that happens — there simply is no shared clock to appeal to, and
+this is why Event provenance's timestamps are barred from being used
+as an ordering key. The exotic case shows the same fact is structural
+rather than an engineering shortfall. Take a
 generation ship traveling toward Alpha Centauri at a meaningful
 fraction of `c`. Earth and the ship each have a perfectly good local
 order for their own events. But there is no fact of the matter about
@@ -847,6 +935,36 @@ replication-lag-vs-TTL condition already named as an open question,
 which means upstream topics a clinic depends on need TTLs wide enough
 to survive realistic field connectivity gaps — days, not minutes — a
 concrete instance of the general per-event-type TTL requirement.
+
+### Anticipated common topology
+
+Not a claim about how deployments *are* distributed — nothing has
+shipped — but the shape this design anticipates being common, worth
+stating so the pieces above can be read against a concrete example:
+many **Event apprentices** publishing into one group per **Region**,
+with regions replicating to one another for disaster recovery.
+
+Each hop wants a different provenance policy (Event provenance), which
+is why the policy is per-hop rather than global:
+
+- **apprentice → its regional group**: `mine-only`. An apprentice has
+  nothing upstream to forward, and its own entry carries the one
+  measurement only the client can observe — how long the event sat
+  before the group ever saw it.
+- **regional group → another region**: strip apprentice entries, keep
+  the origin region's. Cross-region lag matters for disaster recovery;
+  which individual client originated an event generally doesn't, and
+  forwarding thousands of short-lived apprentice ids between regions
+  is pure overhead.
+- **a hub relaying high-volume events for near-realtime fan-out** (a
+  massively-multiplayer game bouncing player updates off a regional
+  group): provenance off entirely, via the topic's `none` store
+  policy — the per-event write cost is exactly what such a topic
+  cannot afford.
+
+Note this uses **Region** in its geographic sense and **Group** for the
+consensus unit, which are different things: one region hosts one group
+here by choice, not by definition.
 
 ### 789f - Fog of war
 
@@ -1041,6 +1159,20 @@ for event-sorcerer's own replication needs, it isn't good enough for
 anyone else's either, which keeps real pressure on it staying complete
 and well-designed — the same eat-your-own-dog-food property `2054`'s
 policy-docs-as-events idea had.
+
+**The three-way split above misses a case, and it's the one most real
+clients occupy: an apprentice is both.** An **Event apprentice**
+embeds a local engine *and* consumes a remote instance, so
+`client-sdk` is really two tiers over one shared surface — a thin wire
+client with no local log, and an apprentice with a durable one. Since
+"the replicator is just a `client-sdk` consumer" holds for apprentices
+too, an apprentice is `event-sorcerer-sdk` plus a replicator in the
+target language. That does *not* mean an engine per language: the
+engine is bound rather than ported — native Rust via FFI wherever the
+host allows it, WASM only for the browser's durable tier — because
+durability and ordering bugs are silent and unrecoverable and belong
+in exactly one implementation. See
+`docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`.
 
 **A real secondary benefit: this makes deterministic simulation
 testing of the core tractable.** Separating `event-sorcerer-sdk` from `api`
@@ -1456,7 +1588,7 @@ many-part bundle on a high-volume topic could otherwise accumulate.
   creating the very first topic.
 - `es-links` — **one header, JSON-object-valued**, not one header per
   link name: `es-links: {"physical": "...", "logical": "...", "actor":
-  "...", "replica-origin": "..."}`, each key independently optional
+  "..."}`, each key independently optional
   (omit the key, or omit the whole header, if there are no links at
   all). Chosen over one-header-per-link-name specifically because
   link names are open-ended/application-definable (the
@@ -1467,6 +1599,13 @@ many-part bundle on a high-volume topic could otherwise accumulate.
   arbitrary Unicode travels natively via `\uXXXX` escaping, and
   serializing with non-ASCII escaped keeps the whole header value pure
   ASCII, so `es-links` needs no separate percent-encoding pass.
+- `es-positions` — **one header, JSON-array-valued**: the provenance
+  set (see Event provenance). Each element is `{group, topic, index,
+  observed-at, group-observed-at}`, all fields required. A copy's own
+  entry is server-appended at publication, never supplied by the
+  caller — the log index does not exist until the entry is appended.
+- `es-hop-count` — integer, counting forwards from `0`; makes
+  provenance stripping detectable (see Event provenance).
 - `body` — the caller's raw payload bytes, untouched by any of the
   above.
 
@@ -1537,7 +1676,9 @@ duplicated here.
 
 **Wire shape per delivered event: two WebSocket frames, not a JSON
 envelope.** A text frame carrying the event's metadata as JSON
-(`es-event-kind`, `es-id`, `es-topic`, `es-links`, `log_index`),
+(`es-event-kind`, `es-id`, `es-topic`, `es-links`, `es-positions`,
+`es-hop-count` — the local position arrives inside `es-positions`
+rather than as a bare `log_index` field),
 immediately followed by a binary frame carrying the raw, untouched
 payload — leaning on WebSocket's own frame boundaries for structure
 rather than inventing a custom length-prefixed packing format.

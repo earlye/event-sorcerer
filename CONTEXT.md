@@ -19,7 +19,9 @@ owning a named collection of topics and their projections. An instance
 declares which groups it joins at startup (`rafts=`) and can be a voting
 member of several unrelated groups at once.
 _Avoid_: cluster, region (when used in this sense — see Flagged
-ambiguities)
+ambiguities); "sorcerer group" (an explicit synonym, not a distinct
+concept — say **Group**, or **Event apprentice** when the distinction
+being drawn is against one of those)
 
 **Region** (geographic sense):
 A physical location where hardware is running a specific software stack
@@ -99,6 +101,24 @@ counterpart to an in-process projector. Not exposed to ordinary
 remote clients; deployed by, and trusted by, the operator running the
 instance. Never produces a persisted projection other consumers rely
 on — its results are request-scoped, not a new projection type.
+
+**Event apprentice**:
+An instance embedded in a client application that joins a group of its
+own with exactly one voting member — itself. Because a single-voter
+group has no one to hold elections or heartbeats with, it degenerates
+to a durable, ordered local log with a permanent self-leader, syncing
+opportunistically through the same `remote=` push/pull mechanism any
+replicator uses. It is therefore simultaneously a replica of every
+group it subscribes to and a producer replicated by every group it
+publishes to. The name carries intent the mechanics alone do not: an
+apprentice exists to *work with* a group, not as a standalone or
+development-only instance. Its durability is an application property,
+not a platform one — a web game and a PWA in the same browser sit at
+different points on it — and where it cannot durably maintain a
+monotonic index it must mint a fresh group id at every start.
+_Avoid_: "client" (too weak — implies no local log or positions);
+"raft-of-one" (accurate mechanically, but says nothing about why one
+exists)
 
 **Event provenance**:
 The 1:n list of **Event positions** a specific copy of an event has
