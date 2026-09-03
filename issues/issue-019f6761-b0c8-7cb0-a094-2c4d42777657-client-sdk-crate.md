@@ -207,11 +207,28 @@ below already forces.
 runners, roughly six targets), per-ABI binary size, and worse
 cross-boundary debugging.
 
-**Design constraint to honor starting now, not retrofit:**
-`event-sorcerer-sdk`'s public API must stay FFI-expressible — UniFFI
-cannot carry arbitrary generics or lifetimes across the boundary. This
-is cheap to respect while the API is unwritten and expensive to fix
-once Swift bindings are first attempted.
+**Design constraint, corrected 2026-09-03.** The earlier form of this
+said `event-sorcerer-sdk`'s public API "must stay FFI-expressible while
+it is still unwritten." Both halves were wrong: the API is written
+(`EventSorcererNode::{new,submit,read_applied,bootstrap,add_learner,change_membership,metrics,shutdown}`,
+plus `raft_router` and `TypeConfig`), and it is already FFI-hostile —
+`pub raft: Raft<TypeConfig>` as a public field, `anyhow::Result`
+returns, `RaftMetrics<NodeId, Node>`, `url::Url` and `&Path`
+parameters.
+
+**The FFI boundary should be a dedicated facade crate, not
+`event-sorcerer-sdk` itself.** That crate's public API already exists
+and is already FFI-hostile by nature: it exposes `pub raft:
+Raft<TypeConfig>` as a public field, returns `anyhow::Result` and
+`RaftMetrics<NodeId, Node>`, and takes `url::Url` and `&Path`. UniFFI
+can carry none of those, and an engine crate legitimately wants them
+in its Rust-native API — so constraining the engine is the wrong ask.
+Put the FFI surface in a thin facade with concrete error enums and
+owned plain types instead. The cheap moment to shape it is the rework
+`issue-019f6760-...-events-api.md` and
+`issue-019f8c19-...-event-bundle-mechanism.md` already plan for this
+surface (`submit(Vec<u8>)` is explicitly slated to be replaced), not
+after Swift bindings are first attempted.
 
 **Verify-don't-assume list** (this project's stated practice for turso
 claims):

@@ -32,9 +32,19 @@ remote, shipped to both mobile platforms from one Rust core via UniFFI.
 
 ## Consequences
 
-- **`event-sorcerer-sdk`'s public API must stay FFI-expressible** — UniFFI cannot
-  carry arbitrary generics or lifetimes across the boundary. This is a design
-  constraint to honour while the API is still unwritten.
+- **The FFI boundary should be a dedicated facade crate, not
+  `event-sorcerer-sdk` itself.** That crate's public API already exists
+  and is already FFI-hostile by nature: it exposes `pub raft:
+  Raft<TypeConfig>` as a public field, returns `anyhow::Result` and
+  `RaftMetrics<NodeId, Node>`, and takes `url::Url` and `&Path`. UniFFI
+  can carry none of those, and an engine crate legitimately wants them
+  in its Rust-native API — so constraining the engine is the wrong ask.
+  Put the FFI surface in a thin facade with concrete error enums and
+  owned plain types instead. The cheap moment to shape it is the rework
+  `issue-019f6760-...-events-api.md` and
+  `issue-019f8c19-...-event-bundle-mechanism.md` already plan for this
+  surface (`submit(Vec<u8>)` is explicitly slated to be replaced), not
+  after Swift bindings are first attempted.
 - CI needs a cross-compilation matrix (NDK and Xcode runners, roughly six targets),
   and every app pays per-ABI binary size.
 - The workload is storage- and serialization-bound, not compute-bound. JS↔WASM call
