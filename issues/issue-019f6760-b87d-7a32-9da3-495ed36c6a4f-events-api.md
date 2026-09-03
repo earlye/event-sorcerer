@@ -258,3 +258,32 @@ This closes out `events-api`'s wire-shape grill. Remaining work is
 implementation (route handlers, `AppRequest` shape change, `apply()`
 demux logic, `multipart/mixed` codec, WS upgrade/cursor/live-tail
 logic), not further design.
+
+### 2026-09-03
+
+- Propagated from `issue-019f6761-...-causal-tracing-links.md`'s grill.
+  **The concrete header set gains two members**, both now recorded in
+  `vision.md`'s Carrying causal-tracing metadata over the wire section:
+  - `es-positions` — one header, JSON-**array**-valued (contrast
+    `es-links`, which is object-valued because it is a name-keyed map).
+    Each element is `{group, topic, index, observed-at,
+    group-observed-at}`, all fields required. A copy's own entry is
+    **server-appended at publication**, never caller-supplied, since the
+    log index does not exist until the entry is appended.
+  - `es-hop-count` — integer, counting forwards from `0`, stored as a
+    column on the event row. Makes provenance stripping detectable.
+- `es-links` correspondingly loses `replica-origin` from its example and
+  its value type is now uniformly a bare, group-local event id.
+- **Subscribe delivery**: the metadata text frame carries `es-positions`
+  and `es-hop-count` instead of a bare `log_index` field — the local
+  position arrives inside the provenance list rather than alongside it.
+- **Pre-commit validation gains a case**: an `es-positions` entry
+  missing `group-observed-at` is malformed and rejected at the API
+  layer, alongside the topic-exists and structural checks already
+  designed here.
+- This issue's `ON CONFLICT (id) DO NOTHING` dedup composes with
+  provenance rather than conflicting: the event row still dedups
+  exactly as designed, while the provenance write is additionally
+  non-deduped so a duplicate arrival's alternate path is merged instead
+  of dropped. It also gives hop count first-arrival-wins semantics for
+  free.

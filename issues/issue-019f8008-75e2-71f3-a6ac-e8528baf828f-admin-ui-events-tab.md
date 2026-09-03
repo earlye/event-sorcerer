@@ -128,3 +128,27 @@ partial layout, HTMX attribute wiring specifics).
   traversal (not ARIA treegrid, not real DOM focus) for the tree;
   native `<dialog>` handles all dialog-related keyboard/focus behavior
   with zero custom code.
+
+### 2026-09-03
+
+- Consequence propagated from
+  `issue-019f6761-...-causal-tracing-links.md`'s grill: **this tab needs
+  a provenance affordance separate from its mode selector.** The
+  `links[{key}]` mode iterates link keys generically, and
+  `replica-origin` has been removed from the links map entirely —
+  positions now travel as their own `es-positions` header (see
+  `docs/adr/0001-event-positions-are-not-links.md`). So "where has this
+  copy been" is no longer reachable by picking a link key, and won't
+  appear in a key-switcher populated from `es-links`.
+- What it should show instead: the provenance set as a list of
+  positions, each with its two timestamps, plus the derived per-hop lag
+  (`observed-at − group-observed-at`). Two presentation rules fall out
+  of the design and should not be discovered the hard way: **never sort
+  by timestamp** (the clocks are unsynchronized, values are
+  non-monotonic along a chain), and **render a negative lag as evidence
+  of clock skew** rather than hiding or clamping it.
+- `es-hop-count` is worth surfacing next to the list, since
+  `entries ≠ hop-count + 1` is the only signal that a hop stripped
+  provenance — though the comparison is diagnostic rather than a simple
+  test, because merged alternate paths inflate the count while
+  stripping deflates it.

@@ -184,62 +184,52 @@ reuse its group id across restarts **only if** its index is durably
 monotonic across restarts; otherwise it must mint a fresh id at every
 start.
 
-## Next steps
+## Resolution
 
-**Reopened 2026-09-02.** The links half stays resolved — model, wire
+**Resolved 2026-09-03.** Both halves are now settled and propagated.
+
+The *links* half was already finished in July: the model, its wire
 encoding, the `{entity}.created`-id convention, actors-as-entities, and
-the rejection of server-side recursive graph-walking. What remains is
-propagating the design above:
+the rejection of server-side recursive graph-walking.
 
-- Update `vision.md` — Causal tracing (~line 99-111) and Carrying
-  causal-tracing metadata over the wire (~line 1457) still describe
-  `replica-origin` as an ordinary links entry with a string value, and
-  ~line 110's "no separate replication metadata concept is needed" is
-  the claim this reverses. Also worth reworking ~line 107 to cite
-  positions rather than clocks for "reconstruct best-effort ordering,"
-  and leading the ~line 755-780 argument with mundane clock skew rather
-  than the generation ship, since skew is what operators actually hit.
-- Update `issue-019f6bef-...-global-per-group-event-store.md`'s
-  `link_edges` design — its two-FK-`ON DELETE CASCADE` claim only holds
-  once positions are out of the links map — and state the
-  leader-assignment requirement its `ingestion_time` silently needs.
-- Update `issue-019f6760-...-events-api.md`'s header set: `es-positions`
-  joins `es-event-kind`/`es-id`/`es-topic`/`es-links`, and in the
-  subscribe-delivery metadata frame it arguably subsumes bare
-  `log_index`.
-- Narrower authz thread for
-  `issue-019f6762-...-minimal-admin-scoped-authz.md`: not who may
-  supply positions (settled — anyone who may publish), but whether a
-  topic can be *configured* to reject client-supplied provenance
-  outright, for operators who would rather store nothing unverifiable.
-- ~~Write the reference deployment topology into `vision.md`~~ — **done
-  2026-09-03** as "Anticipated common topology," deliberately framed as
-  the shape this design *anticipates* being common rather than a claim
-  about how deployments are actually distributed: nothing has shipped,
-  so the earlier wording here ("the shape most deployments take") was an
-  overstatement.
-- ~~Decide whether **event-apprentice** earns a `CONTEXT.md` entry~~ —
-  **resolved 2026-09-03: yes.** Added as **Event apprentice**, on the
-  grounds that it carries intent the mechanics alone do not: an
-  apprentice exists to *work with* a group, not as a standalone or
-  development-only instance, which "raft-of-one **Instance**" does not
-  convey. **Sorcerer group** was rejected as its complement — it is an
-  explicit synonym for **Group**, not a distinct concept, so it went
-  into that term's `_Avoid_` list instead.
-- ~~Update `vision.md`~~ — **done 2026-09-03**: `replica-origin`
-  retired as a links key with a pointer to ADR-0001, a new "Event
-  provenance: where a copy has been" section, `es-positions` and
+The *positions* half — reopened 2026-09-02 when `replica-origin` turned
+out never to have been a link — is designed above and recorded as
+`docs/adr/0001-event-positions-are-not-links.md`. Everything it implied
+elsewhere has been written into the affected documents rather than left
+as follow-up:
+
+- `vision.md` — `replica-origin` retired as a links key; new "Event
+  provenance: where a copy has been" section; `es-positions` and
   `es-hop-count` added to the concrete header set and the
-  subscribe-delivery metadata frame (where they subsume bare
-  `log_index`), the no-global-order argument now led by mundane clock
-  skew instead of the generation ship, and Library layering annotated
-  with the apprentice case it missed plus a pointer to ADR-0002.
-- `issue-019f8008-...-admin-ui-events-tab.md` consequence: its
-  `links[{key}]` mode iterates link keys generically, so with
-  `replica-origin` gone from the links map it needs a separate
-  provenance affordance.
-- Consider spinning `es-positions` out into its own issue — it is now
-  larger than the links work this file is named for.
+  subscribe-delivery metadata frame; the no-global-order argument now
+  led by ordinary clock skew rather than the generation ship; Library
+  layering annotated with the apprentice case it missed; new
+  "Anticipated common topology" section; open question `4d36` sharpened
+  and an authz scope assumption stated.
+- `CONTEXT.md` — **Event provenance**, **Link** and **Event
+  apprentice** added; `replica-origin` retired; **sorcerer group**
+  recorded as an acceptable synonym for **Group**, preferable wherever
+  bare "group" is ambiguous.
+- `issue-019f6bef-...-global-per-group-event-store.md` — why
+  `link_edges`' FK claim survives, and `ingestion_time`'s unstated
+  leader-assignment requirement.
+- `issue-019f6760-...-events-api.md` — the two new headers, the
+  subscribe frame change, and the new pre-commit validation case.
+- `issue-019f8008-...-admin-ui-events-tab.md` — needs a provenance
+  affordance separate from its link-key mode selector.
+- `issue-019f6762-...-minimal-admin-scoped-authz.md` — the narrowed
+  authz thread.
+- `issue-019f6761-...-client-sdk-crate.md` and
+  `issue-019f6ce8-...-cross-language-sdk-generation.md` — the
+  two-tier/apprentice consequences and
+  `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`.
+
+**Not resolved here, deliberately:** `vision.md`'s open question `4d36`
+(does an authenticated group's claim about another group's position need
+cryptographic signing?). This session's "unverifiable claims" conclusion
+only disposed of verification-by-querying-the-origin-group, never
+signing. It lives with the wider security work, which is explicitly out
+of scope.
 
 ## Grill Log
 

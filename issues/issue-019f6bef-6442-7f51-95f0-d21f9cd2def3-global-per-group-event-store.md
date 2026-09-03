@@ -303,3 +303,30 @@ verification this whole design depends on
   `WHERE delete_after < now()` with zero special-casing (any comparison
   against `NULL` is `NULL`, not `TRUE`). This is ANSI SQL behavior, not
   a turso-specific claim needing separate verification.
+
+### 2026-09-03
+
+- Propagated from `issue-019f6761-...-causal-tracing-links.md`'s grill
+  (see `docs/adr/0001-event-positions-are-not-links.md`). **`link_edges`'
+  two-FK-`ON DELETE CASCADE` design survives, but only because
+  positions left the links map.** As originally written it would have
+  FK-violated on every replicated event: `replica-origin`'s value was a
+  `{group, index}` position in a *foreign* group, never a row in this
+  group's event store — and it could not be rewritten as an id either,
+  since a replica keeps its source's UUID, so `target_id` would equal
+  `source_id`. Positions now live in their own `es-positions` header and
+  their own table, so every `link_edges` value is a local event id and
+  the FK claim holds with no exceptions.
+- **`ingestion_time` (~line 141) has an unstated determinism
+  requirement.** `delete_after = ingestion_time + ttl` is replicated
+  state, so `ingestion_time` must be **leader-assigned pre-commit and
+  carried inside the log entry**, never `now()` read in `apply()` — or
+  members compute different `delete_after` values and diverge. It should
+  be the same single reading as the event's own provenance
+  `observed-at`, not a second clock read.
+- The new provenance table is a sibling of this store: `event_id`
+  FK-CASCADE'd to it, merged via `ON CONFLICT (event_id, group, topic,
+  index) DO NOTHING` so duplicate arrivals union rather than drop. A
+  topic may also be configured to store no provenance at all
+  (`none`), in which case the local position is derived on read from
+  this store's own `topic`/`log_index` columns.
