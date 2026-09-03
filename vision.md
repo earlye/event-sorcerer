@@ -2078,6 +2078,19 @@ client clocks, the least trustworthy inputs in the system, and an
 apprentice's position is never dereferenceable by anyone who might
 otherwise cross-check it.
 
+**Scope assumption, stated so the provenance design isn't contorted.**
+The security surface here is broadly unsettled — authorization,
+input validation, signing, transport interception, revocation — and
+none of it is resolved by the provenance work. What the provenance
+design does presume is that at least the group-to-group half
+(mutual authentication and authorization between replicating groups)
+will be settled before this is adopted anywhere real. So provenance
+should not be designed to be trustworthy in a world where any
+anonymous peer can push into a mirror topic; that world is not the
+target. Its own open question is the narrower one above: whether an
+authenticated group's *claims about other groups' positions* need
+signing on top of that.
+
 **Multi-tenancy is narrower than it looked bundled with auth/authz —
 and resolved as "both" (`97ad`), not a product decision left open.**
 Auth/authz is needed by every deployment, even a single-tenant one.

@@ -19,9 +19,13 @@ owning a named collection of topics and their projections. An instance
 declares which groups it joins at startup (`rafts=`) and can be a voting
 member of several unrelated groups at once.
 _Avoid_: cluster, region (when used in this sense — see Flagged
-ambiguities); "sorcerer group" (an explicit synonym, not a distinct
-concept — say **Group**, or **Event apprentice** when the distinction
-being drawn is against one of those)
+ambiguities)
+_Acceptable synonym_: **sorcerer group** — and actively preferable
+wherever bare "group" would be ambiguous. The clearest case: a
+collection of **Event apprentices** is naturally called "a group of
+apprentices," but that is a plain-English collection, not a consensus
+unit. The `sorcerer` prefix disambiguates the consensus unit without
+introducing a second concept.
 
 **Region** (geographic sense):
 A physical location where hardware is running a specific software stack

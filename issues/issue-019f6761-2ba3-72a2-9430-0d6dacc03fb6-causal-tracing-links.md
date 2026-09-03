@@ -678,3 +678,25 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   Left as `4d36`'s problem rather than resolved here; `vision.md`'s
   section and open-question entry are both annotated with the
   sharpening.
+- Q: How much of the security model does provenance have to solve? —
+  A: **None of it, and it should not be designed as if it did.** The
+  wider surface — authorization, input validation, signing, transport
+  interception, revocation — is unsettled and stays out of scope here.
+  The working assumption is that at least group-to-group mutual
+  authentication and authorization will be settled before adoption
+  anywhere real, so provenance must not be contorted to remain
+  trustworthy in a world where an anonymous peer can push into a mirror
+  topic; that world is not the target. Recorded in `vision.md`'s
+  Authentication and authorization section as an explicit scope
+  assumption, which also narrows `4d36` usefully: the live question is
+  not "can anyone forge provenance" but "does an *authenticated*
+  group's claim about *another* group's position need signing on top of
+  that."
+- Q: Where should terminology land for a collection of apprentices? —
+  A: `CONTEXT.md`'s **Group** now records **sorcerer group** as an
+  acceptable synonym rather than something to avoid, and as actively
+  preferable where bare "group" is ambiguous. The motivating case: a
+  collection of **Event apprentices** is naturally "a group of
+  apprentices," which is a plain-English collection and not a consensus
+  unit — the `sorcerer` prefix disambiguates the consensus unit without
+  adding a second concept.
