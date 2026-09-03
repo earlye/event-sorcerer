@@ -781,10 +781,10 @@ hold without qualification.
   into `group2.topic-g1t1`). The replicated event keeps its original
   identity (same UUID) but gets a new *position* in the target topic's
   own local order — identity and position are different things, and
-  only the latter changes on replication. It's linked back to its
-  origin via the same causal-tracing links used everywhere else
-  (the replica's `replica-origin` entry records the source position,
-  `{group, index}`, not a different event's id — there isn't one).
+  only the latter changes on replication. It's tied back to its origin
+  by its **Event provenance** (`es-positions`), not by a causal-tracing
+  link — the entry records the source *position*, since there is no
+  second event id to point at.
   This also simplifies replicator idempotency (`30ee`): since the UUID
   travels through unchanged, a replicator that crashes and retries
   republishes the identical UUID, which the target's dedup index
@@ -2056,15 +2056,27 @@ A misconfigured `remote=` relationship is a genuine data-leak vector;
 nothing here makes replication automatically tenant-safe.
 
 **Open: is provenance itself authenticated?** `e961`'s push case and
-the causal-tracing links (used for lineage, fog-of-war reasoning,
-and audit) both depend on an event's claimed origin being true.
+Event provenance (used for lineage, fog-of-war reasoning, replication
+lag, and audit) both depend on an event's claimed origin being true.
 Nothing currently stops a compromised or malicious remote from pushing
-an event with a forged `replica-origin` link, attributing fabricated
+an event with forged `es-positions` entries, attributing fabricated
 data to a legitimate source. If provenance needs to be trustworthy
 enough to reason about — which Fog of war and any audit/ledger use
 case both assume — origin claims likely need cryptographic signing by
 the originating group, not just self-asserted metadata. Unresolved,
 flagged rather than decided.
+
+**This got sharper, not easier, with two later decisions.** Event
+provenance settles that entries are governed by ordinary per-topic
+publish authorization and are otherwise unverifiable — but that
+conclusion only rules out verification *by querying the originating
+group*, which group-discovery scope forbids. Signing needs no dial-out
+and so remains genuinely open, not foreclosed. Meanwhile **Event
+apprentice** widens the forgeable surface considerably: provenance
+entries now routinely originate from client-minted group ids and
+client clocks, the least trustworthy inputs in the system, and an
+apprentice's position is never dereferenceable by anyone who might
+otherwise cross-check it.
 
 **Multi-tenancy is narrower than it looked bundled with auth/authz —
 and resolved as "both" (`97ad`), not a product decision left open.**
@@ -2263,12 +2275,16 @@ replication automatically tenant-safe").
   always present; dedicated-group-per-tenant vs. shared-group remains
   the orthogonal physical-isolation-strength choice for tenants wanting
   defense-in-depth beyond even that.
-- 4d36 - **Is provenance (the `replica-origin` links entry) authenticated,
-  or just trusted?** See Authentication and authorization. A forged
-  origin claim from a compromised or malicious remote would poison
-  fog-of-war and audit reasoning, both of which assume provenance is
-  true. Likely needs cryptographic signing by the originating group;
-  unresolved.
+- 4d36 - **Is provenance (`es-positions`) authenticated, or just
+  trusted?** See Authentication and authorization. A forged origin
+  claim from a compromised or malicious remote would poison fog-of-war
+  and audit reasoning, both of which assume provenance is true. Likely
+  needs cryptographic signing by the originating group; **still
+  unresolved, and now sharper** — Event provenance's "unverifiable
+  claims" conclusion only ruled out verification by querying the
+  originating group (which scope forbids), never signing, which needs
+  no dial-out; and **Event apprentice** means entries now routinely
+  come from client-minted ids and client clocks.
 
 - 8245 - ~~RAFT group granularity: per-topic, per-instance, or
   per-shard?~~ **Resolved: operator-declared groups, not either

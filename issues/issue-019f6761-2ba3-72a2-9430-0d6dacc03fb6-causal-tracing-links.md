@@ -659,3 +659,22 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   is stored — under store policy `none` the derived local entry's
   timestamp is the ingestion time already on the event row, the same
   single leader-assigned reading.
+- Q (raised while propagating to `vision.md`, not yet answered): is
+  "provenance is unverifiable" actually right? — A: **Not established.**
+  This session concluded entries are unverifiable claims governed by
+  ordinary publish authz, but that reasoning only considered
+  verification *by querying the originating group*, which group-
+  discovery scope forbids. `vision.md`'s pre-existing open question
+  `4d36` proposes a third path never considered here: **cryptographic
+  signing by the originating group**, which requires no dial-out and is
+  therefore not foreclosed by anything decided this session.
+  It also got more urgent rather than less, for two reasons that both
+  arrived this session: **Event apprentice** means provenance entries
+  now routinely originate from client-minted group ids and client
+  clocks — the least trustworthy inputs in the system — and an
+  apprentice position is never dereferenceable, so nothing can
+  cross-check it even in principle. Fog of war and audit reasoning both
+  assume provenance is true.
+  Left as `4d36`'s problem rather than resolved here; `vision.md`'s
+  section and open-question entry are both annotated with the
+  sharpening.
