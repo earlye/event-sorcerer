@@ -60,6 +60,8 @@ is just a raft-of-one group. See "Resolved design" below.
 
 ## Resolved design: `es-positions`
 
+Summarized as `docs/adr/0001-event-positions-are-not-links.md`.
+
 **Concept (`CONTEXT.md`: Event provenance).** The 1:n set of positions a
 specific copy of an event has travelled through. Forward-accumulated
 only: a copy knows every position upstream of itself and none

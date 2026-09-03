@@ -161,6 +161,8 @@ self-leader"). The `BEGIN CONCURRENT`/MVCC concern
 
 ## Engine strategy: bind one engine, don't port it
 
+Summarized as `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`.
+
 Also settled 2026-09-02/03. **Zero engine reimplementations.** Native
 Rust linked via FFI wherever the host allows it — UniFFI for
 Swift/Kotlin, FFI for Go and C# and desktop — and one WASM build for
