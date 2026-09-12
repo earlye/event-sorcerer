@@ -28,6 +28,24 @@ now so nothing breaks silently, not resolved.
    read, forward-before-consensus — all assume consensus happens at
    all and tune *how*; skipping consensus entirely is a more extreme
    point not obviously covered by any of them)?
+
+   **Added 2026-09-03, from `resolved-019f76f4-...`'s grill:** whatever
+   this resolves to, the consensus-bypassing path is the *only*
+   genuinely concurrent, latency-sensitive writer in the storage
+   design — two External-tier projectors writing different entities of
+   the same projection type happen at once and cannot be made to take
+   turns without surrendering the reason the bypass exists. That makes
+   turso's MVCC conflict granularity for concurrent same-type upserts
+   the load-bearing unverified property here, pinned as claim 1b in
+   `resolved-019f76f4-...`. No latency bound is owed to a projector (a
+   conflict retries, and `PUT` is an idempotent upsert), so this is a
+   throughput ceiling to optimize rather than a contract to honor — but
+   it is a real input to how attractive the opt-out actually is.
+   **Verified the same day: turso's conflict detection is row-granular**
+   (`turso-conformance`, turso `4b59a37`), so concurrent same-type
+   projection upserts do *not* contend. The throughput ceiling this
+   worried about is not there, which makes the consensus-bypass opt-out
+   more attractive rather than less.
 2. Does the global per-group event store
    (`issue-019f6bef-...-global-per-group-event-store.md`, renamed/
    expanded from `event_topic_index`) need to resolve projection-type
@@ -58,6 +76,6 @@ now so nothing breaks silently, not resolved.
   surfaced.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md`
 - `issues/issue-019f6bef-...-event-point-lookup-api.md`
-- `issues/issue-019f76f4-...-verify-mvcc-single-global-event-store.md`
+- `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
 - `issues/issue-019f67cd-...-per-group-storage-layout.md` —
   Durability tiers axis reconciliation.

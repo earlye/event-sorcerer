@@ -72,7 +72,7 @@ global store itself (see `delete-after`, below). Same caveat as
 elsewhere: `ON DELETE CASCADE` specifically wasn't
 separately confirmed in turso's `COMPAT.md` (only general `FOREIGN
 KEY`/`PRAGMA foreign_keys` support was) — folded into
-`issue-019f76f4-...-verify-mvcc-single-global-event-store.md`'s
+`resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`'s
 verify-don't-assume list rather than a new issue.
 
 **Wire exposure: two routes, composing already-established
@@ -146,15 +146,16 @@ compliance deadline ("everything gone by this date"), a genuinely
 different need from a rolling window, not just an implementation
 variant of it.
 
-**Open, not yet decided: do per-topic tables (`{topic-id}_events`)
-survive, or fully disappear?** Per-event TTL removes the TTL-boundary
-reason for per-topic tables entirely. The remaining reason — an
-ordering index for per-topic cursor-based subscribe (`topic_id,
-log_index`) — could just as well be a secondary index on this one
-shared table rather than a separate table. If they do survive, their
-own cleanup is now trivial (native FK+CASCADE against this table, per
-above), not something requiring its own mechanism. Genuinely open
-pending further design; not resolved here.
+**Resolved: per-topic tables (`{topic-id}_events`) do not survive.**
+Per-event TTL had already removed the TTL-boundary reason for them.
+The MVCC reason turned out never to have been real — a group's RAFT
+log is a total order applied by one serial `apply()`, so topic-vs-topic
+write contention never materialises and disjoint tables buy nothing
+against it (`resolved-019f76f4-...`,
+`docs/adr/0004-one-shared-event-store-table-per-group.md`). The last
+remaining reason, an ordering index for per-topic cursor-based
+subscribe, becomes a secondary index (`topic_id`, `log_index`) on this
+one shared table. Everything therefore lives here.
 
 **Only the group-topic and this global event stream trivially exist —
 everything else, including the topic-metadata registry itself, is
@@ -184,10 +185,24 @@ schema declaration the generic admin-UI projection view
 introspect and render a table/detail view for any given
 `asProjection: true` topic without hardcoded per-type knowledge.
 
-**Depends on `issue-019f76f4-...-verify-mvcc-single-global-event-store.md`**
-for whether collapsing into one shared table preserves the
-non-contending concurrent-write property the original per-topic split
-was built to provide.
+**Unblocked as of 2026-09-03 — both verifications passed.**
+`turso-conformance` confirms row-granular MVCC conflict detection
+*and* `FOREIGN KEY ... ON DELETE CASCADE` in both directions against
+turso `4b59a37`, so `link_edges`' two-FK cleanup design is confirmed
+and nothing here waits on an NQAF patch. Historical framing of the
+dependency follows, since it shaped the design.
+
+`resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
+originally gated this design on whether collapsing into one shared
+table preserves a non-contending concurrent-write property. It does
+not need to: this table has exactly one latency-sensitive writer
+(`apply()`), while eviction and `recalculateExisting` are background
+and may share its connection lock, so the layout is correct even under
+table-level conflict granularity. Row granularity stays a pinned
+`turso-conformance` claim as a performance property (it would let
+eviction run without pausing appends), not a prerequisite.
+`ON DELETE CASCADE` remains genuinely blocking, since `link_edges`'
+two-FK cleanup has no fallback but the retired custom trigger.
 
 ## Relevant files
 
@@ -202,7 +217,7 @@ was built to provide.
   — open question of whether this store needs to resolve
   projection-type destinations too, now that a projection write is
   just an event with its own `es-id`.
-- `issues/issue-019f76f4-...-verify-mvcc-single-global-event-store.md`
+- `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
   — the MVCC-conflict-detection verification this expansion depends on.
 - `issues/issue-019f6bef-...-event-point-lookup-api.md` — the read
   side that uses this store to resolve bare-id lookups.
@@ -217,9 +232,11 @@ The reverse-links schema (`link_edges`), wire exposure (`GET
 the trigger design entirely), the foundational-vs-bootstrapped
 distinction, and the entity-creation naming (`projection-entry.upserted`
 vs. `topic.created { asProjection }`) are all now settled — see Grill
-Log. Still open: whether per-topic tables survive; the MVCC/FK-CASCADE
-verification this whole design depends on
-(`issue-019f76f4-...-verify-mvcc-single-global-event-store.md`).
+Log. Per-topic tables are now settled too: they do not survive
+(`docs/adr/0004-one-shared-event-store-table-per-group.md`), and the
+`ON DELETE CASCADE` and MVCC-granularity verifications both passed on
+2026-09-03 (`turso-conformance`, run via `just conformance`), so
+nothing in this design is waiting on the storage engine any more.
 
 ## Grill Log
 
@@ -240,7 +257,7 @@ verification this whole design depends on
   indexes is left explicitly open. Collapsing into one shared table
   depends on verifying MVCC conflict detection still holds at row
   granularity — tracked separately, not assumed
-  (`issue-019f76f4-...`).
+  (`resolved-019f76f4-...`).
 
 ### 2026-07-20
 
@@ -252,7 +269,7 @@ verification this whole design depends on
   table (this global store), so cleanup on either the source or target
   event's eviction happens natively, no custom trigger needed for this
   table specifically (verification of `ON DELETE CASCADE` itself still
-  folded into `issue-019f76f4-...`, not assumed). Wire exposure: `GET
+  folded into `resolved-019f76f4-...`, not assumed). Wire exposure: `GET
   /events/v1/{group}/{topic}/{id}/links/{key}` (one key) and `GET
   /events/v1/{group}/{topic}/{id}/links` (all keys, no key segment,
   matching the existing with/without-id convention) both return a
@@ -330,3 +347,22 @@ verification this whole design depends on
   topic may also be configured to store no provenance at all
   (`none`), in which case the local position is derived on read from
   this store's own `topic`/`log_index` columns.
+- Propagated from `resolved-019f76f4-...`'s grill (see
+  `docs/adr/0004-one-shared-event-store-table-per-group.md`).
+  **Per-topic tables do not survive, and this design is no longer
+  gated on MVCC granularity.** The per-topic split's stated MVCC
+  motivation was never load-bearing: a group's RAFT log is a total
+  order applied by one serial `apply()`, so topic-vs-topic write
+  contention never materialises. This table's only latency-sensitive
+  writer is `apply()` itself, with eviction and `recalculateExisting`
+  background writers that may share its connection lock — so the
+  layout holds even under table-level conflict granularity. Row
+  granularity stays a pinned informational claim; `ON DELETE CASCADE`
+  is the one verification that still blocks.
+- Both verifications then ran and **passed** the same day
+  (`turso-conformance` vs. turso `4b59a37`): row-granular conflict
+  detection confirmed, and `ON DELETE CASCADE` confirmed firing on
+  both the source and the target event's deletion. `link_edges`' FK
+  design is settled and no NQAF ask is needed. A bonus consequence of
+  row granularity: TTL eviction and `recalculateExisting` may run
+  concurrently with `apply()` instead of serializing behind it.

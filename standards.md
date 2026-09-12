@@ -65,6 +65,54 @@ rather than waiting on turso's own release cadence.
 dependency, not yet wired up for this fork specifically — wire it up
 here too rather than let this fork be the one-off exception.
 
+### Unverified engine claims go in `turso-conformance`
+
+Any behaviour this project depends on but has not confirmed in
+`earlye-forks/turso` gets an executable test in the `turso-conformance`
+crate — one test per claim, each independently red or green. The crate
+is a workspace `exclude`, not a member, so `cargo test` at the root
+never builds it and a still-unmet claim cannot block unrelated work;
+it is run deliberately (`cargo test --manifest-path
+turso-conformance/Cargo.toml`) and is expected to be red until the
+claim holds. That red set *is* the NQAF backlog — see
+`docs/adr/0003-turso-conformance-crate.md` for why deliberately-red
+and excluded, rather than a green characterization test or a red
+workspace member.
+
+Two tiers inside the crate, because "red" has to be readable:
+
+- **Smoke** — must always be green. The engine opens, and the turso
+  revision resolved in `turso-conformance/Cargo.lock` equals the one
+  in the workspace `Cargo.lock`. The workspace pins turso by bare
+  `git =` URL with no `rev`, and an excluded crate resolves its own
+  lock independently, so without this check a green suite can attest a
+  property of a revision the product does not use.
+- **Claims** — one test per unverified behaviour, red until it holds.
+
+Smoke green with claims red is a healthy known issue. Smoke red, or
+zero tests reported at all (a compile failure), is rot in the suite
+itself and needs fixing before any claim result means anything.
+
+Run it with `just conformance`. It is deliberately not part of
+`just test`, so a red claim never blocks the ordinary gate.
+
+Two mechanics worth not rediscovering. The crate carries an empty
+`[workspace]` table of its own: the root manifest's `exclude` is not
+sufficient by itself, because cargo walks *up* from the crate
+directory, and a git worktree under `.claude/worktrees/` sits inside
+the main checkout, so cargo finds that repo's manifest and errors with
+"current package believes it's in a workspace when it's not." And
+every claim needs a **control** that must fail — e.g. two transactions
+writing the *same* row, which must conflict. Without it a green claim
+is unfalsifiable: it could equally mean the probe never actually
+overlapped and the behaviour was never exercised.
+
+As of 2026-09-03 both current claims (MVCC conflict granularity,
+`ON DELETE CASCADE`) pass against turso `4b59a37`, so the suite is
+fully green and holds no NQAF asks. It stays in place as the
+regression guard for NQAF re-mirrors, which reconstruct fork changes
+lossily and could silently drop a behaviour the product depends on.
+
 ## Rust: background task cancellation
 
 Prefer `tokio::task::AbortHandle` over holding a bare `JoinHandle`

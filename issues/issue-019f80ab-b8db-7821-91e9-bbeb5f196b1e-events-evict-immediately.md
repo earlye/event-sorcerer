@@ -58,7 +58,7 @@ needs to happen iteratively in application code instead.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md` —
   `link_edges`, `delete_after`, the topic-scoped `recalculateExisting`
   mechanism this is a more surgical sibling to.
-- `issues/issue-019f76f4-...-verify-mvcc-single-global-event-store.md`
+- `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
   — similar verify-don't-assume pattern for turso claims; this issue
   has its own separate verification needs (`WITH RECURSIVE`, `VACUUM`,
   `secure_delete`).

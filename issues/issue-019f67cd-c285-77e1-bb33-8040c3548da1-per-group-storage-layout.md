@@ -29,6 +29,20 @@ event could get purged by RAFT's cadence before its retention window
 closes, or a short-TTL topic's rows could sit uncompacted far past
 their logical expiry if RAFT only compacts infrequently.
 
+> **Superseded (2026-09-03).** The per-topic demux below is retired —
+> see `docs/adr/0004-one-shared-event-store-table-per-group.md`.
+> Committed events live in one shared per-group table
+> (`global-per-group-event-store`), with per-topic ordering as a
+> secondary index. The MVCC rationale given later in this issue for
+> disjoint per-topic *tables* was never load-bearing: a group's RAFT
+> log is a total order applied by one serial `apply()`, so
+> topic-vs-topic write contention never materialises. What does
+> survive from this issue: the decoupling of RAFT log compaction from
+> TTL eviction (now achieved by per-event `delete-after` rather than
+> by per-topic tables), the Atomic-tier placement of topic metadata,
+> topics-as-ordinary-events, and the chunked/self-paced eviction loop
+> with its nicety duration.
+
 **Resolution: one physical row set per topic, not one shared log.**
 The RAFT consensus log itself (append/vote/leader-election — the
 mechanical protocol data) stays one thing per group, but the
@@ -88,8 +102,12 @@ update can't be one transaction across two files). Instead:
   `apply()` (Atomic/Durable-Relayed tiers).
 
 All as tables in one shared turso file per group, relying on turso's
-MVCC (`BEGIN CONCURRENT`) for cross-table write concurrency — verified
-via web search (not assumed) that this is a real, implemented
+MVCC (`BEGIN CONCURRENT`) for cross-table write concurrency — since
+verified by running it, not just by web search: `turso-conformance`
+(2026-09-03, turso `4b59a37`) confirms row-granular,
+first-committer-wins conflict detection, so concurrency holds within a
+single table as well as across tables. Original web-search finding,
+kept for provenance: this is a real, implemented
 optimistic-concurrency mechanism (up to 4x SQLite's write throughput,
 eliminates `SQLITE_BUSY`), not just queued/serialized submission with
 an async label on top. Caveat, also verified: `BEGIN CONCURRENT` is
@@ -101,10 +119,13 @@ storage engine (`standards.md`'s Turso section) for exactly this kind
 of reason, this is an acceptable, already-precedented risk — not a new
 category of risk.
 
-**NQAF ask.** If `BEGIN CONCURRENT` isn't reliable enough as-is in
-`earlye-forks/turso`, harden/expose it there via the project's
-existing NQAF mechanism (`standards.md`) rather than waiting on
-upstream's own graduation timeline.
+**NQAF ask — not needed.** The plan was: if `BEGIN CONCURRENT` isn't
+reliable enough as-is in `earlye-forks/turso`, harden/expose it there
+via the project's existing NQAF mechanism (`standards.md`) rather than
+waiting on upstream's own graduation timeline. As of 2026-09-03 it
+behaves as required (`turso-conformance`, `just conformance`), so no
+patch is requested. The suite stays as the regression guard, since
+NQAF re-mirrors reconstruct fork changes lossily.
 
 ## Relevant files
 
@@ -122,9 +143,12 @@ upstream's own graduation timeline.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md` — may
   significantly simplify or replace this issue's per-topic-table split
   (per-event TTL, one shared table); genuinely open, not yet decided.
-- `issues/issue-019f76f4-...-verify-mvcc-single-global-event-store.md`
-  — whether MVCC conflict detection holds at row granularity within
-  one shared table, the same way it does across separate tables today.
+- `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
+  — where this issue's MVCC rationale was tested and found not
+  load-bearing; now tracks row granularity as an informational
+  `turso-conformance` claim and `ON DELETE CASCADE` as a blocking one.
+- `docs/adr/0004-one-shared-event-store-table-per-group.md` — the
+  decision superseding this issue's per-topic demux.
 
 ## Next steps
 
@@ -177,3 +201,18 @@ itself if needed) is follow-on work.
   into a broader "global event store" redesign, per-event TTL
   included, that may change whether per-topic tables exist at all —
   see it for the current state, not this historical entry.)
+
+### 2026-09-03
+
+- Propagated from `resolved-019f76f4-...`'s grill. **This issue's
+  per-topic-table split is superseded** — see the note at the top and
+  `docs/adr/0004-one-shared-event-store-table-per-group.md`. The MVCC
+  argument for disjoint per-topic tables assumed concurrent
+  topic-vs-topic writers, which the write path does not produce:
+  openraft's `RaftCore` is one task and `apply` is `&mut self`
+  (`state_machine.rs:202`), so every published event — however many
+  publishers or **Event apprentices** on however many connections —
+  funnels into one serial applier. The eviction chunking/pacing design
+  in the entries above is unaffected and still applies, now against
+  one shared table with a uniform
+  `DELETE WHERE delete_after < now()`.

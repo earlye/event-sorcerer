@@ -157,7 +157,7 @@ apprentice's scope sharply: no elections, no heartbeats, no joint
 consensus, no peer replication (`vision.md` ~line 893-903 — it
 "degenerates to a durable, ordered local log with a trivial, permanent
 self-leader"). The `BEGIN CONCURRENT`/MVCC concern
-(`issue-019f76f4-...`) also evaporates at this tier: one writer.
+(`resolved-019f76f4-...`) also evaporates at this tier: one writer.
 
 ## Engine strategy: bind one engine, don't port it
 
