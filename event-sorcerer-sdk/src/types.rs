@@ -57,17 +57,51 @@ impl Default for Node {
     }
 }
 
-/// The bare-consensus milestone's trivial state machine takes opaque payloads. Event schema,
-/// TTL, and causal tracing are out of scope here (see the issue's Scope section) — they're a
-/// follow-on milestone.
+/// One replicated log entry: a **bundle**, as the complete multipart MIME message it arrived
+/// as (`crate::bundle`). One entry carries 1+ events.
+///
+/// Deliberately the raw bytes rather than a pre-parsed `Vec<Part>`. Replicating a parsed
+/// structure would make correctness depend on serde round-tripping identically across every
+/// build in the group — a new way for members to diverge — and would discard the original
+/// bytes, foreclosing signature verification later. Raw bytes give the strongest available
+/// guarantee: the log holds exactly what the leader replicated, and every replica re-derives
+/// everything else from it. The re-parse is not a new cost category, since deserializing a
+/// struct is parsing too.
+///
+/// The message is self-contained: outer headers (`es-atomic`, the leader's `es-ingested-at`
+/// stamp) live *inside* these bytes, not alongside them, so nothing is lost on the way to a
+/// follower.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppRequest {
-    pub payload: Vec<u8>,
+    pub message: Vec<u8>,
+}
+
+/// What became of each event in one bundle.
+///
+/// `index` is the bundle's address component — `(group, index)` addresses the bundle, and
+/// `(group, index, part)` addresses an event within it (see `CONTEXT.md`, Event position). It
+/// is held once here rather than repeated per part, since one bundle is one entry.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AppResponse {
+    pub index: u64,
+    pub parts: Vec<PartOutcome>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct AppResponse {
-    pub log_index: u64,
+pub struct PartOutcome {
+    pub part: u32,
+    pub outcome: Outcome,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Applied,
+    /// An event with this `es-id` had already landed. Always a no-op rather than a failure, in
+    /// both atomicity modes: the transaction commits intact with one fewer insert, which is
+    /// what makes a bundle-level atomicity knob unnecessary for dedup.
+    Duplicate,
+    /// Rejected at Gate 2 by a topic, authz, or plugin verdict.
+    Rejected(String),
 }
 
 openraft::declare_raft_types!(

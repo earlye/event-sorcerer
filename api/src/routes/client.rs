@@ -1,49 +1,133 @@
-//! Client harness — plain HTTP, no WebSocket. This milestone's toy state machine has no real
-//! event-subscribe feature yet, so the integration test (and a human with `curl`) polls
-//! `GET /client/read` rather than watching a push channel.
+//! Client harness — plain HTTP, no WebSocket. This milestone's state machine still records
+//! entries whole rather than demuxing them, so the integration test (and a human with `curl`)
+//! polls `GET /client/read` rather than watching a push channel.
+//!
+//! `POST /client/write` takes a **bundle**: the request's `es-*` headers and raw body, exactly
+//! as `POST /events/v1/{group}` eventually will. It is still the toy harness — group scoping and
+//! the real route shape belong to `events-api` — but the wire format is no longer a placeholder.
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::routing::post;
 use axum::Json;
 use axum::Router;
+use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::Headers;
+use event_sorcerer_sdk::types::AppResponse;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
+use event_sorcerer_sdk::types::Outcome;
 use event_sorcerer_sdk::EventSorcererNode;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
-use serde::Deserialize;
 use serde::Serialize;
 
 use super::respond;
 
-pub fn router() -> Router<Arc<EventSorcererNode>> {
+/// The body limit is attached to the write route alone, not to the whole router: `/client/read`
+/// takes no body, and a router-wide layer would either miss later-added routes or strip the
+/// default guard from routes that have nothing to do with bundles (see `routes::router`).
+pub fn router(max_bundle_bytes: Option<usize>) -> Router<Arc<EventSorcererNode>> {
+    let limit = match max_bundle_bytes {
+        Some(max) => DefaultBodyLimit::max(max),
+        None => DefaultBodyLimit::disable(),
+    };
     Router::new()
-        .route("/client/write", post(write))
+        .route("/client/write", post(write).layer(limit))
         .route("/client/read", get(read))
-}
-
-#[derive(Deserialize)]
-struct WriteRequest {
-    payload: Vec<u8>,
 }
 
 #[derive(Serialize)]
 struct WriteResponseBody {
-    log_index: u64,
+    index: u64,
+    parts: Vec<PartOutcomeBody>,
+}
+
+#[derive(Serialize)]
+struct PartOutcomeBody {
+    part: u32,
+    outcome: &'static str,
+    /// Present only for a rejection, carrying why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl From<AppResponse> for WriteResponseBody {
+    fn from(response: AppResponse) -> Self {
+        Self {
+            index: response.index,
+            parts: response
+                .parts
+                .into_iter()
+                .map(|p| match p.outcome {
+                    // Mapped explicitly rather than via `{:?}`: `Debug` output is Rust-escaped,
+                    // not meant for clients, and would change with the enum's own shape.
+                    Outcome::Applied => PartOutcomeBody {
+                        part: p.part,
+                        outcome: "applied",
+                        reason: None,
+                    },
+                    Outcome::Duplicate => PartOutcomeBody {
+                        part: p.part,
+                        outcome: "duplicate",
+                        reason: None,
+                    },
+                    Outcome::Rejected(reason) => PartOutcomeBody {
+                        part: p.part,
+                        outcome: "rejected",
+                        reason: Some(reason),
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Assembles the complete MIME message an HTTP request represents.
+///
+/// A request carries its headers out-of-band from its body; a bundle is one self-contained
+/// message. Composing them here gives both shapes one path: a wrapped bundle's `Content-Type`
+/// names the envelope and its boundary, so `decode` splits the body into parts; anything else is
+/// one event whose `es-*` headers are the request's own.
+///
+/// Composing rather than decoding the body directly matters for three separate reasons. A
+/// conventional multipart `POST` puts the boundary on the request and only delimiters in the
+/// body, with no header block inside it — decoding the body alone rejects that outright, which
+/// made multi-event bundles unreachable over HTTP. The request's own `es-atomic` was collected
+/// and then discarded on the wrapped path. And handing `submit` the composed bytes is what
+/// applies the raw-size cap, which exists precisely because `decode` discards a multipart
+/// preamble and epilogue.
+fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String> {
+    let mut collected = Headers::new();
+    for (name, value) in headers {
+        let name = name.as_str();
+        if !name.starts_with("es-") && name != "content-type" {
+            continue;
+        }
+        let value = value
+            .to_str()
+            .map_err(|_| format!("header {name} is not valid ASCII; percent-encode it"))?;
+        collected.push(name, value.to_string());
+    }
+    Ok(bundle::compose_message(&collected, body))
 }
 
 async fn write(
     State(node): State<Arc<EventSorcererNode>>,
-    Json(req): Json<WriteRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<WriteResponseBody>, (StatusCode, String)> {
-    match node.submit(req.payload).await {
-        Ok(r) => Ok(Json(WriteResponseBody {
-            log_index: r.log_index,
-        })),
+    let message = message_from_request(&headers, &body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("bundle rejected: {e}")))?;
+
+    match node.submit(message).await {
+        Ok(r) => Ok(Json(r.into())),
         Err(e) => {
             // A write landing on a non-leader is routine, expected traffic in a healthy
             // multi-node cluster — not a server fault. Map it to 503 (retry elsewhere) rather
@@ -58,6 +142,14 @@ async fn write(
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("not the leader; forward to: {:?}", fwd.leader_node),
                 ));
+            }
+            // A Gate 1 rejection is the caller's bug, not the server's: 400, with the aggregated
+            // report naming every problem rather than only the first.
+            if e.downcast_ref::<event_sorcerer_sdk::bundle::validate::RejectionReport>()
+                .is_some()
+            {
+                tracing::info!(error = %e, "client/write: rejected at gate 1");
+                return Err((StatusCode::BAD_REQUEST, e.to_string()));
             }
             tracing::warn!(operation = "client/write", error = %e, "request failed");
             Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

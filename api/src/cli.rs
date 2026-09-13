@@ -32,6 +32,28 @@ pub struct Cli {
     /// should set this (or the sole node, in single-member mode).
     #[arg(long, default_value_t = false)]
     pub bootstrap_leader: bool,
+
+    /// Largest bundle this node will admit, in bytes. Unset means no limit — including at the
+    /// transport, whose own body ceiling is set from this same value (see `routes::router`), so
+    /// a bundle is never refused by a limit the operator did not choose.
+    ///
+    /// A practical ceiling sits well below any value worth setting here: past roughly half a
+    /// megabyte, replicating one entry outlasts this build's election window and the write
+    /// churns leadership or stalls. See
+    /// `issues/issue-01a093bf-...-large-entry-replication-instability.md`.
+    ///
+    /// event-sorcerer ships no limit of its own: a bundle is bounded by what one RAFT entry and
+    /// one `apply()` pass can carry, which is a deployment property. Enforced at Gate 1 only, so
+    /// it needs no agreement between members — a limit consulted at apply time could have two
+    /// replicas disagree about an entry that is already committed. The ordinary consequence is
+    /// that the effective limit changes with leadership, exactly as a rate limit would.
+    #[arg(long)]
+    pub max_bundle_bytes: Option<usize>,
+
+    /// Most events one bundle may carry. Unset means no limit. Same Gate 1 scoping as
+    /// `--max-bundle-bytes`.
+    #[arg(long)]
+    pub max_bundle_parts: Option<usize>,
 }
 
 impl Cli {

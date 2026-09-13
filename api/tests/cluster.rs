@@ -11,8 +11,32 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::Bundle;
+use event_sorcerer_sdk::bundle::Headers;
+use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::EventSorcererNode;
 use uuid::Uuid;
+
+/// A one-event bundle, the smallest thing `submit_bundle` accepts.
+fn one_event(body: &[u8]) -> Bundle {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, "cluster-test");
+    Bundle::single(Part::new(headers, body.to_vec()))
+}
+
+/// The payload of the sole event inside a stored entry.
+///
+/// Entries are compared through this rather than byte-for-byte: an encoded bundle carries a
+/// freshly generated boundary and the leader's `es-ingested-at` stamp, so its exact bytes are
+/// not predictable from the input — but the event inside it is.
+fn sole_event_body(stored: &[u8]) -> Vec<u8> {
+    let decoded = bundle::decode(stored).expect("stored entry is a decodable bundle");
+    assert_eq!(decoded.parts.len(), 1, "expected a one-event bundle");
+    decoded.parts[0].body.clone()
+}
 
 struct TestNode {
     id: Uuid,
@@ -46,7 +70,7 @@ async fn spawn_node(port: u16, storage_root: &Path, raft_prefix: &str) -> TestNo
             .await
             .expect("open node"),
     );
-    let app = api::routes::router(node.clone(), raft_prefix);
+    let app = api::routes::router(node.clone(), raft_prefix, None);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -114,7 +138,7 @@ async fn three_node_convergence_and_leader_failover() {
     assert!(
         nodes[follower_idx]
             .node
-            .submit(b"should be rejected".to_vec())
+            .submit_bundle(one_event(b"should be rejected"))
             .await
             .is_err(),
         "a write to a non-leader node should be rejected, not silently accepted"
@@ -122,10 +146,11 @@ async fn three_node_convergence_and_leader_failover() {
 
     let resp = nodes[leader_idx]
         .node
-        .submit(b"hello".to_vec())
+        .submit_bundle(one_event(b"hello"))
         .await
         .expect("submit");
-    assert!(resp.log_index > 0);
+    assert!(resp.index > 0);
+    assert_eq!(resp.parts.len(), 1);
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -142,24 +167,28 @@ async fn three_node_convergence_and_leader_failover() {
     // Not just "replicas agree with each other" — the converged value must be the exact bytes
     // that were submitted, not some corrupted-but-identical-across-replicas value.
     let converged = read_all(&nodes).await;
-    assert_eq!(converged[0], vec![(resp.log_index, b"hello".to_vec())]);
+    assert_eq!(converged[0].len(), 1);
+    assert_eq!(converged[0][0].0, resp.index);
+    assert_eq!(sole_event_body(&converged[0][0].1), b"hello");
 
     // Exercise the real HTTP `/client/write` handler too (not just the in-process node method
-    // used above) — this is the one place a broken route path, JSON shape, or panicking
-    // handler would otherwise ship completely untested.
+    // used above) — this is the one place a broken route path, header handling, or panicking
+    // handler would otherwise ship completely untested. An unwrapped single event: `es-*`
+    // headers at the top level, raw body, exactly what a plain `POST` of one event looks like.
     let http_client = reqwest::Client::new();
     let write_resp: serde_json::Value = http_client
         .post(format!("http://{}/client/write", nodes[leader_idx].addr))
-        .json(&serde_json::json!({ "payload": [1, 2, 3] }))
+        .header(bundle::ES_EVENT_KIND, "test.happened")
+        .header(bundle::ES_ID, Uuid::now_v7().to_string())
+        .header(bundle::ES_TOPIC, "cluster-test")
+        .body(vec![1u8, 2, 3])
         .send()
         .await
         .expect("http write")
         .json()
         .await
         .expect("decode write response");
-    let http_write_log_index = write_resp["log_index"]
-        .as_u64()
-        .expect("log_index in response");
+    let http_write_index = write_resp["index"].as_u64().expect("index in response");
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -181,7 +210,55 @@ async fn three_node_convergence_and_leader_failover() {
     .expect("http-submitted write did not converge");
 
     let converged = read_all(&nodes).await;
-    assert_eq!(converged[0][1], (http_write_log_index, vec![1u8, 2, 3]));
+    assert_eq!(converged[0][1].0, http_write_index);
+    assert_eq!(sole_event_body(&converged[0][1].1), vec![1u8, 2, 3]);
+
+    // A bundle far larger than a toy payload, replicated across all three nodes. Covers the
+    // body-limit wiring: before it, a router-wide layer applied ahead of `.nest(...)` left the
+    // RAFT peer routes on axum's default while `/client/write` was exempt.
+    //
+    // 128 KiB and not larger, deliberately. Entries cross the peer RPC as JSON, where a `Vec<u8>`
+    // renders as a decimal array at 4x (measured), and this node config uses a 300-600 ms
+    // election timeout with a 100 ms heartbeat — short, to make dev clusters converge fast. Past
+    // roughly half a megabyte the replication of one entry outlasts the election window, a
+    // follower calls an election mid-flight, and the write fails with a 503 or never returns.
+    // That ceiling is real and sits well below any body limit; it is tracked in
+    // `issue-01a093bf-...-large-entry-replication-instability.md`, not worked around here.
+    let big = vec![b'x'; 128 * 1024];
+    let big_resp = http_client
+        .post(format!("http://{}/client/write", nodes[leader_idx].addr))
+        .header(bundle::ES_EVENT_KIND, "test.happened")
+        .header(bundle::ES_ID, Uuid::now_v7().to_string())
+        .header(bundle::ES_TOPIC, "cluster-test")
+        .body(big.clone())
+        // A stall here must fail the test rather than hang it: if followers refuse the entry,
+        // `client_write` never returns and the response never comes.
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .expect("http write");
+    let status = big_resp.status();
+    let text = big_resp.text().await.expect("body");
+    assert!(status.is_success(), "big write -> {status}: {text}");
+    let big_resp: serde_json::Value = serde_json::from_str(&text).expect("decode write response");
+    let big_index = big_resp["index"].as_u64().expect("index in response");
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let applied = read_all(&nodes).await;
+            if applied.iter().all(|a| a.len() == 3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a bundle over the default body limit did not replicate to every node");
+
+    for applied in read_all(&nodes).await {
+        assert_eq!(applied[2].0, big_index);
+        assert_eq!(sole_event_body(&applied[2].1), big);
+    }
 
     // Kill the leader and confirm the remaining 2 (still a quorum of 3) elect a new leader and
     // keep accepting + converging writes.
@@ -222,7 +299,7 @@ async fn three_node_convergence_and_leader_failover() {
 
     let post_failover_resp = new_leader
         .node
-        .submit(b"after failover".to_vec())
+        .submit_bundle(one_event(b"after failover"))
         .await
         .expect("submit after failover");
 
@@ -230,7 +307,7 @@ async fn three_node_convergence_and_leader_failover() {
         loop {
             let a = survivors[0].node.read_applied().await.unwrap();
             let b = survivors[1].node.read_applied().await.unwrap();
-            if a == b && a.len() == 3 {
+            if a == b && a.len() == 4 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -240,10 +317,8 @@ async fn three_node_convergence_and_leader_failover() {
     .expect("survivors did not converge on the post-failover write");
 
     let final_applied = survivors[0].node.read_applied().await.unwrap();
-    assert_eq!(
-        final_applied[2],
-        (post_failover_resp.log_index, b"after failover".to_vec())
-    );
+    assert_eq!(final_applied[3].0, post_failover_resp.index);
+    assert_eq!(sole_event_body(&final_applied[3].1), b"after failover");
 }
 
 async fn read_all(nodes: &[TestNode]) -> Vec<Vec<(u64, Vec<u8>)>> {
@@ -293,16 +368,17 @@ async fn single_member_mode_commits_immediately() {
 
     let write_resp: serde_json::Value = http_client
         .post(format!("http://{}/client/write", node.addr))
-        .json(&serde_json::json!({ "payload": b"solo".to_vec() }))
+        .header(bundle::ES_EVENT_KIND, "test.happened")
+        .header(bundle::ES_ID, Uuid::now_v7().to_string())
+        .header(bundle::ES_TOPIC, "cluster-test")
+        .body(b"solo".to_vec())
         .send()
         .await
         .expect("http write")
         .json()
         .await
         .expect("decode write response");
-    let log_index = write_resp["log_index"]
-        .as_u64()
-        .expect("log_index in response");
+    let log_index = write_resp["index"].as_u64().expect("index in response");
 
     let read_resp: serde_json::Value = http_client
         .get(format!("http://{}/client/read", node.addr))
@@ -317,13 +393,52 @@ async fn single_member_mode_commits_immediately() {
     assert_eq!(applied[0][0].as_u64().unwrap(), log_index);
     let payload: Vec<u8> =
         serde_json::from_value(applied[0][1].clone()).expect("decode payload bytes");
-    assert_eq!(payload, b"solo".to_vec());
+    assert_eq!(sole_event_body(&payload), b"solo".to_vec());
 
     // Cross-check against the in-process view too, since that's what the rest of this
     // codebase (and the 3-node test) relies on for convergence assertions.
     let applied = node.node.read_applied().await.expect("read_applied");
     assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0], (log_index, b"solo".to_vec()));
+    assert_eq!(applied[0].0, log_index);
+    assert_eq!(sole_event_body(&applied[0].1), b"solo".to_vec());
+
+    // A *multi-event* bundle over the same route — the conventional multipart shape, with the
+    // boundary on the request header and only delimiters in the body. Worth an integration test
+    // rather than only unit coverage: this path was unreachable over HTTP until the handler
+    // composed request headers and body into one message, and nothing else exercises it end to
+    // end.
+    let body = format!(
+        "--{b}\r\n{kind}: test.happened\r\n{id}: {id1}\r\n{topic}: cluster-test\r\n\r\nfirst\r\n\
+--{b}\r\n{kind}: test.happened\r\n{id}: {id2}\r\n{topic}: cluster-test\r\n\r\nsecond\r\n--{b}--\r\n",
+        b = "BOUNDARY",
+        kind = bundle::ES_EVENT_KIND,
+        id = bundle::ES_ID,
+        topic = bundle::ES_TOPIC,
+        id1 = Uuid::now_v7(),
+        id2 = Uuid::now_v7(),
+    );
+    let write_resp: serde_json::Value = http_client
+        .post(format!("http://{}/client/write", node.addr))
+        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
+        .body(body)
+        .send()
+        .await
+        .expect("http write")
+        .json()
+        .await
+        .expect("decode write response");
+
+    let parts = write_resp["parts"].as_array().expect("parts in response");
+    assert_eq!(parts.len(), 2, "both events must be reported: {write_resp}");
+    assert_eq!(parts[0]["outcome"], "applied");
+    assert_eq!(parts[1]["outcome"], "applied");
+
+    let applied = node.node.read_applied().await.expect("read_applied");
+    assert_eq!(applied.len(), 2);
+    let decoded = bundle::decode(&applied[1].1).expect("stored bundle decodes");
+    assert_eq!(decoded.parts.len(), 2);
+    assert_eq!(decoded.parts[0].body, b"first");
+    assert_eq!(decoded.parts[1].body, b"second");
 }
 
 #[tokio::test]

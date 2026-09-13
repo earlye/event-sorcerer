@@ -204,6 +204,83 @@ eviction run without pausing appends), not a prerequisite.
 `ON DELETE CASCADE` remains genuinely blocking, since `link_edges`'
 two-FK cleanup has no fallback but the retired custom trigger.
 
+## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
+
+**This issue's one-shared-table design now looks like the winner over
+`per-group-storage-layout`'s per-topic split, and the bundle grill is
+why.** A bundle is one RAFT entry demuxed in a single transaction, and
+its parts are routinely bound for *different* topics (group bootstrap
+bundles `group.created` + `topic.created`; an ack bundles follow-ons for
+arbitrary topics). One atomic multi-row insert across a shared table is
+considerably more natural than one across N dynamically-named tables.
+Leaning, not closed — the user's framing was "I tend to think
+per-group-event-store is likely better, but still exploring."
+
+**Topics may be closer to labels than to entities.** With one shared
+table a topic needs no table of its own; reading one is `SELECT ...
+WHERE topic = ?`. Cost of a very large topic namespace is then index
+strain on a table already carrying `delete_after` range-deletes (two
+indexes, very different access patterns, one hot table), plus registry
+rows if a registry exists.
+
+**The topic registry may be an optimization, not a source of truth.**
+Reframing worth keeping: the registry is an *index* over topic
+existence, and an index is never mandatory. Omit it and "list topics"
+degrades to `SELECT DISTINCT topic FROM events` — fine for a LAN game
+with five topics, bad at scale. This is better than the
+declared-vs-ad-hoc two-population split that was the alternative:
+under label-only, a topic also *ceases to exist* when its last event
+evicts, making existence emergent rather than declared.
+
+**Unresolved and owned here: does publishing to an unknown topic
+auto-declare it?** Auto-declare (emit `topic.created` with group
+defaults in the same transaction) keeps one population and a complete
+registry, at the cost of registry pollution from typos and abuse.
+Label-only keeps the core minimal. Deliberately not forced either way
+during the bundle grill — event-sorcerer shouldn't mandate a selection,
+since a LAN game or a throwaway dev server wants neither RBAC nor TTL
+nor a registry.
+
+**Resolved (2026-09-11): a group-level *governing TTL*, configured per
+group, and core rather than a plugin.** Needed because `vision.md`'s
+Windowed event sourcing section is emphatic that there is no
+tiered-storage escape hatch and that this is "enforced from day one" —
+if TTL enforcement were a droppable bolt-on, dropping it *is* full event
+sourcing. Keeping the governing TTL in the core is precisely what lets
+everything *else* about TTL be optional without that happening by
+accident. A throwaway dev server satisfies it trivially with, say, 8
+hours.
+
+**It is a ceiling, not a flat override:**
+`effective = min(requested, governing)`, where a requested
+`delete_after = NULL` counts as infinity and therefore clamps to the
+governing value. A flat override would force every event to the group
+value and break the ordinary case — a metrics topic wanting one hour
+under a 90-day governing TTL must get one hour, not ninety days. Shorter
+per-topic and per-event TTLs are honoured; only longer ones are clamped.
+
+**"Unlimited" is a settable governing value.** Without it, a governing
+TTL forbids `delete_after = NULL` outright and takes
+`generational-archival` — which exists specifically to serve never-TTL
+events — down with it. Allowing it keeps the principle intact where it
+actually matters: immortality becomes a deliberate group-level decision,
+never the accident of an unconfigured topic.
+
+**A bundle's parts apply in order, so a part may publish into a topic
+created by an earlier part of the same bundle.** Free (one transaction,
+ordered application) and a genuinely useful primitive
+(create-and-seed atomically). Consequence: topic-existence is never
+checked before the entry is proposed.
+
+**Event rows carry the body, not a pointer.** A `bundles` table holding
+the raw multipart message with event rows as `(bundle-id, offset)`
+pointers was considered and rejected: an event row would then be an
+*index entry*, so evicting it deletes a pointer and leaves the body
+live in the blob until every part of that bundle expires — defeating
+this issue's per-event `delete_after`, its `topic.changed
+{ recalculateExisting }`, and `events-evict-immediately`. TTL alignment
+can't rescue it, since bundles are inherently cross-topic.
+
 ## Relevant files
 
 - `issues/issue-019f6761-...-causal-tracing-links.md` — where the
@@ -347,6 +424,7 @@ nothing in this design is waiting on the storage engine any more.
   topic may also be configured to store no provenance at all
   (`none`), in which case the local position is derived on read from
   this store's own `topic`/`log_index` columns.
+
 - Propagated from `resolved-019f76f4-...`'s grill (see
   `docs/adr/0004-one-shared-event-store-table-per-group.md`).
   **Per-topic tables do not survive, and this design is no longer
@@ -366,3 +444,27 @@ nothing in this design is waiting on the storage engine any more.
   design is settled and no NQAF ask is needed. A bonus consequence of
   row granularity: TTL eviction and `recalculateExisting` may run
   concurrently with `apply()` instead of serializing behind it.
+
+
+### 2026-09-11 (carried in from grilling `event-bundle-mechanism`)
+
+- Q: Does publishing to an unknown topic auto-declare it, or stay
+  label-only? — A: **it creates it, provided no plugin objects.** The
+  safeguard is the plugin verdict (an RBAC plugin may say "this actor
+  may not create topics" — part-scoped for one part's topic,
+  submission-scoped when the actor may create none), not a
+  pre-declaration requirement. Composes with the registry being
+  optional: auto-create means the *label* is accepted, and whether a
+  declaration row is written depends on whether a registry is loaded.
+- Q: What does the group-level governing TTL actually override? — A:
+  it is a **ceiling**, `effective = min(requested, governing)`, with a
+  requested `delete_after = NULL` counting as infinity and clamping. Not
+  a flat override, which would force a one-hour metrics topic to the
+  group's 90 days. It is core rather than a plugin, which is what lets
+  the rest of TTL be optional without "no TTL plugin" silently becoming
+  full event sourcing.
+- Q: May the governing TTL be unlimited? — A: yes, and it must be —
+  otherwise it forbids `delete_after = NULL` and kills
+  `generational-archival` with it. Immortality stays possible but
+  becomes a deliberate group-level decision.
+

@@ -1,0 +1,99 @@
+# Zero-copy event payload path (bundle parse → storage bind)
+
+## Context
+
+Surfaced while implementing `issue-019f8c19-...-event-bundle-mechanism.md`'s
+first increment (the bundle MIME codec). Deliberately deferred: this is
+an optimization, not a correctness gap, and the representation it would
+change is entirely internal to `event-sorcerer-sdk/src/bundle/`.
+
+A published event's payload bytes currently get copied more than once
+on their way from the wire into storage, and again on every replica's
+apply. Two independent causes, tracked together because **the win only
+materializes if the whole path avoids copies** — fixing either alone
+leaves a copy in the middle and buys close to nothing.
+
+## Cause 1: `turso_core::Value::Blob` takes an owned `Vec<u8>`
+
+`state_machine.rs`'s insert binds `turso_core::Value::Blob(bytes)`,
+which requires ownership, so every event body must be materialized as
+its own `Vec<u8>` at the bind point even when the bytes already exist
+contiguously inside the log entry being applied.
+
+Not verified whether this is essential to turso's value model or merely
+the shape of its current API — that's the first question to answer. If a
+borrowing or `Cow`-style blob variant is feasible, this is a good
+**NQAF** candidate against `earlye-forks/turso` (`standards.md`),
+consistent with the project's existing practice of patching the fork
+rather than working around it.
+
+## Cause 2: no borrowing MIME parse
+
+Surveyed while choosing the bundle codec (all findings verified against
+the crates, not assumed):
+
+- **`multer` 3.1.0** — copies twice. `StreamBuffer::poll_stream`
+  unconditionally does `self.buf.extend_from_slice(&data)`
+  (`src/buffer.rs:48`), so the whole body lands in multer's own
+  `BytesMut` regardless of input; its internal slicing after that is
+  zero-copy (`split_to().freeze()`), but `Field::bytes()` then builds a
+  fresh `BytesMut` and copies each chunk in again
+  (`src/field.rs:125-130`). `.chunk()` can dodge the second copy only
+  when the field happens to be contiguous.
+- **`mailparse`** — headers borrow from the input; `get_body_raw()`
+  allocates.
+- **`mail-parser`** — `Cow`-based and genuinely zero-copy where no
+  transfer-decoding is needed, but the most email-flavoured of the
+  three (transfer-decoding, header unfolding, RFC 2047 words, charset
+  conversion), which is a real risk for a format whose core guarantee is
+  that the log holds exactly the bytes the client sent.
+- **The hand-rolled codec as shipped** — also copies: `body.to_vec()`
+  and owned `String` header values.
+
+**Where it actually costs something:** Gate 1 on the leader parses a
+bundle purely to validate and then throws the result away, so it
+allocates every part body for nothing, on every submission. The apply
+path is less affected, since Cause 1 forces an owned `Vec` at the bind
+regardless.
+
+**Shape of the fix:** `Bundle<'a>` borrowing from the input —
+`Part<'a> { headers: Headers<'a>, body: &'a [u8] }` with
+`Cow<'a, str>` header values, so percent-decoding and the leader's
+`es-ingested-at` stamp can produce owned values without forcing
+everything else to. The obstacle in the current code is only the
+`Serialize`/`Deserialize` derives on `Bundle`, which are unnecessary:
+`AppRequest` holds raw bytes deliberately, so `Bundle` never crosses a
+serde boundary.
+
+An **NQAF patch against `multer`** (accept `Bytes` directly rather than
+a stream; stop re-copying in `.bytes()`) is a plausible alternative to
+hand-rolling. Partial, though: it still would not parse the outer
+message headers or recognize this project's reserved envelope media
+type, so the seam stays partly ours either way.
+
+## Why this defers cheaply
+
+`AppRequest` carries the bundle as raw bytes, so the parsed
+representation never leaves `bundle/`. Switching owned→borrowed, or
+hand-rolled→`multer`, touches one module and no callers — a low-regret
+decision either way, which is why it was not worth settling up front.
+
+## Relevant files
+
+- `event-sorcerer-sdk/src/bundle/mod.rs` — the codec, currently copying.
+- `event-sorcerer-sdk/src/bundle/validate.rs` — Gate 1, the call site
+  that allocates purely to validate.
+- `event-sorcerer-sdk/src/storage/state_machine.rs` — the
+  `Value::Blob` bind.
+- `standards.md` (Vendored dependency: Turso; Patching forked
+  dependencies via NQAF).
+- `issues/issue-019f8c19-...-event-bundle-mechanism.md` — where this
+  surfaced.
+
+## Next steps
+
+- Establish whether `turso_core` can expose a borrowing/`Cow` blob bind
+  at all, before designing around it.
+- Only then decide between a borrowing hand-rolled parser and an NQAF'd
+  `multer`; doing the parser first while Cause 1 stands would leave the
+  copy in place anyway.

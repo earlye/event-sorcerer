@@ -127,6 +127,23 @@ behaves as required (`turso-conformance`, `just conformance`), so no
 patch is requested. The suite stays as the regression guard, since
 NQAF re-mirrors reconstruct fork changes lossily.
 
+## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
+
+**The per-topic-table split is now the underdog against
+`global-per-group-event-store`'s single shared table.** A bundle is one
+RAFT entry whose parts are routinely bound for different topics (group
+bootstrap; an ack plus follow-ons), demuxed in one transaction — which
+is far more natural as one multi-row insert into a shared table than as
+inserts across N dynamically-named ones. Not closed, but the lean has
+shifted; see that issue for the full set of carried-in notes.
+
+**This issue's Atomic-tier argument got its payoff.** The claim that
+routing and authz "can't tolerate a gap between event committed and
+derived state visible" is exactly what makes apply-time validation
+deterministic: every replica reads identical topic/authz state at the
+same log index, so an apply-time rejection is a consistent decision
+rather than a divergence.
+
 ## Relevant files
 
 - `event-sorcerer-sdk/src/storage/log.rs`, `state_machine.rs`,

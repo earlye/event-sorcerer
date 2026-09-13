@@ -1,0 +1,747 @@
+//! Gate 1: everything decidable from a bundle's bytes alone, checked on the leader *before* the
+//! entry is proposed to RAFT.
+//!
+//! The split exists because `apply()` must be total. Once an entry commits, every replica must
+//! apply it forever, including replicas that join later and replay it — so malformed input must
+//! never reach the log. A *rejection* at apply time is fine (every replica independently decides
+//! "no" and moves on); an `apply()` that errors or panics is not.
+//!
+//! Gate 1 failures are always fatal to the whole submission, in both atomicity modes. `es-atomic:
+//! false` means "tolerate a rejected part," never "tolerate a malformed one" — dropping a
+//! malformed part while committing the rest would hide the caller's bug permanently.
+//!
+//! Gate 2 (dedup, topic, authz, and the real per-part plugin invocation) runs inside `apply()`
+//! and is not implemented yet; it is blocked on the event store's schema.
+
+use std::fmt;
+
+use super::Bundle;
+use super::Headers;
+use super::ES_ATOMIC;
+use super::ES_EVENT_KIND;
+use super::ES_HOP_COUNT;
+use super::ES_ID;
+use super::ES_INGESTED_AT;
+use super::ES_LINKS;
+use super::ES_POSITIONS;
+use super::ES_TOPIC;
+use super::OUTER_ONLY_HEADERS;
+
+/// Which part of a submission a rejection condemns.
+///
+/// `es-atomic` governs **only** [`VerdictScope::Part`]. An actor with no publish rights does not
+/// get 99 of 100 events through by setting `es-atomic: false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictScope {
+    /// One event is bad; the rest of the bundle may be fine. Under `es-atomic: true` the bundle
+    /// rolls back; under `false` this part is omitted and the rest commit.
+    ///
+    /// **Until Gate 2 lands, a part-scoped verdict raised at Gate 1 fails the whole submission
+    /// in *both* modes.** Omitting one part and committing the rest is something only the demux
+    /// inside `apply()` can do, and that demux is not implemented yet (see
+    /// `issue-019f8c19-...-event-bundle-mechanism.md`, increment two). Honouring the `false`
+    /// case now would mean *dropping* the verdict rather than acting on it: the part would be
+    /// proposed, committed on every replica, and reported `applied`, silently turning a
+    /// part-scoped validator off entirely on a single-part bundle. Failing closed is stricter
+    /// than the eventual contract and wrong in the safe direction; the caller sees a 400 rather
+    /// than an event that should never have landed.
+    Part(usize),
+    /// A cross-part invariant is violated (e.g. a bundle disabling a plugin without replacing
+    /// it). Rejects the whole bundle *regardless* of `es-atomic`, because the verdict asserts a
+    /// coupling between parts that `es-atomic: false` claimed did not exist.
+    Bundle,
+    /// The submission may not happen at all — no publish rights, actor suspended, group
+    /// read-only. Rejects everything, `es-atomic` irrelevant, without inspecting parts.
+    Submission,
+}
+
+impl fmt::Display for VerdictScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Part(i) => write!(f, "part {i}"),
+            Self::Bundle => write!(f, "bundle"),
+            Self::Submission => write!(f, "submission"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub scope: VerdictScope,
+    pub reason: String,
+}
+
+impl Rejection {
+    pub fn part(index: usize, reason: impl Into<String>) -> Self {
+        Self {
+            scope: VerdictScope::Part(index),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn bundle(reason: impl Into<String>) -> Self {
+        Self {
+            scope: VerdictScope::Bundle,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn submission(reason: impl Into<String>) -> Self {
+        Self {
+            scope: VerdictScope::Submission,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.scope, self.reason)
+    }
+}
+
+/// Every rejection from one Gate 1 pass, reported together.
+///
+/// Deliberately a single aggregate rather than one report per bad part: a large bundle failing
+/// validation must produce one diagnostic, not N. `~/c3` hit the fan-out version of this in
+/// production and had to collapse it after the fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectionReport(Vec<Rejection>);
+
+impl RejectionReport {
+    pub fn new(rejections: Vec<Rejection>) -> Self {
+        Self(rejections)
+    }
+
+    pub fn single(rejection: Rejection) -> Self {
+        Self(vec![rejection])
+    }
+
+    pub fn rejections(&self) -> &[Rejection] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Display for RejectionReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bundle rejected ({} problem", self.0.len())?;
+        if self.0.len() != 1 {
+            write!(f, "s")?;
+        }
+        write!(f, "): ")?;
+        for (i, rejection) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, "; ")?;
+            }
+            write!(f, "{rejection}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RejectionReport {}
+
+/// Operator-set admission limits. event-sorcerer imposes none of its own — a bundle is bounded
+/// by what one RAFT entry and one `apply()` pass can carry, which is a deployment property, not
+/// something this crate should pick a number for.
+///
+/// These are **Gate 1 only**, deliberately. A limit consulted at apply time could make replicas
+/// disagree about whether an already-committed entry is acceptable; one consulted before the
+/// entry is proposed cannot, which is why this needs no group-wide agreement and a leader-local
+/// setting is sufficient. The ordinary consequence is that the effective limit can change with
+/// leadership, exactly as a rate limit would.
+#[derive(Debug, Clone, Default)]
+pub struct SubmissionLimits {
+    pub max_encoded_bytes: Option<usize>,
+    pub max_parts: Option<usize>,
+}
+
+/// A side-effect-free, speculative pre-check, run on the leader before anything is proposed.
+///
+/// **Not a correctness mechanism.** It is evaluated against leader-local state outside any
+/// transaction and may be wrong in both directions: a false reject is safe (the caller retries),
+/// and a false accept merely costs a commit, since Gate 2 re-decides authoritatively. Its whole
+/// job is to keep the cheapest rejection in the system from being the most expensive — without
+/// it, an actor with *no* publish rights would burn a full quorum round-trip and a durable log
+/// entry before being told no, and that entry would sit in the log until compaction.
+///
+/// Implementations **must** be free of side effects: Gate 1 runs outside the transaction, so
+/// anything written here survives a rejection. A validator that needs to *produce* state cannot
+/// implement this and simply forgoes fast-rejection.
+pub trait BundleValidator: Send + Sync {
+    /// Returns every rejection this validator finds, at whatever scope applies. An empty vec
+    /// means "no objection" — never "approved", since another validator may still object.
+    fn validate(&self, bundle: &Bundle) -> Vec<Rejection>;
+}
+
+/// Runs Gate 1 over an already-decoded bundle.
+///
+/// Structural checks run first and short-circuit: if the bundle is malformed there is nothing
+/// coherent for a validator to judge, and running validators over garbage invites them to
+/// report confusing secondary failures.
+///
+/// Note what is *here* rather than in [`structural_checks`]: rejecting a caller-supplied
+/// `es-ingested-at`, and the operator's part limit. Neither may reject an already-committed
+/// entry — the leader stamps `es-ingested-at` itself before replicating, and a limit is
+/// leader-local — so Gate 2 re-runs [`structural_checks`] alone. The byte limit is
+/// [`check_encoded_size`], kept separate so nothing encodes a bundle purely to measure it.
+pub fn gate_one(
+    bundle: &Bundle,
+    limits: &SubmissionLimits,
+    validators: &[&dyn BundleValidator],
+) -> Result<(), RejectionReport> {
+    let mut rejections = structural_checks(bundle);
+    if let Some(max) = limits.max_parts {
+        if bundle.parts.len() > max {
+            rejections.push(Rejection::submission(format!(
+                "bundle has {} parts, over the {max}-part limit",
+                bundle.parts.len()
+            )));
+        }
+    }
+
+    // Server-assigned, like an event's own provenance entry: the leader stamps one clock reading
+    // that every replica then derives `observed-at` and `delete_after` from. A caller supplying
+    // it is told so rather than having it silently overwritten, since a caller who believes they
+    // control ingestion time has a bug worth hearing about.
+    if bundle.headers.contains(ES_INGESTED_AT) {
+        rejections.push(Rejection::bundle(format!(
+            "{ES_INGESTED_AT} is assigned by the server and must not be supplied"
+        )));
+    }
+
+    if rejections.is_empty() {
+        for validator in validators {
+            rejections.extend(validator.validate(bundle));
+        }
+    }
+
+    if rejections.is_empty() {
+        Ok(())
+    } else {
+        Err(RejectionReport(rejections))
+    }
+}
+
+/// The byte limit, checked against a length the caller already has.
+///
+/// Separate from [`gate_one`] so nothing has to encode a bundle purely to measure it: the publish
+/// path encodes once, for replication, and passes that length here.
+///
+/// Like the part limit, this is **Gate 1 only**. A limit is leader-local and may be changed or
+/// differ between members, so consulting one at apply time could have two replicas disagree about
+/// an entry that is already committed, or have a cap lowered after a large entry landed reject it
+/// on replay.
+pub fn check_encoded_size(encoded_len: usize, limits: &SubmissionLimits) -> Option<Rejection> {
+    let max = limits.max_encoded_bytes?;
+    (encoded_len > max).then(|| {
+        Rejection::submission(format!(
+            "bundle is {encoded_len} bytes, over the {max}-byte limit"
+        ))
+    })
+}
+
+/// Syntax problems in one header set: values that cannot survive a header line, names that are
+/// not tokens, and repeats.
+///
+/// The value check is what stops header injection. A raw CR or LF in a value would be written
+/// verbatim by `encode`, terminating the header block early — so the leader's in-memory bundle
+/// and the bundle every follower re-derives from the replicated bytes would differ, which is
+/// precisely the divergence `submit_bundle`'s cached-parse reuse assumes cannot happen.
+/// What is deliberately *not* checked: percent-encoding validity. None of these headers are
+/// free text, and demanding it would reject legitimate values such as
+/// `content-type: text/csv; name=100%` or an `es-links` JSON containing a literal `%`.
+/// `percent_encode`/`percent_decode` remain available for free-text headers that need them.
+fn header_problems(headers: &Headers) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for (name, value) in headers.iter() {
+        // HTAB is allowed: it is a legal field-value byte, `encode` writes it unchanged, and
+        // `decode` does not strip an interior one — so it cannot cause the divergence this check
+        // exists to prevent. CR and LF can and do, which is the point.
+        if let Some(bad) = value
+            .bytes()
+            .find(|b| *b != b'\t' && !(0x20..=0x7E).contains(b))
+        {
+            out.push(format!(
+                "{name} contains a non-printable-ASCII byte {bad:#04x}; percent-encode it"
+            ));
+        }
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| !(0x21..=0x7E).contains(&b) || b == b':')
+        {
+            out.push(format!("header name {name:?} is not a valid token"));
+        }
+
+        let lower = name.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            let message = format!("duplicate {lower}");
+            if !out.contains(&message) {
+                out.push(message);
+            }
+        } else {
+            seen.push(lower);
+        }
+    }
+    out
+}
+
+/// Checks that hold for any well-formed bundle, whether freshly submitted or read back out of
+/// the log. Public because Gate 2 re-runs exactly these inside `apply()`; anything that would
+/// reject an already-committed entry — an operator limit, the server-assigned stamp — belongs in
+/// [`gate_one`] or [`check_encoded_size`] instead.
+pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
+    let mut out = Vec::new();
+
+    out.extend(
+        header_problems(&bundle.headers)
+            .into_iter()
+            .map(Rejection::bundle),
+    );
+
+    if bundle.parts.is_empty() {
+        out.push(Rejection::submission("bundle contains no events"));
+    }
+
+    if let Some(value) = bundle.headers.get(ES_ATOMIC) {
+        let value = value.trim();
+        if !value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false") {
+            out.push(Rejection::bundle(format!(
+                "{ES_ATOMIC} must be `true` or `false`, got {value:?}"
+            )));
+        }
+    }
+
+    // Per-event headers on the outer message are rejected for the same reason outer-only
+    // headers on a part are: a caller who sets `es-topic` once on the envelope expecting it to
+    // apply to every part would otherwise have it silently dropped while each part is rejected
+    // for missing the header they thought they had supplied.
+    for name in [
+        ES_TOPIC,
+        ES_ID,
+        ES_EVENT_KIND,
+        ES_LINKS,
+        ES_POSITIONS,
+        ES_HOP_COUNT,
+    ] {
+        if bundle.headers.contains(name) {
+            out.push(Rejection::bundle(format!(
+                "{name} describes one event and belongs on a part, not on the outer message"
+            )));
+        }
+    }
+
+    for (index, part) in bundle.parts.iter().enumerate() {
+        for name in OUTER_ONLY_HEADERS {
+            if part.headers.contains(name) {
+                out.push(Rejection::part(
+                    index,
+                    format!("{name} is only accepted on the outer message, not on a part"),
+                ));
+            }
+        }
+
+        out.extend(
+            header_problems(&part.headers)
+                .into_iter()
+                .map(|problem| Rejection::part(index, problem)),
+        );
+
+        for name in [ES_TOPIC, ES_ID, ES_EVENT_KIND] {
+            match part.headers.get(name) {
+                None => out.push(Rejection::part(index, format!("missing required {name}"))),
+                Some(value) if value.trim().is_empty() => {
+                    out.push(Rejection::part(index, format!("{name} is empty")));
+                }
+                Some(_) => {}
+            }
+        }
+
+        if let Some(id) = part.headers.get(ES_ID) {
+            if !id.trim().is_empty() && uuid::Uuid::parse_str(id.trim()).is_err() {
+                out.push(Rejection::part(
+                    index,
+                    format!("{ES_ID} must be a UUID, got {id:?}"),
+                ));
+            }
+        }
+
+        if let Some(links) = part.headers.get(ES_LINKS) {
+            match serde_json::from_str::<serde_json::Value>(links) {
+                Ok(serde_json::Value::Object(map)) => {
+                    for (key, value) in map {
+                        if !value.is_string() {
+                            out.push(Rejection::part(
+                                index,
+                                format!("{ES_LINKS}[{key:?}] must be an event id string"),
+                            ));
+                        }
+                    }
+                }
+                Ok(_) => out.push(Rejection::part(
+                    index,
+                    format!("{ES_LINKS} must be a JSON object"),
+                )),
+                Err(e) => out.push(Rejection::part(
+                    index,
+                    format!("{ES_LINKS} is not valid JSON: {e}"),
+                )),
+            }
+        }
+
+        if let Some(positions) = part.headers.get(ES_POSITIONS) {
+            match serde_json::from_str::<serde_json::Value>(positions) {
+                Ok(serde_json::Value::Array(_)) => {}
+                Ok(_) => out.push(Rejection::part(
+                    index,
+                    format!("{ES_POSITIONS} must be a JSON array"),
+                )),
+                Err(e) => out.push(Rejection::part(
+                    index,
+                    format!("{ES_POSITIONS} is not valid JSON: {e}"),
+                )),
+            }
+        }
+
+        if let Some(hops) = part.headers.get(ES_HOP_COUNT) {
+            if hops.trim().parse::<u32>().is_err() {
+                out.push(Rejection::part(
+                    index,
+                    format!("{ES_HOP_COUNT} must be a non-negative integer, got {hops:?}"),
+                ));
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::Headers;
+    use crate::bundle::Part;
+
+    fn good_part() -> Part {
+        let mut headers = Headers::new();
+        headers.push(ES_EVENT_KIND, "test.happened");
+        headers.push(ES_ID, uuid::Uuid::now_v7().to_string());
+        headers.push(ES_TOPIC, "t");
+        Part::new(headers, b"body".to_vec())
+    }
+
+    fn check(bundle: &Bundle) -> Result<(), RejectionReport> {
+        gate_one(bundle, &SubmissionLimits::default(), &[])
+    }
+
+    fn reasons(report: &RejectionReport) -> Vec<String> {
+        report.rejections().iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn accepts_a_well_formed_bundle() {
+        let bundle = Bundle::new(Headers::new(), vec![good_part(), good_part()]);
+        assert!(check(&bundle).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_part_missing_required_headers() {
+        let bundle = Bundle::single(Part::new(Headers::new(), b"x".to_vec()));
+        let report = check(&bundle).expect_err("should reject");
+        assert_eq!(report.len(), 3);
+        assert!(reasons(&report).iter().all(|r| r.starts_with("part 0:")));
+    }
+
+    #[test]
+    fn reports_every_bad_part_in_one_aggregate_report() {
+        let bundle = Bundle::new(
+            Headers::new(),
+            vec![
+                good_part(),
+                Part::new(Headers::new(), b"x".to_vec()),
+                Part::new(Headers::new(), b"y".to_vec()),
+            ],
+        );
+        let report = check(&bundle).expect_err("should reject");
+        let text = report.to_string();
+        assert!(text.starts_with("bundle rejected (6 problems):"), "{text}");
+        assert!(text.contains("part 1:") && text.contains("part 2:"));
+    }
+
+    #[test]
+    fn rejects_a_non_uuid_event_id() {
+        let mut part = good_part();
+        part.headers.set(ES_ID, "not-a-uuid");
+        let report = check(&Bundle::single(part)).expect_err("should reject");
+        assert!(report.to_string().contains("must be a UUID"));
+    }
+
+    #[test]
+    fn rejects_malformed_links_and_positions() {
+        let mut part = good_part();
+        part.headers.push(ES_LINKS, "[\"not\", \"an object\"]");
+        part.headers.push(ES_POSITIONS, "{\"not\": \"an array\"}");
+        let report = check(&Bundle::single(part)).expect_err("should reject");
+        assert_eq!(report.len(), 2);
+        assert!(report.to_string().contains("must be a JSON object"));
+        assert!(report.to_string().contains("must be a JSON array"));
+    }
+
+    #[test]
+    fn rejects_a_link_value_that_is_not_an_id_string() {
+        let mut part = good_part();
+        part.headers.push(ES_LINKS, "{\"physical\": 42}");
+        let report = check(&Bundle::single(part)).expect_err("should reject");
+        assert!(report.to_string().contains("must be an event id string"));
+    }
+
+    #[test]
+    fn rejects_es_atomic_on_a_part_but_allows_it_on_the_outer_message() {
+        let mut part = good_part();
+        part.headers.push(ES_ATOMIC, "false");
+        let bundle = Bundle::new(Headers::new(), vec![part, good_part()]);
+        let report = check(&bundle).expect_err("should reject");
+        assert!(report
+            .to_string()
+            .contains("only accepted on the outer message"));
+
+        let mut outer = Headers::new();
+        outer.push(ES_ATOMIC, "false");
+        assert!(check(&Bundle::new(outer, vec![good_part()])).is_ok());
+    }
+
+    /// An unwrapped single event arrives with both kinds of header flattened together, but
+    /// `decode` splits them by role before validation ever sees them — so an outer-only header on
+    /// a part is always misplaced, with no exemption. The previous exemption keyed off
+    /// `part.headers == bundle.headers`, which stopped holding the moment the leader stamped the
+    /// bundle, making Gate 1's own checks unable to run on the bytes it had just replicated.
+    #[test]
+    fn an_unwrapped_event_validates_after_decode_splits_its_headers() {
+        let raw = b"es-atomic: true\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
+es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
+        let bundle = crate::bundle::decode(raw).expect("decode");
+        assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
+    }
+
+    /// Per-event headers on the outer message are rejected, the mirror of the rule above: a
+    /// caller setting `es-topic` once on an envelope expecting it to cover every part would
+    /// otherwise have it silently dropped while each part is rejected for missing it.
+    #[test]
+    fn rejects_per_event_headers_on_the_outer_message() {
+        let mut outer = Headers::new();
+        outer.push(ES_TOPIC, "t");
+        let bundle = Bundle::new(outer, vec![good_part(), good_part()]);
+        let report = check(&bundle).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+        assert!(report.to_string().contains("belongs on a part"));
+    }
+
+    /// Gate 2 re-runs `structural_checks` on the replicated bytes, so those checks must not
+    /// reject what the leader itself produced — in particular the `es-ingested-at` stamp.
+    #[test]
+    fn structural_checks_pass_on_a_stamped_re_encoded_bundle() {
+        let raw = b"es-atomic: false\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
+es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
+        let mut bundle = crate::bundle::decode(raw).expect("decode");
+        assert!(check(&bundle).is_ok());
+
+        bundle
+            .headers
+            .set(crate::bundle::ES_INGESTED_AT, "1757548800000");
+        let replicated = crate::bundle::decode(&crate::bundle::encode(&bundle)).expect("decode");
+
+        assert!(
+            structural_checks(&replicated).is_empty(),
+            "gate 2 must not reject an entry the leader already committed"
+        );
+        // Gate 1, by contrast, still rejects it — the stamp is the server's to set.
+        assert!(check(&replicated).is_err());
+    }
+
+    #[test]
+    fn rejects_a_non_boolean_es_atomic() {
+        let mut outer = Headers::new();
+        outer.push(ES_ATOMIC, "maybe");
+        let bundle = Bundle::new(outer, vec![good_part()]);
+        let report = check(&bundle).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+    }
+
+    #[test]
+    fn enforces_operator_set_limits_only_when_configured() {
+        let bundle = Bundle::new(Headers::new(), vec![good_part(), good_part()]);
+        assert!(gate_one(&bundle, &SubmissionLimits::default(), &[]).is_ok());
+        assert!(check_encoded_size(10_000_000, &SubmissionLimits::default()).is_none());
+
+        let limits = SubmissionLimits {
+            max_encoded_bytes: Some(16),
+            max_parts: Some(1),
+        };
+        let report = gate_one(&bundle, &limits, &[]).expect_err("should reject");
+        assert_eq!(report.len(), 1);
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Submission);
+        assert!(report.to_string().contains("2 parts"));
+
+        let too_big = check_encoded_size(1024, &limits).expect("over the byte limit");
+        assert_eq!(too_big.scope, VerdictScope::Submission);
+    }
+
+    /// Regression: a CR or LF in an *outer* header value was never checked. `encode` writes it
+    /// verbatim, terminating the header block early and swallowing the `Content-Type` it had just
+    /// set — so the leader's in-memory bundle and the bundle every follower re-derives from the
+    /// replicated bytes differ. That is the divergence `submit_bundle`'s cached-parse reuse
+    /// assumes cannot happen.
+    #[test]
+    fn rejects_a_crlf_injection_in_an_outer_header_value() {
+        let mut outer = Headers::new();
+        outer.push("x-note", "a\r\n\r\nes-topic: injected");
+        let bundle = Bundle::new(outer, vec![good_part()]);
+        let report = check(&bundle).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+        assert!(report.to_string().contains("non-printable-ASCII"));
+    }
+
+    #[test]
+    fn rejects_a_crlf_injection_in_a_part_header_value() {
+        let mut part = good_part();
+        part.headers.push("x-note", "a\r\nes-topic: injected");
+        let report = check(&Bundle::single(part)).expect_err("should reject");
+        assert!(report.to_string().contains("non-printable-ASCII"));
+    }
+
+    /// Only three header names used to be duplicate-checked, so a second `es-links` carrying
+    /// garbage was never validated — `get` returns the first and the rest were invisible.
+    #[test]
+    fn rejects_a_duplicate_of_any_header_not_just_the_required_ones() {
+        let mut part = good_part();
+        part.headers.push(ES_LINKS, r#"{"a":"b"}"#);
+        part.headers.push(ES_LINKS, "not json at all");
+        let report = check(&Bundle::single(part)).expect_err("should reject");
+        assert!(report.to_string().contains("duplicate es-links"));
+
+        let mut outer = Headers::new();
+        outer.push(ES_ATOMIC, "false");
+        outer.push(ES_ATOMIC, "true");
+        let report = check(&Bundle::new(outer, vec![good_part()])).expect_err("should reject");
+        assert!(report.to_string().contains("duplicate es-atomic"));
+    }
+
+    /// Operator limits are leader-local, so enforcing them at apply time could have two replicas
+    /// disagree about an entry that is already committed. They belong to `gate_one` alone.
+    #[test]
+    fn structural_checks_does_not_enforce_operator_limits() {
+        let bundle = Bundle::new(Headers::new(), vec![good_part(), good_part()]);
+        assert!(structural_checks(&bundle).is_empty());
+
+        let limits = SubmissionLimits {
+            max_encoded_bytes: Some(16),
+            max_parts: Some(1),
+        };
+        assert!(gate_one(&bundle, &limits, &[]).is_err());
+    }
+
+    struct RejectPart(usize);
+    impl BundleValidator for RejectPart {
+        fn validate(&self, _bundle: &Bundle) -> Vec<Rejection> {
+            vec![Rejection::part(self.0, "topic you may not write")]
+        }
+    }
+
+    /// A part-scoped verdict fails the whole submission in both modes *while Gate 2 is
+    /// unimplemented*. Honouring `es-atomic: false` here would mean discarding the verdict
+    /// rather than acting on it — nothing downstream can omit one part yet, so the event would
+    /// commit and be reported `applied`, turning the validator off entirely on a one-event
+    /// bundle. Revisit with increment two.
+    #[test]
+    fn a_part_scoped_validator_verdict_fails_the_submission_in_both_modes() {
+        let reject = RejectPart(1);
+        let parts = vec![good_part(), good_part(), good_part()];
+
+        let mut non_atomic = Headers::new();
+        non_atomic.push(ES_ATOMIC, "false");
+        let bundle = Bundle::new(non_atomic, parts.clone());
+        assert!(gate_one(&bundle, &SubmissionLimits::default(), &[&reject]).is_err());
+
+        let bundle = Bundle::new(Headers::new(), parts);
+        assert!(gate_one(&bundle, &SubmissionLimits::default(), &[&reject]).is_err());
+    }
+
+    /// Bundle- and submission-scoped verdicts are not claims about one part, so `es-atomic`
+    /// does not soften them.
+    #[test]
+    fn wider_validator_verdicts_still_fail_a_non_atomic_bundle() {
+        let deny = DenyAll;
+        let mut non_atomic = Headers::new();
+        non_atomic.push(ES_ATOMIC, "false");
+        let bundle = Bundle::new(non_atomic, vec![good_part()]);
+        let report =
+            gate_one(&bundle, &SubmissionLimits::default(), &[&deny]).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Submission);
+    }
+
+    /// Malformedness is not a plugin verdict: a structurally bad part fails in both modes.
+    #[test]
+    fn a_malformed_part_still_fails_a_non_atomic_bundle() {
+        let mut non_atomic = Headers::new();
+        non_atomic.push(ES_ATOMIC, "false");
+        let bundle = Bundle::new(
+            non_atomic,
+            vec![good_part(), Part::new(Headers::new(), b"x".to_vec())],
+        );
+        assert!(check(&bundle).is_err());
+    }
+
+    #[test]
+    fn accepts_an_interior_tab_in_a_header_value() {
+        let mut part = good_part();
+        part.headers.push(ES_LINKS, "{\"a\":\t\"b\"}");
+        assert!(check(&Bundle::single(part)).is_ok());
+    }
+
+    struct DenyAll;
+    impl BundleValidator for DenyAll {
+        fn validate(&self, _bundle: &Bundle) -> Vec<Rejection> {
+            vec![Rejection::submission("you may not create events")]
+        }
+    }
+
+    #[test]
+    fn a_validator_can_reject_the_whole_submission() {
+        let bundle = Bundle::new(Headers::new(), vec![good_part(), good_part()]);
+        let deny = DenyAll;
+        let report =
+            gate_one(&bundle, &SubmissionLimits::default(), &[&deny]).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Submission);
+        assert!(report.to_string().contains("you may not create events"));
+    }
+
+    /// Validators judge coherent bundles only — running them over structurally broken input
+    /// invites confusing secondary failures on top of the real one.
+    #[test]
+    fn validators_do_not_run_when_structural_checks_already_failed() {
+        let bundle = Bundle::single(Part::new(Headers::new(), b"x".to_vec()));
+        let deny = DenyAll;
+        let report =
+            gate_one(&bundle, &SubmissionLimits::default(), &[&deny]).expect_err("should reject");
+        assert!(!report.to_string().contains("you may not create events"));
+    }
+    #[test]
+    fn rejects_a_caller_supplied_ingestion_stamp() {
+        let mut outer = Headers::new();
+        outer.push(ES_INGESTED_AT, "12345");
+        let bundle = Bundle::new(outer, vec![good_part()]);
+        let report = check(&bundle).expect_err("should reject");
+        assert!(report.to_string().contains("assigned by the server"));
+    }
+}

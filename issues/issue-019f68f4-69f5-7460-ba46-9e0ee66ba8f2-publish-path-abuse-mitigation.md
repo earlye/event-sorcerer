@@ -49,6 +49,23 @@ faster than one commit round-trip. Not durable, not authoritative —
 low risk if it misses. Unresolved: is this in scope for `events-api`
 now, or deferred alongside the two mitigations above?
 
+## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-11)
+
+**Quota dimensions should gain "novel topic names per identity per
+interval."** If publishing to an unknown topic auto-creates it (open in
+`global-per-group-event-store`), the topic *name space* becomes an
+abuse surface in the same way event ids already are — and with the same
+cost profile this issue already documents, since the RAFT commit is
+paid before any downstream check runs. No new mechanism needed: it is
+one more dimension on the per-identity quota already sketched here, and
+the anomaly-detector/`actor.suspended` path covers it unchanged.
+
+**Also reaffirmed here, from the other direction:** the bundle grill
+rejected having followers inspect entries at append time (a follower
+halting before acking would stop a bad entry committing at all)
+specifically because this issue's premise — RAFT requires log storage
+to be a dumb, unconditional append target — must hold.
+
 ## Relevant files
 
 - `issues/issue-019f6760-...-events-api.md` — where this was

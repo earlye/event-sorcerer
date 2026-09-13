@@ -36,6 +36,42 @@ projections API, `client-sdk` crate, metrics-as-events convention,
 minimal admin-scoped authz) — these may get consolidated as that grill
 continues.
 
+## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
+
+**Subscribe cursors now live in group-log space, not topic space.** An
+event's address is `(group, index, part)` where `index` is the RAFT
+entry index — deliberately not an ordinal within the topic. So a topic
+subscriber's cursor advances when unrelated topics commit, and it
+cannot count how many events *in its own topic* it skipped. This
+issue's `?since=`/`?until=`/`?length=` semantics need to say so
+explicitly; `?length=` still counts delivered events.
+
+**The publish response is `multipart/mixed` in both atomicity modes** —
+one part per submitted part, carrying outcome plus assigned position.
+Event-at-a-time validation needs it to report which parts landed;
+bundle-at-a-time needs it too, since the caller wants each event's
+position. Composes with the range-read route that already returns
+multipart.
+
+**`es-atomic: true|false` (default `true`) replaces vision.md's
+`atomic`/`lenient` demux policy**, and is accepted **only on the outer
+message** (the multipart wrapper) — never on a part. A part carrying it
+is a Gate 1 rejection rather than a silently-ignored header, so a
+caller who thinks they set per-part atomicity finds out.
+
+**Wire element rename:** `es-positions` entries become
+`{group, index, part, topic, observed-at, group-observed-at}` — `part`
+is new, and the bare `index` in this issue's settled header set is now
+the RAFT entry index rather than anything topic-scoped. See `CONTEXT.md`
+(Bundle, Event position).
+
+**Validation splits across two gates**, which this issue's route
+handlers will implement: Gate 1 pre-propose on the leader (MIME parses,
+required headers present, `es-links`/`es-positions` parse,
+percent-decoding, size cap) returning 400 with nothing logged; Gate 2
+at apply time on every replica (dedup, topic, authz). Full rationale in
+`issue-019f8c19-...-event-bundle-mechanism.md`.
+
 ## Relevant files
 
 - `vision.md` (API surface section) — the target route shapes.

@@ -74,6 +74,19 @@ it, since learners don't affect quorum).
 _Avoid_: read replica (acceptable as a plain-English gloss, not as the
 canonical term)
 
+**Bundle**:
+A RAFT message: one multipart MIME message carrying **1 or more
+events**, applied as exactly one RAFT log entry. Addressed `(group,
+index)` — a bundle has an *address* but no *identity*, since it is not
+itself an event and has no UUID; the address is all that is needed to
+say "what arrived together." A one-event bundle may skip the multipart
+wrapper on the wire, but is still a bundle: there is no 1-vs-N
+asymmetry in the model, only in the encoding.
+_Avoid_: "batch" (implies throughput aggregation; a bundle is an
+atomicity primitive that can also be used for throughput); treating a
+bundle as an event (retired — it briefly had its own `es-id`
+publishing into the group-topic, which the address makes unnecessary)
+
 **Event identity**:
 An event's UUID — logical, permanent, and shared across every copy of
 the event, including foreign replicas. Never changes on replication.
@@ -81,11 +94,38 @@ _Avoid_: conflating with position (below) — this was an actual bug in
 earlier drafts of this doc, not a hypothetical one.
 
 **Event position**:
-Where a specific copy of an event lives — the tuple `(group, topic,
-log-index)`. Unique per copy; a replica has a different position from
-its source even though it shares the same identity. This is what
-actually changes on replication, not identity.
-_Avoid_: "identity" (as a synonym — see Event identity)
+Where a specific copy of an event lives — the tuple `(group, index,
+part, topic)`. Its identifying prefix `(group, index, part)` is the
+event's **address**: the enclosing **Bundle**'s address `(group,
+index)` plus the event's ordinal within that bundle. `index` is the
+RAFT log entry's index; `part` counts from `0`. Both are needed
+because one log entry carries a whole bundle, so `index` alone
+addresses the bundle, not the event —
+and because they are, all events sharing a `(group, index)` are
+exactly the events that arrived in one bundle, which is what makes
+bundle membership a property of position rather than a separate
+record. `topic` trails the address as a non-identifying routing hint
+(below). Deliberately *not* an ordinal within the topic: topic ordinals
+would have to come from a durable per-topic high-water mark, since TTL
+eviction can empty a topic entirely and make `MAX()` restart at zero,
+silently reusing positions on exactly the low-traffic topics most
+likely to fully evict — and that mark would be a hot row on every
+append, contending with the `BEGIN CONCURRENT` throughput
+`per-group-storage-layout` depends on. The RAFT index is given rather
+than derived, monotonic forever, never renumbered by compaction, and
+identical on every replica by construction. `topic` is redundant for
+uniqueness and carried anyway, so a position is self-sufficient for
+routing when a client walks provenance across a group boundary — it
+trails the identifying prefix precisely because it does not
+participate in identity; the store is authoritative if a received
+position disagrees. Unique per
+copy; a replica has a different position from its source even though
+it shares the same identity. This is what actually changes on
+replication, not identity.
+_Avoid_: "identity" (as a synonym — see Event identity); `raft-id` or
+any `-id` spelling for `index` — it is an ordinal, per-copy, and
+changes on replication, which is precisely what Event identity is not,
+and conflating the two was a real bug in earlier drafts
 
 **Ack / Nack**:
 The two outcomes a subscriber reports for a delivered event — ack
@@ -134,8 +174,9 @@ that group's own log. Deliberately *not* a causal-tracing **Link** — a
 link references another event, provenance locates this one — so it is
 its own concept with its own storage, not a key in the links map.
 Carried on the wire as the single JSON-array-valued `es-positions`
-header, one element per entry. Each entry pairs an **Event position**
-with two timestamps, both required: `observed-at`, the observing
+header, one element per entry — `{group, index, part, topic,
+observed-at, group-observed-at}`. Each entry pairs an **Event
+position** with two timestamps, both required: `observed-at`, the observing
 group's own receipt reading, and `group-observed-at`, the owning
 group's own reading for that position, set once and forwarded
 immutably. An entry travels complete or does not travel. Their

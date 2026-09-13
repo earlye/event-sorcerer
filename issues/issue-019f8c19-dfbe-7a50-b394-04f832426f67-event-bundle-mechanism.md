@@ -1,4 +1,16 @@
-# Event/bundle mechanism (real Event type + atomic bundle policy)
+# Event/bundle mechanism (real Event type + atomic bundles)
+
+**Status (2026-09-11):** design settled through a long grill.
+**Increment one is implemented** (see Next steps); increments two and
+three remain. Increment two was unblocked on 2026-09-11 when
+`global-per-group-event-store` resolved topic auto-creation and the
+governing TTL. The wire and storage model below
+supersedes several things `vision.md` still states — in particular the
+`atomic`/`lenient` demux policy (replaced by one `es-atomic` header
+defaulting to atomic), "a bundle is itself an event" (a bundle has an
+address, not an identity), and the three-component event position
+(now four). Plugin lifecycle was spun out to
+`issue-01a08744-...-plugin-lifecycle.md`.
 
 ## Context
 
@@ -22,9 +34,11 @@ That requires:
 
 - A real `Event` type: kind (`es-event-kind`, e.g. `topic.created`),
   topic, payload — replacing the current raw-bytes toy state machine.
-- The `atomic` bundle policy specifically (not `lenient`) — vision.md
-  describes this as a `multipart/mixed` demux mechanism (~line
-  1601-1605) where a bundle commits all-or-nothing.
+- All-or-nothing bundling — vision.md describes this as a
+  `multipart/mixed` demux mechanism (~line 1601-1605) governed by an
+  `atomic`/`lenient` policy. That axis is retired below in favour of a
+  single `es-atomic` header defaulting to atomic; bootstrap needs the
+  atomic behaviour, which is now the default rather than an opt-in.
 - A state machine that actually interprets these events (today's just
   appends bytes) — likely overlapping with `per-group-storage-layout`
   and `events-api`'s scope.
@@ -45,8 +59,27 @@ was spun out as its own issue rather than absorbed there.
   the `group.created`/`topic.created` atomic-bundle bootstrap model.
 - `vision.md` (~line 1445-1605) — `es-event-kind`, `atomic` bundle
   policy, `multipart/mixed` demux mechanism.
-- `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md`
+- `event-sorcerer-sdk/src/types.rs` — `AppRequest { payload: Vec<u8> }`
+  (openraft's `D`) and `AppResponse { log_index: u64 }`, the two types
+  this issue actually changes.
+- `event-sorcerer-sdk/src/storage/state_machine.rs` — today's trivial
+  identity `apply()`, which must become the demux + two-gate validator.
+- `CONTEXT.md` — **Bundle**, **Event position**, **Event provenance**,
+  all touched by this grill.
+- `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
+  owns the route handlers, header set, and subscribe semantics.
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+- `issues/issue-019f6bef-...-global-per-group-event-store.md` — the
+  shared-table design this grill leans on, and now owns the topic
+  questions raised here.
+- `issues/issue-01a08744-...-plugin-lifecycle.md` — spun out of this
+  grill; owns everything about plugins except their bundle-facing
+  contract.
+- `~/c3/crates/hub/src/batch_events.rs`,
+  `~/c3/crates/hub-client/src/batch.rs`,
+  `~/c3/crates/hub-proto/src/webhook.rs`, and
+  `~/c3/issues/resolved/resolved-019f5bf0-...-bundled-event-delivery.md`
+  — the shipped implementation of this wire shape (see Prior art).
 
 ## Blocking
 
@@ -55,3 +88,610 @@ was spun out as its own issue rather than absorbed there.
   `group.created`+`topic.created` atomic bundle once this mechanism
   exists; until then it either defers group-bootstrap content
   entirely or uses a placeholder raw-byte marker.
+
+## Prior art: `~/c3`'s shipped `multipart/mixed` batch endpoint
+
+This design's wire shape already shipped somewhere — in `~/c3`, whose
+own issue
+(`issues/resolved/resolved-019f5bf0-...-bundled-event-delivery.md`)
+records the shape as **"modeled on `github.com/earlye/event-sorcerer`."**
+The idea originated here, was implemented there first, and comes back
+with lessons this repo's prose hasn't absorbed. Three implementations
+to read:
+
+- `crates/hub/src/batch_events.rs` — `POST /events/v1/batch`, the
+  `multipart/mixed` ingest side (per-part MIME headers carry each
+  event's chain fields; `parse_mixed_boundary` hand-rolled because
+  `multer::parse_boundary` hardcodes `multipart/form-data`).
+- `crates/hub-client/src/batch.rs` — the client encoder.
+- `crates/hub-proto/src/webhook.rs` — a *second*, independent use of
+  the same 1-part/N-part convention, and the one that surfaced the
+  nesting ambiguity below.
+
+Transferable lessons:
+
+1. **The 1-part/N-part convention is ambiguous if the N-part envelope
+   uses `multipart/mixed` itself.** A lone part whose own
+   `Content-Type` is `multipart/mixed` (a forwarded MIME document) is
+   indistinguishable from an N-part envelope on decode. c3 reserved a
+   distinct media type (`multipart/x-webhook-mixed`) for the envelope
+   only. vision.md currently specifies bare `multipart/mixed`, so the
+   same latent bug is in this design.
+2. **Validate every part before opening the transaction.**
+   Content/validation failures are permanent — reject the whole batch,
+   name the bad parts, never retry. Infra failures *even mid-
+   transaction* stay transient and blindly retryable, precisely
+   because atomicity leaves no partial state to duplicate.
+3. **Per-part diagnostics must aggregate.** A large batch failing
+   validation must emit at most one diagnostic event, not one per
+   part — relevant to this design's `bundle.rejected` failure-routing
+   option.
+4. **Bundles need an explicit size cap.** c3's bound was broker
+   transaction/message-size limits; ours is RAFT entry size.
+
+One empirical gotcha that does *not* transfer: `multer` fails to parse
+a part with a completely empty header section. Moot here — `es-topic`
+is required on every part, so no part is ever headerless.
+
+## Decided design (grill 2026-09-03..11)
+
+**A bundle is exactly one RAFT log entry carrying N sorcerer events.**
+Not N entries committed together: RAFT has no cross-entry transaction,
+so appending N entries and hoping all commit is precisely the
+half-landed state `atomic` exists to prevent. One entry gets atomicity
+structurally — a single deterministic `apply()` demuxes N parts into
+their per-topic tables (`per-group-storage-layout`) inside one
+`turso_core` transaction, identically on every replica.
+
+Consequences:
+
+- **`atomic` vs `lenient` is not a log-shape difference.** Both are one
+  entry; the knob is purely a demux-time policy inside one `apply()`
+  (`lenient` = per-part `ON CONFLICT DO NOTHING`, each part
+  independent; `atomic` = the whole demux rolls back together). This is
+  a considerably smaller mechanism than vision.md's prose implies.
+- **Bundle size is bounded by one RAFT entry and one `apply()` pass.**
+  event-sorcerer imposes no cap of its own; it is configurable. Note
+  this is purely a **Gate 1** admission-control knob, never a Gate 2
+  one — a size limit consulted at apply time could make replicas
+  disagree, whereas one consulted before the entry is proposed cannot.
+  It therefore doesn't have to be a replicated, group-scoped fact the
+  way plugin optionality does; a leader-local setting is sufficient,
+  with the ordinary consequence that the effective cap can change with
+  leadership, exactly as a rate limit would.
+
+**Bodies are copied into event rows at demux; the bundle is not a
+storage location.** `apply()` splits the multipart message into parts
+and inserts them into the global per-group event store
+(`global-per-group-event-store`) inside one transaction — split =>
+`parts[]` => `BEGIN` => `INSERT`xN => `COMMIT`. Nothing retains the raw
+multipart message past that point.
+
+Considered and rejected: **a `bundles` table holding the raw message,
+with event rows as `(bundle-id, offset)` pointers into it.** Genuinely
+attractive — zero-copy demux, verbatim bytes retained for future
+signature verification, and bundle membership becomes a *column*
+rather than a link, which is the categorically correct framing
+(membership locates an event; it does not reference another event —
+exactly ADR-0001's distinction). Rejected on retention grounds: an
+event row would then be an *index entry*, so evicting it deletes a
+pointer and leaves the body live inside the bundle blob until every
+part of that bundle expires. That breaks the stated compliance
+motivation behind `events-evict-immediately`, per-event `delete_after`,
+and `topic.changed { recalculateExisting }` — all three would delete
+the index and leave the secret readable. TTL alignment can't rescue it
+either, since bundles are inherently cross-topic (group bootstrap
+bundles `group.created` + `topic.created`; an ack bundles follow-ons
+bound for arbitrary topics), so one never-TTL part pins every
+short-TTL part's body in the same blob.
+
+Also noted while rejecting it: a separate `bundles` table would
+substantially re-propose the `sorcery_events` pre-routing table that
+`per-group-storage-layout` already rejected, on that issue's own
+grounds — the RAFT log *is* the durable ordered landing zone for the
+raw entry. And sourcing bodies from it past `apply()` would re-couple
+RAFT compaction to TTL, the precise coupling that issue's central
+decision exists to break.
+
+**This pushes the global event store over the per-topic-table split.**
+`per-group-storage-layout` and `global-per-group-event-store` are
+openly in tension over which layout wins; a single atomic
+multi-row insert across parts bound for different topics is
+considerably more natural against one shared table than across N
+dynamically-named ones.
+
+**An event's position is `(group, index, part, topic)`** —
+`index` the RAFT entry the bundle arrived in, `part` the event's
+ordinal within that bundle. Forced by the one-entry decision: group
+bootstrap puts `group.created` and `topic.created` in one bundle, both
+bound for the group-topic, so the old three-tuple gave them identical
+positions. The tuple is ordered identifying-prefix-first: `(group,
+index, part)` is what makes a copy unique, and `topic` trails
+because it does not participate in identity at all.
+
+Rejected: **making `index` an ordinal within the topic.** Topic
+ordinals aren't recoverable — they'd be derived from `MAX()`, but TTL
+eviction can empty a topic completely, restarting the counter at zero
+and silently reusing positions on exactly the low-traffic topics most
+likely to fully evict. Avoiding that needs a durable per-topic
+high-water mark, which is then a hot row every append must
+read-modify-write, contending with the `BEGIN CONCURRENT` throughput
+`per-group-storage-layout` is counting on. The RAFT index is given
+rather than derived, monotonic forever, never renumbered by
+compaction, and identical on every replica by construction.
+
+**This also settles bundle membership with no new mechanism.** Every
+event sharing a `(group, index)` arrived in the same bundle — so
+membership is a property of position, needing no `bundle_id` column,
+no bundle event in the group-topic, and no `physical` link. It reaches
+the same conclusion the rejected pointer design was groping toward
+(membership *locates* an event, it doesn't *reference* another one —
+ADR-0001's distinction), without the retention leak. vision.md's "a
+bundle is itself an event, referable from its own parts' `es-links`"
+(~line 1704) is superseded.
+
+**Taxonomy, aligned across the two levels:** a **bundle** is a RAFT
+message — one multipart MIME message carrying 1+ events, one RAFT log
+entry — addressed `(group, index)`. An **event** is a single MIME
+message, addressed `(group, index, part)`. A bundle therefore has an
+*address* but no *identity*: it is not an event and needs no UUID,
+which is why the earlier "the bundle gets its own `es-id`" idea felt
+forced. An event has both. "1+ events" also removes vision.md's
+1-vs-N special case — a one-event bundle may skip the multipart
+wrapper on the wire but is still a bundle, still part 0.
+
+Rejected spelling: `raft-id`. It is an ordinal, per-copy, and changes
+on replication — precisely what `CONTEXT.md`'s **Event identity** (a
+permanent UUID shared across every copy) is not, and that glossary
+flags conflating the two as a real bug in earlier drafts. `index` it
+is. `vision.md`'s `es-positions` element becomes `{group, index, part,
+topic, observed-at, group-observed-at}`.
+
+**Consequence to propagate:** a subscriber's cursor now lives in
+group-log space, not topic space — a topic subscriber's cursor
+advances when unrelated topics commit, and it can't count how many
+events in its own topic it skipped. `events-api`'s
+`?since=`/`?until=`/`?length=` semantics need to say so.
+
+**Validation happens at two gates with different jobs, because
+`apply()` must be total.** Once an entry commits, every replica must
+apply it forever, including replicas that join later and replay it —
+so `apply()` must map every possible input to a defined outcome.
+Crucially, *reject* is a fine outcome: a deterministic rejection is
+not a poison pill, since every replica independently decides "no" and
+moves on. The poison pill is only an `apply()` that errors or panics.
+
+- **Gate 1 — before the entry is proposed, on the leader's request
+  path.** Everything decidable from the bytes alone: the MIME body
+  parses, every part carries `es-topic`/`es-id`/`es-event-kind`,
+  `es-links` is a JSON object of ids, `es-positions` parses,
+  percent-decoding succeeds, the size cap holds. Failure is a 400
+  naming the bad parts and nothing enters the log. This applies
+  regardless of the atomicity knob: **`lenient` never means "tolerate
+  a malformed part,"** only "tolerate a dedup conflict."
+- **Gate 2 — at apply time, on every replica.** Dedup conflicts, plus
+  topic and authz concerns. These can't be settled at Gate 1 because
+  another entry can commit between the leader's check and the apply,
+  but they are perfectly deterministic at Gate 2 since the state they
+  read is an Atomic-tier projection maintained by the same `apply()` —
+  every replica sees identical state at that exact log index. This is
+  the payoff of `per-group-storage-layout`'s argument that routing and
+  authz need Atomic tier specifically.
+
+Gate 2 failures are what the atomicity and failure-routing knobs
+govern; Gate 1 failures need no routing at all, since the caller is
+still on the connection. The invariant tying them together: **Gate 2
+must never fail for anything Gate 1 could have caught.** Gate 1 keeps
+the log clean; Gate 2 stays deterministic. The leader may *also* run
+an optimistic topic/authz check at Gate 1 for a fast, friendly
+rejection, but it has no correctness role and can produce false
+rejections, so it can never be the only check.
+
+**A part may publish into a topic created by an earlier part of the
+same bundle.** Parts apply in order inside one transaction, so this
+costs nothing, and "create a topic and seed it, atomically" is a
+genuinely useful primitive. Consequence: **Gate 1 does not check topic
+existence at all** — not "auto-create so the check passes," but no
+check, since it could never be authoritative anyway and would have to
+simulate the bundle's own creations.
+
+**`AppRequest` carries the multipart bundle as raw bytes.** Today
+`event-sorcerer-sdk/src/types.rs` has `AppRequest { payload: Vec<u8> }`
+as openraft's `D` — the replicated log entry payload — and `submit()`
+wraps a bare `Vec<u8>`. Since a log entry *is* a bundle, this is the
+one concrete code change the issue implies, and the only part buildable
+against today's tree.
+
+Rejected: **a parsed `AppRequest { parts: Vec<EventPart> }`**, headers
+and body split out on the leader and replicated as a structure.
+Replication correctness would then depend on serde round-tripping
+identically across every build in the group — a new way for members to
+disagree — and the original bytes are lost, which forecloses signature
+verification later. Raw bytes give the strongest determinism story
+available ("the log holds exactly what the client sent"), and they
+satisfy the verbatim instinct behind the rejected pointer design
+*without* its retention leak, because the bytes live in the RAFT log
+where compaction bounds them rather than in the event store where
+`delete_after` would have to reach them.
+
+The re-parse cost is not a new category of work: a replica
+deserializing a struct is parsing too. And the leader need not discard
+its Gate 1 parse — it can proceed straight to its own local apply with
+it.
+
+**Constraint on reusing that parse: it must be the parse of the bytes
+actually replicated, not of the client's request.** The leader *does*
+mutate the bundle before proposing —
+`global-per-group-event-store` requires `ingestion_time` to be
+"leader-assigned pre-commit and carried inside the log entry, never
+`now()` read in `apply()`," or members compute different
+`delete_after` values and diverge, and it must be the same reading as
+the event's provenance `observed-at` rather than a second clock read.
+So the ordering is **stamp, then parse once, then replicate the
+stamped bytes** — parse-then-stamp would leave the cache describing
+bytes that no longer exist.
+
+**This splits the own-position provenance entry across two moments.**
+Its timestamp half is leader-stamped pre-commit (above); its `(index,
+part)` half cannot be, since the log index does not exist until the
+entry commits — so every replica fills that at apply, deterministically,
+the index being known by then and `part` being the ordinal. Not a
+contradiction of `CONTEXT.md`'s "an entry travels complete or does not
+travel": that rule governs an entry crossing a group boundary on the
+wire, not how the local entry is assembled before it first exists.
+
+**`AppResponse` changes too.** `log_index: u64` cannot describe a
+bundle; it becomes per-part outcomes and addresses — the server side of
+the `multipart/mixed` response, roughly `Vec<{ part, index, outcome }>`.
+
+**`atomic`/`lenient` is replaced by one header, `es-atomic:
+true|false`, defaulting to `true`.** vision.md's version has `lenient`
+as the *default*, which quietly gives callers partial landings unless
+they opt out; the default flips. The framing also changes from a demux
+policy to a validation granularity: `true` validates bundle-at-a-time,
+`false` event-at-a-time. It is always one SQL transaction either way —
+the header decides whether a part's rejection is fatal to that
+transaction or merely omits that part.
+
+**The header governs exactly one of the three failure classes — and,
+within that one, only *part-scoped* verdicts (see below):**
+
+- **Gate 1, malformed input** — always fatal to the whole submission,
+  both modes, 400. A malformed part means the caller has a bug, and
+  dropping it while committing the rest hides that bug permanently.
+- **Gate 2, dedup conflict** — always a no-op, both modes
+  (`ON CONFLICT DO NOTHING`), transaction commits intact. Not a
+  failure.
+- **Gate 2, policy/plugin/topic rejection** — the header's actual
+  scope. `true` rolls the bundle back; `false` omits the part and
+  commits the rest.
+
+This is also why the original `atomic`/`lenient` axis was
+over-specified: vision.md treats the two behaviours as conflicting,
+but a dedup conflict handled as a no-op *is* lenient's behaviour
+inside a fully atomic commit — 99 inserts and one no-op, one
+transaction. vision.md nearly says so itself ("a retry after a
+rollback starts clean, with nothing to dedup-conflict against"). What
+genuinely needs a knob is only policy rejection, and only for callers
+batching for throughput rather than atomicity (c3's watchdog case,
+whose own issue says it "only needs the round-trip reduction, not
+atomicity").
+
+**The response is `multipart/mixed` in both modes** — one part per
+submitted part, carrying outcome plus assigned position. Non-atomic
+needs it to report which parts landed; atomic needs it too, since the
+caller wants each event's position. Composes with the range-read route
+that already returns multipart.
+
+**The outer message still carries headers even though the bundle is no
+longer an event.** `es-atomic` is a property of the submission,
+not of any part, and lives on the HTTP request or WS frame. For a
+lone event with no multipart wrapper it is moot rather than an error.
+**Accepted only on the outer message** (the multipart wrapper), never
+on a part — a part carrying it is a Gate 1 rejection rather than a
+silently-ignored header, so a caller who believes they set per-part
+atomicity finds out rather than getting surprising behaviour.
+
+
+**A plugin verdict has a scope, and `es-atomic` governs only one of
+them.** The header was first recorded as though every rejection were
+part-scoped. It isn't — an actor with no publish rights does not get 99
+of 100 events through by setting `es-atomic: false`. Three scopes:
+
+- **Part-scoped** — "part 3 targets a topic you may not write." What
+  the header governs: roll the bundle back, or omit the part and commit
+  the rest.
+- **Bundle-scoped** — a cross-part invariant, e.g. "this bundle
+  disables rbac without replacing it." Rejects the whole bundle
+  *regardless of the header*: the plugin is asserting a coupling
+  between parts that `es-atomic: false` claimed did not exist.
+- **Submission-scoped** — "you may not create events at all," actor
+  suspended, group read-only. Rejects everything, header irrelevant,
+  and it never needed to inspect the parts at all.
+
+**Plugins therefore need an optional, side-effect-free validation entry
+point callable at Gate 1.** Otherwise plugins run only in `apply()` —
+Gate 2, *after* the entry has committed — so an unauthorized publisher
+burns a full quorum round-trip and a durable log entry before being
+told no, and that entry sits in the log until compaction. That is
+`publish-path-abuse-mitigation`'s complaint applied to authz, where it
+is worse than for dedup: spam from an actor with *no* rights should be
+the cheapest rejection in the system, not the most expensive.
+
+Explicitly **not** a correctness mechanism — it is speculative,
+evaluated against leader-local state outside any transaction, and may
+be wrong in both directions (a false reject is safe, the caller
+retries; a false accept merely costs a commit), the same standing
+already given the optimistic topic/authz check above. Two constraints:
+it must be side-effect-free, so a plugin that *produces* state cannot
+expose one and simply forgoes fast-rejection; and plugins then run
+twice per bundle on the happy path, which adds no determinism surface,
+because Gate 1's verdict is never trusted — only Gate 2's.
+
+**Per-part verdicts are diagnostics, not partial-commit instructions**
+(in atomic mode). Any rejection rolls everything back, so the verdict's
+job is to name which part failed and why for the 400 or the
+`bundle.rejected` event — and per c3's lesson 3, a large bundle must
+aggregate those into one diagnostic rather than N.
+
+**What the plugin contract owes to bundles** (the rest lives in
+`issue-01a08744-476f-7866-abff-c4e6e8d7f1fc-plugin-lifecycle.md`):
+
+- **The plugin set is frozen for the duration of one entry's apply** —
+  lifecycle events take effect at the entry boundary, never mid-bundle.
+  Without this, `[disable{rbac}, ...]` makes disabling authz
+  self-authorizing: anyone who can publish a bundle turns rbac off in
+  part 0 and sails through the rest. Note this is a deliberate
+  *exception* to "parts apply in order," sitting next to the exception
+  in the other direction — a part may publish into a topic an earlier
+  part created. Topic creation takes effect immediately within the
+  bundle; plugin changes take effect at the boundary. Defensible (one
+  is data, the other is the machine doing the applying) but it must be
+  written down as a deliberate split rather than discovered later.
+- **Plugins are invoked per-part, with the whole bundle as context** —
+  what came before (already applied), what comes after (not yet), and
+  the resulting plugin set. The alternative, one up-front call
+  returning all verdicts, forces plugins to *simulate* intra-bundle
+  effects, which is deterministic but a rich source of subtle bugs.
+  Under event-at-a-time validation the context must report what
+  actually applied, not what was submitted, or a plugin authorizes a
+  later part against a state that never existed.
+- **A plugin's effects must live entirely inside the transaction.**
+  Anything outside SQL survives a rollback and breaks all-or-nothing.
+
+**Plugin upgrade is a second atomic-by-necessity bundle**, alongside
+group bootstrap — both control-plane lifecycle bundles.
+`[plugin_disable{v1}, plugin_enable{v2}]` is one entry, so no index
+exists at which neither is active. Under event-at-a-time validation the
+enable failing would leave the group open, persisted. Details in
+`issue-01a08744-476f-7866-abff-c4e6e8d7f1fc-plugin-lifecycle.md`.
+
+## Exploratory material, propagated out (2026-09-11)
+
+Nothing from this grill is left parked here. Where it landed:
+
+- **Topics as labels; one shared table vs. per-topic tables; the
+  registry as an optimization rather than a source of truth; whether an
+  unknown topic auto-declares; the group-level governing TTL** ->
+  `issue-019f6bef-...-global-per-group-event-store.md`, which owns
+  `delete_after` and the shared-table design, with a back-reference in
+  `issue-019f67cd-...-per-group-storage-layout.md`.
+- **Whether RBAC/TTL/registry are plugins or core, and the constraint
+  that optionality must be group-scoped rather than per-instance** ->
+  `issue-01a08744-...-plugin-lifecycle.md` (open questions).
+- **MVCC verification becoming load-bearing** ->
+  `resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`,
+  **since resolved on main**: both claims verified green against turso
+  `4b59a37`, and per-topic tables are retired outright rather than kept
+  as a fallback (ADR 0004). The `(group, index, part)` address, which
+  avoids a per-topic counter precisely because it would have been the
+  one genuinely contended row, is settled by that result.
+- **Topic-name flooding as a quota dimension** ->
+  `issue-019f68f4-...-publish-path-abuse-mitigation.md`.
+- **Group-log-space subscribe cursors, the multipart response shape,
+  `es-atomic`, and the two validation gates as route behaviour** ->
+  `issue-019f6760-...-events-api.md`.
+
+## Next steps
+
+### Increment one — **done** (2026-09-11)
+
+1. ~~**`AppRequest`/`AppResponse`**~~ — `AppRequest { message: Vec<u8> }`
+   carries the encoded bundle; `AppResponse` is `index` plus per-part
+   outcomes, matching the `(group, index, part)` address.
+2. ~~**A shared MIME encode/decode helper**~~ —
+   `event-sorcerer-sdk/src/bundle/`, with the percent-encode/decode pass
+   for free-text header values. Hand-rolled: `multer` copies the whole
+   body into its own `BytesMut` regardless of input and copies again in
+   `Field::bytes()`, and none of the surveyed crates parse a *complete*
+   message without email semantics that would break byte-exactness (see
+   `zero-copy-event-payload-path`).
+3. ~~**Gate 1**~~ — `bundle/validate.rs`, called from
+   `EventSorcererNode::submit_bundle`, including the side-effect-free
+   `BundleValidator` hook and the three verdict scopes.
+5. ~~**Aggregated diagnostics**~~ — `RejectionReport` is one aggregate,
+   never one report per part.
+
+Two decisions taken during implementation that the design had left
+implicit:
+
+- **The envelope's media type is `multipart/x-es-bundle`, not
+  `multipart/mixed`.** The prior-art section flagged the nesting
+  ambiguity as a latent bug in this design; this is the fix. A reserved
+  token means a lone event whose own payload is a MIME document cannot
+  be mistaken for an N-part envelope.
+- **`es-ingested-at` is the outer header carrying the leader's single
+  clock reading**, and Gate 1 rejects a caller-supplied one rather than
+  overwriting it silently.
+
+### Increment two — unblocked 2026-09-11, not yet built
+
+4. **Gate 2 in `apply()`**: ordered demux of parts into the event store
+   in one transaction, own-position `(index, part)` fill, dedup as
+   `ON CONFLICT DO NOTHING`, rollback-or-omit per `es-atomic`, and
+   per-part outcomes that mean something. Until it lands, `apply()`
+   records entries whole, exactly as replicated, and reports every part
+   applied.
+
+   The two questions that blocked it are now resolved in
+   `global-per-group-event-store`: an unknown topic is **created on
+   publish unless a plugin objects** (so Gate 2 creates it in the same
+   ordered transaction as the part referencing it — the same mechanism
+   that already lets a part publish into a topic an earlier part
+   created), and the group-level **governing TTL is a ceiling**,
+   `effective = min(requested, governing)` with `NULL` counting as
+   infinity, settable to unlimited.
+
+### Increment three — out of scope here
+
+Routes (`POST /events/v1/{group}`, the WebSocket path, the
+`multipart/mixed` response) belong to `events-api`, and `{group}`
+scoping to `multi-group-instantiation-routing`. `/client/write` remains
+the toy harness, now speaking the real wire format.
+
+Deferred, tracked separately:
+`issue-01a08ebe-...-zero-copy-event-payload-path.md` — the codec and the
+`turso_core::Value::Blob` bind both copy today.
+
+## Grill Log
+
+### 2026-09-03
+
+- Q: Is an N-part bundle one RAFT log entry whose `apply()` demuxes N
+  parts, or N entries committed together? — A: one entry containing N
+  sorcerer events. Posting a multipart message and having it be
+  all-or-nothing is the useful primitive; N entries would need a
+  cross-entry transaction RAFT doesn't have.
+- Q: Should event bodies live in the event rows, or should rows be
+  `(bundle-id, offset)` pointers into a retained raw-multipart
+  `bundles` table? — A: neither pointer nor a bundles table — split the
+  multipart message into parts and insert them as rows in the global
+  event table in one transaction. The pointer design's retention leak
+  (evicting a row deletes an index entry, not the body) defeats the
+  compliance mechanisms already designed around per-event
+  `delete_after`.
+- Q: With N events per RAFT entry, what is the log index in an event
+  position — the group bootstrap bundle puts two group-topic events in
+  one entry, colliding under the old `(group, topic, index)`
+  three-tuple. — A: keep the RAFT index and add a fourth component,
+  `part`, the ordinal within the bundle. A per-topic ordinal was
+  rejected: TTL eviction can empty a topic and restart a `MAX()`-derived
+  counter at zero, reusing positions, and a durable high-water mark to
+  prevent that is a hot row on every append.
+- Q: `topic` is redundant now that `(group, index, part)` is
+  unique — keep it in the position tuple or drop it? — A: keep it, so a
+  client walking provenance across a group boundary can route without a
+  lookup, but move it to the tail: `(group, index, part, topic)`.
+  The tuple is ordered by what identifies, with the non-identifying
+  routing hint trailing. The store is authoritative if a received
+  position's topic disagrees.
+- Q: Where does validation happen, given that a bad entry in the log
+  must be applied by every replica forever? — A: two gates. Gate 1
+  (pre-propose, leader) catches everything decidable from the bytes
+  alone and 400s without logging anything; Gate 2 (apply time, every
+  replica) handles dedup and topic/authz, which are deterministic there
+  because the state they read is an Atomic-tier projection of the same
+  log. `lenient` governs Gate 2 only — never malformed input.
+- Q: Can part 3 of a bundle publish into a topic created by part 1? —
+  A: yes. Parts apply in order in one transaction, so it's free, and
+  create-and-seed-atomically is worth having. Consequence: Gate 1 drops
+  topic-existence checking entirely.
+- Q: When an unknown topic is published to, does it get a registry row
+  (auto-declare) or stay label-only? — A: **not resolved** —
+  event-sorcerer shouldn't force the choice. The registry is an
+  optimization, and so are RBAC and per-topic TTL; a LAN game or a
+  throwaway dev server wants none of them. See Open / exploratory.
+- Q: `group.created` was to carry the policy payload — enumerable keys
+  or open-ended? — A: neither; plugin lifecycle as ordinary events
+  instead (`group.plugin_loaded`, `group.plugin_configured`,
+  `group.plugin_removed`), with a member that cannot honor a
+  `plugin_loaded` halting rather than diverging. Makes the active
+  plugin set a replicated fact indexed by log position, so determinism
+  stays well-defined across a plugin change, and makes online migration
+  expressible as a choreography.
+- Q: How is a plugin identified, given `2.0.0+faed1234` may need to
+  honor `1.2.35+deadbeef`? — A: name + semver + hash, with hash
+  authoritative for behavior and semver as operator metadata only. An
+  entry point may answer "do I contain the code for F," never "am I
+  compatible with F." Mostly moot in practice: the window needing old
+  behavior is bounded by checkpointing, so a member lacking a
+  fingerprint fetches a checkpoint past it instead of replaying.
+- Q: Do members really checkpoint on differing cadences with no
+  "checkpoint now" event? — A: **corrected.** True of vanilla RAFT and
+  of openraft's API (only local `trigger().snapshot()` /
+  `purge_log(upto)`), but not a limit on this system:
+  `group.checkpoint_requested` as an ordinary event fires the local
+  trigger from `apply()`, and ordered apply means every member fires it
+  at the identical state. Caveats verified: the trigger is
+  fire-and-forget, calling it inline from `apply()` can deadlock, and
+  closing the window needs snapshot *then* purge.
+- Q: Should the "members report a fact, dangerous transition waits for
+  quorum" pattern be one general mechanism or ad hoc per transition? —
+  A: general, and it needs a disable step first — `[checkpoint_completed,
+  something_affecting_plugin, plugin_removed]` races, because events
+  commit between the ack and the removal. `plugin_disable` closes the
+  window so it can be measured. Also established: the ack protocol is
+  an availability mechanism, not a safety one (fail-stop plus hash
+  fingerprints already carry safety), and the active plugin set must be
+  serialized into the checkpoint.
+- Q: Plugin events mid-bundle let part 0 disable rbac so the rest sails
+  through unauthorized — freeze the plugin set per entry, or keep it
+  strictly sequential? — A: both freeze *and* give plugins whole-bundle
+  visibility; they're orthogonal, and visibility without freezing has no
+  teeth since a disabled plugin isn't running to use its foresight.
+- Q: Does a plugin return one verdict per bundle or one per part? — A:
+  per-part, but as diagnostics rather than partial-commit instructions:
+  bundle application is one SQL transaction with plugin say-so at each
+  event, and a rejection rolls the whole thing back.
+- Q: Is throughput-batching in scope, or is a bundle strictly an
+  atomicity primitive? — A: in scope, via a new header
+  `es-atomic-bundle: true|false` defaulting to `true` — bundle-at-a-time
+  vs event-at-a-time validation. This replaces vision.md's
+  `atomic`/`lenient` demux policy and flips its default. Scoped to
+  policy rejections only: malformed input stays whole-submission-fatal
+  in both modes, dedup conflicts stay no-ops in both.
+- Q: Taxonomic alignment — bundle = RAFT message = multipart MIME
+  message = 1+ events, addressed `{group, raft-id}`; event = single MIME
+  message, addressed `{group, raft-id, part}`. — A: adopted, with
+  `index` in place of `raft-id` (an ordinal that changes on replication
+  must not be spelled `-id`, per **Event identity**). Two things it
+  fixes: "1+ events" retires vision.md's 1-vs-N special case, and a
+  bundle having an address but no identity explains why "the bundle
+  gets its own `es-id`" always felt forced. **Bundle** added to
+  `CONTEXT.md`, which had no entry for it.
+- Note: plugin lifecycle spun out to
+  `issue-01a08744-476f-7866-abff-c4e6e8d7f1fc-plugin-lifecycle.md`;
+  this issue keeps only the bundle-facing half of the plugin contract.
+
+### 2026-09-11
+
+- Q: What bounds a bundle's size? — A: no cap from event-sorcerer;
+  configurable. It is Gate 1 admission control only, so it cannot cause
+  divergence and needs no group-level agreement.
+- Q: `es-atomic` or `es-atomic-bundle`? — A: `es-atomic`, accepted only
+  on the outer multipart wrapper; on a part it is a Gate 1 rejection,
+  not an ignored header.
+- Q: Where does the exploratory pile live? — A: propagated into the
+  issues that own each piece (see "Exploratory material, propagated
+  out"); nothing stays parked here.
+- Q: What replaces `AppRequest { payload: Vec<u8> }` — raw multipart
+  bytes or a parsed struct? — A: raw bytes. A parsed struct makes
+  replication depend on serde round-tripping identically across builds
+  and discards the original bytes. The leader keeps its Gate 1 parse and
+  proceeds to its own apply with it; replicas parse the same bytes,
+  which is no more work than deserializing a struct.
+- Q: Does the leader have to throw its parse away? — A: no, but it must
+  stamp `ingestion_time`/`observed-at` *before* parsing, so the cached
+  parse is of the bytes actually replicated. Corollary: the own-position
+  provenance entry is assembled in two moments — leader-stamped
+  timestamp pre-commit, `(index, part)` filled at apply.
+- Q: Can a plugin reject a whole bundle during the split — e.g. rbac
+  saying "you can't even create events"? — A: yes, and it shows
+  `es-atomic` had been recorded too broadly. Verdicts have three scopes:
+  part-scoped (what the header governs), bundle-scoped (a cross-part
+  invariant; rejects regardless of the header), submission-scoped (no
+  publish rights at all; header irrelevant). It also forced a correction
+  on *where* plugins run — they need an optional side-effect-free
+  validation entry point callable at Gate 1, or an unauthorized
+  publisher pays a full quorum commit before being rejected, making the
+  cheapest rejection in the system the most expensive.

@@ -17,6 +17,14 @@ use openraft::Config;
 use openraft::Raft;
 use openraft::RaftMetrics;
 
+use crate::bundle;
+use crate::bundle::validate::check_encoded_size;
+use crate::bundle::validate::gate_one;
+use crate::bundle::validate::BundleValidator;
+use crate::bundle::validate::Rejection;
+use crate::bundle::validate::RejectionReport;
+use crate::bundle::validate::SubmissionLimits;
+use crate::bundle::Bundle;
 use crate::network::NetworkFactory;
 use crate::storage::LogStore;
 use crate::storage::StateMachineStore;
@@ -31,6 +39,11 @@ pub struct EventSorcererNode {
     pub base_url: url::Url,
     pub raft: Raft<TypeConfig>,
     state_machine: StateMachineStore,
+    /// Gate 1 admission control. Leader-local by design — see [`SubmissionLimits`].
+    limits: SubmissionLimits,
+    /// Speculative pre-checks run on the leader before anything is proposed. Never
+    /// authoritative; Gate 2 re-decides inside `apply()`.
+    validators: Vec<Arc<dyn BundleValidator>>,
 }
 
 impl EventSorcererNode {
@@ -60,11 +73,96 @@ impl EventSorcererNode {
             base_url,
             raft,
             state_machine,
+            limits: SubmissionLimits::default(),
+            validators: Vec::new(),
         })
     }
 
-    pub async fn submit(&self, payload: Vec<u8>) -> anyhow::Result<AppResponse> {
-        let resp = self.raft.client_write(AppRequest { payload }).await?;
+    /// Sets Gate 1 admission limits. event-sorcerer ships none of its own: a bundle is bounded
+    /// by what one RAFT entry and one `apply()` pass can carry, which is a deployment property.
+    pub fn with_limits(mut self, limits: SubmissionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Registers a speculative Gate 1 validator. See [`BundleValidator`] for why this is an
+    /// availability mechanism rather than a correctness one, and why implementations must be
+    /// side-effect-free.
+    pub fn with_validator(mut self, validator: Arc<dyn BundleValidator>) -> Self {
+        self.validators.push(validator);
+        self
+    }
+
+    /// Publishes a bundle supplied as an encoded MIME message — the raw `POST` body, or a
+    /// WebSocket frame's payload. Decodes it and delegates to [`Self::submit_bundle`].
+    ///
+    /// Failures are real [`RejectionReport`]s, not look-alike strings, so a transport can
+    /// classify them by downcast and answer 400 rather than 500.
+    pub async fn submit(&self, message: Vec<u8>) -> anyhow::Result<AppResponse> {
+        // Both limits are checked before `decode` allocates anything, because both bound work
+        // `decode` would otherwise already have done.
+        //
+        // The byte cap additionally has to see the bytes *as received*: `decode` discards a
+        // multipart preamble and epilogue, so a cap applied afterwards would let an arbitrarily
+        // large epilogue through behind a tiny bundle. The part cap matters for the same reason
+        // in the other dimension — a body of repeated bare delimiters is cheap to send and
+        // expensive to materialize, so checking it only after `decode` would let a 100-part
+        // limit be reached by way of millions of already-allocated parts.
+        if let Some(rejection) = check_encoded_size(message.len(), &self.limits) {
+            return Err(RejectionReport::single(rejection).into());
+        }
+        if let Some(max) = self.limits.max_parts {
+            let parts = bundle::count_parts(&message).map_err(|e| {
+                RejectionReport::single(Rejection::submission(format!("malformed bundle: {e}")))
+            })?;
+            if parts > max {
+                return Err(RejectionReport::single(Rejection::submission(format!(
+                    "bundle has {parts} parts, over the {max}-part limit"
+                )))
+                .into());
+            }
+        }
+
+        let bundle = bundle::decode(&message).map_err(|e| {
+            RejectionReport::single(Rejection::submission(format!("malformed bundle: {e}")))
+        })?;
+        self.submit_bundle(bundle).await
+    }
+
+    /// Runs Gate 1, stamps the bundle, and proposes it as one RAFT log entry.
+    ///
+    /// Ordering matters and is not incidental:
+    ///
+    /// 1. **Gate 1 first**, against exactly what the caller sent — so a caller-supplied
+    ///    `es-ingested-at` is reported rather than silently overwritten.
+    /// 2. **Then stamp.** `es-ingested-at` is one leader clock reading carried inside the
+    ///    entry, never `now()` re-read in `apply()`; replicas reading their own clocks would
+    ///    compute different `delete_after` values and diverge.
+    /// 3. **Then encode, once**, and check the byte limit against that — the entry actually
+    ///    replicated, which is the thing worth bounding. An earlier version encoded a second
+    ///    time purely to measure the pre-stamp form, doubling transient allocation on the publish
+    ///    path to avoid counting a ~40-byte header.
+    ///
+    /// The stamped `Bundle` is therefore a faithful parse of the replicated message, so a
+    /// leader may reuse it for its own apply instead of re-parsing. The invariant that makes
+    /// that sound is `decode(encode(b)).parts == b.parts`, with outer headers preserved except
+    /// for `Content-Type`, which [`bundle::encode`] owns — see its docs, and the codec's
+    /// round-trip tests.
+    pub async fn submit_bundle(&self, mut bundle: Bundle) -> anyhow::Result<AppResponse> {
+        let validators: Vec<&dyn BundleValidator> =
+            self.validators.iter().map(AsRef::as_ref).collect();
+        gate_one(&bundle, &self.limits, &validators)?;
+
+        bundle
+            .headers
+            .set(bundle::ES_INGESTED_AT, ingested_at_millis().to_string());
+        let message = bundle::encode(&bundle);
+
+        if let Some(rejection) = check_encoded_size(message.len(), &self.limits) {
+            return Err(RejectionReport::single(rejection).into());
+        }
+
+        let resp = self.raft.client_write(AppRequest { message }).await?;
         Ok(resp.data)
     }
 
@@ -120,4 +218,18 @@ impl EventSorcererNode {
         self.raft.shutdown().await?;
         Ok(())
     }
+}
+
+/// Milliseconds since the Unix epoch.
+///
+/// A plain integer rather than a formatted timestamp: this value is compared and added to (a
+/// TTL) far more often than it is displayed, and an unambiguous integer avoids committing the
+/// wire format to a date-library dependency before the event store needs one.
+fn ingested_at_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        // A clock before the epoch is a misconfigured host, not a recoverable condition worth
+        // propagating through every publish; 0 keeps the value monotone-ish and obviously wrong.
+        .unwrap_or(0)
 }

@@ -469,3 +469,15 @@ nothing here blocks. What it hands off:
   parent repo's manifest from a `.claude/worktrees/` worktree — an
   empty `[workspace]` in the crate's own manifest is what makes it
   independent.
+
+### 2026-09-12 (carried in from grilling `event-bundle-mechanism`)
+
+- Note: a second consumer of this verification arrived from the bundle
+  grill while it was still open, and is now satisfied. An event's
+  address is `(group, index, part)` — the RAFT entry index plus an
+  ordinal within the bundle, deliberately *not* a per-topic counter,
+  which would have been a hot row read-modify-written on every append
+  and the one genuinely contended row in the design. Row-granular
+  conflict detection passing means that choice costs nothing it was not
+  already prepared to pay, and the per-topic-table fallback the bundle
+  work had leaned away from is retired rather than merely unused.

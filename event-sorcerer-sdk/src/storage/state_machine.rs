@@ -22,10 +22,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+use crate::bundle;
 use crate::storage::turso_db;
 use crate::types::AppResponse;
 use crate::types::Node;
 use crate::types::NodeId;
+use crate::types::Outcome;
+use crate::types::PartOutcome;
 use crate::types::TypeConfig;
 
 const INIT_SQL: &str = "\
@@ -328,10 +331,27 @@ where
 
     for entry in entries {
         let log_id = *entry.get_log_id();
+        let mut outcomes: Vec<PartOutcome> = Vec::new();
 
         match entry.payload {
             EntryPayload::Blank => {}
             EntryPayload::Normal(req) => {
+                // Gate 2 — demuxing the bundle's parts into the global event store, with dedup,
+                // topic and authz verdicts — is not implemented yet: it needs that store's
+                // schema, which `global-per-group-event-store` still has open questions on. Until
+                // then the entry is recorded whole, exactly as replicated, and every part is
+                // reported applied. The bytes are the bundle, so nothing is lost by waiting.
+                let parts = bundle::count_parts(&req.message)
+                    // Counted rather than decoded: materializing the bundle here would copy
+                    // every payload twice for a number a delimiter walk already gives, on every
+                    // member, inside the transaction, and again on every replay.
+                    //
+                    // Unreachable via `submit`, which decodes at Gate 1 before proposing. Falls
+                    // back to a single part rather than failing, because `apply()` must be
+                    // total: an entry that errors here would be re-applied and re-fail on every
+                    // replica forever, the one outcome the two-gate split exists to prevent.
+                    .unwrap_or(1);
+
                 let mut stmt = conn
                     .prepare("INSERT OR REPLACE INTO applied (log_index, payload) VALUES (?, ?)")
                     .map_err(to_io)?;
@@ -340,9 +360,16 @@ where
                     turso_core::Value::from_i64(log_id.index as i64),
                 )
                 .map_err(to_io)?;
-                stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(req.payload))
+                stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(req.message))
                     .map_err(to_io)?;
                 stmt.run_ignore_rows().map_err(to_io)?;
+
+                outcomes = (0..parts)
+                    .map(|part| PartOutcome {
+                        part: part as u32,
+                        outcome: Outcome::Applied,
+                    })
+                    .collect();
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
@@ -354,7 +381,8 @@ where
         // leaves `last_applied_log` pointing past data that was never durably written.
         write_sm_meta(conn, META_LAST_APPLIED_LOG, &log_id)?;
         responses.push(AppResponse {
-            log_index: log_id.index,
+            index: log_id.index,
+            parts: outcomes,
         });
     }
     Ok(responses)

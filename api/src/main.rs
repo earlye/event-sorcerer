@@ -3,6 +3,7 @@ use std::sync::Arc;
 use api::cli::Cli;
 use api::routes;
 use clap::Parser;
+use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 use event_sorcerer_sdk::EventSorcererNode;
 use tracing_subscriber::EnvFilter;
 
@@ -32,7 +33,12 @@ async fn main() -> anyhow::Result<()> {
     ))?;
 
     let node = Arc::new(
-        EventSorcererNode::new(args.instance, self_base_url.clone(), &args.storage_root).await?,
+        EventSorcererNode::new(args.instance, self_base_url.clone(), &args.storage_root)
+            .await?
+            .with_limits(SubmissionLimits {
+                max_encoded_bytes: args.max_bundle_bytes,
+                max_parts: args.max_bundle_parts,
+            }),
     );
 
     if args.bootstrap_leader {
@@ -44,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let app = routes::router(node, routes::DEFAULT_RAFT_PREFIX);
+    let app = routes::router(node, routes::DEFAULT_RAFT_PREFIX, args.max_bundle_bytes);
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
     axum::serve(listener, app).await?;
