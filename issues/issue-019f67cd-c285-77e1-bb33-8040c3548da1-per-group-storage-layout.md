@@ -233,3 +233,29 @@ itself if needed) is follow-on work.
   in the entries above is unaffected and still applies, now against
   one shared table with a uniform
   `DELETE WHERE delete_after < now()`.
+
+### 2026-09-14
+
+- **The eviction chunking/pacing design above needs revisiting, because
+  the trigger moves.** `DELETE WHERE delete_after < now()` run as a
+  self-paced local loop makes the presence of an expired row a function
+  of each member's own clock, and Gate 2's dedup reads exactly those
+  rows — so two members applying the same entry can reach different
+  verdicts. The resolution is that eviction becomes an ordinary event
+  carrying a leader-assigned cutoff, applied at a known log index on
+  every member; see
+  `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+  What that costs this design specifically: the loop no longer runs
+  independently of the applier, so chunking has to be re-expressed
+  against `apply()`'s critical path rather than as a background loop
+  free to pace itself. The nicety duration survives as the cadence at
+  which eviction events are *injected*; whether a chunk remains one
+  transaction or becomes one event per chunk is open there.
+- **Where event bodies physically live is open again.** The per-event
+  copy this issue assumes may be replaced by one physical copy per
+  member, referenced by both the RAFT log and the event store under
+  independent lifetimes so that compaction and TTL stay decoupled — the
+  property this issue's central decision exists to secure. See
+  `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+  Exploratory; it would change the demux's write target, not its
+  semantics.

@@ -174,7 +174,16 @@ logic).
   itself gets **no** dedup logic — RAFT's own safety model requires
   log storage to be an unconditional append target, so uniqueness
   enforcement living only in `apply()`/the topic table (not the log)
-  is required, not just simpler. Validation (topic exists, structural
+  is required, not just simpler. **Consequence not visible when
+  this was decided:** choosing live event rows as the dedup substrate
+  makes eviction's timing a replicated concern. The verdict turns on
+  whether an expired row is still present, so a member evicting on its
+  own clock rather than at a known log index can report `Applied`
+  where another reports `Duplicate`. Eviction is correspondingly
+  promoted to an ordered, log-driven operation — see
+  `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+  The substrate choice itself stands; what it requires is that the
+  substrate change deterministically. Validation (topic exists, structural
   well-formedness) happens pre-commit at the API layer, using the
   already-consistent Atomic-tier topic-metadata projection; dedup
   happens post-commit, only in `apply()`. Residual, unverified: does

@@ -103,6 +103,32 @@ ingestions see the new setting. TTL eviction becomes a single uniform
 query (`DELETE WHERE delete_after < now()`) against one table, with no
 per-topic lookup needed at eviction time at all.
 
+**`now()` is the wrong clock, and the `delete_after` column is not what
+is wrong with it.** The column is replicated correctly: `delete_after`
+is computed from a leader-assigned `ingestion_time` carried inside the
+entry, so every member stores the same value. What is not replicated is
+the *moment the row disappears*. A member running the eviction query
+against its own wall clock deletes at a time unrelated to any log
+index, so at the same index one member still holds an expired row and
+another does not. That is invisible until something reads those rows to
+make a replicated decision — and Gate 2's dedup does exactly that, by
+design (see the idempotency entry in `events-api:162-177`, which chose
+live event rows as the dedup substrate so that dedup memory would track
+the topic's own retention rather than RAFT's compaction cadence). The
+cutoff must therefore come from the log rather than from `now()`; see
+`issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+The query itself is unchanged apart from its bound.
+
+**Where event bodies physically live is open.** This design assumes the
+body is copied into the event row. An alternative keeps one physical
+copy per member, referenced by both the RAFT log and this store under
+independent lifetimes, so eviction and compaction each release their
+own reference and neither constrains the other; it also changes how a
+part is read and how its bytes are destroyed. Exploratory, in
+`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+Nothing about `delete_after`, the governing TTL ceiling, or `link_edges`
+depends on the outcome.
+
 **`delete-after` is what obsoletes the trigger design entirely, not
 just an alternative to it.** The original trigger existed because this
 table needed to *react* to other tables' deletions (per-topic tables

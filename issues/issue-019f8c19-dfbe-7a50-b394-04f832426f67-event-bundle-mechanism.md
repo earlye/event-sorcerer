@@ -1,10 +1,18 @@
 # Event/bundle mechanism (real Event type + atomic bundles)
 
-**Status (2026-09-11):** design settled through a long grill.
-**Increment one is implemented** (see Next steps); increments two and
-three remain. Increment two was unblocked on 2026-09-11 when
-`global-per-group-event-store` resolved topic auto-creation and the
-governing TTL. The wire and storage model below
+**Status (2026-09-14):** design settled for the wire format and the
+validation gates. **Increment one is implemented** (see Next steps);
+increments two and three remain. **Increment two is blocked** on
+`issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`:
+Gate 2's dedup reads the event store, and while eviction of expired
+events runs as a local wall-clock sweep rather than at a known log
+index, two members can disagree about whether an expired row is still
+present and so reach different verdicts on the same bundle. The dedup
+path cannot be written until that is settled. Where event bodies
+physically live is also open again — see
+`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
+which would change the demux's write target without changing its
+semantics. The wire and storage model below
 supersedes several things `vision.md` still states — in particular the
 `atomic`/`lenient` demux policy (replaced by one `es-atomic` header
 defaulting to atomic), "a bundle is itself an event" (a bundle has an
@@ -192,6 +200,29 @@ grounds — the RAFT log *is* the durable ordered landing zone for the
 raw entry. And sourcing bodies from it past `apply()` would re-couple
 RAFT compaction to TTL, the precise coupling that issue's central
 decision exists to break.
+
+**The retention objection has an answer, so that rejection is no longer
+final** — see
+`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+What made the pointer design fail was that evicting an event deleted
+only the pointer and left the body readable. Two shapes remove that.
+Where each part is its own file, eviction is a real `unlink` and the
+bytes are gone with the row. Where parts share a file, the part is
+encrypted under its own key held in the event row, so deleting the row
+destroys the key and the bytes become unreadable without any mutation —
+which also keeps the stored bundle immutable, the property that lets a
+**Checkpoint** over a file set be taken by hardlinking rather than by
+copying under a lock. The key must be assigned by the leader and
+carried in the entry, the way `es-ingested-at` is: a key that can be
+re-derived is not destroyed by deleting the row.
+
+The second objection above — that a bundles table re-proposes a
+pre-routing table and re-couples compaction to TTL — has a separate
+answer, and it is the load-bearing one. The coupling only arises if the
+log and the store are the same bytes with one lifetime. Given one
+physical copy per member referenced by two names, TTL unlinks the
+store's name and compaction unlinks the log's, the blocks are freed when
+the last name goes, and neither cadence constrains the other.
 
 **This pushes the global event store over the per-topic-table split.**
 `per-group-storage-layout` and `global-per-group-event-store` are
@@ -524,7 +555,7 @@ implicit:
   clock reading**, and Gate 1 rejects a caller-supplied one rather than
   overwriting it silently.
 
-### Increment two — unblocked 2026-09-11, not yet built
+### Increment two — blocked on eviction determinism, not yet built
 
 4. **Gate 2 in `apply()`**: ordered demux of parts into the event store
    in one transaction, own-position `(index, part)` fill, dedup as
@@ -541,6 +572,36 @@ implicit:
    created), and the group-level **governing TTL is a ceiling**,
    `effective = min(requested, governing)` with `NULL` counting as
    infinity, settable to unlimited.
+
+   It is blocked instead on
+   `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+   Dedup is `ON CONFLICT DO NOTHING` against live event rows, so the
+   verdict depends on whether an expired row is still present, and
+   while eviction runs as a self-paced local sweep that is a function
+   of each member's own clock rather than of the log. Two members
+   applying the same entry then reach different verdicts and diverge.
+   Nothing else in increment two moves if that issue's resolution is
+   adopted; only the trigger for the delete changes.
+
+5. **Remove the `applied` table.** `state_machine.db` currently holds
+   `applied (log_index, payload)`, storing each bundle whole
+   (`event-sorcerer-sdk/src/storage/state_machine.rs:35`). It belongs
+   to no design: it is a second copy of bytes the RAFT log already
+   holds, added as scaffolding while `apply()` had no event schema to
+   demux into. Once parts land in the event store it has no reader.
+
+   Its removal has one consequence worth stating, because it is not
+   local to the table. openraft's `build_snapshot` dumps `applied`
+   (`storage/state_machine.rs:153-190`), so a **Checkpoint** currently
+   carries a set of raw bundles. A member installing one would receive
+   bundles and no demuxed rows, and would have to re-run `apply()` over
+   all of them at install time — which is the work a checkpoint exists
+   to avoid. The checkpoint must therefore carry the event store, which
+   is the state machine's actual state.
+
+   `api/tests/cluster.rs` observes convergence through `read_applied()`
+   (`api/tests/cluster.rs:324`) and will need to observe the event
+   store instead.
 
 ### Increment three — out of scope here
 
@@ -695,3 +756,180 @@ Deferred, tracked separately:
   validation entry point callable at Gate 1, or an unauthorized
   publisher pays a full quorum commit before being rejected, making the
   cheapest rejection in the system the most expensive.
+
+### 2026-09-14
+
+- Q: Increment two gives the state machine real state — does the event
+  store share a database with the RAFT log, and must `last_applied` be
+  written inside the demux transaction? — A: **already settled by the
+  merged code**, both ways. The state machine opens its own
+  `state_machine.db`, separate from `raft_log.db`
+  (`storage/state_machine.rs:64`, `storage/log.rs:52`), so the event
+  store joins the state machine's database, not the log's. And
+  `last_applied_log` is already written inside the same transaction as
+  the entry's payload, last per entry, deliberately — the watermark
+  cannot advance past data that was never durably written. Crash-replay
+  is therefore structural rather than an idempotency argument, and the
+  non-insert effects increment two adds (registry rows, `link_edges`,
+  in-transaction plugin writes) inherit that without each needing its
+  own proof.
+- Q: `apply()` wraps the *whole batch* of entries in one
+  `BEGIN`/`COMMIT` (`storage/state_machine.rs:209-227`). How does an
+  `es-atomic: true` rejection unwind one bundle without discarding its
+  batch-mates? — A: **`SAVEPOINT` per entry inside the existing batch
+  transaction.** Naming, per **Bundle** in `CONTEXT.md`: the savepoint
+  is named from the entry's log index (`entry_{index}`), never a
+  "bundle id" — a bundle has an address, not an identity. The loop is
+  `SAVEPOINT entry_{index}` -> demux the parts -> `RELEASE` on success,
+  or `ROLLBACK TO` + `RELEASE` on an atomic rejection, then on to the
+  next entry. `RELEASE` is required on both paths: `ROLLBACK TO` leaves
+  the savepoint on the stack.
+
+  Rejected: **one transaction per entry.** It would work, but it pays a
+  commit per entry where the batch currently pays one, and it breaks the
+  property above — `last_applied_log` and the data would no longer
+  advance under a single outer commit.
+
+  Worth restating because it is easy to lose: an `es-atomic: true`
+  rejection **does not remove the entry from the RAFT log.** Gate 2 runs
+  after commit; the entry is permanent and every replica applies it
+  forever, deterministically deciding "reject" and writing no rows. Only
+  the state machine's SQL writes unwind. Rolling the *log* back is not a
+  thing that exists.
+
+  **Verified green (2026-09-14), so nothing here is conditional any
+  more.** `turso-conformance/tests/claim_savepoint_rollback_to.rs` —
+  claim 3, eight tests including a control and both transaction
+  modes — passes against turso `4b59a37f`, and was checked not to be
+  vacuous: an unknown savepoint name errors, a double `RELEASE` errors
+  the second time, two-deep nesting under `BEGIN CONCURRENT` unwinds
+  both levels, and `BEGIN` is refused after `ROLLBACK TO`, so
+  `ROLLBACK TO` is not a plain `ROLLBACK` quietly ending the batch
+  transaction. Turso tracks savepoint names in a real stack with
+  SQLite semantics, including `ROLLBACK TO` not releasing — which is
+  what makes the loop's unconditional `RELEASE` on both paths correct.
+  The prior expectation recorded here, that nested savepoints under
+  `BEGIN CONCURRENT` would be the profile of a half-shipped feature,
+  was simply wrong for this revision.
+- Q: Can one bundle span multiple `apply()` batches? — A: no. openraft
+  delivers entries whole (`I: IntoIterator<Item = Entry>`), so an entry
+  is in this call's iterator or the next one's, never split. Stated
+  explicitly because the savepoint scheme depends on it: `SAVEPOINT
+  entry_{index}` and its matching `RELEASE` are always in the same
+  `apply()` call, so the stack never has to survive a transaction
+  boundary. If a bundle could span batches, the approach collapses into
+  one-transaction-per-fragment with manual compensation. The nearest
+  thing that stresses this —
+  `issue-01a093bf-...-large-entry-replication-instability.md` — does
+  not: a very large entry is still one indivisible entry, stressing
+  replication and memory rather than apply granularity.
+- Q: If turso lacks `ROLLBACK TO`, is the fallback "demux, collect pure
+  plugin verdicts up front, then `any(fails) => reject` for
+  `es-atomic: true` and `filter(!fails)` for `false`"? — A: yes, but
+  keep it strictly as the fallback; it is the same up-front-verdicts
+  shape the 2026-09-03 grill already rejected, and the objection still
+  holds. Plugins are specified as invoked **per-part with the whole
+  bundle as context** (what already applied, what has not yet)
+  precisely so they never have to *simulate* intra-bundle effects. The
+  bite is not purity, it is visibility: part 3 publishing into a topic
+  part 1 created, judged against pre-bundle state, is a false reject of
+  a valid bundle — fatal to the submission under `es-atomic: true`.
+  Dedup has the same shape in miniature: two parts sharing an `es-id`
+  both look novel against pre-bundle state, and `ON CONFLICT DO
+  NOTHING` then absorbs the second silently, so the response reports
+  `Applied` where `Duplicate` is true — a diagnostic lie rather than a
+  correctness break, but one that has to be chased.
+
+  A second cost, specific to using it as the savepoint fallback and not
+  named in the earlier grill: **it requires writes to be infallible
+  once the verdicts are in.** Pre-deciding only removes the need to
+  unwind if nothing can fail at write time except something a verdict
+  predicted. A `link_edges` FK violation, a constraint added later, a
+  plugin's in-transaction write failing — any of those leaves rows down
+  mid-bundle with no way back. So the fallback is not merely a worse
+  plugin interface; it makes "no insert ever fails for an unpredicted
+  reason" a schema invariant maintained by discipline forever. With
+  `ROLLBACK TO`, the savepoint costs one verb per entry and needs no
+  such invariant.
+- Q: Verify turso's savepoint support how? — A: a conformance claim
+  test, `turso-conformance/tests/claim_savepoint_rollback_to.rs`,
+  following the `claim_mvcc_granularity` / `claim_on_delete_cascade`
+  precedent and run by `just conformance` outside the ordinary gate
+  (ADR 0003). What is pinned is not that `ROLLBACK TO` parses but that
+  it works *nested inside an open transaction* — the enclosing
+  transaction survives it, `RELEASE` keeps the writes, `ROLLBACK TO`
+  leaves the savepoint on the stack, and the sequential per-entry loop
+  shape behaves — and that it does so under `BEGIN CONCURRENT`
+  specifically, the mode `per-group-storage-layout` depends on and the
+  likeliest place for a half-implementation.
+- Q: `state_machine.db` holds an `applied` table storing each bundle
+  whole. Does it survive the demux? — A: no. It appears in no design
+  document and holds a second copy of bytes the RAFT log already
+  carries; `per-group-storage-layout:46-56` had in fact already
+  rejected a collapsed "applied" table by name, in favour of demux by
+  the same deterministic `apply()` that runs on every member. It exists
+  only as scaffolding from the period when `apply()` had no schema to
+  demux into. The consequence that is not local to the table:
+  openraft's `build_snapshot` dumps it, so removing it forces a
+  **Checkpoint** to carry the event store instead — which is the correct
+  source anyway, since a member installing a checkpoint of raw bundles
+  would have to re-run `apply()` over all of them at install, the work a
+  checkpoint exists to avoid.
+- Q: Must the deletion of an expired event be deterministic across
+  members, or may it stay local maintenance? — A: deterministic, and
+  the reason is Gate 2. Dedup is `ON CONFLICT DO NOTHING` against live
+  event rows (`events-api:162-177` chose that substrate deliberately,
+  so that dedup memory tracks the topic's own retention rather than
+  RAFT's independent compaction cadence). A self-paced local sweep
+  therefore decides a replicated verdict: at the same log index one
+  member still holds an expired row and reports `Duplicate` while
+  another has swept it and reports `Applied`. Resolution: eviction
+  becomes an ordinary event carrying a leader-assigned cutoff, applied
+  at a known log index on every member. Tracked in
+  `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+
+  Rejected: **filtering reads on `delete_after` and letting physical
+  deletion lag.** It appears to make presence irrelevant, but the
+  predicate is `delete_after > now()`, and a wall-clock read inside
+  `apply()` is precisely what the `ingestion_time` rule forbids
+  (`global-per-group-event-store:414-420`). It relocates the
+  nondeterminism rather than removing it.
+- Q: Does per-part deletion rescue the rejected pointer design, where
+  event rows locate bodies rather than holding them? — A: yes, on the
+  point that defeated it. The objection was that evicting a row deleted
+  a pointer and left the body readable; a part stored as its own file
+  is removed by `unlink`, and a part sharing a file is encrypted under
+  a key held in the event row and destroyed with it. Both leave the
+  compliance mechanisms that motivated the objection —
+  `events-evict-immediately`, per-event `delete_after`,
+  `topic.changed { recalculateExisting }` — intact.
+- Q: If the log and the event store reference the same bytes, does TTL
+  deletion corrupt the log entry? — A: it would, and this is the real
+  constraint on one-copy-per-member. Deleting a part from a shared
+  representation changes what entry N contains, so a lagging member or
+  one replaying from the log applies a different bundle than the leader
+  did. Answering it by deleting only below the compaction point
+  re-couples TTL to compaction, the coupling `per-group-storage-layout`
+  exists to break. Resolution: two names for one physical copy, with
+  independent lifetimes — eviction unlinks the store's name, compaction
+  unlinks the log's, the bytes are freed when the last name goes. The
+  filesystem's own link count then serves as the refcount, so no
+  refcount column is needed.
+- Q: One file per bundle, or a directory of per-part files? — A: both,
+  as a physical choice rather than a wire-level one. A directory makes
+  the file name carry `(index, part)`, so no offset is stored anywhere
+  and eviction reclaims space immediately; it costs an inode and a
+  block per part, which falls hardest on exactly the case
+  `es-atomic: false` exists for — a large batch of small events. A
+  single file storing the bundle verbatim plus an offset index costs
+  one inode and keeps byte-exactness literal rather than reconstructed,
+  at the price of reclaiming space only when the whole bundle dies.
+
+  The invariant that lets both coexist: **no replicated state may
+  depend on which shape a member used.** The offset index therefore
+  lives inside the file, never in an `events` column. Held to, storage
+  shape is as local as page layout and members may legitimately differ;
+  broken, it puts a member-local column beside deterministic ones,
+  which is the same defect as an unsynchronised eviction sweep.
+  Explored in
+  `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.

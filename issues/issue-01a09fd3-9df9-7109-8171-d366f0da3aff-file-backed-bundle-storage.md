@@ -1,0 +1,230 @@
+# File-backed bundle storage — one copy per member
+
+**Status:** exploratory. A direction, not a settled decision. It
+reaches below the event store and the RAFT log both, so it is recorded
+in full before anything is built against either.
+
+## Context
+
+**A member stores a bundle's bytes more than once.** The RAFT log
+holds the whole encoded bundle as the entry payload —
+`CREATE TABLE IF NOT EXISTS log (log_index INTEGER PRIMARY KEY,
+entry_json BLOB NOT NULL)` (`event-sorcerer-sdk/src/storage/log.rs:36`),
+carrying `AppRequest { message: Vec<u8> }`. The settled demux design
+then copies each part's body again into event rows:
+"`apply()` splits the multipart message into parts and inserts them
+into the global per-group event store ... Nothing retains the raw
+multipart message past that point"
+(`issue-019f8c19-...-event-bundle-mechanism.md:171-176`). That is two
+copies with different lifetimes — the log's bounded by compaction, the
+store's by per-event `delete_after`.
+
+A third exists in code with no design behind it:
+`CREATE TABLE IF NOT EXISTS applied (log_index INTEGER PRIMARY KEY,
+payload BLOB NOT NULL)`
+(`event-sorcerer-sdk/src/storage/state_machine.rs:35`), which records
+each entry whole as a placeholder until Gate 2 demuxes for real. It
+appears in no design document and does not survive increment two.
+
+The two remaining copies are the ones this issue is about.
+
+## The proposal
+
+Bundle bytes are written to the filesystem once, on receipt. RAFT
+acceptance is an atomic rename from a proposed location into an
+accepted one. Both the log and the event store reference that one
+physical copy rather than embedding it. A member holds the bundle
+once.
+
+The network still carries the bytes once per follower. That is
+replication, not duplication, and nothing here changes it.
+
+## The lifetime problem, and hardlinks
+
+**One physical copy shared by the log and the store is not naively
+safe.** The log's copy and the store's copy have deliberately
+independent lifetimes: entries are discarded wholesale by compaction
+on RAFT's cadence, event rows individually by TTL. If both names refer
+to literally the same bytes and TTL deletion removes a part, then what
+log entry N *contains* has changed. A follower catching up, or a
+member replaying from the log, receives a bundle the leader never
+applied, and applies it differently.
+
+Constraining TTL deletion to parts whose entry is already below the
+compaction point restores safety and destroys the point: it re-couples
+TTL to compaction, the coupling
+`issue-019f67cd-...-per-group-storage-layout.md:55-65` exists to break
+("each topic's own copy is purged independently by that topic's own
+TTL. No shared cadence, no conflict") and which
+`issue-019f8c19-...:196-202` names as the reason a bundles-table
+pointer design would fail.
+
+**Hardlinks resolve it exactly.** Two directory entries, one inode.
+The log's name and the store's name are independent references to the
+same bytes; TTL unlinks the store's, compaction unlinks the log's, and
+the blocks are freed when the last name goes. Each lifetime proceeds
+on its own cadence with no coordination and no risk of either
+observing the other's deletion. `st_nlink` is the reference count, so
+no refcount column is needed and no code maintains one.
+
+## Two storage shapes
+
+**Exploded — a directory per bundle.** `part-N.bin` per part, plus
+`headers.bin` for the outer envelope's headers and boundary. Deleting
+a part is a real `unlink` with immediate space reclaim. The file's
+name *is* its position within the bundle, so `(index, part)` — already
+the event's address — locates the bytes and **no offset is stored
+anywhere**. Reading one event is reading one small file.
+
+**Compact — the bundle's original bytes verbatim, plus an offset
+index.** One inode regardless of part count. Byte-exactness is literal
+rather than reconstructed: the file *is* what the client sent, so a
+lagging follower's re-send is a `sendfile` and signature verification
+over the whole document remains possible indefinitely — which is the
+property `issue-019f8c19-...:329-345` cites when choosing raw bytes
+for the entry payload in the first place. Per-part space is not
+reclaimable by deletion, only by crypto-shredding, so a part's bytes
+persist until the whole bundle dies.
+
+`es-compact` selects between them as a caller hint over a server-side
+size-or-count threshold.
+
+## The invariant that makes two shapes safe
+
+**No replicated state may depend on which shape a member used.**
+
+The offset index therefore lives *inside* the compact file, never in
+an `events` column. With that held, storage shape is purely physical:
+members may legitimately differ on it the way they differ on page
+layout, reads return identical bytes either way, and the choice can be
+a local policy decision rather than a group-wide agreement carried in
+the log.
+
+Violate it and a column whose value differs per member sits in a table
+whose other columns must not — which is the same class of defect as
+`issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
+records for TTL eviction, arriving by a different route. It is worth
+treating as a standing rule for this table rather than a property of
+this design.
+
+## What this changes about the rejected pointer design
+
+`issue-019f8c19-...:178-196` rejected event rows as
+`(bundle-id, offset)` pointers into a retained raw message. The
+objection was retention, not structure: "an event row would then be an
+*index entry*, so evicting it deletes a pointer and leaves the body
+live inside the bundle blob until every part of that bundle expires,"
+defeating per-event `delete_after`, `topic.changed
+{ recalculateExisting }` and `events-evict-immediately`. The
+cross-topic argument backstopped it — one never-TTL part pins every
+short-TTL part's body in the same blob.
+
+Both shapes above answer that objection directly. In the exploded
+shape, evicting an event `unlink`s the part's own file: the body is
+gone, not merely dereferenced. In the compact shape, each part is
+encrypted under its own key held in the event row, so deleting the row
+destroys the key and the bytes become unreadable without being
+touched.
+
+Crypto-shredding has two constraints worth stating where they will be
+found. **The keys must be leader-generated and carried in the entry**,
+the way `es-ingested-at` already is — a key that can be re-derived is
+not destroyed by deleting the row, and a key generated independently
+per member diverges. And it leaves the same plaintext window in the
+RAFT log that the current design already accepts, bounded by
+compaction rather than by TTL.
+
+## Why immutability is load-bearing
+
+Mutation is what would make a file-set snapshot hard: a torn read
+while the live set is being captured, a scrub racing a ship in
+progress. Write-once-then-immutable files make the snapshot
+straightforward — hardlink the live set into a snapshot directory
+(cheap, and consistent because nothing rewrites a file in place), dump
+the metadata database, stream both; install by writing to a temporary
+directory and renaming.
+
+This is the ordinary way distributed stores ship RAFT snapshots. TiKV
+and CockroachDB send SST file sets between peers and ingest them
+atomically; etcd's snapshot is a file. The pattern is well-trodden
+rather than novel, and treating turso as the only available storage
+medium is a stronger constraint than the design actually has.
+
+The corollary is that in-place byte scrubbing is *not* wanted even
+where the filesystem would permit it. Reclaiming space inside a
+compact file is a rewrite-and-rename into a new generation, leaving
+the previous one until nothing references it — which is standard LSM
+compaction and composes with
+`issue-019f80ae-...-generational-archival.md` rather than competing
+with it.
+
+## Costs
+
+- **Small-file amplification lands precisely on the case bundles
+  exist to serve.** A thousand hundred-byte events batched for
+  round-trip reduction — the throughput case `es-atomic: false`
+  exists for — becomes a thousand inodes, a thousand block
+  allocations, and a thousand creates and fsyncs on the apply path.
+  `es-compact` is the mitigation, and the threshold between shapes
+  wants a benchmark rather than a guess; it is the one number here
+  that cannot be reasoned to.
+- **A file write is outside SQL**, which
+  `issue-019f8c19-...:490-491` forbids for anything participating in
+  a bundle's atomicity: "A plugin's effects must live entirely inside
+  the transaction. Anything outside SQL survives a rollback and breaks
+  all-or-nothing." The write must therefore precede the transaction
+  and be named by log index so it is idempotent, leaving a
+  deterministically-collectable orphan when an entry rolls back. That
+  is an explicit carve-out from a stated invariant, not an oversight
+  to be discovered later.
+- **Crash consistency spans two media.** The metadata database and the
+  file set must agree after an unclean shutdown. A missing file cannot
+  be rebuilt from the log once compaction has passed it — and
+  compaction passing it while its events are still live is exactly
+  what the decoupling makes normal — so bundle files need durability
+  equal to the database's, which means fsync on the write path.
+
+## Open questions
+
+- **Does `proposed/` to `accepted/` survive log truncation cleanly?**
+  A new leader can truncate uncommitted entries; the proposed files
+  behind them need collecting, and the collection must not race a
+  concurrent propose reusing an index.
+- **Can the metadata database and the file set be captured
+  consistently without quiescing `apply()`?** Hardlinking is cheap but
+  not instantaneous, and the database dump is a separate operation.
+  What ordering makes the pair consistent is unresolved.
+- **What is the size-or-count threshold between shapes**, and is one
+  threshold right for both dimensions?
+- **Does the exploded shape need `headers.bin` to reproduce the
+  original message byte-exactly**, or is per-part byte-exactness
+  sufficient? The answer depends on whether signatures are ever taken
+  over the whole document or only over parts, which is not yet
+  decided anywhere.
+
+## Relevant files
+
+- `event-sorcerer-sdk/src/storage/log.rs` — the log's current
+  entry storage (`:36`).
+- `event-sorcerer-sdk/src/storage/state_machine.rs` — the placeholder
+  `applied` table (`:35`) that increment two removes.
+- `issues/issue-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
+  — bodies-in-rows (`:171-176`), the rejected pointer design and its
+  retention objection (`:178-202`), raw bytes as the entry payload
+  (`:329-345`), and the effects-inside-the-transaction rule
+  (`:490-491`).
+- `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+  — independent purge cadences (`:55-65`), the rejected
+  `sorcery_events` pre-routing table, and the eviction loop this
+  interacts with.
+- `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
+  — per-event `delete_after` and the shared event store the pointers
+  would index.
+- `issues/issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
+  — the same class of defect (replicated state depending on
+  node-local timing) arriving by a different route.
+- `issues/issue-01a08ebe-eea3-7d74-9f1a-31a16f9d4ca6-zero-copy-event-payload-path.md`
+  — the copy costs this shape would remove on the demux path.
+- `issues/issue-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
+  — generational rewrite, which the compact shape's space reclaim
+  would reuse.

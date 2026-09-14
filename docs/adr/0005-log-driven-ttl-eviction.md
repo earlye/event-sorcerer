@@ -1,0 +1,120 @@
+# TTL eviction is triggered by an event in the log, not by a local sweep
+
+An event's retention is replicated state, and
+`issue-019f6bef-...-global-per-group-event-store.md:414-420` already
+ensures its *value* is: `delete_after = ingestion_time + ttl`, with
+`ingestion_time` "leader-assigned pre-commit and carried inside the
+log entry, never `now()` read in `apply()` — or members compute
+different `delete_after` values and diverge." The *moment of deletion*
+was left to a local mechanism: a chunked, self-paced background sweep
+running `DELETE WHERE delete_after < now()`
+(`issue-019f67cd-...-per-group-storage-layout.md:185-209`, `:235`),
+named in `docs/adr/0004-...:45-47` as a writer distinct from `apply()`
+and, per `:55-56`, able to "run genuinely concurrently with it".
+
+That is sound only while nothing inside `apply()` reads what the sweep
+deletes. Gate 2 dedup does. Duplicate detection is `ON CONFLICT (id)
+DO NOTHING` against the live event rows, with the dedup window
+deliberately tracking the event's retention rather than the log's
+(`issue-019f6760-...-events-api.md:162-165`), and nothing outlives an
+event row for dedup purposes. So a bundle carrying an `es-id` whose
+earlier copy has expired but not been swept everywhere applies as a
+duplicate on a member that has not yet swept and as a fresh insert on
+one that has: divergent state and divergent `AppResponse` from
+identical input at an identical log index.
+
+Routine TTL eviction is therefore triggered by an ordinary event
+carrying a leader-stamped cutoff timestamp. Every member executes
+`DELETE WHERE delete_after < {carried cutoff}` when it applies that
+entry, at that log index, regardless of its own clock. This deletes
+from the event store only; RAFT log entries continue to be discarded
+wholesale by compaction on RAFT's own cadence, and the decoupling of
+compaction from TTL is unaffected.
+
+The mechanism is not new to the project.
+`issue-01a08744-...-plugin-lifecycle.md:118-124` states it generally
+for checkpointing — "an ordinary event whose `apply()` handler fires
+the local trigger. Because apply is ordered, every member fires it at
+exactly the same *state* ... whatever the wall-clock time or however
+far behind the member was" — and `:126-130` notes it is "not a
+one-off pattern" and is "worth naming as a convention rather than
+inventing twice."
+`issue-019f80ab-...-events-evict-immediately.md:30-37` already
+proposes the event itself, `events.gc_requested`, but frames it as a
+way to bypass throttling rather than as the mechanism. Carrying a
+cutoff and making it authoritative is the change.
+
+## Considered Options
+
+- **Keep the local wall-clock sweep** — rejected. It is cheaper, needs
+  no log traffic, and keeps eviction off the applier, but it makes
+  event-store contents a function of each member's timer phase rather
+  than of the log prefix. Any apply-time decision reading those rows
+  is then nondeterministic, and dedup is such a decision by design.
+  The failure is silent: members diverge without erroring, and the
+  divergence surfaces later as inconsistent read results rather than
+  as a detected fault.
+- **Filter reads on `delete_after` and let physical deletion lag** —
+  rejected. Making an expired-but-present row invisible would render
+  physical divergence harmless, but the predicate is
+  `delete_after > now()`, and evaluating it inside `apply()` is a
+  wall-clock read inside `apply()` — precisely what the
+  `ingestion_time` fix forbids, for precisely the same reason. It
+  relocates the nondeterminism from the sweep into the predicate.
+  Comparing against the entry's own leader-stamped `es-ingested-at`
+  instead is deterministic, but is sound only if physical retention is
+  guaranteed to exceed logical retention for every entry still to be
+  applied — a constraint on the sweep, so the sweep must still be
+  governed and this becomes the chosen option with extra steps.
+- **Give dedup a substrate the sweep does not touch** (an id
+  tombstone table, or retaining whole entries) — rejected. It fixes
+  dedup specifically while leaving the general property broken, so
+  every future apply-time read of the event store has to rediscover
+  the hazard and argue its own exemption. It also reintroduces
+  retention of identifiers past the point where the events they name
+  were deleted, which the per-event `delete_after` design exists to
+  avoid.
+- **Trigger eviction from an ordinary event carrying a cutoff** —
+  chosen. It restores the event store to being a deterministic
+  function of the log prefix, which is what every apply-time read
+  depends on, and it reuses a convention the project has already named
+  twice.
+
+## Consequences
+
+- **Eviction promptness is coupled to leader liveness.** With no
+  leader there are no eviction events, so data outlives its TTL for
+  the duration of an election or outage. Given that the motivating
+  scenario for prompt eviction is secrets discovered in a topic
+  (`issue-019f80ab-...-events-evict-immediately.md`), this is
+  compliance-relevant rather than merely operational. A bounded window
+  is defensible; it is recorded here so it is a known property rather
+  than a discovered one.
+- **Eviction competes with publishing for the applier.**
+  `issue-019f67cd-...:185-209` designed chunking and a **nicety
+  duration** on the assumption that eviction was a background,
+  latency-insensitive second writer that at worst contended for the
+  table — an assumption `docs/adr/0004-...:44-58` then relied on. Under
+  this decision eviction occupies the single serial applier instead.
+  That design needs revisiting on its own terms: the chunk bound is
+  still wanted, but pacing between chunks now means pacing the log,
+  not pacing a background loop.
+- **Each sweep costs a log entry**, with the quorum round-trip and log
+  space that implies, for work that was previously local and free.
+- **Row-granular MVCC conflict detection loses its remaining
+  purpose here.** `docs/adr/0004-...:50-57` keeps it as a performance
+  property because it lets eviction run without pausing appends. With
+  eviction inside `apply()` there is nothing to run concurrently with;
+  the claim remains pinned in `turso-conformance`, but the event store
+  is no longer the reason.
+- **`generational-archival` is left inconsistent with this and should
+  be reconciled.** `issue-019f80ae-...:29-37` triggers archival on a
+  configurable grace period — a second non-log-anchored wall-clock
+  mechanism that moves rows out of the active store. Whether it needs
+  the same promotion depends on whether archived rows stay readable to
+  `apply()`, which that issue does not yet say.
+- **A member that has not applied the eviction entry still holds the
+  rows**, which is correct and worth stating plainly: eviction is now
+  a point in the log, so "has this been evicted?" is answered by a log
+  position rather than by a wall clock, and a lagging member is behind
+  rather than wrong.

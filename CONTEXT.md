@@ -127,6 +127,22 @@ any `-id` spelling for `index` — it is an ordinal, per-copy, and
 changes on replication, which is precisely what Event identity is not,
 and conflating the two was a real bug in earlier drafts
 
+**Eviction**:
+The removal of an event whose retention has expired. Windowed retention
+is a core guarantee rather than a policy — every event has a defined end
+of life — so eviction is ordinary operation, not cleanup. It is an
+*ordered, replicated* operation: every member evicts the same events at
+the same point in the group's history, so that two members asked the
+same question about the store's contents always answer alike.
+_Avoid_: treating eviction as local housekeeping each member performs on
+its own clock — the store's contents are read when deciding whether an
+event has already been seen, so a member-local deletion schedule turns a
+replicated decision into a per-member one; conflating with **Checkpoint**
+(above): a checkpoint discards *log entries* whose effects are already
+applied, on consensus's own cadence, while eviction discards *events*
+whose retention has run out, on the group's. Neither is allowed to force
+the other's hand.
+
 **Ack / Nack**:
 The two outcomes a subscriber reports for a delivered event — ack
 means "handled," nack means "not handled, redeliver it." Either
