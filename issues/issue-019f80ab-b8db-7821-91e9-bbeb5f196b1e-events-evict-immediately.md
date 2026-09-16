@@ -14,6 +14,8 @@ transitively caused by it (walking the `link_edges` reverse-links
 mechanism), for when the leak is scoped to one causal chain, not an
 entire topic's contents.
 
+<a name="atomic-tier-argument"></a>
+
 **Recommended implementation: an embedded-atomic handler (Atomic tier),
 not an external worker.** The causal-chain walk is purely a function of
 already-deterministic, already-replicated state (`link_edges` + the
@@ -27,14 +29,41 @@ lagging mid-walk and leaving a partial purge). A good addition to the
 Atomic tier's worked-example list in `vision.md`, alongside
 topic-metadata.
 
-**Related, separate concept also worth tracking here:
+<a name="gc-requested"></a>
+
+~~**Related, separate concept also worth tracking here:
 `es-event-kind: events.gc_requested`** (or similar) — an explicit,
 on-demand "run the eviction loop now, bypassing the normal
 nicety-duration throttling" trigger, for the topic-scoped case
 (`recalculateExisting` sets `delete_after`, but the actual deletion
 still waits for the next self-paced eviction pass otherwise). Open,
 not resolved: whether `gc_requested` is always topic-scoped or can also
-request a group-wide pass across all topics.
+request a group-wide pass across all topics.~~
+
+**Retired — `gc_requested` no longer exists as a concept.**
+`docs/adr/0005-log-driven-ttl-eviction.md` and
+`issue-01a09fd3-...-ttl-eviction-determinism.md` make routine eviction
+*itself* a log-anchored event (`events.ttl_chunk { cutoff, max_events }`,
+plus `projection-entry.ttl_chunk` for the second TTL'd table) driven by
+a `ttl-manager` client loop. Two consequences: the nicety-duration
+throttle this was designed to bypass is **retired** — the single serial
+applier is a FIFO, so publishes interleave between chunks on their own
+— and "run gc now" is therefore just a local wake of ttl-manager, an
+RPC or channel poke, not a log entry at all. The name was wrong for the
+replacement in any case: "requested" carries exactly the advisory
+framing ADR 0005 replaced with a carried, authoritative cutoff. The
+open topic-scoped-vs-group-wide question dissolves with it — one chunk
+sweeps a whole shared table against a group-wide cutoff, since
+`docs/adr/0004-...` retired per-topic tables.
+
+**The surgical half of this issue is unaffected.**
+`events.evict_immediately` deletes directly rather than setting
+`delete_after`, which is precisely why the Atomic-tier argument above
+("no ambient nondeterminism (no wall-clock dependency if deleting
+directly...)") held all along. It was the *contrapositive* — that
+`delete_after`-driven routine eviction does carry a wall-clock
+dependency — that went undrawn here and became
+`issue-01a09fd3-...-ttl-eviction-determinism.md`.
 
 **Also surfaced: verified via turso's `COMPAT.md`** that plain in-place
 `VACUUM` is experimental (`VACUUM INTO`, writing a compacted copy to a

@@ -39,7 +39,7 @@ exactly the same *state* ... whatever the wall-clock time or however
 far behind the member was" — and `:126-130` notes it is "not a
 one-off pattern" and is "worth naming as a convention rather than
 inventing twice."
-`issue-019f80ab-...-events-evict-immediately.md:30-37` already
+`issue-019f80ab-...-events-evict-immediately.md#gc-requested` already
 proposes the event itself, `events.gc_requested`, but frames it as a
 way to bypass throttling rather than as the mechanism. Carrying a
 cutoff and making it authoritative is the change.
@@ -108,7 +108,7 @@ cutoff and making it authoritative is the change.
   the claim remains pinned in `turso-conformance`, but the event store
   is no longer the reason.
 - **`generational-archival` is left inconsistent with this and should
-  be reconciled.** `issue-019f80ae-...:29-37` triggers archival on a
+  be reconciled.** `issue-019f80ae-...#grace-period` triggers archival on a
   configurable grace period — a second non-log-anchored wall-clock
   mechanism that moves rows out of the active store. Whether it needs
   the same promotion depends on whether archived rows stay readable to
@@ -118,3 +118,65 @@ cutoff and making it authoritative is the change.
   a point in the log, so "has this been evicted?" is answered by a log
   position rather than by a wall clock, and a lagging member is behind
   rather than wrong.
+
+## Follow-ups
+
+Recorded after this decision, from the grill and verification in
+`issues/issue-01a09fd3-...-ttl-eviction-determinism.md` (2026-09-14/15).
+The decision above is unchanged; these discharge consequences it left
+open and correct one expectation it carried.
+
+- **The chunk's query shape is fixed, and it is not the obvious one.**
+  `DELETE ... ORDER BY ... LIMIT` does not work in turso, and there is
+  no `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` to turn it on as in stock
+  SQLite. It is however **one guard away from working, not absent**:
+  the grammar parses `order_by` and `limit` into `Stmt::Delete`
+  (`sqlite/parser/src/parser.rs:4639-4659`), and the refusal is an
+  unconditional check in the translator
+  (`core/translate/mod.rs:287-289`) that reads as a `ParseError` only
+  because `bail_parse_error!` is the macro it uses. An NQAF ask is
+  therefore available and would be cheap — ADR 0003 `:53-55` makes the
+  failing conformance test itself "the strongest form" of one — but it
+  is **deferred, not filed** (2026-09-16): nothing here depends on it
+  landing, and upstream is expected to reach it unprompted. The
+  reproducer stays in `claim_4b` if that changes. The chunk is `DELETE FROM {target} WHERE id IN (SELECT id ...
+  ORDER BY delete_after, id LIMIT n)`. The `ORDER BY` is load-bearing
+  rather than cosmetic: members may legitimately differ in physical
+  storage shape, so an unordered `LIMIT n` is not a group-wide
+  constant. Pinned by
+  `turso-conformance/tests/claim_bounded_eviction_chunk.rs`.
+- **"Pacing between chunks now means pacing the log" is withdrawn.**
+  The nicety duration is retired outright rather than ported. It
+  existed because eviction was a concurrent second writer with no
+  shared queue to arbitrate; the single serial applier is a FIFO that
+  interleaves publishes between chunks on its own, and a driver loop
+  closed on the `AppResponse` keeps at most one eviction entry in
+  flight. Its replacement, chunk size, trades per-chunk stall against
+  log traffic — a different question from the throughput-share one the
+  nicety duration answered.
+- **`{type}_projections` needs the same treatment.** Projection TTL is
+  a second, independent TTL (`vision.md#two-ttls`), and the demux
+  path's conditional-ordering guard (`vision.md#conditional-ordering-guard`) reads rows it
+  expires. Hence two event kinds, `events.ttl_chunk` and
+  `projection-entry.ttl_chunk`. This also rules out refresh-on-read
+  for projection TTL, recorded in `vision.md`'s open `6924`.
+- **`generational-archival` is reconciled**, discharging the
+  consequence above that left it inconsistent. It needs no promotion
+  once re-scoped to move **bytes, not rows**: keeping the row leaves
+  dedup untouched, and physical placement is member-local. Guarded by
+  a standing rule — `apply()` may read bodies only from the entry it
+  is applying — since a cold-storage fetch inside the state machine
+  risks an `apply()` that errors, the one genuine poison pill.
+- **A chunk is convergent, not idempotent.** Run twice it removes up to 2n
+  rows at a time, not n. Duplicates are harmless because every chunk
+  removes only
+  rows whose `delete_after` is already below the carried cutoff, so an
+  extra chunk advances the sweep rather than doing wrong work. Nothing
+  relies on a chunk being replayable: `last_applied_log` and the data
+  it describes advance under a single outer commit, so no entry applies
+  twice.
+- **The vocabulary is now in `CONTEXT.md`** — **log-anchored** for the
+  trigger convention (a name `issue-01a08744-...:126-130` asked for)
+  and **apply-visible state** for the invariant this generalises to:
+  everything `apply()` reads must be a deterministic function of the
+  log prefix.

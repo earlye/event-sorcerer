@@ -2,12 +2,63 @@
 
 ## Context
 
+<a name="the-proposal"></a>
+
 Surfaced while grilling `issue-019f6bef-...-global-per-group-event-store.md`'s
 `delete_after = NULL` (never-evict) design. Proposal: events that are
 never-TTL (`delete_after = NULL`) and already projected get copied
 into a separate archive file, then removed from the current/active
 file, so the archive file can be moved to cold storage independently
 of the hot database file.
+
+**Constrained by `issue-01a09fd3-...-ttl-eviction-determinism.md`'s
+grill (2026-09-14): archival moves bytes, never rows.** "Removed from
+the current/active file" above most naturally reads as deleting rows —
+it was written before `issue-01a09fd3-...-file-backed-bundle-storage.md`
+— and *that* version carries a determinism defect. Gate 2 dedup is
+`ON CONFLICT (id) DO NOTHING` against the live event rows, so a member
+that has archived and one that has not answer it differently for the
+same entry at the same log index: divergent state from identical
+input. Keep the row (`id`, `delete_after = NULL`, metadata) and move
+only the body. Rows are small and these events are never-TTL by
+definition, so retaining them costs little, and
+`file-backed-bundle-storage` already frames archival as a file-level
+operation ("rewrite-and-rename into a new generation... standard LSM
+compaction", composing with this issue).
+
+**The row must not record *which* generation holds the body.** That
+was the obvious way to write the previous paragraph and it is ruled
+out by the same invariant this issue leans on elsewhere:
+`file-backed-bundle-storage`'s "No replicated state may depend on
+which shape a member used. The offset index therefore lives *inside*
+the compact file, never in an `events` column ... Violate it and a
+column whose value differs per member sits in a table whose other
+columns must not." A generation pointer is exactly such a column —
+members archiving on different schedules would hold different pointers
+for the same `id` at the same log index. Resolving a body to its
+generation is member-local bookkeeping, alongside storage shape, and
+stays out of the row.
+
+**With that constraint, the grace period needs no promotion to a
+log-anchored event** — unlike routine TTL eviction, which
+`docs/adr/0005-log-driven-ttl-eviction.md` had to promote. A
+bytes-only archival governs nothing but *physical placement*, which is
+member-local under `file-backed-bundle-storage`'s standing invariant
+("members may legitimately differ on it the way they differ on page
+layout"). The grace period may stay wall-clock, and may even differ
+per member.
+
+**What would break it: `apply()` reading an archived body.** Cold
+storage makes a read slow or failing, a fetch inside `apply()` is
+ambient nondeterminism, and a *failed* fetch is worse than divergence
+— an `apply()` that errors is the one genuine poison pill
+(`issue-019f8c19-...:290-294`). The plugin contract does not currently
+*hand* a plugin anything archivable: `issue-01a08744-...:219-221`
+describes what a plugin is invoked with — "per-part, with the whole
+bundle as context" — and that bundle's bytes are always warm. But it
+describes the input, not a prohibition on reaching further, so the
+rule needs stating rather than inferring: **`apply()` may read bodies
+only from the entry it is applying.**
 
 **Real, deliberately-named tension with `vision.md`'s "Windowed event
 sourcing" section**, which is unusually emphatic: *"there's no 'tiered
@@ -24,6 +75,8 @@ for this to not violate the no-escape-hatch principle. Motivation: for
 high-value topics, operators may want "true event-sourcing" (eternal
 history) specifically, not just windowed — this is opt-in per-topic/
 per-event, not a change to the default.
+
+<a name="grace-period"></a>
 
 **Genuinely hard, unresolved question, not assumed: how does the
 system know an event has "already been projected"?** Projectors are

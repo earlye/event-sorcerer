@@ -113,6 +113,56 @@ fully green and holds no NQAF asks. It stays in place as the
 regression guard for NQAF re-mirrors, which reconstruct fork changes
 lossily and could silently drop a behaviour the product depends on.
 
+## Cross-document citations: anchors, not line numbers
+
+These docs cite each other constantly, and line numbers rot silently —
+editing a file invalidates every reference into it, including
+references in that same change. The
+`issue-01a09fd3-...-ttl-eviction-determinism.md` branch did this to
+itself three times before noticing, and a stale range is worse than no
+citation: it reads as verified and points at the wrong text, sometimes
+at text arguing the opposite.
+
+**Markdown targets get a named anchor.** Place
+`<a name="kebab-case-name"></a>` on its own line, blank line above,
+immediately before the paragraph or block it names:
+
+```md
+<a name="grace-period"></a>
+**Genuinely hard, unresolved question, not assumed: ...**
+```
+
+Cite it as `issue-019f80ae-...#grace-period`. Name the anchor for the
+**claim**, not the location, so renaming one signals a change in
+meaning rather than a change in position. `<a name>` rather than
+`<a id>` is the longer-established form on GitHub; both render as
+nothing.
+
+The rendered hyperlink is the lesser benefit. The primary consumer is
+whoever opens the raw file, and `grep -n 'name="grace-period"'` is the
+operation that survives edits — which a line range is precisely unable
+to do.
+
+**Code targets get a sha, a symbol, or both**, since source cannot
+carry an anchor without littering it. The two forms answer different
+questions and the choice is about intent:
+
+- `state_machine.rs:205-209@a27352f` — **evidentiary**: "this is what I
+  read." Permanent, verifiable with `git show a27352f:path`, and the
+  same thing GitHub's `y` permalink produces. The right default for a
+  claim resting on specific code.
+- `state_machine.rs apply()` — **navigational**: "read the current
+  implementation." Tracks edits, which the sha form deliberately does
+  not.
+
+Carry both where a reader might want either:
+`state_machine.rs apply() :205-209@a27352f`. The failure mode to avoid
+is a reader following an evidentiary citation expecting current code.
+
+**Ordering constraint:** a sha cannot be cited before it exists, so
+**the target commits first and the reference second** — split the work
+across two commits where one change would otherwise contain both.
+
 ## Rust: background task cancellation
 
 Prefer `tokio::task::AbortHandle` over holding a bare `JoinHandle`

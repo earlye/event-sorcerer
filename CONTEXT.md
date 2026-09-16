@@ -216,6 +216,47 @@ and one a lineage view should render distinctly.
 _Avoid_: "parent" (retired with `4b7f` — entries span both causation
 and attribution)
 
+**Log-anchored**:
+Of a trigger or mechanism: its firing point is a **log position**, not a
+wall-clock moment. An ordinary event's `apply()` handler fires the local
+action, so every member fires it at exactly the same *state* — applying
+entry N means the state machine is precisely post-N, whatever the
+member's clock reads or how far behind it is. Routine TTL eviction,
+plugin checkpointing, and `recalculateExisting` are all instances.
+Timestamps may still be *carried* (a TTL cutoff is a timestamp) — what
+makes a mechanism log-anchored is that the timestamp is leader-stamped
+into the entry and read from it, never read from the executing member's
+clock. Preferred wherever a choice exists, for testability as much as
+correctness: wall-clock-anchored behaviour is famously flaky to test,
+whereas a log-anchored mechanism is exercised by appending an entry.
+_Avoid_: "**the** sweep", "background sweep" as the *name of the
+mechanism* — that named the wall-clock-anchored loop ADR 0005 replaced,
+and calling the replacement by it hides the change. "Sweep" survives
+as an ordinary noun for the aggregate operation a series of chunks
+performs ("the sweep advances", "one chunk per sweep"), which has no
+better word and implies nothing about what triggers it.
+_Opposite_: **wall-clock-anchored**
+
+**Apply-visible state**:
+The subset of what a member can reach that `apply()` is permitted to
+read: everything that is a deterministic function of the log prefix.
+The line is **what the log determined**, not where the bytes physically
+live. An event's body and headers arrived through the log, so they are
+apply-visible wherever a member happened to store them — including in a
+file. All projection state is apply-visible regardless of placement
+tier, since a projection write is itself an ordinary event
+(`projection-entry.upserted`) demuxed by `apply()`. What is *not*
+apply-visible is how this member stored things and what else is
+happening to it: paths, mounts, inodes, permissions, size-on-disk,
+mtime, storage shape (exploded vs. compact), the orphan-reaper's
+queue, the wall clock, and member name/id. The operative rule for
+payloads is **read the event, not the file** — an accessor resolving
+from the row and returning body and headers, exposing nothing about the
+container, and gated on the row's existence so an evicted-but-unreaped
+file is unreadable.
+_Avoid_: "local state" (ambiguous — some member-local storage holds
+apply-visible content)
+
 ## Flagged ambiguities
 
 **"Region" was overloaded across two senses; only one survives as

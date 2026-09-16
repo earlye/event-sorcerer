@@ -274,7 +274,9 @@ projection type, registered via the same `topic.created` event with an
 `asProjection: true` field and a `fields: map<string, type>` schema
 declaration, not a parallel `projection-type.created` event kind (see
 Consistency and replication for the bootstrap-time self-registration
-this implies). A projection write is just an ordinary event too:
+this implies). <a name="projection-writes-are-events"></a>
+
+A projection write is just an ordinary event too:
 `es-event-kind: projection-entry.upserted`, reusing `es-topic` for
 which destination and `es-id` for the entity being written, submitted
 the same way any other event is (`POST /events/v1/{group}`, including
@@ -287,7 +289,9 @@ committed entry: append it into `{topic}_events` (subject to TTL), or
 upsert it (replace-by-`es-id`) into `{type}_projections`. Explicit
 deletion follows the same shape: a distinct reserved kind,
 `es-event-kind: projection-entry.deleted`, reusing `es-topic`/`es-id`,
-no body needed. Both the upsert and delete demux paths apply the same
+no body needed. <a name="conditional-ordering-guard"></a>
+
+Both the upsert and delete demux paths apply the same
 conditional-ordering guard (only apply if the incoming write's source
 event outranks whatever's already stored) so a delayed or
 out-of-order write can't clobber a newer one in either direction —
@@ -302,6 +306,8 @@ escape hatch is a new axis or an extreme point on an existing
 Durability tiers axis, is one of several open consequences of this
 unification not yet fully checked through — see the tracked issue for
 this.
+
+<a name="two-ttls"></a>
 
 TTL is not one setting — it governs two independent things:
 
@@ -495,6 +501,8 @@ was the only one); WASM in-consensus when a multi-tenant service needs
 type. Nothing here forces a single system-wide answer — like TTL,
 durability tier, and ordering scope elsewhere in this doc, this is
 another per-projection-type choice.
+
+<a name="placement-tiers"></a>
 
 **Where it runs relative to consensus — three named placement tiers,
 not two.** This matters given how much of this vision leans on RAFT's
@@ -693,6 +701,8 @@ rather than automatic placement. `rafts=` is join-time config, not a
 permanent description of the group — voting membership changes
 dynamically afterward through a runtime admin operation, not a
 restart (`7048`).
+
+<a name="group-bootstrap-metadata-projections"></a>
 
 **Group bootstrap is an atomic event bundle, confirmed while grilling
 `metrics-as-events-convention`.** Once RAFT's own `initialize()` forms
@@ -2471,7 +2481,21 @@ replication automatically tenant-safe").
   gap.
 - 6924 - **Projection TTL semantics.** Absolute expiry vs. sliding/refresh-on-
   read/write changes behavior a lot (e.g., "hot" entities never
-  expiring vs. deterministic cleanup). Not yet decided.
+  expiring vs. deterministic cleanup). ~~Not yet decided.~~
+  **Partially resolved: refresh-on-read is ruled out.** `GET
+  /projections/v1/...` is served by any member independently, outside
+  consensus, so a read that refreshes `delete_after` would mutate
+  replicated state from unreplicated, member-local traffic — each
+  member's copy drifting by which reads it happened to serve. That is
+  strictly worse than the wall-clock eviction defect
+  `docs/adr/0005-log-driven-ttl-eviction.md` fixes, which at least
+  converged. Refresh-on-**write** remains available (a projection
+  write is an ordinary event, already in the log), as does absolute
+  expiry. Refresh-on-read could only be made safe by making the read
+  itself an event, which defeats the point of a cheap read. Still
+  open: absolute vs. refresh-on-write, per-type configuration, and
+  what "valid/served" means for a projection that expires while its
+  source events live on.
 - fab8 - **RAFT library and storage engine.** ~~Rust points toward something
   like `openraft` for consensus and an embedded engine (e.g. `redb`,
   `rocksdb`) for the log and checkpoint store, but this hasn't been
