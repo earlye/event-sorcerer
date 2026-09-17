@@ -42,7 +42,7 @@ request a group-wide pass across all topics.~~
 
 **Retired — `gc_requested` no longer exists as a concept.**
 `docs/adr/0005-log-driven-ttl-eviction.md` and
-`issue-01a09fd3-...-ttl-eviction-determinism.md` make routine eviction
+`resolved-01a09fd3-...-ttl-eviction-determinism.md` make routine eviction
 *itself* a log-anchored event (`events.ttl_chunk { cutoff, max_events }`,
 plus `projection-entry.ttl_chunk` for the second TTL'd table) driven by
 a `ttl-manager` client loop. Two consequences: the nicety-duration
@@ -63,7 +63,7 @@ sweeps a whole shared table against a group-wide cutoff, since
 directly...)") held all along. It was the *contrapositive* — that
 `delete_after`-driven routine eviction does carry a wall-clock
 dependency — that went undrawn here and became
-`issue-01a09fd3-...-ttl-eviction-determinism.md`.
+`resolved-01a09fd3-...-ttl-eviction-determinism.md`.
 
 **Also surfaced: verified via turso's `COMPAT.md`** that plain in-place
 `VACUUM` is experimental (`VACUUM INTO`, writing a compacted copy to a

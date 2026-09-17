@@ -181,7 +181,7 @@ logic).
   own clock rather than at a known log index can report `Applied`
   where another reports `Duplicate`. Eviction is correspondingly
   promoted to an ordered, log-driven operation — see
-  `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+  `resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
   The substrate choice itself stands; what it requires is that the
   substrate change deterministically. Validation (topic exists, structural
   well-formedness) happens pre-commit at the API layer, using the

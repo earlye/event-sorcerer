@@ -122,7 +122,7 @@ cutoff and making it authoritative is the change.
 ## Follow-ups
 
 Recorded after this decision, from the grill and verification in
-`issues/issue-01a09fd3-...-ttl-eviction-determinism.md` (2026-09-14/15).
+`issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md` (2026-09-14/15).
 The decision above is unchanged; these discharge consequences it left
 open and correct one expectation it carried.
 

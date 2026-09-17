@@ -44,7 +44,7 @@ Files still carrying line-range citations after PR #12:
 
 Plus the residue in files PR #12 did touch, whose *targets* were out of
 its diff: `docs/adr/0005-...`,
-`issues/issue-01a09fd3-...-ttl-eviction-determinism.md`,
+`issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md`,
 `issues/issue-019f80ae-...-generational-archival.md`,
 `turso-conformance/tests/claim_bounded_eviction_chunk.rs`.
 
@@ -89,9 +89,9 @@ guarantees them too.
 ## Relevant files
 
 - `standards.md` — the convention this implements, added by PR #12.
-- `issues/issue-01a09fd3-...-ttl-eviction-determinism.md` — the worked
-  example: nine anchors, 21 converted citations, four sha-pinned code
-  citations.
+- `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md` —
+  the worked example: nine anchors, 21 converted citations, four
+  sha-pinned code citations.
 
 ## Blocked by
 

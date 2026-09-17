@@ -244,7 +244,7 @@ itself if needed) is follow-on work.
   verdicts. The resolution is that eviction becomes an ordinary event
   carrying a leader-assigned cutoff, applied at a known log index on
   every member; see
-  `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+  `resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
   What that costs this design specifically: the loop no longer runs
   independently of the applier, so chunking has to be re-expressed
   against `apply()`'s critical path rather than as a background loop

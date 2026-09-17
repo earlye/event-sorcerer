@@ -118,7 +118,7 @@ lossily and could silently drop a behaviour the product depends on.
 These docs cite each other constantly, and line numbers rot silently —
 editing a file invalidates every reference into it, including
 references in that same change. The
-`issue-01a09fd3-...-ttl-eviction-determinism.md` branch did this to
+`resolved-01a09fd3-...-ttl-eviction-determinism.md` branch did this to
 itself three times before noticing, and a stale range is worse than no
 citation: it reads as verified and points at the wrong text, sometimes
 at text arguing the opposite.

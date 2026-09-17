@@ -11,7 +11,7 @@ into a separate archive file, then removed from the current/active
 file, so the archive file can be moved to cold storage independently
 of the hot database file.
 
-**Constrained by `issue-01a09fd3-...-ttl-eviction-determinism.md`'s
+**Constrained by `resolved-01a09fd3-...-ttl-eviction-determinism.md`'s
 grill (2026-09-14): archival moves bytes, never rows.** "Removed from
 the current/active file" above most naturally reads as deleting rows —
 it was written before `issue-01a09fd3-...-file-backed-bundle-storage.md`

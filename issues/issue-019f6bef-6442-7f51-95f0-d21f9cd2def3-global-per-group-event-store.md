@@ -116,7 +116,7 @@ design (see the idempotency entry in `events-api:162-177`, which chose
 live event rows as the dedup substrate so that dedup memory would track
 the topic's own retention rather than RAFT's compaction cadence). The
 cutoff must therefore come from the log rather than from `now()`; see
-`issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+`resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
 The query itself is unchanged apart from its bound.
 
 **Where event bodies physically live is open.** This design assumes the

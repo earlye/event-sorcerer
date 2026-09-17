@@ -1,19 +1,30 @@
 # Event/bundle mechanism (real Event type + atomic bundles)
 
-**Status (2026-09-14):** design settled for the wire format and the
+**Status (2026-09-16):** design settled for the wire format and the
 validation gates. **Increment one is implemented** (see Next steps);
-increments two and three remain. **Increment two is blocked** on
-`issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`:
-Gate 2's dedup reads the event store, and while eviction of expired
-events runs as a local wall-clock sweep rather than at a known log
-index, two members can disagree about whether an expired row is still
-present and so reach different verdicts on the same bundle. The dedup
-path cannot be written until that is settled. Where event bodies
-physically live is also open again — see
+increments two and three remain. **The eviction-determinism block is
+lifted.**
+`resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
+is resolved: routine TTL eviction is no longer a local wall-clock
+sweep but an ordinary log-anchored event carrying a leader-stamped
+cutoff (`docs/adr/0005-log-driven-ttl-eviction.md`), so the event
+store is a deterministic function of the log prefix and Gate 2's
+dedup reads a substrate every member agrees on at a given log index.
+Increment two inherits that mechanism's implementation along with the
+dedup path, because it builds the two things the handlers need: the
+event-store schema carrying `delete_after`, and the event-kind demux
+they dispatch from. `global-per-group-event-store` settles the shape
+of both but files no implementation step, so there is nowhere else for
+them to land. The chunk's SQL shape needs no further design — it is
+pinned by `turso-conformance/tests/claim_bounded_eviction_chunk.rs`.
+Where event bodies physically live remains open — see
 `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
-which would change the demux's write target without changing its
-semantics. The wire and storage model below
-supersedes several things `vision.md` still states — in particular the
+itself still exploratory — but it **does not gate this increment**:
+it would change the demux's write target without changing its
+semantics, so the demux can be written now and retargeted later.
+
+The wire and storage model below supersedes several things
+`vision.md` still states — in particular the
 `atomic`/`lenient` demux policy (replaced by one `es-atomic` header
 defaulting to atomic), "a bundle is itself an event" (a bundle has an
 address, not an identity), and the three-component event position
@@ -555,7 +566,7 @@ implicit:
   clock reading**, and Gate 1 rejects a caller-supplied one rather than
   overwriting it silently.
 
-### Increment two — blocked on eviction determinism, not yet built
+### Increment two — eviction determinism settled, not yet built
 
 4. **Gate 2 in `apply()`**: ordered demux of parts into the event store
    in one transaction, own-position `(index, part)` fill, dedup as
@@ -573,15 +584,46 @@ implicit:
    `effective = min(requested, governing)` with `NULL` counting as
    infinity, settable to unlimited.
 
-   It is blocked instead on
-   `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
-   Dedup is `ON CONFLICT DO NOTHING` against live event rows, so the
-   verdict depends on whether an expired row is still present, and
-   while eviction runs as a self-paced local sweep that is a function
-   of each member's own clock rather than of the log. Two members
-   applying the same entry then reach different verdicts and diverge.
-   Nothing else in increment two moves if that issue's resolution is
-   adopted; only the trigger for the delete changes.
+   It was blocked instead on
+   `resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`,
+   now resolved. Dedup is `ON CONFLICT DO NOTHING` against live event
+   rows, so the verdict depends on whether an expired row is still
+   present — and a self-paced local sweep made that a function of each
+   member's own clock rather than of the log, so two members applying
+   the same entry could reach different verdicts and diverge. Routine
+   eviction is now an ordinary log-anchored event carrying a
+   leader-stamped cutoff (`docs/adr/0005-log-driven-ttl-eviction.md`),
+   applied at a known log index on every member. As that issue
+   forecast, nothing else in increment two moved; only the trigger for
+   the delete changed.
+
+   That resolution also hands increment two the mechanism itself, since
+   this is the increment that builds the schema and the demux it needs.
+   Increment two therefore adds two more handlers, `events.ttl_chunk`
+   and `projection-entry.ttl_chunk`, each executing a bounded chunk
+   against the carried cutoff, plus the `ttl-manager` client loop that
+   proposes them and closes on the `AppResponse`. The projection
+   demux's conditional-ordering guard
+   (`vision.md#conditional-ordering-guard`) is the second apply-time
+   reader that makes the second handler necessary.
+
+   The chunk is the subselect spelling rather than
+   `DELETE ... ORDER BY ... LIMIT`, which turso rejects in the
+   translator, and its `ORDER BY delete_after, id` is load-bearing
+   rather than cosmetic — see `docs/adr/0005-log-driven-ttl-eviction.md`
+   for why, which is that members may legitimately differ in physical
+   storage shape, so an unordered `LIMIT n` is not a group-wide
+   constant. Both the spelling and the ordering are pinned by
+   `turso-conformance/tests/claim_bounded_eviction_chunk.rs`, so no
+   design question about the chunk's SQL remains.
+
+   **Chunk size is the one open number**, and it lands here rather than
+   in a separate issue because it measures per-chunk stall against log
+   traffic on this increment's own schema, which nothing earlier has.
+   It is reasoned about but unmeasured
+   (`issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md`,
+   Open questions), as is applier throughput — the two wanted
+   benchmarks are the same benchmark.
 
 5. **Remove the `applied` table.** `state_machine.db` currently holds
    `applied (log_index, payload)`, storing each bundle whole
@@ -886,7 +928,7 @@ Deferred, tracked separately:
   another has swept it and reports `Applied`. Resolution: eviction
   becomes an ordinary event carrying a leader-assigned cutoff, applied
   at a known log index on every member. Tracked in
-  `issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+  `resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
 
   Rejected: **filtering reads on `delete_after` and letting physical
   deletion lag.** It appears to make presence irrelevant, but the

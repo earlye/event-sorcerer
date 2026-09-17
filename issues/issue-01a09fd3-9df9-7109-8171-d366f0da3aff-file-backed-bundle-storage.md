@@ -102,7 +102,7 @@ the log.
 
 Violate it and a column whose value differs per member sits in a table
 whose other columns must not — which is the same class of defect as
-`issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
+`resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
 records for TTL eviction, arriving by a different route. It is worth
 treating as a standing rule for this table rather than a property of
 this design.
@@ -220,7 +220,7 @@ with it.
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
   — per-event `delete_after` and the shared event store the pointers
   would index.
-- `issues/issue-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
+- `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md`
   — the same class of defect (replicated state depending on
   node-local timing) arriving by a different route.
 - `issues/issue-01a08ebe-eea3-7d74-9f1a-31a16f9d4ca6-zero-copy-event-payload-path.md`

@@ -1,5 +1,37 @@
 # TTL eviction must be deterministic across members
 
+> **Resolved 2026-09-16 — design complete, mechanism pinned, no code
+> owed here.** Routine TTL eviction is an ordinary log-anchored event
+> carrying a leader-stamped cutoff, recorded in
+> `docs/adr/0005-log-driven-ttl-eviction.md`, whose Follow-ups
+> discharge the consequences it left open. The chunk's SQL shape is
+> pinned by `turso-conformance/tests/claim_bounded_eviction_chunk.rs`
+> against the revision `turso-conformance/Cargo.lock` names
+> (`4b59a37f`), green as of this date: the subselect spelling; the
+> chunk's result identical across all three index shapes; the
+> `ORDER BY delete_after, id` shown load-bearing by a falsifier per
+> clause, since the production shape `(delete_after, id)` catches
+> neither omission on its own; and convergence-not-idempotence. The
+> vocabulary is in `CONTEXT.md` (**log-anchored**, **apply-visible
+> state**); `vision.md` `6924` records refresh-on-read as ruled out;
+> `gc_requested` is struck from `events-evict-immediately`;
+> `generational-archival` is re-scoped to bytes-only.
+>
+> **The Rust implementation is not owed by this issue, which had no
+> schema to write it against.** The `events.ttl_chunk` /
+> `projection-entry.ttl_chunk` handlers need an event-store schema
+> carrying `delete_after` and an event-kind demux to dispatch from,
+> and both are increment two of
+> `issue-019f8c19-...-event-bundle-mechanism.md` — the increment this
+> issue was blocking. That block is now lifted, and the mechanism is
+> recorded there, along with the chunk-size benchmark, which has
+> nothing to measure until the handlers exist.
+>
+> Open by choice, not outstanding: the upstream NQAF ask for
+> `DELETE ... ORDER BY ... LIMIT` is **deferred, not filed** — the
+> refusal is one guard in turso's translator, `claim_4b` is already
+> the reproducer, and nothing here depends on it landing.
+
 ## Context
 
 TTL eviction is specified as a local, self-paced, wall-clock
@@ -416,15 +448,27 @@ Two operative rules fall out:
 ## Open questions
 
 All four of the original open questions are resolved in the
-2026-09-14 Grill Log entry and folded into the sections above. What
-remains is verification and downstream propagation, not design:
+2026-09-14 Grill Log entry and folded into the sections above.
+~~What remains is verification and downstream propagation, not
+design:~~ **Both are now done too (2026-09-16) — the verification is
+`claim_bounded_eviction_chunk.rs`, and the propagation is the edits
+listed in the banner. Kept for the record — except the last, which
+is deferred rather than answered:**
 
 - ~~**Does turso support `DELETE ... ORDER BY ... LIMIT`?**~~
-  **Answered: no, and not for the reason expected.** Turso rejects it
-  in the parser, so `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` never comes
-  into it and there is no NQAF ask here. The subselect form is the
-  design; see **The mechanism** and
-  `turso-conformance/tests/claim_bounded_eviction_chunk.rs`.
+  **Answered: no — but corrected twice, and this bullet recorded the
+  middle version.** ~~Turso rejects it in the parser, so
+  `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` never comes into it and there is
+  no NQAF ask here.~~ Turso rejects it in the **translator**, not the
+  parser: the grammar does parse `order_by` and `limit` into
+  `Stmt::Delete`, and the refusal is an unconditional guard that reads
+  as a `ParseError` only because of the macro it uses. So
+  `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` indeed never comes into it, but
+  an NQAF ask **is** available — deferred, not filed, with `claim_4b`
+  already serving as its reproducer. See the banner, the 2026-09-16
+  correction under **The mechanism**, and
+  `turso-conformance/tests/claim_bounded_eviction_chunk.rs`. The
+  subselect form is the design either way.
 - **`generational-archival` needs re-scoping to bytes-only**, which is
   an edit to that issue rather than a question here. As written,
   "removed from the current/active file" reads as deleting rows, and
@@ -439,6 +483,14 @@ remains is verification and downstream propagation, not design:
   not measured, and it is the knob trading stall length against log
   traffic. Wants a benchmark, in the same category as
   `file-backed-bundle-storage`'s exploded-vs-compact threshold.
+  **Deferred to increment two rather than filed separately**, because
+  there is nothing to measure until then: the number is a property of
+  applier throughput against a real event-store schema, and neither
+  exists yet (`state_machine.rs` creates only `applied` and
+  `sm_meta`). Filing it now would produce an issue whose first line is
+  that it cannot be started. It travels with the handlers, which is
+  also where the adjacent unmeasured number lives — applier throughput
+  is not measured anywhere on this branch either.
 
 ## Relevant files
 
@@ -488,13 +540,48 @@ remains is verification and downstream propagation, not design:
 
 ## Blocking
 
-- `issues/issue-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
+- ~~`issues/issue-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
   — increment two implements Gate 2, whose dedup path is the thing
   this defect breaks. The demux loop cannot be written against a
   substrate whose contents differ per member at a given log index, so
-  this resolves first.
+  this resolves first.~~
+
+  **Discharged 2026-09-16 — the block is lifted.** The event store is
+  now a deterministic function of the log prefix, so the substrate
+  Gate 2's dedup reads is identical on every member at a given log
+  index and the demux loop can be written. Increment two additionally
+  carries this mechanism's own implementation, since it is what builds
+  the schema and the demux the handlers need.
 
 ## Grill Log
+
+### 2026-09-16
+
+- Q: Is there code owed by this issue? — A: **No, and there could not
+  be.** The `events.ttl_chunk` / `projection-entry.ttl_chunk` handlers
+  delete from a table that does not exist yet and dispatch from a demux
+  that does not exist yet: `state_machine.rs` `INIT_SQL` creates only
+  `applied` and `sm_meta`, and `apply_entries` carries a comment where
+  Gate 2 will go. Both are increment two of `event-bundle-mechanism`,
+  the increment this issue blocks. So the sequencing is not
+  "design then implement here" but "design here, implement there",
+  and the block this issue lifts is what lets that increment start.
+- Q: Where does the chunk-size benchmark live, given it is the one
+  open-questions item not done? — A: **Recorded in increment two, not
+  filed as its own issue.** It measures per-chunk stall against log
+  traffic, which requires an applier running against a real
+  event-store schema; neither exists. A separate issue would open with
+  the sentence that it cannot be started. The same is true of applier
+  throughput, unmeasured on this branch — and they are the same
+  benchmark, since the number chunk size trades against is exactly
+  applier occupancy.
+- Q: Does `generational-archival`'s superseded lead sentence get
+  rewritten now that the re-scoping is settled? — A: **No.** The
+  correction beneath it quotes that sentence verbatim in order to date
+  it ("written before `file-backed-bundle-storage`"). Rewriting the
+  quoted text would break the quotation, which is the failure
+  `issue-01a0ab3e-...-citations-by-anchor-not-line.md` exists to stop.
+  Preserve-and-layer is the house convention precisely for this.
 
 ### 2026-09-14
 
