@@ -1,9 +1,40 @@
 # Event/bundle mechanism (real Event type + atomic bundles)
 
-**Status (2026-09-16):** design settled for the wire format and the
-validation gates. **Increment one is implemented** (see Next steps);
-increments two and three remain. **The eviction-determinism block is
-lifted.**
+> **Resolved 2026-09-17 — both increments this issue owns are
+> implemented, and increment three was never its work.** A bundle is
+> one RAFT entry carrying 1+ events, validated at two gates and demuxed
+> into a global per-group event store. Increment one built the wire
+> format, the codec and Gate 1 (`event-sorcerer-sdk/src/bundle/`);
+> increment two built Gate 2 and the store it writes into
+> (`storage/demux.rs`, `storage/event_store.rs`), log-anchored TTL
+> eviction and its driver (`ttl.rs`), and removed the `applied`
+> scaffolding table so a **Checkpoint** carries the event store rather
+> than the entries it came from.
+>
+> What remains under this issue's name is increment three — the
+> `POST /events/v1/{group}` routes, the WebSocket path, and the
+> multipart response — and it belongs to
+> `issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` and
+> `issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
+> rather than here, as the Next steps section has said since the grill.
+> `/client/write` remains the toy harness, now speaking the real wire
+> format. `multi-group-instantiation-routing` is unblocked: it can
+> submit a real `group.created` + `topic.created` atomic bundle.
+>
+> Two things are deliberately left open and are recorded rather than
+> resolved: **chunk size** (`DEFAULT_MAX_EVENTS`, reasoned about and
+> unmeasured, since the benchmark that would settle it is the
+> applier-throughput benchmark that does not exist), and **where event
+> bodies physically live**
+> (`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
+> which would change the demux's write target without changing its
+> semantics).
+
+**Status (2026-09-17):** design settled for the wire format and the
+validation gates. **Increments one and two are implemented** (see Next
+steps); increment three remains, and belongs to `events-api` and
+`multi-group-instantiation-routing` rather than here. **The
+eviction-determinism block is lifted.**
 `resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
 is resolved: routine TTL eviction is no longer a local wall-clock
 sweep but an ordinary log-anchored event carrying a leader-stamped
@@ -102,11 +133,16 @@ was spun out as its own issue rather than absorbed there.
 
 ## Blocking
 
-- `issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
-  — that issue's group-bootstrap step wants to submit a real
-  `group.created`+`topic.created` atomic bundle once this mechanism
-  exists; until then it either defers group-bootstrap content
-  entirely or uses a placeholder raw-byte marker.
+- ~~`issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`~~
+  — **unblocked as of increment two (2026-09-17).** That issue's
+  group-bootstrap step wanted to submit a real
+  `group.created`+`topic.created` atomic bundle, and can: parts demux
+  in order inside one transaction, a part may publish into a topic an
+  earlier part created (topics are labels, so that costs nothing), and
+  a rejected part rolls the whole bundle back under the default
+  `es-atomic: true`. No placeholder raw-byte marker is needed. What
+  that issue still owns is `{group}` scoping — this mechanism is
+  single-group, and nothing here routes by group.
 
 ## Prior art: `~/c3`'s shipped `multipart/mixed` batch endpoint
 
@@ -566,14 +602,15 @@ implicit:
   clock reading**, and Gate 1 rejects a caller-supplied one rather than
   overwriting it silently.
 
-### Increment two — eviction determinism settled, not yet built
+### Increment two — **done** (2026-09-17)
 
-4. **Gate 2 in `apply()`**: ordered demux of parts into the event store
-   in one transaction, own-position `(index, part)` fill, dedup as
-   `ON CONFLICT DO NOTHING`, rollback-or-omit per `es-atomic`, and
-   per-part outcomes that mean something. Until it lands, `apply()`
-   records entries whole, exactly as replicated, and reports every part
-   applied.
+4. ~~**Gate 2 in `apply()`**~~ — `storage/demux.rs`: ordered demux of
+   parts into the event store in one transaction, own-position
+   `(index, part)` fill, dedup as `ON CONFLICT DO NOTHING`,
+   rollback-or-omit per `es-atomic`, and per-part outcomes that mean
+   something. The schema is `storage/event_store.rs`; the per-entry
+   rollback is a savepoint named `entry_{index}`, so an atomic
+   rejection unwinds its own entry without discarding its batch-mates.
 
    The two questions that blocked it are now resolved in
    `global-per-group-event-store`: an unknown topic is **created on
@@ -625,25 +662,113 @@ implicit:
    Open questions), as is applier throughput — the two wanted
    benchmarks are the same benchmark.
 
-5. **Remove the `applied` table.** `state_machine.db` currently holds
-   `applied (log_index, payload)`, storing each bundle whole
-   (`event-sorcerer-sdk/src/storage/state_machine.rs:35`). It belongs
-   to no design: it is a second copy of bytes the RAFT log already
-   holds, added as scaffolding while `apply()` had no event schema to
-   demux into. Once parts land in the event store it has no reader.
+5. ~~**Remove the `applied` table.**~~ Gone, along with
+   `read_applied()`. `build_snapshot`/`install_snapshot` now carry
+   `Vec<StoredEvent>` — the event store, which is the state machine's
+   actual state — rather than a set of raw bundles a member would have
+   had to re-run `apply()` over at install time. `/client/read` and
+   `api/tests/cluster.rs` observe the event store instead, which also
+   made the test's unit of observation one *event* rather than one
+   entry: a two-part bundle is two rows sharing a log index.
 
-   Its removal has one consequence worth stating, because it is not
-   local to the table. openraft's `build_snapshot` dumps `applied`
-   (`storage/state_machine.rs:153-190`), so a **Checkpoint** currently
-   carries a set of raw bundles. A member installing one would receive
-   bundles and no demuxed rows, and would have to re-run `apply()` over
-   all of them at install time — which is the work a checkpoint exists
-   to avoid. The checkpoint must therefore carry the event store, which
-   is the state machine's actual state.
+Decisions taken during implementation that the design had left
+implicit, recorded the way increment one's were:
 
-   `api/tests/cluster.rs` observes convergence through `read_applied()`
-   (`api/tests/cluster.rs:324`) and will need to observe the event
-   store instead.
+- **The requested and governing TTLs needed carriers, and they are
+  `es-ttl` and `es-governing-ttl`.** The design settled
+  `delete_after = ingestion_time + min(requested, governing)` without
+  saying how either reaches `apply()`. `es-ttl` is per-event
+  milliseconds, absent counting as infinity so it clamps to the
+  ceiling. `es-governing-ttl` is **outer-only and leader-stamped beside
+  `es-ingested-at`**, not read from each member's configuration: the
+  clamp happens at apply time, so a member consulting its own config
+  computes a different `delete_after` — exactly the divergence the
+  `ingestion_time` rule exists to prevent. The ordinary consequence is
+  that the ceiling in force is whichever leader accepted the bundle,
+  the same property the size cap has, and it dissolves once group
+  configuration is itself replicated state: the leader then stamps from
+  there and members are unaffected.
+- **A chunk carries no `cutoff` field — the cutoff is the entry's own
+  `es-ingested-at`.**
+  `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md:177-178`
+  spells the payload `{ cutoff, max_events }`, but a cutoff in the body
+  arrives from the client, while ADR 0005's requirement is that it be
+  *leader-stamped*. The entry
+  already carries exactly one leader-stamped clock reading, and a
+  second would have no defined relationship to the first. So the body
+  is `{ max_events, projection_type? }` and the cutoff is read from the
+  header. This also makes the chunk's determinism the same fact as the
+  ingestion stamp's, rather than a second thing to maintain.
+- **A `ttl_chunk` event is not itself stored.** Retaining the evictor
+  would subject it to its own eviction, and nothing needs to replay it:
+  a chunk is convergent, not idempotent. Its handler fires and the
+  entry leaves no row.
+- **`projection-entry.ttl_chunk` carries its projection type** and
+  resolves `{type}_projections`, rejecting deterministically when no
+  such table exists. Table existence is apply-visible — every table
+  comes from `INIT_SQL`, identical on every member, or from `apply()`
+  itself — so the rejection is identical everywhere rather than a
+  member-local accident. Nothing builds those tables yet, so in
+  production this handler currently always rejects; it goes live
+  unchanged when the projections API lands. The alternative,
+  enumerating projection tables from the schema, would have been
+  `apply()` reading storage shape.
+- **Dedup is a read followed by an insert**, with `ON CONFLICT (id) DO
+  NOTHING` kept on the insert. The read decides the outcome from
+  apply-visible state rather than from an engine rows-changed
+  statistic; the clause keeps a conflict from being able to abort the
+  transaction its bundle-mates are landing in.
+- **An atomic rollback restates every part's outcome as
+  `Rejected`**, the offending part keeping its own reason and the rest
+  naming it, rather than widening `Outcome`. Nothing landed, so no part
+  may still report `Applied`.
+
+Three more came out of self-review, each closing a way `apply()` could
+stop being total or deterministic:
+
+- **Both client-supplied numbers that reach `apply()` are bounded
+  there, not only where they are produced.** `es-ttl` has a Gate 1
+  ceiling (`MAX_TTL_MILLIS`, a thousand years) *and* Gate 2 adds it
+  with `saturating_add`, because `i64::MAX` cleared the old
+  non-negative check and `ingested_at + ttl` would then panic under
+  `overflow-checks` — an `apply()` panic — or wrap without them, which
+  would have a debug member and a release member disagree about
+  whether the entry applies at all. `max_events` is clamped into
+  `1..=MAX_MAX_EVENTS` when the chunk body is decoded: the client-side
+  default enforced nothing, so any publisher could have asked for an
+  effectively unbounded `DELETE` on the serial applier, which is the
+  stall "bounded" exists to prevent. The floor of 1 matters too — a
+  zero bound makes the driver loop propose no-op chunks forever,
+  because the probe can never go quiet if nothing is removed.
+- **The `ttl-manager` probe reports three states, not two.** "No
+  expired rows" and "no such table" are different answers, and
+  collapsing them made a misconfigured projection type indistinguishable
+  from an idle one: the sweep stops, the pass reports success, and that
+  table is never evicted with every signal saying the system is
+  healthy. The guards stay two-valued inside `chunk`, where a
+  deterministic verdict is the only option.
+- **Every eviction target owes an `id` and a nullable `delete_after`.**
+  The event store satisfies this by construction; `{type}_projections`
+  is the projections API's to create, and a table missing either column
+  makes the chunk statement fail *deterministically on every member* —
+  a poison pill rather than a local fault. Recorded in
+  `event_store::chunk`'s doc and here rather than enforced, since
+  nothing builds those tables yet.
+
+**Chunk size is still the one open number.** `DEFAULT_MAX_EVENTS` is
+512 and `DEFAULT_MAX_CHUNKS_PER_PASS` is 16; both are reasoned about
+and unmeasured, exactly as this increment predicted, since the
+benchmark that would settle them is the applier-throughput benchmark
+that still does not exist. `MAX_MAX_EVENTS` is a safety ceiling rather
+than a tuned value and does not answer the same question.
+
+The api binary wires both halves: `--governing-ttl-millis` sets the
+ceiling this node stamps, and `--ttl-interval-secs` (default 30) spawns
+the loop. Every member runs the loop and only the leader gets anywhere,
+a follower's `ForwardToLeader` being classified as routine rather than
+logged as a fault — without that, every non-leader would report an
+error every interval and teach operators to ignore the one signal that
+says eviction has stopped.
 
 ### Increment three — out of scope here
 

@@ -12,10 +12,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::storage::StoredEvent;
+use event_sorcerer_sdk::ttl::TtlChunkBody;
+use event_sorcerer_sdk::ttl::TtlManager;
+use event_sorcerer_sdk::ttl::PROJECTION_ENTRY_TTL_CHUNK;
+use event_sorcerer_sdk::types::Node as EsNode;
+use event_sorcerer_sdk::types::Outcome;
 use event_sorcerer_sdk::EventSorcererNode;
+use openraft::error::ClientWriteError;
+use openraft::error::RaftError;
 use uuid::Uuid;
 
 /// A one-event bundle, the smallest thing `submit_bundle` accepts.
@@ -25,17 +34,6 @@ fn one_event(body: &[u8]) -> Bundle {
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, "cluster-test");
     Bundle::single(Part::new(headers, body.to_vec()))
-}
-
-/// The payload of the sole event inside a stored entry.
-///
-/// Entries are compared through this rather than byte-for-byte: an encoded bundle carries a
-/// freshly generated boundary and the leader's `es-ingested-at` stamp, so its exact bytes are
-/// not predictable from the input — but the event inside it is.
-fn sole_event_body(stored: &[u8]) -> Vec<u8> {
-    let decoded = bundle::decode(stored).expect("stored entry is a decodable bundle");
-    assert_eq!(decoded.parts.len(), 1, "expected a one-event bundle");
-    decoded.parts[0].body.clone()
 }
 
 struct TestNode {
@@ -168,8 +166,9 @@ async fn three_node_convergence_and_leader_failover() {
     // that were submitted, not some corrupted-but-identical-across-replicas value.
     let converged = read_all(&nodes).await;
     assert_eq!(converged[0].len(), 1);
-    assert_eq!(converged[0][0].0, resp.index);
-    assert_eq!(sole_event_body(&converged[0][0].1), b"hello");
+    assert_eq!(converged[0][0].log_index, resp.index);
+    assert_eq!(converged[0][0].part, 0);
+    assert_eq!(converged[0][0].body, b"hello");
 
     // Exercise the real HTTP `/client/write` handler too (not just the in-process node method
     // used above) — this is the one place a broken route path, header handling, or panicking
@@ -210,8 +209,8 @@ async fn three_node_convergence_and_leader_failover() {
     .expect("http-submitted write did not converge");
 
     let converged = read_all(&nodes).await;
-    assert_eq!(converged[0][1].0, http_write_index);
-    assert_eq!(sole_event_body(&converged[0][1].1), vec![1u8, 2, 3]);
+    assert_eq!(converged[0][1].log_index, http_write_index);
+    assert_eq!(converged[0][1].body, vec![1u8, 2, 3]);
 
     // A bundle far larger than a toy payload, replicated across all three nodes. Covers the
     // body-limit wiring: before it, a router-wide layer applied ahead of `.nest(...)` left the
@@ -256,8 +255,8 @@ async fn three_node_convergence_and_leader_failover() {
     .expect("a bundle over the default body limit did not replicate to every node");
 
     for applied in read_all(&nodes).await {
-        assert_eq!(applied[2].0, big_index);
-        assert_eq!(sole_event_body(&applied[2].1), big);
+        assert_eq!(applied[2].log_index, big_index);
+        assert_eq!(applied[2].body, big);
     }
 
     // Kill the leader and confirm the remaining 2 (still a quorum of 3) elect a new leader and
@@ -305,8 +304,8 @@ async fn three_node_convergence_and_leader_failover() {
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let a = survivors[0].node.read_applied().await.unwrap();
-            let b = survivors[1].node.read_applied().await.unwrap();
+            let a = survivors[0].node.read_events().await.unwrap();
+            let b = survivors[1].node.read_events().await.unwrap();
             if a == b && a.len() == 4 {
                 break;
             }
@@ -316,15 +315,19 @@ async fn three_node_convergence_and_leader_failover() {
     .await
     .expect("survivors did not converge on the post-failover write");
 
-    let final_applied = survivors[0].node.read_applied().await.unwrap();
-    assert_eq!(final_applied[3].0, post_failover_resp.index);
-    assert_eq!(sole_event_body(&final_applied[3].1), b"after failover");
+    let final_applied = survivors[0].node.read_events().await.unwrap();
+    assert_eq!(final_applied[3].log_index, post_failover_resp.index);
+    assert_eq!(final_applied[3].body, b"after failover");
 }
 
-async fn read_all(nodes: &[TestNode]) -> Vec<Vec<(u64, Vec<u8>)>> {
+/// Convergence is observed over the **event store**, not over the entries it was demuxed from:
+/// that store is the state machine's actual state, and since `apply()` no longer retains the raw
+/// message there is nothing else to compare. One row per *part*, so a two-event bundle adds two
+/// rows at one log index, told apart by `part`.
+async fn read_all(nodes: &[TestNode]) -> Vec<Vec<StoredEvent>> {
     let mut out = Vec::with_capacity(nodes.len());
     for n in nodes {
-        out.push(n.node.read_applied().await.expect("read_applied"));
+        out.push(n.node.read_events().await.expect("read_events"));
     }
     out
 }
@@ -390,17 +393,18 @@ async fn single_member_mode_commits_immediately() {
         .expect("decode read response");
     let applied = read_resp.as_array().expect("read response is an array");
     assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0][0].as_u64().unwrap(), log_index);
-    let payload: Vec<u8> =
-        serde_json::from_value(applied[0][1].clone()).expect("decode payload bytes");
-    assert_eq!(sole_event_body(&payload), b"solo".to_vec());
+    assert_eq!(applied[0]["log_index"].as_u64().unwrap(), log_index);
+    assert_eq!(applied[0]["topic"], "cluster-test");
+    let body: Vec<u8> =
+        serde_json::from_value(applied[0]["body"].clone()).expect("decode body bytes");
+    assert_eq!(body, b"solo".to_vec());
 
     // Cross-check against the in-process view too, since that's what the rest of this
     // codebase (and the 3-node test) relies on for convergence assertions.
-    let applied = node.node.read_applied().await.expect("read_applied");
+    let applied = node.node.read_events().await.expect("read_events");
     assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0].0, log_index);
-    assert_eq!(sole_event_body(&applied[0].1), b"solo".to_vec());
+    assert_eq!(applied[0].log_index, log_index);
+    assert_eq!(applied[0].body, b"solo".to_vec());
 
     // A *multi-event* bundle over the same route — the conventional multipart shape, with the
     // boundary on the request header and only delimiters in the body. Worth an integration test
@@ -433,12 +437,15 @@ async fn single_member_mode_commits_immediately() {
     assert_eq!(parts[0]["outcome"], "applied");
     assert_eq!(parts[1]["outcome"], "applied");
 
-    let applied = node.node.read_applied().await.expect("read_applied");
-    assert_eq!(applied.len(), 2);
-    let decoded = bundle::decode(&applied[1].1).expect("stored bundle decodes");
-    assert_eq!(decoded.parts.len(), 2);
-    assert_eq!(decoded.parts[0].body, b"first");
-    assert_eq!(decoded.parts[1].body, b"second");
+    // Three rows now, not two entries: the demux lands one row per part, so this bundle's two
+    // events join the earlier "solo" one. They share a log index and are distinguished by
+    // `part` — which is exactly why `part` had to join the address in the first place.
+    let applied = node.node.read_events().await.expect("read_events");
+    assert_eq!(applied.len(), 3);
+    assert_eq!(applied[1].log_index, applied[2].log_index);
+    assert_eq!((applied[1].part, applied[2].part), (0, 1));
+    assert_eq!(applied[1].body, b"first");
+    assert_eq!(applied[2].body, b"second");
 }
 
 #[tokio::test]
@@ -497,4 +504,529 @@ async fn cluster_init_rejects_an_invalid_peer_url() {
         .expect("http init")
         .status();
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+}
+
+/// Log-anchored TTL eviction, end to end across three members.
+///
+/// The point of `docs/adr/0005-log-driven-ttl-eviction.md` is not that expired rows eventually
+/// go — a local wall-clock sweep did that. It is that they go *at a log position*, so every
+/// member's store is a function of the log prefix rather than of its own timer phase. What this
+/// test can observe of that: eviction happens only once a chunk entry is proposed and applied,
+/// and when it does, all three members agree — including the follower that never ran the driver
+/// loop and never consulted its own clock about the cutoff.
+#[tokio::test]
+async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = vec![
+        spawn_node(19301, &dir.path().join("a"), "/raft").await,
+        spawn_node(19302, &dir.path().join("b"), "/raft").await,
+        spawn_node(19303, &dir.path().join("c"), "/raft").await,
+    ];
+
+    let members_body: Vec<(Uuid, url::Url)> =
+        nodes.iter().map(|n| (n.id, n.base_url.clone())).collect();
+    let init_status = reqwest::Client::new()
+        .post(format!("http://{}/cluster/init", nodes[0].addr))
+        .json(&members_body)
+        .send()
+        .await
+        .expect("http init")
+        .status();
+    assert!(
+        init_status.is_success(),
+        "cluster/init failed: {init_status}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if nodes[0].node.metrics().current_leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no leader elected within timeout");
+
+    let leader_id = nodes[0].node.metrics().current_leader.expect("leader");
+    let leader_idx = nodes
+        .iter()
+        .position(|n| n.id == leader_id)
+        .expect("leader is one of our 3 nodes");
+    let leader = &nodes[leader_idx];
+
+    // One event that has already expired by the time it lands (a 1 ms retention), and one that
+    // never expires. Retention is computed from the leader's stamp, so "already expired" is a
+    // property of the entry rather than a race with this test's own clock.
+    let mut expiring = Headers::new();
+    expiring.push(bundle::ES_EVENT_KIND, "test.happened");
+    expiring.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    expiring.push(bundle::ES_TOPIC, "ttl-test");
+    expiring.push(bundle::ES_TTL, "1");
+    let bundle = Bundle::new(
+        Headers::new(),
+        vec![
+            Part::new(expiring, b"transient".to_vec()),
+            // No `es-ttl` and no governing ceiling: never evict.
+            one_event(b"permanent").parts.remove(0),
+        ],
+    );
+    leader
+        .node
+        .submit_bundle(bundle)
+        .await
+        .expect("submit the ttl fixture");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let applied = read_all(&nodes).await;
+            if applied.iter().all(|a| a.len() == 2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the ttl fixture did not replicate");
+
+    // Expired, and still present everywhere: nothing evicts without an entry saying to. A
+    // wall-clock sweep would already have taken it, and would have taken it at a different
+    // moment on each member.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for applied in read_all(&nodes).await {
+        assert_eq!(
+            applied.len(),
+            2,
+            "an expired row must survive until a chunk entry is applied"
+        );
+    }
+
+    let before = leader.node.metrics().last_applied.map(|l| l.index);
+    let proposed = TtlManager::new(leader.node.clone())
+        .with_max_events(64)
+        .run_once()
+        .await
+        .expect("ttl pass");
+    assert_eq!(proposed, 1, "one chunk should clear a one-row backlog");
+    let after = leader.node.metrics().last_applied.map(|l| l.index);
+    assert!(
+        after > before,
+        "the chunk must have cost a log entry ({before:?} -> {after:?}); eviction that did not \
+         go through the log is the wall-clock-anchored behaviour ADR 0005 replaced"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let applied = read_all(&nodes).await;
+            if applied.iter().all(|a| a.len() == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the eviction did not converge across all 3 nodes");
+
+    // Every member, the two followers included, holds exactly the same survivor — and the chunk
+    // entry itself is not in the store, since an evictor subject to its own eviction would be a
+    // strange thing to keep.
+    let converged = read_all(&nodes).await;
+    for applied in &converged {
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].body, b"permanent");
+        assert_eq!(applied[0].delete_after, None);
+    }
+    assert!(converged.iter().all(|a| a == &converged[0]));
+
+    // A second pass has nothing to do: the probe goes quiet, so no further entries are spent.
+    let idle = TtlManager::new(leader.node.clone())
+        .run_once()
+        .await
+        .expect("idle ttl pass");
+    assert_eq!(idle, 0, "a quiet probe must not propose chunks");
+
+    // Every member runs the loop, so a follower's pass must fail in the one way `TtlManager::run`
+    // treats as routine. That classification is a downcast to a concrete openraft error, and a
+    // downcast that never matches is silently dead code — it would turn every follower's ordinary
+    // refusal into a `warn!` every interval, which is how operators learn to ignore the warning
+    // that actually matters. Seed an expired row first, or the follower's probe goes quiet and
+    // the pass succeeds without ever proposing anything.
+    let follower = &nodes[(leader_idx + 1) % nodes.len()];
+    let mut expiring = Headers::new();
+    expiring.push(bundle::ES_EVENT_KIND, "test.happened");
+    expiring.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    expiring.push(bundle::ES_TOPIC, "ttl-test");
+    expiring.push(bundle::ES_TTL, "1");
+    leader
+        .node
+        .submit_bundle(Bundle::single(Part::new(expiring, b"transient".to_vec())))
+        .await
+        .expect("seed a second expired row");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if follower.node.read_events().await.expect("read").len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the follower did not receive the second row");
+
+    let error = TtlManager::new(follower.node.clone())
+        .run_once()
+        .await
+        .expect_err("a follower may not propose an eviction entry");
+    assert!(
+        matches!(
+            error.downcast_ref::<RaftError<Uuid, ClientWriteError<Uuid, EsNode>>>(),
+            Some(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))
+        ),
+        "a follower's refusal must still carry the concrete ForwardToLeader error that \
+         TtlManager::run classifies on, got: {error}"
+    );
+}
+
+/// A single-member node with a governing TTL ceiling configured, bootstrapped and ready.
+async fn spawn_single_member(
+    port: u16,
+    storage_root: &Path,
+    governing_ttl: Option<u64>,
+) -> TestNode {
+    let id = Uuid::now_v7();
+    let addr = format!("127.0.0.1:{port}");
+    let base_url = url::Url::parse(&format!(
+        "http://{addr}{}",
+        api::routes::DEFAULT_RAFT_PREFIX
+    ))
+    .expect("url");
+    let node = Arc::new(
+        EventSorcererNode::new(id, base_url.clone(), storage_root)
+            .await
+            .expect("open node")
+            .with_governing_ttl(governing_ttl),
+    );
+    let app = api::routes::router(node.clone(), api::routes::DEFAULT_RAFT_PREFIX, None);
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    node.bootstrap(std::collections::BTreeMap::from([node.self_as_member()]))
+        .await
+        .expect("bootstrap");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if node.metrics().current_leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("single member did not become leader");
+    TestNode {
+        id,
+        addr,
+        base_url,
+        node,
+        server,
+    }
+}
+
+/// The governing ceiling has to reach the entry, not just be stored on the node.
+///
+/// The clamp itself is unit-tested by feeding `es-governing-ttl` in by hand; this is the other
+/// half — that configuring the node actually stamps it. Without this, deleting the stamp block
+/// in `submit_bundle` would leave every test green while every event in the group silently took
+/// its requested retention instead of the ceiling.
+#[tokio::test]
+async fn a_configured_governing_ttl_reaches_the_stored_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ceiling = 1_000u64;
+
+    let capped = spawn_single_member(19701, &dir.path().join("capped"), Some(ceiling)).await;
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, "ttl-test");
+    headers.push(bundle::ES_TTL, "500000");
+    capped
+        .node
+        .submit_bundle(Bundle::single(Part::new(headers.clone(), b"x".to_vec())))
+        .await
+        .expect("submit");
+
+    let rows = capped.node.read_events().await.expect("read");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].delete_after,
+        Some(rows[0].ingested_at + ceiling as i64),
+        "a requested retention above the ceiling must be clamped to it"
+    );
+
+    // The control: the same submission against a node with no ceiling keeps its full request.
+    // Without this the assertion above would pass for a node that simply ignored `es-ttl`.
+    let uncapped = spawn_single_member(19702, &dir.path().join("uncapped"), None).await;
+    headers.set(bundle::ES_ID, Uuid::now_v7().to_string());
+    uncapped
+        .node
+        .submit_bundle(Bundle::single(Part::new(headers, b"x".to_vec())))
+        .await
+        .expect("submit");
+
+    let rows = uncapped.node.read_events().await.expect("read");
+    assert_eq!(rows[0].delete_after, Some(rows[0].ingested_at + 500_000));
+}
+
+/// One pass makes bounded progress and stops at its bound; the next clears the rest.
+///
+/// The cluster TTL test seeds a single expired row, so the loop's continuation, the per-pass
+/// bound, and the convergence claim are all unexercised by it — replacing the `while` with an
+/// `if` would leave it green.
+#[tokio::test]
+async fn a_ttl_pass_is_bounded_and_successive_passes_converge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19703, &dir.path().join("a"), None).await;
+
+    for _ in 0..5 {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, "ttl-test");
+        headers.push(bundle::ES_TTL, "1");
+        node.node
+            .submit_bundle(Bundle::single(Part::new(headers, b"x".to_vec())))
+            .await
+            .expect("submit");
+    }
+    assert_eq!(node.node.read_events().await.expect("read").len(), 5);
+
+    let manager = || {
+        TtlManager::new(node.node.clone())
+            .with_max_events(2)
+            .with_max_chunks_per_pass(2)
+    };
+
+    let proposed = manager().run_once().await.expect("first pass");
+    assert_eq!(proposed, 2, "the pass must stop at its per-pass bound");
+    assert_eq!(
+        node.node.read_events().await.expect("read").len(),
+        1,
+        "two chunks of two should have removed four rows and stopped"
+    );
+
+    let proposed = manager().run_once().await.expect("second pass");
+    assert_eq!(proposed, 1, "one chunk clears the remainder");
+    assert!(
+        node.node.read_events().await.expect("read").is_empty(),
+        "successive passes must converge on the expired set"
+    );
+
+    // And then go quiet, rather than proposing entries forever against an empty backlog.
+    assert_eq!(manager().run_once().await.expect("idle pass"), 0);
+}
+
+/// A projection type whose table was never built must not spin the loop.
+///
+/// This is the state *every* projection type is in today, since nothing creates
+/// `{type}_projections` tables yet. If the probe reported work here, each pass would spend its
+/// whole per-pass budget on entries that come back rejected, forever.
+#[tokio::test]
+async fn a_configured_but_unbuilt_projection_type_proposes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19704, &dir.path().join("a"), None).await;
+
+    let proposed = TtlManager::new(node.node.clone())
+        .with_projection_type("widget")
+        .run_once()
+        .await
+        .expect("pass");
+
+    assert_eq!(proposed, 0);
+    assert!(node.node.read_events().await.expect("read").is_empty());
+}
+
+/// The per-part outcomes other than `applied` are newly reachable, and the HTTP layer is what
+/// clients see them through.
+///
+/// Before the demux existed both arms were dead code: `apply()` reported every part applied
+/// unconditionally. Worth stating once that a Gate 2 rejection is a *successful* HTTP call
+/// carrying a per-part verdict — the 400 path is Gate 1's alone.
+#[tokio::test]
+async fn the_http_layer_reports_duplicate_and_rejected_outcomes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19705, &dir.path().join("a"), None).await;
+    let http = reqwest::Client::new();
+    let event_id = Uuid::now_v7().to_string();
+
+    let post = |id: String, body: &'static [u8]| {
+        let http = http.clone();
+        let addr = node.addr.clone();
+        async move {
+            http.post(format!("http://{addr}/client/write"))
+                .header(bundle::ES_EVENT_KIND, "test.happened")
+                .header(bundle::ES_ID, id)
+                .header(bundle::ES_TOPIC, "http-test")
+                .body(body)
+                .send()
+                .await
+                .expect("http write")
+        }
+    };
+
+    let first = post(event_id.clone(), b"original").await;
+    assert!(first.status().is_success());
+    let first: serde_json::Value = first.json().await.expect("decode");
+    assert_eq!(first["parts"][0]["outcome"], "applied");
+
+    let second = post(event_id, b"resent").await;
+    assert_eq!(
+        second.status(),
+        200,
+        "a duplicate is a no-op, not an error status"
+    );
+    let second: serde_json::Value = second.json().await.expect("decode");
+    assert_eq!(second["parts"][0]["outcome"], "duplicate");
+    assert!(second["parts"][0]["reason"].is_null());
+
+    // A Gate 2 rejection: a projection chunk naming a type whose table does not exist.
+    let chunk = TtlChunkBody::projection("nonexistent", 10);
+    let rejected = http
+        .post(format!("http://{}/client/write", node.addr))
+        .header(bundle::ES_EVENT_KIND, PROJECTION_ENTRY_TTL_CHUNK)
+        .header(bundle::ES_ID, Uuid::now_v7().to_string())
+        .header(bundle::ES_TOPIC, "http-test")
+        .body(chunk.encode())
+        .send()
+        .await
+        .expect("http write");
+    assert_eq!(
+        rejected.status(),
+        200,
+        "a Gate 2 rejection commits an entry and reports per-part; only Gate 1 is a 400"
+    );
+    let rejected: serde_json::Value = rejected.json().await.expect("decode");
+    assert_eq!(rejected["parts"][0]["outcome"], "rejected");
+    assert!(
+        rejected["parts"][0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("nonexistent_projections")),
+        "the rejection must carry the reason the demux built: {rejected}"
+    );
+
+    // Only the one real event landed; neither the duplicate nor the chunk added a row.
+    assert_eq!(node.node.read_events().await.expect("read").len(), 1);
+}
+
+/// `es-atomic: false` has to survive the HTTP path.
+///
+/// `message_from_request` collects the request's `es-*` headers into the outer block, and an
+/// earlier version of it collected and then discarded this one. That was a latent bug when the
+/// header did nothing; now it decides whether a rejected part takes its bundle-mates down, so
+/// dropping it silently converts a partial-success submission into a total rollback.
+#[tokio::test]
+async fn es_atomic_false_survives_the_http_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19706, &dir.path().join("a"), None).await;
+    let http = reqwest::Client::new();
+
+    let chunk = String::from_utf8(TtlChunkBody::projection("nonexistent", 10).encode())
+        .expect("chunk body is utf-8");
+    let body = format!(
+        "--{b}\r\n{kind}: test.happened\r\n{id}: {id0}\r\n{topic}: atomic-test\r\n\r\nfirst\r\n\
+--{b}\r\n{kind}: {chunk_kind}\r\n{id}: {id1}\r\n{topic}: atomic-test\r\n\r\n{chunk}\r\n\
+--{b}\r\n{kind}: test.happened\r\n{id}: {id2}\r\n{topic}: atomic-test\r\n\r\nthird\r\n--{b}--\r\n",
+        b = "BOUNDARY",
+        kind = bundle::ES_EVENT_KIND,
+        id = bundle::ES_ID,
+        topic = bundle::ES_TOPIC,
+        chunk_kind = PROJECTION_ENTRY_TTL_CHUNK,
+        id0 = Uuid::now_v7(),
+        id1 = Uuid::now_v7(),
+        id2 = Uuid::now_v7(),
+    );
+
+    let response: serde_json::Value = http
+        .post(format!("http://{}/client/write", node.addr))
+        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
+        .header(bundle::ES_ATOMIC, "false")
+        .body(body.clone())
+        .send()
+        .await
+        .expect("http write")
+        .json()
+        .await
+        .expect("decode");
+
+    let parts = response["parts"].as_array().expect("parts");
+    assert_eq!(parts.len(), 3, "{response}");
+    assert_eq!(parts[0]["outcome"], "applied");
+    assert_eq!(parts[1]["outcome"], "rejected");
+    assert_eq!(parts[2]["outcome"], "applied");
+
+    let rows = node.node.read_events().await.expect("read");
+    assert_eq!(rows.len(), 2, "the two sound events must have committed");
+    assert_eq!((rows[0].part, rows[1].part), (0, 2));
+
+    // The control: the identical submission *without* the header is atomic by default and lands
+    // nothing. If the header were being dropped, both halves would look like this one.
+    let body = body.replace("atomic-test", "atomic-control");
+    let response: serde_json::Value = http
+        .post(format!("http://{}/client/write", node.addr))
+        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
+        .body(body)
+        .send()
+        .await
+        .expect("http write")
+        .json()
+        .await
+        .expect("decode");
+
+    let parts = response["parts"].as_array().expect("parts");
+    assert!(
+        parts.iter().all(|p| p["outcome"] == "rejected"),
+        "an atomic bundle rolls back whole, so no part may still claim it applied: {response}"
+    );
+    assert_eq!(
+        node.node.read_events().await.expect("read").len(),
+        2,
+        "the control must have added nothing"
+    );
+}
+
+/// A governing ceiling too large to survive the stamp must not poison the group.
+///
+/// The ceiling is stamped as a decimal string and read back as an `i64` at Gate 2. Taking
+/// `u64` makes a *negative* ceiling unrepresentable, which is what it is for — but it also
+/// admits values above `i64::MAX`, and those parse-fail at Gate 2 and reject **every bundle the
+/// group accepts**, on every member, permanently, while the node starts normally and
+/// `/client/write` keeps answering 200. Clamping is what keeps the round trip total.
+#[tokio::test]
+async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19707, &dir.path().join("a"), Some(u64::MAX)).await;
+
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, "ttl-test");
+    let response = node
+        .node
+        .submit_bundle(Bundle::single(Part::new(headers, b"x".to_vec())))
+        .await
+        .expect("submit");
+
+    assert!(
+        matches!(response.parts[0].outcome, Outcome::Applied),
+        "an absurd ceiling must clamp, not reject every write: {:?}",
+        response.parts[0].outcome
+    );
+    let rows = node.node.read_events().await.expect("read");
+    assert_eq!(rows.len(), 1);
+    // Clamped to the same ceiling a per-event `es-ttl` gets, so the two agree.
+    assert_eq!(
+        rows[0].delete_after,
+        Some(rows[0].ingested_at + MAX_TTL_MILLIS)
+    );
 }

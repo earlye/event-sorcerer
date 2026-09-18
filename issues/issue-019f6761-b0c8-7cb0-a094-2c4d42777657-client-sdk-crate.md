@@ -226,7 +226,7 @@ in its Rust-native API — so constraining the engine is the wrong ask.
 Put the FFI surface in a thin facade with concrete error enums and
 owned plain types instead. The cheap moment to shape it is the rework
 `issue-019f6760-...-events-api.md` and
-`issue-019f8c19-...-event-bundle-mechanism.md` already plan for this
+`resolved-019f8c19-...-event-bundle-mechanism.md` already plan for this
 surface (`submit(Vec<u8>)` is explicitly slated to be replaced), not
 after Swift bindings are first attempted.
 

@@ -1,8 +1,10 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by a turso_core-opened file at
-//! `{storage_root}/state_machine.db`. This milestone's state machine is trivial (opaque
-//! payloads, no event schema/TTL/causal-tracing) — it just records each applied entry's
-//! payload keyed by log index, which is exactly what the integration test polls to confirm
-//! convergence across all 3 nodes.
+//! `{storage_root}/state_machine.db`.
+//!
+//! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
+//! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
+//! message past that point — the RAFT log already holds the stamped bundle, under
+//! compaction's lifetime rather than the store's.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,17 +24,18 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use crate::bundle;
+use crate::storage::demux;
+use crate::storage::event_store;
+use crate::storage::event_store::Probe;
+use crate::storage::event_store::StoredEvent;
 use crate::storage::turso_db;
 use crate::types::AppResponse;
 use crate::types::Node;
 use crate::types::NodeId;
-use crate::types::Outcome;
 use crate::types::PartOutcome;
 use crate::types::TypeConfig;
 
-const INIT_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS applied (log_index INTEGER PRIMARY KEY, payload BLOB NOT NULL); \
+const SM_META_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS sm_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
 ";
 
@@ -45,7 +48,11 @@ const META_CURRENT_SNAPSHOT: &str = "current_snapshot";
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct StoredSnapshot {
     meta: Option<SnapshotMeta<NodeId, Node>>,
-    /// JSON-encoded `Vec<(u64, Vec<u8>)>` of the full `applied` table at snapshot time.
+    /// JSON-encoded `Vec<StoredEvent>` — the whole event store at snapshot time.
+    ///
+    /// The event store, not the entries it was demuxed from. A checkpoint carrying raw bundles
+    /// would make an installing member re-run `apply()` over all of them, which is precisely
+    /// the work a checkpoint exists to avoid.
     data: Vec<u8>,
 }
 
@@ -61,17 +68,27 @@ pub struct StateMachineStore {
 impl StateMachineStore {
     pub fn open(storage_root: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(storage_root)?;
-        let conn = turso_db::open(&storage_root.join("state_machine.db"), INIT_SQL)?;
+        let init_sql = format!("{SM_META_SQL}{}", event_store::INIT_SQL);
+        let conn = turso_db::open(&storage_root.join("state_machine.db"), &init_sql)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    /// All currently-applied `(log_index, payload)` pairs, in order — what the client harness
-    /// polls to confirm convergence.
-    pub async fn read_applied(&self) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+    /// Every stored event, in position order — what the client harness polls to confirm
+    /// convergence, and the state a checkpoint carries.
+    pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
         let conn = self.conn.lock().await;
-        read_applied_rows(&conn).map_err(anyhow::Error::from)
+        event_store::read_all(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// Is there any row in `table` that a chunk with this cutoff would remove?
+    ///
+    /// The `ttl-manager` loop's probe. A read from outside `apply()`, and advisory: it decides
+    /// only whether to propose a chunk, never what a chunk removes.
+    pub async fn probe(&self, table: &str, cutoff: i64) -> anyhow::Result<Probe> {
+        let conn = self.conn.lock().await;
+        event_store::probe(&conn, table, cutoff).map_err(anyhow::Error::from)
     }
 }
 
@@ -83,25 +100,6 @@ fn to_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
 
 fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
     turso_core::LimboError::ConversionError(format!("corrupt {context}: {e}"))
-}
-
-fn read_applied_rows(
-    conn: &Arc<turso_core::Connection>,
-) -> Result<Vec<(u64, Vec<u8>)>, turso_core::LimboError> {
-    let mut out = Vec::new();
-    let mut stmt = conn.prepare("SELECT log_index, payload FROM applied ORDER BY log_index")?;
-    stmt.run_with_row_callback(|row| {
-        let index: i64 = row.get(0)?;
-        let value: &turso_core::Value = row.get(1)?;
-        let turso_core::Value::Blob(bytes) = value else {
-            return Err(turso_core::LimboError::ConversionError(
-                "expected blob".into(),
-            ));
-        };
-        out.push((index as u64, bytes.clone()));
-        Ok(())
-    })?;
-    Ok(out)
 }
 
 fn write_sm_meta<T: Serialize>(
@@ -159,8 +157,8 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             read_sm_meta::<StoredMembership<NodeId, Node>>(&conn, META_LAST_MEMBERSHIP)?
                 .unwrap_or_default();
 
-        let applied = read_applied_rows(&conn).map_err(to_io)?;
-        let data = serde_json::to_vec(&applied).map_err(to_io)?;
+        let events = event_store::read_all(&conn).map_err(to_io)?;
+        let data = serde_json::to_vec(&events).map_err(to_io)?;
 
         let snapshot_id = match &last_applied_log {
             Some(id) => format!("{}-{}", id.leader_id, id.index),
@@ -243,29 +241,13 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         snapshot: Box<<TypeConfig as RaftTypeConfig>::SnapshotData>,
     ) -> Result<(), StorageError<NodeId>> {
         let data = snapshot.into_inner();
-        let applied: Vec<(u64, Vec<u8>)> = serde_json::from_slice(&data).map_err(to_io)?;
+        let events: Vec<StoredEvent> = serde_json::from_slice(&data).map_err(to_io)?;
 
         let conn = self.conn.lock().await;
         conn.execute("BEGIN").map_err(to_io)?;
 
         let result: Result<(), StorageError<NodeId>> = (|| {
-            conn.execute("DELETE FROM applied").map_err(to_io)?;
-            for (index, payload) in &applied {
-                let mut stmt = conn
-                    .prepare("INSERT OR REPLACE INTO applied (log_index, payload) VALUES (?, ?)")
-                    .map_err(to_io)?;
-                stmt.bind_at(
-                    1.try_into().unwrap(),
-                    turso_core::Value::from_i64(*index as i64),
-                )
-                .map_err(to_io)?;
-                stmt.bind_at(
-                    2.try_into().unwrap(),
-                    turso_core::Value::Blob(payload.clone()),
-                )
-                .map_err(to_io)?;
-                stmt.run_ignore_rows().map_err(to_io)?;
-            }
+            event_store::replace_all(&conn, &events).map_err(to_io)?;
 
             if let Some(log_id) = &meta.last_log_id {
                 write_sm_meta(&conn, META_LAST_APPLIED_LOG, log_id)?;
@@ -336,40 +318,16 @@ where
         match entry.payload {
             EntryPayload::Blank => {}
             EntryPayload::Normal(req) => {
-                // Gate 2 — demuxing the bundle's parts into the global event store, with dedup,
-                // topic and authz verdicts — is not implemented yet: it needs that store's
-                // schema, which `global-per-group-event-store` still has open questions on. Until
-                // then the entry is recorded whole, exactly as replicated, and every part is
-                // reported applied. The bytes are the bundle, so nothing is lost by waiting.
-                let parts = bundle::count_parts(&req.message)
-                    // Counted rather than decoded: materializing the bundle here would copy
-                    // every payload twice for a number a delimiter walk already gives, on every
-                    // member, inside the transaction, and again on every replay.
-                    //
-                    // Unreachable via `submit`, which decodes at Gate 1 before proposing. Falls
-                    // back to a single part rather than failing, because `apply()` must be
-                    // total: an entry that errors here would be re-applied and re-fail on every
-                    // replica forever, the one outcome the two-gate split exists to prevent.
-                    .unwrap_or(1);
-
-                let mut stmt = conn
-                    .prepare("INSERT OR REPLACE INTO applied (log_index, payload) VALUES (?, ?)")
-                    .map_err(to_io)?;
-                stmt.bind_at(
-                    1.try_into().unwrap(),
-                    turso_core::Value::from_i64(log_id.index as i64),
-                )
-                .map_err(to_io)?;
-                stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(req.message))
-                    .map_err(to_io)?;
-                stmt.run_ignore_rows().map_err(to_io)?;
-
-                outcomes = (0..parts)
-                    .map(|part| PartOutcome {
-                        part: part as u32,
-                        outcome: Outcome::Applied,
-                    })
-                    .collect();
+                // Gate 2. The bundle's parts are demuxed into the event store here and the raw
+                // message is not retained: the RAFT log already holds the stamped bundle — every
+                // event the client sent — and a second copy here would put those bytes
+                // under `delete_after`'s reach as well as compaction's.
+                //
+                // The only errors that escape are member-local storage faults. Everything
+                // derived from the entry's own bytes becomes a per-part rejection instead,
+                // because an `apply()` that errors would re-fail on every member forever — the
+                // one outcome the two-gate split exists to prevent.
+                outcomes = demux::apply_bundle(conn, log_id.index, &req.message).map_err(to_io)?;
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
@@ -386,4 +344,152 @@ where
         });
     }
     Ok(responses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle;
+    use crate::bundle::{Bundle, Headers, Part};
+    use crate::types::AppRequest;
+    use crate::types::Outcome;
+    use openraft::CommittedLeaderId;
+    use openraft::Entry;
+
+    fn leader_stamped(parts: Vec<Part>) -> Vec<u8> {
+        let mut bundle = Bundle::new(Headers::new(), parts);
+        bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+        bundle::encode(&bundle)
+    }
+
+    fn event(n: u8, body: &str) -> Part {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, "snapshot-test");
+        Part::new(headers, body.as_bytes().to_vec())
+    }
+
+    fn entry(index: u64, message: Vec<u8>) -> Entry<TypeConfig> {
+        Entry {
+            log_id: LogId::new(CommittedLeaderId::new(1, NodeId::nil()), index),
+            payload: EntryPayload::Normal(AppRequest { message }),
+        }
+    }
+
+    /// A checkpoint must carry the **event store**, not the entries it was demuxed from.
+    ///
+    /// Nothing else reaches this code: openraft only builds a snapshot once its threshold of log
+    /// entries has accumulated, which no cluster test comes near, so a broken `StoredEvent`
+    /// round-trip or a broken `replace_all` would leave every other test green and surface only
+    /// when a real member installed a checkpoint. The property is worth stating directly rather
+    /// than waiting for that.
+    #[tokio::test]
+    async fn a_checkpoint_round_trips_the_event_store() {
+        let source_dir = tempfile::tempdir().expect("tempdir");
+        let mut source = StateMachineStore::open(source_dir.path()).expect("open source");
+
+        // A two-part bundle and a one-part bundle: three events across two log indexes, so the
+        // round-trip has to preserve `part` as well as `log_index`.
+        let responses = source
+            .apply([
+                entry(
+                    1,
+                    leader_stamped(vec![event(1, "first"), event(2, "second")]),
+                ),
+                entry(2, leader_stamped(vec![event(3, "third")])),
+            ])
+            .await
+            .expect("apply");
+        assert_eq!(
+            responses
+                .iter()
+                .flat_map(|r| r.parts.iter().map(|p| p.outcome.clone()))
+                .collect::<Vec<_>>(),
+            vec![Outcome::Applied, Outcome::Applied, Outcome::Applied],
+        );
+        let expected = source.read_events().await.expect("read source");
+        assert_eq!(expected.len(), 3);
+
+        let snapshot = source.build_snapshot().await.expect("build snapshot");
+        let bytes = snapshot.snapshot.into_inner();
+
+        // The checkpoint is the store, not the bundles. A member installing raw bundles would
+        // have to re-run `apply()` over all of them at install time — the work a checkpoint
+        // exists to avoid — so this is the property, not an implementation detail.
+        let carried: Vec<StoredEvent> =
+            serde_json::from_slice(&bytes).expect("a checkpoint deserializes as the event store");
+        assert_eq!(carried, expected);
+
+        let target_dir = tempfile::tempdir().expect("tempdir");
+        let mut target = StateMachineStore::open(target_dir.path()).expect("open target");
+        target
+            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
+            .await
+            .expect("install snapshot");
+
+        assert_eq!(target.read_events().await.expect("read target"), expected);
+        let (last_applied, _) = target.applied_state().await.expect("applied state");
+        assert_eq!(
+            last_applied.map(|id| id.index),
+            Some(2),
+            "an installed checkpoint must carry its own last-applied position, or the member \
+             replays entries the snapshot already contains"
+        );
+    }
+
+    /// Installing a checkpoint replaces the store rather than merging into it.
+    ///
+    /// A member that installs a snapshot is being told "this is the state at that index",
+    /// including which rows are *gone* — a TTL chunk that ran before the checkpoint was taken
+    /// removed rows, and merging would resurrect them.
+    #[tokio::test]
+    async fn installing_a_checkpoint_replaces_what_was_there() {
+        let source_dir = tempfile::tempdir().expect("tempdir");
+        let mut source = StateMachineStore::open(source_dir.path()).expect("open source");
+        source
+            .apply([entry(
+                1,
+                leader_stamped(vec![event(1, "from the checkpoint")]),
+            )])
+            .await
+            .expect("apply source");
+        let snapshot = source.build_snapshot().await.expect("build snapshot");
+        let bytes = snapshot.snapshot.into_inner();
+
+        let target_dir = tempfile::tempdir().expect("tempdir");
+        let mut target = StateMachineStore::open(target_dir.path()).expect("open target");
+        target
+            .apply([entry(1, leader_stamped(vec![event(9, "stale local row")]))])
+            .await
+            .expect("apply target");
+
+        target
+            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
+            .await
+            .expect("install snapshot");
+
+        let rows = target.read_events().await.expect("read target");
+        assert_eq!(rows.len(), 1, "the pre-existing row must not survive");
+        assert_eq!(rows[0].body, b"from the checkpoint");
+    }
+
+    /// Reopening an existing store finds its schema and its rows.
+    #[tokio::test]
+    async fn reopening_a_store_keeps_its_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let mut store = StateMachineStore::open(dir.path()).expect("open");
+            store
+                .apply([entry(1, leader_stamped(vec![event(1, "durable")]))])
+                .await
+                .expect("apply");
+        }
+
+        // `CREATE TABLE IF NOT EXISTS` on the second open must neither fail nor clear the table.
+        let reopened = StateMachineStore::open(dir.path()).expect("reopen");
+        let rows = reopened.read_events().await.expect("read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, b"durable");
+    }
 }

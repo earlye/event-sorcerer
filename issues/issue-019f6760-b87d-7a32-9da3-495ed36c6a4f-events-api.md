@@ -36,7 +36,7 @@ projections API, `client-sdk` crate, metrics-as-events convention,
 minimal admin-scoped authz) — these may get consolidated as that grill
 continues.
 
-## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
+## Carried in from grilling `resolved-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
 
 **Subscribe cursors now live in group-log space, not topic space.** An
 event's address is `(group, index, part)` where `index` is the RAFT
@@ -70,7 +70,7 @@ handlers will implement: Gate 1 pre-propose on the leader (MIME parses,
 required headers present, `es-links`/`es-positions` parse,
 percent-decoding, size cap) returning 400 with nothing logged; Gate 2
 at apply time on every replica (dedup, topic, authz). Full rationale in
-`issue-019f8c19-...-event-bundle-mechanism.md`.
+`resolved-019f8c19-...-event-bundle-mechanism.md`.
 
 ## Relevant files
 

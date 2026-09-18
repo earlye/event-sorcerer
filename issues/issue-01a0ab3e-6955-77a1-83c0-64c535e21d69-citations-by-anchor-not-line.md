@@ -35,7 +35,7 @@ Files still carrying line-range citations after PR #12:
 - `docs/adr/0004-one-shared-event-store-table-per-group.md`
 - `issues/issue-019f67cd-...-per-group-storage-layout.md`
 - `issues/issue-019f6bef-...-global-per-group-event-store.md`
-- `issues/issue-019f8c19-...-event-bundle-mechanism.md`
+- `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md`
 - `issues/issue-01a08ebe-...-zero-copy-event-payload-path.md`
 - `issues/issue-01a093bf-...-large-entry-replication-instability.md`
 - `issues/issue-01a09fd3-...-file-backed-bundle-storage.md`

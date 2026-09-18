@@ -3,7 +3,7 @@
 ## Context
 
 Spun out of grilling
-`issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..09), which
+`resolved-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..09), which
 reached it by a long chain: bundles are one RAFT entry -> `apply()`
 must be total -> validation splits into two gates -> Gate 2's authz and
 topic checks are Atomic-tier projections -> should RBAC, TTL policy,
@@ -244,7 +244,7 @@ Owned jointly with `event-bundle-mechanism`, which owns the bundle half.
 
 ## Relevant files
 
-- `issues/issue-019f8c19-...-event-bundle-mechanism.md` — the grill
+- `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` — the grill
   this was spun out of; owns bundles, the two validation gates, and
   `es-atomic-bundle`.
 - `issues/issue-019f6762-...-minimal-admin-scoped-authz.md` — where

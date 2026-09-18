@@ -1,7 +1,7 @@
 //! The bundle wire format: a **bundle** is one multipart MIME message carrying 1 or more
 //! events, and is applied as exactly one RAFT log entry. See
-//! `issues/issue-019f8c19-...-event-bundle-mechanism.md` for the design this implements, and
-//! `CONTEXT.md` (Bundle, Event position) for the vocabulary.
+//! `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` for the design this
+//! implements, and `CONTEXT.md` (Bundle, Event position) for the vocabulary.
 //!
 //! A bundle is a *complete* MIME message — outer headers, a blank line, then the multipart
 //! body — rather than a bare body with its headers carried alongside. That matters because the
@@ -38,6 +38,14 @@ pub const ES_ATOMIC: &str = "es-atomic";
 /// replicated bytes carry it. Every replica derives per-event `observed-at` and `delete_after`
 /// from this one value rather than reading its own clock, which would diverge.
 pub const ES_INGESTED_AT: &str = "es-ingested-at";
+/// Outer-only: the group's governing TTL in milliseconds, absent meaning unlimited.
+///
+/// Stamped by the leader alongside [`ES_INGESTED_AT`], and for the same reason: `delete_after`
+/// is computed at apply time, so every member must clamp against one value or they compute
+/// different retentions for the same event and diverge. It is a *ceiling* — `effective =
+/// min(requested, governing)`, an absent TTL counting as infinity — not a flat override, so a
+/// metrics topic wanting one hour under a 90-day governing TTL still gets one hour.
+pub const ES_GOVERNING_TTL: &str = "es-governing-ttl";
 
 pub const ES_EVENT_KIND: &str = "es-event-kind";
 pub const ES_ID: &str = "es-id";
@@ -45,11 +53,30 @@ pub const ES_TOPIC: &str = "es-topic";
 pub const ES_LINKS: &str = "es-links";
 pub const ES_POSITIONS: &str = "es-positions";
 pub const ES_HOP_COUNT: &str = "es-hop-count";
+/// Per-event: the retention this event asks for, in milliseconds from ingestion. Absent means
+/// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`].
+pub const ES_TTL: &str = "es-ttl";
 
 pub const CONTENT_TYPE: &str = "content-type";
 
 /// Header names that are only meaningful on the outer message.
-pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT];
+pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL];
+
+/// Header names that describe one event, and so belong on a part rather than on the envelope.
+///
+/// The mirror of [`OUTER_ONLY_HEADERS`], and named for the same reason: these are two halves of
+/// one fact about the header vocabulary, and a new header that lands in only one of them is a
+/// silent gap. [`validate`] rejects either misplacement rather than ignoring it, so a caller who
+/// set `es-topic` once on the envelope expecting it to apply to every part is told so.
+pub const PART_ONLY_HEADERS: &[&str] = &[
+    ES_TOPIC,
+    ES_ID,
+    ES_EVENT_KIND,
+    ES_LINKS,
+    ES_POSITIONS,
+    ES_HOP_COUNT,
+    ES_TTL,
+];
 
 /// Case-insensitive, order-preserving header list.
 ///

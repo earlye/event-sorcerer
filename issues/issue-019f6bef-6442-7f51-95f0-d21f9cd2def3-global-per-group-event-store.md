@@ -230,7 +230,7 @@ eviction run without pausing appends), not a prerequisite.
 `ON DELETE CASCADE` remains genuinely blocking, since `link_edges`'
 two-FK cleanup has no fallback but the retired custom trigger.
 
-## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
+## Carried in from grilling `resolved-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
 
 **This issue's one-shared-table design now looks like the winner over
 `per-group-storage-layout`'s per-topic split, and the bundle grill is

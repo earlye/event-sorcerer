@@ -3,7 +3,7 @@
 ## Context
 
 Found while adding a large-bundle regression test for
-`issue-019f8c19-...-event-bundle-mechanism.md`'s increment one. A bundle
+`resolved-019f8c19-...-event-bundle-mechanism.md`'s increment one. A bundle
 past roughly half a megabyte cannot be published to a healthy 3-node
 group: the write returns 503 "not the leader" or never returns at all,
 with no kill and no fault injected.
@@ -101,7 +101,7 @@ would trade a visible failure for an invisible one.
   is bounded in practice by this.
 - `api/tests/cluster.rs` — the 128 KiB test and the comment explaining
   why it is not larger.
-- `issues/issue-019f8c19-...-event-bundle-mechanism.md` — where this
+- `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` — where this
   surfaced.
 
 ## Next steps

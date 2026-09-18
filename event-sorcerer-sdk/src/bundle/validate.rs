@@ -10,8 +10,9 @@
 //! false` means "tolerate a rejected part," never "tolerate a malformed one" — dropping a
 //! malformed part while committing the rest would hide the caller's bug permanently.
 //!
-//! Gate 2 (dedup, topic, authz, and the real per-part plugin invocation) runs inside `apply()`
-//! and is not implemented yet; it is blocked on the event store's schema.
+//! Gate 2 (dedup, topic, authz, and the real per-part plugin invocation) runs inside `apply()`,
+//! in `storage::demux`. [`structural_checks`] is public so it can re-derive this gate's verdict
+//! from the replicated bytes.
 
 use std::fmt;
 
@@ -19,13 +20,16 @@ use super::Bundle;
 use super::Headers;
 use super::ES_ATOMIC;
 use super::ES_EVENT_KIND;
+use super::ES_GOVERNING_TTL;
 use super::ES_HOP_COUNT;
 use super::ES_ID;
 use super::ES_INGESTED_AT;
 use super::ES_LINKS;
 use super::ES_POSITIONS;
 use super::ES_TOPIC;
+use super::ES_TTL;
 use super::OUTER_ONLY_HEADERS;
+use super::PART_ONLY_HEADERS;
 
 /// Which part of a submission a rejection condemns.
 ///
@@ -36,15 +40,15 @@ pub enum VerdictScope {
     /// One event is bad; the rest of the bundle may be fine. Under `es-atomic: true` the bundle
     /// rolls back; under `false` this part is omitted and the rest commit.
     ///
-    /// **Until Gate 2 lands, a part-scoped verdict raised at Gate 1 fails the whole submission
-    /// in *both* modes.** Omitting one part and committing the rest is something only the demux
-    /// inside `apply()` can do, and that demux is not implemented yet (see
-    /// `issue-019f8c19-...-event-bundle-mechanism.md`, increment two). Honouring the `false`
-    /// case now would mean *dropping* the verdict rather than acting on it: the part would be
-    /// proposed, committed on every replica, and reported `applied`, silently turning a
-    /// part-scoped validator off entirely on a single-part bundle. Failing closed is stricter
-    /// than the eventual contract and wrong in the safe direction; the caller sees a 400 rather
-    /// than an event that should never have landed.
+    /// **A part-scoped verdict raised at *Gate 1* still fails the whole submission in both
+    /// modes**, and that is not a gap left over from before the demux existed. Gate 1 is
+    /// speculative and leader-local, so it has no authority to omit a part — only the demux,
+    /// reading apply-visible state, can decide that a part is omitted rather than merely
+    /// suspect. Honouring `es-atomic: false` here would mean *dropping* the verdict instead of
+    /// acting on it: the part would be proposed, committed on every replica, and reported
+    /// `applied`, silently turning a part-scoped validator off on a single-part bundle. The
+    /// caller sees a 400 and retries; the split the header describes is enforced where it can
+    /// be enforced authoritatively, in `storage::demux`.
     Part(usize),
     /// A cross-part invariant is violated (e.g. a bundle disabling a plugin without replacing
     /// it). Rejects the whole bundle *regardless* of `es-atomic`, because the verdict asserts a
@@ -149,6 +153,19 @@ impl fmt::Display for RejectionReport {
 
 impl std::error::Error for RejectionReport {}
 
+/// The largest retention [`ES_TTL`] may ask for: a thousand years in milliseconds.
+///
+/// Not an opinion about how long an event should live — a retention beyond this is
+/// indistinguishable from never-evict, which `es-ttl`'s absence already expresses. It exists so
+/// that `ingestion_time + ttl` cannot overflow at Gate 2, where the arithmetic happens. Gate 2
+/// saturates as well, since it must be total for whatever the log holds; catching it here is what
+/// lets a caller who fat-fingered a retention hear about it on the connection instead of
+/// silently receiving a different one.
+///
+/// Unlike [`SubmissionLimits`] this is not operator-tunable, because it is not a policy: it is
+/// the point past which the arithmetic stops being representable.
+pub const MAX_TTL_MILLIS: i64 = 1_000 * 365 * 24 * 60 * 60 * 1_000;
+
 /// Operator-set admission limits. event-sorcerer imposes none of its own — a bundle is bounded
 /// by what one RAFT entry and one `apply()` pass can carry, which is a deployment property, not
 /// something this crate should pick a number for.
@@ -188,11 +205,12 @@ pub trait BundleValidator: Send + Sync {
 /// coherent for a validator to judge, and running validators over garbage invites them to
 /// report confusing secondary failures.
 ///
-/// Note what is *here* rather than in [`structural_checks`]: rejecting a caller-supplied
-/// `es-ingested-at`, and the operator's part limit. Neither may reject an already-committed
-/// entry — the leader stamps `es-ingested-at` itself before replicating, and a limit is
-/// leader-local — so Gate 2 re-runs [`structural_checks`] alone. The byte limit is
-/// [`check_encoded_size`], kept separate so nothing encodes a bundle purely to measure it.
+/// Note what is *here* rather than in [`structural_checks`]: rejecting the caller-supplied
+/// server-assigned headers (`es-ingested-at`, `es-governing-ttl`), and the operator's part
+/// limit. None may reject an already-committed entry — the leader stamps both headers itself
+/// before replicating, and a limit is leader-local — so Gate 2 re-runs [`structural_checks`]
+/// alone. The byte limit is [`check_encoded_size`], kept separate so nothing encodes a bundle
+/// purely to measure it.
 pub fn gate_one(
     bundle: &Bundle,
     limits: &SubmissionLimits,
@@ -212,10 +230,12 @@ pub fn gate_one(
     // that every replica then derives `observed-at` and `delete_after` from. A caller supplying
     // it is told so rather than having it silently overwritten, since a caller who believes they
     // control ingestion time has a bug worth hearing about.
-    if bundle.headers.contains(ES_INGESTED_AT) {
-        rejections.push(Rejection::bundle(format!(
-            "{ES_INGESTED_AT} is assigned by the server and must not be supplied"
-        )));
+    for name in [ES_INGESTED_AT, ES_GOVERNING_TTL] {
+        if bundle.headers.contains(name) {
+            rejections.push(Rejection::bundle(format!(
+                "{name} is assigned by the server and must not be supplied"
+            )));
+        }
     }
 
     if rejections.is_empty() {
@@ -327,14 +347,7 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
     // headers on a part are: a caller who sets `es-topic` once on the envelope expecting it to
     // apply to every part would otherwise have it silently dropped while each part is rejected
     // for missing the header they thought they had supplied.
-    for name in [
-        ES_TOPIC,
-        ES_ID,
-        ES_EVENT_KIND,
-        ES_LINKS,
-        ES_POSITIONS,
-        ES_HOP_COUNT,
-    ] {
+    for name in PART_ONLY_HEADERS {
         if bundle.headers.contains(name) {
             out.push(Rejection::bundle(format!(
                 "{name} describes one event and belongs on a part, not on the outer message"
@@ -419,6 +432,22 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
                 out.push(Rejection::part(
                     index,
                     format!("{ES_HOP_COUNT} must be a non-negative integer, got {hops:?}"),
+                ));
+            }
+        }
+
+        // Checked here rather than at Gate 2 so a caller who fat-fingers a retention is told on
+        // the connection. Gate 2 clamps it against the governing ceiling, but an unparseable
+        // value there would have to be treated as "no request" — silently granting the longest
+        // retention the group allows, which is the wrong way for this to fail.
+        if let Some(requested) = part.headers.get(ES_TTL) {
+            if !matches!(requested.trim().parse::<i64>(), Ok(0..=MAX_TTL_MILLIS)) {
+                out.push(Rejection::part(
+                    index,
+                    format!(
+                        "{ES_TTL} must be a non-negative integer of at most {MAX_TTL_MILLIS} \
+                         milliseconds, got {requested:?}"
+                    ),
                 ));
             }
         }
@@ -559,6 +588,9 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         bundle
             .headers
             .set(crate::bundle::ES_INGESTED_AT, "1757548800000");
+        bundle
+            .headers
+            .set(crate::bundle::ES_GOVERNING_TTL, "7776000000");
         let replicated = crate::bundle::decode(&crate::bundle::encode(&bundle)).expect("decode");
 
         assert!(
@@ -567,6 +599,73 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         );
         // Gate 1, by contrast, still rejects it — the stamp is the server's to set.
         assert!(check(&replicated).is_err());
+    }
+
+    /// Both server-assigned headers are refused on the way in, not silently overwritten: a
+    /// caller who believes they control retention has a bug worth hearing about, and the
+    /// governing ceiling is the group's to set, not the publisher's.
+    #[test]
+    fn rejects_a_caller_supplied_governing_ttl() {
+        let mut outer = Headers::new();
+        outer.push(ES_GOVERNING_TTL, "1000");
+        let bundle = Bundle::new(outer, vec![good_part()]);
+
+        let report = check(&bundle).expect_err("should reject");
+
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+        assert!(reasons(&report)[0].contains(ES_GOVERNING_TTL));
+        // Gate 2 must not re-raise it, or a stamped entry would be rejected after committing.
+        assert!(structural_checks(&bundle).is_empty());
+    }
+
+    #[test]
+    fn rejects_an_es_ttl_that_is_not_a_non_negative_integer() {
+        for bad in ["soon", "-1", "1.5", ""] {
+            let mut part = good_part();
+            part.headers.push(ES_TTL, bad);
+            let bundle = Bundle::new(Headers::new(), vec![part]);
+
+            let report = check(&bundle).expect_err("{bad:?} should be rejected");
+
+            assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+            assert!(reasons(&report)[0].contains(ES_TTL), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_a_zero_es_ttl() {
+        // Zero is "expire at ingestion", not a malformed value — an odd thing to ask for, but a
+        // coherent one, and rejecting it would be the gate inventing policy.
+        let mut part = good_part();
+        part.headers.push(ES_TTL, "0");
+
+        assert!(check(&Bundle::new(Headers::new(), vec![part])).is_ok());
+    }
+
+    #[test]
+    fn rejects_es_ttl_on_the_outer_message() {
+        // Retention is per event. A caller setting it once on the envelope expecting it to
+        // apply to every part would otherwise have it silently dropped, and every part would
+        // quietly take the governing ceiling instead.
+        let mut outer = Headers::new();
+        outer.push(ES_TTL, "1000");
+        let bundle = Bundle::new(outer, vec![good_part()]);
+
+        let report = check(&bundle).expect_err("should reject");
+
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+        assert!(reasons(&report)[0].contains(ES_TTL));
+    }
+
+    #[test]
+    fn rejects_a_governing_ttl_on_a_part() {
+        let mut part = good_part();
+        part.headers.push(ES_GOVERNING_TTL, "1000");
+        let bundle = Bundle::new(Headers::new(), vec![part]);
+
+        let report = check(&bundle).expect_err("should reject");
+
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
     }
 
     #[test]
@@ -658,11 +757,13 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         }
     }
 
-    /// A part-scoped verdict fails the whole submission in both modes *while Gate 2 is
-    /// unimplemented*. Honouring `es-atomic: false` here would mean discarding the verdict
-    /// rather than acting on it — nothing downstream can omit one part yet, so the event would
-    /// commit and be reported `applied`, turning the validator off entirely on a one-event
-    /// bundle. Revisit with increment two.
+    /// A part-scoped verdict raised at *Gate 1* fails the whole submission in both modes,
+    /// permanently — not as a gap. Gate 1 is speculative and leader-local, so it has no
+    /// authority to omit a part; honouring `es-atomic: false` here would mean discarding the
+    /// verdict rather than acting on it, and the event would commit and be reported `applied`,
+    /// turning the validator off entirely on a one-event bundle. The split the header describes
+    /// is enforced authoritatively in `storage::demux`, which omits a rejected part under
+    /// `es-atomic: false` and rolls the bundle back under `true`.
     #[test]
     fn a_part_scoped_validator_verdict_fails_the_submission_in_both_modes() {
         let reject = RejectPart(1);

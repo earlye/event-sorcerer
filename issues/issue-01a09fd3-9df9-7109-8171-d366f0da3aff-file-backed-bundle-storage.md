@@ -15,7 +15,7 @@ then copies each part's body again into event rows:
 "`apply()` splits the multipart message into parts and inserts them
 into the global per-group event store ... Nothing retains the raw
 multipart message past that point"
-(`issue-019f8c19-...-event-bundle-mechanism.md:171-176`). That is two
+(`resolved-019f8c19-...-event-bundle-mechanism.md:171-176`). That is two
 copies with different lifetimes — the log's bounded by compaction, the
 store's by per-event `delete_after`.
 
@@ -56,7 +56,7 @@ TTL to compaction, the coupling
 `issue-019f67cd-...-per-group-storage-layout.md:55-65` exists to break
 ("each topic's own copy is purged independently by that topic's own
 TTL. No shared cadence, no conflict") and which
-`issue-019f8c19-...:196-202` names as the reason a bundles-table
+`resolved-019f8c19-...:196-202` names as the reason a bundles-table
 pointer design would fail.
 
 **Hardlinks resolve it exactly.** Two directory entries, one inode.
@@ -81,7 +81,7 @@ index.** One inode regardless of part count. Byte-exactness is literal
 rather than reconstructed: the file *is* what the client sent, so a
 lagging follower's re-send is a `sendfile` and signature verification
 over the whole document remains possible indefinitely — which is the
-property `issue-019f8c19-...:329-345` cites when choosing raw bytes
+property `resolved-019f8c19-...:329-345` cites when choosing raw bytes
 for the entry payload in the first place. Per-part space is not
 reclaimable by deletion, only by crypto-shredding, so a part's bytes
 persist until the whole bundle dies.
@@ -109,7 +109,7 @@ this design.
 
 ## What this changes about the rejected pointer design
 
-`issue-019f8c19-...:178-196` rejected event rows as
+`resolved-019f8c19-...:178-196` rejected event rows as
 `(bundle-id, offset)` pointers into a retained raw message. The
 objection was retention, not structure: "an event row would then be an
 *index entry*, so evicting it deletes a pointer and leaves the body
@@ -169,7 +169,7 @@ with it.
   wants a benchmark rather than a guess; it is the one number here
   that cannot be reasoned to.
 - **A file write is outside SQL**, which
-  `issue-019f8c19-...:490-491` forbids for anything participating in
+  `resolved-019f8c19-...:490-491` forbids for anything participating in
   a bundle's atomicity: "A plugin's effects must live entirely inside
   the transaction. Anything outside SQL survives a rollback and breaks
   all-or-nothing." The write must therefore precede the transaction
@@ -208,7 +208,7 @@ with it.
   entry storage (`:36`).
 - `event-sorcerer-sdk/src/storage/state_machine.rs` — the placeholder
   `applied` table (`:35`) that increment two removes.
-- `issues/issue-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
+- `issues/resolved/resolved-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
   — bodies-in-rows (`:171-176`), the rejected pointer design and its
   retention objection (`:178-202`), raw bytes as the entry payload
   (`:329-345`), and the effects-inside-the-transaction rule

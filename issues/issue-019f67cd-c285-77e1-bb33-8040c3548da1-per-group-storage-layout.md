@@ -127,7 +127,7 @@ behaves as required (`turso-conformance`, `just conformance`), so no
 patch is requested. The suite stays as the regression guard, since
 NQAF re-mirrors reconstruct fork changes lossily.
 
-## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
+## Carried in from grilling `resolved-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
 
 **The per-topic-table split is now the underdog against
 `global-per-group-event-store`'s single shared table.** A bundle is one

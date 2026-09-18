@@ -42,7 +42,7 @@ remote, shipped to both mobile platforms from one Rust core via UniFFI.
   Put the FFI surface in a thin facade with concrete error enums and
   owned plain types instead. The cheap moment to shape it is the rework
   `issue-019f6760-...-events-api.md` and
-  `issue-019f8c19-...-event-bundle-mechanism.md` already plan for this
+  `resolved-019f8c19-...-event-bundle-mechanism.md` already plan for this
   surface (`submit(Vec<u8>)` is explicitly slated to be replaced), not
   after Swift bindings are first attempted.
 - **One facade core, two binding adapters — FFI-expressible and

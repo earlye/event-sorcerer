@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::Parser;
+use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use uuid::Uuid;
 
 /// Matches `vision.md`'s `instance={uuidv7} rafts={peer},{peer},{peer}` CLI shape.
@@ -54,6 +55,47 @@ pub struct Cli {
     /// `--max-bundle-bytes`.
     #[arg(long)]
     pub max_bundle_parts: Option<usize>,
+
+    /// The group's governing TTL ceiling, in milliseconds. Unset means unlimited.
+    ///
+    /// Unlike the two limits above this is *not* purely leader-local in its effect: it is
+    /// stamped into every bundle this node proposes and clamps each event's retention at apply
+    /// time, `effective = min(requested, governing)`. Stamped rather than consulted per-member
+    /// because members reading their own configuration would compute different retentions for
+    /// the same event and diverge. Until group configuration is itself replicated state, the
+    /// ceiling in force is whichever leader accepted the bundle, so every member of a group
+    /// should be given the same value.
+    ///
+    /// "Unlimited" is a deliberate choice rather than an accident of leaving it unset — a
+    /// ceiling that could not be unlimited would forbid never-evict events outright.
+    ///
+    /// Bounded at startup rather than silently clamped later, and bounded to the same ceiling
+    /// a per-event `es-ttl` gets so the two agree. `with_governing_ttl` clamps as well, since a
+    /// value above `i64::MAX` cannot survive the round trip through the stamped header and
+    /// would reject every write in the group — but an operator who typed the wrong number
+    /// should hear about it here, not discover it in per-part verdicts.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=MAX_TTL_MILLIS as u64))]
+    pub governing_ttl_millis: Option<u64>,
+
+    /// How often this node runs a TTL eviction pass, in seconds. Zero disables it.
+    ///
+    /// Every member may run the loop; only the leader gets anywhere, since proposing a chunk is
+    /// an ordinary write. A follower's pass is refused with `ForwardToLeader` and stays quiet.
+    #[arg(long, default_value_t = 30)]
+    pub ttl_interval_secs: u64,
+
+    /// Rows one eviction chunk may remove. Larger trades a longer applier stall for fewer log
+    /// entries; the value is reasoned about but unmeasured.
+    ///
+    /// Bounded here as well as clamped at apply time, because the apply-time clamp is a safety
+    /// floor and ceiling rather than a correction: `0` would clamp *up* to 1 and quietly reduce
+    /// this node to a row or two per pass, which reads as harmless and is not.
+    #[arg(
+        long,
+        default_value_t = event_sorcerer_sdk::ttl::DEFAULT_MAX_EVENTS,
+        value_parser = clap::value_parser!(u64).range(1..=event_sorcerer_sdk::ttl::MAX_MAX_EVENTS),
+    )]
+    pub ttl_chunk_events: u64,
 }
 
 impl Cli {
@@ -105,7 +147,61 @@ impl FromStr for PeerSpec {
 mod tests {
     use std::str::FromStr;
 
+    use super::Cli;
     use super::PeerSpec;
+    use clap::Parser;
+
+    /// Base arguments every parse test needs, so each test states only what it is about.
+    fn base() -> Vec<&'static str> {
+        vec![
+            "api",
+            "--instance",
+            "019f5ee7-e086-7042-9404-484c9cb14449",
+            "--storage-root",
+            "/tmp/es-cli-test",
+            "--http-addr",
+            "127.0.0.1:9001",
+        ]
+    }
+
+    /// A `value_parser` range whose `default_value_t` falls outside it panics when the command
+    /// is built, not when the flag is used — so a mistake there takes the binary down at
+    /// startup for everyone, including operators who never pass the flag. Nothing else in the
+    /// suite builds the parser.
+    #[test]
+    fn defaults_are_inside_their_own_ranges() {
+        let cli = Cli::try_parse_from(base()).expect("the defaults must parse");
+        assert_eq!(
+            cli.ttl_chunk_events,
+            event_sorcerer_sdk::ttl::DEFAULT_MAX_EVENTS
+        );
+        assert_eq!(cli.ttl_interval_secs, 30);
+        assert_eq!(cli.governing_ttl_millis, None);
+    }
+
+    /// The bound exists so an operator hears about a bad ceiling before any traffic, rather
+    /// than discovering it as `"outcome": "rejected"` on every write in the group.
+    #[test]
+    fn a_governing_ttl_above_the_stampable_ceiling_is_refused_at_startup() {
+        let mut args = base();
+        args.extend(["--governing-ttl-millis", "18446744073709551615"]);
+
+        let err = Cli::try_parse_from(args).expect_err("should be refused");
+
+        assert!(err.to_string().contains("is not in"), "{err}");
+    }
+
+    /// Zero would clamp *up* to one at apply time and quietly reduce this node to a row per
+    /// pass, which the flag's own help text would make sound harmless.
+    #[test]
+    fn a_zero_chunk_size_is_refused_at_startup() {
+        let mut args = base();
+        args.extend(["--ttl-chunk-events", "0"]);
+
+        let err = Cli::try_parse_from(args).expect_err("should be refused");
+
+        assert!(err.to_string().contains("is not in"), "{err}");
+    }
 
     #[test]
     fn parses_valid_id_at_url() {

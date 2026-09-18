@@ -34,7 +34,7 @@ routing**, the API-layer composition problem.
 
 ## Blocked by
 
-- `issue-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
+- `resolved-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
   — group-bootstrap (see 2026-07-22 Grill Log entry) wants to submit a
   real `group.created`+`topic.created` atomic bundle once a group's
   RAFT cluster initializes; that requires a real Event type and the
@@ -86,7 +86,7 @@ below):
   (an opaque uuid, like `--instance`/`--rafts` peer ids today) — see
   Grill Log and "Blocked by" above for why tying it to a real
   `group.created` event bundle is deferred to
-  `issue-019f8c19-...-event-bundle-mechanism.md` rather than done here.
+  `resolved-019f8c19-...-event-bundle-mechanism.md` rather than done here.
 - No `event-sorcerer-sdk` changes required (unchanged from the prior
   grill session).
 
@@ -158,6 +158,6 @@ below):
   the codebase yet (`EventSorcererNode::submit` is raw-bytes-only, no
   `Event` type, no `atomic` bundle policy) — that's `events-api`'s and
   `per-group-storage-layout`'s territory. Spun out as its own issue,
-  `issue-019f8c19-...-event-bundle-mechanism.md`, and this issue is now
+  `resolved-019f8c19-...-event-bundle-mechanism.md`, and this issue is now
   marked as blocked by it rather than absorbing that work itself. See
   "Blocked by" above.

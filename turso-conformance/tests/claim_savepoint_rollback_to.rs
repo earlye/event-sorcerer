@@ -24,7 +24,7 @@
 //! modes are probed: plain `BEGIN` is what `apply()` opens today, `BEGIN
 //! CONCURRENT` is what the per-group storage layout depends on and the likelier
 //! place for savepoints to be half-implemented. See
-//! `issues/issue-019f8c19-...-event-bundle-mechanism.md`.
+//! `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md`.
 //!
 //! Green as of turso `4b59a37f`, verified not to be vacuous: an unknown
 //! savepoint name errors, a double `RELEASE` errors the second time, and

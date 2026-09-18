@@ -1616,8 +1616,32 @@ many-part bundle on a high-volume topic could otherwise accumulate.
   caller — the log index does not exist until the entry is appended.
 - `es-hop-count` — integer, counting forwards from `0`; makes
   provenance stripping detectable (see Event provenance).
+- `es-ttl` — integer milliseconds of requested retention, from this
+  event's ingestion. Optional, and absent counts as *infinity* rather
+  than as zero, so an event that asks for nothing takes the group's
+  governing ceiling. The stored `delete_after` is
+  `ingestion_time + min(requested, governing)`; shorter per-event
+  retentions are honoured and only longer ones are clamped, so a
+  metrics topic wanting an hour under a 90-day ceiling gets an hour.
 - `body` — the caller's raw payload bytes, untouched by any of the
   above.
+
+Two further headers exist on the **outer message only**, and are
+server-assigned rather than caller-supplied — a caller sending either
+is rejected at Gate 1 rather than having it silently overwritten:
+
+- `es-ingested-at` — the leader's single clock reading, stamped after
+  Gate 1 and before the bundle is re-encoded, so the replicated bytes
+  carry it. (Gate 1 runs against exactly what the caller sent, which is
+  why the stamp lands after it rather than before.) Every member
+  derives `delete_after` from this rather than reading its own clock,
+  and an eviction chunk reads its cutoff from it for the same reason
+  (`docs/adr/0005-log-driven-ttl-eviction.md`).
+- `es-governing-ttl` — the group's governing TTL ceiling in
+  milliseconds, absent meaning unlimited. Stamped rather than read from
+  each member's configuration, because the clamp above happens at apply
+  time and members consulting their own config would compute different
+  retentions for the same event.
 
 **One concrete pitfall to guard against from day one: header values
 must be percent-encoded whenever they carry arbitrary free text.** Any

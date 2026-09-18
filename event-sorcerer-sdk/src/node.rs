@@ -24,10 +24,13 @@ use crate::bundle::validate::BundleValidator;
 use crate::bundle::validate::Rejection;
 use crate::bundle::validate::RejectionReport;
 use crate::bundle::validate::SubmissionLimits;
+use crate::bundle::validate::MAX_TTL_MILLIS;
 use crate::bundle::Bundle;
 use crate::network::NetworkFactory;
+use crate::storage::event_store::Probe;
 use crate::storage::LogStore;
 use crate::storage::StateMachineStore;
+use crate::storage::StoredEvent;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
 use crate::types::Node;
@@ -44,6 +47,14 @@ pub struct EventSorcererNode {
     /// Speculative pre-checks run on the leader before anything is proposed. Never
     /// authoritative; Gate 2 re-decides inside `apply()`.
     validators: Vec<Arc<dyn BundleValidator>>,
+    /// The group's governing TTL ceiling in milliseconds, `None` meaning unlimited. Stamped
+    /// into every bundle this node proposes, so that `apply()` clamps against one value on
+    /// every member rather than each consulting its own configuration.
+    ///
+    /// `u64` because it is a duration, not an instant: a negative ceiling would give every event
+    /// in the group a `delete_after` before its own ingestion — born expired, and removed by the
+    /// first chunk — and there is no reason to let that be expressible.
+    governing_ttl: Option<u64>,
 }
 
 impl EventSorcererNode {
@@ -75,6 +86,7 @@ impl EventSorcererNode {
             state_machine,
             limits: SubmissionLimits::default(),
             validators: Vec::new(),
+            governing_ttl: None,
         })
     }
 
@@ -90,6 +102,29 @@ impl EventSorcererNode {
     /// side-effect-free.
     pub fn with_validator(mut self, validator: Arc<dyn BundleValidator>) -> Self {
         self.validators.push(validator);
+        self
+    }
+
+    /// Sets the group's governing TTL ceiling, in milliseconds.
+    ///
+    /// Unlike [`Self::with_limits`], this is *not* a leader-local knob in the same harmless
+    /// sense: it is stamped into the entry rather than consulted at apply time, precisely so
+    /// that members cannot compute different retentions for the same event. The ordinary
+    /// consequence is that the ceiling in force is whichever leader accepted the bundle — the
+    /// same property a rate limit has, and it disappears once group configuration is itself
+    /// replicated state, at which point the leader reads this from there instead.
+    ///
+    /// Unset means unlimited, which is a deliberate group-level decision rather than an
+    /// accident: a governing TTL that could not be unlimited would forbid never-evict events
+    /// outright.
+    /// Clamped to [`MAX_TTL_MILLIS`], for the same reason that constant exists and with the same
+    /// loss of nothing: a ceiling beyond it is indistinguishable from unlimited, which `None`
+    /// already expresses. The clamp is not cosmetic — the ceiling is stamped as a decimal string
+    /// and read back as an `i64` at Gate 2, so a value above `i64::MAX` would parse-fail there
+    /// and reject *every bundle the group accepts*, on every member, permanently, while the node
+    /// started normally and `/client/write` kept answering 200.
+    pub fn with_governing_ttl(mut self, governing_ttl: Option<u64>) -> Self {
+        self.governing_ttl = governing_ttl.map(|ttl| ttl.min(MAX_TTL_MILLIS as u64));
         self
     }
 
@@ -155,7 +190,14 @@ impl EventSorcererNode {
 
         bundle
             .headers
-            .set(bundle::ES_INGESTED_AT, ingested_at_millis().to_string());
+            .set(bundle::ES_INGESTED_AT, now_millis().to_string());
+        if let Some(governing_ttl) = self.governing_ttl {
+            bundle
+                .headers
+                .set(bundle::ES_GOVERNING_TTL, governing_ttl.to_string());
+        }
+        // An unset ceiling stamps nothing rather than stamping a sentinel: absence already means
+        // unlimited at Gate 2, and a sentinel would be a second spelling of the same fact.
         let message = bundle::encode(&bundle);
 
         if let Some(rejection) = check_encoded_size(message.len(), &self.limits) {
@@ -166,8 +208,15 @@ impl EventSorcererNode {
         Ok(resp.data)
     }
 
-    pub async fn read_applied(&self) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
-        self.state_machine.read_applied().await
+    /// Every event this member has stored, in position order.
+    pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
+        self.state_machine.read_events().await
+    }
+
+    /// `ttl-manager`'s probe: does this member hold anything a chunk with this cutoff would
+    /// remove? Advisory — it decides only whether to propose a chunk.
+    pub async fn probe(&self, table: &str, cutoff: i64) -> anyhow::Result<Probe> {
+        self.state_machine.probe(table, cutoff).await
     }
 
     /// Initializes a pristine cluster with the given member set (which may be just this node,
@@ -225,11 +274,18 @@ impl EventSorcererNode {
 /// A plain integer rather than a formatted timestamp: this value is compared and added to (a
 /// TTL) far more often than it is displayed, and an unambiguous integer avoids committing the
 /// wire format to a date-library dependency before the event store needs one.
-fn ingested_at_millis() -> u128 {
+///
+/// Every caller is outside `apply()` — the leader stamping an entry, or `ttl-manager` deciding
+/// whether to propose a chunk. `apply()` itself never reads a clock; it reads the stamp the
+/// entry carries.
+pub(crate) fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_millis() as i64)
         // A clock before the epoch is a misconfigured host, not a recoverable condition worth
-        // propagating through every publish; 0 keeps the value monotone-ish and obviously wrong.
+        // propagating through every publish. `0` is chosen to be obviously wrong *and* harmless
+        // in both directions it now travels: as a leader stamp every TTL'd event would be born
+        // expired, and as `ttl-manager`'s probe cutoff nothing would ever be found to evict —
+        // so a host this broken stops evicting rather than over-evicting.
         .unwrap_or(0)
 }

@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use api::cli::Cli;
 use api::routes;
 use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
+use event_sorcerer_sdk::ttl::TtlManager;
 use event_sorcerer_sdk::EventSorcererNode;
 use tracing_subscriber::EnvFilter;
 
@@ -38,8 +40,21 @@ async fn main() -> anyhow::Result<()> {
             .with_limits(SubmissionLimits {
                 max_encoded_bytes: args.max_bundle_bytes,
                 max_parts: args.max_bundle_parts,
-            }),
+            })
+            .with_governing_ttl(args.governing_ttl_millis),
     );
+
+    // Routine TTL eviction is log-anchored, so something has to propose the entries that carry
+    // it (`docs/adr/0005-log-driven-ttl-eviction.md`). Every member runs this; only the leader
+    // gets anywhere, and a follower's refusal is classified as routine rather than logged as a
+    // fault. Without it a node stores `delete_after` and never acts on it.
+    if args.ttl_interval_secs > 0 {
+        let manager = TtlManager::new(node.clone()).with_max_events(args.ttl_chunk_events);
+        let interval = Duration::from_secs(args.ttl_interval_secs);
+        tokio::spawn(manager.run(interval));
+    } else {
+        tracing::warn!("ttl eviction disabled; events will outlive their retention");
+    }
 
     if args.bootstrap_leader {
         api::spawn_bootstrap(

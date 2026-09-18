@@ -49,7 +49,7 @@ faster than one commit round-trip. Not durable, not authoritative —
 low risk if it misses. Unresolved: is this in scope for `events-api`
 now, or deferred alongside the two mitigations above?
 
-## Carried in from grilling `issue-019f8c19-...-event-bundle-mechanism.md` (2026-09-11)
+## Carried in from grilling `resolved-019f8c19-...-event-bundle-mechanism.md` (2026-09-11)
 
 **Quota dimensions should gain "novel topic names per identity per
 interval."** If publishing to an unknown topic auto-creates it (open in

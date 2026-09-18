@@ -1,6 +1,6 @@
-//! Client harness — plain HTTP, no WebSocket. This milestone's state machine still records
-//! entries whole rather than demuxing them, so the integration test (and a human with `curl`)
-//! polls `GET /client/read` rather than watching a push channel.
+//! Client harness — plain HTTP, no WebSocket. There is no push channel yet, so the integration
+//! test (and a human with `curl`) polls `GET /client/read`, which serves the demuxed event store
+//! rather than the entries it was demuxed from.
 //!
 //! `POST /client/write` takes a **bundle**: the request's `es-*` headers and raw body, exactly
 //! as `POST /events/v1/{group}` eventually will. It is still the toy harness — group scoping and
@@ -19,6 +19,7 @@ use axum::Json;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
+use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::types::AppResponse;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
@@ -159,6 +160,6 @@ async fn write(
 
 async fn read(
     State(node): State<Arc<EventSorcererNode>>,
-) -> Result<Json<Vec<(u64, Vec<u8>)>>, (StatusCode, String)> {
-    respond("client/read", node.read_applied().await)
+) -> Result<Json<Vec<StoredEvent>>, (StatusCode, String)> {
+    respond("client/read", node.read_events().await)
 }

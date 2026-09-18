@@ -100,7 +100,18 @@ pub enum Outcome {
     /// both atomicity modes: the transaction commits intact with one fewer insert, which is
     /// what makes a bundle-level atomicity knob unnecessary for dedup.
     Duplicate,
-    /// Rejected at Gate 2 by a topic, authz, or plugin verdict.
+    /// Gate 2 refused this part, with the reason.
+    ///
+    /// Deterministic on every member by construction: a rejection is decided from the entry's own
+    /// bytes and from apply-visible state, never from a clock or from member-local storage shape.
+    /// That is what lets `apply()` stay total — every member independently decides "no" and moves
+    /// on, where an `apply()` that *errored* would re-fail forever.
+    ///
+    /// Causes today: a bundle that will not decode or fails the re-run of Gate 1's structural
+    /// checks, a missing or unparseable `es-ingested-at`, an `es-ttl` outside its permitted
+    /// range, a malformed TTL chunk body, a chunk naming a table that does not exist or is not a
+    /// plain identifier, and the restatement every part receives when an atomic bundle rolls
+    /// back. Topic, authz and plugin verdicts join this list when they are built.
     Rejected(String),
 }
 

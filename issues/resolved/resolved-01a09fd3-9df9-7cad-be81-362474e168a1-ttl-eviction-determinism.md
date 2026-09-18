@@ -22,7 +22,7 @@
 > `projection-entry.ttl_chunk` handlers need an event-store schema
 > carrying `delete_after` and an event-kind demux to dispatch from,
 > and both are increment two of
-> `issue-019f8c19-...-event-bundle-mechanism.md` — the increment this
+> `resolved-019f8c19-...-event-bundle-mechanism.md` — the increment this
 > issue was blocking. That block is now lifted, and the mechanism is
 > recorded there, along with the chunk-size benchmark, which has
 > nothing to measure until the handlers exist.
@@ -76,7 +76,7 @@ bytes, different state and different `AppResponse`. Nothing in the
 input distinguishes the two outcomes.
 
 **What this contradicts.**
-`issue-019f8c19-...-event-bundle-mechanism.md:303-310` places dedup at
+`resolved-019f8c19-...-event-bundle-mechanism.md:303-310` places dedup at
 Gate 2 on the grounds that apply-time state is identical everywhere:
 dedup conflicts "are perfectly deterministic at
 Gate 2 since the state they read is an Atomic-tier projection
@@ -408,7 +408,7 @@ Two operative rules fall out:
   Anything wanting historical bodies at apply time is asking for a
   possible cold-storage fetch inside the state machine, and a *failed*
   fetch is worse than divergence — an `apply()` that errors is the one
-  genuine poison pill (`issue-019f8c19-...:290-294`). Nothing in the
+  genuine poison pill (`resolved-019f8c19-...:290-294`). Nothing in the
   plugin contract hands a plugin a historical body today —
   `issue-01a08744-...:219-221` scopes the invocation *input* to the
   bundle being applied — but it describes what a plugin is given
@@ -540,7 +540,7 @@ is deferred rather than answered:**
 
 ## Blocking
 
-- ~~`issues/issue-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
+- ~~`issues/resolved/resolved-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
   — increment two implements Gate 2, whose dedup path is the thing
   this defect breaks. The demux loop cannot be written against a
   substrate whose contents differ per member at a given log index, so
@@ -845,7 +845,7 @@ is deferred rather than answered:**
   archived body.** Cold storage makes a read slow or failing; a fetch
   inside `apply()` is ambient nondeterminism, and a *failed* fetch is
   worse than divergence — it is an `apply()` that errors, which
-  `issue-019f8c19-...:290-294` names as the one genuine poison pill.
+  `resolved-019f8c19-...:290-294` names as the one genuine poison pill.
   The plugin contract does not currently hand a plugin anything
   archivable: `issue-01a08744-...:219-221` describes the invocation
   input as the bundle being applied — "invoked per-part, with the

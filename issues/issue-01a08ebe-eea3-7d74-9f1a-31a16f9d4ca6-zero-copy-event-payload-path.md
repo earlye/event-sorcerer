@@ -2,7 +2,7 @@
 
 ## Context
 
-Surfaced while implementing `issue-019f8c19-...-event-bundle-mechanism.md`'s
+Surfaced while implementing `resolved-019f8c19-...-event-bundle-mechanism.md`'s
 first increment (the bundle MIME codec). Deliberately deferred: this is
 an optimization, not a correctness gap, and the representation it would
 change is entirely internal to `event-sorcerer-sdk/src/bundle/`.
@@ -87,7 +87,7 @@ decision either way, which is why it was not worth settling up front.
   `Value::Blob` bind.
 - `standards.md` (Vendored dependency: Turso; Patching forked
   dependencies via NQAF).
-- `issues/issue-019f8c19-...-event-bundle-mechanism.md` — where this
+- `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` — where this
   surfaced.
 
 ## Next steps
