@@ -710,9 +710,9 @@ the group (a different layer entirely from the events pipeline — group
 membership, not group *content*), the group-topic already trivially
 exists (Causal tracing/Carrying causal-tracing metadata over the
 wire), so the very next thing that happens is submitting one atomic
-bundle into it: `group.created {id: group-id, name, rbac}` followed by
-`topic.created` for whatever topics every group should always have
-(e.g. its own metrics topic — see `metrics-as-events-convention`), all
+bundle into it: ~~`group.created {id: group-id, name, rbac}` followed
+by `topic.created` for whatever topics every group should always have
+(e.g. its own metrics topic — see `metrics-as-events-convention`)~~, all
 via the `atomic` bundle policy specifically, not `lenient` — a group
 existing with some of its standard topics missing would be a genuinely
 broken, half-initialized state, not a case to tolerate partial
@@ -723,9 +723,28 @@ name/RBAC) — a third instance of the same mechanism, not a new one.
 No deterministic/reserved ids are needed anywhere in this sequence:
 RAFT's own replication already gets every replica to agree on whatever
 id the bootstrapping submitter picked, the same as any other committed
-event, and idempotent re-bootstrap (don't create a second metrics
+event, and ~~idempotent re-bootstrap (don't create a second metrics
 topic on restart) is handled by checking topic-name uniqueness before
-submitting, not by minting a predictable id.
+submitting, not by minting a predictable id~~.
+
+**Superseded, while grilling `multi-group-instantiation-routing`: the
+bundle's contents are operator-supplied, not a shape the server
+knows.** `POST /cluster/{group}/init` takes the bundle as an optional
+`multipart/x-es-bundle` body, decodes it with the existing codec and
+submits it verbatim; `api` constructs no payloads. `name` became a
+`group.configured {key, value}` entry, RBAC belongs to
+Authentication and authorization, and no topic list is required at all
+since a topic is effectively auto-created on first write — so what
+goes in the bundle is per-deployment policy. The `atomic` policy still
+applies, and the server still checks one thing: a `group.created`
+part's `es-id` must be the group being created. See
+`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`.
+
+**Superseded, same grill: re-bootstrap idempotency needs no
+uniqueness check.** The submit is gated on a successful
+`initialize()`, and openraft refuses to initialize an
+already-initialized group, so a restart never re-submits and the
+bootstrap flag can stay in a deployment's config permanently.
 
 **Only the group-topic and the global per-group event stream (Data
 storage model) trivially exist — everything else bootstraps via this
@@ -1735,7 +1754,7 @@ the common case (one event) stays exactly as already specified.
 its raw payload, untouched — MIME parts carry binary content natively,
 so this doesn't reopen the base64 problem SSE would have caused.
 
-**A bundle is itself an event, referable from its own parts' `es-links`
+~~**A bundle is itself an event, referable from its own parts' `es-links`
 — which is what lets a delivered event be traced back to physically
 arriving as part of a bundle, with no new link type needed.** The
 bundle gets its own `es-id` (via headers on the outer, non-part
@@ -1749,7 +1768,17 @@ part — "what happened to bundle X" — separate from each part's own
 `es-id`, which already makes every part independently idempotent/
 retry-safe on its own (resending an entire bundle after a timeout is
 safe without a separate bundle-level dedup key, since each part's own
-`ON CONFLICT DO NOTHING` handles it).
+`ON CONFLICT DO NOTHING` handles it).~~
+
+**Superseded, while grilling `event-bundle-mechanism`: a bundle is not
+an event and has no identity of its own.** It has an *address* —
+`(group, index)` — and an address is all that is needed to say "what
+arrived together," so the own-`es-id`-published-into-the-group-topic
+step is retired: it briefly existed and the address makes it
+unnecessary. Each part's `physical` link points at that address, and
+the audit handle ("what happened to bundle X") is the address too.
+Recorded in `CONTEXT.md`'s **Bundle** entry (`CONTEXT.md:115-126`),
+which is now the definition of record.
 
 **Ack/nack is just a part with `es-event-kind: ack` or `nack` — not a
 separate message shape.** A bare ack/nack with no follow-ons is a

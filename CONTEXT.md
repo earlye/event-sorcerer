@@ -27,6 +27,44 @@ apprentices," but that is a plain-English collection, not a consensus
 unit. The `sorcerer` prefix disambiguates the consensus unit without
 introducing a second concept.
 
+**Topic**:
+The stream an event publishes into, named by its `es-topic` header —
+always required, never absent. A topic exists in two distinct senses,
+and they bootstrap differently. **As a stream** it is just the string
+Gate 2 writes into the event store's `topic` column: any string works,
+nothing checks it against a registry, so a topic comes into existence
+by being published to. **As registry metadata** it is a row in the
+`topics` projection that `topic.created` populates, carrying name,
+RBAC and projection config. The first needs no bootstrap; the second
+does, and self-registers in the group-bootstrap bundle like any other
+projection-backed topic. A third case is not a sense of the topic
+existing at all: an `es-topic` value that is only a label on a control
+submission and is never stored. `"es.ttl"` on a TTL chunk is today's
+only instance — the chunk is applied and discarded before it reaches
+the event store, so the string labels a submission and nothing else.
+That case is being retired: TTL/eviction submissions move into the
+group-topic, after which every `es-topic` value again names a stream,
+registry metadata, or both.
+_Avoid_: treating the absence of a registry row as meaning the topic
+does not exist — events in it are still stored and addressable.
+_Avoid_: reading `"es.ttl"` as a topic in either sense — it is a label
+on a submission that never lands, and it is on its way out.
+
+**Group-topic**:
+The one topic that trivially exists the moment its group does, because
+its name is the group's own id rather than a well-known string. This
+is where control-plane events publish — `group.created`,
+`group.configured`, `topic.created`, `topic.renamed` and their
+projection-type equivalents — which is what closes the chicken-and-egg
+problem of creating a group's very first topic. Being derivable from
+the group id is the whole reason it gets this status: a topic named by
+a fixed string would itself need a `topic.created` to be discoverable.
+_Avoid_: "group-config topic" — group configuration is carried by
+`group.configured` events *in* the group-topic and read back from the
+group-configuration projection; it is not a separate topic, and adding
+one would create a second always-exists exception where the model
+allows only the group-topic and the global per-group event stream.
+
 **Region** (geographic sense):
 A physical location where hardware is running a specific software stack
 (e.g. "US-East," a specific datacenter). Distinct from, and may host,
