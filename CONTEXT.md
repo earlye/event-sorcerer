@@ -8,10 +8,28 @@ from a single laptop up to a multi-region enterprise fleet.
 
 **Instance**:
 An installation of event-sorcerer — a specific `event-sorcerer-sdk` layer bound to
-a specific persistent storage location and a specific UUID identifier,
-executing somewhere, that joins zero, one, or many groups.
+a specific persistent storage location, executing somewhere, that joins zero,
+one, or many groups. An instance has no single identity of its own: it holds one
+**Member identity** per group it joins.
 _Avoid_: deployment, node (when what's meant is the whole installation, not
-a group member)
+a group member); instance id (there is no such thing — identity is per-group)
+
+**Member identity**:
+The UUID by which one instance is known inside one group — openraft's NodeId
+for that group. It is *supplied to* the SDK by the hosting application, never
+minted by event-sorcerer, in the same way an event's `es-id` is supplied. It is
+bound to that group's storage: the SDK refuses to start when the identity it is
+given contradicts the one that storage records, and accepts a new one only when
+that storage is fresh.
+
+Identity is therefore a function of storage durability, which is why it is
+per-group rather than per-instance — storage is per-group. An instance in
+groups A and B that loses A's storage and keeps B's becomes a new member of A
+and remains the same member of B, with no special case. Losing a group's
+storage means losing that identity, which is the intended RAFT semantics: the
+old member is simply gone, and is removed by an ordinary membership change.
+_Avoid_: instance id, node id, `--instance` — each implies one identity per
+installation, which is not the model
 
 **Group**:
 A RAFT consensus unit — the thing with exactly one authoritative writer,
