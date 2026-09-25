@@ -166,8 +166,8 @@ would have to come from a durable per-topic high-water mark, since TTL
 eviction can empty a topic entirely and make `MAX()` restart at zero,
 silently reusing positions on exactly the low-traffic topics most
 likely to fully evict — and that mark would be a hot row on every
-append, contending with the `BEGIN CONCURRENT` throughput
-`per-group-storage-layout` depends on. The RAFT index is given rather
+append, contending with the eventual `BEGIN CONCURRENT` writers
+`single-turso-db-per-group` leaves room for. The RAFT index is given rather
 than derived, monotonic forever, never renumbered by compaction, and
 identical on every replica by construction. `topic` is redundant for
 uniqueness and carried anyway, so a position is self-sufficient for

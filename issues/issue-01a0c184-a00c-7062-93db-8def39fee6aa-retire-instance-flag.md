@@ -67,6 +67,18 @@ The seam is filesystem-shaped, in the sense of Go's `fs.FS`: hand it a
 real filesystem, an in-memory one, or a pointer at a directory embedded
 in the binary.
 
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
+> settles the field as **`storage = { io, name }`** (its grill Q12),
+> matching `Database::open_file(io, path)`. `io` is the live
+> `Arc<dyn turso_core::IO>` described above; `name` is an opaque,
+> IO-interpreted name (a path for `PlatformIO`, a map key for
+> `MemoryIO`). turso derives sidecars by suffixing it (`{name}-wal`,
+> MVCC's log), which the SDK documents so a host copies or wipes them
+> too. The SDK names no file and makes no directories;
+> reference-server default for `PlatformIO`:
+> `{base}/{group-id}/group.db`. If file-backed bundle storage is
+> accepted, `storage` expands to `{ io, fs, name }`.
+
 **This costs almost nothing, because the seam already exists and is
 already threaded.** `turso_core` is a direct dependency
 (`event-sorcerer-sdk/Cargo.toml:8`) and its `IO` trait is public at the
@@ -115,6 +127,10 @@ non-test code — everything else goes through turso, and snapshots never
 touch disk (they are a JSON blob row in `sm_meta`). `turso_core::IO`
 has no directory concept, so those two calls must become no-ops or move
 behind the seam.
+
+> **Updated 2026-09-25 (single-turso-db-per-group grill Q12):** the
+> calls are **deleted**. The SDK makes no directories; a parent that
+> must exist is the IO's or the host's concern.
 
 ### 2. Identity is per-group, not instance-wide
 
@@ -171,6 +187,14 @@ or open it?"**. No backend can today: `turso_db::open`
 (`storage/turso_db.rs:8-18`) is `CREATE TABLE IF NOT EXISTS`-shaped and
 reports open and create identically. Freshness becomes part of the
 storage interface.
+
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
+> rewrites `open` to return `Created | Opened` with the db. Freshness
+> is **schema presence**, checked inside the init transaction — no
+> event-sorcerer tables → `Created` — not file existence, since turso
+> creates the file on open. Foreign tables, or a partial set of ours,
+> are an **error**. That issue reports the signal only; the identity
+> row and the policy stay here.
 
 `instance-id` is a required `Uuid`, not `Option<Uuid>`. An `Option`
 puts policy back in the SDK for the `None` case and yields two code
@@ -240,6 +264,11 @@ endpoint as a liveness ping.
   which was rejected as problematic during the 2026-09-21 grill. One
   `group.db` makes freshness a single unambiguous answer.
 
+  > **Updated 2026-09-25 (single-turso-db-per-group grill):** still
+  > blocked by it. Its `open` returns `Created | Opened` by schema
+  > presence; the db is whatever `storage = { io, name }` names, not a
+  > fixed `group.db`.
+
 ## Blocking
 
 - `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
@@ -261,6 +290,12 @@ open and create identically (`storage/turso_db.rs:8-18`). With the
 `turso_core::IO` trait in hand the signal is cheap — check existence
 before opening with `OpenFlags::Create` — but it is new surface.
 
+> **Updated 2026-09-25 (single-turso-db-per-group grill Q6):** file
+> existence was rejected as the freshness signal — a crash between
+> create and init, or a stray empty file, leaves a file that exists but
+> is fresh. Freshness is **schema presence**, checked inside the init
+> transaction.
+
 **Proposed and not accepted:** identity as a `meta` row in
 `raft_log.db` next to `vote` (so identity and vote share a write path
 and cannot be lost independently — the hazard is vote reuse, and a vote
@@ -272,6 +307,18 @@ start rather than minting.
 The conjunction was judged problematic. Resolving the single-`group.db`
 issue first collapses it: one store, one freshness answer, with
 identity, `vote` and `last_membership` atomically co-resident.
+
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** the
+> freshness half is answered — `Created | Opened` by schema presence
+> (see the note under Decision 3). The table names are now
+> `raft_log_meta` (`vote`, `last_purged`) and
+> `raft_state_machine_meta` (`last_applied_log`, `last_membership`,
+> `current_snapshot`); the identity row's home is still this issue's
+> call. Suggestion from that grill: the identity row should record the
+> **group id** as well as `instance-id`, so two groups configured with
+> the same `storage` are refused rather than sharing a db. (An
+> SDK-chosen id in the *name* was rejected there because it selects storage by
+> identity instead of checking it.)
 
 ### Q5 and beyond — not yet reached
 
@@ -289,6 +336,8 @@ The grill paused before these. Each is live:
 - **What `create_dir_all` becomes** for non-filesystem backends
   (`log.rs:52`, `state_machine.rs:70` — the SDK's only direct
   filesystem calls). `turso_core::IO` has no directory concept.
+  **Answered 2026-09-25** by single-turso-db-per-group Q12: deleted;
+  the SDK makes no directories.
 - **The dev-cluster ergonomics regression.** `dev-cluster/tmprocs.yml`
   pins three uuids and its header comment says they are fixed "so this
   file can reference each peer's identity without a chicken-and-egg
@@ -385,6 +434,16 @@ The grill paused before these. Each is live:
   The split has one genuine virtue nobody wrote down: independent
   fates — a corrupt `state_machine.db` can be discarded and rebuilt by
   replaying the log. The freshness rule below preserves it.
+
+  > **Updated 2026-09-25 (single-turso-db-per-group grill):** corrected
+  > — independent fates never held. ADR 0007:41-58 forbids in-place
+  > recovery of a damaged member (remove and re-add with a fresh
+  > identity); no code rebuilds the state machine from the local log;
+  > and the default snapshot policy purges the log, leaving nothing to
+  > replay after the first compaction. There is nothing for the
+  > freshness rule to preserve. The merge is also no longer
+  > `019f67cd`'s problem: `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
+  > owns it, and goes first.
 - Q: Where does the identity row live, and what makes a group's storage
   fresh? — **Open.** Placement in `raft_log.db`'s `meta` next to `vote`
   was proposed; freshness as a conjunction across both stores was judged

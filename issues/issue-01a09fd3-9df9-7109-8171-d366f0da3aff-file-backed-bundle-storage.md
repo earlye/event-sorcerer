@@ -19,6 +19,12 @@ multipart message past that point"
 copies with different lifetimes — the log's bounded by compaction, the
 store's by per-event `delete_after`.
 
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** the `log`
+> table is renamed `raft_log` when
+> `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
+> merges the log and state machine into one db, opened from the
+> per-group `storage = { io, name }`.
+
 A third exists in code with no design behind it:
 `CREATE TABLE IF NOT EXISTS applied (log_index INTEGER PRIMARY KEY,
 payload BLOB NOT NULL)`
@@ -26,9 +32,33 @@ payload BLOB NOT NULL)`
 each entry whole as a placeholder until Gate 2 demuxes for real. It
 appears in no design document and does not survive increment two.
 
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** it is gone
+> — removed by `87c4bbc` (increment two). `state_machine.rs:35` now
+> falls inside the imports; the state machine's tables are `sm_meta`
+> (to become `raft_state_machine_meta`) and `events`.
+
 The two remaining copies are the ones this issue is about.
 
 ## The proposal
+
+> **Updated 2026-09-25 (single-turso-db-per-group grill Q12):** if
+> accepted, the group's `storage` expands from `{ io, name }` to
+> **`{ io, fs, name }`**
+> (`issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`).
+> `fs` is a second trait providing what `turso_core::IO` lacks —
+> directories, atomic rename (`proposed/`→`accepted/`), hardlinks and
+> link count (`st_nlink` as refcount), enumeration for snapshots, and
+> fsync — kept in the same per-group struct because db and bundle files
+> must agree after a crash and snapshot together. It is not a turso-`IO`
+> adapter over one `fs`: RI:96-112 rejected wrapping `turso_core::IO`
+> (completion-based `File` makes the adapter costly). Its backend set
+> is narrower than `io`'s (object stores lack atomic rename and
+> hardlinks), and this proposal's one-filesystem constraint (hardlinks
+> cannot cross filesystems) becomes "one `fs` instance". Like `io` and `name`, `fs` is **per-member and
+> never replicated**: members legitimately differ (a new k8s layout
+> joining an old one, a bare-metal Windows box joining an all-Linux
+> group), the same rule as this issue's "no replicated state may depend
+> on which shape a member used".
 
 Bundle bytes are written to the filesystem once, on receipt. RAFT
 acceptance is an atomic rename from a proposed location into an
@@ -208,6 +238,7 @@ with it.
   entry storage (`:36`).
 - `event-sorcerer-sdk/src/storage/state_machine.rs` — the placeholder
   `applied` table (`:35`) that increment two removes.
+  **Updated 2026-09-25:** removed (`87c4bbc`).
 - `issues/resolved/resolved-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
   — bodies-in-rows (`:171-176`), the rejected pointer design and its
   retention objection (`:178-202`), raw bytes as the entry payload

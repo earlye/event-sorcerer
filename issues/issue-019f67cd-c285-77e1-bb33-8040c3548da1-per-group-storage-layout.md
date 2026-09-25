@@ -20,6 +20,14 @@ recording applied payloads verbatim). Both are wrapped identically as
 `Arc<Mutex<Arc<turso_core::Connection>>>`, opened via a shared
 `turso_db::open()` helper.
 
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** the two
+> files are merged into one db opened from the caller-supplied
+> per-group `storage = { io, name }` by `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`,
+> which goes first. The RAFT tables become `raft_log` /
+> `raft_log_meta` / `raft_state_machine_meta` beside the shared
+> `events` table (ADR 0004); the "trivial identity projection" (the
+> `applied` table) is already gone.
+
 **The RAFT-compaction-vs-TTL tension.** RAFT's own log compaction is
 triggered by operational/volume concerns (keep the log small so a
 lagging/new replica can catch up via snapshot); TTL-based event
@@ -101,6 +109,16 @@ update can't be one transaction across two files). Instead:
   externally (`PUT`, the default/External tier) or atomically by
   `apply()` (Atomic/Durable-Relayed tiers).
 
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** superseded
+> for the RAFT tables. `raft_events` and `raft_projections` are not the
+> names: `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
+> owns them as `raft_log` (the consensus log), `raft_log_meta` and
+> `raft_state_machine_meta` (openraft bookkeeping), beside the separate
+> shared `events` table — `raft_events` would now mislead beside it.
+> `{topic-id}_events` was already dead per ADR 0004. Still live here:
+> where topic/projection-type metadata and `{type-id}_projections`
+> live.
+
 All as tables in one shared turso file per group, relying on turso's
 MVCC (`BEGIN CONCURRENT`) for cross-table write concurrency — since
 verified by running it, not just by web search: `turso-conformance`
@@ -118,6 +136,17 @@ is itself experimental and already vendors a forked, BETA-labeled
 storage engine (`standards.md`'s Turso section) for exactly this kind
 of reason, this is an acceptable, already-precedented risk — not a new
 category of risk.
+
+> **Updated 2026-09-25 (single-turso-db-per-group grill):**
+> `BEGIN CONCURRENT` is the *eventual* step, not the starting point.
+> `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md` ships one
+> connection behind a tokio mutex, reached through per-consumer
+> handles and an RAII transaction guard, so moving to
+> `BEGIN CONCURRENT` on per-consumer connections changes the handle's
+> internals, not its callers. A plain-WAL reader connection comes
+> before it. Missing conformance claim for that step: a concurrent
+> writer alongside `replace_all`'s full `DELETE FROM events` +
+> reinsert.
 
 **NQAF ask — not needed.** The plan was: if `BEGIN CONCURRENT` isn't
 reliable enough as-is in `earlye-forks/turso`, harden/expose it there
@@ -148,6 +177,8 @@ rather than a divergence.
 
 - `event-sorcerer-sdk/src/storage/log.rs`, `state_machine.rs`,
   `turso_db.rs` — current two-file-per-node layout, to be superseded.
+  **Updated 2026-09-25:** superseded by
+  `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`.
 - `vision.md` (In-process projectors section — Atomic/Durable-Relayed/
   External tiers), (Data storage model section — `fab8`, the
   log-compaction/TTL-eviction "same mechanism" open question),
@@ -174,6 +205,12 @@ captures the resolved design; breaking it into buildable steps (e.g.
 schema migration for the multi-table layout, the `apply()`
 demux/fan-out logic, wiring `BEGIN CONCURRENT`, the NQAF request
 itself if needed) is follow-on work.
+
+> **Updated 2026-09-25 (single-turso-db-per-group grill):** scope
+> narrowed. The single file, the handle/guard, the RAFT table names and
+> the concurrency path belong to `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`,
+> which precedes this issue. What remains here is topic/projection-type
+> metadata as an Atomic-tier projection, and projection storage.
 
 ## Grill Log
 

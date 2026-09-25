@@ -82,6 +82,14 @@ id-collides-with-instance checks, then removing them.
 - `--storage-root` becomes a base dir; each group gets
   `{base}/group-{id}/`. `EventSorcererNode::new` already takes a
   caller-supplied `storage_root`, so this is zero new mechanism.
+
+  > **Updated 2026-09-25 (single-turso-db-per-group grill):** per-group
+  > `storage` is now `{ io, name }` — a live `turso_core::IO` plus an
+  > opaque, IO-interpreted db name — not a directory
+  > (`issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
+  > Q12). The reference server's `PlatformIO` default is
+  > `{base}/{group-id}/group.db` under a `--storage-root` base; the SDK
+  > names nothing and makes no directories.
 - `--http-addr` stays one shared value — one HTTP server, every
   group's routes mounted on it.
 - `--bootstrap-leader` becomes
@@ -237,6 +245,14 @@ holds. Two fall out:
   caller-supplied `storage_root: &Path`, so one `storage_root` per
   group (e.g. `{base}/group-{id}/`) already gives per-group storage
   isolation with zero new mechanism.
+
+  > **Updated 2026-09-25 (single-turso-db-per-group grill):** per-group
+  > `storage` is now `{ io, name }` — a live `turso_core::IO` plus an
+  > opaque, IO-interpreted db name — not a directory
+  > (`issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
+  > Q12). The reference server's `PlatformIO` default is
+  > `{base}/{group-id}/group.db` under a `--storage-root` base; the SDK
+  > names nothing and makes no directories.
 - Q: Should this issue's scope include "topics"? — A: No. Topic
   tagging of events belongs to `events-api`; per-topic/per-projection
   storage layout and compaction became its own large design thread,
