@@ -168,9 +168,26 @@ multipart/MIME bundles are large.
      `begin()` errors, so the group's storage is dead until reopened.
      tokio mutexes don't poison, so poisoning is ours.
 
-  Unverified: that turso can run `ROLLBACK` synchronously from `Drop`.
-  If not, (2)/(3) degrade to poison-on-uncommitted-drop — still safe,
-  harsher.
+  **Drop rolls back synchronously, inline** (grill 2026-09-28). Verified
+  against the pinned fork (`earlye-forks/turso` @ `4b59a37`, paths under
+  `core/`): `Connection::execute` drives its own IO
+  (`connection.rs:1677-1698`, `statement.rs:674-685`), and on Linux
+  `UnixIO` is blocking syscalls (`io/unix.rs:81-83,317-338`). Full
+  rollback is in-memory (`storage/pager.rs:3114-3140`); the savepoint
+  subjournal is always `MemoryIO` (`storage/pager.rs:1856-1871`). tokio
+  cancels only at `.await` and `execute` has none, so no statement is
+  in flight when a guard drops. So `Drop` issues `ROLLBACK` /
+  `ROLLBACK TO` + `RELEASE` directly, logs any error, and never panics
+  (it may run while unwinding). Poisoning is only for a `ROLLBACK` that
+  actually fails (4); there is no poison-on-uncommitted-drop fallback.
+  Unverified: `ROLLBACK` with no active transaction probably errors —
+  the guard must not issue one it doesn't own.
+
+  Rejected: `Drop` `tokio::spawn`s a rollback task owning the
+  `OwnedMutexGuard`. It panics without a runtime context, spawned tasks
+  are dropped at runtime shutdown leaving the transaction open on the
+  connection, and it adds ordering complexity for a rollback that is
+  sync and cheap.
 - **Reads take the same mutex.** A read on the shared connection
   outside it would see the open transaction's uncommitted writes and
   interleave with its statements.
@@ -221,9 +238,12 @@ Q12):
 - **Reach.** Anything implementing turso's `IO` (named byte files,
   offset read/write/sync). Non-turso storage (RI's `flat_files`) needs
   the deferred store-level trait.
-- **Sidecars.** turso derives them by suffixing `name` (`{name}-wal`,
-  and MVCC's log once enabled). The SDK documents them on `storage`, so
-  a host copying or wiping the db takes them too.
+- **Sidecars.** turso derives the WAL by suffixing `name`
+  (`{name}-wal`). The MVCC log is today `db_path.with_extension("db-log")`
+  — `{stem}.db-log`, not a suffix (`storage/journal_mode.rs:61,90`) —
+  and becomes `{name}-log` under the fork option below. The SDK
+  documents them on `storage`: a host copying the db takes its
+  sidecars, and **wiping a db means wiping its sidecars**.
 - **`open` returns `Created | Opened`** alongside the db. Freshness is
   **schema presence**, checked inside the init transaction, not file
   existence — turso creates the file on open, so a crash between
@@ -243,11 +263,57 @@ Q12):
   `std::fs::create_dir_all(storage_root)` calls (`log.rs:52`,
   `state_machine.rs:70`) are **deleted**; a parent that must exist is
   the IO's or the host's concern.
-- Unverified: that turso discards an orphan `-wal` left beside a wiped
-  db file (SQLite does). The schema-presence check depends on it.
-- Unverified: that turso opens the WAL/MVCC sidecars through
-  `io.open_file` rather than `std::fs`. If not, non-filesystem IOs
-  break. See Acceptance 7.
+- **Orphan `-wal`: turso replays it** (grill 2026-09-28; turso paths
+  here and in the next bullet are under `core/` of `earlye-forks/turso`
+  @ `4b59a37`). Only
+  WAL-internal checksums and salts are validated
+  (`storage/sqlite3_ondisk.rs:1713-1754,1809-1840`); open always loads
+  `{path}-wal` if present (`lib.rs:1383-1387,1957-2022`). A 0-byte db
+  shows an in-memory default page 1 (`lib.rs:730-736`), so the schema
+  looks empty and our check says `Created`. Reproduced: if init
+  commits, the old tables stay hidden, including after a reopen; but
+  `BEGIN; CREATE TABLE …; ROLLBACK;` resurrects the old db permanently,
+  all rows, `integrity_check` ok. A crash after `allocate_page1`
+  (`storage/pager.rs:5182-5257`) writes page 1 to the db file and is
+  inferred from the code to do the same — not reproduced.
+  A wiped member would come back with its old identity and vote, which
+  is what ADR 0007 exists to prevent. SQLite's defence is deleting the
+  WAL when the db has zero pages — confirmed by reading
+  `pagerOpenWalIfPresent` in SQLite 3.46.0, not run against real
+  SQLite; turso has none. The earlier claim here that it is discarded
+  via the header salt was wrong in mechanism.
+
+  **Decision:** fix it in the turso fork as a **configurable option**,
+  off by default (upstream-compatible), turned on by event-sorcerer's
+  open path: on open, discard `{name}-wal` when the db file has zero
+  pages (SQLite parity). Guarded by a turso-conformance claim
+  (Acceptance 8), and `storage`'s docs tell hosts that wiping a db means
+  wiping its sidecars. The schema-presence freshness check is unsound
+  without it, so it **blocks this issue**. Rejected: an SDK-level size
+  check through `io.open_file` in `open` — it misses the
+  crash-after-page-1-allocation window. Rejected: docs only — covers
+  operators, not crashes. Tracked in `earlye/nqaf`
+  `issues/issue-01a0e610-b729-7cc3-97e6-e8b99cb808f0-turso-discard-orphan-wal.md`.
+- **Sidecar reach.** The WAL is opened through `io.open_file` on the
+  supplied IO (`storage/wal.rs:5639`), and so is the MVCC log
+  (`storage/journal_mode.rs:95`). But MVCC still reaches `std::fs`: the
+  log name is `{stem}.db-log` (above), so `foo.sqlite` and `foo.db`
+  collide; `logical_log_exists` uses `Path::exists` +
+  `metadata().unwrap()` on every open (`journal_mode.rs:59-63`, called
+  `lib.rs:1726,2100`; an existing log in WAL mode → `Corrupt`,
+  `lib.rs:1893-1898`). **Decision:** a second **configurable fork
+  option** names the MVCC log `{name}-log` and does its existence check
+  through the supplied IO. Not blocking here — prerequisite for the
+  `BEGIN CONCURRENT` follow-up. Tracked in `earlye/nqaf`
+  `issues/issue-01a0e610-b72a-7142-be6a-e873dd930ace-turso-mvcc-log-through-io.md`.
+  Known remaining `std::fs` reach: the path
+  is canonicalised via `std::fs::canonicalize` (`lib.rs:2045-2056`), and
+  a process-wide registry keyed by `(dev, ino)` from `std::fs::metadata`
+  returns an already-open `Database` with its original IO, ignoring the
+  passed one (`io/mod.rs:91-99`, `lib.rs:936-971,993-1004`). Two groups
+  sharing a name therefore get one `Database`, the schema check says
+  `Opened`, and `retire-instance-flag`'s identity-mismatch guard fires —
+  the correct outcome, so the registry stays.
 
 ## Acceptance
 
@@ -268,10 +334,21 @@ Q12):
    Otherwise poisoning is unit-tested against a fake behind the
    handle's internal trait, and the real-turso path is marked untested
    in the PR.
-7. New turso-conformance claim: turso opens the WAL (and, under MVCC,
-   the MVCC log) sidecars through `io.open_file` on the supplied IO,
-   never `std::fs` — e.g. a `MemoryIO`-backed db leaves nothing on
-   disk and its sidecars appear as `{name}`-suffixed files in the IO.
+7. New turso-conformance claim: turso opens the WAL through
+   `io.open_file` on the supplied IO (verified by reading,
+   `storage/wal.rs:5639`) — e.g. a `MemoryIO`-backed db leaves nothing
+   on disk and `{name}-wal` appears in the IO. With the fork's MVCC-log
+   option on, the claim also asserts the MVCC log is `{name}-log`,
+   opened and existence-checked through the IO. The `std::fs` reach of
+   `canonicalize` and the `(dev, ino)` registry is known and not
+   asserted against.
+8. New turso-conformance claim for the fork's orphan-WAL option: with
+   it on, a self-consistent `{name}-wal` beside a 0-byte or absent db is
+   discarded on open — including the `BEGIN; CREATE TABLE …; ROLLBACK;`
+   sequence followed by reopen, after which the old tables stay absent.
+   With it off, the same sequence resurrects the old db, documenting the
+   hazard. A scratch repro of the resurrection exists from the
+   2026-09-28 research; port it into the claim.
 
 ## Out of scope / follow-ups
 
@@ -286,7 +363,10 @@ Q12):
   including savepoints under `BEGIN CONCURRENT`
   (`claim_savepoint_rollback_to.rs` 3a/3e); the missing claim is a
   concurrent writer alongside `replace_all`'s full `DELETE FROM events`
-  + reinsert.
+  + reinsert. Prerequisite: the turso-fork option that names the MVCC
+  log `{name}-log` and checks its existence through the supplied IO
+  (see Open path, sidecar reach), tracked in `earlye/nqaf`
+  `issues/issue-01a0e610-b72a-7142-be6a-e873dd930ace-turso-mvcc-log-through-io.md`.
 - **`fs` for file-backed bundle storage** (grill Q12 follow-up). If
   `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   is accepted, `storage` expands to `{ io, fs, name }`: `fs` is a
@@ -341,7 +421,16 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
 
 ## Blocked by
 
-- Nothing. Precedes
+- The turso-fork orphan-WAL option (`earlye-forks/turso`): on open,
+  discard `{name}-wal` when the db file has zero pages, off by default,
+  turned on by our open path. Without it the schema-presence freshness
+  check is unsound (see Open path). Tracked in `earlye/nqaf`
+  `issues/issue-01a0e610-b729-7cc3-97e6-e8b99cb808f0-turso-discard-orphan-wal.md`.
+  nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
+  it has no `turso/` directory yet, so setting that up is a
+  prerequisite. Landing either fork option means bumping
+  event-sorcerer's turso pin, currently `4b59a37`.
+- Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).
 
@@ -535,3 +624,65 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   costly). `fs` is added with that proposal, not now. Its backend set
   is narrower (object stores lack atomic rename/hardlinks) and its
   "one filesystem" constraint becomes "one `fs` instance".
+
+### 2026-09-28
+
+Research against the pinned fork, `earlye-forks/turso` @ `4b59a37`;
+paths are under its `core/`.
+
+- Q: If turso can't `ROLLBACK` from `Drop`, poison-on-uncommitted-drop
+  makes every cancelled future — including openraft's shutdown — kill
+  the group. Accept that fallback? — A: Moot; it can.
+  `Connection::execute` drives its own IO (`connection.rs:1677-1698`,
+  `statement.rs:674-685`), `UnixIO` is blocking syscalls on Linux
+  (`io/unix.rs:81-83,317-338`), full rollback is in-memory
+  (`storage/pager.rs:3114-3140`), and the savepoint subjournal is
+  always `MemoryIO` (`storage/pager.rs:1856-1871`). tokio cancels only
+  at `.await`, and `execute` has none, so no statement is in flight
+  when a guard drops. `Drop` rolls back synchronously inline, logs any
+  error, never panics (it may run while unwinding). The
+  poison-on-uncommitted-drop fallback is deleted; poisoning remains
+  only for a `ROLLBACK` that actually fails. Rejected: `Drop`
+  `tokio::spawn`s a rollback task owning the `OwnedMutexGuard` — panics
+  without a runtime context, spawned tasks are dropped at runtime
+  shutdown leaving the transaction open, and it adds ordering
+  complexity for a rollback that is sync and cheap. Unverified:
+  `ROLLBACK` with no active transaction probably errors.
+- Q: turso replays an orphan `{name}-wal` beside a wiped db — who
+  defends? — A: Only WAL-internal checksums and salts are validated
+  (`storage/sqlite3_ondisk.rs:1713-1754,1809-1840`) and open always
+  loads the WAL if present (`lib.rs:1383-1387,1957-2022`); a 0-byte db
+  shows a default page 1 (`lib.rs:730-736`), so the schema looks empty
+  and we say `Created`. Reproduced: a committed init keeps the old
+  tables hidden, including after a reopen, but `BEGIN; CREATE TABLE …;
+  ROLLBACK;` resurrects the old db permanently; a crash after
+  `allocate_page1` (`storage/pager.rs:5182-5257`) is inferred from the
+  code to do the same, not reproduced — a wiped member returns with its
+  old identity and vote, what ADR 0007 exists to prevent. The
+  2026-09-24 "SQLite discards it" rationale was wrong in mechanism.
+  Defence: a configurable turso-fork option, off by default, on in our
+  open path — discard `{name}-wal` when the db has zero pages (SQLite
+  parity; confirmed by reading `pagerOpenWalIfPresent` in SQLite
+  3.46.0, not run against real SQLite) — plus a turso-conformance claim
+  (Acceptance 8) and `storage` docs saying wiping a db means wiping its
+  sidecars. Blocks this issue. Rejected: an SDK size check through
+  `io.open_file` in `open` (misses the crash-after-page-1 window);
+  docs only (covers operators, not crashes).
+- Q: MVCC log naming and `std::fs` reach? — A: The WAL
+  (`storage/wal.rs:5639`) and MVCC log (`storage/journal_mode.rs:95`)
+  open through `io.open_file`. But the MVCC log is
+  `db_path.with_extension("db-log")` (`journal_mode.rs:61,90`), so
+  `foo.sqlite` and `foo.db` collide, and `logical_log_exists` uses
+  `std::fs` on every open (`journal_mode.rs:59-63`, `lib.rs:1726,2100`;
+  existing log in WAL mode → `Corrupt`, `lib.rs:1893-1898`). Decision:
+  a second configurable fork option names it `{name}-log` and checks
+  existence through the supplied IO. Not blocking; prerequisite for
+  `BEGIN CONCURRENT`. Known, accepted `std::fs` reach:
+  `std::fs::canonicalize` (`lib.rs:2045-2056`) and the process-wide
+  `(dev, ino)` registry (`io/mod.rs:91-99`, `lib.rs:936-971,993-1004`),
+  which hands two groups sharing a name one `Database` — the schema
+  check says `Opened` and `retire-instance-flag`'s identity-mismatch
+  guard fires, the correct outcome.
+- Q: Where is the fork work tracked? — A: md-issue-track issues in
+  earlye/nqaf, one per option (paths above); nqaf needs a `turso/`
+  directory first.

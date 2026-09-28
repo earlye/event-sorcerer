@@ -156,6 +156,13 @@ behaves as required (`turso-conformance`, `just conformance`), so no
 patch is requested. The suite stays as the regression guard, since
 NQAF re-mirrors reconstruct fork changes lossily.
 
+> **Updated 2026-09-28 (single-turso-db-per-group grill):** one fork
+> change is now a prerequisite for `BEGIN CONCURRENT`, unrelated to its
+> reliability: an opt-in option that names the MVCC log `{name}-log`
+> (today `{stem}.db-log`) and checks its existence through the supplied
+> IO rather than `std::fs`. Tracked in `earlye/nqaf`
+> `issues/issue-01a0e610-b72a-7142-be6a-e873dd930ace-turso-mvcc-log-through-io.md`.
+
 ## Carried in from grilling `resolved-019f8c19-...-event-bundle-mechanism.md` (2026-09-03..11)
 
 **The per-topic-table split is now the underdog against

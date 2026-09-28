@@ -72,9 +72,10 @@ in the binary.
 > matching `Database::open_file(io, path)`. `io` is the live
 > `Arc<dyn turso_core::IO>` described above; `name` is an opaque,
 > IO-interpreted name (a path for `PlatformIO`, a map key for
-> `MemoryIO`). turso derives sidecars by suffixing it (`{name}-wal`,
-> MVCC's log), which the SDK documents so a host copies or wipes them
-> too. The SDK names no file and makes no directories;
+> `MemoryIO`). turso derives the WAL by suffixing it (`{name}-wal`);
+> the MVCC log is `{stem}.db-log` today and becomes `{name}-log` under
+> a turso-fork option (updated 2026-09-28). The SDK documents both so a
+> host copies or wipes them with the db. The SDK names no file and makes no directories;
 > reference-server default for `PlatformIO`:
 > `{base}/{group-id}/group.db`. If file-backed bundle storage is
 > accepted, `storage` expands to `{ io, fs, name }`.
@@ -268,6 +269,13 @@ endpoint as a liveness ping.
   > blocked by it. Its `open` returns `Created | Opened` by schema
   > presence; the db is whatever `storage = { io, name }` names, not a
   > fixed `group.db`.
+  >
+  > **Updated 2026-09-28 (single-turso-db-per-group grill):** "storage
+  > wiped implies fresh" (Decision 4) holds only if a leftover
+  > `{name}-wal` beside a wiped db is not replayed. turso replays it, so
+  > that issue is itself blocked on a turso-fork option that discards
+  > the WAL when the db has zero pages (tracked in `earlye/nqaf`), and
+  > hosts must wipe the sidecars along with the db.
 
 ## Blocking
 
