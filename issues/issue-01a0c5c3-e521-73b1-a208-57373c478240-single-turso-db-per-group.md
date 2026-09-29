@@ -279,8 +279,9 @@ Q12):
   A wiped member would come back with its old identity and vote, which
   is what ADR 0007 exists to prevent. SQLite's defence is deleting the
   WAL when the db has zero pages — confirmed by reading
-  `pagerOpenWalIfPresent` in SQLite 3.46.0, not run against real
-  SQLite; turso has none. The earlier claim here that it is discarded
+  `pagerOpenWalIfPresent` in SQLite 3.46.0, and run against SQLite
+  3.40.0 and 3.46.0 in the nqaf issue (2026-09-28), including on
+  read-only opens; turso has none. The earlier claim here that it is discarded
   via the header salt was wrong in mechanism.
 
   **Decision:** fix it in the turso fork as a **configurable option**,
@@ -294,6 +295,35 @@ Q12):
   crash-after-page-1-allocation window. Rejected: docs only — covers
   operators, not crashes. Tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b729-7cc3-97e6-e8b99cb808f0-turso-discard-orphan-wal.md`.
+
+  **Refined by the nqaf grill (2026-09-29).** The option is
+  `DatabaseOpts::with_orphan_wal_policy(OrphanWalPolicy)`, and it
+  defaults to `Replay` (upstream). event-sorcerer sets
+  `Discard { empty: ZeroBytes, read_only: Ignore }`: a db file that is
+  absent or 0 bytes counts as empty.
+  - On a read-write open, the WAL is truncated to 0 and fsynced.
+  - On a read-only open, the WAL is left alone and not attached.
+    Read-only opens never modify files.
+  - A zeroed or garbage db file is *not* empty under `ZeroBytes`. It
+    fails on its header rather than being reinitialised, so a damaged
+    member fails instead of looking `Created`, which is what ADR 0007
+    requires.
+  - Under `Discard`, turso fsyncs page 1 and the parent directory when
+    it creates a db, so a power loss can't leave committed frames that
+    look like an orphan.
+
+  The open now fails in two new situations: when another process has
+  the db open in multiprocess mode, and on an IO whose required
+  `sync_parent_dir` returns `Unsupported` (VFS extensions, browser
+  OPFS). `sync_parent_dir` becomes a required method on turso's `IO`
+  trait (nqaf turso ADR 0001); event-sorcerer has no `impl IO` today,
+  so this costs nothing now, but any future IO it writes must
+  implement the method.
+
+  Rejected there: copying SQLite's delete on read-only opens (it
+  modifies files), and `InvalidHeader` for event-sorcerer (it would
+  reinitialise a damaged member). Revisit `empty` only for a compelling
+  reason.
 - **Sidecar reach.** The WAL is opened through `io.open_file` on the
   supplied IO (`storage/wal.rs:5639`), and so is the MVCC log
   (`storage/journal_mode.rs:95`). But MVCC still reaches `std::fs`: the
@@ -342,13 +372,15 @@ Q12):
    opened and existence-checked through the IO. The `std::fs` reach of
    `canonicalize` and the `(dev, ino)` registry is known and not
    asserted against.
-8. New turso-conformance claim for the fork's orphan-WAL option: with
-   it on, a self-consistent `{name}-wal` beside a 0-byte or absent db is
-   discarded on open — including the `BEGIN; CREATE TABLE …; ROLLBACK;`
-   sequence followed by reopen, after which the old tables stay absent.
-   With it off, the same sequence resurrects the old db, documenting the
-   hazard. A scratch repro of the resurrection exists from the
-   2026-09-28 research; port it into the claim.
+8. New turso-conformance claim for the fork's orphan-WAL policy. With
+   `Discard { empty: ZeroBytes, read_only: Ignore }`, a self-consistent
+   `{name}-wal` beside a 0-byte or absent db is discarded on a
+   read-write open. After `BEGIN; CREATE TABLE …; ROLLBACK;` and a
+   reopen, the old tables stay absent. With `Replay` (the default), the
+   same sequence brings back the old db, which documents the hazard.
+   The full settings matrix is tested inside the fork, not here. A
+   scratch repro of the resurrection exists from the 2026-09-28
+   research; port it into the claim.
 
 ## Out of scope / follow-ups
 
@@ -421,15 +453,17 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
 
 ## Blocked by
 
-- The turso-fork orphan-WAL option (`earlye-forks/turso`): on open,
-  discard `{name}-wal` when the db file has zero pages, off by default,
-  turned on by our open path. Without it the schema-presence freshness
+- The turso-fork orphan-WAL policy (`earlye-forks/turso`):
+  `with_orphan_wal_policy`, defaulting to `Replay`, set by our open path
+  to `Discard { empty: ZeroBytes, read_only: Ignore }`. Without it the schema-presence freshness
   check is unsound (see Open path). Tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b729-7cc3-97e6-e8b99cb808f0-turso-discard-orphan-wal.md`.
   nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
   it has no `turso/` directory yet, so setting that up is a
   prerequisite. Landing either fork option means bumping
-  event-sorcerer's turso pin, currently `4b59a37`.
+  event-sorcerer's turso pin, currently `4b59a37`. The pin bump and the
+  Acceptance 8 conformance claim wait until nqaf's `scripts/apply`
+  lands the change in `earlye-forks/turso`.
 - Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).
@@ -686,3 +720,10 @@ paths are under its `core/`.
 - Q: Where is the fork work tracked? — A: md-issue-track issues in
   earlye/nqaf, one per option (paths above); nqaf needs a `turso/`
   directory first.
+
+### 2026-09-29
+
+- Refined by nqaf grill (earlye/nqaf
+  `earlye/e8b99cb808f0/turso-discard-orphan-wal`): orphan-WAL option is
+  `with_orphan_wal_policy`, default `Replay`, ours
+  `Discard { empty: ZeroBytes, read_only: Ignore }`; see Open path.
