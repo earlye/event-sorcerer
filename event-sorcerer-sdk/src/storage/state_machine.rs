@@ -309,8 +309,8 @@ where
             }
         }
 
-        // Written last, after the payload/membership write above, for read order only: the
-        // enclosing transaction already makes the entry and its marker land together.
+        // The order within the transaction does not matter: the entry and `last_applied_log`
+        // commit together.
         write_sm_meta(tx, META_LAST_APPLIED_LOG, &log_id)?;
         responses.push(AppResponse {
             index: log_id.index,

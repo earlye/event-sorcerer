@@ -81,13 +81,13 @@ const CORE_PREFIX: &str = "es_";
 /// The orphan-WAL policy is `Discard { empty: ZeroBytes, read_only: Ignore }`. turso's default
 /// replays a `{name}-wal` left beside a wiped db, which makes the schema look empty here. A
 /// committed init keeps the old tables hidden, but one that allocates page 1 and then does not
-/// commit — rolled back, or crashed — resurrects the old db: a wiped member coming back with its
-/// old identity and vote. `turso-conformance/tests/claim_orphan_wal_policy.rs` pins both
+/// commit resurrects the old db: a wiped member coming back with its old identity and vote. A
+/// rolled-back init is reproduced; a crash after page 1 is written is inferred from the code. `turso-conformance/tests/claim_orphan_wal_policy.rs` pins both
 /// behaviours.
 ///
-/// `init_sql` must create exactly `tables`; the result is checked against the freshness rule
-/// before the init commits, so a drift between the two fails the first open, not the first
-/// restart.
+/// `init_sql` must create every table in `tables` and no other `es_` table; the result is
+/// checked against the freshness rule before the init commits, so a drift between the two fails
+/// the first open, not the first restart.
 pub fn open(
     storage: &Storage,
     tables: &[&str],
@@ -115,10 +115,11 @@ pub fn open(
         .clone()
         .try_lock_owned()
         .expect("nothing else can hold a db that has just been opened");
-    let tx = Tx::begin(guard, db.poison.clone(), "open")?;
-    let found = user_tables(&tx)?;
+    let tx = Tx::begin(guard, db.poison.clone(), "open").with_context(context)?;
+    let found = user_tables(&tx).with_context(context)?;
     let Some(freshness) = freshness(&found, tables) else {
-        tx.rollback();
+        // A rollback failure is logged and poisons; the refusal is the error to return.
+        let _ = tx.rollback();
         anyhow::bail!(
             "{:?} holds tables {found:?}: not empty, and not all of {tables:?} with no other \
              {CORE_PREFIX}* table; refusing to treat it as this group's db",
@@ -126,14 +127,18 @@ pub fn open(
         );
     };
     if freshness == Freshness::Created {
-        tx.execute(Sql::new(init_sql)?)?;
-        let created = user_tables(&tx)?;
+        tx.execute(Sql::new(init_sql)?).with_context(context)?;
+        let created = user_tables(&tx).with_context(context)?;
         if self::freshness(&created, tables) != Some(Freshness::Opened) {
-            tx.rollback();
-            anyhow::bail!("init SQL created tables {created:?}, not exactly {tables:?}");
+            let _ = tx.rollback();
+            anyhow::bail!(
+                "init SQL for {:?} created tables {created:?}, not all of {tables:?} with no \
+                 other {CORE_PREFIX}* table",
+                storage.name
+            );
         }
     }
-    tx.commit()?;
+    tx.commit().with_context(context)?;
     Ok((db, freshness))
 }
 
@@ -162,7 +167,7 @@ fn freshness(found: &BTreeSet<String>, core: &[&str]) -> Option<Freshness> {
     (has_every_core_table && !has_unknown_core_table).then_some(Freshness::Opened)
 }
 
-/// Every table in the db except SQLite's own `sqlite_*` bookkeeping.
+/// Every table in the db except the engine's own (see [`is_engine_table`]).
 fn user_tables(conn: &Conn) -> Result<BTreeSet<String>, LimboError> {
     let mut stmt = conn.prepare(Sql::new(
         "SELECT name FROM sqlite_schema WHERE type = 'table'",
@@ -170,7 +175,7 @@ fn user_tables(conn: &Conn) -> Result<BTreeSet<String>, LimboError> {
     let mut names = BTreeSet::new();
     stmt.run_with_row_callback(|row| {
         let name = row.get::<String>(0)?;
-        if !name.starts_with("sqlite_") {
+        if !is_engine_table(&name) {
             names.insert(name);
         }
         Ok(())
@@ -178,10 +183,18 @@ fn user_tables(conn: &Conn) -> Result<BTreeSet<String>, LimboError> {
     Ok(names)
 }
 
+/// SQLite's `sqlite_*` and turso's `__turso_internal_*`, which MVCC bootstrap and `CREATE TYPE`
+/// create. Not anyone's schema, so not part of the freshness check.
+fn is_engine_table(name: &str) -> bool {
+    turso_core::schema::RESERVED_TABLE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// One SQL statement [`Conn::execute`] and [`Conn::prepare`] accept.
 ///
 /// Orthogonal to how the SQL is produced, but every implementor hands over a checked [`Sql`], so
-/// none can bypass [`Sql::new`]'s refusal of transaction control. [`Sql`] is the one implementor
+/// none can bypass [`Sql::new`]'s leading-keyword check. [`Sql`] is the one implementor
 /// today.
 pub trait Statement {
     fn sql(&self) -> &Sql;
@@ -194,7 +207,8 @@ pub trait Statement {
 /// `COMMIT` would end another consumer's transaction on the shared connection.
 ///
 /// Only the leading keyword is checked, after whitespace and comments. A multi-statement string
-/// whose *later* statement is `COMMIT` gets through.
+/// whose *later* statement is `COMMIT` gets through here, and [`Conn::execute`] reports it as an
+/// error once it has run.
 #[derive(Clone, Debug)]
 pub struct Sql(String);
 
@@ -306,8 +320,23 @@ pub struct Conn {
 }
 
 impl Conn {
+    /// Runs `statement`. A later statement in it that began or ended a transaction is an error:
+    /// one that began one is rolled back, since nobody owns it; one that ended the guard's has
+    /// already committed or rolled back the writes before it, and the caller must know.
     pub fn execute(&self, statement: impl Statement) -> Result<(), LimboError> {
-        self.backend.execute(&statement.sql().0)
+        let before = self.backend.in_transaction();
+        self.backend.execute(&statement.sql().0)?;
+        if self.backend.in_transaction() == before {
+            return Ok(());
+        }
+        if !before {
+            self.control("ROLLBACK")?;
+        }
+        Err(LimboError::InternalError(format!(
+            "{:?} {} a transaction; transaction control belongs to the guard",
+            statement.sql().0,
+            if before { "ended" } else { "began" },
+        )))
     }
 
     /// Prepares a statement that borrows this connection, so it cannot be stepped or dropped once
@@ -376,8 +405,9 @@ impl GroupDb {
         }
     }
 
-    /// A handle for one consumer, labelled `consumer` in every log line and poison error its
-    /// guards produce. Every handle shares one connection today.
+    /// A handle for one consumer, labelled `consumer` in every log line its guards emit. A
+    /// poison error names the consumer whose rollback failed, whichever handle reports it. Every
+    /// handle shares one connection today.
     pub fn handle(&self, consumer: &'static str) -> Handle {
         Handle {
             conn: self.conn.clone(),
@@ -508,19 +538,34 @@ impl Tx {
     ///
     /// A `CheckpointFailed` error is not a failed commit: turso raises it when the commit is
     /// already durable in the WAL and only the checkpoint after it failed, so it is logged and the
-    /// commit reported as done.
+    /// commit reported as done — provided the transaction did end. If the connection is still
+    /// inside it, nobody owns that transaction any more, so the handle is poisoned.
     pub fn commit(mut self) -> Result<(), LimboError> {
-        self.open = false;
         let consumer = self.consumer;
-        match self
-            .poison
-            .check()
-            .and_then(|()| self.guard.control("COMMIT"))
-        {
+        if let Err(e) = self.poison.check() {
+            tracing::error!(error = %e, consumer, "commit refused: group storage is poisoned");
+            return Err(e);
+        }
+        self.open = false;
+        match self.guard.control("COMMIT") {
             Ok(()) => Ok(()),
-            Err(LimboError::CheckpointFailed(e)) => {
-                tracing::warn!(error = %e, consumer, "committed; the checkpoint after it failed");
+            Err(LimboError::CheckpointFailed(e)) if !self.guard.backend.in_transaction() => {
+                tracing::error!(
+                    error = %e,
+                    consumer,
+                    "commit is durable in the WAL; the checkpoint after it failed"
+                );
                 Ok(())
+            }
+            Err(e @ LimboError::CheckpointFailed(_)) => {
+                self.poison.set(consumer);
+                tracing::error!(
+                    error = %e,
+                    consumer,
+                    "checkpoint failed and left the transaction open; group storage is poisoned \
+                     until reopened"
+                );
+                Err(e)
             }
             Err(e) => {
                 tracing::error!(error = %e, consumer, "commit failed; rolling back");
@@ -531,10 +576,10 @@ impl Tx {
         }
     }
 
-    /// Ends the transaction without the drop warning, for an expected abandonment.
-    fn rollback(mut self) {
+    /// Rolls back without the drop warning, for an intended abandonment.
+    pub(crate) fn rollback(mut self) -> Result<(), LimboError> {
         self.open = false;
-        let _ = roll_back(&self.guard, &self.poison, self.consumer);
+        roll_back(&self.guard, &self.poison, self.consumer)
     }
 
     /// A nested savepoint inside this transaction.
@@ -800,6 +845,33 @@ mod tests {
         assert_eq!(open_group(&storage).expect("open"), Freshness::Created);
     }
 
+    /// turso refuses to create `__turso_internal_*` tables through SQL, so this checks the filter
+    /// rather than seeding one.
+    #[test]
+    fn the_engines_own_tables_are_not_counted() {
+        for name in [
+            "sqlite_sequence",
+            "__turso_internal_mvcc_meta",
+            "__turso_internal_types",
+        ] {
+            assert!(is_engine_table(name), "{name}");
+        }
+        for name in ["es_raft_log", "invoices", "turso_internal"] {
+            assert!(!is_engine_table(name), "{name}");
+        }
+    }
+
+    /// The freshness rule polices `es_` tables only, so a core table must carry the prefix.
+    #[test]
+    fn every_core_table_carries_the_core_prefix() {
+        for table in crate::storage::log::TABLES
+            .iter()
+            .chain(crate::storage::state_machine::TABLES)
+        {
+            assert!(table.starts_with(CORE_PREFIX), "{table}");
+        }
+    }
+
     /// Tables and no core set at all: someone else's db, at the wrong path.
     #[test]
     fn a_db_holding_only_someone_elses_tables_is_refused() {
@@ -938,6 +1010,31 @@ mod tests {
         drop(tx);
 
         assert!(keys(&second).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_later_statement_that_ends_the_transaction_is_an_error() {
+        let db = scratch_db();
+        let tx = db.begin().await.expect("begin");
+        tx.execute(sql("INSERT INTO t (k) VALUES (1); COMMIT"))
+            .expect_err("the hidden COMMIT is reported");
+        drop(tx);
+
+        db.begin().await.expect("not stuck, not poisoned");
+    }
+
+    #[tokio::test]
+    async fn a_later_statement_that_begins_a_transaction_is_rolled_back_and_an_error() {
+        let db = scratch_db();
+        db.read()
+            .await
+            .expect("read")
+            .execute(sql("SELECT 1; BEGIN"))
+            .expect_err("the hidden BEGIN is reported");
+
+        db.begin()
+            .await
+            .expect("the transaction nobody owned was rolled back");
     }
 
     // --- savepoints ---
@@ -1088,6 +1185,8 @@ mod tests {
         fail_rollback: bool,
         /// A commit that landed in the WAL before its checkpoint failed.
         commit_checkpoint_fails: bool,
+        /// ...and left the connection inside the transaction.
+        checkpoint_failure_keeps_transaction: bool,
         /// Fails the next `RELEASE` only, so the rollback that follows it can succeed.
         fail_next_release: bool,
     }
@@ -1117,7 +1216,7 @@ mod tests {
             match sql {
                 "BEGIN" => state.in_transaction = true,
                 "COMMIT" if state.commit_checkpoint_fails => {
-                    state.in_transaction = false;
+                    state.in_transaction = state.checkpoint_failure_keeps_transaction;
                     return Err(LimboError::CheckpointFailed("injected".into()));
                 }
                 "COMMIT" if state.fail_commit => {
@@ -1236,6 +1335,24 @@ mod tests {
 
         assert_eq!(fake.statements(), ["BEGIN", "COMMIT"]);
         db.begin().await.expect("not poisoned");
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_failure_that_leaves_the_transaction_open_poisons() {
+        let fake = Fake::default();
+        fake.set(|s| {
+            s.commit_checkpoint_fails = true;
+            s.checkpoint_failure_keeps_transaction = true;
+        });
+        let db = fake.db().handle("test");
+
+        db.begin()
+            .await
+            .expect("begin")
+            .commit()
+            .expect_err("nobody owns the transaction left open");
+
+        assert!(db.begin().await.is_err(), "poisoned");
     }
 
     #[tokio::test]
