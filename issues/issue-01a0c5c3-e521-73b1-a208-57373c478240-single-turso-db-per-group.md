@@ -80,14 +80,21 @@ increment two); the state machine file holds only `sm_meta` and
 `events`.
 
 **Decision — rename the RAFT tables, keep two meta tables, one writer
-each** (grill Q7, Q8):
+each** (grill Q7, Q8; `es_` prefix 2026-10-02):
 
 | today | merged | writer | keys |
 | --- | --- | --- | --- |
-| `log` | `raft_log` | log store | — |
-| `meta` | `raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:42-43`) |
-| `sm_meta` | `raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs:44-46`) |
-| `events` | `events` (unchanged) | state machine | — |
+| `log` | `es_raft_log` | log store | — |
+| `meta` | `es_raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:42-43`) |
+| `sm_meta` | `es_raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs:44-46`) |
+| `events` | `es_events` | state machine | — |
+
+The indexes follow: `es_events_topic_log_index` and
+`es_events_delete_after_id`.
+
+The `es_` prefix marks event-sorcerer's **core tables**, the ones the
+SDK itself creates and the freshness rule polices (see Open path).
+Tables without it, such as projection tables, are not core.
 
 Keys are disjoint so a merge of the meta tables was safe, but
 one-writer-per-table keeps ownership structural once consumers get
@@ -248,13 +255,24 @@ Q12):
   **schema presence**, checked inside the init transaction, not file
   existence — turso creates the file on open, so a crash between
   creation and init, or a stray empty file, leaves a file that exists
-  but is fresh:
-  - no event-sorcerer tables in `sqlite_schema` → create them, `Created`;
-  - exactly our tables → `Opened`;
-  - anything else — foreign tables, or a partial set of ours → **error**.
-    Init is one transaction, so a partial set is never ours; writing our
-    tables into a stranger's db is the wrong-path mistake
+  but is fresh (rule revised 2026-10-02):
+  - no user tables at all in `sqlite_schema` (ignoring `sqlite_*`) →
+    create the core tables, `Created`;
+  - every core table present, and no other table starting `es_` →
+    `Opened`. Tables without the prefix are allowed;
+  - anything else → **error**: a partial core set, an `es_*` table
+    outside the core list, or tables with no core set at all (a foreign
+    db). Init is one transaction, so a partial set is never ours;
+    writing our tables into a stranger's db is the wrong-path mistake
     `retire-instance-flag`'s guard exists for.
+
+  This replaces "exactly our tables". Projection tables that `apply()`
+  creates live beside the core tables, so an exact-set rule would lock
+  a member out of its own db the first time a projection was made. The
+  `es_` prefix still catches unknown core-like tables, such as a newer
+  or foreign core schema. The rule lives in one function in
+  `turso_db.rs`, documented as the place to relax or extend when the
+  core schema first migrates.
 
   This issue only reports the signal; the identity row and what to do
   with the signal belong to `retire-instance-flag`.
@@ -262,7 +280,11 @@ Q12):
 - **The SDK makes no directories.** The per-store
   `std::fs::create_dir_all(storage_root)` calls (`log.rs:52`,
   `state_machine.rs:70`) are **deleted**; a parent that must exist is
-  the IO's or the host's concern.
+  the IO's or the host's concern. This holds with no exceptions: there
+  is no path-based constructor either (2026-10-02). The hosts
+  (`api/src/main.rs`, `api/tests/cluster.rs`, through
+  `api::platform_storage`) create the directory, build `PlatformIO` and
+  name the file.
 - **Orphan `-wal`: turso replays it** (grill 2026-09-28; turso paths
   here and in the next bullet are under `core/` of `earlye-forks/turso`
   @ `4b59a37`). Only
@@ -348,7 +370,9 @@ Q12):
 ## Acceptance
 
 1. `open`: nonexistent name → `Created`; reopen → `Opened`; empty file →
-   `Created`; foreign tables, or a partial set of ours → error.
+   `Created`; foreign tables only → error; partial core set → error;
+   core plus an unknown `es_foo` → error; core plus a non-prefixed
+   `widget_projections` → `Opened`.
 2. Uncommitted drop, and panic inside a transaction: the row is absent
    and the next `begin()` succeeds.
 3. Cancellation: `JoinHandle::abort` on a task holding an open guard
@@ -358,7 +382,10 @@ Q12):
    `BEGIN`/`COMMIT`/`ROLLBACK`/`END`/`SAVEPOINT` through leading
    whitespace, mixed case and leading comments. A nested `savepoint()`
    rolls back independently of its enclosing transaction.
-5. `api/tests/cluster.rs` passes unchanged.
+5. `api/tests/cluster.rs` passes, with only its node construction
+   changed to build a `Storage`: the SDK makes no directories and has
+   no path-based constructor, so the test cannot hand it a directory.
+   No assertion or behaviour changes.
 6. Commit failure and poisoning: against real turso only if turso
    offers a cheap fault-injection seam (check; don't build one).
    Otherwise poisoning is unit-tested against a fake behind the
@@ -394,9 +421,10 @@ Q12):
 - **`BEGIN CONCURRENT` writers** — turso-conformance passes 24/24
   including savepoints under `BEGIN CONCURRENT`
   (`claim_savepoint_rollback_to.rs` 3a/3e); the missing claim is a
-  concurrent writer alongside `replace_all`'s full `DELETE FROM events`
-  + reinsert. Prerequisite: the turso-fork option that names the MVCC
-  log `{name}-log` and checks its existence through the supplied IO
+  concurrent writer alongside `replace_all`'s full
+  `DELETE FROM es_events` + reinsert. Prerequisite: the turso-fork
+  option that names the MVCC log `{name}-log` and checks its existence
+  through the supplied IO
   (see Open path, sidecar reach), tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b72a-7142-be6a-e873dd930ace-turso-mvcc-log-through-io.md`.
 - **`fs` for file-backed bundle storage** (grill Q12 follow-up). If
@@ -425,7 +453,8 @@ Q12):
   nested inside `apply`'s transaction.
 - `event-sorcerer-sdk/src/node.rs:61,76-77` — both stores opened from
   the same `storage_root`.
-- `api/tests/cluster.rs` — must pass unchanged.
+- `api/tests/cluster.rs` — must pass with only its construction changed
+  (Acceptance 5).
 - `turso-conformance/src/lib.rs:15-25`,
   `turso-conformance/tests/claim_savepoint_rollback_to.rs`,
   `claim_mvcc_granularity.rs` — the MVCC incantation and standing claims.
@@ -727,3 +756,30 @@ paths are under its `core/`.
   `earlye/e8b99cb808f0/turso-discard-orphan-wal`): orphan-WAL option is
   `with_orphan_wal_policy`, default `Replay`, ours
   `Discard { empty: ZeroBytes, read_only: Ignore }`; see Open path.
+
+### 2026-10-02
+
+Implementation-time decisions.
+
+- Q: Should the SDK keep a path-based constructor for hosts that hand
+  over a directory? — A: No. `EventSorcererNode::new(id, url, &Path)`,
+  with its `create_dir_all`, `PlatformIO` construction and
+  `{root}/group.db` naming, is removed. The SDK should never know
+  whether its filesystem is real. The `Storage`-taking constructor,
+  formerly `open`, is renamed `new` and is the only one. The hosts
+  build the reference layout (`api::platform_storage`), and
+  `cluster.rs` changes only its construction (Acceptance 5).
+- Q: How does the freshness rule tolerate projection tables? — A: Core
+  tables are prefixed `es_` (`es_raft_log`, `es_raft_log_meta`,
+  `es_raft_state_machine_meta`, `es_events`, and the
+  `es_events_topic_log_index` / `es_events_delete_after_id` indexes).
+  An empty schema is `Created`. Every core table with no other `es_`
+  table is `Opened`, and non-prefixed tables are allowed. Anything else
+  is an error: a partial core set, an unknown `es_*` table, or a
+  non-empty schema with no core tables. The rule is the place to relax
+  or extend for core-schema migrations. See Open path and Acceptance 1.
+- Q: The checked raw-SQL newtype checks only the leading keyword, so
+  a multi-statement string such as `"SELECT 1; COMMIT"` gets past it.
+  Close that now? — A: Accepted for now. The typed SQL builder
+  (`issues/issue-01a0da47-70bd-7085-b2b9-1f2d1b0ec806-typed-sql-builder.md`)
+  closes it.

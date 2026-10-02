@@ -252,9 +252,9 @@ endpoint as a liveness ping.
   `args.instance` to `EventSorcererNode::new`.
 - `api/src/routes/admin.rs:88-92` — the metrics handler that already
   serves the node id on the wire.
-- `event-sorcerer-sdk/src/node.rs:61` — `EventSorcererNode::new(id,
-  base_url, storage_root)`; the id would come from the storage root
-  instead of the caller.
+- `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::new(id,
+  base_url, storage)` (a `Storage`, not a path, since 2026-10-02); the
+  id would come from the group db instead of the caller.
 
 ## Blocked by
 
@@ -319,9 +319,10 @@ identity, `vote` and `last_membership` atomically co-resident.
 > **Updated 2026-09-25 (single-turso-db-per-group grill):** the
 > freshness half is answered — `Created | Opened` by schema presence
 > (see the note under Decision 3). The table names are now
-> `raft_log_meta` (`vote`, `last_purged`) and
-> `raft_state_machine_meta` (`last_applied_log`, `last_membership`,
-> `current_snapshot`); the identity row's home is still this issue's
+> `es_raft_log_meta` (`vote`, `last_purged`) and
+> `es_raft_state_machine_meta` (`last_applied_log`, `last_membership`,
+> `current_snapshot`), `es_` marking core tables (2026-10-02); the
+> identity row's home is still this issue's
 > call. Suggestion from that grill: the identity row should record the
 > **group id** as well as `instance-id`, so two groups configured with
 > the same `storage` are refused rather than sharing a db. (An

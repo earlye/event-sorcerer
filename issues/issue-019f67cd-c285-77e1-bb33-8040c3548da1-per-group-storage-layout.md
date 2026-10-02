@@ -23,9 +23,10 @@ recording applied payloads verbatim). Both are wrapped identically as
 > **Updated 2026-09-25 (single-turso-db-per-group grill):** the two
 > files are merged into one db opened from the caller-supplied
 > per-group `storage = { io, name }` by `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`,
-> which goes first. The RAFT tables become `raft_log` /
-> `raft_log_meta` / `raft_state_machine_meta` beside the shared
-> `events` table (ADR 0004); the "trivial identity projection" (the
+> which goes first. The RAFT tables become `es_raft_log` /
+> `es_raft_log_meta` / `es_raft_state_machine_meta` beside the shared
+> `es_events` table (ADR 0004; `es_` marks core tables, 2026-10-02);
+> the "trivial identity projection" (the
 > `applied` table) is already gone.
 
 **The RAFT-compaction-vs-TTL tension.** RAFT's own log compaction is
@@ -112,9 +113,11 @@ update can't be one transaction across two files). Instead:
 > **Updated 2026-09-25 (single-turso-db-per-group grill):** superseded
 > for the RAFT tables. `raft_events` and `raft_projections` are not the
 > names: `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
-> owns them as `raft_log` (the consensus log), `raft_log_meta` and
-> `raft_state_machine_meta` (openraft bookkeeping), beside the separate
-> shared `events` table — `raft_events` would now mislead beside it.
+> owns them as `es_raft_log` (the consensus log), `es_raft_log_meta`
+> and `es_raft_state_machine_meta` (openraft bookkeeping), beside the
+> separate shared `es_events` table — `raft_events` would now mislead
+> beside it. Projection tables carry no `es_` prefix, which is what
+> lets that issue's freshness rule allow them (2026-10-02).
 > `{topic-id}_events` was already dead per ADR 0004. Still live here:
 > where topic/projection-type metadata and `{type-id}_projections`
 > live.
@@ -145,7 +148,7 @@ category of risk.
 > `BEGIN CONCURRENT` on per-consumer connections changes the handle's
 > internals, not its callers. A plain-WAL reader connection comes
 > before it. Missing conformance claim for that step: a concurrent
-> writer alongside `replace_all`'s full `DELETE FROM events` +
+> writer alongside `replace_all`'s full `DELETE FROM es_events` +
 > reinsert.
 
 **NQAF ask — not needed.** The plan was: if `BEGIN CONCURRENT` isn't

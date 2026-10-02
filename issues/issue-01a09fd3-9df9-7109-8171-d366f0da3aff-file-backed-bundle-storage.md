@@ -20,7 +20,7 @@ copies with different lifetimes — the log's bounded by compaction, the
 store's by per-event `delete_after`.
 
 > **Updated 2026-09-25 (single-turso-db-per-group grill):** the `log`
-> table is renamed `raft_log` when
+> table is renamed `es_raft_log` when
 > `issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
 > merges the log and state machine into one db, opened from the
 > per-group `storage = { io, name }`.
@@ -35,7 +35,8 @@ appears in no design document and does not survive increment two.
 > **Updated 2026-09-25 (single-turso-db-per-group grill):** it is gone
 > — removed by `87c4bbc` (increment two). `state_machine.rs:35` now
 > falls inside the imports; the state machine's tables are `sm_meta`
-> (to become `raft_state_machine_meta`) and `events`.
+> (to become `es_raft_state_machine_meta`) and `events` (to become
+> `es_events`).
 
 The two remaining copies are the ones this issue is about.
 
