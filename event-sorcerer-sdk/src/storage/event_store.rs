@@ -34,7 +34,7 @@ use crate::storage::turso_db::{Conn, Sql};
 /// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` calls
 /// `ASCENDING_INDEX` and measures production against.
 pub const INIT_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS events ( \
+    CREATE TABLE IF NOT EXISTS es_events ( \
         id TEXT PRIMARY KEY, \
         log_index INTEGER NOT NULL, \
         part INTEGER NOT NULL, \
@@ -45,12 +45,12 @@ pub const INIT_SQL: &str = "\
         ingested_at INTEGER NOT NULL, \
         delete_after INTEGER \
     ); \
-    CREATE INDEX IF NOT EXISTS events_topic_log_index ON events (topic, log_index); \
-    CREATE INDEX IF NOT EXISTS events_delete_after_id ON events (delete_after, id);\
+    CREATE INDEX IF NOT EXISTS es_events_topic_log_index ON es_events (topic, log_index); \
+    CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id);\
 ";
 
 /// The event store's table name, and `events.ttl_chunk`'s target.
-pub const EVENTS_TABLE: &str = "events";
+pub const EVENTS_TABLE: &str = "es_events";
 
 /// One event as it lives in the store.
 ///
@@ -105,7 +105,7 @@ fn nullable_int_at(row: &turso_core::Row, index: usize) -> Result<Option<i64>, L
 /// free to arrive again. That is only deterministic because eviction is
 /// log-anchored — see `docs/adr/0005-log-driven-ttl-eviction.md`.
 pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare(Sql::new("SELECT 1 FROM events WHERE id = ? LIMIT 1")?)?;
+    let mut stmt = conn.prepare(Sql::new("SELECT 1 FROM es_events WHERE id = ? LIMIT 1")?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
@@ -122,7 +122,7 @@ pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
 /// transaction its bundle-mates are landing in.
 pub fn insert(conn: &Conn, event: &StoredEvent) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(
-        "INSERT INTO events \
+        "INSERT INTO es_events \
              (id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (id) DO NOTHING",
@@ -154,7 +154,7 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
     let mut out = Vec::new();
     let mut stmt = conn.prepare(Sql::new(
         "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
-           FROM events ORDER BY log_index, part",
+           FROM es_events ORDER BY log_index, part",
     )?)?;
     stmt.run_with_row_callback(|row| {
         let log_index: i64 = row.get(1)?;
@@ -177,7 +177,7 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
 
 /// Replace the whole store with a checkpoint's contents.
 pub fn replace_all(conn: &Conn, events: &[StoredEvent]) -> Result<(), LimboError> {
-    conn.execute(Sql::new("DELETE FROM events")?)?;
+    conn.execute(Sql::new("DELETE FROM es_events")?)?;
     for event in events {
         insert(conn, event)?;
     }

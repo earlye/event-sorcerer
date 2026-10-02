@@ -62,17 +62,18 @@ impl Storage {
 /// leaves a file that exists but is fresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Freshness {
-    /// No event-sorcerer tables were present; they have now been created.
+    /// The db held no tables at all; the core tables have now been created.
     Created,
-    /// Exactly the expected tables were already present.
+    /// Every core table was already present, and no other `es_` table was.
     Opened,
 }
 
-/// Opens the db named by `storage`, creating `tables` with `init_sql` if none of them exist.
-///
-/// Any other schema — tables that are not ours, or only some of ours — is an error. Init is one
-/// transaction, so a partial set was never written by us, and writing our tables into a
-/// stranger's db is the wrong-path mistake an identity check exists to catch.
+/// The prefix that marks event-sorcerer's core tables. A table without it — a projection table
+/// `apply()` creates, say — is not ours to police.
+const CORE_PREFIX: &str = "es_";
+
+/// Opens the db named by `storage`, creating the core `tables` with `init_sql` if the db holds no
+/// tables at all. See [`freshness`] for what counts as ours.
 ///
 /// The orphan-WAL policy is `Discard { empty: ZeroBytes, read_only: Ignore }`. turso's default
 /// replays a `{name}-wal` left beside a wiped db, which makes the schema look empty here and then
@@ -106,21 +107,42 @@ pub fn open(
         .expect("nothing else can hold a db that has just been opened");
     let tx = Tx::begin(guard, db.poisoned.clone())?;
     let found = user_tables(&tx)?;
-    let expected: BTreeSet<String> = tables.iter().map(|t| t.to_string()).collect();
-    let freshness = if found.is_empty() {
-        tx.execute(Sql::new(init_sql)?)?;
-        Freshness::Created
-    } else if found == expected {
-        Freshness::Opened
-    } else {
+    let Some(freshness) = freshness(&found, tables) else {
         anyhow::bail!(
-            "{:?} holds tables {found:?}, which are neither none nor exactly {expected:?}; \
-             refusing to treat it as this group's db",
+            "{:?} holds tables {found:?}: not empty, and not all of {tables:?} with no other \
+             {CORE_PREFIX}* table; refusing to treat it as this group's db",
             storage.name
         );
     };
+    if freshness == Freshness::Created {
+        tx.execute(Sql::new(init_sql)?)?;
+    }
     tx.commit()?;
     Ok((db, freshness))
+}
+
+/// The freshness rule: what schema `open` accepts, and as what. `None` refuses the db.
+///
+/// - No tables at all is [`Freshness::Created`].
+/// - Every `core` table present, and no other [`CORE_PREFIX`] table, is [`Freshness::Opened`].
+///   Tables without the prefix are allowed, so projection tables `apply()` creates do not lock a
+///   member out of its own db.
+/// - Anything else is refused: some but not all of the core tables (init is one transaction, so
+///   we never wrote that), an `es_` table we do not know (a newer or foreign core schema), or
+///   tables and no core set at all (someone else's db, the wrong-path mistake an identity check
+///   exists to catch).
+///
+/// This is the place to relax or extend when the core schema first migrates: a known older core
+/// set would be recognised here and upgraded rather than refused.
+fn freshness(found: &BTreeSet<String>, core: &[&str]) -> Option<Freshness> {
+    if found.is_empty() {
+        return Some(Freshness::Created);
+    }
+    let has_every_core_table = core.iter().all(|table| found.contains(*table));
+    let has_unknown_core_table = found
+        .iter()
+        .any(|table| table.starts_with(CORE_PREFIX) && !core.contains(&table.as_str()));
+    (has_every_core_table && !has_unknown_core_table).then_some(Freshness::Opened)
 }
 
 /// Every table in the db except SQLite's own `sqlite_*` bookkeeping.
@@ -606,8 +628,9 @@ mod tests {
         assert_eq!(open_group(&storage).expect("open"), Freshness::Created);
     }
 
+    /// Tables and no core set at all: someone else's db, at the wrong path.
     #[test]
-    fn a_db_holding_someone_elses_tables_is_refused() {
+    fn a_db_holding_only_someone_elses_tables_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = platform_storage(&dir);
         prepopulate(&storage, "CREATE TABLE invoices (id INTEGER PRIMARY KEY)");
@@ -623,20 +646,31 @@ mod tests {
         let storage = platform_storage(&dir);
         prepopulate(
             &storage,
-            "CREATE TABLE raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL)",
+            "CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL)",
         );
 
         open_group(&storage).expect_err("a partial schema must not open");
     }
 
-    /// The same, with every one of our tables present plus one more.
+    /// An `es_` table outside the core list is a core schema this build does not know.
     #[test]
-    fn a_db_holding_our_tables_and_others_is_refused() {
+    fn a_db_holding_our_tables_and_an_unknown_core_table_is_refused() {
         let storage = scratch_storage();
         open_group(&storage).expect("create");
-        prepopulate(&storage, "CREATE TABLE extra (x)");
+        prepopulate(&storage, "CREATE TABLE es_foo (x)");
 
-        open_group(&storage).expect_err("an extra table must not open");
+        let err = open_group(&storage).expect_err("an unknown es_ table must not open");
+        assert!(err.to_string().contains("es_foo"), "{err}");
+    }
+
+    /// Tables without the prefix are not ours to police: projection tables live beside the core.
+    #[test]
+    fn a_db_holding_our_tables_and_a_projection_table_is_opened() {
+        let storage = scratch_storage();
+        open_group(&storage).expect("create");
+        prepopulate(&storage, "CREATE TABLE widget_projections (x)");
+
+        assert_eq!(open_group(&storage).expect("reopen"), Freshness::Opened);
     }
 
     // --- the guard ---

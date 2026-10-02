@@ -1,5 +1,5 @@
-//! `RaftLogStorage`/`RaftLogReader`, backed by the `raft_log` and `raft_log_meta` tables of the
-//! group db (`turso_db`). Whole entries/votes are stored as JSON blobs (matching the
+//! `RaftLogStorage`/`RaftLogReader`, backed by the `es_raft_log` and `es_raft_log_meta` tables of
+//! the group db (`turso_db`). Whole entries/votes are stored as JSON blobs (matching the
 //! issue's JSON wire-format decision) rather than decomposed into columns — simplest schema
 //! that still gives indexed range queries on `log_index`.
 //!
@@ -34,11 +34,11 @@ use crate::types::NodeId;
 use crate::types::TypeConfig;
 
 /// The tables this store writes, and nothing else does.
-pub const TABLES: &[&str] = &["raft_log", "raft_log_meta"];
+pub const TABLES: &[&str] = &["es_raft_log", "es_raft_log_meta"];
 
 pub const INIT_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL); \
-    CREATE TABLE IF NOT EXISTS raft_log_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
+    CREATE TABLE IF NOT EXISTS es_raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL); \
+    CREATE TABLE IF NOT EXISTS es_raft_log_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
 ";
 
 /// Meta-table keys as constants rather than bare string literals scattered across call sites —
@@ -91,7 +91,7 @@ fn query_entries(
     order: &str,
     limit: Option<u64>,
 ) -> Result<Vec<<TypeConfig as RaftTypeConfig>::Entry>, StorageError<NodeId>> {
-    let mut sql = "SELECT entry_json FROM raft_log".to_string();
+    let mut sql = "SELECT entry_json FROM es_raft_log".to_string();
     let mut clauses = Vec::new();
     if lower.is_some() {
         clauses.push("log_index >= ?");
@@ -202,7 +202,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
         let tx = self.db.begin().await.map_err(to_io)?;
         let mut stmt = tx
-            .prepare(Sql::new("DELETE FROM raft_log WHERE log_index >= ?").map_err(to_io)?)
+            .prepare(Sql::new("DELETE FROM es_raft_log WHERE log_index >= ?").map_err(to_io)?)
             .map_err(to_io)?;
         stmt.bind_at(
             1.try_into().unwrap(),
@@ -218,7 +218,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         let tx = self.db.begin().await.map_err(to_io)?;
         write_meta(&tx, META_LAST_PURGED, &log_id)?;
         let mut stmt = tx
-            .prepare(Sql::new("DELETE FROM raft_log WHERE log_index <= ?").map_err(to_io)?)
+            .prepare(Sql::new("DELETE FROM es_raft_log WHERE log_index <= ?").map_err(to_io)?)
             .map_err(to_io)?;
         stmt.bind_at(
             1.try_into().unwrap(),
@@ -242,8 +242,10 @@ where
         let json = serde_json::to_vec(&entry).map_err(to_io)?;
         let mut stmt = conn
             .prepare(
-                Sql::new("INSERT OR REPLACE INTO raft_log (log_index, entry_json) VALUES (?, ?)")
-                    .map_err(to_io)?,
+                Sql::new(
+                    "INSERT OR REPLACE INTO es_raft_log (log_index, entry_json) VALUES (?, ?)",
+                )
+                .map_err(to_io)?,
             )
             .map_err(to_io)?;
         stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(index))
@@ -263,7 +265,7 @@ fn write_meta<T: serde::Serialize>(
     let json = serde_json::to_vec(value).map_err(to_io)?;
     let mut stmt = conn
         .prepare(
-            Sql::new("INSERT OR REPLACE INTO raft_log_meta (key, value_json) VALUES (?, ?)")
+            Sql::new("INSERT OR REPLACE INTO es_raft_log_meta (key, value_json) VALUES (?, ?)")
                 .map_err(to_io)?,
         )
         .map_err(to_io)?;
@@ -283,7 +285,7 @@ fn read_meta<T: serde::de::DeserializeOwned>(
 ) -> Result<Option<T>, StorageError<NodeId>> {
     let mut result = None;
     let mut stmt = conn
-        .prepare(Sql::new("SELECT value_json FROM raft_log_meta WHERE key = ?").map_err(to_io)?)
+        .prepare(Sql::new("SELECT value_json FROM es_raft_log_meta WHERE key = ?").map_err(to_io)?)
         .map_err(to_io)?;
     stmt.bind_at(
         1.try_into().unwrap(),

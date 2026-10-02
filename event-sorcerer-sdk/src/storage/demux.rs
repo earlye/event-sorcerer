@@ -971,7 +971,7 @@ mod tests {
 
         let mut chunk = ttl::chunk_bundle(
             ttl::PROJECTION_ENTRY_TTL_CHUNK,
-            &ttl::TtlChunkBody::projection(r#"events"; DROP TABLE events--"#, 10),
+            &ttl::TtlChunkBody::projection(r#"es_events"; DROP TABLE es_events--"#, 10),
         );
         chunk.headers.set(bundle::ES_ATOMIC, "false");
         let result = apply(&db, 2, &stamped(chunk, None));
@@ -1098,11 +1098,11 @@ mod tests {
         .expect("step indexes");
 
         assert!(
-            names.iter().any(|n| n == "events_topic_log_index"),
+            names.iter().any(|n| n == "es_events_topic_log_index"),
             "missing the subscribe index; found {names:?}"
         );
         assert!(
-            names.iter().any(|n| n == "events_delete_after_id"),
+            names.iter().any(|n| n == "es_events_delete_after_id"),
             "missing the eviction index, the shape the conformance test measures against; \
              found {names:?}"
         );

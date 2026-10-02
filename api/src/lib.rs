@@ -2,11 +2,28 @@ pub mod cli;
 pub mod routes;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use event_sorcerer_sdk::storage::Storage;
+use event_sorcerer_sdk::turso_core;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::EventSorcererNode;
+
+/// The reference server's layout: `PlatformIO` at `{root}/group.db`, creating `root` if it is
+/// missing. The SDK makes no directories and names no files, so this is where both happen.
+/// Reused by both the `api` binary and the cluster integration tests.
+pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
+    std::fs::create_dir_all(root)?;
+    let name = root
+        .join("group.db")
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("non-UTF8 storage path {path:?}"))?;
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
+    Ok(Storage::new(io, name))
+}
 
 /// Makes `just run` self-sufficient: waits for every peer to become reachable, then
 /// initializes the cluster with the full member set in one `initialize()` call — no manual

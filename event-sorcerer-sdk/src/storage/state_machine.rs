@@ -1,5 +1,5 @@
-//! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `raft_state_machine_meta` and `events`
-//! tables of the group db (`turso_db`).
+//! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta` and
+//! `es_events` tables of the group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
@@ -35,10 +35,10 @@ use crate::types::PartOutcome;
 use crate::types::TypeConfig;
 
 /// The tables this store writes, and nothing else does.
-pub const TABLES: &[&str] = &["raft_state_machine_meta", event_store::EVENTS_TABLE];
+pub const TABLES: &[&str] = &["es_raft_state_machine_meta", event_store::EVENTS_TABLE];
 
 const SM_META_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS raft_state_machine_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
+    CREATE TABLE IF NOT EXISTS es_raft_state_machine_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
 ";
 
 /// This store's schema, the event store's included.
@@ -113,7 +113,7 @@ fn write_sm_meta<T: Serialize>(
     let mut stmt = conn
         .prepare(
             Sql::new(
-                "INSERT OR REPLACE INTO raft_state_machine_meta (key, value_json) VALUES (?, ?)",
+                "INSERT OR REPLACE INTO es_raft_state_machine_meta (key, value_json) VALUES (?, ?)",
             )
             .map_err(to_io)?,
         )
@@ -135,7 +135,7 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(
     let mut result = None;
     let mut stmt = conn
         .prepare(
-            Sql::new("SELECT value_json FROM raft_state_machine_meta WHERE key = ?")
+            Sql::new("SELECT value_json FROM es_raft_state_machine_meta WHERE key = ?")
                 .map_err(to_io)?,
         )
         .map_err(to_io)?;
@@ -153,7 +153,7 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(
         };
         result = Some(
             serde_json::from_slice(bytes)
-                .map_err(|e| corrupt("raft_state_machine_meta value", e))?,
+                .map_err(|e| corrupt("es_raft_state_machine_meta value", e))?,
         );
         Ok(())
     })

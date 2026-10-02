@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 
 use openraft::error::InitializeError;
@@ -59,22 +58,12 @@ pub struct EventSorcererNode {
 }
 
 impl EventSorcererNode {
-    /// Opens on `PlatformIO` at `{storage_root}/group.db`, creating `storage_root` if it is
-    /// missing — the reference server's layout, for hosts that hand over a directory rather
-    /// than a [`Storage`]. Everything else goes through [`Self::open`].
-    pub async fn new(id: NodeId, base_url: url::Url, storage_root: &Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(storage_root)?;
-        let name = storage_root
-            .join("group.db")
-            .into_os_string()
-            .into_string()
-            .map_err(|path| anyhow::anyhow!("non-UTF8 storage path {path:?}"))?;
-        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
-        Self::open(id, base_url, Storage::new(io, name)).await
-    }
-
     /// Opens on the group db `storage` names. See [`Storage`] for what the host owns.
-    pub async fn open(id: NodeId, base_url: url::Url, storage: Storage) -> anyhow::Result<Self> {
+    ///
+    /// Takes a [`Storage`] rather than a path because the SDK should never know whether its
+    /// filesystem is real: it makes no directories and names no files. Building the IO and
+    /// naming the db are the host's job.
+    pub async fn new(id: NodeId, base_url: url::Url, storage: Storage) -> anyhow::Result<Self> {
         // Validated once, here, so every later use of `self.base_url` (`self_as_member`) can
         // rely on it already being a well-formed RAFT base URL instead of re-checking.
         Node::new(base_url.clone()).map_err(|e| anyhow::anyhow!(e))?;
