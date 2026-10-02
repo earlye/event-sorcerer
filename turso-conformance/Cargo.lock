@@ -1573,7 +1573,7 @@ dependencies = [
 [[package]]
 name = "turso_core"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "aegis",
  "aes",
@@ -1641,7 +1641,7 @@ dependencies = [
 [[package]]
 name = "turso_ext"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -1651,7 +1651,7 @@ dependencies = [
 [[package]]
 name = "turso_macros"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1661,7 +1661,7 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "bitflags",
  "memchr",

@@ -695,7 +695,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2146,7 +2146,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2547,7 +2547,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2843,7 +2843,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "turso_core"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "aegis",
  "aes",
@@ -2911,7 +2911,7 @@ dependencies = [
 [[package]]
 name = "turso_ext"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -2921,7 +2921,7 @@ dependencies = [
 [[package]]
 name = "turso_macros"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2931,7 +2931,7 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4b59a37fe7713ef3ef6e8e0852c0ca57083de4e6"
+source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
 dependencies = [
  "bitflags",
  "memchr",
