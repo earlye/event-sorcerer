@@ -169,7 +169,11 @@ multipart/MIME bundles are large.
   `SAVEPOINT`/`ROLLBACK TO`/`RELEASE` move onto it.
 - **Failure modes**, each of which **logs** the error (including the
   destructor, which cannot return it):
-  1. `COMMIT` fails → `ROLLBACK`, unlock, return `Err`.
+  1. `COMMIT` fails → `ROLLBACK`, unlock, return `Err`. Not a failure:
+     turso's `CheckpointFailed`, which it raises only once the commit is
+     durable in the WAL (`core/vdbe/mod.rs:1739-1752` @ `4769a4b`). That
+     returns `Ok` and logs the checkpoint error; if it somehow left the
+     transaction open, nobody owns it, so it poisons as in (4).
   2. Drop without commit (`?`, early return, panic) → log, `ROLLBACK`,
      unlock.
   3. Cancelled future → same path as (2).
@@ -188,7 +192,8 @@ multipart/MIME bundles are large.
   in flight when a guard drops. So `Drop` issues `ROLLBACK` /
   `ROLLBACK TO` + `RELEASE` directly, logs any error, and never panics
   (it may run while unwinding). Poisoning is only for a `ROLLBACK` that
-  actually fails (4); there is no poison-on-uncommitted-drop fallback.
+  actually fails (4), or the checkpoint case in (1) that leaves a
+  transaction open; there is no poison-on-uncommitted-drop fallback.
   Unverified: `ROLLBACK` with no active transaction probably errors —
   the guard must not issue one it doesn't own.
 

@@ -82,8 +82,9 @@ const CORE_PREFIX: &str = "es_";
 /// replays a `{name}-wal` left beside a wiped db, which makes the schema look empty here. A
 /// committed init keeps the old tables hidden, but one that allocates page 1 and then does not
 /// commit resurrects the old db: a wiped member coming back with its old identity and vote. A
-/// rolled-back init is reproduced; a crash after page 1 is written is inferred from the code. `turso-conformance/tests/claim_orphan_wal_policy.rs` pins both
-/// behaviours.
+/// rolled-back init is reproduced; a crash after page 1 is written is inferred from the code.
+/// `turso-conformance/tests/claim_orphan_wal_policy.rs` pins that `Replay` resurrects after a
+/// rolled-back init and that `Discard` does not.
 ///
 /// `init_sql` must create every table in `tables` and no other `es_` table; the result is
 /// checked against the freshness rule before the init commits, so a drift between the two fails
@@ -207,8 +208,7 @@ pub trait Statement {
 /// `COMMIT` would end another consumer's transaction on the shared connection.
 ///
 /// Only the leading keyword is checked, after whitespace and comments. A multi-statement string
-/// whose *later* statement is `COMMIT` gets through here, and [`Conn::execute`] reports it as an
-/// error once it has run.
+/// whose *later* statement is `COMMIT` gets through; the typed SQL builder is what closes that.
 #[derive(Clone, Debug)]
 pub struct Sql(String);
 
@@ -320,23 +320,8 @@ pub struct Conn {
 }
 
 impl Conn {
-    /// Runs `statement`. A later statement in it that began or ended a transaction is an error:
-    /// one that began one is rolled back, since nobody owns it; one that ended the guard's has
-    /// already committed or rolled back the writes before it, and the caller must know.
     pub fn execute(&self, statement: impl Statement) -> Result<(), LimboError> {
-        let before = self.backend.in_transaction();
-        self.backend.execute(&statement.sql().0)?;
-        if self.backend.in_transaction() == before {
-            return Ok(());
-        }
-        if !before {
-            self.control("ROLLBACK")?;
-        }
-        Err(LimboError::InternalError(format!(
-            "{:?} {} a transaction; transaction control belongs to the guard",
-            statement.sql().0,
-            if before { "ended" } else { "began" },
-        )))
+        self.backend.execute(&statement.sql().0)
     }
 
     /// Prepares a statement that borrows this connection, so it cannot be stepped or dropped once
@@ -406,8 +391,8 @@ impl GroupDb {
     }
 
     /// A handle for one consumer, labelled `consumer` in every log line its guards emit. A
-    /// poison error names the consumer whose rollback failed, whichever handle reports it. Every
-    /// handle shares one connection today.
+    /// poison error says which consumer poisoned the db and how, whichever handle reports it.
+    /// Every handle shares one connection today.
     pub fn handle(&self, consumer: &'static str) -> Handle {
         Handle {
             conn: self.conn.clone(),
@@ -417,32 +402,32 @@ impl GroupDb {
     }
 }
 
-/// Set when a rollback fails, to the consumer whose rollback it was. tokio mutexes do not poison,
-/// so this is ours.
+/// Set, with what happened, when the connection may be left inside a transaction nobody owns: a
+/// rollback failed, or a checkpoint failure left a commit's transaction open. tokio mutexes do
+/// not poison, so this is ours.
 #[derive(Default)]
-struct Poison(OnceLock<&'static str>);
+struct Poison(OnceLock<String>);
 
 impl Poison {
     fn check(&self) -> Result<(), LimboError> {
         match self.0.get() {
-            Some(consumer) => Err(LimboError::InternalError(format!(
-                "group storage is poisoned: a {consumer} rollback failed, so the connection may be \
-                 left inside a transaction; reopen the db"
+            Some(reason) => Err(LimboError::InternalError(format!(
+                "group storage is poisoned: {reason}, so the connection may be left inside a \
+                 transaction; reopen the db"
             ))),
             None => Ok(()),
         }
     }
 
-    fn set(&self, consumer: &'static str) {
+    fn set(&self, reason: String) {
         // The first poisoner is the one worth naming; a later one changes nothing.
-        let _ = self.0.set(consumer);
+        let _ = self.0.set(reason);
     }
 }
 
 /// One consumer's access to the group db.
 ///
-/// Poisoned when a rollback fails: the connection may then be stuck inside a transaction nobody
-/// owns, so every later [`Self::begin`] and [`Self::read`], on every handle, errors until the db
+/// Poisoned when the connection may be stuck inside a transaction nobody owns (see [`Poison`]), so every later [`Self::begin`] and [`Self::read`], on every handle, errors until the db
 /// is reopened.
 #[derive(Clone)]
 pub struct Handle {
@@ -493,7 +478,7 @@ fn roll_back(conn: &Conn, poison: &Poison, consumer: &'static str) -> Result<(),
         return Ok(());
     }
     conn.control("ROLLBACK").inspect_err(|e| {
-        poison.set(consumer);
+        poison.set(format!("a {consumer} rollback failed"));
         tracing::error!(
             error = %e,
             consumer,
@@ -558,7 +543,9 @@ impl Tx {
                 Ok(())
             }
             Err(e @ LimboError::CheckpointFailed(_)) => {
-                self.poison.set(consumer);
+                self.poison.set(format!(
+                    "a {consumer} commit's checkpoint failed and left the transaction open"
+                ));
                 tracing::error!(
                     error = %e,
                     consumer,
@@ -661,7 +648,8 @@ impl Savepoint<'_> {
             .control(&format!("ROLLBACK TO {}", self.name))
             .and_then(|()| self.conn.control(&format!("RELEASE {}", self.name)))
             .inspect_err(|e| {
-                self.poison.set(self.consumer);
+                self.poison
+                    .set(format!("a {} savepoint rollback failed", self.consumer));
                 tracing::error!(
                     error = %e,
                     consumer = self.consumer,
@@ -1010,31 +998,6 @@ mod tests {
         drop(tx);
 
         assert!(keys(&second).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_later_statement_that_ends_the_transaction_is_an_error() {
-        let db = scratch_db();
-        let tx = db.begin().await.expect("begin");
-        tx.execute(sql("INSERT INTO t (k) VALUES (1); COMMIT"))
-            .expect_err("the hidden COMMIT is reported");
-        drop(tx);
-
-        db.begin().await.expect("not stuck, not poisoned");
-    }
-
-    #[tokio::test]
-    async fn a_later_statement_that_begins_a_transaction_is_rolled_back_and_an_error() {
-        let db = scratch_db();
-        db.read()
-            .await
-            .expect("read")
-            .execute(sql("SELECT 1; BEGIN"))
-            .expect_err("the hidden BEGIN is reported");
-
-        db.begin()
-            .await
-            .expect("the transaction nobody owned was rolled back");
     }
 
     // --- savepoints ---
