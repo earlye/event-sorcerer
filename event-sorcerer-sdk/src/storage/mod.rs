@@ -20,8 +20,8 @@ pub fn open(storage: &Storage) -> anyhow::Result<(LogStore, StateMachineStore, F
     let init_sql = format!("{}{}", log::INIT_SQL, state_machine::init_sql());
     let (db, freshness) = turso_db::open(storage, &tables, &init_sql)?;
     Ok((
-        LogStore::new(db.handle()),
-        StateMachineStore::new(db.handle()),
+        LogStore::new(db.handle("log")),
+        StateMachineStore::new(db.handle("state machine")),
         freshness,
     ))
 }

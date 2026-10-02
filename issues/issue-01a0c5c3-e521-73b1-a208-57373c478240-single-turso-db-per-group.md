@@ -80,7 +80,8 @@ increment two); the state machine file holds only `sm_meta` and
 `events`.
 
 **Decision — rename the RAFT tables, keep two meta tables, one writer
-each** (grill Q7, Q8; `es_` prefix 2026-10-02):
+each** (grill Q7, Q8; `es_` prefix 2026-10-02). Line citations in this
+section are to `origin/main` before the change:
 
 | today | merged | writer | keys |
 | --- | --- | --- | --- |
@@ -158,8 +159,9 @@ multipart/MIME bundles are large.
   `tx.execute(impl Statement)`, a trait orthogonal to how SQL is
   produced. This issue ships one implementor: a checked raw-SQL
   **newtype**, fallibly constructed, that rejects SQL whose leading
-  keyword is `BEGIN`, `COMMIT`, `ROLLBACK`, `END` or `SAVEPOINT` —
-  robust to leading whitespace, case and leading comments. Validation
+  keyword is `BEGIN`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT` or
+  `RELEASE` (releasing the outermost savepoint commits) — robust to
+  leading whitespace, case, leading comments and empty statements. Validation
   lives in the constructor, so an invalid statement is unrepresentable
   at the call.
 - **Savepoints** go through `tx.savepoint()`, a nested guard with the
@@ -379,8 +381,8 @@ Q12):
    leaves no partial rows and no stuck mutex. Non-negotiable — it is
    what justifies the guard.
 4. The checked raw-SQL newtype's constructor rejects
-   `BEGIN`/`COMMIT`/`ROLLBACK`/`END`/`SAVEPOINT` through leading
-   whitespace, mixed case and leading comments. A nested `savepoint()`
+   `BEGIN`/`COMMIT`/`ROLLBACK`/`END`/`SAVEPOINT`/`RELEASE` through
+   leading whitespace, mixed case, leading comments and empty statements. A nested `savepoint()`
    rolls back independently of its enclosing transaction.
 5. `api/tests/cluster.rs` passes, with only its node construction
    changed to build a `Storage`: the SDK makes no directories and has
@@ -490,9 +492,10 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
   it has no `turso/` directory yet, so setting that up is a
   prerequisite. Landing either fork option means bumping
-  event-sorcerer's turso pin, currently `4b59a37`. The pin bump and the
-  Acceptance 8 conformance claim wait until nqaf's `scripts/apply`
-  lands the change in `earlye-forks/turso`.
+  event-sorcerer's turso pin. **Resolved:** the policy landed in
+  `earlye-forks/turso`, the pin is bumped from `4b59a37` to `4769a4b`,
+  and the Acceptance 8 claim is
+  `turso-conformance/tests/claim_orphan_wal_policy.rs`.
 - Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).

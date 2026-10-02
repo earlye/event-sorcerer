@@ -349,7 +349,7 @@ mod tests {
             event_store::INIT_SQL,
         )
         .expect("open");
-        db.handle()
+        db.handle("test")
     }
 
     fn event(id: &str, topic: &str, body: &str) -> Part {

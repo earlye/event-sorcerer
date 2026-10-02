@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
+
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::turso_core;
 use event_sorcerer_sdk::types::Node;
@@ -15,7 +17,8 @@ use event_sorcerer_sdk::EventSorcererNode;
 /// missing. The SDK makes no directories and names no files, so this is where both happen.
 /// Reused by both the `api` binary and the cluster integration tests.
 pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
-    std::fs::create_dir_all(root)?;
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("creating storage directory {}", root.display()))?;
     let name = root
         .join("group.db")
         .into_os_string()

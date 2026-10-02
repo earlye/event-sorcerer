@@ -4,8 +4,9 @@
 //!
 //! Blocking. event-sorcerer decides whether a group's storage is fresh by schema
 //! presence. A replayed orphan WAL makes a wiped db look empty, so the open reports
-//! it fresh; then the first time page 1 is allocated — even by a transaction that
-//! rolls back — the old db comes back, every row intact. A wiped member returns
+//! it fresh. A committed init keeps the old tables hidden, but one that allocates
+//! page 1 and does not commit — rolled back, or crashed — brings the old db back,
+//! every row intact. A wiped member returns
 //! with its old identity and vote, which is exactly what ADR 0007 forbids. SQLite
 //! defends against this by deleting the WAL when the db has zero pages; turso's
 //! default (`Replay`) does not, which is what the control below pins.

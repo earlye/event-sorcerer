@@ -309,8 +309,8 @@ where
             }
         }
 
-        // Written last, after the payload/membership write above, so a crash mid-entry never
-        // leaves `last_applied_log` pointing past data that was never durably written.
+        // Written last, after the payload/membership write above, for read order only: the
+        // enclosing transaction already makes the entry and its marker land together.
         write_sm_meta(tx, META_LAST_APPLIED_LOG, &log_id)?;
         responses.push(AppResponse {
             index: log_id.index,

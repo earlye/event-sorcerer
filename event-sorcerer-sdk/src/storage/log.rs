@@ -231,8 +231,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 }
 
-/// Appends every entry within a single transaction (`append` holds the guard) so a failure partway through a multi-entry batch can be rolled back cleanly
-/// instead of leaving a partial write the caller believes fully failed.
+/// Appends every entry within a single transaction (`append` holds the guard) so a failure
+/// partway through a multi-entry batch can be rolled back cleanly instead of leaving a partial
+/// write the caller believes fully failed.
 fn append_entries<I>(conn: &Conn, entries: I) -> Result<(), StorageError<NodeId>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
