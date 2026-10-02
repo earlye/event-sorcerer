@@ -427,8 +427,9 @@ impl Poison {
 
 /// One consumer's access to the group db.
 ///
-/// Poisoned when the connection may be stuck inside a transaction nobody owns (see [`Poison`]), so every later [`Self::begin`] and [`Self::read`], on every handle, errors until the db
-/// is reopened.
+/// Poisoned when the connection may be stuck inside a transaction nobody owns (see [`Poison`]),
+/// so every later [`Self::begin`] and [`Self::read`], on every handle, errors until the db is
+/// reopened.
 #[derive(Clone)]
 pub struct Handle {
     conn: Arc<Mutex<Conn>>,
