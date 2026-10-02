@@ -52,7 +52,7 @@ fn setup(tag: &str) -> (Scratch, Conn) {
 
 /// One part of one bundle landing in the event store.
 fn insert(conn: &Conn, k: i64) {
-    conn.execute(&format!(
+    conn.execute(format!(
         "INSERT INTO events (k, payload) VALUES ({k}, 'p{k}')"
     ))
     .unwrap_or_else(|e| panic!("insert k={k}: {e:?}"));

@@ -63,6 +63,14 @@ fn to_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
     }
 }
 
+/// What the private helpers return. openraft's storage traits fix `StorageError` as the error
+/// type, and it is large, so the helpers box it and the trait methods unbox it with [`unbox`].
+type HelperResult<T> = Result<T, Box<StorageError<NodeId>>>;
+
+fn unbox(e: Box<StorageError<NodeId>>) -> StorageError<NodeId> {
+    *e
+}
+
 fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
     turso_core::LimboError::ConversionError(format!("corrupt {context}: {e}"))
 }
@@ -90,7 +98,7 @@ fn query_entries(
     upper: Option<i64>,
     order: &str,
     limit: Option<u64>,
-) -> Result<Vec<<TypeConfig as RaftTypeConfig>::Entry>, StorageError<NodeId>> {
+) -> HelperResult<Vec<<TypeConfig as RaftTypeConfig>::Entry>> {
     let mut sql = "SELECT entry_json FROM es_raft_log".to_string();
     let mut clauses = Vec::new();
     if lower.is_some() {
@@ -145,7 +153,7 @@ impl RaftLogReader<TypeConfig> for LogStore {
     ) -> Result<Vec<<TypeConfig as RaftTypeConfig>::Entry>, StorageError<NodeId>> {
         let (lower, upper) = normalize_range(&range);
         let conn = self.db.read().await.map_err(to_io)?;
-        query_entries(&conn, lower, upper, "ASC", None)
+        query_entries(&conn, lower, upper, "ASC", None).map_err(unbox)
     }
 }
 
@@ -155,9 +163,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<NodeId>> {
         let conn = self.db.read().await.map_err(to_io)?;
 
-        let last_purged = read_meta::<LogId<NodeId>>(&conn, META_LAST_PURGED)?;
+        let last_purged = read_meta::<LogId<NodeId>>(&conn, META_LAST_PURGED).map_err(unbox)?;
 
-        let last = query_entries(&conn, None, None, "DESC", Some(1))?;
+        let last = query_entries(&conn, None, None, "DESC", Some(1)).map_err(unbox)?;
         let last_log_id = match last.first() {
             Some(entry) => Some(*entry.get_log_id()),
             None => last_purged,
@@ -175,13 +183,13 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
         let tx = self.db.begin().await.map_err(to_io)?;
-        write_meta(&tx, META_VOTE, vote)?;
+        write_meta(&tx, META_VOTE, vote).map_err(unbox)?;
         tx.commit().map_err(to_io)
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
         let conn = self.db.read().await.map_err(to_io)?;
-        read_meta(&conn, META_VOTE)
+        read_meta(&conn, META_VOTE).map_err(unbox)
     }
 
     async fn append<I>(
@@ -193,7 +201,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
         let tx = self.db.begin().await.map_err(to_io)?;
-        append_entries(&tx, entries)?;
+        append_entries(&tx, entries).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
         callback.log_io_completed(Ok(()));
         Ok(())
@@ -216,7 +224,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
         let tx = self.db.begin().await.map_err(to_io)?;
-        write_meta(&tx, META_LAST_PURGED, &log_id)?;
+        write_meta(&tx, META_LAST_PURGED, &log_id).map_err(unbox)?;
         let mut stmt = tx
             .prepare(Sql::new("DELETE FROM es_raft_log WHERE log_index <= ?").map_err(to_io)?)
             .map_err(to_io)?;
@@ -234,7 +242,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 /// Appends every entry within a single transaction (`append` holds the guard) so a failure
 /// partway through a multi-entry batch can be rolled back cleanly instead of leaving a partial
 /// write the caller believes fully failed.
-fn append_entries<I>(conn: &Conn, entries: I) -> Result<(), StorageError<NodeId>>
+fn append_entries<I>(conn: &Conn, entries: I) -> HelperResult<()>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
@@ -258,11 +266,7 @@ where
     Ok(())
 }
 
-fn write_meta<T: serde::Serialize>(
-    conn: &Conn,
-    key: &str,
-    value: &T,
-) -> Result<(), StorageError<NodeId>> {
+fn write_meta<T: serde::Serialize>(conn: &Conn, key: &str, value: &T) -> HelperResult<()> {
     let json = serde_json::to_vec(value).map_err(to_io)?;
     let mut stmt = conn
         .prepare(
@@ -277,13 +281,10 @@ fn write_meta<T: serde::Serialize>(
     .map_err(to_io)?;
     stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(json))
         .map_err(to_io)?;
-    stmt.run_ignore_rows().map_err(to_io)
+    stmt.run_ignore_rows().map_err(|e| Box::new(to_io(e)))
 }
 
-fn read_meta<T: serde::de::DeserializeOwned>(
-    conn: &Conn,
-    key: &str,
-) -> Result<Option<T>, StorageError<NodeId>> {
+fn read_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> HelperResult<Option<T>> {
     let mut result = None;
     let mut stmt = conn
         .prepare(Sql::new("SELECT value_json FROM es_raft_log_meta WHERE key = ?").map_err(to_io)?)

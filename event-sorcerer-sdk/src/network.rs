@@ -70,11 +70,13 @@ pub struct NetworkConnection {
 }
 
 impl NetworkConnection {
+    /// Boxes its error, which is large; the [`RaftNetwork`] methods unbox it, since openraft fixes
+    /// their error type.
     async fn send_rpc<Req, Resp, Err>(
         &self,
         uri: &str,
         req: Req,
-    ) -> Result<Resp, RPCError<NodeId, Node, RaftError<NodeId, Err>>>
+    ) -> Result<Resp, Box<RPCError<NodeId, Node, RaftError<NodeId, Err>>>>
     where
         Req: Serialize,
         Err: std::error::Error + DeserializeOwned,
@@ -112,12 +114,12 @@ impl NetworkConnection {
                 .await
                 .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
             tracing::warn!(peer = %self.base_url, rpc = uri, %status, %body, "peer returned non-success status");
-            return Err(RPCError::Network(NetworkError::new(
+            return Err(Box::new(RPCError::Network(NetworkError::new(
                 &std::io::Error::other(format!(
                     "peer {} returned HTTP {status} for {uri}: {body}",
                     self.base_url
                 )),
-            )));
+            ))));
         }
 
         let result: Result<Resp, RaftError<NodeId, Err>> = resp.json().await.map_err(|e| {
@@ -125,7 +127,12 @@ impl NetworkConnection {
             RPCError::Network(NetworkError::new(&e))
         })?;
 
-        result.map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        result.map_err(|e| {
+            Box::new(RPCError::RemoteError(openraft::error::RemoteError::new(
+                self.target,
+                e,
+            )))
+        })
     }
 }
 
@@ -135,7 +142,7 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId>>> {
-        self.send_rpc("append", rpc).await
+        self.send_rpc("append", rpc).await.map_err(|e| *e)
     }
 
     async fn install_snapshot(
@@ -146,7 +153,7 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         InstallSnapshotResponse<NodeId>,
         RPCError<NodeId, Node, RaftError<NodeId, openraft::error::InstallSnapshotError>>,
     > {
-        self.send_rpc("snapshot", rpc).await
+        self.send_rpc("snapshot", rpc).await.map_err(|e| *e)
     }
 
     async fn vote(
@@ -154,6 +161,6 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         rpc: VoteRequest<NodeId>,
         _option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId>>> {
-        self.send_rpc("vote", rpc).await
+        self.send_rpc("vote", rpc).await.map_err(|e| *e)
     }
 }

@@ -100,15 +100,19 @@ fn to_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
     }
 }
 
+/// What the private helpers return. openraft's storage traits fix `StorageError` as the error
+/// type, and it is large, so the helpers box it and the trait methods unbox it with [`unbox`].
+type HelperResult<T> = Result<T, Box<StorageError<NodeId>>>;
+
+fn unbox(e: Box<StorageError<NodeId>>) -> StorageError<NodeId> {
+    *e
+}
+
 fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
     turso_core::LimboError::ConversionError(format!("corrupt {context}: {e}"))
 }
 
-fn write_sm_meta<T: Serialize>(
-    conn: &Conn,
-    key: &str,
-    value: &T,
-) -> Result<(), StorageError<NodeId>> {
+fn write_sm_meta<T: Serialize>(conn: &Conn, key: &str, value: &T) -> HelperResult<()> {
     let json = serde_json::to_vec(value).map_err(to_io)?;
     let mut stmt = conn
         .prepare(
@@ -125,13 +129,10 @@ fn write_sm_meta<T: Serialize>(
     .map_err(to_io)?;
     stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(json))
         .map_err(to_io)?;
-    stmt.run_ignore_rows().map_err(to_io)
+    stmt.run_ignore_rows().map_err(|e| Box::new(to_io(e)))
 }
 
-fn read_sm_meta<T: serde::de::DeserializeOwned>(
-    conn: &Conn,
-    key: &str,
-) -> Result<Option<T>, StorageError<NodeId>> {
+fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> HelperResult<Option<T>> {
     let mut result = None;
     let mut stmt = conn
         .prepare(
@@ -165,9 +166,11 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
         let tx = self.db.begin().await.map_err(to_io)?;
 
-        let last_applied_log = read_sm_meta::<LogId<NodeId>>(&tx, META_LAST_APPLIED_LOG)?;
+        let last_applied_log =
+            read_sm_meta::<LogId<NodeId>>(&tx, META_LAST_APPLIED_LOG).map_err(unbox)?;
         let last_membership =
-            read_sm_meta::<StoredMembership<NodeId, Node>>(&tx, META_LAST_MEMBERSHIP)?
+            read_sm_meta::<StoredMembership<NodeId, Node>>(&tx, META_LAST_MEMBERSHIP)
+                .map_err(unbox)?
                 .unwrap_or_default();
 
         let events = event_store::read_all(&tx).map_err(to_io)?;
@@ -190,7 +193,8 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
                 meta: Some(meta.clone()),
                 data: data.clone(),
             },
-        )?;
+        )
+        .map_err(unbox)?;
         tx.commit().map_err(to_io)?;
 
         Ok(Snapshot {
@@ -207,9 +211,11 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         &mut self,
     ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, Node>), StorageError<NodeId>> {
         let conn = self.db.read().await.map_err(to_io)?;
-        let last_applied_log = read_sm_meta::<LogId<NodeId>>(&conn, META_LAST_APPLIED_LOG)?;
+        let last_applied_log =
+            read_sm_meta::<LogId<NodeId>>(&conn, META_LAST_APPLIED_LOG).map_err(unbox)?;
         let last_membership =
-            read_sm_meta::<StoredMembership<NodeId, Node>>(&conn, META_LAST_MEMBERSHIP)?
+            read_sm_meta::<StoredMembership<NodeId, Node>>(&conn, META_LAST_MEMBERSHIP)
+                .map_err(unbox)?
                 .unwrap_or_default();
         Ok((last_applied_log, last_membership))
     }
@@ -219,7 +225,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
         let mut tx = self.db.begin().await.map_err(to_io)?;
-        let responses = apply_entries(&mut tx, entries)?;
+        let responses = apply_entries(&mut tx, entries).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
         Ok(responses)
     }
@@ -245,9 +251,9 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let tx = self.db.begin().await.map_err(to_io)?;
         event_store::replace_all(&tx, &events).map_err(to_io)?;
         if let Some(log_id) = &meta.last_log_id {
-            write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id)?;
+            write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
-        write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership)?;
+        write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership).map_err(unbox)?;
         write_sm_meta(
             &tx,
             META_CURRENT_SNAPSHOT,
@@ -255,7 +261,8 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 meta: Some(meta.clone()),
                 data,
             },
-        )?;
+        )
+        .map_err(unbox)?;
         tx.commit().map_err(to_io)
     }
 
@@ -263,7 +270,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
         let conn = self.db.read().await.map_err(to_io)?;
-        let stored = read_sm_meta::<StoredSnapshot>(&conn, META_CURRENT_SNAPSHOT)?;
+        let stored = read_sm_meta::<StoredSnapshot>(&conn, META_CURRENT_SNAPSHOT).map_err(unbox)?;
         Ok(stored.and_then(|s| {
             s.meta.map(|meta| Snapshot {
                 meta,
@@ -279,7 +286,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 /// written before `last_applied_log` is recorded for the same entry, purely for read-order
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
-fn apply_entries<I>(tx: &mut Tx, entries: I) -> Result<Vec<AppResponse>, StorageError<NodeId>>
+fn apply_entries<I>(tx: &mut Tx, entries: I) -> HelperResult<Vec<AppResponse>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
