@@ -27,9 +27,10 @@ use crate::bundle::validate::SubmissionLimits;
 use crate::bundle::validate::MAX_TTL_MILLIS;
 use crate::bundle::Bundle;
 use crate::network::NetworkFactory;
+use crate::storage;
 use crate::storage::event_store::Probe;
-use crate::storage::LogStore;
 use crate::storage::StateMachineStore;
+use crate::storage::Storage;
 use crate::storage::StoredEvent;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
@@ -58,7 +59,22 @@ pub struct EventSorcererNode {
 }
 
 impl EventSorcererNode {
+    /// Opens on `PlatformIO` at `{storage_root}/group.db`, creating `storage_root` if it is
+    /// missing — the reference server's layout, for hosts that hand over a directory rather
+    /// than a [`Storage`]. Everything else goes through [`Self::open`].
     pub async fn new(id: NodeId, base_url: url::Url, storage_root: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(storage_root)?;
+        let name = storage_root
+            .join("group.db")
+            .into_os_string()
+            .into_string()
+            .map_err(|path| anyhow::anyhow!("non-UTF8 storage path {path:?}"))?;
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
+        Self::open(id, base_url, Storage::new(io, name)).await
+    }
+
+    /// Opens on the group db `storage` names. See [`Storage`] for what the host owns.
+    pub async fn open(id: NodeId, base_url: url::Url, storage: Storage) -> anyhow::Result<Self> {
         // Validated once, here, so every later use of `self.base_url` (`self_as_member`) can
         // rely on it already being a well-formed RAFT base URL instead of re-checking.
         Node::new(base_url.clone()).map_err(|e| anyhow::anyhow!(e))?;
@@ -73,8 +89,10 @@ impl EventSorcererNode {
         };
         let config = Arc::new(config.validate()?);
 
-        let log_store = LogStore::open(storage_root)?;
-        let state_machine = StateMachineStore::open(storage_root)?;
+        // `Created` versus `Opened` is reported, not yet acted on: what a fresh db means for this
+        // member's identity is decided elsewhere.
+        let (log_store, state_machine, freshness) = storage::open(&storage)?;
+        tracing::info!(name = %storage.name, ?freshness, "opened group storage");
         let network = NetworkFactory::new();
 
         let raft = Raft::new(id, config, network, log_store, state_machine.clone()).await?;

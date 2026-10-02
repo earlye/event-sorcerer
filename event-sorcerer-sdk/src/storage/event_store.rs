@@ -16,10 +16,10 @@
 //! and an eviction cutoff is carried by the entry that triggers it
 //! (`docs/adr/0005-log-driven-ttl-eviction.md`).
 
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
-use turso_core::{Connection, LimboError, Value};
+use turso_core::{LimboError, Value};
+
+use crate::storage::turso_db::{Conn, Sql};
 
 /// The event store's schema.
 ///
@@ -104,8 +104,8 @@ fn nullable_int_at(row: &turso_core::Row, index: usize) -> Result<Option<i64>, L
 /// nothing outlives an event row for dedup purposes, so an evicted event's id is
 /// free to arrive again. That is only deterministic because eviction is
 /// log-anchored — see `docs/adr/0005-log-driven-ttl-eviction.md`.
-pub fn contains(conn: &Arc<Connection>, id: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare("SELECT 1 FROM events WHERE id = ? LIMIT 1")?;
+pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
+    let mut stmt = conn.prepare(Sql::new("SELECT 1 FROM events WHERE id = ? LIMIT 1")?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
@@ -120,13 +120,13 @@ pub fn contains(conn: &Arc<Connection>, id: &str) -> Result<bool, LimboError> {
 /// `ON CONFLICT DO NOTHING` rather than a plain `INSERT`: a dedup conflict is
 /// never a failure in either atomicity mode, so it must not be able to abort the
 /// transaction its bundle-mates are landing in.
-pub fn insert(conn: &Arc<Connection>, event: &StoredEvent) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(
+pub fn insert(conn: &Conn, event: &StoredEvent) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
         "INSERT INTO events \
              (id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (id) DO NOTHING",
-    )?;
+    )?)?;
     stmt.bind_at(position(1), Value::build_text(event.id.clone()))?;
     stmt.bind_at(position(2), Value::from_i64(event.log_index as i64))?;
     stmt.bind_at(position(3), Value::from_i64(event.part as i64))?;
@@ -150,12 +150,12 @@ pub fn insert(conn: &Arc<Connection>, event: &StoredEvent) -> Result<(), LimboEr
 /// `(log_index, part)` is the event's address, so ordering by it is ordering by
 /// position — which is what makes two members' stores comparable element for
 /// element.
-pub fn read_all(conn: &Arc<Connection>) -> Result<Vec<StoredEvent>, LimboError> {
+pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
     let mut out = Vec::new();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(Sql::new(
         "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
            FROM events ORDER BY log_index, part",
-    )?;
+    )?)?;
     stmt.run_with_row_callback(|row| {
         let log_index: i64 = row.get(1)?;
         let part: i64 = row.get(2)?;
@@ -176,8 +176,8 @@ pub fn read_all(conn: &Arc<Connection>) -> Result<Vec<StoredEvent>, LimboError> 
 }
 
 /// Replace the whole store with a checkpoint's contents.
-pub fn replace_all(conn: &Arc<Connection>, events: &[StoredEvent]) -> Result<(), LimboError> {
-    conn.execute("DELETE FROM events")?;
+pub fn replace_all(conn: &Conn, events: &[StoredEvent]) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM events")?)?;
     for event in events {
         insert(conn, event)?;
     }
@@ -203,9 +203,10 @@ fn is_plain_identifier(name: &str) -> bool {
 /// every member, or by `apply()` itself. What would not be apply-visible is
 /// which indexes back it or how it is physically laid out, and this asks
 /// neither.
-pub fn table_exists(conn: &Arc<Connection>, name: &str) -> Result<bool, LimboError> {
-    let mut stmt =
-        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")?;
+pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+    )?)?;
     stmt.bind_at(position(1), Value::build_text(name.to_string()))?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
@@ -270,7 +271,7 @@ impl std::fmt::Display for ChunkError {
 /// pill rather than a local fault, which is the one outcome this module cannot absorb. Nothing
 /// builds those tables yet, so the constraint is recorded here rather than enforced.
 pub fn chunk(
-    conn: &Arc<Connection>,
+    conn: &Conn,
     table: &str,
     cutoff: i64,
     max_events: u64,
@@ -281,14 +282,14 @@ pub fn chunk(
     if !table_exists(conn, table)? {
         return Ok(Err(ChunkError::NoSuchTable(table.to_string())));
     }
-    conn.execute(format!(
+    conn.execute(Sql::new(format!(
         "DELETE FROM {table} WHERE id IN ( \
              SELECT id FROM {table} \
               WHERE delete_after < {cutoff} \
               ORDER BY delete_after, id \
               LIMIT {max_events} \
          )"
-    ))?;
+    ))?)?;
     Ok(Ok(()))
 }
 
@@ -318,13 +319,13 @@ pub enum Probe {
 ///
 /// Unlike [`chunk`], this runs *outside* `apply()`, which is why it can afford to distinguish a
 /// missing table rather than having to fold it into a deterministic verdict.
-pub fn probe(conn: &Arc<Connection>, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
+pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
     if !is_plain_identifier(table) || !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);
     }
-    let mut stmt = conn.prepare(format!(
+    let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT 1 FROM {table} WHERE delete_after < {cutoff} LIMIT 1"
-    ))?;
+    ))?)?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
         found = true;

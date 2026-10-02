@@ -1,13 +1,10 @@
-//! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by a turso_core-opened file at
-//! `{storage_root}/state_machine.db`.
+//! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `raft_state_machine_meta` and `events`
+//! tables of the group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
 //! message past that point — the RAFT log already holds the stamped bundle, under
 //! compaction's lifetime rather than the store's.
-
-use std::path::Path;
-use std::sync::Arc;
 
 use openraft::storage::RaftSnapshotBuilder;
 use openraft::storage::RaftStateMachine;
@@ -22,22 +19,32 @@ use openraft::StorageIOError;
 use openraft::StoredMembership;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::sync::Mutex;
 
 use crate::storage::demux;
 use crate::storage::event_store;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
-use crate::storage::turso_db;
+use crate::storage::turso_db::Conn;
+use crate::storage::turso_db::Handle;
+use crate::storage::turso_db::Sql;
+use crate::storage::turso_db::Tx;
 use crate::types::AppResponse;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::PartOutcome;
 use crate::types::TypeConfig;
 
+/// The tables this store writes, and nothing else does.
+pub const TABLES: &[&str] = &["raft_state_machine_meta", event_store::EVENTS_TABLE];
+
 const SM_META_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS sm_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
+    CREATE TABLE IF NOT EXISTS raft_state_machine_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
 ";
+
+/// This store's schema, the event store's included.
+pub fn init_sql() -> String {
+    format!("{SM_META_SQL}{}", event_store::INIT_SQL)
+}
 
 /// Meta-table keys as constants rather than bare string literals scattered across call sites —
 /// a typo here is a compile error instead of `read_sm_meta` silently returning `Ok(None)`.
@@ -56,29 +63,24 @@ struct StoredSnapshot {
     data: Vec<u8>,
 }
 
-/// Same ownership shape as `LogStore` (`Arc<Mutex<Arc<Connection>>>`, `Clone`, traits
-/// implemented directly on the type) rather than requiring callers to wrap this in an external
-/// `Arc` — the two stores are meant to be parallel abstractions over a turso_core connection,
-/// so they now share one calling convention instead of two.
+/// Same ownership shape as `LogStore` (a `Handle`, `Clone`, traits implemented directly on the
+/// type) rather than requiring callers to wrap this in an external `Arc` — the two stores are
+/// meant to be parallel abstractions over the group db, so they share one calling convention
+/// instead of two.
 #[derive(Clone)]
 pub struct StateMachineStore {
-    conn: Arc<Mutex<Arc<turso_core::Connection>>>,
+    db: Handle,
 }
 
 impl StateMachineStore {
-    pub fn open(storage_root: &Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(storage_root)?;
-        let init_sql = format!("{SM_META_SQL}{}", event_store::INIT_SQL);
-        let conn = turso_db::open(&storage_root.join("state_machine.db"), &init_sql)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    pub fn new(db: Handle) -> Self {
+        Self { db }
     }
 
     /// Every stored event, in position order — what the client harness polls to confirm
     /// convergence, and the state a checkpoint carries.
     pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
-        let conn = self.conn.lock().await;
+        let conn = self.db.read().await?;
         event_store::read_all(&conn).map_err(anyhow::Error::from)
     }
 
@@ -87,7 +89,7 @@ impl StateMachineStore {
     /// The `ttl-manager` loop's probe. A read from outside `apply()`, and advisory: it decides
     /// only whether to propose a chunk, never what a chunk removes.
     pub async fn probe(&self, table: &str, cutoff: i64) -> anyhow::Result<Probe> {
-        let conn = self.conn.lock().await;
+        let conn = self.db.read().await?;
         event_store::probe(&conn, table, cutoff).map_err(anyhow::Error::from)
     }
 }
@@ -103,13 +105,18 @@ fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
 }
 
 fn write_sm_meta<T: Serialize>(
-    conn: &Arc<turso_core::Connection>,
+    conn: &Conn,
     key: &str,
     value: &T,
 ) -> Result<(), StorageError<NodeId>> {
     let json = serde_json::to_vec(value).map_err(to_io)?;
     let mut stmt = conn
-        .prepare("INSERT OR REPLACE INTO sm_meta (key, value_json) VALUES (?, ?)")
+        .prepare(
+            Sql::new(
+                "INSERT OR REPLACE INTO raft_state_machine_meta (key, value_json) VALUES (?, ?)",
+            )
+            .map_err(to_io)?,
+        )
         .map_err(to_io)?;
     stmt.bind_at(
         1.try_into().unwrap(),
@@ -122,12 +129,15 @@ fn write_sm_meta<T: Serialize>(
 }
 
 fn read_sm_meta<T: serde::de::DeserializeOwned>(
-    conn: &Arc<turso_core::Connection>,
+    conn: &Conn,
     key: &str,
 ) -> Result<Option<T>, StorageError<NodeId>> {
     let mut result = None;
     let mut stmt = conn
-        .prepare("SELECT value_json FROM sm_meta WHERE key = ?")
+        .prepare(
+            Sql::new("SELECT value_json FROM raft_state_machine_meta WHERE key = ?")
+                .map_err(to_io)?,
+        )
         .map_err(to_io)?;
     stmt.bind_at(
         1.try_into().unwrap(),
@@ -141,7 +151,10 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(
                 "expected blob".into(),
             ));
         };
-        result = Some(serde_json::from_slice(bytes).map_err(|e| corrupt("sm_meta value", e))?);
+        result = Some(
+            serde_json::from_slice(bytes)
+                .map_err(|e| corrupt("raft_state_machine_meta value", e))?,
+        );
         Ok(())
     })
     .map_err(to_io)?;
@@ -150,14 +163,14 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
+        let tx = self.db.begin().await.map_err(to_io)?;
 
-        let last_applied_log = read_sm_meta::<LogId<NodeId>>(&conn, META_LAST_APPLIED_LOG)?;
+        let last_applied_log = read_sm_meta::<LogId<NodeId>>(&tx, META_LAST_APPLIED_LOG)?;
         let last_membership =
-            read_sm_meta::<StoredMembership<NodeId, Node>>(&conn, META_LAST_MEMBERSHIP)?
+            read_sm_meta::<StoredMembership<NodeId, Node>>(&tx, META_LAST_MEMBERSHIP)?
                 .unwrap_or_default();
 
-        let events = event_store::read_all(&conn).map_err(to_io)?;
+        let events = event_store::read_all(&tx).map_err(to_io)?;
         let data = serde_json::to_vec(&events).map_err(to_io)?;
 
         let snapshot_id = match &last_applied_log {
@@ -171,13 +184,14 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
         };
 
         write_sm_meta(
-            &conn,
+            &tx,
             META_CURRENT_SNAPSHOT,
             &StoredSnapshot {
                 meta: Some(meta.clone()),
                 data: data.clone(),
             },
         )?;
+        tx.commit().map_err(to_io)?;
 
         Ok(Snapshot {
             meta,
@@ -192,7 +206,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, Node>), StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
+        let conn = self.db.read().await.map_err(to_io)?;
         let last_applied_log = read_sm_meta::<LogId<NodeId>>(&conn, META_LAST_APPLIED_LOG)?;
         let last_membership =
             read_sm_meta::<StoredMembership<NodeId, Node>>(&conn, META_LAST_MEMBERSHIP)?
@@ -204,25 +218,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     where
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
-        let conn = self.conn.lock().await;
-        conn.execute("BEGIN").map_err(to_io)?;
-
-        match apply_entries(&conn, entries) {
-            Ok(responses) => {
-                conn.execute("COMMIT").map_err(to_io)?;
-                Ok(responses)
-            }
-            Err(e) => {
-                if let Err(rollback_err) = conn.execute("ROLLBACK") {
-                    tracing::error!(
-                        original_error = %e,
-                        %rollback_err,
-                        "rollback failed after apply error — connection may be left in an inconsistent transaction state"
-                    );
-                }
-                Err(e)
-            }
-        }
+        let mut tx = self.db.begin().await.map_err(to_io)?;
+        let responses = apply_entries(&mut tx, entries)?;
+        tx.commit().map_err(to_io)?;
+        Ok(responses)
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -243,49 +242,27 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let data = snapshot.into_inner();
         let events: Vec<StoredEvent> = serde_json::from_slice(&data).map_err(to_io)?;
 
-        let conn = self.conn.lock().await;
-        conn.execute("BEGIN").map_err(to_io)?;
-
-        let result: Result<(), StorageError<NodeId>> = (|| {
-            event_store::replace_all(&conn, &events).map_err(to_io)?;
-
-            if let Some(log_id) = &meta.last_log_id {
-                write_sm_meta(&conn, META_LAST_APPLIED_LOG, log_id)?;
-            }
-            write_sm_meta(&conn, META_LAST_MEMBERSHIP, &meta.last_membership)?;
-            write_sm_meta(
-                &conn,
-                META_CURRENT_SNAPSHOT,
-                &StoredSnapshot {
-                    meta: Some(meta.clone()),
-                    data,
-                },
-            )?;
-            Ok(())
-        })();
-
-        match result {
-            Ok(()) => {
-                conn.execute("COMMIT").map_err(to_io)?;
-                Ok(())
-            }
-            Err(e) => {
-                if let Err(rollback_err) = conn.execute("ROLLBACK") {
-                    tracing::error!(
-                        original_error = %e,
-                        %rollback_err,
-                        "rollback failed after install_snapshot error — connection may be left in an inconsistent transaction state"
-                    );
-                }
-                Err(e)
-            }
+        let tx = self.db.begin().await.map_err(to_io)?;
+        event_store::replace_all(&tx, &events).map_err(to_io)?;
+        if let Some(log_id) = &meta.last_log_id {
+            write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id)?;
         }
+        write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership)?;
+        write_sm_meta(
+            &tx,
+            META_CURRENT_SNAPSHOT,
+            &StoredSnapshot {
+                meta: Some(meta.clone()),
+                data,
+            },
+        )?;
+        tx.commit().map_err(to_io)
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
+        let conn = self.db.read().await.map_err(to_io)?;
         let stored = read_sm_meta::<StoredSnapshot>(&conn, META_CURRENT_SNAPSHOT)?;
         Ok(stored.and_then(|s| {
             s.meta.map(|meta| Snapshot {
@@ -296,16 +273,13 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     }
 }
 
-/// Applies every entry — `apply`'s caller wraps this whole call in a single BEGIN/COMMIT
-/// transaction, which is what actually guarantees crash safety here: a crash before COMMIT
-/// rolls back the whole batch, and everything is durable once COMMIT returns. Payload is still
+/// Applies every entry — `apply` holds this whole call inside one transaction guard, which is
+/// what actually guarantees crash safety here: a crash before COMMIT rolls back the whole batch,
+/// and everything is durable once COMMIT returns. Payload is still
 /// written before `last_applied_log` is recorded for the same entry, purely for read-order
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
-fn apply_entries<I>(
-    conn: &Arc<turso_core::Connection>,
-    entries: I,
-) -> Result<Vec<AppResponse>, StorageError<NodeId>>
+fn apply_entries<I>(tx: &mut Tx, entries: I) -> Result<Vec<AppResponse>, StorageError<NodeId>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
@@ -327,17 +301,17 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                outcomes = demux::apply_bundle(conn, log_id.index, &req.message).map_err(to_io)?;
+                outcomes = demux::apply_bundle(tx, log_id.index, &req.message).map_err(to_io)?;
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
-                write_sm_meta(conn, META_LAST_MEMBERSHIP, &stored)?;
+                write_sm_meta(tx, META_LAST_MEMBERSHIP, &stored)?;
             }
         }
 
         // Written last, after the payload/membership write above, so a crash mid-entry never
         // leaves `last_applied_log` pointing past data that was never durably written.
-        write_sm_meta(conn, META_LAST_APPLIED_LOG, &log_id)?;
+        write_sm_meta(tx, META_LAST_APPLIED_LOG, &log_id)?;
         responses.push(AppResponse {
             index: log_id.index,
             parts: outcomes,
@@ -351,6 +325,9 @@ mod tests {
     use super::*;
     use crate::bundle;
     use crate::bundle::{Bundle, Headers, Part};
+    use crate::storage;
+    use crate::storage::turso_db::scratch_storage;
+    use crate::storage::Storage;
     use crate::types::AppRequest;
     use crate::types::Outcome;
     use openraft::CommittedLeaderId;
@@ -370,6 +347,11 @@ mod tests {
         Part::new(headers, body.as_bytes().to_vec())
     }
 
+    fn open(storage: &Storage) -> StateMachineStore {
+        let (_log, state_machine, _) = storage::open(storage).expect("open");
+        state_machine
+    }
+
     fn entry(index: u64, message: Vec<u8>) -> Entry<TypeConfig> {
         Entry {
             log_id: LogId::new(CommittedLeaderId::new(1, NodeId::nil()), index),
@@ -386,8 +368,7 @@ mod tests {
     /// than waiting for that.
     #[tokio::test]
     async fn a_checkpoint_round_trips_the_event_store() {
-        let source_dir = tempfile::tempdir().expect("tempdir");
-        let mut source = StateMachineStore::open(source_dir.path()).expect("open source");
+        let mut source = open(&scratch_storage());
 
         // A two-part bundle and a one-part bundle: three events across two log indexes, so the
         // round-trip has to preserve `part` as well as `log_index`.
@@ -421,8 +402,7 @@ mod tests {
             serde_json::from_slice(&bytes).expect("a checkpoint deserializes as the event store");
         assert_eq!(carried, expected);
 
-        let target_dir = tempfile::tempdir().expect("tempdir");
-        let mut target = StateMachineStore::open(target_dir.path()).expect("open target");
+        let mut target = open(&scratch_storage());
         target
             .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
             .await
@@ -445,8 +425,7 @@ mod tests {
     /// removed rows, and merging would resurrect them.
     #[tokio::test]
     async fn installing_a_checkpoint_replaces_what_was_there() {
-        let source_dir = tempfile::tempdir().expect("tempdir");
-        let mut source = StateMachineStore::open(source_dir.path()).expect("open source");
+        let mut source = open(&scratch_storage());
         source
             .apply([entry(
                 1,
@@ -457,8 +436,7 @@ mod tests {
         let snapshot = source.build_snapshot().await.expect("build snapshot");
         let bytes = snapshot.snapshot.into_inner();
 
-        let target_dir = tempfile::tempdir().expect("tempdir");
-        let mut target = StateMachineStore::open(target_dir.path()).expect("open target");
+        let mut target = open(&scratch_storage());
         target
             .apply([entry(1, leader_stamped(vec![event(9, "stale local row")]))])
             .await
@@ -477,17 +455,17 @@ mod tests {
     /// Reopening an existing store finds its schema and its rows.
     #[tokio::test]
     async fn reopening_a_store_keeps_its_events() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = scratch_storage();
         {
-            let mut store = StateMachineStore::open(dir.path()).expect("open");
+            let mut store = open(&storage);
             store
                 .apply([entry(1, leader_stamped(vec![event(1, "durable")]))])
                 .await
                 .expect("apply");
         }
 
-        // `CREATE TABLE IF NOT EXISTS` on the second open must neither fail nor clear the table.
-        let reopened = StateMachineStore::open(dir.path()).expect("reopen");
+        // The second open must find the schema rather than recreate it.
+        let reopened = open(&storage);
         let rows = reopened.read_events().await.expect("read");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"durable");

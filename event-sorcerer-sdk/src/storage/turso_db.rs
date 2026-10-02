@@ -1,17 +1,1040 @@
-use std::path::Path;
+//! The group db: one turso db per group, opened from the host-supplied [`Storage`], and the
+//! handle and transaction guard every consumer goes through.
+//!
+//! Today every [`Handle`] points at one connection behind one `tokio::sync::Mutex`. openraft runs
+//! the log and the state machine on different tasks, and a turso `Connection` has one
+//! transaction state, so two consumers issuing bare `BEGIN`/`COMMIT` on it would interleave. The
+//! guard is what makes that impossible: nothing outside this module issues transaction-control
+//! SQL, and [`Sql`]'s constructor refuses it. Per-consumer handles are the seam for giving each
+//! consumer its own connection later (`BEGIN CONCURRENT`, or a dedicated reader) without
+//! touching their callers.
+//!
+//! Rollback on drop is synchronous and inline. `Connection::execute` drives its own IO, and a
+//! full rollback is in-memory, so there is no `.await` inside it for tokio to cancel at, and a
+//! guard dropped by a cancelled future or a panic rolls back exactly as one dropped by `?` does.
+
+use std::collections::BTreeSet;
+use std::ops::Deref;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-/// Opens a turso_core-backed SQLite-shape file at `path`, running `init_sql` (typically
-/// `CREATE TABLE IF NOT EXISTS ...`) against it. Shared by the log store and the state
-/// machine store, which each get their own file per `vision.md`'s "one file per group"
-/// framing (here: one file per store, per node).
-pub fn open(path: &Path, init_sql: &str) -> anyhow::Result<Arc<turso_core::Connection>> {
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("non-UTF8 storage path"))?;
-    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
-    let db = turso_core::Database::open_file(io, path_str)?;
-    let conn = db.connect()?;
-    conn.execute(init_sql)?;
-    Ok(conn)
+use tokio::sync::Mutex;
+use tokio::sync::OwnedMutexGuard;
+use turso_core::LimboError;
+
+/// Where a group's db lives: a live turso IO and a name that IO interprets.
+///
+/// `name` is opaque to event-sorcerer — a filesystem path for `PlatformIO`, a map key for
+/// `MemoryIO`, a lookup key for an embedded store. The SDK names no file and makes no
+/// directories; a parent that must exist is the IO's or the host's concern.
+///
+/// # Sidecars
+///
+/// turso keeps state beside `name` that is part of the db:
+///
+/// - the WAL, `{name}-wal`;
+/// - under MVCC (not enabled today), the logical log — currently `name` with its extension
+///   replaced by `db-log`, not a suffix.
+///
+/// A host copying a db takes its sidecars with it, and **a host wiping a db must wipe its
+/// sidecars too**. The open path discards a WAL found beside an absent or 0-byte db, but that is
+/// a defence against crashes, not a substitute for wiping both.
+#[derive(Clone)]
+pub struct Storage {
+    pub io: Arc<dyn turso_core::IO>,
+    pub name: String,
+}
+
+impl Storage {
+    pub fn new(io: Arc<dyn turso_core::IO>, name: impl Into<String>) -> Self {
+        Self {
+            io,
+            name: name.into(),
+        }
+    }
+}
+
+/// Whether [`open`] found the group's tables or made them.
+///
+/// Decided by schema presence inside the init transaction, not by whether the file existed:
+/// turso creates the file on open, so a crash between creation and init, or a stray empty file,
+/// leaves a file that exists but is fresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    /// No event-sorcerer tables were present; they have now been created.
+    Created,
+    /// Exactly the expected tables were already present.
+    Opened,
+}
+
+/// Opens the db named by `storage`, creating `tables` with `init_sql` if none of them exist.
+///
+/// Any other schema — tables that are not ours, or only some of ours — is an error. Init is one
+/// transaction, so a partial set was never written by us, and writing our tables into a
+/// stranger's db is the wrong-path mistake an identity check exists to catch.
+///
+/// The orphan-WAL policy is `Discard { empty: ZeroBytes, read_only: Ignore }`. turso's default
+/// replays a `{name}-wal` left beside a wiped db, which makes the schema look empty here and then
+/// resurrects the old db the first time page 1 is allocated — a wiped member coming back with its
+/// old identity and vote. `turso-conformance/tests/claim_orphan_wal_policy.rs` pins both
+/// behaviours.
+pub fn open(
+    storage: &Storage,
+    tables: &[&str],
+    init_sql: &str,
+) -> anyhow::Result<(GroupDb, Freshness)> {
+    let opts = turso_core::DatabaseOpts::new().with_orphan_wal_policy(
+        turso_core::OrphanWalPolicy::Discard {
+            empty: turso_core::EmptyDb::ZeroBytes,
+            read_only: turso_core::ReadOnlyOrphanWal::Ignore,
+        },
+    );
+    let db = turso_core::Database::open_file_with_flags(
+        storage.io.clone(),
+        &storage.name,
+        turso_core::OpenFlags::default(),
+        opts,
+        None,
+    )?;
+    let db = GroupDb::new(Box::new(db.connect()?));
+
+    let guard = db
+        .conn
+        .clone()
+        .try_lock_owned()
+        .expect("nothing else can hold a db that has just been opened");
+    let tx = Tx::begin(guard, db.poisoned.clone())?;
+    let found = user_tables(&tx)?;
+    let expected: BTreeSet<String> = tables.iter().map(|t| t.to_string()).collect();
+    let freshness = if found.is_empty() {
+        tx.execute(Sql::new(init_sql)?)?;
+        Freshness::Created
+    } else if found == expected {
+        Freshness::Opened
+    } else {
+        anyhow::bail!(
+            "{:?} holds tables {found:?}, which are neither none nor exactly {expected:?}; \
+             refusing to treat it as this group's db",
+            storage.name
+        );
+    };
+    tx.commit()?;
+    Ok((db, freshness))
+}
+
+/// Every table in the db except SQLite's own `sqlite_*` bookkeeping.
+fn user_tables(conn: &Conn) -> Result<BTreeSet<String>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "SELECT name FROM sqlite_schema WHERE type = 'table'",
+    )?)?;
+    let mut names = BTreeSet::new();
+    stmt.run_with_row_callback(|row| {
+        let name = row.get::<String>(0)?;
+        if !name.starts_with("sqlite_") {
+            names.insert(name);
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// One SQL statement [`Conn::execute`] and [`Conn::prepare`] accept.
+///
+/// Orthogonal to how the SQL is produced. [`Sql`] is the one implementor today.
+pub trait Statement {
+    fn sql(&self) -> &str;
+}
+
+/// Raw SQL that does not start with a transaction-control keyword.
+///
+/// The check lives in the constructor, so an unchecked statement cannot reach a connection.
+/// Transaction control belongs to [`Handle::begin`], [`Tx`] and [`Savepoint`] alone: a stray
+/// `COMMIT` would end another consumer's transaction on the shared connection.
+///
+/// Only the leading keyword is checked, after whitespace and comments. A multi-statement string
+/// whose *later* statement is `COMMIT` gets through.
+#[derive(Clone, Debug)]
+pub struct Sql(String);
+
+/// The leading keywords [`Sql::new`] refuses. `RELEASE` is here alongside `SAVEPOINT` because
+/// releasing the outermost savepoint commits.
+const TRANSACTION_CONTROL: &[&str] =
+    &["BEGIN", "COMMIT", "ROLLBACK", "END", "SAVEPOINT", "RELEASE"];
+
+impl Sql {
+    pub fn new(sql: impl Into<String>) -> Result<Self, ForbiddenStatement> {
+        let sql = sql.into();
+        let keyword = leading_keyword(&sql);
+        match TRANSACTION_CONTROL
+            .iter()
+            .find(|forbidden| forbidden.eq_ignore_ascii_case(keyword))
+        {
+            Some(forbidden) => Err(ForbiddenStatement { keyword: forbidden }),
+            None => Ok(Self(sql)),
+        }
+    }
+}
+
+impl Statement for Sql {
+    fn sql(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The first word of `sql`, skipping whitespace, `--` line comments and `/* */` block comments.
+///
+/// An unterminated block comment runs to the end of the input, as in SQLite.
+fn leading_keyword(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, next)| next);
+        } else {
+            break;
+        }
+    }
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// [`Sql::new`]'s refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForbiddenStatement {
+    keyword: &'static str,
+}
+
+impl std::fmt::Display for ForbiddenStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is transaction control; use the transaction guard instead",
+            self.keyword
+        )
+    }
+}
+
+impl std::error::Error for ForbiddenStatement {}
+
+impl From<ForbiddenStatement> for LimboError {
+    fn from(e: ForbiddenStatement) -> Self {
+        LimboError::InvalidArgument(e.to_string())
+    }
+}
+
+/// What a [`Conn`] needs from the connection underneath it.
+///
+/// A seam so the guard's failure paths — a `COMMIT` or `ROLLBACK` that errors — can be tested
+/// against a fake. turso has no fault-injection hook to make them fail for real.
+trait Backend: Send {
+    fn execute(&self, sql: &str) -> Result<(), LimboError>;
+    fn prepare(&self, sql: &str) -> Result<turso_core::Statement, LimboError>;
+    /// Is a transaction open? A guard only rolls back one that is, so it never issues a
+    /// `ROLLBACK` it does not own — after a `COMMIT` that failed and already rolled back, say.
+    fn in_transaction(&self) -> bool;
+}
+
+impl Backend for Arc<turso_core::Connection> {
+    fn execute(&self, sql: &str) -> Result<(), LimboError> {
+        turso_core::Connection::execute(self, sql)
+    }
+
+    fn prepare(&self, sql: &str) -> Result<turso_core::Statement, LimboError> {
+        turso_core::Connection::prepare(self, sql)
+    }
+
+    fn in_transaction(&self) -> bool {
+        !self.get_auto_commit()
+    }
+}
+
+/// A connection that runs only checked statements.
+///
+/// Reached through a [`Tx`], a [`Savepoint`] or a [`Read`], each of which holds the mutex.
+pub struct Conn {
+    backend: Box<dyn Backend>,
+}
+
+impl Conn {
+    pub fn execute(&self, statement: impl Statement) -> Result<(), LimboError> {
+        self.backend.execute(statement.sql())
+    }
+
+    pub fn prepare(&self, statement: impl Statement) -> Result<turso_core::Statement, LimboError> {
+        self.backend.prepare(statement.sql())
+    }
+
+    /// Transaction control, which only this module issues.
+    fn control(&self, sql: &str) -> Result<(), LimboError> {
+        self.backend.execute(sql)
+    }
+}
+
+/// The opened group db, from which each consumer takes its own [`Handle`].
+pub struct GroupDb {
+    conn: Arc<Mutex<Conn>>,
+    poisoned: Arc<AtomicBool>,
+}
+
+impl GroupDb {
+    fn new(backend: Box<dyn Backend>) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(Conn { backend })),
+            poisoned: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A handle for one consumer. Every handle shares one connection today.
+    pub fn handle(&self) -> Handle {
+        Handle {
+            conn: self.conn.clone(),
+            poisoned: self.poisoned.clone(),
+        }
+    }
+}
+
+/// One consumer's access to the group db.
+///
+/// Poisoned when a rollback fails: the connection may then be stuck inside a transaction nobody
+/// owns, so every later [`Self::begin`] and [`Self::read`], on every handle, errors until the db
+/// is reopened. tokio mutexes do not poison, so this is ours.
+#[derive(Clone)]
+pub struct Handle {
+    conn: Arc<Mutex<Conn>>,
+    poisoned: Arc<AtomicBool>,
+}
+
+impl Handle {
+    /// Takes the mutex and issues `BEGIN`.
+    pub async fn begin(&self) -> Result<Tx, LimboError> {
+        Tx::begin(self.conn.clone().lock_owned().await, self.poisoned.clone())
+    }
+
+    /// Takes the mutex, without a transaction.
+    ///
+    /// Reads take the same mutex as writes: on the shared connection, a read outside it would see
+    /// an open transaction's uncommitted writes and interleave with its statements.
+    pub async fn read(&self) -> Result<Read, LimboError> {
+        check_poison(&self.poisoned)?;
+        Ok(Read {
+            guard: self.conn.clone().lock_owned().await,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocking_begin(&self) -> Result<Tx, LimboError> {
+        Tx::begin(
+            self.conn.clone().blocking_lock_owned(),
+            self.poisoned.clone(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocking_read(&self) -> Result<Read, LimboError> {
+        check_poison(&self.poisoned)?;
+        Ok(Read {
+            guard: self.conn.clone().blocking_lock_owned(),
+        })
+    }
+}
+
+fn check_poison(poisoned: &AtomicBool) -> Result<(), LimboError> {
+    if poisoned.load(Ordering::SeqCst) {
+        return Err(LimboError::InternalError(
+            "group storage is poisoned: a rollback failed, so the connection may be left inside \
+             a transaction; reopen the db"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rolls back `conn`'s open transaction, if it has one, poisoning on failure.
+fn roll_back(conn: &Conn, poisoned: &AtomicBool) -> Result<(), LimboError> {
+    if !conn.backend.in_transaction() {
+        return Ok(());
+    }
+    conn.control("ROLLBACK").inspect_err(|e| {
+        poisoned.store(true, Ordering::SeqCst);
+        tracing::error!(error = %e, "rollback failed; group storage is poisoned until reopened");
+    })
+}
+
+/// A transaction on the group db, holding the mutex until it ends.
+///
+/// [`Self::commit`] consumes it. Dropped uncommitted — by `?`, an early return, a panic or a
+/// cancelled future — it rolls back and releases the mutex.
+pub struct Tx {
+    guard: OwnedMutexGuard<Conn>,
+    poisoned: Arc<AtomicBool>,
+    open: bool,
+    savepoints: u64,
+}
+
+impl Tx {
+    fn begin(guard: OwnedMutexGuard<Conn>, poisoned: Arc<AtomicBool>) -> Result<Self, LimboError> {
+        check_poison(&poisoned)?;
+        guard.control("BEGIN")?;
+        Ok(Self {
+            guard,
+            poisoned,
+            open: true,
+            savepoints: 0,
+        })
+    }
+
+    /// Commits. A failed `COMMIT` rolls back before returning its error.
+    ///
+    /// Refused if the handle was poisoned during this transaction — a savepoint whose rollback
+    /// failed leaves writes that were meant to be undone.
+    pub fn commit(mut self) -> Result<(), LimboError> {
+        self.open = false;
+        let committed = check_poison(&self.poisoned).and_then(|()| self.guard.control("COMMIT"));
+        if let Err(e) = &committed {
+            tracing::error!(error = %e, "commit failed; rolling back");
+            // A rollback failure is logged and poisons; the commit error is the one to return.
+            let _ = roll_back(&self.guard, &self.poisoned);
+        }
+        committed
+    }
+
+    /// A nested savepoint inside this transaction.
+    pub fn savepoint(&mut self) -> Result<Savepoint<'_>, LimboError> {
+        self.savepoints += 1;
+        let name = format!("sp_{}", self.savepoints);
+        self.guard.control(&format!("SAVEPOINT {name}"))?;
+        Ok(Savepoint {
+            conn: &self.guard,
+            poisoned: &self.poisoned,
+            name,
+            open: true,
+        })
+    }
+}
+
+impl Deref for Tx {
+    type Target = Conn;
+
+    fn deref(&self) -> &Conn {
+        &self.guard
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        if self.open {
+            tracing::warn!("transaction dropped uncommitted; rolling back");
+            let _ = roll_back(&self.guard, self.poisoned.as_ref());
+        }
+    }
+}
+
+/// A savepoint inside a [`Tx`]: [`Self::release`] keeps its writes, [`Self::rollback`] or a drop
+/// undoes them and leaves the enclosing transaction open.
+pub struct Savepoint<'tx> {
+    conn: &'tx Conn,
+    poisoned: &'tx AtomicBool,
+    name: String,
+    open: bool,
+}
+
+impl Savepoint<'_> {
+    /// Keeps the savepoint's writes in the enclosing transaction. A failed `RELEASE` rolls the
+    /// savepoint back before returning its error.
+    pub fn release(mut self) -> Result<(), LimboError> {
+        self.open = false;
+        let released = self.conn.control(&format!("RELEASE {}", self.name));
+        if let Err(e) = &released {
+            tracing::error!(error = %e, savepoint = %self.name, "release failed; rolling back");
+            let _ = self.undo();
+        }
+        released
+    }
+
+    /// Undoes the savepoint's writes. Not an error path: an atomic bundle's rejection takes it.
+    pub fn rollback(mut self) -> Result<(), LimboError> {
+        self.open = false;
+        self.undo()
+    }
+
+    /// `ROLLBACK TO` then `RELEASE`, which together discard the savepoint. Skipped when the
+    /// enclosing transaction has already ended, since the savepoint went with it.
+    fn undo(&self) -> Result<(), LimboError> {
+        if !self.conn.backend.in_transaction() {
+            return Ok(());
+        }
+        self.conn
+            .control(&format!("ROLLBACK TO {}", self.name))
+            .and_then(|()| self.conn.control(&format!("RELEASE {}", self.name)))
+            .inspect_err(|e| {
+                self.poisoned.store(true, Ordering::SeqCst);
+                tracing::error!(
+                    error = %e,
+                    savepoint = %self.name,
+                    "savepoint rollback failed; group storage is poisoned until reopened"
+                );
+            })
+    }
+}
+
+impl Deref for Savepoint<'_> {
+    type Target = Conn;
+
+    fn deref(&self) -> &Conn {
+        self.conn
+    }
+}
+
+impl Drop for Savepoint<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            tracing::warn!(savepoint = %self.name, "savepoint dropped unreleased; rolling back");
+            let _ = self.undo();
+        }
+    }
+}
+
+/// The mutex, held for reads outside a transaction.
+pub struct Read {
+    guard: OwnedMutexGuard<Conn>,
+}
+
+impl Deref for Read {
+    type Target = Conn;
+
+    fn deref(&self) -> &Conn {
+        &self.guard
+    }
+}
+
+/// A `MemoryIO` storage under a name no other test shares.
+///
+/// Unique because turso keeps a process-wide registry of open dbs keyed by name for `MemoryIO`,
+/// and tests run in parallel in one process: two tests opening the same name would share a db.
+#[cfg(test)]
+pub(crate) fn scratch_storage() -> Storage {
+    Storage::new(
+        Arc::new(turso_core::MemoryIO::new()),
+        format!("{}.db", uuid::Uuid::now_v7()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// A one-table db, so the guard tests need no RAFT schema.
+    fn scratch_db() -> Handle {
+        let (db, freshness) = open(
+            &scratch_storage(),
+            &["t"],
+            "CREATE TABLE t (k INTEGER PRIMARY KEY)",
+        )
+        .expect("open");
+        assert_eq!(freshness, Freshness::Created);
+        db.handle()
+    }
+
+    fn sql(sql: &str) -> Sql {
+        Sql::new(sql).expect("not transaction control")
+    }
+
+    fn insert(conn: &Conn, k: i64) {
+        conn.execute(sql(&format!("INSERT INTO t (k) VALUES ({k})")))
+            .expect("insert");
+    }
+
+    async fn keys(db: &Handle) -> Vec<i64> {
+        let conn = db.read().await.expect("read");
+        let mut stmt = conn
+            .prepare(sql("SELECT k FROM t ORDER BY k"))
+            .expect("prepare");
+        let mut keys = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            keys.push(row.get::<i64>(0)?);
+            Ok(())
+        })
+        .expect("step");
+        keys
+    }
+
+    // --- open: freshness is schema presence ---
+
+    fn platform_storage(dir: &tempfile::TempDir) -> Storage {
+        let io: Arc<dyn turso_core::IO> =
+            Arc::new(turso_core::PlatformIO::new().expect("platform io"));
+        Storage::new(io, dir.path().join("group.db").to_str().expect("utf8"))
+    }
+
+    /// Writes `sql` into the db at `storage` with plain turso, as some other program would.
+    fn prepopulate(storage: &Storage, sql: &str) {
+        let db =
+            turso_core::Database::open_file(storage.io.clone(), &storage.name).expect("open raw");
+        db.connect().expect("connect").execute(sql).expect("seed");
+    }
+
+    fn open_group(storage: &Storage) -> anyhow::Result<Freshness> {
+        crate::storage::open(storage).map(|(_, _, freshness)| freshness)
+    }
+
+    #[test]
+    fn a_name_with_nothing_behind_it_is_created_and_then_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = platform_storage(&dir);
+
+        assert_eq!(
+            open_group(&storage).expect("first open"),
+            Freshness::Created
+        );
+        assert_eq!(open_group(&storage).expect("reopen"), Freshness::Opened);
+    }
+
+    /// turso creates the file on open, so a file that exists but holds nothing — a crash between
+    /// creation and init, or a stray `touch` — must still count as fresh.
+    #[test]
+    fn an_empty_file_is_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = platform_storage(&dir);
+        std::fs::File::create(&storage.name).expect("empty file");
+
+        assert_eq!(open_group(&storage).expect("open"), Freshness::Created);
+    }
+
+    #[test]
+    fn a_db_holding_someone_elses_tables_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = platform_storage(&dir);
+        prepopulate(&storage, "CREATE TABLE invoices (id INTEGER PRIMARY KEY)");
+
+        let err = open_group(&storage).expect_err("a foreign schema must not open");
+        assert!(err.to_string().contains("invoices"), "{err}");
+    }
+
+    /// Init is one transaction, so a partial set of our tables was never written by us.
+    #[test]
+    fn a_db_holding_only_some_of_our_tables_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = platform_storage(&dir);
+        prepopulate(
+            &storage,
+            "CREATE TABLE raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL)",
+        );
+
+        open_group(&storage).expect_err("a partial schema must not open");
+    }
+
+    /// The same, with every one of our tables present plus one more.
+    #[test]
+    fn a_db_holding_our_tables_and_others_is_refused() {
+        let storage = scratch_storage();
+        open_group(&storage).expect("create");
+        prepopulate(&storage, "CREATE TABLE extra (x)");
+
+        open_group(&storage).expect_err("an extra table must not open");
+    }
+
+    // --- the guard ---
+
+    #[tokio::test]
+    async fn a_committed_transaction_keeps_its_rows() {
+        let db = scratch_db();
+        let tx = db.begin().await.expect("begin");
+        insert(&tx, 1);
+        tx.commit().expect("commit");
+
+        assert_eq!(keys(&db).await, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn an_uncommitted_drop_rolls_back_and_releases() {
+        let db = scratch_db();
+        {
+            let tx = db.begin().await.expect("begin");
+            insert(&tx, 1);
+        }
+
+        assert!(keys(&db).await.is_empty());
+        db.begin().await.expect("the next begin succeeds");
+    }
+
+    #[tokio::test]
+    async fn a_panic_inside_a_transaction_rolls_back_and_releases() {
+        let db = scratch_db();
+        let task = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let tx = db.begin().await.expect("begin");
+                insert(&tx, 1);
+                panic!("deliberate panic while the guard is held");
+            }
+        });
+        assert!(task.await.expect_err("the task panics").is_panic());
+
+        assert!(keys(&db).await.is_empty());
+        db.begin().await.expect("the next begin succeeds");
+    }
+
+    /// The property that justifies the guard. A cancelled future runs its destructors at the
+    /// `.await` it was parked on, so the guard rolls back exactly as it would for `?`.
+    #[tokio::test]
+    async fn aborting_a_task_holding_a_transaction_leaves_no_rows_and_no_stuck_mutex() {
+        let db = scratch_db();
+        let (inside, entered) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let tx = db.begin().await.expect("begin");
+                insert(&tx, 1);
+                insert(&tx, 2);
+                inside.send(()).expect("signal");
+                std::future::pending::<()>().await;
+                tx.commit().expect("never reached");
+            }
+        });
+        entered
+            .await
+            .expect("the task reached its open transaction");
+        task.abort();
+        assert!(task.await.expect_err("the task is aborted").is_cancelled());
+
+        let tx = tokio::time::timeout(std::time::Duration::from_secs(5), db.begin())
+            .await
+            .expect("the mutex was released")
+            .expect("begin");
+        drop(tx);
+        assert!(keys(&db).await.is_empty(), "no partial rows survive");
+    }
+
+    #[tokio::test]
+    async fn every_handle_shares_one_transaction_mutex() {
+        let (db, _) = open(
+            &scratch_storage(),
+            &["t"],
+            "CREATE TABLE t (k INTEGER PRIMARY KEY)",
+        )
+        .expect("open");
+        let (first, second) = (db.handle(), db.handle());
+
+        let tx = first.begin().await.expect("begin");
+        insert(&tx, 1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), second.read())
+                .await
+                .is_err(),
+            "a read on another handle must wait for the open transaction"
+        );
+        drop(tx);
+
+        assert!(keys(&second).await.is_empty());
+    }
+
+    // --- savepoints ---
+
+    #[tokio::test]
+    async fn a_savepoint_rolls_back_without_its_enclosing_transaction() {
+        let db = scratch_db();
+        let mut tx = db.begin().await.expect("begin");
+        insert(&tx, 1);
+        let sp = tx.savepoint().expect("savepoint");
+        insert(&sp, 2);
+        sp.rollback().expect("rollback");
+        insert(&tx, 3);
+        tx.commit().expect("commit");
+
+        assert_eq!(keys(&db).await, vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_savepoint_rolls_back_and_a_released_one_keeps_its_rows() {
+        let db = scratch_db();
+        let mut tx = db.begin().await.expect("begin");
+        {
+            let sp = tx.savepoint().expect("savepoint");
+            insert(&sp, 1);
+        }
+        let sp = tx.savepoint().expect("savepoint");
+        insert(&sp, 2);
+        sp.release().expect("release");
+        tx.commit().expect("commit");
+
+        assert_eq!(keys(&db).await, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn a_released_savepoint_still_goes_with_its_rolled_back_transaction() {
+        let db = scratch_db();
+        {
+            let mut tx = db.begin().await.expect("begin");
+            let sp = tx.savepoint().expect("savepoint");
+            insert(&sp, 1);
+            sp.release().expect("release");
+        }
+
+        assert!(keys(&db).await.is_empty());
+    }
+
+    // --- the checked statement ---
+
+    #[test]
+    fn transaction_control_is_refused_however_it_is_dressed() {
+        for statement in [
+            "BEGIN",
+            "BEGIN CONCURRENT",
+            "COMMIT",
+            "ROLLBACK",
+            "ROLLBACK TO sp_1",
+            "END",
+            "END TRANSACTION",
+            "SAVEPOINT sp_1",
+            "RELEASE sp_1",
+            "begin;",
+            "CoMmIt",
+            "   \n\t rollback",
+            "-- a comment\nCOMMIT",
+            "/* a comment */ COMMIT",
+            "/* one */ -- two\n  /* three */savepoint s",
+            "/**/END",
+        ] {
+            assert!(
+                Sql::new(statement).is_err(),
+                "{statement:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_statements_are_accepted() {
+        for statement in [
+            "SELECT 1",
+            "INSERT INTO t (k) VALUES (1)",
+            "-- BEGIN\nSELECT 1",
+            "/* COMMIT */ SELECT 1",
+            "SELECT 'ROLLBACK'",
+            "  pragma foreign_keys = ON",
+            "BEGINNING",
+        ] {
+            assert!(
+                Sql::new(statement).is_ok(),
+                "{statement:?} must be accepted"
+            );
+        }
+    }
+
+    // --- failure paths ---
+
+    /// A real `COMMIT` failure, with no fault injection: a deferred foreign key is checked only at
+    /// commit.
+    #[tokio::test]
+    async fn a_commit_refused_by_turso_rolls_back_and_releases() {
+        let (db, _) = open(
+            &scratch_storage(),
+            &["parent", "child"],
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
+             CREATE TABLE child (parent_id INTEGER \
+                 REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);",
+        )
+        .expect("open");
+        let db = db.handle();
+        db.read()
+            .await
+            .expect("read")
+            .execute(sql("PRAGMA foreign_keys = ON"))
+            .expect("enable foreign keys");
+
+        let tx = db.begin().await.expect("begin");
+        tx.execute(sql("INSERT INTO child (parent_id) VALUES (1)"))
+            .expect("a deferred violation is not reported yet");
+        tx.commit()
+            .expect_err("the deferred violation fails the commit");
+
+        let tx = db.begin().await.expect("released, and not poisoned");
+        let mut stmt = tx
+            .prepare(sql("SELECT count(*) FROM child"))
+            .expect("prepare");
+        let mut count = None;
+        stmt.run_with_row_callback(|row| {
+            count = Some(row.get::<i64>(0)?);
+            Ok(())
+        })
+        .expect("step");
+        assert_eq!(count, Some(0), "the refused row was rolled back");
+    }
+
+    // turso offers no fault-injection seam to make `ROLLBACK` fail on demand, so poisoning, and the
+    // commit-failure paths that depend on what a failed `COMMIT` leaves behind, run against a fake
+    // behind `Backend`. Poisoning on a real-turso rollback failure is untested.
+
+    #[derive(Default)]
+    struct FakeState {
+        in_transaction: bool,
+        statements: Vec<String>,
+        fail_commit: bool,
+        /// A failed commit that takes the transaction with it, as some SQLite errors do.
+        commit_failure_ends_transaction: bool,
+        fail_rollback: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Arc<StdMutex<FakeState>>);
+
+    impl Fake {
+        fn set(&self, f: impl FnOnce(&mut FakeState)) {
+            f(&mut self.0.lock().unwrap());
+        }
+
+        fn statements(&self) -> Vec<String> {
+            self.0.lock().unwrap().statements.clone()
+        }
+
+        fn db(&self) -> GroupDb {
+            GroupDb::new(Box::new(self.clone()))
+        }
+    }
+
+    impl Backend for Fake {
+        fn execute(&self, sql: &str) -> Result<(), LimboError> {
+            let mut state = self.0.lock().unwrap();
+            state.statements.push(sql.to_string());
+            let fail = |what: &str| Err(LimboError::InternalError(format!("injected {what}")));
+            match sql {
+                "BEGIN" => state.in_transaction = true,
+                "COMMIT" if state.fail_commit => {
+                    if state.commit_failure_ends_transaction {
+                        state.in_transaction = false;
+                    }
+                    return fail("commit failure");
+                }
+                "COMMIT" => state.in_transaction = false,
+                "ROLLBACK" if state.fail_rollback => return fail("rollback failure"),
+                "ROLLBACK" => state.in_transaction = false,
+                s if s.starts_with("ROLLBACK TO") && state.fail_rollback => {
+                    return fail("rollback failure")
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn prepare(&self, _sql: &str) -> Result<turso_core::Statement, LimboError> {
+            Err(LimboError::InternalError(
+                "the fake prepares nothing".into(),
+            ))
+        }
+
+        fn in_transaction(&self) -> bool {
+            self.0.lock().unwrap().in_transaction
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_rolls_back_releases_and_returns_its_error() {
+        let fake = Fake::default();
+        fake.set(|s| s.fail_commit = true);
+        let db = fake.db().handle();
+
+        let tx = db.begin().await.expect("begin");
+        tx.commit().expect_err("the commit failure is returned");
+
+        assert_eq!(fake.statements(), ["BEGIN", "COMMIT", "ROLLBACK"]);
+        fake.set(|s| s.fail_commit = false);
+        db.begin()
+            .await
+            .expect("released, and not poisoned")
+            .commit()
+            .expect("commit");
+    }
+
+    #[tokio::test]
+    async fn a_commit_failure_that_ended_the_transaction_issues_no_rollback() {
+        let fake = Fake::default();
+        fake.set(|s| {
+            s.fail_commit = true;
+            s.commit_failure_ends_transaction = true;
+        });
+        let db = fake.db().handle();
+
+        db.begin()
+            .await
+            .expect("begin")
+            .commit()
+            .expect_err("the commit failure is returned");
+
+        assert_eq!(fake.statements(), ["BEGIN", "COMMIT"]);
+        db.begin().await.expect("not poisoned");
+    }
+
+    #[tokio::test]
+    async fn a_failed_rollback_poisons_every_handle() {
+        let fake = Fake::default();
+        fake.set(|s| s.fail_rollback = true);
+        let group = fake.db();
+        let (db, other) = (group.handle(), group.handle());
+
+        drop(db.begin().await.expect("begin"));
+
+        assert!(db.begin().await.is_err(), "poisoned: begin refuses");
+        assert!(other.begin().await.is_err(), "poisoned on every handle");
+        assert!(other.read().await.is_err(), "poisoned: read refuses");
+    }
+
+    #[tokio::test]
+    async fn a_failed_rollback_after_a_failed_commit_poisons() {
+        let fake = Fake::default();
+        fake.set(|s| {
+            s.fail_commit = true;
+            s.fail_rollback = true;
+        });
+        let db = fake.db().handle();
+
+        db.begin()
+            .await
+            .expect("begin")
+            .commit()
+            .expect_err("the commit failure is returned");
+
+        assert!(db.begin().await.is_err(), "poisoned");
+    }
+
+    /// A savepoint that could not be undone leaves writes that were meant to vanish, so the
+    /// enclosing transaction must not commit them.
+    #[tokio::test]
+    async fn a_failed_savepoint_rollback_poisons_and_refuses_the_commit() {
+        let fake = Fake::default();
+        let db = fake.db().handle();
+
+        let mut tx = db.begin().await.expect("begin");
+        let sp = tx.savepoint().expect("savepoint");
+        fake.set(|s| s.fail_rollback = true);
+        sp.rollback()
+            .expect_err("the savepoint rollback failure is returned");
+        fake.set(|s| s.fail_rollback = false);
+        tx.commit()
+            .expect_err("a poisoned transaction does not commit");
+
+        assert!(
+            !fake.statements().contains(&"COMMIT".to_string()),
+            "{:?}",
+            fake.statements()
+        );
+        assert!(db.begin().await.is_err(), "poisoned");
+    }
+
+    #[tokio::test]
+    async fn a_drop_after_the_transaction_already_ended_issues_no_rollback() {
+        let fake = Fake::default();
+        let db = fake.db().handle();
+
+        let tx = db.begin().await.expect("begin");
+        fake.set(|s| s.in_transaction = false);
+        drop(tx);
+
+        assert_eq!(fake.statements(), ["BEGIN"]);
+        db.begin().await.expect("not poisoned");
+    }
 }
