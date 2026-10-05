@@ -173,7 +173,11 @@ multipart/MIME bundles are large.
      turso's `CheckpointFailed`, which it raises only once the commit is
      durable in the WAL (`core/vdbe/mod.rs:1739-1752` @ `4769a4b`). That
      returns `Ok` and logs the checkpoint error; if it somehow left the
-     transaction open, nobody owns it, so it poisons as in (4).
+     transaction open, nobody owns it, so it poisons as in (4). Pinned
+     by `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs`,
+     which is red at `4769a4b`: turso panics before returning
+     `CheckpointFailed`, and unix `PlatformIO` gets `Ok` instead (grill
+     2026-10-05).
   2. Drop without commit (`?`, early return, panic) → log, `ROLLBACK`,
      unlock.
   3. Cancelled future → same path as (2).
@@ -193,7 +197,9 @@ multipart/MIME bundles are large.
   `ROLLBACK TO` + `RELEASE` directly, logs any error, and never panics
   (it may run while unwinding). Poisoning is only for a `ROLLBACK` that
   actually fails (4), or the checkpoint case in (1) that leaves a
-  transaction open; there is no poison-on-uncommitted-drop fallback.
+  transaction open (that turso contract is pinned by
+  `claim_checkpoint_failed_is_durable.rs`); there is no
+  poison-on-uncommitted-drop fallback.
   Unverified: `ROLLBACK` with no active transaction probably errors —
   the guard must not issue one it doesn't own.
 
@@ -415,6 +421,19 @@ Q12):
    The full settings matrix is tested inside the fork, not here. A
    scratch repro of the resurrection exists from the 2026-09-28
    research; port it into the claim.
+9. New turso-conformance claim for `CheckpointFailed`
+   (`claim_checkpoint_failed_is_durable.rs`). A `PlatformIO` wrapper
+   fails writes to the main db file only, so the `COMMIT` that crosses
+   turso's 1000-frame auto-checkpoint threshold fails its checkpoint
+   and not its WAL commit. With the error reported through the
+   completion, `COMMIT` returns `CheckpointFailed`, the connection is
+   back in autocommit, and the row is there after a real reopen, with
+   the last `Database` dropped so turso's registry cannot hand it back.
+   With the error returned directly, as unix `PlatformIO` does, `COMMIT`
+   returns `Ok` and the row is durable. Control: the same fault on
+   `{name}-wal` is not `CheckpointFailed`, and the row is absent after a
+   reopen. The first test is red at `4769a4b` (grill 2026-10-05); the
+   other two are green.
 
 ## Out of scope / follow-ups
 
@@ -791,3 +810,27 @@ Implementation-time decisions.
   Close that now? — A: Accepted for now. The typed SQL builder
   (`issues/issue-01a0da47-70bd-7085-b2b9-1f2d1b0ec806-typed-sql-builder.md`)
   closes it.
+
+### 2026-10-05
+
+- Q: Does `CheckpointFailed` from `COMMIT` mean the commit failed? —
+  A: No; turso raises it only for IO errors during the post-commit
+  checkpoint, after the WAL is durable, and means to skip rollback
+  (`vdbe/mod.rs:1738-1752`). The WAL frames are written, fsynced under
+  the default `SyncMode::Full` and published before the commit is
+  marked for auto-checkpoint (`storage/pager.rs:4286-4397` @
+  `4769a4b`). The guard treats it as committed and poisons only if a
+  transaction remains open. Pinned by
+  `claim_checkpoint_failed_is_durable.rs` so an upstream change is
+  caught at the next pin bump.
+
+  The claim is red at `4769a4b`. `abort()` does try to roll back
+  (`vdbe/mod.rs:2750-2755`), `Pager::rollback_tx` releases the WAL write
+  lock a second time (`storage/pager.rs:3166`), and the always-on
+  `turso_assert!` in `WalFile::end_write_tx` (`storage/wal.rs:3367`)
+  panics, so `COMMIT` panics instead of returning `CheckpointFailed`.
+  The commit is durable regardless. Only an IO that reports write errors
+  through the completion (io_uring, a host-supplied IO) reaches that
+  path. Unix `PlatformIO` returns them directly, `commit_tx` swallows
+  the checkpoint error (`storage/pager.rs:3100-3106`), and `COMMIT`
+  returns `Ok`; that case is pinned green in the same file.
