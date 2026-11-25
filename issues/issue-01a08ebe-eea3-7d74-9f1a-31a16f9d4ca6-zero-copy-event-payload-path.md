@@ -97,3 +97,27 @@ decision either way, which is why it was not worth settling up front.
 - Only then decide between a borrowing hand-rolled parser and an NQAF'd
   `multer`; doing the parser first while Cause 1 stands would leave the
   copy in place anyway.
+
+## Grill Log
+
+### 2026-11-24
+
+Research before the grill (turso_core at `4b59a37`, read over raw GitHub):
+turso copies a bound blob three times internally no matter who owns it
+(`op_variable` clones the parameter into a register, `make_record`
+serializes it, the btree copies the record into page cells). A borrowing
+bind would save only the caller's owned `Vec`. Our apply path adds three
+copies of its own: `decode`'s `to_vec()`, `part.body.clone()` into
+`StoredEvent` (`demux.rs`), and `event.body.clone()` at the bind
+(`event_store.rs`). The last two are pure waste. Two corrections to the
+context above: `Bundle` is public and used outside `bundle/` (`node.rs`,
+`ttl.rs`, `demux.rs`, `BundleValidator`, api tests), and `Headers`'
+`Serialize` writes the `events.headers` column. Separately, the raft log
+and replication encode `AppRequest.message: Vec<u8>` as JSON, so each
+payload becomes a JSON number array.
+
+- Q: What should this issue cover? — A: Remove the two needless body
+  clones on the apply path, and make the parser borrow (`Bundle<'a>` with
+  `Cow` bodies and header values) so the leader's validation stops
+  allocating, accepting the public API change. File the JSON encoding of
+  the raft log and the turso `op_variable` clone as separate issues.
