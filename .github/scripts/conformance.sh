@@ -11,13 +11,14 @@
 #                          step uses continue-on-error so that the check stays
 #                          green.
 #
-# An unexpected failure of the script itself gets an ::error:: annotation, so
-# that it is not mistaken for a red claim behind continue-on-error.
+# A failing command in the script itself gets an ::error:: annotation, so that
+# it is not mistaken for a red claim behind continue-on-error. The annotation
+# goes to stderr, so that a command substitution cannot capture it.
 #
 # To try the parsing by hand, set CARGO to a stub that prints canned
 # `cargo test` output. GITHUB_STEP_SUMMARY defaults to stderr outside of Actions.
 set -Eeuo pipefail
-trap 'echo "::error title=conformance.sh::the script failed unexpectedly at line $LINENO"' ERR
+trap 'echo "::error title=conformance.sh::the script failed unexpectedly running: $BASH_COMMAND" >&2' ERR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 manifest="$repo_root/turso-conformance/Cargo.toml"
@@ -26,22 +27,21 @@ summary="${GITHUB_STEP_SUMMARY:-/dev/stderr}"
 log_dir="$(mktemp -d)"
 trap 'rm -rf "$log_dir"' EXIT
 
-# Runs one test target, copying cargo's output to stderr. Prints only
-# "<status> <passed>" on stdout, where status is cargo's exit code.
+# Runs one test target, copying cargo's output to stderr. Sets status, in the
+# caller's scope, to cargo's exit code and passed to the number of passing tests.
 run_target() {
     local target="$1"
     local log="$log_dir/$target.log"
-    local status=0
+    status=0
     "$cargo_cmd" test --manifest-path "$manifest" --test "$target" 2>&1 | tee "$log" >&2 || status=$?
     # Sum "N passed" over every `test result:` line that cargo printed.
-    local passed
     passed="$({ grep -oE 'test result: [A-Za-z]+\. [0-9]+ passed' "$log" || true; } \
         | awk '{ sum += $4 } END { print sum + 0 }')"
-    echo "$status $passed"
 }
 
-# Sets result to the result text for one target. Returns non-zero unless it
-# passed. Call it directly, not inside $(...): the ERR trap would fire there.
+# Sets result, in the caller's scope, to the result text for one target.
+# Returns non-zero unless it passed. Call it directly: inside $(...) the
+# assignment to result would be lost.
 verdict() {
     local status="$1" passed="$2"
     if [[ "$status" -ne 0 ]]; then
@@ -68,7 +68,7 @@ table_header() {
 
 smoke() {
     local status passed result
-    read -r status passed < <(run_target smoke)
+    run_target smoke
     table_header smoke
     if ! verdict "$status" "$passed"; then
         echo "| \`smoke\` | :x: $result |" >>"$summary"
@@ -80,14 +80,18 @@ smoke() {
 
 claims() {
     local failed=()
-    local found=0
     local file target status passed result
-    table_header claims
     shopt -s nullglob
-    for file in "$repo_root"/turso-conformance/tests/claim_*.rs; do
-        found=1
+    local files=("$repo_root"/turso-conformance/tests/claim_*.rs)
+    table_header claims
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo "| (none) | :warning: no tests/claim_*.rs targets found |" >>"$summary"
+        echo "::warning title=turso-conformance::no tests/claim_*.rs targets found under turso-conformance."
+        exit 1
+    fi
+    for file in "${files[@]}"; do
         target="$(basename "$file" .rs)"
-        read -r status passed < <(run_target "$target")
+        run_target "$target"
         if verdict "$status" "$passed"; then
             echo "| \`$target\` | :white_check_mark: $result |" >>"$summary"
         else
@@ -96,11 +100,6 @@ claims() {
         fi
     done
 
-    if [[ "$found" -eq 0 ]]; then
-        echo "| (none) | :warning: no tests/claim_*.rs targets found |" >>"$summary"
-        echo "::warning title=turso-conformance::no tests/claim_*.rs targets found under turso-conformance."
-        exit 1
-    fi
     if [[ ${#failed[@]} -eq 0 ]]; then
         return 0
     fi

@@ -17,8 +17,8 @@ test:
 # is rot in the suite itself — fix that before trusting any claim result.
 #
 # CI runs the `smoke` and `claim_*` targets as the non-blocking `conformance`
-# job, through .github/scripts/conformance.sh, and reads the result the same
-# way. standards.md describes how that check reports each tier.
+# job, through .github/scripts/conformance.sh. standards.md describes how that
+# check reports each tier.
 conformance:
     cargo test --manifest-path turso-conformance/Cargo.toml
 
@@ -33,7 +33,7 @@ check-turso-pin:
         awk '
             $0 == "[[package]]" { in_turso = 0 }
             $0 == "name = \"turso_core\"" { in_turso = 1 }
-            in_turso && /^source = / { gsub(/"/, ""); sub(/.*#/, ""); print; exit }
+            in_turso && /^source = "git\+.*#/ { gsub(/"/, ""); sub(/.*#/, ""); print; exit }
         ' "$1"
     }
     workspace="$(rev Cargo.lock)"
