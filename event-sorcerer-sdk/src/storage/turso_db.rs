@@ -490,7 +490,7 @@ fn roll_back(conn: &Conn, poison: &Poison, consumer: &'static str) -> Result<(),
 /// A transaction on the group db, holding the mutex until it ends.
 ///
 /// [`Self::commit`] consumes it. Dropped uncommitted — by `?`, an early return, a panic or a
-/// cancelled future — it rolls back and releases the mutex.
+/// cancelled future — it rolls back, if the transaction is still open, and releases the mutex.
 ///
 /// After any statement through it returns an error, drop the `Tx` instead of reusing it: turso
 /// may have ended the transaction on that error, and later statements would then run in
@@ -1475,6 +1475,28 @@ mod tests {
         drop(tx);
 
         assert_eq!(fake.statements(), ["BEGIN", "SAVEPOINT sp_1"]);
+        db.begin().await.expect("not poisoned");
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_after_the_transaction_ended_issues_nothing_more_and_does_not_poison()
+    {
+        let fake = Fake::default();
+        let db = fake.db().handle("test");
+
+        let mut tx = db.begin().await.expect("begin");
+        let sp = tx.savepoint().expect("savepoint");
+        fake.set(|s| {
+            s.in_transaction = false;
+            s.fail_next_release = true;
+        });
+        sp.release().expect_err("the release failure is returned");
+        drop(tx);
+
+        assert_eq!(
+            fake.statements(),
+            ["BEGIN", "SAVEPOINT sp_1", "RELEASE sp_1"]
+        );
         db.begin().await.expect("not poisoned");
     }
 

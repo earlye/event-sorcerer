@@ -180,7 +180,8 @@ multipart/MIME bundles are large.
      2026-10-05). With unix `PlatformIO`, turso logs and discards the
      checkpoint error and `COMMIT` returns `Ok`.
   2. Drop without commit (`?`, early return, panic) → log, `ROLLBACK`,
-     unlock.
+     unlock. If the transaction has already ended, log an error and
+     issue nothing.
   3. Cancelled future → same path as (2).
   4. `ROLLBACK` fails → log, mark the handle **poisoned**; every later
      `begin()` errors, so the group's storage is dead until reopened.
@@ -189,7 +190,8 @@ multipart/MIME bundles are large.
      has already ended → log, mark the handle **poisoned**, return
      `Err`. Later statements would otherwise run in autocommit, outside
      the guard. A dropped savepoint in the same state logs an error and
-     issues nothing, since there is nothing left to roll back.
+     issues nothing, since there is nothing left to roll back. A failed
+     `RELEASE` in the same state does the same.
 
   **Drop rolls back synchronously, inline** (grill 2026-09-28). Verified
   against the pinned fork (`earlye-forks/turso` @ `4b59a37`, paths under
@@ -200,7 +202,8 @@ multipart/MIME bundles are large.
   subjournal is always `MemoryIO` (`storage/pager.rs:1856-1871`). tokio
   cancels only at `.await` and `execute` has none, so no statement is
   in flight when a guard drops. So `Drop` issues `ROLLBACK` /
-  `ROLLBACK TO` + `RELEASE` directly, logs any error, and never panics
+  `ROLLBACK TO` + `RELEASE` directly when the transaction is still
+  open, logs any error, and never panics
   (it may run while unwinding). Poisoning is only for a `ROLLBACK` that
   actually fails (4), the checkpoint case in (1) that leaves a
   transaction open (that turso contract is pinned by
