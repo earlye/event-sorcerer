@@ -90,13 +90,28 @@ decision either way, which is why it was not worth settling up front.
 - `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` — where this
   surfaced.
 
-## Next steps
+## Plan (settled by the 2026-11-24 grill)
 
-- Establish whether `turso_core` can expose a borrowing/`Cow` blob bind
-  at all, before designing around it.
-- Only then decide between a borrowing hand-rolled parser and an NQAF'd
-  `multer`; doing the parser first while Cause 1 stands would leave the
-  copy in place anyway.
+The turso question is answered: turso copies blobs internally regardless
+of ownership, so the owned `Vec` at the bind stays, and the turso-side
+saving is tracked in earlye/nqaf. The "Why this defers cheaply" section
+above is wrong on one point: `Bundle` is public and used outside
+`bundle/`, so this change touches `node.rs`, `ttl.rs`, `validate.rs`,
+`demux.rs` and the api integration tests.
+
+1. Apply path: build `StoredEvent` by moving the body and headers, and
+   bind by move in `event_store.rs`, removing both clones.
+2. Parser: `Bundle<'a>`, `Part<'a>` with `body: Cow<'a, [u8]>`, and
+   `Headers<'a>` with `Cow<'a, str>` names and values. Drop the unused
+   serde derives on `Bundle` and `Part`; keep `Headers` serializing to
+   exactly the same JSON for the `events.headers` column.
+3. When a header name is lowercased, log `tracing::warn!` along the lines
+   of `header XYZ was renamed to header xyz`. No client identity in the
+   log line for now.
+4. Tests: decoded bodies and unchanged header values are `Cow::Borrowed`
+   and point into the input buffer; the apply path moves rather than
+   clones; the rename warning fires on the leader's decode and not again
+   on the re-encoded log entry. No benchmark.
 
 ## Grill Log
 
@@ -138,3 +153,8 @@ payload becomes a JSON number array.
   be found. The leader re-encodes the stamped bundle with lowercase names
   (`node.rs`, `bundle::encode`), so replicas decoding the log will not
   repeat the warning; it fires once per submission, on the leader.
+- Q: How do we prove the copies are gone? — A: Unit tests that assert
+  borrowing (`Cow::Borrowed`, pointers inside the input buffer) and that
+  the apply path moves instead of cloning. No criterion benchmark. A
+  request span to put client identity in the warning was offered and not
+  taken.
