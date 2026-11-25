@@ -36,6 +36,9 @@ fork change. The user preferred the fork route.
   through it still work.
 - A `turso-conformance` claim pins the fork behaviour `Read` relies on
   (per `standards.md` and ADR 0003).
+- A test takes a `Read` and then a `Tx` on the same handle, and checks
+  that the `Tx` can write. In other words, `query_only` never leaks
+  from a `Read` into a later writer.
 - `Read`'s doc comment describes the enforced behaviour rather than a
   convention.
 
@@ -80,6 +83,26 @@ safe. Set it whenever the guard is acquired, in both directions:
 can't leave a later `Tx` read-only, and a `Tx` never inherits
 read-only mode. `Savepoint` borrows its `Tx`, so it inherits the
 writable state.
+
+**Caveat: a write that doesn't start with `Tx::begin`.** The
+single-turso-db-per-group session raised this from how the plan is
+shaped. Nobody has verified it against the code. The plan turns
+`query_only` off only in `Tx::begin`. So once any `Read` has turned it
+on, every write on the connection that doesn't go through
+`Tx::begin` is refused. Check each write path that bypasses it:
+
+- the init transaction in `turso_db::open`;
+- the `PRAGMA foreign_keys = ON` that `open` runs on every open (added
+  when #24 was merged into PR #23);
+- any rollback or cleanup that `Handle` runs while poisoning itself,
+  or from `Tx::drop` / `Savepoint`.
+
+If all of these run before the first `Read` can exist, or start with
+`Tx::begin`, the plan holds as written. Otherwise, either turn
+`query_only` off at the start of each one, or move the toggle into the
+handle's lock and unlock: set the mode when the mutex is acquired, for
+whichever guard is being handed out, rather than in the two
+constructors.
 
 ## Relevant files
 
