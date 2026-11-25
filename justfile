@@ -16,17 +16,16 @@ test:
 # healthy known issue and an NQAF ask. Smoke red, or zero tests reported at all,
 # is rot in the suite itself — fix that before trusting any claim result.
 #
-# CI runs the same suite as the non-blocking `conformance` job, through
-# .github/scripts/conformance.sh. Smoke red turns that check red; a red claim
-# leaves it green and is reported as a warning and in the job summary.
+# CI runs the `smoke` and `claim_*` targets as the non-blocking `conformance`
+# job, through .github/scripts/conformance.sh, and reads the result the same
+# way. standards.md describes how that check reports each tier.
 conformance:
     cargo test --manifest-path turso-conformance/Cargo.toml
 
 # The turso_core revision in turso-conformance/Cargo.lock must equal the one in
 # the workspace Cargo.lock, or the conformance suite attests a revision that the
-# product does not use. This reads both lockfiles and compiles nothing, so CI
-# runs it in the blocking `test` job. The `smoke` test makes the same check
-# when you run `just conformance`.
+# product does not use. This reads both lockfiles and compiles nothing. The
+# `smoke` test makes the same check when you run `just conformance`.
 check-turso-pin:
     #!/usr/bin/env bash
     set -euo pipefail

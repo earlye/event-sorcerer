@@ -37,9 +37,7 @@ jobs:
         with:
           workspaces: turso-conformance
       - name: Smoke
-        shell: bash
         run: .github/scripts/conformance.sh smoke
       - name: Claims
-        shell: bash
         continue-on-error: true
         run: .github/scripts/conformance.sh claims

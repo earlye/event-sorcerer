@@ -2,17 +2,22 @@
 # Runs the turso-conformance suite in CI and reports its two tiers separately.
 # See docs/adr/0003-turso-conformance-crate.md.
 #
-#   conformance.sh smoke   Run `--test smoke`. Exits non-zero if smoke fails or
-#                          if no tests ran: that is rot in the suite, and the
-#                          check must go red.
+#   conformance.sh smoke   Run `--test smoke`. Exits 1 if smoke fails or if zero
+#                          tests passed: that is rot in the suite, and the check
+#                          must go red.
 #   conformance.sh claims  Run every tests/claim_*.rs target. Each failing claim
 #                          gets a ::warning:: annotation and a summary line. Exits
-#                          non-zero if any claim failed; the workflow step uses
-#                          continue-on-error so that the check stays green.
+#                          1 if any claim failed or none was found; the workflow
+#                          step uses continue-on-error so that the check stays
+#                          green.
 #
-# CARGO overrides the cargo command, so that the parsing can be exercised with
-# canned output. GITHUB_STEP_SUMMARY defaults to stderr outside of Actions.
-set -euo pipefail
+# An unexpected failure of the script itself gets an ::error:: annotation, so
+# that it is not mistaken for a red claim behind continue-on-error.
+#
+# To try the parsing by hand, set CARGO to a stub that prints canned
+# `cargo test` output. GITHUB_STEP_SUMMARY defaults to stderr outside of Actions.
+set -Eeuo pipefail
+trap 'echo "::error title=conformance.sh::the script failed unexpectedly at line $LINENO"' ERR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 manifest="$repo_root/turso-conformance/Cargo.toml"
@@ -21,8 +26,8 @@ summary="${GITHUB_STEP_SUMMARY:-/dev/stderr}"
 log_dir="$(mktemp -d)"
 trap 'rm -rf "$log_dir"' EXIT
 
-# Runs one test target, echoing its output. Prints "<status> <passed>" on the
-# last line of stdout, where status is the cargo exit code.
+# Runs one test target, copying cargo's output to stderr. Prints only
+# "<status> <passed>" on stdout, where status is cargo's exit code.
 run_target() {
     local target="$1"
     local log="$log_dir/$target.log"
@@ -35,61 +40,80 @@ run_target() {
     echo "$status $passed"
 }
 
-smoke() {
-    local status passed
-    read -r status passed < <(run_target smoke)
-
-    {
-        echo "## turso-conformance"
-        echo
-        echo "| Tier | Target | Result |"
-        echo "| --- | --- | --- |"
-    } >>"$summary"
-
+# Sets result to the result text for one target. Returns non-zero unless it
+# passed. Call it directly, not inside $(...): the ERR trap would fire there.
+verdict() {
+    local status="$1" passed="$2"
     if [[ "$status" -ne 0 ]]; then
-        echo "| smoke | \`smoke\` | :x: failed |" >>"$summary"
-        echo "::error::turso-conformance smoke failed. The suite itself is broken, so no claim result means anything until smoke is fixed."
+        result="failed"
         return 1
     fi
     if [[ "$passed" -eq 0 ]]; then
-        echo "| smoke | \`smoke\` | :x: zero tests ran |" >>"$summary"
-        echo "::error::turso-conformance smoke reported zero passing tests. The suite itself is broken, so no claim result means anything until smoke is fixed."
+        result="zero tests passed"
         return 1
     fi
-    echo "| smoke | \`smoke\` | :white_check_mark: $passed passed |" >>"$summary"
+    result="$passed passed"
+}
+
+# Each step gets its own GITHUB_STEP_SUMMARY file, so each step writes its own
+# table header.
+table_header() {
+    {
+        echo "### turso-conformance $1"
+        echo
+        echo "| Target | Result |"
+        echo "| --- | --- |"
+    } >>"$summary"
+}
+
+smoke() {
+    local status passed result
+    read -r status passed < <(run_target smoke)
+    table_header smoke
+    if ! verdict "$status" "$passed"; then
+        echo "| \`smoke\` | :x: $result |" >>"$summary"
+        echo "::error title=turso-conformance smoke ${result}::No claim result means anything until smoke passes. Check the step log: a fetch or build failure also lands here."
+        exit 1
+    fi
+    echo "| \`smoke\` | :white_check_mark: $result |" >>"$summary"
 }
 
 claims() {
     local failed=()
-    local file target status passed
+    local found=0
+    local file target status passed result
+    table_header claims
     shopt -s nullglob
     for file in "$repo_root"/turso-conformance/tests/claim_*.rs; do
+        found=1
         target="$(basename "$file" .rs)"
         read -r status passed < <(run_target "$target")
-        if [[ "$status" -ne 0 ]]; then
-            echo "| claim | \`$target\` | :warning: failed |" >>"$summary"
-            failed+=("$target")
-        elif [[ "$passed" -eq 0 ]]; then
-            echo "| claim | \`$target\` | :warning: zero tests ran |" >>"$summary"
-            failed+=("$target")
+        if verdict "$status" "$passed"; then
+            echo "| \`$target\` | :white_check_mark: $result |" >>"$summary"
         else
-            echo "| claim | \`$target\` | :white_check_mark: $passed passed |" >>"$summary"
+            echo "| \`$target\` | :warning: $result |" >>"$summary"
+            failed+=("$target")
         fi
     done
 
+    if [[ "$found" -eq 0 ]]; then
+        echo "| (none) | :warning: no tests/claim_*.rs targets found |" >>"$summary"
+        echo "::warning title=turso-conformance::no tests/claim_*.rs targets found under turso-conformance."
+        exit 1
+    fi
     if [[ ${#failed[@]} -eq 0 ]]; then
         return 0
     fi
     {
         echo
-        echo "Failing claims are known gaps in earlye-forks/turso (NQAF asks), not a broken suite:"
+        echo "Failing claims are usually known gaps in earlye-forks/turso (NQAF asks). Check the step log first: a fetch or build failure also lands here."
         echo
     } >>"$summary"
     for target in "${failed[@]}"; do
         echo "- \`$target\`" >>"$summary"
-        echo "::warning title=turso-conformance claim failed::$target does not hold against the pinned turso revision. This is an NQAF ask, not a broken suite."
+        echo "::warning title=turso-conformance claim failed::$target did not pass against the pinned turso revision. Usually an NQAF ask; check the step log for a fetch or build failure."
     done
-    return 1
+    exit 1
 }
 
 case "${1:-}" in
