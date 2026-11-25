@@ -66,3 +66,9 @@ Also unscoped: whether the revision-drift smoke test should instead be
 a pre-merge check, since `turso-conformance/Cargo.lock` drifting from
 the workspace's is a repo-consistency problem rather than an engine
 behaviour, and would be cheaper to catch there.
+
+## Grill Log
+
+### 2026-11-25
+
+- Q: Introduce the repo's first CI here, or wait for another change to set it up? — A: Introduce it here, as GitHub Actions under `.github/workflows/`.
