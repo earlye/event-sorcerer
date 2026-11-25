@@ -54,6 +54,40 @@ failed.
 - `issues/resolved/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
   — where the suite came from and what it currently verifies.
 
+## Plan
+
+Settled by the 2026-11-25 grill (see the log below).
+
+The repo has no CI yet, so this change introduces it: GitHub Actions
+under `.github/workflows/`, triggered on `pull_request` and on pushes
+to `main`. No scheduled run, because `Cargo.lock` pins the fork
+revision and a schedule would only re-test the same revision.
+
+Two jobs:
+
+- **`test`** (blocking): `cargo test --workspace`, plus a cheap
+  revision-drift check, `just check-turso-pin`. That recipe compares
+  the `turso_core` revision in `Cargo.lock` with the one in
+  `turso-conformance/Cargo.lock` without compiling anything. Drift is
+  a repo-consistency mistake (one pin bumped, the other not), so it
+  fails the PR. The `turso_revision_matches_workspace` smoke test
+  stays, so `just conformance` still catches drift locally.
+- **`conformance`** (non-blocking, not a required check):
+  - The smoke step runs `--test smoke`. Smoke red, or zero tests
+    reported, turns the check **red**: that is rot in the suite.
+  - The claims step runs the `claim_*` tests with step-level
+    `continue-on-error`. A red claim leaves the check **green**, and
+    adds a warning annotation and a job-summary line that names the
+    failing claim.
+
+  Keeping a red claim green also matters for `/babysit-pr-auto`, which
+  treats a red check as something to fix. A red claim would otherwise
+  send it off trying to repair engine behaviour in the fork.
+
+Use `Swatinem/rust-cache` to keep warm builds of the turso git
+dependency short. `earlye-forks/turso` is public, so no credentials
+are needed to fetch it.
+
 ## Grill Log
 
 ### 2026-11-25
