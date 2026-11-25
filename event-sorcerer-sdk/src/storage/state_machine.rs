@@ -474,6 +474,77 @@ mod tests {
         assert_eq!(rows[0].body, b"from the checkpoint");
     }
 
+    fn linking(n: u8, body: &str, key: &str, target: u8) -> Part<'static> {
+        let mut part = event(n, body);
+        let target = uuid::Uuid::from_bytes([target; 16]).to_string();
+        part.headers
+            .push(bundle::ES_LINKS, format!(r#"{{"{key}":"{target}"}}"#));
+        part
+    }
+
+    async fn edges(store: &StateMachineStore) -> Vec<(String, String, String)> {
+        let conn = store.conn.lock().await;
+        let mut out = Vec::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT link_key, target_id, source_id FROM link_edges \
+                 ORDER BY target_id, link_key, source_id",
+            )
+            .expect("query edges");
+        stmt.run_with_row_callback(|row| {
+            out.push((
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<String>(2)?,
+            ));
+            Ok(())
+        })
+        .expect("step edges");
+        out
+    }
+
+    /// A checkpoint carries no edges, so installing one must rebuild `link_edges` to exactly what
+    /// `apply()` produced — including leaving out a link whose target arrived later.
+    #[tokio::test]
+    async fn installing_a_checkpoint_rebuilds_the_same_link_edges() {
+        let source_dir = tempfile::tempdir().expect("tempdir");
+        let mut source = StateMachineStore::open(source_dir.path()).expect("open source");
+        source
+            .apply([
+                // Event 1 links to event 3 before event 3 exists: skipped at apply time.
+                entry(1, leader_stamped(vec![linking(1, "early", "next", 3)])),
+                entry(
+                    2,
+                    leader_stamped(vec![event(2, "target"), linking(3, "late", "physical", 2)]),
+                ),
+                entry(3, leader_stamped(vec![linking(4, "later", "actor", 2)])),
+            ])
+            .await
+            .expect("apply");
+        let expected = edges(&source).await;
+        assert_eq!(expected.len(), 2);
+
+        let snapshot = source.build_snapshot().await.expect("build snapshot");
+        let bytes = snapshot.snapshot.into_inner();
+
+        let target_dir = tempfile::tempdir().expect("tempdir");
+        let mut target = StateMachineStore::open(target_dir.path()).expect("open target");
+        // A stale edge that the checkpoint does not contain.
+        target
+            .apply([entry(
+                1,
+                leader_stamped(vec![event(9, "stale"), linking(8, "stale source", "x", 9)]),
+            )])
+            .await
+            .expect("apply target");
+        target
+            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
+            .await
+            .expect("install snapshot");
+
+        assert_eq!(edges(&target).await, expected);
+    }
+
     /// Reopening an existing store finds its schema and its rows.
     #[tokio::test]
     async fn reopening_a_store_keeps_its_events() {
