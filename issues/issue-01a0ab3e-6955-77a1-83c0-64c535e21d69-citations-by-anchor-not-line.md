@@ -179,11 +179,12 @@ before a citation can point at it.
   goes in a code block instead, because code blocks are exempt.
 - Change the example sha from `a27352f` to `5e65538`.
 
-The grill did not decide how to cite openraft (6 citations) or multer
-(2). The obvious extension of the turso form is
-`openraft@0.9.24:src/core/sm/worker.rs:43-55`, using the crate version
-from `Cargo.lock`, because both crates come from crates.io. Confirm
-this with the user before step 3.
+- Add the crates.io form, `<crate>@<version>:path:N-M` (for example
+  `openraft@0.9.24:src/core/sm/worker.rs:43-55`). The version comes from
+  `Cargo.lock` as of the commit that introduced the citation. This covers
+  openraft (6 citations) and multer (2). A published crates.io version
+  can't change, so it is as permanent as a sha. The check skips any
+  `name@` prefix that isn't followed by a hex sha.
 
 **2. Anchors in the target markdown files (one commit).**
 
@@ -368,3 +369,9 @@ prefixed text. See the grill log for the trade-off.
   other one moved. Accepted consequence: once the check is on main, any
   open branch that still has old-style citations fails CI the next time
   it merges main.
+- Q: How should citations into crates.io dependencies (openraft, 6;
+  multer, 2) be written, given that they have no git sha? — A:
+  `<crate>@<version>:path:N-M`, using the version from `Cargo.lock` as of
+  the commit that introduced the citation. A published version cannot
+  change, so it is as permanent as a sha. Rejected: looking up an upstream
+  git sha for each one, because that is extra work and adds nothing.
