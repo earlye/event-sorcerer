@@ -26,10 +26,12 @@
 //! place for savepoints to be half-implemented. See
 //! `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md`.
 //!
-//! Green as of turso `4b59a37f`, verified not to be vacuous: an unknown
-//! savepoint name errors, a double `RELEASE` errors the second time, and
-//! `BEGIN` is refused after `ROLLBACK TO` — so the statements are not being
-//! accepted and ignored. This file's job is therefore the second one ADR 0003
+//! Green as of turso `ff6103c3` (first green at `4b59a37f`). Three checks show
+//! that turso is not accepting these statements and then ignoring them. One is
+//! asserted by a test in this file: `BEGIN` is refused after `ROLLBACK TO`. The
+//! other two were re-measured with temporary probes at both revs and are not
+//! asserted here: an unknown savepoint name errors, and a second `RELEASE` of the
+//! same savepoint errors. This file's job is therefore the second one ADR 0003
 //! names — catching the property disappearing later — rather than an NQAF ask.
 
 use std::sync::Arc;

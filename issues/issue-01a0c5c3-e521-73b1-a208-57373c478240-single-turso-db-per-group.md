@@ -453,17 +453,18 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
 
 ## Blocked by
 
-- The turso-fork orphan-WAL policy (`earlye-forks/turso`):
-  `with_orphan_wal_policy`, defaulting to `Replay`, set by our open path
-  to `Discard { empty: ZeroBytes, read_only: Ignore }`. Without it the schema-presence freshness
+- (The fork option landed at `ff6103c3` on 2026-11-25. Event-sorcerer's
+  open path does not set `Discard` yet, and Acceptance 8 is still open.)
+  The turso-fork orphan-WAL policy (`earlye-forks/turso`):
+  `with_orphan_wal_policy`, defaulting to `Replay`, which our open path
+  will set to `Discard { empty: ZeroBytes, read_only: Ignore }`. Without it the schema-presence freshness
   check is unsound (see Open path). Tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b729-7cc3-97e6-e8b99cb808f0-turso-discard-orphan-wal.md`.
   nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
-  it has no `turso/` directory yet, so setting that up is a
-  prerequisite. Landing either fork option means bumping
-  event-sorcerer's turso pin, currently `4b59a37`. The pin bump and the
-  Acceptance 8 conformance claim wait until nqaf's `scripts/apply`
-  lands the change in `earlye-forks/turso`.
+  it had no `turso/` directory when this was written, so setting that
+  up was a prerequisite. Landing either fork option means bumping
+  event-sorcerer's turso pin. The pin moved to `ff6103c3` on 2026-11-25
+  (see the Grill Log entry for that date).
 - Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).
@@ -727,3 +728,18 @@ paths are under its `core/`.
   `earlye/e8b99cb808f0/turso-discard-orphan-wal`): orphan-WAL option is
   `with_orphan_wal_policy`, default `Replay`, ours
   `Discard { empty: ZeroBytes, read_only: Ignore }`; see Open path.
+
+### 2026-11-25
+
+- The turso pin in this repo moved from `4b59a37` to `ff6103c3`
+  (`issues/issue-01a2132e-bee6-77bc-8f28-1f66d8740ac4-update-turso-to-latest-fork.md`).
+  The orphan-WAL policy is present at `ff6103c3` and was not present
+  at `4b59a37`: `DatabaseOpts::with_orphan_wal_policy(OrphanWalPolicy)`,
+  default `Replay`, with
+  `Discard { empty: EmptyDb::{ZeroBytes, OneByte, InvalidHeader}, read_only: ReadOnlyOrphanWal::{Ignore, Replay} }`
+  (`core/database.rs`). So the pin-bump prerequisite under "Blocked by"
+  is met; the Acceptance 8 conformance claim is still to be written.
+- The `{name}-log` MVCC log rename has not landed at `ff6103c3`:
+  `core/storage/journal_mode.rs:61,90` still use
+  `db_path.with_extension("db-log")`. It needs another fork change and
+  another pin bump.
