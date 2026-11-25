@@ -68,8 +68,10 @@ each claim actually holds. The red set is the NQAF backlog, in runnable form.
 ## Status
 
 Written and green as of 2026-09-03. Both initial claims (MVCC conflict
-granularity, `ON DELETE CASCADE`) pass against turso `4b59a37`, so the suite
-currently holds no NQAF asks — see
+granularity, `ON DELETE CASCADE`) passed against turso `4b59a37`. As of
+2026-11-25 every current claim, including the later savepoint `ROLLBACK TO` and
+bounded eviction chunk claims, passes against turso `ff6103c3`, so the suite
+currently holds no open NQAF asks — see
 `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md` for results.
 That does not retire this ADR: the crate exists to catch the property
 *disappearing*, which NQAF's lossy mirror-then-reapply makes a live risk, and to

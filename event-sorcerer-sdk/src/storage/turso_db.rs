@@ -10,7 +10,11 @@ pub fn open(path: &Path, init_sql: &str) -> anyhow::Result<Arc<turso_core::Conne
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF8 storage path"))?;
     let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
-    let db = turso_core::Database::open_file(io, path_str)?;
+    let db = turso_core::Database::open(
+        io,
+        path_str,
+        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)),
+    )?;
     let conn = db.connect()?;
     conn.execute(init_sql)?;
     Ok(conn)

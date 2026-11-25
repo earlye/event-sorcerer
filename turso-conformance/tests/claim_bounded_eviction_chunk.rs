@@ -13,35 +13,42 @@
 //!   removes whatever rows the scan reaches first, which is a property of the
 //!   plan rather than of the data.
 //!
-//! **Settled as of turso `4b59a37f`: `DELETE ... ORDER BY ... LIMIT` does not
-//! work — but it is one guard away from working, not absent.** The issue was
-//! drafted expecting the stock-SQLite situation, where the clause is real but
-//! gated behind `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`. Turso has no such flag, and
-//! the returned `ParseError("ORDER BY clause is not supported in DELETE")` invites
-//! the conclusion that its grammar lacks the clause. It does not:
-//! `sqlite/parser/src/parser.rs:4639-4659` parses `order_by` and `limit` into
-//! `Stmt::Delete` and even enforces SQLite's coupling rule ("ORDER BY without
-//! LIMIT on DELETE"). The refusal is an unconditional guard in the *translator*,
-//! `core/translate/mod.rs:287-289`, and it reads as a `ParseError` only because
-//! `bail_parse_error!` is the macro it uses.
+//! **Settled as of turso `ff6103c3`: `DELETE ... ORDER BY ... LIMIT` is refused
+//! by the parser, with an error that names ORDER BY, and deletes nothing.** The
+//! error is
+//! `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY clause is not supported in DELETE"))`,
+//! raised by `reject_delete_order_by_or_limit` in `parse_delete_without_cte`
+//! (`sqlite/parser/src/parser.rs`). `LIMIT` alone on a `DELETE` is refused the same
+//! way. Turso does not support the clause, and this design does not ask it to.
 //!
-//! **Deferred, deliberately: no NQAF ask is being filed** (2026-09-16). The ask
-//! would be unusually easy to make — ADR 0003 `:53-55` calls a failing conformance
-//! test "the strongest form of the NQAF ask ... the patch prompt ships with its
-//! own reproducer", the grammar already exists, `translate_delete` already
-//! receives `limit`, and one guard stands between — but nothing here needs it, and
-//! upstream is expected to reach this on its own. `claim_4b` stays as the standing
-//! tripwire, and doubles as the ready-made reproducer if that expectation changes.
+//! How it got here:
 //!
-//! Meanwhile the subselect spelling (`DELETE ... WHERE id IN (SELECT ... ORDER BY
-//! ... LIMIT n)`) is **the design, not a fallback**, and needs nothing from
+//! - **At `4b59a37f`** the parser accepted `order_by` and `limit` on
+//!   `Stmt::Delete`, and an unconditional guard in the translator refused the
+//!   statement with `ParseError("ORDER BY clause is not supported in DELETE")`.
+//!   No NQAF ask was filed then (2026-09-16), because the refusal already
+//!   satisfied `claim_4b`.
+//! - **At `066f6629`** the fork had re-mirrored upstream, and upstream had removed
+//!   `order_by` and `limit` from `Stmt::Delete`. The parser then rejected the
+//!   statement at the `ORDER` token with a generic `ParseUnexpectedToken`, which
+//!   does not name ORDER BY, so `claim_4b` went red. The test was not loosened.
+//! - **At `ff6103c3`** the fork restored an error that names the clause (nqaf
+//!   ticket `134dc96ea5b4`, fork prompt `feature-006`). It chose a refusal, not
+//!   real support, and `claim_4b` is green again.
+//!
+//! `claim_4b` stays as the standing tripwire, both for the refusal losing its
+//! message again and for turso gaining the syntax while ordering arbitrarily.
+//!
+//! The subselect spelling (`DELETE ... WHERE id IN (SELECT ... ORDER BY ...
+//! LIMIT n)`) is **the design, not a fallback**, and needs nothing from
 //! upstream.
 //!
 //! # Why the index is a parameter and not a fixture detail
 //!
 //! Each clause in `ORDER BY delete_after, id` is only observable on a table shape
 //! whose plan would otherwise disagree with it, and no single shape observes both.
-//! Measured at `4b59a37f` on this fixture — **rows removed**, as `removed_ids`
+//! Measured at `4b59a37f` and again at `ff6103c3` on this fixture, with identical
+//! results — **rows removed**, as `removed_ids`
 //! reports them (id-ascending, since it derives from `surviving_ids`), where
 //! `none` omits the `ORDER BY` entirely and `da` omits only the tiebreak:
 //!
@@ -97,10 +104,10 @@ const CUTOFF: i64 = 500;
 const CHUNK: i64 = 3;
 
 /// The direct spelling. The design uses `subselect_chunk` instead, since turso's
-/// translator refuses this one today — but it is kept, and kept working against
-/// the real fixture, because it serves two purposes: 4b's tripwire, and the
-/// ready-made reproducer, should the deferred upstream ask ever be filed (see
-/// this module's header).
+/// parser refuses this one today — but it is kept, and kept working against the
+/// real fixture, because it serves two purposes: 4b's tripwire, and a ready-made
+/// reproducer for an NQAF ask. It already served as one, for nqaf ticket
+/// `134dc96ea5b4` (see this module's header).
 fn direct_chunk(cutoff: i64, limit: i64) -> String {
     format!(
         "DELETE FROM events \
@@ -414,10 +421,13 @@ fn claim_4b_direct_form_is_refused_rather_than_silently_unordered() {
     // refusal, and this tripwire would sit green forever with nothing behind it.
     //
     // Matching on the message is not enough by itself, because the refusal happens
-    // before any name is resolved: the `order_by` guard sits at the top of
-    // `translate`, ahead of `translate_delete`, which is what would resolve the
-    // table (`core/translate/mod.rs:287-289`). Measured at `4b59a37f`, both of
-    // these return `ParseError("ORDER BY clause is not supported in DELETE")`:
+    // before any name is resolved: it comes from the parser
+    // (`reject_delete_order_by_or_limit` in `sqlite/parser/src/parser.rs`), before
+    // `translate_delete` would resolve the table. Measured at `ff6103c3`, both of
+    // these return `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY
+    // clause is not supported in DELETE"))`. At `4b59a37f` the refusal came from a
+    // guard at the top of `translate` instead, and both returned
+    // `ParseError("ORDER BY clause is not supported in DELETE")`:
     //
     //     DELETE FROM events WHERE expires_at   < 500 ORDER BY ... LIMIT 3
     //     DELETE FROM eventz WHERE delete_after < 500 ORDER BY ... LIMIT 3

@@ -727,3 +727,20 @@ paths are under its `core/`.
   `earlye/e8b99cb808f0/turso-discard-orphan-wal`): orphan-WAL option is
   `with_orphan_wal_policy`, default `Replay`, ours
   `Discard { empty: ZeroBytes, read_only: Ignore }`; see Open path.
+
+### 2026-11-25
+
+- The turso pin moved from `4b59a37` to `ff6103c3` on branch
+  `earlye/1f66d8740ac4/update-turso-to-latest-fork`
+  (`issues/issue-01a2132e-bee6-77bc-8f28-1f66d8740ac4-update-turso-to-latest-fork.md`).
+  The orphan-WAL policy is present at `ff6103c3` and was not present
+  at `4b59a37`: `DatabaseOpts::with_orphan_wal_policy(OrphanWalPolicy)`,
+  default `Replay`, with
+  `Discard { empty: EmptyDb::{ZeroBytes, OneByte, InvalidHeader}, read_only: ReadOnlyOrphanWal::{Ignore, Replay} }`
+  (`core/database.rs`). So the pin-bump prerequisite under "Blocked by"
+  is met by that bump; the Acceptance 8 conformance claim is still to
+  be written.
+- The `{name}-log` MVCC log rename has **not** landed at `ff6103c3`:
+  `core/storage/journal_mode.rs:61,90` still use
+  `db_path.with_extension("db-log")`. It needs another fork change and
+  another pin bump.

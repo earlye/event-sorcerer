@@ -14,7 +14,11 @@ use std::sync::Arc;
 /// PRAGMA journal_mode)".
 pub fn open_mvcc(path: &Path) -> turso_core::Result<Arc<turso_core::Connection>> {
     let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
-    let db = turso_core::Database::open_file(io, path.to_str().expect("utf8 path"))?;
+    let db = turso_core::Database::open(
+        io,
+        path.to_str().expect("utf8 path"),
+        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)),
+    )?;
     let conn = db.connect()?;
     conn.execute("PRAGMA journal_mode = mvcc")?;
     Ok(conn)
