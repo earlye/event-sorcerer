@@ -16,12 +16,12 @@ user's behalf.
 
 ## Chosen approach
 
-The turso fork (`earlye-forks/turso`, through nqaf) will provide a way
-for a connection to reject writes. It will be either `PRAGMA
-query_only` support or a read-only connection on the same `Database`.
-Once that lands and event-sorcerer's turso pin is bumped to include
-it, `Read` uses it, so a write through `Read` fails with an error
-instead of silently autocommitting.
+Use turso's connection-level write rejection so that a write through
+`Read` fails with an error instead of silently autocommitting. The
+user's choice was either `PRAGMA query_only` or a read-only connection
+on the same `Database`, whichever the fork (`earlye-forks/turso`,
+through nqaf) provides. `query_only` turns out to be available already
+at the current pin (see Blocked by).
 
 ## Considered alternative
 
@@ -41,16 +41,45 @@ fork change. The user preferred the fork route.
 
 ## Blocked by
 
-- `earlye/nqaf`
-  `issues/issue-01a214ea-e6d4-7448-82a9-701af272e82c-turso-read-only-connection-guard.md`
-  (ticket `701af272e82c`). It records two options:
-  1. `PRAGMA query_only`, if turso at the current pin `ff6103c3`
-     already honours it. In that case no fork change is needed, and
-     neither is a pin bump. nqaf-secretary is checking this.
-  2. A read-only `Connection` on the same `Database`, which needs a
-     fork change.
-- If option 2 is needed, a turso pin bump that includes the fork
-  change.
+None. Can start immediately.
+
+**Update 2026-11-25:** nqaf-secretary found, by reading the source
+(nothing was built or run), that turso at the current pin `ff6103c3`
+already honours `query_only` per connection. So no fork change or pin
+bump is needed. The details are in `earlye/nqaf`
+`issues/issue-01a214ea-e6d4-7448-82a9-701af272e82c-turso-read-only-connection-guard.md`
+(ticket `701af272e82c`, pushed as `ca6382f`):
+
+- `turso_core::Connection::set_query_only(bool)` is public
+  (`core/connection.rs:3925`). `PRAGMA query_only = 1` and `= 0` are
+  equivalent.
+- While it's on, INSERT, UPDATE, DELETE, DDL, VACUUM, REINDEX and
+  writing pragmas fail when the statement is compiled, with "Cannot
+  execute write statement in query_only mode"
+  (`core/translate/mod.rs:164-196`). Cached statements are prepared
+  again, so they're refused too.
+- It does no IO, so it works with `MemoryIO`.
+- Upstream tests cover it (`bindings/rust/tests/integration_tests.rs:1082`).
+- Limits: any code holding the connection can turn it off again, so it
+  guards against mistakes, not hostile callers. No VDBE-level check
+  backs it up.
+
+The `turso-conformance` claim in Acceptance is what turns this
+source-reading into a verified dependency. If the claim goes red, this
+issue is blocked again, on option 2 of the nqaf issue (a read-only
+`Connection` on the same `Database`).
+
+## Implementation note
+
+`Read` and `Tx` share one `Conn` behind `Handle`'s mutex
+(`turso_db.rs`, `Handle::read` / `Handle::begin`), so they never hold
+the connection at the same time, and toggling `query_only` on it is
+safe. Set it whenever the guard is acquired, in both directions:
+`set_query_only(true)` in `Read::new` and `set_query_only(false)` in
+`Tx::begin`. Then a `Read` that is dropped or panics without resetting
+can't leave a later `Tx` read-only, and a `Tx` never inherits
+read-only mode. `Savepoint` borrows its `Tx`, so it inherits the
+writable state.
 
 ## Relevant files
 
