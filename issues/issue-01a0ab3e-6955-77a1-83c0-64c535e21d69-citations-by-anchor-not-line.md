@@ -122,3 +122,13 @@ guarantees them too.
   known-wrong `resolved-019f76f4:58` in place. Also rejected: converting
   them to symbol citations that follow the current code, because that
   rewrites what the author actually read.
+- Q: In open issues and ADRs, which form should citations into our own
+  code take? — A: Both forms by default, e.g. `log.rs append() :52@<sha>`.
+  Use the symbol alone only when the citation points at a whole function
+  or type rather than particular lines. Rejected: judging the intent of
+  each of the ~130 citations, because a reviewer can't easily check those
+  judgments. Also rejected: symbol only, because it loses the evidence of
+  what the author read. To recover the sha, use `git log -S` on the citing
+  line to find the commit that introduced it, then cite main as of that
+  commit. (I proposed this rule alongside option 1. The user answered "1"
+  and didn't object to the rule.)
