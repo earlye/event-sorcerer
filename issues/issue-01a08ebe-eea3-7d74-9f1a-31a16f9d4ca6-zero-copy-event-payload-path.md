@@ -4,9 +4,7 @@
 
 Surfaced while implementing `resolved-019f8c19-...-event-bundle-mechanism.md`'s
 first increment (the bundle MIME codec). Deliberately deferred: this is
-an optimization, not a correctness gap. (The representation it changes
-was first thought to be internal to `event-sorcerer-sdk/src/bundle/`;
-the grill found that it is not. See "Why this defers cheaply".)
+an optimization, not a correctness gap.
 
 A published event's payload bytes currently get copied more than once
 on their way from the wire into storage, and again on every replica's

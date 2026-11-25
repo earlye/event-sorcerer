@@ -135,7 +135,8 @@ pub fn insert(conn: &Arc<Connection>, event: StoredEvent) -> Result<(), LimboErr
 
 /// The values `insert` binds, in the column order of its `INSERT`. Takes the event by value so
 /// its headers and body move into the bound blobs rather than being copied here. turso still
-/// copies bound blobs internally (see earlye/nqaf).
+/// copies bound blobs internally (see
+/// `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
 fn row_values(event: StoredEvent) -> [Value; 9] {
     [
         /* 0: id */ Value::build_text(event.id),

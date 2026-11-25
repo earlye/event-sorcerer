@@ -86,8 +86,8 @@ pub const PART_ONLY_HEADERS: &[&str] = &[
 /// (a duplicate is a caller error [`validate`] reports, not something to paper over here).
 ///
 /// Decoded names and values borrow from the message, and are owned only where lowercasing,
-/// unfolding or lossy UTF-8 replacement had to produce new text. Values pushed by a caller are
-/// stored as given.
+/// unfolding or lossy UTF-8 replacement had to produce new text. Values pushed by a caller stay
+/// borrowed or owned as they were passed in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Headers<'a>(Vec<(Cow<'a, str>, Cow<'a, str>)>);
 
@@ -359,7 +359,9 @@ pub fn encode(bundle: &Bundle) -> Vec<u8> {
 /// produce, since Gate 1 decodes before proposing. Deterministic on every replica either way, so
 /// it cannot diverge them; it does mean a count is not a promise that each part parses.
 pub fn count_parts(bytes: &[u8]) -> Result<usize, BundleError> {
-    let (headers, body) = split_headers(bytes)?;
+    // Quiet: `submit` decodes the same message right after counting it, and that decode logs
+    // any renamed outer header. Logging here as well would report it twice.
+    let (headers, body) = split_headers(bytes, false)?;
     let Some(boundary) = envelope_boundary(&headers)? else {
         return Ok(1);
     };
@@ -415,7 +417,7 @@ fn envelope_boundary(headers: &Headers) -> Result<Option<String>, BundleError> {
 /// The result borrows from `bytes`: part bodies always, and header names and values unless
 /// lowercasing, unfolding or lossy UTF-8 replacement had to produce new text.
 pub fn decode(bytes: &[u8]) -> Result<Bundle<'_>, BundleError> {
-    let (headers, body) = split_headers(bytes)?;
+    let (headers, body) = split_headers(bytes, true)?;
 
     let Some(boundary) = envelope_boundary(&headers)? else {
         let (outer, part_headers) = headers.partition_outer_only();
@@ -465,7 +467,7 @@ fn write_headers(out: &mut Vec<u8>, headers: &Headers) {
 
 /// Splits a header section from the body at the first blank line, tolerating bare-LF line
 /// endings as well as CRLF (some HTTP clients and hand-written `curl` bodies produce them).
-fn split_headers(bytes: &[u8]) -> Result<(Headers<'_>, &[u8]), BundleError> {
+fn split_headers(bytes: &[u8], log_renames: bool) -> Result<(Headers<'_>, &[u8]), BundleError> {
     // A zero-length part — `--B\r\n--B--` — is a part with neither headers nor body, not a
     // malformed one. `multer` fails the neighbouring headerless case with an opaque "incomplete
     // multipart stream" error (found empirically in `~/c3`); both are handled here instead.
@@ -513,7 +515,7 @@ fn split_headers(bytes: &[u8]) -> Result<(Headers<'_>, &[u8]), BundleError> {
             }
 
             if let Some((name, value)) = pending.take() {
-                push_parsed(&mut headers, name, value);
+                push_parsed(&mut headers, name, value, log_renames);
             }
             let Some((name, value)) = split_header_line(&text) else {
                 return Err(BundleError::MalformedHeaderLine(text.into_owned()));
@@ -524,7 +526,7 @@ fn split_headers(bytes: &[u8]) -> Result<(Headers<'_>, &[u8]), BundleError> {
             pending = Some((name, value));
         }
         if let Some((name, value)) = pending {
-            push_parsed(&mut headers, name, value);
+            push_parsed(&mut headers, name, value, log_renames);
         }
     }
     Ok((headers, rest))
@@ -548,11 +550,16 @@ fn split_header_line<'a>(text: &Cow<'a, str>) -> Option<(Cow<'a, str>, Cow<'a, s
     }
 }
 
-/// Header names are case-insensitive, and stored lowercase. A name sent in any other case is
-/// logged, so that senders of non-lowercase names show up in the logs: the name that was sent is
-/// not the name that is stored. The log line does not identify the client.
-fn push_parsed<'a>(headers: &mut Headers<'a>, name: Cow<'a, str>, value: Cow<'a, str>) {
-    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+/// Header names are case-insensitive, and stored lowercase. When `log_renames` is set, a name
+/// sent in any other case is logged, because the name that was sent is not the name that is
+/// stored. The log line does not identify the client.
+fn push_parsed<'a>(
+    headers: &mut Headers<'a>,
+    name: Cow<'a, str>,
+    value: Cow<'a, str>,
+    log_renames: bool,
+) {
+    if log_renames && name.bytes().any(|b| b.is_ascii_uppercase()) {
         tracing::warn!(
             "header {name} was renamed to header {}",
             name.to_ascii_lowercase()
@@ -697,7 +704,7 @@ fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>, Bund
         let chunk = &body[cursor..next.content_end.max(cursor)];
 
         let (headers, part_body) =
-            split_headers(chunk).map_err(|e| BundleError::MalformedPart {
+            split_headers(chunk, true).map_err(|e| BundleError::MalformedPart {
                 part: parts.len(),
                 reason: e.to_string(),
             })?;
@@ -1394,6 +1401,16 @@ and this epilogue is ignored\r\n";
             logged.contains("header ES-Topic was renamed to header es-topic"),
             "{logged}"
         );
+    }
+
+    /// `submit` counts parts before it decodes; only the decode may log the rename.
+    #[test]
+    fn counting_parts_does_not_log_a_rename() {
+        let raw = b"Content-Type: multipart/x-es-bundle; boundary=B\r\n\r\n\
+--B\r\nes-topic: a\r\n\r\nfirst\r\n--B--\r\n";
+        let (count, logged) = logged_during(|| count_parts(raw).expect("count"));
+        assert_eq!(count, 1);
+        assert!(!logged.contains("renamed"), "{logged}");
     }
 
     /// The leader decodes what the client sent and replicates its own re-encoding, so the rename

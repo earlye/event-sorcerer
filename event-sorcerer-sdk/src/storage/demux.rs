@@ -161,7 +161,7 @@ fn apply_part(
 /// A part decoded from the log entry borrows its body from that entry, so `into_owned` copies
 /// the body here, once, into the `Vec` that turso's `Value::Blob` requires. This is the only
 /// copy of the body in our code on the apply path; turso copies the bound blob again internally
-/// (see earlye/nqaf).
+/// (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
 fn store_event(
     conn: &Arc<Connection>,
     log_index: u64,
