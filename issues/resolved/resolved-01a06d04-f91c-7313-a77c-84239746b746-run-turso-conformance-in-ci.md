@@ -54,15 +54,44 @@ failed.
 - `issues/resolved/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
   — where the suite came from and what it currently verifies.
 
-## Next steps
+## Plan
 
-Not yet scoped, and one thing genuinely needs deciding first: **there
-is no CI configuration in this repo yet** (no `.github/workflows/`, no
-other runner config). So this is either the change that introduces
-one, or it waits for whatever introduces one and joins it. Worth
-resolving before scoping the job itself.
+Settled by the 2026-11-25 grill (see the log below).
 
-Also unscoped: whether the revision-drift smoke test should instead be
-a pre-merge check, since `turso-conformance/Cargo.lock` drifting from
-the workspace's is a repo-consistency problem rather than an engine
-behaviour, and would be cheaper to catch there.
+The repo has no CI yet, so this change introduces it: GitHub Actions
+under `.github/workflows/`, triggered on `pull_request` and on pushes
+to `main`. No scheduled run, because `Cargo.lock` pins the fork
+revision and a schedule would only re-test the same revision.
+
+Two jobs:
+
+- **`test`** (blocking): `cargo test --workspace`, plus a cheap
+  revision-drift check, `just check-turso-pin`. That recipe compares
+  the `turso_core` revision in `Cargo.lock` with the one in
+  `turso-conformance/Cargo.lock` without compiling anything. Drift is
+  a repo-consistency mistake (one pin bumped, the other not), so it
+  fails the PR. The `turso_revision_matches_workspace` smoke test
+  stays, so `just conformance` still catches drift locally.
+- **`conformance`** (non-blocking, not a required check):
+  - The smoke step runs `--test smoke`. Smoke red, or zero tests
+    reported, turns the check **red**: that is rot in the suite.
+  - The claims step runs the `claim_*` tests with step-level
+    `continue-on-error`. A red claim leaves the check **green**, and
+    adds a warning annotation and a job-summary line that names the
+    failing claim.
+
+  Keeping a red claim green also matters for `/babysit-pr-auto`, which
+  treats a red check as something to fix. A red claim would otherwise
+  send it off trying to repair engine behaviour in the fork.
+
+Use `Swatinem/rust-cache` to keep warm builds of the turso git
+dependency short. `earlye-forks/turso` is public, so no credentials
+are needed to fetch it.
+
+## Grill Log
+
+### 2026-11-25
+
+- Q: Introduce the repo's first CI here, or wait for another change to set it up? — A: Introduce it here, as GitHub Actions under `.github/workflows/`.
+- Q: Should the first workflow also run the blocking `cargo test --workspace` gate? — A: Yes, as a separate `test` job; `conformance` is its own non-blocking job. Triggers: `pull_request` and pushes to `main`, no scheduled run (the fork revision is pinned by `Cargo.lock`, so a schedule would re-test the same revision).
+- Q: How should the conformance job report the two tiers, and where does the revision-drift check live? — A: Smoke (or zero tests) red turns the check red; claims run with `continue-on-error` and report through an annotation and the job summary, leaving the check green. The drift check also runs in the blocking `test` job as a cheap lockfile comparison (`just check-turso-pin`); the smoke test stays too.
