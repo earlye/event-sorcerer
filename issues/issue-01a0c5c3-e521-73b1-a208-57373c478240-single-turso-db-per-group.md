@@ -359,6 +359,19 @@ Q12):
   modifies files), and `InvalidHeader` for event-sorcerer (it would
   reinitialise a damaged member). Revisit `empty` only for a compelling
   reason.
+
+  **Upstream now covers absent and 0-byte dbs (2026-11-25).** The
+  reasoning above was written against turso without upstream commit
+  3b59d4cc (tursodatabase#7995). That commit is in the pinned
+  `ff6103c3`. It fsyncs page 1 to the db file before any WAL commit can
+  be fsynced, so a crash can no longer leave a WAL beside a 0-byte db.
+  It also discards a WAL with frames beside an absent or 0-byte db on
+  every read-write open, whatever the `OrphanWalPolicy`, which matches
+  SQLite's `pagerOpenWalIfPresent()`. A read-only open in that state
+  uses a WAL that does nothing. So the hazard described above no longer
+  needs the fork policy to be closed for absent or 0-byte dbs. Our open
+  path still sets `Discard { empty: ZeroBytes, read_only: Ignore }` as a
+  second layer of defence, in case upstream changes this behaviour.
 - **Sidecar reach.** The WAL is opened through `io.open_file` on the
   supplied IO (`storage/wal.rs:5639`), and so is the MVCC log
   (`storage/journal_mode.rs:95`). But MVCC still reaches `std::fs`: the
@@ -417,10 +430,17 @@ Q12):
    `{name}-wal` beside a 0-byte or absent db is discarded on a
    read-write open. After `BEGIN; CREATE TABLE …; ROLLBACK;` and a
    reopen, the old tables stay absent. With `Replay` (the default), the
-   same sequence brings back the old db, which documents the hazard.
-   The full settings matrix is tested inside the fork, not here. A
-   scratch repro of the resurrection exists from the 2026-09-28
-   research; port it into the claim.
+   same sequence also leaves the old tables absent, because upstream
+   turso commit 3b59d4cc (tursodatabase#7995), which `ff6103c3`
+   contains, discards a WAL with frames beside an absent or 0-byte db on
+   every read-write open. The `replay_discards_*` tests pin that
+   upstream behaviour so that a regression is caught at the next pin
+   bump. As a result, at `ff6103c3` the `discard_*` tests no longer
+   distinguish `Discard` from `Replay` for absent or 0-byte dbs; they
+   are kept because our open path keeps `Discard` as a second layer of
+   defence. The full settings matrix is tested inside the fork, not
+   here. The claim was ported from the scratch repro of the resurrection
+   from the 2026-09-28 research.
 9. New turso-conformance claim for `CheckpointFailed`
    (`claim_checkpoint_failed_is_durable.rs`). A `PlatformIO` wrapper
    fails writes to the main db file only, so the `COMMIT` that crosses
@@ -432,7 +452,8 @@ Q12):
    With the error returned directly, as unix `PlatformIO` does, `COMMIT`
    returns `Ok` and the row is durable. Control: the same fault on
    `{name}-wal` is not `CheckpointFailed`, and the row is absent after a
-   reopen. The first test is red at `4769a4b` (grill 2026-10-05); the
+   reopen. The first test is red at `4769a4b` (grill 2026-10-05) and
+   green at `ff6103c3` (grill 2026-11-25); the
    other two are green.
 
 ## Out of scope / follow-ups
@@ -521,6 +542,10 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   then moved the pin to `ff6103c3` (which contains `4769a4b`) on
   2026-11-25 (see the Grill Log entry for that date). The Acceptance 8
   claim is `turso-conformance/tests/claim_orphan_wal_policy.rs`.
+  `ff6103c3` also contains upstream commit 3b59d4cc, which discards an
+  orphan WAL beside an absent or 0-byte db under any policy, so the
+  schema-presence check no longer depends on the fork policy alone; we
+  keep the policy as a second layer of defence (see Open path).
 - Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).
@@ -851,3 +876,22 @@ Implementation-time decisions.
   `core/storage/journal_mode.rs:61,90` still use
   `db_path.with_extension("db-log")`. It needs another fork change and
   another pin bump.
+- Q: The control test `control_replay_resurrects_the_wiped_db` fails at
+  `ff6103c3`: after the reopen the tables are `[]`, not
+  `["old_t", "old_v"]`. Why, and what should we do? — A: Upstream
+  commit 3b59d4cc (tursodatabase#7995) closes the hazard for absent and
+  0-byte dbs. On a read-write open it discards a WAL with frames beside
+  such a db, whatever the `OrphanWalPolicy` (fork
+  `core/database.rs`, the `HeaderValidationState::OpenWal` arm). The
+  probe still builds a real orphan WAL, but the open truncates it. We
+  flipped the control so that it pins the upstream behaviour:
+  `replay_discards_an_orphan_wal_beside_an_absent_db` and
+  `replay_discards_an_orphan_wal_beside_a_zero_byte_db` assert that
+  under `Replay` the old tables do not come back. Their purpose is to
+  catch an upstream regression at the next pin bump. We keep the
+  `discard_*` tests and keep `Discard` on the open path as a second
+  layer of defence, although at `ff6103c3` those tests no longer
+  distinguish the two policies for absent or 0-byte dbs.
+- The first test in `claim_checkpoint_failed_is_durable.rs`
+  (`checkpoint_failed_from_commit_leaves_a_durable_commit`), which was
+  red at `4769a4b` (see 2026-10-05), is green at `ff6103c3`.

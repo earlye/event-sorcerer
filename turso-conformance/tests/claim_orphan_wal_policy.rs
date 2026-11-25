@@ -1,18 +1,28 @@
-//! Claim: under `OrphanWalPolicy::Discard { empty: ZeroBytes, read_only: Ignore }`,
-//! a read-write open discards an orphan WAL — a self-consistent `{name}-wal` left
-//! beside an absent or 0-byte db — instead of replaying it.
+//! Claims about an orphan WAL: a self-consistent `{name}-wal` left beside an absent or
+//! 0-byte db. A read-write open must discard it instead of replaying it, both under
+//! turso's default `OrphanWalPolicy::Replay` and under the
+//! `Discard { empty: ZeroBytes, read_only: Ignore }` setting that event-sorcerer's open
+//! path uses.
 //!
-//! Blocking. event-sorcerer decides whether a group's storage is fresh by schema
-//! presence. A replayed orphan WAL makes a wiped db look empty, so the open reports
-//! it fresh. A committed init keeps the old tables hidden, but one that allocates
-//! page 1 and then rolls back brings the old db back, every row intact (a crash
-//! after page 1 is written is inferred to do the same, not reproduced). A wiped member returns
-//! with its old identity and vote, which is exactly what ADR 0007 forbids. SQLite
-//! defends against this by deleting the WAL when the db has zero pages; turso's
-//! default (`Replay`) does not, which is what the control below pins.
+//! Why it matters. event-sorcerer decides whether a group's storage is fresh by schema
+//! presence. A replayed orphan WAL makes a wiped db look empty, so the open reports it
+//! fresh. A committed init keeps the old tables hidden, but an init that allocates page 1
+//! and then rolls back would bring the old db back, every row intact. A wiped member would
+//! return with its old identity and vote, which is exactly what ADR 0007 forbids. SQLite
+//! defends against this in `pagerOpenWalIfPresent()` by deleting the WAL when the db has
+//! zero pages.
+//!
+//! Upstream turso now does the same. Commit 3b59d4cc ("core: make committed WAL data
+//! survive a crash before the first checkpoint", tursodatabase#7995), which the pinned
+//! fork commit `ff6103c3` contains, discards a WAL with frames beside an absent or 0-byte
+//! db on every read-write open, whatever the `OrphanWalPolicy`. So at `ff6103c3` the
+//! `discard_*` tests below no longer distinguish `Discard` from `Replay` for absent or
+//! 0-byte dbs: both policies pass them. They are kept because event-sorcerer keeps setting
+//! `Discard` as a second layer of defence, and these tests pin that the setting still
+//! works. The `replay_*` tests pin the upstream behaviour itself.
 //!
 //! `BEGIN; CREATE TABLE ...; ROLLBACK;` is the trigger because it is the shortest
-//! sequence that allocates page 1 without committing. Only this one setting is
+//! sequence that allocates page 1 without committing. Only this one `Discard` setting is
 //! asserted here; the fork tests the full policy matrix itself.
 
 use std::sync::Arc;
@@ -110,43 +120,53 @@ fn tables_after_a_rolled_back_create(path: &str, policy: OrphanWalPolicy) -> Vec
     tables(&open(path, policy))
 }
 
-fn assert_discarded(wiped: WipedDb, tag: &str) {
+/// Asserts that a read-write open under `policy` discards the orphan WAL: after a
+/// rolled-back create and a reopen, none of the old tables are there.
+fn assert_discarded(wiped: WipedDb, policy: OrphanWalPolicy, tag: &str) {
     let scratch = Scratch::new(tag);
     let path = orphan_a_wal(&scratch, wiped);
 
-    let found = tables_after_a_rolled_back_create(&path, EVENT_SORCERER);
+    let found = tables_after_a_rolled_back_create(&path, policy);
 
     assert!(
         found.is_empty(),
-        "the orphan wal was replayed under Discard: the wiped db came back with \
-         {found:?}. A wiped member would rejoin with its old identity and vote."
+        "the orphan wal was replayed ({tag}): the wiped db came back with {found:?}. \
+         A wiped member would rejoin with its old identity and vote."
     );
 }
 
 #[test]
 fn discard_drops_an_orphan_wal_beside_an_absent_db() {
-    assert_discarded(WipedDb::Absent, "orphan-wal-absent");
+    assert_discarded(WipedDb::Absent, EVENT_SORCERER, "orphan-wal-absent");
 }
 
 #[test]
 fn discard_drops_an_orphan_wal_beside_a_zero_byte_db() {
-    assert_discarded(WipedDb::ZeroBytes, "orphan-wal-zero");
+    assert_discarded(WipedDb::ZeroBytes, EVENT_SORCERER, "orphan-wal-zero");
 }
 
-/// Control: turso's default replays the same orphan WAL, and the rolled-back create
-/// brings the old db back. Without this the Discard claims could pass merely
-/// because the orphan WAL never held anything replayable.
+/// Pins upstream behaviour: under turso's default `Replay`, a read-write open discards
+/// an orphan WAL beside an absent db, and the old tables do not come back. Upstream
+/// commit 3b59d4cc (tursodatabase#7995) added this, matching SQLite's
+/// `pagerOpenWalIfPresent()`. Before it, `Replay` brought the old db back here. Like
+/// `claim_checkpoint_failed_is_durable.rs`, this test exists to catch an upstream
+/// regression at the next pin bump. `orphan_a_wal` still checks that the WAL it puts
+/// back is non-empty, so a pass means that the open discarded real frames.
 #[test]
-fn control_replay_resurrects_the_wiped_db() {
-    let scratch = Scratch::new("orphan-wal-replay");
-    let path = orphan_a_wal(&scratch, WipedDb::Absent);
+fn replay_discards_an_orphan_wal_beside_an_absent_db() {
+    assert_discarded(
+        WipedDb::Absent,
+        OrphanWalPolicy::Replay,
+        "orphan-wal-replay-absent",
+    );
+}
 
-    let found = tables_after_a_rolled_back_create(&path, OrphanWalPolicy::Replay);
-
-    assert_eq!(
-        found,
-        ["old_t", "old_v"],
-        "Replay no longer resurrects the wiped db, so the orphan this probe builds is \
-         not the hazard the Discard claims guard against"
+/// The same upstream behaviour as the test above, for a 0-byte db.
+#[test]
+fn replay_discards_an_orphan_wal_beside_a_zero_byte_db() {
+    assert_discarded(
+        WipedDb::ZeroBytes,
+        OrphanWalPolicy::Replay,
+        "orphan-wal-replay-zero",
     );
 }

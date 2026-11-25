@@ -78,13 +78,14 @@ const CORE_PREFIX: &str = "es_";
 /// Opens the db named by `storage`, creating the core `tables` with `init_sql` if the db holds no
 /// tables at all. See [`freshness`] for what counts as ours.
 ///
-/// The orphan-WAL policy is `Discard { empty: ZeroBytes, read_only: Ignore }`. turso's default
-/// replays a `{name}-wal` left beside a wiped db, which makes the schema look empty here. A
-/// committed init keeps the old tables hidden, but one that allocates page 1 and then does not
-/// commit resurrects the old db: a wiped member coming back with its old identity and vote. A
-/// rolled-back init is reproduced; a crash after page 1 is written is inferred from the code.
-/// `turso-conformance/tests/claim_orphan_wal_policy.rs` pins that `Replay` resurrects after a
-/// rolled-back init and that `Discard` does not.
+/// The orphan-WAL policy is `Discard { empty: ZeroBytes, read_only: Ignore }`. A replayed
+/// `{name}-wal` left beside a wiped db would make the schema look empty here, and an init that
+/// allocates page 1 and then does not commit would bring the old db back: a wiped member coming
+/// back with its old identity and vote. Upstream turso (3b59d4cc, in the pinned `ff6103c3`)
+/// already discards such a WAL on a read-write open when the db is absent or 0 bytes, whatever
+/// the policy; this setting is kept as a second layer of defence.
+/// `turso-conformance/tests/claim_orphan_wal_policy.rs` pins that both the default `Replay` and
+/// this `Discard` setting discard the orphan WAL after a rolled-back init.
 ///
 /// `init_sql` must create every table in `tables` and no other `es_` table; the result is
 /// checked against the freshness rule before the init commits, so a drift between the two fails
