@@ -28,7 +28,7 @@ use openraft::error::RaftError;
 use uuid::Uuid;
 
 /// A one-event bundle, the smallest thing `submit_bundle` accepts.
-fn one_event(body: &[u8]) -> Bundle {
+fn one_event(body: &[u8]) -> Bundle<'static> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());

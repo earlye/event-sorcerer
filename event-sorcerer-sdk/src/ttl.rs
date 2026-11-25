@@ -141,7 +141,7 @@ pub fn projection_table(projection_type: &str) -> String {
 /// It carries no cutoff of its own: the cutoff is the `es-ingested-at` the
 /// leader stamps on this bundle when it accepts it, which is the only reading in
 /// the entry that is leader-stamped by construction.
-pub fn chunk_bundle(event_kind: &str, body: &TtlChunkBody) -> Bundle {
+pub fn chunk_bundle<'a>(event_kind: &'a str, body: &TtlChunkBody) -> Bundle<'a> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, event_kind);
     headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());

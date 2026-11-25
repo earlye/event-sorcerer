@@ -13,6 +13,7 @@
 //! accepts an unwrapped single event, because that is what a plain `POST` of one event looks
 //! like on the wire.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::Deserialize;
@@ -83,10 +84,32 @@ pub const PART_ONLY_HEADERS: &[&str] = &[
 /// Not a `HashMap`: MIME header order is preserved on re-encode so that the bytes a leader
 /// replicates are stable, and duplicate names are representable rather than silently collapsed
 /// (a duplicate is a caller error [`validate`] reports, not something to paper over here).
+///
+/// Decoded names and values borrow from the message, and are owned only where lowercasing,
+/// unfolding or lossy UTF-8 replacement had to produce new text. Values pushed by a caller stay
+/// borrowed or owned as they were passed in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Headers(Vec<(String, String)>);
+pub struct Headers<'a>(Vec<(Cow<'a, str>, Cow<'a, str>)>);
 
-impl Headers {
+fn trimmed(s: Cow<'_, str>) -> Cow<'_, str> {
+    match s {
+        Cow::Borrowed(s) => Cow::Borrowed(s.trim()),
+        Cow::Owned(s) if s.trim().len() == s.len() => Cow::Owned(s),
+        Cow::Owned(s) => Cow::Owned(s.trim().to_string()),
+    }
+}
+
+fn lowercased(s: Cow<'_, str>) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        let mut s = s.into_owned();
+        s.make_ascii_lowercase();
+        Cow::Owned(s)
+    } else {
+        s
+    }
+}
+
+impl<'a> Headers<'a> {
     pub fn new() -> Self {
         Self(Vec::new())
     }
@@ -96,7 +119,7 @@ impl Headers {
         self.0
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| &**v)
     }
 
     pub fn count(&self, name: &str) -> usize {
@@ -117,17 +140,15 @@ impl Headers {
     /// makes `decode(encode(b)).parts == b.parts` hold by construction rather than by a check —
     /// a value with surrounding whitespace simply is not representable on the wire, so letting
     /// one into the type would mean the leader's parse and every follower's differ.
-    pub fn push(&mut self, name: &str, value: impl Into<String>) {
-        let value = value.into();
+    pub fn push(&mut self, name: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, str>>) {
         self.0
-            .push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            .push((lowercased(trimmed(name.into())), trimmed(value.into())));
     }
 
     /// Replaces every existing occurrence of `name` with a single entry, appending if absent.
-    pub fn set(&mut self, name: &str, value: impl Into<String>) {
-        let lower = name.trim().to_ascii_lowercase();
-        let value = value.into();
-        let value = value.trim().to_string();
+    pub fn set(&mut self, name: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, str>>) {
+        let lower = lowercased(trimmed(name.into()));
+        let value = trimmed(value.into());
         // Matched against the *normalized* name, not the caller's: `push` normalizes too, so
         // comparing against a padded `name` here would fail to find the entry it just stored and
         // append a second one under the same key.
@@ -144,7 +165,7 @@ impl Headers {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.0.iter().map(|(k, v)| (&**k, &**v))
     }
 
     /// Splits into (outer-only headers, everything else), preserving order within each.
@@ -154,7 +175,7 @@ impl Headers {
     /// one has to separate them. Duplicating the whole set into both places instead would put a
     /// caller's `Content-Type` on the outer message, where [`encode`] must overwrite it with the
     /// envelope type, making a decoded bundle fail to survive a re-encode.
-    pub fn partition_outer_only(self) -> (Headers, Headers) {
+    pub fn partition_outer_only(self) -> (Headers<'a>, Headers<'a>) {
         let (outer, rest): (Vec<_>, Vec<_>) = self
             .0
             .into_iter()
@@ -168,35 +189,41 @@ impl Headers {
 }
 
 /// One event within a bundle: its `es-*` headers plus its raw payload, untouched.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Part {
-    pub headers: Headers,
-    pub body: Vec<u8>,
+///
+/// A decoded part's body borrows from the message it was decoded from; one built from scratch
+/// owns its bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Part<'a> {
+    pub headers: Headers<'a>,
+    pub body: Cow<'a, [u8]>,
 }
 
-impl Part {
-    pub fn new(headers: Headers, body: Vec<u8>) -> Self {
-        Self { headers, body }
+impl<'a> Part<'a> {
+    pub fn new(headers: Headers<'a>, body: impl Into<Cow<'a, [u8]>>) -> Self {
+        Self {
+            headers,
+            body: body.into(),
+        }
     }
 }
 
 /// One multipart MIME message carrying 1+ events; one RAFT log entry.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Bundle {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bundle<'a> {
     /// Outer-message headers: those describing the *submission* ([`OUTER_ONLY_HEADERS`]) rather
     /// than any one event. Headers describing an event always live on its part, including for an
     /// unwrapped single event, which [`decode`] splits by role.
-    pub headers: Headers,
-    pub parts: Vec<Part>,
+    pub headers: Headers<'a>,
+    pub parts: Vec<Part<'a>>,
 }
 
-impl Bundle {
-    pub fn new(headers: Headers, parts: Vec<Part>) -> Self {
+impl<'a> Bundle<'a> {
+    pub fn new(headers: Headers<'a>, parts: Vec<Part<'a>>) -> Self {
         Self { headers, parts }
     }
 
     /// A bundle of one, with no outer headers of its own.
-    pub fn single(part: Part) -> Self {
+    pub fn single(part: Part<'a>) -> Self {
         Self {
             headers: Headers::new(),
             parts: vec![part],
@@ -323,9 +350,8 @@ pub fn encode(bundle: &Bundle) -> Vec<u8> {
 
 /// Counts the events in an encoded message without materializing them.
 ///
-/// `decode` copies every part body and header into an owned `Bundle`; when the caller only needs
-/// the count, that is two extra copies of the whole payload — paid on every member, inside the
-/// apply transaction, and again on every replay.
+/// `decode` parses every part's header block and builds a header list for it. Gate 1 needs only
+/// the count, to enforce the part limit before it decodes, so that work would be wasted there.
 ///
 /// Validates structure only down to the delimiter level: it walks the boundaries and never
 /// inspects a part's own header block. So it succeeds on a message `decode` would reject with
@@ -333,7 +359,9 @@ pub fn encode(bundle: &Bundle) -> Vec<u8> {
 /// produce, since Gate 1 decodes before proposing. Deterministic on every replica either way, so
 /// it cannot diverge them; it does mean a count is not a promise that each part parses.
 pub fn count_parts(bytes: &[u8]) -> Result<usize, BundleError> {
-    let (headers, body) = split_headers(bytes)?;
+    // Quiet: `submit` decodes the same message right after counting it, and that decode logs
+    // any renamed outer header. Logging here as well would report it twice.
+    let (headers, body) = split_headers(bytes, false)?;
     let Some(boundary) = envelope_boundary(&headers)? else {
         return Ok(1);
     };
@@ -385,14 +413,17 @@ fn envelope_boundary(headers: &Headers) -> Result<Option<String>, BundleError> {
 ///   headers at the top level. Those are *split* by [`Headers::partition_outer_only`]: the
 ///   outer-only ones describe the submission and stay outer, everything else (including the
 ///   caller's own `Content-Type`) describes the event and becomes the part's.
-pub fn decode(bytes: &[u8]) -> Result<Bundle, BundleError> {
-    let (headers, body) = split_headers(bytes)?;
+///
+/// The result borrows from `bytes`: part bodies always, and header names and values unless
+/// lowercasing, unfolding or lossy UTF-8 replacement had to produce new text.
+pub fn decode(bytes: &[u8]) -> Result<Bundle<'_>, BundleError> {
+    let (headers, body) = split_headers(bytes, true)?;
 
     let Some(boundary) = envelope_boundary(&headers)? else {
         let (outer, part_headers) = headers.partition_outer_only();
         return Ok(Bundle {
             headers: outer,
-            parts: vec![Part::new(part_headers, body.to_vec())],
+            parts: vec![Part::new(part_headers, body)],
         });
     };
 
@@ -436,7 +467,7 @@ fn write_headers(out: &mut Vec<u8>, headers: &Headers) {
 
 /// Splits a header section from the body at the first blank line, tolerating bare-LF line
 /// endings as well as CRLF (some HTTP clients and hand-written `curl` bodies produce them).
-fn split_headers(bytes: &[u8]) -> Result<(Headers, &[u8]), BundleError> {
+fn split_headers(bytes: &[u8], log_renames: bool) -> Result<(Headers<'_>, &[u8]), BundleError> {
     // A zero-length part — `--B\r\n--B--` — is a part with neither headers nor body, not a
     // malformed one. `multer` fails the neighbouring headerless case with an opaque "incomplete
     // multipart stream" error (found empirically in `~/c3`); both are handled here instead.
@@ -456,7 +487,7 @@ fn split_headers(bytes: &[u8]) -> Result<(Headers, &[u8]), BundleError> {
         // value (an `es-links` JSON, say) turns the continuation into a separate header — and if
         // the continuation happens to contain a colon, into a *plausible-looking* one — while
         // silently truncating the original value at the fold.
-        let mut pending: Option<(String, String)> = None;
+        let mut pending: Option<(Cow<'_, str>, Cow<'_, str>)> = None;
         for line in head.split(|&b| b == b'\n') {
             let line = strip_cr(line);
             if line.is_empty() {
@@ -474,6 +505,7 @@ fn split_headers(bytes: &[u8]) -> Result<(Headers, &[u8]), BundleError> {
                 // `decode(encode(b)).parts == b.parts`.
                 let continuation = text.trim();
                 if !continuation.is_empty() {
+                    let value = value.to_mut();
                     if !value.is_empty() {
                         value.push(' ');
                     }
@@ -483,21 +515,59 @@ fn split_headers(bytes: &[u8]) -> Result<(Headers, &[u8]), BundleError> {
             }
 
             if let Some((name, value)) = pending.take() {
-                headers.push(&name, value);
+                push_parsed(&mut headers, name, value, log_renames);
             }
-            let Some((name, value)) = text.split_once(':') else {
+            let Some((name, value)) = split_header_line(&text) else {
                 return Err(BundleError::MalformedHeaderLine(text.into_owned()));
             };
-            if name.trim().is_empty() {
+            if name.is_empty() {
                 return Err(BundleError::MalformedHeaderLine(text.into_owned()));
             }
-            pending = Some((name.trim().to_string(), value.trim().to_string()));
+            pending = Some((name, value));
         }
         if let Some((name, value)) = pending {
-            headers.push(&name, value);
+            push_parsed(&mut headers, name, value, log_renames);
         }
     }
     Ok((headers, rest))
+}
+
+/// Splits a header line at its first colon into a trimmed name and value, borrowing both from
+/// the line unless lossy UTF-8 decoding already had to copy it.
+fn split_header_line<'a>(text: &Cow<'a, str>) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
+    match text {
+        Cow::Borrowed(text) => {
+            let (name, value) = (*text).split_once(':')?;
+            Some((Cow::Borrowed(name.trim()), Cow::Borrowed(value.trim())))
+        }
+        Cow::Owned(text) => {
+            let (name, value) = text.split_once(':')?;
+            Some((
+                Cow::Owned(name.trim().to_string()),
+                Cow::Owned(value.trim().to_string()),
+            ))
+        }
+    }
+}
+
+/// Header names are case-insensitive, and stored lowercase. When `log_renames` is set, a name
+/// sent in any other case is logged, because the name that was sent is not the name that is
+/// stored. The log line does not identify the client. Headers that arrive as HTTP headers have
+/// already been lowercased by the HTTP stack, so only header blocks inside a message body can
+/// trigger it.
+fn push_parsed<'a>(
+    headers: &mut Headers<'a>,
+    name: Cow<'a, str>,
+    value: Cow<'a, str>,
+    log_renames: bool,
+) {
+    if log_renames && name.bytes().any(|b| b.is_ascii_uppercase()) {
+        tracing::warn!(
+            "header {name} was renamed to header {}",
+            name.to_ascii_lowercase()
+        );
+    }
+    headers.push(name, value);
 }
 
 /// Byte offsets of (end-of-headers, start-of-body) around the first blank line.
@@ -616,7 +686,7 @@ fn skip_transport_padding_and_eol(body: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-fn split_parts(body: &[u8], boundary: &str) -> Result<Vec<Part>, BundleError> {
+fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>, BundleError> {
     let dashed = format!("--{boundary}");
     let dashed = dashed.as_bytes();
 
@@ -636,11 +706,11 @@ fn split_parts(body: &[u8], boundary: &str) -> Result<Vec<Part>, BundleError> {
         let chunk = &body[cursor..next.content_end.max(cursor)];
 
         let (headers, part_body) =
-            split_headers(chunk).map_err(|e| BundleError::MalformedPart {
+            split_headers(chunk, true).map_err(|e| BundleError::MalformedPart {
                 part: parts.len(),
                 reason: e.to_string(),
             })?;
-        parts.push(Part::new(headers, part_body.to_vec()));
+        parts.push(Part::new(headers, part_body));
 
         match next.next_start {
             Some(start) => cursor = start,
@@ -711,20 +781,21 @@ pub fn percent_decode(value: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    fn part(topic: &str, body: &[u8]) -> Part {
+    fn part<'a>(topic: &'a str, body: &'a [u8]) -> Part<'a> {
         let mut headers = Headers::new();
         headers.push(ES_EVENT_KIND, "test.happened");
         headers.push(ES_ID, uuid::Uuid::now_v7().to_string());
         headers.push(ES_TOPIC, topic);
-        Part::new(headers, body.to_vec())
+        Part::new(headers, body)
     }
 
     #[test]
     fn round_trips_a_single_event_bundle() {
         let bundle = Bundle::single(part("t", b"hello"));
-        let decoded = decode(&encode(&bundle)).expect("decode");
+        let encoded = encode(&bundle);
+        let decoded = decode(&encoded).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
-        assert_eq!(decoded.parts[0].body, b"hello");
+        assert_eq!(*decoded.parts[0].body, *b"hello");
         assert_eq!(decoded.parts[0].headers.get(ES_TOPIC), Some("t"));
     }
 
@@ -734,15 +805,16 @@ mod tests {
             Headers::new(),
             vec![part("a", b"first"), part("b", b"second"), part("c", b"")],
         );
-        let decoded = decode(&encode(&bundle)).expect("decode");
+        let encoded = encode(&bundle);
+        let decoded = decode(&encoded).expect("decode");
         let topics: Vec<_> = decoded
             .parts
             .iter()
             .map(|p| p.headers.get(ES_TOPIC).unwrap().to_string())
             .collect();
         assert_eq!(topics, ["a", "b", "c"]);
-        assert_eq!(decoded.parts[0].body, b"first");
-        assert_eq!(decoded.parts[2].body, b"");
+        assert_eq!(*decoded.parts[0].body, *b"first");
+        assert_eq!(*decoded.parts[2].body, *b"");
     }
 
     #[test]
@@ -751,7 +823,8 @@ mod tests {
         outer.push(ES_ATOMIC, "false");
         outer.push(ES_INGESTED_AT, "2026-09-11T00:00:00Z");
         let bundle = Bundle::new(outer, vec![part("t", b"x")]);
-        let decoded = decode(&encode(&bundle)).expect("decode");
+        let encoded = encode(&bundle);
+        let decoded = decode(&encoded).expect("decode");
         assert_eq!(decoded.headers.get(ES_ATOMIC), Some("false"));
         assert_eq!(
             decoded.headers.get(ES_INGESTED_AT),
@@ -784,12 +857,14 @@ mod tests {
         ];
 
         for (i, original) in cases.iter().enumerate() {
-            let decoded = decode(&encode(original)).unwrap_or_else(|e| panic!("case {i}: {e}"));
+            let encoded = encode(original);
+            let decoded = decode(&encoded).unwrap_or_else(|e| panic!("case {i}: {e}"));
             let bodies: Vec<_> = decoded.parts.iter().map(|p| p.body.clone()).collect();
             let expected: Vec<_> = original.parts.iter().map(|p| p.body.clone()).collect();
             assert_eq!(bodies, expected, "case {i}: bodies changed");
 
-            let twice = decode(&encode(&decoded)).unwrap_or_else(|e| panic!("case {i}: {e}"));
+            let encoded = encode(&decoded);
+            let twice = decode(&encoded).unwrap_or_else(|e| panic!("case {i}: {e}"));
             assert_eq!(twice.parts, decoded.parts, "case {i}: not idempotent");
         }
     }
@@ -798,7 +873,8 @@ mod tests {
     fn binary_bodies_survive_verbatim() {
         let body: Vec<u8> = (0u8..=255).collect();
         let bundle = Bundle::single(part("t", &body));
-        let decoded = decode(&encode(&bundle)).expect("decode");
+        let encoded = encode(&bundle);
+        let decoded = decode(&encoded).expect("decode");
         assert_eq!(decoded.parts[0].body, body);
     }
 
@@ -807,7 +883,7 @@ mod tests {
         let raw = b"es-event-kind: test.happened\r\nes-topic: t\r\n\r\nraw payload";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
-        assert_eq!(decoded.parts[0].body, b"raw payload");
+        assert_eq!(*decoded.parts[0].body, *b"raw payload");
         assert_eq!(decoded.parts[0].headers.get(ES_TOPIC), Some("t"));
         // The event's own headers live on the part, not the outer message.
         assert_eq!(decoded.headers.get(ES_TOPIC), None);
@@ -830,7 +906,7 @@ mod tests {
     fn tolerates_bare_lf_line_endings() {
         let raw = b"es-topic: t\n\nbody here";
         let decoded = decode(raw).expect("decode");
-        assert_eq!(decoded.parts[0].body, b"body here");
+        assert_eq!(*decoded.parts[0].body, *b"body here");
     }
 
     /// Regression: `set` trimmed the name for storage but matched entries against the caller's
@@ -868,7 +944,10 @@ mod tests {
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts[0].headers.get("some"), None);
         assert_eq!(decoded.parts[0].headers.get(ES_TOPIC), Some("t"));
-        assert_eq!(decoded.parts[0].body, b"some: payload\r\n\r\nrest of body");
+        assert_eq!(
+            *decoded.parts[0].body,
+            *b"some: payload\r\n\r\nrest of body"
+        );
     }
 
     /// Regression: `--B--` closes the body only when padding and a line ending (or end of input)
@@ -881,8 +960,8 @@ mod tests {
 --B\r\nes-topic: b\r\n\r\nsecond\r\n--B--\r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 2, "second event must survive");
-        assert_eq!(decoded.parts[0].body, b"--B--not-really-the-end");
-        assert_eq!(decoded.parts[1].body, b"second");
+        assert_eq!(*decoded.parts[0].body, *b"--B--not-really-the-end");
+        assert_eq!(*decoded.parts[1].body, *b"second");
     }
 
     /// Regression: a line starting with the marker but not conforming is content, so scanning
@@ -894,7 +973,7 @@ mod tests {
 --B\r\nes-topic: t\r\n\r\n--Bogus content line\r\n--B--\r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
-        assert_eq!(decoded.parts[0].body, b"--Bogus content line");
+        assert_eq!(*decoded.parts[0].body, *b"--Bogus content line");
     }
 
     #[test]
@@ -902,7 +981,7 @@ mod tests {
         let raw = b"content-type: multipart/x-es-bundle; boundary=B\r\n\r\n\
 --B\r\nes-topic: t\r\n\r\nbody\r\n--B--";
         let decoded = decode(raw).expect("decode");
-        assert_eq!(decoded.parts[0].body, b"body");
+        assert_eq!(*decoded.parts[0].body, *b"body");
     }
 
     /// An unwrapped event's headers split by role: the submission's stay outer, the event's —
@@ -922,7 +1001,8 @@ mod tests {
         );
         assert_eq!(decoded.parts[0].headers.get(ES_TOPIC), Some("t"));
 
-        let again = decode(&encode(&decoded)).expect("re-decode");
+        let encoded = encode(&decoded);
+        let again = decode(&encoded).expect("re-decode");
         assert_eq!(again.parts, decoded.parts);
         assert_eq!(again.headers.get(ES_ATOMIC), Some("false"));
     }
@@ -935,7 +1015,7 @@ mod tests {
             decoded.parts[0].headers.get(ES_LINKS),
             Some(r#"{"a": "b"}"#)
         );
-        assert_eq!(decoded.parts[0].body, b"body");
+        assert_eq!(*decoded.parts[0].body, *b"body");
     }
 
     /// A folded continuation containing a colon must not become a header of its own — the case
@@ -976,7 +1056,7 @@ mod tests {
 --B\r\nes-topic: t\r\n\r\nsee --B for details\r\n--B--\r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
-        assert_eq!(decoded.parts[0].body, b"see --B for details");
+        assert_eq!(*decoded.parts[0].body, *b"see --B for details");
     }
 
     #[test]
@@ -987,7 +1067,7 @@ this preamble is not a part\r\n\
 and this epilogue is ignored\r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
-        assert_eq!(decoded.parts[0].body, b"real body");
+        assert_eq!(*decoded.parts[0].body, *b"real body");
     }
 
     #[test]
@@ -996,7 +1076,7 @@ and this epilogue is ignored\r\n";
 --B  \t\r\nes-topic: t\r\n\r\nbody\r\n--B--  \r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
-        assert_eq!(decoded.parts[0].body, b"body");
+        assert_eq!(*decoded.parts[0].body, *b"body");
     }
 
     /// `multer` fails this case with an opaque error; ours must not.
@@ -1007,7 +1087,7 @@ and this epilogue is ignored\r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
         assert!(decoded.parts[0].headers.is_empty());
-        assert_eq!(decoded.parts[0].body, b"just a body");
+        assert_eq!(*decoded.parts[0].body, *b"just a body");
     }
 
     #[test]
@@ -1016,7 +1096,7 @@ and this epilogue is ignored\r\n";
 --B\r\nes-topic: t\r\n\r\n\r\n--B--\r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
-        assert_eq!(decoded.parts[0].body, b"");
+        assert_eq!(*decoded.parts[0].body, *b"");
     }
 
     #[test]
@@ -1033,7 +1113,7 @@ and this epilogue is ignored\r\n";
         let decoded = decode(b"a: b\n\r\nc: d\n\nbody").expect("decode");
         assert_eq!(decoded.parts[0].headers.get("a"), Some("b"));
         assert_eq!(decoded.parts[0].headers.get("c"), None);
-        assert_eq!(decoded.parts[0].body, b"c: d\n\nbody");
+        assert_eq!(*decoded.parts[0].body, *b"c: d\n\nbody");
     }
 
     /// Regression: a whitespace-only continuation line left trailing space on the value, which
@@ -1044,7 +1124,8 @@ and this epilogue is ignored\r\n";
         let raw = b"es-topic: t\r\nes-links: {\"a\":\"b\"}\r\n   \r\n\r\nbody";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts[0].headers.get(ES_LINKS), Some(r#"{"a":"b"}"#));
-        let again = decode(&encode(&decoded)).expect("re-decode");
+        let encoded = encode(&decoded);
+        let again = decode(&encoded).expect("re-decode");
         assert_eq!(again.parts, decoded.parts);
     }
 
@@ -1054,7 +1135,7 @@ and this epilogue is ignored\r\n";
         let decoded = decode(raw).expect("decode");
         assert_eq!(decoded.parts.len(), 1);
         assert!(decoded.parts[0].headers.is_empty());
-        assert_eq!(decoded.parts[0].body, b"");
+        assert_eq!(*decoded.parts[0].body, *b"");
     }
 
     /// Falling through to the unwrapped branch would swallow a whole multipart document as one
@@ -1075,7 +1156,7 @@ and this epilogue is ignored\r\n";
         let decoded = decode(&message).expect("decode");
         assert_eq!(decoded.headers.get(ES_ATOMIC), Some("false"));
         assert_eq!(decoded.parts[0].headers.get(ES_TOPIC), Some("t"));
-        assert_eq!(decoded.parts[0].body, b"payload");
+        assert_eq!(*decoded.parts[0].body, *b"payload");
     }
 
     /// The shape a conventional multipart client sends: boundary on the transport header, only
@@ -1086,10 +1167,11 @@ and this epilogue is ignored\r\n";
         headers.push(CONTENT_TYPE, "multipart/x-es-bundle; boundary=B");
         let body =
             b"--B\r\nes-topic: a\r\n\r\nfirst\r\n--B\r\nes-topic: b\r\n\r\nsecond\r\n--B--\r\n";
-        let decoded = decode(&compose_message(&headers, body)).expect("decode");
+        let message = compose_message(&headers, body);
+        let decoded = decode(&message).expect("decode");
         assert_eq!(decoded.parts.len(), 2);
-        assert_eq!(decoded.parts[0].body, b"first");
-        assert_eq!(decoded.parts[1].body, b"second");
+        assert_eq!(*decoded.parts[0].body, *b"first");
+        assert_eq!(*decoded.parts[1].body, *b"second");
     }
 
     #[test]
@@ -1109,7 +1191,8 @@ and this epilogue is ignored\r\n";
         assert_eq!(headers.get(ES_TOPIC), Some("spaced value"));
 
         let bundle = Bundle::single(Part::new(headers, b"body".to_vec()));
-        let decoded = decode(&encode(&bundle)).expect("decode");
+        let encoded = encode(&bundle);
+        let decoded = decode(&encoded).expect("decode");
         assert_eq!(decoded.parts, bundle.parts);
     }
 
@@ -1119,7 +1202,8 @@ and this epilogue is ignored\r\n";
         headers.push(ES_TOPIC, "t");
         headers.push(ES_LINKS, "{\"a\":\t\"b\"}");
         let bundle = Bundle::single(Part::new(headers, b"x".to_vec()));
-        let decoded = decode(&encode(&bundle)).expect("decode");
+        let encoded = encode(&bundle);
+        let decoded = decode(&encoded).expect("decode");
         assert_eq!(decoded.parts, bundle.parts);
     }
 
@@ -1199,5 +1283,151 @@ and this epilogue is ignored\r\n";
             percent_decode("%FF").is_err(),
             "lone 0xFF is not valid UTF-8"
         );
+    }
+
+    fn lies_within(input: &[u8], slice: &[u8]) -> bool {
+        input.as_ptr_range().contains(&slice.as_ptr())
+            && slice.as_ptr_range().end <= input.as_ptr_range().end
+    }
+
+    fn assert_borrows_from(input: &[u8], headers: &Headers<'_>) {
+        for (name, value) in &headers.0 {
+            assert!(
+                matches!(name, Cow::Borrowed(_)) && lies_within(input, name.as_bytes()),
+                "header name {name:?} should borrow from the input"
+            );
+            assert!(
+                matches!(value, Cow::Borrowed(_)) && lies_within(input, value.as_bytes()),
+                "value of {name:?} should borrow from the input"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrapped_decode_borrows_bodies_and_headers_from_the_input() {
+        let raw = b"content-type: multipart/x-es-bundle; boundary=B\r\nes-atomic: false\r\n\r\n\
+--B\r\nes-topic: a\r\ncontent-type: text/plain\r\n\r\nfirst\r\n\
+--B\r\nes-topic: b\r\n\r\nsecond\r\n--B--\r\n";
+        let decoded = decode(raw).expect("decode");
+
+        assert_borrows_from(raw, &decoded.headers);
+        assert_eq!(decoded.parts.len(), 2);
+        for part in &decoded.parts {
+            assert!(matches!(part.body, Cow::Borrowed(_)));
+            assert!(lies_within(raw, &part.body));
+            assert_borrows_from(raw, &part.headers);
+        }
+    }
+
+    #[test]
+    fn an_unwrapped_decode_borrows_its_body_and_headers_from_the_input() {
+        let raw = b"es-atomic: false\r\nes-topic: t\r\ncontent-type: application/json\r\n\r\n{}";
+        let decoded = decode(raw).expect("decode");
+
+        assert_borrows_from(raw, &decoded.headers);
+        let part = &decoded.parts[0];
+        assert!(matches!(part.body, Cow::Borrowed(_)));
+        assert!(lies_within(raw, &part.body));
+        assert_borrows_from(raw, &part.headers);
+    }
+
+    #[test]
+    fn a_header_line_with_invalid_utf8_is_owned_and_its_neighbours_still_borrow() {
+        let raw = b"es-topic: t\xFF \r\nes-id: x\r\n\r\nbody";
+        let decoded = decode(raw).expect("decode");
+
+        let headers = &decoded.parts[0].headers;
+        assert_eq!(headers.get(ES_TOPIC), Some("t\u{FFFD}"));
+        for (name, value) in &headers.0 {
+            if name == ES_TOPIC {
+                assert!(matches!(name, Cow::Owned(_)) && matches!(value, Cow::Owned(_)));
+            } else {
+                assert!(matches!(name, Cow::Borrowed(_)) && lies_within(raw, name.as_bytes()));
+                assert!(matches!(value, Cow::Borrowed(_)) && lies_within(raw, value.as_bytes()));
+            }
+        }
+
+        let encoded = encode(&decoded);
+        let again = decode(&encoded).expect("re-decode");
+        assert_eq!(again.parts, decoded.parts);
+    }
+
+    /// The `events.headers` column holds this serialization, so it must not change shape.
+    #[test]
+    fn headers_serialize_as_a_list_of_name_value_pairs() {
+        let decoded = decode(b"es-topic: t\r\nContent-Type: text/plain\r\n\r\nx").expect("decode");
+        assert_eq!(
+            serde_json::to_string(&decoded.parts[0].headers).expect("serialize"),
+            r#"[["es-topic","t"],["content-type","text/plain"]]"#
+        );
+    }
+
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `f` with a subscriber that records what it logs, and returns both.
+    fn logged_during<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Captured(writer.clone()))
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, f);
+        let logged = String::from_utf8(buffer.lock().unwrap().clone()).expect("utf-8 log");
+        (result, logged)
+    }
+
+    #[test]
+    fn a_non_lowercase_header_name_is_lowercased_and_logged() {
+        let raw = b"ES-Topic: t\r\n\r\nbody";
+
+        let (decoded, logged) = logged_during(|| decode(raw).expect("decode"));
+
+        let (name, value) = &decoded.parts[0].headers.0[0];
+        assert_eq!(name, "es-topic");
+        assert!(matches!(name, Cow::Owned(_)));
+        assert!(matches!(value, Cow::Borrowed(_)) && lies_within(raw, value.as_bytes()));
+        assert!(logged.contains("WARN"), "{logged}");
+        assert!(
+            logged.contains("header ES-Topic was renamed to header es-topic"),
+            "{logged}"
+        );
+    }
+
+    /// `submit` counts parts before it decodes; only the decode may log the rename.
+    #[test]
+    fn counting_parts_does_not_log_a_rename() {
+        let raw = b"Content-Type: multipart/x-es-bundle; boundary=B\r\n\r\n\
+--B\r\nes-topic: a\r\n\r\nfirst\r\n--B--\r\n";
+        let (count, logged) = logged_during(|| count_parts(raw).expect("count"));
+        assert_eq!(count, 1);
+        assert!(!logged.contains("renamed"), "{logged}");
+    }
+
+    /// The leader decodes what the client sent and replicates its own re-encoding, so the rename
+    /// is logged once, on the leader, and not again by every member applying the entry.
+    #[test]
+    fn the_re_encoded_message_decodes_without_a_rename_warning() {
+        let raw = b"ES-Topic: t\r\nES-Event-Kind: k\r\n\r\nbody";
+        let (mut bundle, logged) = logged_during(|| decode(raw).expect("decode"));
+        assert!(logged.contains("renamed"), "{logged}");
+
+        bundle.headers.set(ES_INGESTED_AT, "1757548800000");
+        let replicated = encode(&bundle);
+        let (again, logged) = logged_during(|| decode(&replicated).expect("re-decode"));
+
+        assert_eq!(again.parts, bundle.parts);
+        assert!(!logged.contains("renamed"), "{logged}");
     }
 }

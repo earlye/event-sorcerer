@@ -247,7 +247,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         conn.execute("BEGIN").map_err(to_io)?;
 
         let result: Result<(), StorageError<NodeId>> = (|| {
-            event_store::replace_all(&conn, &events).map_err(to_io)?;
+            event_store::replace_all(&conn, events).map_err(to_io)?;
 
             if let Some(log_id) = &meta.last_log_id {
                 write_sm_meta(&conn, META_LAST_APPLIED_LOG, log_id)?;
@@ -362,7 +362,7 @@ mod tests {
         bundle::encode(&bundle)
     }
 
-    fn event(n: u8, body: &str) -> Part {
+    fn event(n: u8, body: &str) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());

@@ -82,9 +82,10 @@ pub fn apply_bundle(
     let savepoint = format!("entry_{log_index}");
     conn.execute(format!("SAVEPOINT {savepoint}"))?;
 
+    let atomic = bundle.is_atomic();
     let mut outcomes = Vec::with_capacity(bundle.parts.len());
     let mut first_rejection = None;
-    for (index, part) in bundle.parts.iter().enumerate() {
+    for (index, part) in bundle.parts.into_iter().enumerate() {
         let outcome = apply_part(conn, log_index, index, part, ingested_at, governing_ttl)?;
         if let Outcome::Rejected(reason) = &outcome {
             first_rejection.get_or_insert((index, reason.clone()));
@@ -100,7 +101,7 @@ pub fn apply_bundle(
     // 99 inserts and one no-op is one transaction — which is why `Duplicate`
     // does not reach here.
     match first_rejection {
-        Some((index, reason)) if bundle.is_atomic() => {
+        Some((index, reason)) if atomic => {
             conn.execute(format!("ROLLBACK TO {savepoint}"))?;
             conn.execute(format!("RELEASE {savepoint}"))?;
             Ok(rolled_back(outcomes, index, &reason))
@@ -117,7 +118,7 @@ fn apply_part(
     conn: &Arc<Connection>,
     log_index: u64,
     index: usize,
-    part: &Part,
+    part: Part<'_>,
     ingested_at: i64,
     governing_ttl: Option<i64>,
 ) -> Result<Outcome, LimboError> {
@@ -132,7 +133,7 @@ fn apply_part(
     if kind == ttl::EVENTS_TTL_CHUNK {
         return run_chunk(
             conn,
-            part,
+            &part,
             event_store::EVENTS_TABLE.to_string(),
             ingested_at,
         );
@@ -149,30 +150,31 @@ fn apply_part(
             )));
         };
         let table = ttl::projection_table(projection_type);
-        return run_chunk(conn, part, table, ingested_at);
+        return run_chunk(conn, &part, table, ingested_at);
     }
 
-    store_event(
-        conn,
-        log_index,
-        index,
-        part,
-        kind,
-        ingested_at,
-        governing_ttl,
-    )
+    store_event(conn, log_index, index, part, ingested_at, governing_ttl)
 }
 
 /// Land one part in the event store.
+///
+/// A part decoded from the log entry borrows its body from that entry, so `into_owned` copies
+/// the body here, once, into the `Vec` that turso's `Value::Blob` requires. This is the only
+/// copy of the body in our code on the apply path; turso copies the bound blob again internally
+/// (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
 fn store_event(
     conn: &Arc<Connection>,
     log_index: u64,
     index: usize,
-    part: &Part,
-    kind: &str,
+    part: Part<'_>,
     ingested_at: i64,
     governing_ttl: Option<i64>,
 ) -> Result<Outcome, LimboError> {
+    let event_kind = part
+        .headers
+        .get(bundle::ES_EVENT_KIND)
+        .unwrap_or_default()
+        .to_string();
     let id = part
         .headers
         .get(bundle::ES_ID)
@@ -227,14 +229,14 @@ fn store_event(
     };
     event_store::insert(
         conn,
-        &StoredEvent {
+        StoredEvent {
             id,
             log_index,
             part: index as u32,
             topic,
-            event_kind: kind.to_string(),
+            event_kind,
             headers,
-            body: part.body.clone(),
+            body: part.body.into_owned(),
             ingested_at,
             delete_after,
         },
@@ -351,11 +353,11 @@ mod tests {
         (dir, conn)
     }
 
-    fn event(id: &str, topic: &str, body: &str) -> Part {
+    fn event(id: &str, topic: &str, body: &str) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
-        headers.push(bundle::ES_ID, id);
-        headers.push(bundle::ES_TOPIC, topic);
+        headers.push(bundle::ES_ID, id.to_string());
+        headers.push(bundle::ES_TOPIC, topic.to_string());
         Part::new(headers, body.as_bytes().to_vec())
     }
 
@@ -405,7 +407,7 @@ mod tests {
 
     /// A part-scoped Gate 2 rejection that needs no plugin: a projection chunk naming a
     /// projection type whose table does not exist.
-    fn rejectable_part() -> Part {
+    fn rejectable_part() -> Part<'static> {
         let mut part = crate::ttl::chunk_bundle(
             crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::projection("nonexistent", 10),
