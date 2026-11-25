@@ -14,12 +14,17 @@
 //!   plan rather than of the data.
 //!
 //! **Settled as of turso `ff6103c3`: `DELETE ... ORDER BY ... LIMIT` is refused
-//! by the parser, with an error that names ORDER BY, and deletes nothing.** The
-//! error is
+//! by the parser, with an error that names ORDER BY, and deletes nothing.**
+//! Measured with a probe at `ff6103c3`, the error is
 //! `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY clause is not supported in DELETE"))`,
 //! raised by `reject_delete_order_by_or_limit` in `parse_delete_without_cte`
-//! (`sqlite/parser/src/parser.rs`). `LIMIT` alone on a `DELETE` is refused the same
-//! way. Turso does not support the clause, and this design does not ask it to.
+//! (`sqlite/parser/src/parser.rs`). `claim_4b` asserts only that the statement
+//! fails, that the message names ORDER BY, and that no rows are removed; it does
+//! not pin the variant or the full text. The same function also refuses `LIMIT`
+//! alone on a `DELETE`, with a different message that names LIMIT instead
+//! (`near "LIMIT": syntax error: LIMIT clause is not supported in DELETE`). That
+//! was measured with a probe at `ff6103c3` and is not asserted by any test here.
+//! Turso does not support the clause, and this design does not ask it to.
 //!
 //! How it got here:
 //!
@@ -47,8 +52,9 @@
 //!
 //! Each clause in `ORDER BY delete_after, id` is only observable on a table shape
 //! whose plan would otherwise disagree with it, and no single shape observes both.
-//! Measured at `4b59a37f` and again at `ff6103c3` on this fixture, with identical
-//! results — **rows removed**, as `removed_ids`
+//! Measured at `4b59a37f`, and re-measured with temporary probes at `ff6103c3` on
+//! this fixture, with identical results. Only some cells are also pinned by the
+//! controls and the 4c tests. **Rows removed**, as `removed_ids`
 //! reports them (id-ascending, since it derives from `surviving_ids`), where
 //! `none` omits the `ORDER BY` entirely and `da` omits only the tiebreak:
 //!
@@ -425,9 +431,7 @@ fn claim_4b_direct_form_is_refused_rather_than_silently_unordered() {
     // (`reject_delete_order_by_or_limit` in `sqlite/parser/src/parser.rs`), before
     // `translate_delete` would resolve the table. Measured at `ff6103c3`, both of
     // these return `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY
-    // clause is not supported in DELETE"))`. At `4b59a37f` the refusal came from a
-    // guard at the top of `translate` instead, and both returned
-    // `ParseError("ORDER BY clause is not supported in DELETE")`:
+    // clause is not supported in DELETE"))`:
     //
     //     DELETE FROM events WHERE expires_at   < 500 ORDER BY ... LIMIT 3
     //     DELETE FROM eventz WHERE delete_after < 500 ORDER BY ... LIMIT 3

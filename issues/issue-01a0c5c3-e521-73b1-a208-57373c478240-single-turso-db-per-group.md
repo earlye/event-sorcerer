@@ -459,8 +459,8 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   check is unsound (see Open path). Tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b729-7cc3-97e6-e8b99cb808f0-turso-discard-orphan-wal.md`.
   nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
-  it has no `turso/` directory yet, so setting that up is a
-  prerequisite. Landing either fork option means bumping
+  it had no `turso/` directory when this was written, so setting that
+  up was a prerequisite. Landing either fork option means bumping
   event-sorcerer's turso pin. The orphan-WAL option has landed, and the
   pin moved to `ff6103c3` on 2026-11-25 (see the Grill Log entry for
   that date). The Acceptance 8 conformance claim is still to be written.
@@ -730,8 +730,7 @@ paths are under its `core/`.
 
 ### 2026-11-25
 
-- The turso pin moved from `4b59a37` to `ff6103c3` on branch
-  `earlye/1f66d8740ac4/update-turso-to-latest-fork`
+- The turso pin in this repo moved from `4b59a37` to `ff6103c3`
   (`issues/issue-01a2132e-bee6-77bc-8f28-1f66d8740ac4-update-turso-to-latest-fork.md`).
   The orphan-WAL policy is present at `ff6103c3` and was not present
   at `4b59a37`: `DatabaseOpts::with_orphan_wal_policy(OrphanWalPolicy)`,
@@ -740,7 +739,7 @@ paths are under its `core/`.
   (`core/database.rs`). So the pin-bump prerequisite under "Blocked by"
   is met by that bump; the Acceptance 8 conformance claim is still to
   be written.
-- The `{name}-log` MVCC log rename has **not** landed at `ff6103c3`:
+- The `{name}-log` MVCC log rename has not landed at `ff6103c3`:
   `core/storage/journal_mode.rs:61,90` still use
   `db_path.with_extension("db-log")`. It needs another fork change and
   another pin bump.
