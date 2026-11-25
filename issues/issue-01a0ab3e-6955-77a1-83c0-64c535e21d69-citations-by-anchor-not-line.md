@@ -110,3 +110,15 @@ guarantees them too.
   conflicts, and its merge would re-break the converted citations. It is
   expected to land within minutes, so do the whole conversion in one pass
   after it merges.
+- Q: How should citations in `issues/resolved/*` be handled, given that
+  those files are a historical record? — A: Code citations keep their line
+  numbers and get pinned to the sha that was current when the issue was
+  resolved (`:N-M@<sha>`, found with `git log` on the citing file). If the
+  line was already wrong at that sha, correct the line number too. Markdown
+  citations become anchors, as in open files. Each resolved file that
+  changes gets a short note at the bottom saying that its citations were
+  converted to the anchor/sha convention afterwards, and linking to this
+  issue. Rejected: leaving resolved files frozen, because that leaves the
+  known-wrong `resolved-019f76f4:58` in place. Also rejected: converting
+  them to symbol citations that follow the current code, because that
+  rewrites what the author actually read.
