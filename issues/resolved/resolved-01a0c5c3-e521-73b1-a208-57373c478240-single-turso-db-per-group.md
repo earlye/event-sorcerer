@@ -80,14 +80,30 @@ increment two); the state machine file holds only `sm_meta` and
 `events`.
 
 **Decision — rename the RAFT tables, keep two meta tables, one writer
-each** (grill Q7, Q8):
+each** (grill Q7, Q8; `es_` prefix 2026-10-02). Line citations in this
+section are to `origin/main` before the change:
 
 | today | merged | writer | keys |
 | --- | --- | --- | --- |
-| `log` | `raft_log` | log store | — |
-| `meta` | `raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:42-43`) |
-| `sm_meta` | `raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs:44-46`) |
-| `events` | `events` (unchanged) | state machine | — |
+| `log` | `es_raft_log` | log store | — |
+| `meta` | `es_raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:42-43`) |
+| `sm_meta` | `es_raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs:44-46`) |
+| `events` | `es_events` | state machine | — |
+| `link_edges` (added on main by #24) | `es_link_edges` | state machine | — |
+
+The indexes follow: `es_events_topic_log_index`,
+`es_events_delete_after_id` and `es_link_edges_source_id`.
+
+The core set is therefore `es_raft_log`, `es_raft_log_meta`,
+`es_raft_state_machine_meta`, `es_events` and `es_link_edges`.
+`es_link_edges` references `es_events` with `ON DELETE CASCADE`, so the
+open path turns on `PRAGMA foreign_keys` for its connection on every
+open. The pragma is per connection, and the init SQL runs only when the
+db is created, so the pragma cannot live in the init SQL.
+
+The `es_` prefix marks event-sorcerer's **core tables**, the ones the
+SDK itself creates and the freshness rule polices (see Open path).
+Tables without it, such as projection tables, are not core.
 
 Keys are disjoint so a merge of the meta tables was safe, but
 one-writer-per-table keeps ownership structural once consumers get
@@ -151,8 +167,9 @@ multipart/MIME bundles are large.
   `tx.execute(impl Statement)`, a trait orthogonal to how SQL is
   produced. This issue ships one implementor: a checked raw-SQL
   **newtype**, fallibly constructed, that rejects SQL whose leading
-  keyword is `BEGIN`, `COMMIT`, `ROLLBACK`, `END` or `SAVEPOINT` —
-  robust to leading whitespace, case and leading comments. Validation
+  keyword is `BEGIN`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT` or
+  `RELEASE` (releasing the outermost savepoint commits) — robust to
+  leading whitespace, case, leading comments and empty statements. Validation
   lives in the constructor, so an invalid statement is unrepresentable
   at the call.
 - **Savepoints** go through `tx.savepoint()`, a nested guard with the
@@ -160,13 +177,29 @@ multipart/MIME bundles are large.
   `SAVEPOINT`/`ROLLBACK TO`/`RELEASE` move onto it.
 - **Failure modes**, each of which **logs** the error (including the
   destructor, which cannot return it):
-  1. `COMMIT` fails → `ROLLBACK`, unlock, return `Err`.
+  1. `COMMIT` fails → `ROLLBACK`, unlock, return `Err`. Not a failure:
+     turso's `CheckpointFailed`, which it raises only once the commit is
+     durable in the WAL (`core/vdbe/mod.rs:1739-1752` @ `4769a4b`). That
+     returns `Ok` and logs the checkpoint error; if it leaves the
+     transaction open, nobody owns it, so it poisons as in (4). Pinned
+     by `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs`,
+     which is green at `ff6103c3` (grill 2026-11-25). At `4769a4b` it
+     was red: turso panicked before returning `CheckpointFailed` (grill
+     2026-10-05). With unix `PlatformIO`, turso logs and discards the
+     checkpoint error and `COMMIT` returns `Ok`.
   2. Drop without commit (`?`, early return, panic) → log, `ROLLBACK`,
-     unlock.
+     unlock. If the transaction has already ended, log an error and
+     issue nothing.
   3. Cancelled future → same path as (2).
   4. `ROLLBACK` fails → log, mark the handle **poisoned**; every later
      `begin()` errors, so the group's storage is dead until reopened.
      tokio mutexes don't poison, so poisoning is ours.
+  5. An explicit savepoint rollback finds that its enclosing transaction
+     has already ended → log, mark the handle **poisoned**, return
+     `Err`. Later statements would otherwise run in autocommit, outside
+     the guard. A dropped savepoint in the same state logs an error and
+     issues nothing, since there is nothing left to roll back. A failed
+     `RELEASE` in the same state does the same.
 
   **Drop rolls back synchronously, inline** (grill 2026-09-28). Verified
   against the pinned fork (`earlye-forks/turso` @ `4b59a37`, paths under
@@ -177,9 +210,15 @@ multipart/MIME bundles are large.
   subjournal is always `MemoryIO` (`storage/pager.rs:1856-1871`). tokio
   cancels only at `.await` and `execute` has none, so no statement is
   in flight when a guard drops. So `Drop` issues `ROLLBACK` /
-  `ROLLBACK TO` + `RELEASE` directly, logs any error, and never panics
+  `ROLLBACK TO` + `RELEASE` directly when the transaction is still
+  open, logs any error, and never panics
   (it may run while unwinding). Poisoning is only for a `ROLLBACK` that
-  actually fails (4); there is no poison-on-uncommitted-drop fallback.
+  actually fails (4), the checkpoint case in (1) that leaves a
+  transaction open (that turso contract is pinned by
+  `claim_checkpoint_failed_is_durable.rs`), or a savepoint rollback
+  that finds no enclosing transaction (5); in each case, the
+  connection's transaction state can no longer be trusted. There is no
+  poison-on-uncommitted-drop fallback.
   Unverified: `ROLLBACK` with no active transaction probably errors —
   the guard must not issue one it doesn't own.
 
@@ -248,13 +287,24 @@ Q12):
   **schema presence**, checked inside the init transaction, not file
   existence — turso creates the file on open, so a crash between
   creation and init, or a stray empty file, leaves a file that exists
-  but is fresh:
-  - no event-sorcerer tables in `sqlite_schema` → create them, `Created`;
-  - exactly our tables → `Opened`;
-  - anything else — foreign tables, or a partial set of ours → **error**.
-    Init is one transaction, so a partial set is never ours; writing our
-    tables into a stranger's db is the wrong-path mistake
+  but is fresh (rule revised 2026-10-02):
+  - no user tables at all in `sqlite_schema` (ignoring `sqlite_*`) →
+    create the core tables, `Created`;
+  - every core table present, and no other table starting `es_` →
+    `Opened`. Tables without the prefix are allowed;
+  - anything else → **error**: a partial core set, an `es_*` table
+    outside the core list, or tables with no core set at all (a foreign
+    db). Init is one transaction, so a partial set is never ours;
+    writing our tables into a stranger's db is the wrong-path mistake
     `retire-instance-flag`'s guard exists for.
+
+  This replaces "exactly our tables". Projection tables that `apply()`
+  creates live beside the core tables, so an exact-set rule would lock
+  a member out of its own db the first time a projection was made. The
+  `es_` prefix still catches unknown core-like tables, such as a newer
+  or foreign core schema. The rule lives in one function in
+  `turso_db.rs`, documented as the place to relax or extend when the
+  core schema first migrates.
 
   This issue only reports the signal; the identity row and what to do
   with the signal belong to `retire-instance-flag`.
@@ -262,7 +312,11 @@ Q12):
 - **The SDK makes no directories.** The per-store
   `std::fs::create_dir_all(storage_root)` calls (`log.rs:52`,
   `state_machine.rs:70`) are **deleted**; a parent that must exist is
-  the IO's or the host's concern.
+  the IO's or the host's concern. This holds with no exceptions: there
+  is no path-based constructor either (2026-10-02). The hosts
+  (`api/src/main.rs`, `api/tests/cluster.rs`, through
+  `api::platform_storage`) create the directory, build `PlatformIO` and
+  name the file.
 - **Orphan `-wal`: turso replays it** (grill 2026-09-28; turso paths
   here and in the next bullet are under `core/` of `earlye-forks/turso`
   @ `4b59a37`). Only
@@ -324,6 +378,19 @@ Q12):
   modifies files), and `InvalidHeader` for event-sorcerer (it would
   reinitialise a damaged member). Revisit `empty` only for a compelling
   reason.
+
+  **Upstream now covers absent and 0-byte dbs (2026-11-25).** The
+  reasoning above was written against turso without upstream commit
+  3b59d4cc (tursodatabase#7995). That commit is in the pinned
+  `ff6103c3`. It fsyncs page 1 to the db file before any WAL commit can
+  be fsynced, so a crash can no longer leave a WAL beside a 0-byte db.
+  It also discards a WAL with frames beside an absent or 0-byte db on
+  every read-write open, whatever the `OrphanWalPolicy`, which matches
+  SQLite's `pagerOpenWalIfPresent()`. A read-only open in that state
+  uses a WAL that does nothing. So the hazard described above no longer
+  needs the fork policy to be closed for absent or 0-byte dbs. Our open
+  path still sets `Discard { empty: ZeroBytes, read_only: Ignore }` as a
+  second layer of defence, in case upstream changes this behaviour.
 - **Sidecar reach.** The WAL is opened through `io.open_file` on the
   supplied IO (`storage/wal.rs:5639`), and so is the MVCC log
   (`storage/journal_mode.rs:95`). But MVCC still reaches `std::fs`: the
@@ -348,17 +415,22 @@ Q12):
 ## Acceptance
 
 1. `open`: nonexistent name → `Created`; reopen → `Opened`; empty file →
-   `Created`; foreign tables, or a partial set of ours → error.
+   `Created`; foreign tables only → error; partial core set → error;
+   core plus an unknown `es_foo` → error; core plus a non-prefixed
+   `widget_projections` → `Opened`.
 2. Uncommitted drop, and panic inside a transaction: the row is absent
    and the next `begin()` succeeds.
 3. Cancellation: `JoinHandle::abort` on a task holding an open guard
    leaves no partial rows and no stuck mutex. Non-negotiable — it is
    what justifies the guard.
 4. The checked raw-SQL newtype's constructor rejects
-   `BEGIN`/`COMMIT`/`ROLLBACK`/`END`/`SAVEPOINT` through leading
-   whitespace, mixed case and leading comments. A nested `savepoint()`
+   `BEGIN`/`COMMIT`/`ROLLBACK`/`END`/`SAVEPOINT`/`RELEASE` through
+   leading whitespace, mixed case, leading comments and empty statements. A nested `savepoint()`
    rolls back independently of its enclosing transaction.
-5. `api/tests/cluster.rs` passes unchanged.
+5. `api/tests/cluster.rs` passes, with only its node construction
+   changed to build a `Storage`: the SDK makes no directories and has
+   no path-based constructor, so the test cannot hand it a directory.
+   No assertion or behaviour changes.
 6. Commit failure and poisoning: against real turso only if turso
    offers a cheap fault-injection seam (check; don't build one).
    Otherwise poisoning is unit-tested against a fake behind the
@@ -377,10 +449,31 @@ Q12):
    `{name}-wal` beside a 0-byte or absent db is discarded on a
    read-write open. After `BEGIN; CREATE TABLE …; ROLLBACK;` and a
    reopen, the old tables stay absent. With `Replay` (the default), the
-   same sequence brings back the old db, which documents the hazard.
-   The full settings matrix is tested inside the fork, not here. A
-   scratch repro of the resurrection exists from the 2026-09-28
-   research; port it into the claim.
+   same sequence also leaves the old tables absent, because upstream
+   turso commit 3b59d4cc (tursodatabase#7995), which `ff6103c3`
+   contains, discards a WAL with frames beside an absent or 0-byte db on
+   every read-write open. The `replay_discards_*` tests pin that
+   upstream behaviour so that a regression is caught at the next pin
+   bump. As a result, at `ff6103c3` the `discard_*` tests no longer
+   distinguish `Discard` from `Replay` for absent or 0-byte dbs; they
+   are kept because our open path keeps `Discard` as a second layer of
+   defence. The full settings matrix is tested inside the fork, not
+   here. The claim was ported from the scratch repro of the resurrection
+   from the 2026-09-28 research.
+9. New turso-conformance claim for `CheckpointFailed`
+   (`claim_checkpoint_failed_is_durable.rs`). A `PlatformIO` wrapper
+   fails writes to the main db file only, so the `COMMIT` that crosses
+   turso's 1000-frame auto-checkpoint threshold fails its checkpoint
+   and not its WAL commit. With the error reported through the
+   completion, `COMMIT` returns `CheckpointFailed`, the connection is
+   back in autocommit, and the row is there after a real reopen, with
+   the last `Database` dropped so turso's registry cannot hand it back.
+   With the error returned directly, as unix `PlatformIO` does, `COMMIT`
+   returns `Ok` and the row is durable. Control: the same fault on
+   `{name}-wal` is not `CheckpointFailed`, and the row is absent after a
+   reopen. The first test is red at `4769a4b` (grill 2026-10-05) and
+   green at `ff6103c3` (grill 2026-11-25); the
+   other two are green.
 
 ## Out of scope / follow-ups
 
@@ -394,9 +487,10 @@ Q12):
 - **`BEGIN CONCURRENT` writers** — turso-conformance passes 24/24
   including savepoints under `BEGIN CONCURRENT`
   (`claim_savepoint_rollback_to.rs` 3a/3e); the missing claim is a
-  concurrent writer alongside `replace_all`'s full `DELETE FROM events`
-  + reinsert. Prerequisite: the turso-fork option that names the MVCC
-  log `{name}-log` and checks its existence through the supplied IO
+  concurrent writer alongside `replace_all`'s full
+  `DELETE FROM es_events` + reinsert. Prerequisite: the turso-fork
+  option that names the MVCC log `{name}-log` and checks its existence
+  through the supplied IO
   (see Open path, sidecar reach), tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b72a-7142-be6a-e873dd930ace-turso-mvcc-log-through-io.md`.
 - **`fs` for file-backed bundle storage** (grill Q12 follow-up). If
@@ -425,7 +519,8 @@ Q12):
   nested inside `apply`'s transaction.
 - `event-sorcerer-sdk/src/node.rs:61,76-77` — both stores opened from
   the same `storage_root`.
-- `api/tests/cluster.rs` — must pass unchanged.
+- `api/tests/cluster.rs` — must pass with only its construction changed
+  (Acceptance 5).
 - `turso-conformance/src/lib.rs:15-25`,
   `turso-conformance/tests/claim_savepoint_rollback_to.rs`,
   `claim_mvcc_granularity.rs` — the MVCC incantation and standing claims.
@@ -453,9 +548,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
 
 ## Blocked by
 
-- (The fork option landed at `ff6103c3` on 2026-11-25. Event-sorcerer's
-  open path does not set `Discard` yet, and Acceptance 8 is still open.)
-  The turso-fork orphan-WAL policy (`earlye-forks/turso`):
+- The turso-fork orphan-WAL policy (`earlye-forks/turso`):
   `with_orphan_wal_policy`, defaulting to `Replay`, which our open path
   will set to `Discard { empty: ZeroBytes, read_only: Ignore }`. Without it the schema-presence freshness
   check is unsound (see Open path). Tracked in `earlye/nqaf`
@@ -463,8 +556,15 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
   it had no `turso/` directory when this was written, so setting that
   up was a prerequisite. Landing either fork option means bumping
-  event-sorcerer's turso pin. The pin moved to `ff6103c3` on 2026-11-25
-  (see the Grill Log entry for that date).
+  event-sorcerer's turso pin. **Resolved:** the policy landed in
+  `earlye-forks/turso`; this branch first pinned `4769a4b`, and main
+  then moved the pin to `ff6103c3` (which contains `4769a4b`) on
+  2026-11-25 (see the Grill Log entry for that date). The Acceptance 8
+  claim is `turso-conformance/tests/claim_orphan_wal_policy.rs`.
+  `ff6103c3` also contains upstream commit 3b59d4cc, which discards an
+  orphan WAL beside an absent or 0-byte db under any policy, so the
+  schema-presence check no longer depends on the fork policy alone; we
+  keep the policy as a second layer of defence (see Open path).
 - Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).
@@ -729,6 +829,57 @@ paths are under its `core/`.
   `with_orphan_wal_policy`, default `Replay`, ours
   `Discard { empty: ZeroBytes, read_only: Ignore }`; see Open path.
 
+### 2026-10-02
+
+Implementation-time decisions.
+
+- Q: Should the SDK keep a path-based constructor for hosts that hand
+  over a directory? — A: No. `EventSorcererNode::new(id, url, &Path)`,
+  with its `create_dir_all`, `PlatformIO` construction and
+  `{root}/group.db` naming, is removed. The SDK should never know
+  whether its filesystem is real. The `Storage`-taking constructor,
+  formerly `open`, is renamed `new` and is the only one. The hosts
+  build the reference layout (`api::platform_storage`), and
+  `cluster.rs` changes only its construction (Acceptance 5).
+- Q: How does the freshness rule tolerate projection tables? — A: Core
+  tables are prefixed `es_` (`es_raft_log`, `es_raft_log_meta`,
+  `es_raft_state_machine_meta`, `es_events`, and the
+  `es_events_topic_log_index` / `es_events_delete_after_id` indexes).
+  An empty schema is `Created`. Every core table with no other `es_`
+  table is `Opened`, and non-prefixed tables are allowed. Anything else
+  is an error: a partial core set, an unknown `es_*` table, or a
+  non-empty schema with no core tables. The rule is the place to relax
+  or extend for core-schema migrations. See Open path and Acceptance 1.
+- Q: The checked raw-SQL newtype checks only the leading keyword, so
+  a multi-statement string such as `"SELECT 1; COMMIT"` gets past it.
+  Close that now? — A: Accepted for now. The typed SQL builder
+  (`issues/issue-01a0da47-70bd-7085-b2b9-1f2d1b0ec806-typed-sql-builder.md`)
+  closes it.
+
+### 2026-10-05
+
+- Q: Does `CheckpointFailed` from `COMMIT` mean the commit failed? —
+  A: No; turso raises it only for IO errors during the post-commit
+  checkpoint, after the WAL is durable, and means to skip rollback
+  (`vdbe/mod.rs:1738-1752`). The WAL frames are written, fsynced under
+  the default `SyncMode::Full` and published before the commit is
+  marked for auto-checkpoint (`storage/pager.rs:4286-4397` @
+  `4769a4b`). The guard treats it as committed and poisons only if a
+  transaction remains open. Pinned by
+  `claim_checkpoint_failed_is_durable.rs` so an upstream change is
+  caught at the next pin bump.
+
+  The claim is red at `4769a4b`. `abort()` does try to roll back
+  (`vdbe/mod.rs:2750-2755`), `Pager::rollback_tx` releases the WAL write
+  lock a second time (`storage/pager.rs:3166`), and the always-on
+  `turso_assert!` in `WalFile::end_write_tx` (`storage/wal.rs:3367`)
+  panics, so `COMMIT` panics instead of returning `CheckpointFailed`.
+  The commit is durable regardless. Only an IO that reports write errors
+  through the completion (io_uring, a host-supplied IO) reaches that
+  path. Unix `PlatformIO` returns them directly, `commit_tx` swallows
+  the checkpoint error (`storage/pager.rs:3100-3106`), and `COMMIT`
+  returns `Ok`; that case is pinned green in the same file.
+
 ### 2026-11-25
 
 - The turso pin in this repo moved from `4b59a37` to `ff6103c3`
@@ -738,8 +889,39 @@ paths are under its `core/`.
   default `Replay`, with
   `Discard { empty: EmptyDb::{ZeroBytes, OneByte, InvalidHeader}, read_only: ReadOnlyOrphanWal::{Ignore, Replay} }`
   (`core/database.rs`). So the pin-bump prerequisite under "Blocked by"
-  is met; the Acceptance 8 conformance claim is still to be written.
+  is met. Merged into this branch, which had pinned `4769a4b`;
+  `ff6103c3` contains `4769a4b`, so the branch takes the newer pin.
 - The `{name}-log` MVCC log rename has not landed at `ff6103c3`:
   `core/storage/journal_mode.rs:61,90` still use
   `db_path.with_extension("db-log")`. It needs another fork change and
   another pin bump.
+- Q: The control test `control_replay_resurrects_the_wiped_db` fails at
+  `ff6103c3`: after the reopen the tables are `[]`, not
+  `["old_t", "old_v"]`. Why, and what should we do? — A: Upstream
+  commit 3b59d4cc (tursodatabase#7995) closes the hazard for absent and
+  0-byte dbs. On a read-write open it discards a WAL with frames beside
+  such a db, whatever the `OrphanWalPolicy` (fork
+  `core/database.rs`, the `HeaderValidationState::OpenWal` arm). The
+  probe still builds a real orphan WAL, but the open truncates it. We
+  flipped the control so that it pins the upstream behaviour:
+  `replay_discards_an_orphan_wal_beside_an_absent_db` and
+  `replay_discards_an_orphan_wal_beside_a_zero_byte_db` assert that
+  under `Replay` the old tables do not come back. Their purpose is to
+  catch an upstream regression at the next pin bump. We keep the
+  `discard_*` tests and keep `Discard` on the open path as a second
+  layer of defence, although at `ff6103c3` those tests no longer
+  distinguish the two policies for absent or 0-byte dbs.
+- The first test in `claim_checkpoint_failed_is_durable.rs`
+  (`checkpoint_failed_from_commit_leaves_a_durable_commit`), which was
+  red at `4769a4b` (see 2026-10-05), is green at `ff6103c3`.
+- Merging `origin/main` brought in #24, which adds the `link_edges`
+  reverse index over `es-links`. In this branch it is `es_link_edges`
+  (with index `es_link_edges_source_id`), it is created with the other
+  core tables, and it is part of the core set that `classify_schema`
+  checks, so a db that lacks it is a partial core set and is refused.
+  Its inserts take the caller's `&Conn`, so they land in the same part
+  savepoint as the event insert they accompany, and `replace_all`
+  rebuilds them inside the install transaction. Main put
+  `PRAGMA foreign_keys = ON` in the init SQL, which here runs only on
+  creation, so `turso_db::open` now runs the pragma on its connection
+  before the init transaction, on every open.

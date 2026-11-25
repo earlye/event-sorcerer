@@ -34,8 +34,12 @@ async fn main() -> anyhow::Result<()> {
         routes::DEFAULT_RAFT_PREFIX
     ))?;
 
+    // `{storage_root}/group.db` for the one group this binary runs. Becomes
+    // `{base}/{group-id}/group.db` when multi-group lands; see
+    // `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
+    let storage = api::platform_storage(&args.storage_root)?;
     let node = Arc::new(
-        EventSorcererNode::new(args.instance, self_base_url.clone(), &args.storage_root)
+        EventSorcererNode::new(args.instance, self_base_url.clone(), storage)
             .await?
             .with_limits(SubmissionLimits {
                 max_encoded_bytes: args.max_bundle_bytes,

@@ -24,25 +24,23 @@
 //! rather than an `Err`; the only errors that escape are member-local storage
 //! faults, which say this member is broken rather than that this entry is bad.
 
-use std::sync::Arc;
-
-use turso_core::{Connection, LimboError};
+use turso_core::LimboError;
 
 use crate::bundle::{self, validate, Bundle, Part};
 use crate::storage::event_store::{self, StoredEvent};
+use crate::storage::turso_db::{Conn, Tx};
 use crate::ttl;
 use crate::types::{Outcome, PartOutcome};
 
 /// Demux one bundle into the event store, returning what became of each part.
 ///
-/// Wraps the whole bundle in a savepoint named for the entry's address
-/// (`entry_{index}` — a bundle has an address, not an identity), so an
-/// `es-atomic: true` rejection can unwind this entry without discarding its
-/// batch-mates: `apply()` wraps a whole batch of entries in one transaction.
-/// `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` are pinned by
+/// Wraps the whole bundle in a savepoint, so an `es-atomic: true` rejection can
+/// unwind this entry without discarding its batch-mates: `apply()` wraps a whole
+/// batch of entries in one transaction. The savepoint's `SAVEPOINT` /
+/// `ROLLBACK TO` / `RELEASE` are pinned by
 /// `turso-conformance/tests/claim_savepoint_rollback_to.rs`.
 pub fn apply_bundle(
-    conn: &Arc<Connection>,
+    tx: &mut Tx,
     log_index: u64,
     message: &[u8],
 ) -> Result<Vec<PartOutcome>, LimboError> {
@@ -79,14 +77,20 @@ pub fn apply_bundle(
         Err(reason) => return Ok(reject_all(bundle.parts.len(), reason)),
     };
 
-    let savepoint = format!("entry_{log_index}");
-    conn.execute(format!("SAVEPOINT {savepoint}"))?;
+    let savepoint = tx.savepoint()?;
 
     let atomic = bundle.is_atomic();
     let mut outcomes = Vec::with_capacity(bundle.parts.len());
     let mut first_rejection = None;
     for (index, part) in bundle.parts.into_iter().enumerate() {
-        let outcome = apply_part(conn, log_index, index, part, ingested_at, governing_ttl)?;
+        let outcome = apply_part(
+            &savepoint,
+            log_index,
+            index,
+            part,
+            ingested_at,
+            governing_ttl,
+        )?;
         if let Outcome::Rejected(reason) = &outcome {
             first_rejection.get_or_insert((index, reason.clone()));
         }
@@ -102,12 +106,11 @@ pub fn apply_bundle(
     // does not reach here.
     match first_rejection {
         Some((index, reason)) if atomic => {
-            conn.execute(format!("ROLLBACK TO {savepoint}"))?;
-            conn.execute(format!("RELEASE {savepoint}"))?;
+            savepoint.rollback()?;
             Ok(rolled_back(outcomes, index, &reason))
         }
         _ => {
-            conn.execute(format!("RELEASE {savepoint}"))?;
+            savepoint.release()?;
             Ok(outcomes)
         }
     }
@@ -115,7 +118,7 @@ pub fn apply_bundle(
 
 /// One part's verdict, and its effect.
 fn apply_part(
-    conn: &Arc<Connection>,
+    conn: &Conn,
     log_index: u64,
     index: usize,
     part: Part<'_>,
@@ -163,7 +166,7 @@ fn apply_part(
 /// copy of the body in our code on the apply path; turso copies the bound blob again internally
 /// (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
 fn store_event(
-    conn: &Arc<Connection>,
+    conn: &Conn,
     log_index: u64,
     index: usize,
     part: Part<'_>,
@@ -272,12 +275,7 @@ fn effective_ttl(requested: Option<i64>, governing: Option<i64>) -> Option<i64> 
 /// leader-stamped, and this entry already carries exactly one leader-stamped
 /// reading; a second field in the body would be client-supplied, which is the
 /// property the ADR exists to rule out.
-fn run_chunk(
-    conn: &Arc<Connection>,
-    part: &Part,
-    table: String,
-    cutoff: i64,
-) -> Result<Outcome, LimboError> {
+fn run_chunk(conn: &Conn, part: &Part, table: String, cutoff: i64) -> Result<Outcome, LimboError> {
     let body = match ttl::TtlChunkBody::decode(&part.body) {
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
@@ -345,17 +343,20 @@ fn outer_millis(bundle: &Bundle, name: &str) -> Result<Option<i64>, String> {
 mod tests {
     use super::*;
     use crate::bundle::Headers;
-    use crate::storage::turso_db;
+    use crate::storage::turso_db::{self, scratch_storage, Handle, Sql};
 
     const INGESTED_AT: i64 = 1_000_000;
 
     /// A connection with the production schema, driven the way `apply()` drives it: one outer
     /// transaction per batch, with each entry's demux savepointed inside it.
-    fn store() -> (tempfile::TempDir, Arc<Connection>) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let conn = turso_db::open(&dir.path().join("state_machine.db"), event_store::INIT_SQL)
-            .expect("open");
-        (dir, conn)
+    fn store() -> Handle {
+        let (db, _) = turso_db::open(
+            &scratch_storage(),
+            event_store::TABLES,
+            event_store::INIT_SQL,
+        )
+        .expect("open");
+        db.handle("test")
     }
 
     fn event(id: &str, topic: &str, body: &str) -> Part<'static> {
@@ -395,10 +396,10 @@ mod tests {
     }
 
     /// Apply one entry inside its own batch transaction, as `apply()` does.
-    fn apply(conn: &Arc<Connection>, log_index: u64, message: &[u8]) -> Vec<PartOutcome> {
-        conn.execute("BEGIN").expect("begin");
-        let outcomes = apply_bundle(conn, log_index, message).expect("demux");
-        conn.execute("COMMIT").expect("commit");
+    fn apply(db: &Handle, log_index: u64, message: &[u8]) -> Vec<PartOutcome> {
+        let mut tx = db.blocking_begin().expect("begin");
+        let outcomes = apply_bundle(&mut tx, log_index, message).expect("demux");
+        tx.commit().expect("commit");
         outcomes
     }
 
@@ -406,8 +407,12 @@ mod tests {
         outcomes.iter().map(|o| o.outcome.clone()).collect()
     }
 
-    fn stored(conn: &Arc<Connection>) -> Vec<StoredEvent> {
-        event_store::read_all(conn).expect("read")
+    fn stored(db: &Handle) -> Vec<StoredEvent> {
+        event_store::read_all(&db.blocking_read().expect("read guard")).expect("read")
+    }
+
+    fn probe(db: &Handle, table: &str, cutoff: i64) -> event_store::Probe {
+        event_store::probe(&db.blocking_read().expect("read guard"), table, cutoff).expect("probe")
     }
 
     /// A part-scoped Gate 2 rejection that needs no plugin: a projection chunk naming a
@@ -425,7 +430,7 @@ mod tests {
 
     #[test]
     fn a_bundle_lands_one_row_per_part_with_its_own_position() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             Bundle::new(
                 Headers::new(),
@@ -437,10 +442,10 @@ mod tests {
             None,
         );
 
-        let result = apply(&conn, 7, &message);
+        let result = apply(&db, 7, &message);
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied, Outcome::Applied]);
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows.len(), 2);
         // The address is `(index, part)`: both parts share the entry's index, and `part` is what
         // keeps them distinct. Before `part` joined the tuple, these two collided.
@@ -456,9 +461,9 @@ mod tests {
 
     #[test]
     fn a_duplicate_id_is_a_no_op_rather_than_a_failure() {
-        let (_dir, conn) = store();
+        let db = store();
         apply(
-            &conn,
+            &db,
             1,
             &stamped(Bundle::single(event(&id(1), "alpha", "original")), None),
         );
@@ -475,13 +480,13 @@ mod tests {
             ),
             None,
         );
-        let result = apply(&conn, 2, &message);
+        let result = apply(&db, 2, &message);
 
         assert_eq!(
             verdicts(&result),
             vec![Outcome::Duplicate, Outcome::Applied]
         );
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows.len(), 2);
         // The original wins: a duplicate is dropped, never an upsert.
         assert_eq!(rows[0].body, b"original");
@@ -491,9 +496,9 @@ mod tests {
 
     #[test]
     fn a_duplicate_does_not_roll_back_an_atomic_bundle() {
-        let (_dir, conn) = store();
+        let db = store();
         apply(
-            &conn,
+            &db,
             1,
             &stamped(Bundle::single(event(&id(1), "alpha", "original")), None),
         );
@@ -511,18 +516,18 @@ mod tests {
             ),
             None,
         );
-        let result = apply(&conn, 2, &message);
+        let result = apply(&db, 2, &message);
 
         assert_eq!(
             verdicts(&result),
             vec![Outcome::Duplicate, Outcome::Applied]
         );
-        assert_eq!(stored(&conn).len(), 2, "the sibling must still have landed");
+        assert_eq!(stored(&db).len(), 2, "the sibling must still have landed");
     }
 
     #[test]
     fn an_atomic_bundle_rolls_back_entirely_when_a_part_is_rejected() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             Bundle::new(
                 Headers::new(),
@@ -531,10 +536,10 @@ mod tests {
             None,
         );
 
-        let result = apply(&conn, 1, &message);
+        let result = apply(&db, 1, &message);
 
         assert!(
-            stored(&conn).is_empty(),
+            stored(&db).is_empty(),
             "an atomic bundle with a rejected part must land nothing"
         );
         // Per-part verdicts are diagnostics, not partial-commit instructions — so no part may
@@ -551,7 +556,7 @@ mod tests {
 
     #[test]
     fn a_non_atomic_bundle_omits_the_rejected_part_and_commits_the_rest() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             non_atomic(vec![
                 event(&id(1), "alpha", "kept"),
@@ -561,12 +566,12 @@ mod tests {
             None,
         );
 
-        let result = apply(&conn, 1, &message);
+        let result = apply(&db, 1, &message);
 
         assert!(matches!(result[1].outcome, Outcome::Rejected(_)));
         assert_eq!(result[0].outcome, Outcome::Applied);
         assert_eq!(result[2].outcome, Outcome::Applied);
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].body, b"kept");
         assert_eq!(rows[1].body, b"also kept");
@@ -577,7 +582,7 @@ mod tests {
 
     #[test]
     fn an_atomic_rollback_leaves_its_batch_mates_alone() {
-        let (_dir, conn) = store();
+        let db = store();
         let good = stamped(Bundle::single(event(&id(1), "alpha", "survivor")), None);
         let bad = stamped(
             Bundle::new(
@@ -589,12 +594,12 @@ mod tests {
 
         // One transaction, two entries — the shape `apply()` actually gets from openraft, and
         // the reason the rollback is a savepoint rather than a `ROLLBACK`.
-        conn.execute("BEGIN").expect("begin");
-        apply_bundle(&conn, 1, &good).expect("demux good");
-        apply_bundle(&conn, 2, &bad).expect("demux bad");
-        conn.execute("COMMIT").expect("commit");
+        let mut tx = db.blocking_begin().expect("begin");
+        apply_bundle(&mut tx, 1, &good).expect("demux good");
+        apply_bundle(&mut tx, 2, &bad).expect("demux bad");
+        tx.commit().expect("commit");
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(
             rows.len(),
             1,
@@ -605,7 +610,7 @@ mod tests {
 
     #[test]
     fn the_governing_ttl_is_a_ceiling_not_a_flat_override() {
-        let (_dir, conn) = store();
+        let db = store();
         let governing = 90_000;
         let message = stamped(
             Bundle::new(
@@ -623,9 +628,9 @@ mod tests {
             Some(governing),
         );
 
-        apply(&conn, 1, &message);
+        apply(&db, 1, &message);
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows[0].delete_after, Some(INGESTED_AT + 1_000));
         assert_eq!(rows[1].delete_after, Some(INGESTED_AT + governing));
         assert_eq!(rows[2].delete_after, Some(INGESTED_AT + governing));
@@ -633,7 +638,7 @@ mod tests {
 
     #[test]
     fn with_no_governing_ttl_an_unset_retention_means_never_evict() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             Bundle::new(
                 Headers::new(),
@@ -645,9 +650,9 @@ mod tests {
             None,
         );
 
-        apply(&conn, 1, &message);
+        apply(&db, 1, &message);
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         // NULL rather than a far-future sentinel: the eviction predicate excludes it by ordinary
         // SQL comparison semantics, with no special-casing.
         assert_eq!(rows[0].delete_after, None);
@@ -656,7 +661,7 @@ mod tests {
 
     #[test]
     fn delete_after_derives_from_the_carried_stamp_not_from_a_local_clock() {
-        let (_dir, conn) = store();
+        let db = store();
         // A stamp far in the past. If `apply()` read its own clock, `delete_after` would land
         // near now; it must land near the stamp, on every member, forever.
         let message = stamped(
@@ -664,16 +669,16 @@ mod tests {
             None,
         );
 
-        apply(&conn, 1, &message);
+        apply(&db, 1, &message);
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows[0].ingested_at, INGESTED_AT);
         assert_eq!(rows[0].delete_after, Some(INGESTED_AT + 60_000));
     }
 
     #[test]
     fn an_events_ttl_chunk_evicts_against_the_cutoff_the_entry_carries() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             Bundle::new(
                 Headers::new(),
@@ -685,7 +690,7 @@ mod tests {
             ),
             None,
         );
-        apply(&conn, 1, &message);
+        apply(&db, 1, &message);
 
         // A chunk whose carried stamp sits between the two expiries.
         let mut chunk = crate::ttl::chunk_bundle(
@@ -695,10 +700,10 @@ mod tests {
         chunk
             .headers
             .set(bundle::ES_INGESTED_AT, (INGESTED_AT + 1_500).to_string());
-        let result = apply(&conn, 2, &bundle::encode(&chunk));
+        let result = apply(&db, 2, &bundle::encode(&chunk));
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows.len(), 2, "only the already-expired row should go");
         assert_eq!(rows[0].body, b"late");
         assert_eq!(rows[1].body, b"immortal");
@@ -714,10 +719,10 @@ mod tests {
     /// chunk will actually take. `claim_4d` seeds id 70 at the cutoff for the same reason.
     #[test]
     fn a_row_expiring_exactly_at_the_cutoff_survives() {
-        let (_dir, conn) = store();
+        let db = store();
         let cutoff = INGESTED_AT + 1_500;
         apply(
-            &conn,
+            &db,
             1,
             &stamped(
                 Bundle::new(
@@ -740,9 +745,9 @@ mod tests {
         chunk
             .headers
             .set(bundle::ES_INGESTED_AT, cutoff.to_string());
-        apply(&conn, 2, &bundle::encode(&chunk));
+        apply(&db, 2, &bundle::encode(&chunk));
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(
             rows.len(),
             1,
@@ -754,26 +759,26 @@ mod tests {
 
     #[test]
     fn a_chunk_is_not_itself_retained() {
-        let (_dir, conn) = store();
+        let db = store();
         let chunk = crate::ttl::chunk_bundle(
             crate::ttl::EVENTS_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::events(10),
         );
 
-        apply(&conn, 1, &stamped(chunk, None));
+        apply(&db, 1, &stamped(chunk, None));
 
         // Storing the evictor would subject it to its own eviction, and nothing needs to replay
         // it: a chunk is convergent, not idempotent.
-        assert!(stored(&conn).is_empty());
+        assert!(stored(&db).is_empty());
     }
 
     #[test]
     fn a_chunk_removes_no_more_than_its_bound() {
-        let (_dir, conn) = store();
+        let db = store();
         let parts: Vec<Part> = (1..=5)
             .map(|n| with_ttl(event(&id(n), "alpha", "x"), 1_000))
             .collect();
-        apply(&conn, 1, &stamped(Bundle::new(Headers::new(), parts), None));
+        apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
 
         let mut chunk = crate::ttl::chunk_bundle(
             crate::ttl::EVENTS_TTL_CHUNK,
@@ -782,18 +787,18 @@ mod tests {
         chunk
             .headers
             .set(bundle::ES_INGESTED_AT, (INGESTED_AT + 9_999).to_string());
-        apply(&conn, 2, &bundle::encode(&chunk));
+        apply(&db, 2, &bundle::encode(&chunk));
 
         // Bounded, because the chunk runs on the single serial applier: an unbounded DELETE
         // after a TTL reduction would stall the log for its whole duration.
-        assert_eq!(stored(&conn).len(), 3);
+        assert_eq!(stored(&db).len(), 3);
     }
 
     #[test]
     fn a_projection_chunk_naming_an_unbuilt_type_is_rejected_not_an_error() {
-        let (_dir, conn) = store();
+        let db = store();
 
-        let result = apply(&conn, 1, &stamped(Bundle::single(rejectable_part()), None));
+        let result = apply(&db, 1, &stamped(Bundle::single(rejectable_part()), None));
 
         // Deterministic on every member, because table existence is apply-visible — so this is
         // a rejection rather than the one thing `apply()` may never do.
@@ -805,64 +810,73 @@ mod tests {
 
     #[test]
     fn a_projection_chunk_evicts_its_own_types_table() {
-        let (_dir, conn) = store();
-        conn.execute("CREATE TABLE widget_projections (id TEXT PRIMARY KEY, delete_after INTEGER)")
-            .expect("create projection table");
+        let db = store();
+        let tx = db.blocking_begin().expect("begin");
+        tx.execute(
+            Sql::new("CREATE TABLE widget_projections (id TEXT PRIMARY KEY, delete_after INTEGER)")
+                .expect("checked"),
+        )
+        .expect("create projection table");
         for (row, delete_after) in [("a", 10), ("b", 900), ("c", 10)] {
-            conn.execute(format!(
-                "INSERT INTO widget_projections (id, delete_after) VALUES ('{row}', {delete_after})"
-            ))
+            tx.execute(
+                Sql::new(format!(
+                    "INSERT INTO widget_projections (id, delete_after) \
+                     VALUES ('{row}', {delete_after})"
+                ))
+                .expect("checked"),
+            )
             .expect("seed");
         }
+        tx.commit().expect("commit");
 
         let mut chunk = crate::ttl::chunk_bundle(
             crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::projection("widget", 10),
         );
         chunk.headers.set(bundle::ES_INGESTED_AT, "500");
-        let result = apply(&conn, 1, &bundle::encode(&chunk));
+        let result = apply(&db, 1, &bundle::encode(&chunk));
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
         // Projection TTL is a second, independent TTL over a second table — which is why there
         // are two chunk kinds rather than one. The row at 900 outlives this cutoff.
         assert_eq!(
-            event_store::probe(&conn, "widget_projections", 500).expect("probe"),
+            probe(&db, "widget_projections", 500),
             event_store::Probe::Quiet
         );
         assert_eq!(
-            event_store::probe(&conn, "widget_projections", 1_000).expect("probe"),
+            probe(&db, "widget_projections", 1_000),
             event_store::Probe::Expired
         );
         // The event store is untouched by a projection chunk.
-        assert!(stored(&conn).is_empty());
+        assert!(stored(&db).is_empty());
     }
 
     #[test]
     fn an_entry_that_never_passed_gate_one_is_rejected_rather_than_erroring() {
-        let (_dir, conn) = store();
+        let db = store();
 
         // Not reachable through `submit`, which decodes before proposing — but `apply()` must be
         // total for whatever the log holds, including what a buggy or hostile leader wrote.
-        let result = apply(&conn, 1, b"this is not a MIME message at all");
+        let result = apply(&db, 1, b"this is not a MIME message at all");
 
         assert!(matches!(result[0].outcome, Outcome::Rejected(_)));
-        assert!(stored(&conn).is_empty());
+        assert!(stored(&db).is_empty());
     }
 
     #[test]
     fn an_entry_missing_its_ingestion_stamp_is_rejected_rather_than_defaulting() {
-        let (_dir, conn) = store();
+        let db = store();
         // Unstamped: every retention derived from it would otherwise come from some fallback,
         // which is the divergence the stamp exists to prevent.
         let message = bundle::encode(&Bundle::single(event(&id(1), "alpha", "x")));
 
-        let result = apply(&conn, 1, &message);
+        let result = apply(&db, 1, &message);
 
         let Outcome::Rejected(reason) = &result[0].outcome else {
             panic!("expected a rejection, got {:?}", result[0]);
         };
         assert!(reason.contains(bundle::ES_INGESTED_AT), "{reason}");
-        assert!(stored(&conn).is_empty());
+        assert!(stored(&db).is_empty());
     }
 
     /// The stored `headers` blob is the only surviving copy of a part's headers once the log
@@ -871,14 +885,14 @@ mod tests {
     /// test would stay green.
     #[test]
     fn a_parts_headers_and_kind_survive_into_the_row() {
-        let (_dir, conn) = store();
+        let db = store();
         let mut part = event(&id(1), "alpha", "body");
         part.headers.push(bundle::CONTENT_TYPE, "application/json");
         part.headers.push(bundle::ES_LINKS, r#"{"actor":"who"}"#);
 
-        apply(&conn, 1, &stamped(Bundle::single(part), None));
+        apply(&db, 1, &stamped(Bundle::single(part), None));
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows[0].event_kind, "test.happened");
         let headers: Headers =
             serde_json::from_slice(&rows[0].headers).expect("the blob is the part's headers");
@@ -897,18 +911,18 @@ mod tests {
     /// into each other's absence.
     #[test]
     fn an_absurd_retention_saturates_rather_than_overflowing() {
-        let (_dir, conn) = store();
+        let db = store();
         let mut part = event(&id(1), "alpha", "x");
         part.headers.push(bundle::ES_TTL, i64::MAX.to_string());
 
-        let result = apply(&conn, 1, &stamped(Bundle::single(part), None));
+        let result = apply(&db, 1, &stamped(Bundle::single(part), None));
 
         // Rejected by the re-run of Gate 1's bound before the arithmetic is even reached.
         let Outcome::Rejected(reason) = &result[0].outcome else {
             panic!("expected a rejection, got {:?}", result[0]);
         };
         assert!(reason.contains(bundle::ES_TTL), "{reason}");
-        assert!(stored(&conn).is_empty());
+        assert!(stored(&db).is_empty());
     }
 
     /// The same arithmetic, reached directly, with Gate 1's bound taken out of the picture.
@@ -949,25 +963,25 @@ mod tests {
     /// guard — but the two are separate, and only this distinguishes them.
     #[test]
     fn a_chunk_target_that_is_not_an_identifier_is_rejected_and_changes_nothing() {
-        let (_dir, conn) = store();
+        let db = store();
         apply(
-            &conn,
+            &db,
             1,
             &stamped(Bundle::single(event(&id(1), "alpha", "keep me")), None),
         );
 
         let mut chunk = ttl::chunk_bundle(
             ttl::PROJECTION_ENTRY_TTL_CHUNK,
-            &ttl::TtlChunkBody::projection(r#"events"; DROP TABLE events--"#, 10),
+            &ttl::TtlChunkBody::projection(r#"es_events"; DROP TABLE es_events--"#, 10),
         );
         chunk.headers.set(bundle::ES_ATOMIC, "false");
-        let result = apply(&conn, 2, &stamped(chunk, None));
+        let result = apply(&db, 2, &stamped(chunk, None));
 
         let Outcome::Rejected(reason) = &result[0].outcome else {
             panic!("expected a rejection, got {:?}", result[0]);
         };
         assert!(reason.contains("not a valid table name"), "{reason}");
-        assert_eq!(stored(&conn).len(), 1, "the event store must be intact");
+        assert_eq!(stored(&db).len(), 1, "the event store must be intact");
     }
 
     /// Gate 2 re-derives Gate 1's structural verdict, and that branch has to be reachable.
@@ -978,18 +992,18 @@ mod tests {
     /// needed.
     #[test]
     fn an_entry_violating_a_structural_rule_is_rejected_at_gate_two() {
-        let (_dir, conn) = store();
+        let db = store();
         let mut outer = Headers::new();
         outer.push(bundle::ES_TTL, "1000");
         let message = stamped(Bundle::new(outer, vec![event(&id(1), "alpha", "x")]), None);
 
-        let result = apply(&conn, 1, &message);
+        let result = apply(&db, 1, &message);
 
         let Outcome::Rejected(reason) = &result[0].outcome else {
             panic!("expected a rejection, got {:?}", result[0]);
         };
         assert!(reason.contains(bundle::ES_TTL), "{reason}");
-        assert!(stored(&conn).is_empty());
+        assert!(stored(&db).is_empty());
     }
 
     /// Two parts of one bundle sharing an `es-id`.
@@ -1000,7 +1014,7 @@ mod tests {
     /// run on the same connection inside one savepoint.
     #[test]
     fn two_parts_sharing_an_id_land_once() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             Bundle::new(
                 Headers::new(),
@@ -1012,13 +1026,13 @@ mod tests {
             None,
         );
 
-        let result = apply(&conn, 1, &message);
+        let result = apply(&db, 1, &message);
 
         assert_eq!(
             verdicts(&result),
             vec![Outcome::Applied, Outcome::Duplicate]
         );
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"first");
     }
@@ -1033,10 +1047,11 @@ mod tests {
         with_links(part, &format!(r#"{{"{key}":"{target}"}}"#))
     }
 
-    fn edge_count(conn: &Arc<Connection>) -> i64 {
+    fn edge_count(db: &Handle) -> i64 {
         let mut count = 0;
+        let conn = db.blocking_read().expect("read guard");
         let mut stmt = conn
-            .prepare("SELECT COUNT(*) FROM link_edges")
+            .prepare(Sql::new("SELECT COUNT(*) FROM es_link_edges").expect("checked"))
             .expect("count edges");
         stmt.run_with_row_callback(|row| {
             count = row.get::<i64>(0)?;
@@ -1047,33 +1062,29 @@ mod tests {
     }
 
     /// `(link_key, source body)` for each event linking to `target`.
-    fn linked_from(
-        conn: &Arc<Connection>,
-        target: &str,
-        key: Option<&str>,
-    ) -> Vec<(String, String)> {
-        event_store::links_to(conn, target, key)
+    fn linked_from(db: &Handle, target: &str, key: Option<&str>) -> Vec<(String, String)> {
+        event_store::links_to(&db.blocking_read().expect("read guard"), target, key)
             .expect("links_to")
             .into_iter()
             .map(|(key, event)| (key, String::from_utf8(event.body).expect("utf8 body")))
             .collect()
     }
 
-    fn evict_below(conn: &Arc<Connection>, log_index: u64, cutoff: i64) {
+    fn evict_below(db: &Handle, log_index: u64, cutoff: i64) {
         let mut chunk = ttl::chunk_bundle(ttl::EVENTS_TTL_CHUNK, &ttl::TtlChunkBody::events(10));
         chunk
             .headers
             .set(bundle::ES_INGESTED_AT, cutoff.to_string());
-        let result = apply(conn, log_index, &bundle::encode(&chunk));
+        let result = apply(db, log_index, &bundle::encode(&chunk));
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
     }
 
     #[test]
     fn links_become_edges_that_links_to_finds_with_or_without_a_key() {
-        let (_dir, conn) = store();
+        let db = store();
         let target = id(1);
         apply(
-            &conn,
+            &db,
             1,
             &stamped(Bundle::single(event(&target, "alpha", "target")), None),
         );
@@ -1092,13 +1103,13 @@ mod tests {
         );
 
         assert_eq!(
-            verdicts(&apply(&conn, 2, &message)),
+            verdicts(&apply(&db, 2, &message)),
             vec![Outcome::Applied, Outcome::Applied]
         );
 
         let pair = |key: &str, body: &str| (key.to_string(), body.to_string());
         assert_eq!(
-            linked_from(&conn, &target, None),
+            linked_from(&db, &target, None),
             vec![
                 pair("actor", "both keys"),
                 pair("physical", "both keys"),
@@ -1106,40 +1117,40 @@ mod tests {
             ]
         );
         assert_eq!(
-            linked_from(&conn, &target, Some("physical")),
+            linked_from(&db, &target, Some("physical")),
             vec![
                 pair("physical", "both keys"),
                 pair("physical", "physical only")
             ]
         );
-        assert_eq!(linked_from(&conn, &target, Some("acks")), vec![]);
-        assert_eq!(linked_from(&conn, &id(2), None), vec![]);
+        assert_eq!(linked_from(&db, &target, Some("acks")), vec![]);
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
     }
 
     #[test]
     fn a_link_to_a_missing_target_is_skipped_and_the_event_still_lands() {
-        let (_dir, conn) = store();
+        let db = store();
         let part = with_link(event(&id(1), "alpha", "orphan"), "physical", &id(9));
 
-        let result = apply(&conn, 1, &stamped(Bundle::single(part), None));
+        let result = apply(&db, 1, &stamped(Bundle::single(part), None));
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
-        assert_eq!(stored(&conn).len(), 1);
-        assert_eq!(edge_count(&conn), 0);
+        assert_eq!(stored(&db).len(), 1);
+        assert_eq!(edge_count(&db), 0);
     }
 
     /// Parts apply in order, so a link to a later part of the same bundle finds no row and is
     /// skipped, while a link to an earlier part is recorded.
     #[test]
     fn a_link_within_a_bundle_is_recorded_only_toward_an_earlier_part() {
-        let (_dir, conn) = store();
+        let db = store();
 
-        apply(&conn, 1, &forward_and_backward_links());
+        apply(&db, 1, &forward_and_backward_links());
 
-        assert_eq!(stored(&conn).len(), 2);
-        assert_eq!(linked_from(&conn, &id(2), None), vec![]);
+        assert_eq!(stored(&db).len(), 2);
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
         assert_eq!(
-            linked_from(&conn, &id(1), None),
+            linked_from(&db, &id(1), None),
             vec![("previous".to_string(), "second".to_string())]
         );
     }
@@ -1162,57 +1173,59 @@ mod tests {
     /// it records the same edges `apply()` did: the backward link, not the forward one.
     #[test]
     fn replace_all_rebuilds_edges_in_position_order_whatever_the_input_order() {
-        let (_dir, conn) = store();
-        apply(&conn, 1, &forward_and_backward_links());
-        let mut events = stored(&conn);
+        let db = store();
+        apply(&db, 1, &forward_and_backward_links());
+        let mut events = stored(&db);
         events.reverse();
 
-        event_store::replace_all(&conn, events).expect("replace_all");
+        let tx = db.blocking_begin().expect("begin");
+        event_store::replace_all(&tx, events).expect("replace_all");
+        tx.commit().expect("commit");
 
-        assert_eq!(linked_from(&conn, &id(2), None), vec![]);
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
         assert_eq!(
-            linked_from(&conn, &id(1), None),
+            linked_from(&db, &id(1), None),
             vec![("previous".to_string(), "second".to_string())]
         );
     }
 
     #[test]
     fn a_self_link_is_recorded() {
-        let (_dir, conn) = store();
+        let db = store();
         let part = with_link(event(&id(1), "alpha", "me"), "self", &id(1));
 
-        apply(&conn, 1, &stamped(Bundle::single(part), None));
+        apply(&db, 1, &stamped(Bundle::single(part), None));
 
         assert_eq!(
-            linked_from(&conn, &id(1), None),
+            linked_from(&db, &id(1), None),
             vec![("self".to_string(), "me".to_string())]
         );
     }
 
     #[test]
     fn a_duplicate_event_adds_no_edges() {
-        let (_dir, conn) = store();
+        let db = store();
         let targets = Bundle::new(
             Headers::new(),
             vec![event(&id(1), "alpha", "a"), event(&id(2), "alpha", "b")],
         );
-        apply(&conn, 1, &stamped(targets, None));
+        apply(&db, 1, &stamped(targets, None));
         let source = |key: &str, target: &str| {
             Bundle::single(with_link(event(&id(3), "alpha", "source"), key, target))
         };
-        apply(&conn, 2, &stamped(source("physical", &id(1)), None));
+        apply(&db, 2, &stamped(source("physical", &id(1)), None));
 
         // Same id, different links: the duplicate is dropped, and so are its links.
-        let result = apply(&conn, 3, &stamped(source("actor", &id(2)), None));
+        let result = apply(&db, 3, &stamped(source("actor", &id(2)), None));
 
         assert_eq!(verdicts(&result), vec![Outcome::Duplicate]);
-        assert_eq!(edge_count(&conn), 1);
-        assert_eq!(linked_from(&conn, &id(2), None), vec![]);
+        assert_eq!(edge_count(&db), 1);
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
     }
 
     #[test]
     fn evicting_the_target_cascades_its_edges_away() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             Bundle::new(
                 Headers::new(),
@@ -1223,20 +1236,20 @@ mod tests {
             ),
             None,
         );
-        apply(&conn, 1, &message);
-        assert_eq!(edge_count(&conn), 1);
+        apply(&db, 1, &message);
+        assert_eq!(edge_count(&db), 1);
 
-        evict_below(&conn, 2, INGESTED_AT + 1_500);
+        evict_below(&db, 2, INGESTED_AT + 1_500);
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"source");
-        assert_eq!(edge_count(&conn), 0);
+        assert_eq!(edge_count(&db), 0);
     }
 
     #[test]
     fn evicting_the_source_cascades_its_edges_away() {
-        let (_dir, conn) = store();
+        let db = store();
         let message = stamped(
             Bundle::new(
                 Headers::new(),
@@ -1250,15 +1263,15 @@ mod tests {
             ),
             None,
         );
-        apply(&conn, 1, &message);
-        assert_eq!(edge_count(&conn), 1);
+        apply(&db, 1, &message);
+        assert_eq!(edge_count(&db), 1);
 
-        evict_below(&conn, 2, INGESTED_AT + 1_500);
+        evict_below(&db, 2, INGESTED_AT + 1_500);
 
-        let rows = stored(&conn);
+        let rows = stored(&db);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"target");
-        assert_eq!(edge_count(&conn), 0);
+        assert_eq!(edge_count(&db), 0);
     }
 
     /// The probe distinguishes "nothing expired" from "no such table".
@@ -1267,18 +1280,18 @@ mod tests {
     /// an idle one — the sweep stops, the pass reports success, and that table is never evicted.
     #[test]
     fn the_probe_tells_a_missing_table_from_a_quiet_one() {
-        let (_dir, conn) = store();
+        let db = store();
 
         assert_eq!(
-            event_store::probe(&conn, "widget_projections", i64::MAX).expect("probe"),
+            probe(&db, "widget_projections", i64::MAX),
             event_store::Probe::NoSuchTable
         );
         assert_eq!(
-            event_store::probe(&conn, "not an identifier", i64::MAX).expect("probe"),
+            probe(&db, "not an identifier", i64::MAX),
             event_store::Probe::NoSuchTable
         );
         assert_eq!(
-            event_store::probe(&conn, event_store::EVENTS_TABLE, i64::MAX).expect("probe"),
+            probe(&db, event_store::EVENTS_TABLE, i64::MAX),
             event_store::Probe::Quiet
         );
     }
@@ -1287,18 +1300,21 @@ mod tests {
     ///
     /// None is needed for correctness, which is why deleting the `CREATE INDEX` lines leaves
     /// every other test green: the eviction chunk is ordered by its query so that it does not
-    /// depend on a plan, and without `link_edges_source_id` the source-side cascade scans
-    /// `link_edges` instead of failing. But `event_store::INIT_SQL`'s doc and
+    /// depend on a plan, and without `es_link_edges_source_id` the source-side cascade
+    /// scans `es_link_edges` instead of failing. But `event_store::INIT_SQL`'s doc and
     /// `claim_bounded_eviction_chunk.rs` both assert `(delete_after, id)` is "the shape
-    /// production actually has", and `INIT_SQL`'s doc names `link_edges_source_id` as serving
+    /// production actually has", and `INIT_SQL`'s doc names `es_link_edges_source_id` as serving
     /// that cascade; those cross-references should be true rather than aspirational.
     /// It incidentally pins that a multi-statement `execute` runs every statement.
     #[test]
     fn the_schema_creates_its_indexes() {
-        let (_dir, conn) = store();
+        let db = store();
         let mut names = Vec::new();
+        let conn = db.blocking_read().expect("read guard");
         let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .prepare(
+                Sql::new("SELECT name FROM sqlite_master WHERE type = 'index'").expect("checked"),
+            )
             .expect("query indexes");
         stmt.run_with_row_callback(|row| {
             names.push(row.get::<String>(0)?);
@@ -1307,17 +1323,17 @@ mod tests {
         .expect("step indexes");
 
         assert!(
-            names.iter().any(|n| n == "events_topic_log_index"),
+            names.iter().any(|n| n == "es_events_topic_log_index"),
             "missing the subscribe index; found {names:?}"
         );
         assert!(
-            names.iter().any(|n| n == "events_delete_after_id"),
+            names.iter().any(|n| n == "es_events_delete_after_id"),
             "missing the eviction index, the shape the conformance test measures against; \
              found {names:?}"
         );
         assert!(
-            names.iter().any(|n| n == "link_edges_source_id"),
-            "missing the index for link_edges' source-side cascade; found {names:?}"
+            names.iter().any(|n| n == "es_link_edges_source_id"),
+            "missing the index for es_link_edges' source-side cascade; found {names:?}"
         );
     }
 }

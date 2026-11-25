@@ -16,10 +16,10 @@
 //! and an eviction cutoff is carried by the entry that triggers it
 //! (`docs/adr/0005-log-driven-ttl-eviction.md`).
 
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
-use turso_core::{Connection, LimboError, Value};
+use turso_core::{LimboError, Value};
+
+use crate::storage::turso_db::{Conn, Sql};
 
 use crate::bundle::{self, Headers};
 
@@ -36,19 +36,19 @@ use crate::bundle::{self, Headers};
 /// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` calls
 /// `ASCENDING_INDEX` and measures production against.
 ///
-/// `link_edges` is the reverse index over `es-links`: one row per entry, `source_id` being the
-/// event that carries the link and `target_id` the event it names. Both ids reference `events`
+/// `es_link_edges` is the reverse index over `es-links`: one row per entry, `source_id` being the
+/// event that carries the link and `target_id` the event it names. Both ids reference `es_events`
 /// with `ON DELETE CASCADE`, so an edge goes away when either end is evicted
 /// (`turso-conformance/tests/claim_on_delete_cascade.rs`). The primary key's order serves
 /// [`links_to`]; the `source_id` index serves the cascade from the source side. The cascade runs
 /// inside the eviction chunk's `DELETE`, so a chunk's bound counts events, not edges: evicting a
 /// target that many events link to deletes all of those edges in the same `apply()`.
 ///
-/// `PRAGMA foreign_keys` is per connection and off by default, so it lives here, in the SQL every
-/// connection to this schema runs on open.
+/// The cascade needs `PRAGMA foreign_keys`, which is per connection and off by default. This SQL
+/// runs only when the group db is created, so the pragma is not here: `turso_db::open` turns it
+/// on for the connection it makes.
 pub const INIT_SQL: &str = "\
-    PRAGMA foreign_keys = ON; \
-    CREATE TABLE IF NOT EXISTS events ( \
+    CREATE TABLE IF NOT EXISTS es_events ( \
         id TEXT PRIMARY KEY, \
         log_index INTEGER NOT NULL, \
         part INTEGER NOT NULL, \
@@ -59,19 +59,25 @@ pub const INIT_SQL: &str = "\
         ingested_at INTEGER NOT NULL, \
         delete_after INTEGER \
     ); \
-    CREATE INDEX IF NOT EXISTS events_topic_log_index ON events (topic, log_index); \
-    CREATE INDEX IF NOT EXISTS events_delete_after_id ON events (delete_after, id); \
-    CREATE TABLE IF NOT EXISTS link_edges ( \
+    CREATE INDEX IF NOT EXISTS es_events_topic_log_index ON es_events (topic, log_index); \
+    CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id); \
+    CREATE TABLE IF NOT EXISTS es_link_edges ( \
         link_key TEXT NOT NULL, \
-        target_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, \
-        source_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, \
+        target_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
+        source_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
         PRIMARY KEY (target_id, link_key, source_id) \
     ); \
-    CREATE INDEX IF NOT EXISTS link_edges_source_id ON link_edges (source_id);\
+    CREATE INDEX IF NOT EXISTS es_link_edges_source_id ON es_link_edges (source_id);\
 ";
 
 /// The event store's table name, and `events.ttl_chunk`'s target.
-pub const EVENTS_TABLE: &str = "events";
+pub const EVENTS_TABLE: &str = "es_events";
+
+/// The reverse index over `es-links`; see [`INIT_SQL`].
+pub const LINK_EDGES_TABLE: &str = "es_link_edges";
+
+/// The core tables [`INIT_SQL`] creates.
+pub const TABLES: &[&str] = &[EVENTS_TABLE, LINK_EDGES_TABLE];
 
 /// One event as it lives in the store.
 ///
@@ -125,8 +131,8 @@ fn nullable_int_at(row: &turso_core::Row, index: usize) -> Result<Option<i64>, L
 /// nothing outlives an event row for dedup purposes, so an evicted event's id is
 /// free to arrive again. That is only deterministic because eviction is
 /// log-anchored — see `docs/adr/0005-log-driven-ttl-eviction.md`.
-pub fn contains(conn: &Arc<Connection>, id: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare("SELECT 1 FROM events WHERE id = ? LIMIT 1")?;
+pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
+    let mut stmt = conn.prepare(Sql::new("SELECT 1 FROM es_events WHERE id = ? LIMIT 1")?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
@@ -141,13 +147,13 @@ pub fn contains(conn: &Arc<Connection>, id: &str) -> Result<bool, LimboError> {
 /// `ON CONFLICT DO NOTHING` rather than a plain `INSERT`: a dedup conflict is
 /// never a failure in either atomicity mode, so it must not be able to abort the
 /// transaction its bundle-mates are landing in.
-pub fn insert(conn: &Arc<Connection>, event: StoredEvent) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(
-        "INSERT INTO events \
+pub fn insert(conn: &Conn, event: StoredEvent) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "INSERT INTO es_events \
              (id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (id) DO NOTHING",
-    )?;
+    )?)?;
     for (index, value) in row_values(event).into_iter().enumerate() {
         stmt.bind_at(position(index + 1), value)?;
     }
@@ -181,12 +187,12 @@ fn row_values(event: StoredEvent) -> [Value; 9] {
 /// `(log_index, part)` is the event's address, so ordering by it is ordering by
 /// position — which is what makes two members' stores comparable element for
 /// element.
-pub fn read_all(conn: &Arc<Connection>) -> Result<Vec<StoredEvent>, LimboError> {
+pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
     let mut out = Vec::new();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(Sql::new(
         "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
-           FROM events ORDER BY log_index, part",
-    )?;
+           FROM es_events ORDER BY log_index, part",
+    )?)?;
     stmt.run_with_row_callback(|row| {
         out.push(event_at(row, 0)?);
         Ok(())
@@ -194,7 +200,7 @@ pub fn read_all(conn: &Arc<Connection>) -> Result<Vec<StoredEvent>, LimboError> 
     Ok(out)
 }
 
-/// The nine `events` columns, in `read_all`'s order, starting at column `first`.
+/// The nine `es_events` columns, in `read_all`'s order, starting at column `first`.
 fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
     let log_index: i64 = row.get(first + 1)?;
     let part: i64 = row.get(first + 2)?;
@@ -213,13 +219,13 @@ fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboErr
 
 /// Replace the whole store with a checkpoint's contents.
 ///
-/// A checkpoint carries events only; `link_edges` is rebuilt from their stored `es-links`.
+/// A checkpoint carries events only; `es_link_edges` is rebuilt from their stored `es-links`.
 /// Events are restored in position order, each followed by its own edges, so the skip rule in
 /// [`insert_links`] sees what `apply()` saw: an edge whose target sits at a later position was
 /// skipped when its source was applied, and is skipped here too.
-pub fn replace_all(conn: &Arc<Connection>, mut events: Vec<StoredEvent>) -> Result<(), LimboError> {
-    conn.execute("DELETE FROM link_edges")?;
-    conn.execute("DELETE FROM events")?;
+pub fn replace_all(conn: &Conn, mut events: Vec<StoredEvent>) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM es_link_edges")?)?;
+    conn.execute(Sql::new("DELETE FROM es_events")?)?;
     events.sort_by_key(|event| (event.log_index, event.part));
     for event in events {
         let headers: Headers = serde_json::from_slice(&event.headers).map_err(|e| {
@@ -255,20 +261,23 @@ pub fn links_in(headers: &Headers) -> Vec<(String, String)> {
 
 /// Record one edge per link from `source_id`, skipping any whose target is not stored.
 ///
-/// The skip comes from the `SELECT ... FROM events WHERE id = ?`: a missing target gives no row to
-/// insert, so the event is still stored, and a part is never rejected because some other event
-/// was evicted.
-/// The result depends only on which ids are in `events`, which is apply-visible state.
+/// The skip comes from the `SELECT ... FROM es_events WHERE id = ?`: a missing target gives no
+/// row to insert, so the event is still stored, and a part is never rejected because some other
+/// event was evicted.
+/// The result depends only on which ids are in `es_events`, which is apply-visible state.
+///
+/// Runs on the caller's `conn`, so the edges commit or roll back with the event insert they
+/// accompany: inside `apply()`'s part savepoint, or inside `replace_all`'s transaction.
 pub fn insert_links(
-    conn: &Arc<Connection>,
+    conn: &Conn,
     source_id: &str,
     links: &[(String, String)],
 ) -> Result<(), LimboError> {
     for (link_key, target_id) in links {
-        let mut stmt = conn.prepare(
-            "INSERT INTO link_edges (link_key, target_id, source_id) \
-             SELECT ?, id, ? FROM events WHERE id = ?",
-        )?;
+        let mut stmt = conn.prepare(Sql::new(
+            "INSERT INTO es_link_edges (link_key, target_id, source_id) \
+             SELECT ?, id, ? FROM es_events WHERE id = ?",
+        )?)?;
         stmt.bind_at(position(1), Value::build_text(link_key.clone()))?;
         stmt.bind_at(position(2), Value::build_text(source_id.to_string()))?;
         stmt.bind_at(position(3), Value::build_text(target_id.clone()))?;
@@ -282,7 +291,7 @@ pub fn insert_links(
 /// `link_key` narrows the result to one key. Ordered by the source's position, then by key, since
 /// one source may link to the same target under several keys.
 pub fn links_to(
-    conn: &Arc<Connection>,
+    conn: &Conn,
     target_id: &str,
     link_key: Option<&str>,
 ) -> Result<Vec<(String, StoredEvent)>, LimboError> {
@@ -291,13 +300,13 @@ pub fn links_to(
     } else {
         ""
     };
-    let mut stmt = conn.prepare(format!(
+    let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT l.link_key, e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, e.body, \
                 e.ingested_at, e.delete_after \
-           FROM link_edges l JOIN events e ON e.id = l.source_id \
+           FROM es_link_edges l JOIN es_events e ON e.id = l.source_id \
           WHERE l.target_id = ? {key_filter} \
           ORDER BY e.log_index, e.part, l.link_key"
-    ))?;
+    ))?)?;
     stmt.bind_at(position(1), Value::build_text(target_id.to_string()))?;
     if let Some(key) = link_key {
         stmt.bind_at(position(2), Value::build_text(key.to_string()))?;
@@ -329,9 +338,10 @@ fn is_plain_identifier(name: &str) -> bool {
 /// every member, or by `apply()` itself. What would not be apply-visible is
 /// which indexes back it or how it is physically laid out, and this asks
 /// neither.
-pub fn table_exists(conn: &Arc<Connection>, name: &str) -> Result<bool, LimboError> {
-    let mut stmt =
-        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")?;
+pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+    )?)?;
     stmt.bind_at(position(1), Value::build_text(name.to_string()))?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
@@ -396,7 +406,7 @@ impl std::fmt::Display for ChunkError {
 /// pill rather than a local fault, which is the one outcome this module cannot absorb. Nothing
 /// builds those tables yet, so the constraint is recorded here rather than enforced.
 pub fn chunk(
-    conn: &Arc<Connection>,
+    conn: &Conn,
     table: &str,
     cutoff: i64,
     max_events: u64,
@@ -407,14 +417,14 @@ pub fn chunk(
     if !table_exists(conn, table)? {
         return Ok(Err(ChunkError::NoSuchTable(table.to_string())));
     }
-    conn.execute(format!(
+    conn.execute(Sql::new(format!(
         "DELETE FROM {table} WHERE id IN ( \
              SELECT id FROM {table} \
               WHERE delete_after < {cutoff} \
               ORDER BY delete_after, id \
               LIMIT {max_events} \
          )"
-    ))?;
+    ))?)?;
     Ok(Ok(()))
 }
 
@@ -444,13 +454,13 @@ pub enum Probe {
 ///
 /// Unlike [`chunk`], this runs *outside* `apply()`, which is why it can afford to distinguish a
 /// missing table rather than having to fold it into a deterministic verdict.
-pub fn probe(conn: &Arc<Connection>, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
+pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
     if !is_plain_identifier(table) || !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);
     }
-    let mut stmt = conn.prepare(format!(
+    let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT 1 FROM {table} WHERE delete_after < {cutoff} LIMIT 1"
-    ))?;
+    ))?)?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
         found = true;
