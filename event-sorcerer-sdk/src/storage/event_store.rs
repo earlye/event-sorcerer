@@ -21,6 +21,8 @@ use turso_core::{LimboError, Value};
 
 use crate::storage::turso_db::{Conn, Sql};
 
+use crate::bundle::{self, Headers};
+
 /// The event store's schema.
 ///
 /// `delete_after` is deliberately **nullable**: `NULL` is the never-evict
@@ -33,6 +35,18 @@ use crate::storage::turso_db::{Conn, Sql};
 /// chunk's shape — the one
 /// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` calls
 /// `ASCENDING_INDEX` and measures production against.
+///
+/// `es_link_edges` is the reverse index over `es-links`: one row per entry, `source_id` being the
+/// event that carries the link and `target_id` the event it names. Both ids reference `es_events`
+/// with `ON DELETE CASCADE`, so an edge goes away when either end is evicted
+/// (`turso-conformance/tests/claim_on_delete_cascade.rs`). The primary key's order serves
+/// [`links_to`]; the `source_id` index serves the cascade from the source side. The cascade runs
+/// inside the eviction chunk's `DELETE`, so a chunk's bound counts events, not edges: evicting a
+/// target that many events link to deletes all of those edges in the same `apply()`.
+///
+/// The cascade needs `PRAGMA foreign_keys`, which is per connection and off by default. This SQL
+/// runs only when the group db is created, so the pragma is not here: `turso_db::open` turns it
+/// on for the connection it makes.
 pub const INIT_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS es_events ( \
         id TEXT PRIMARY KEY, \
@@ -46,11 +60,24 @@ pub const INIT_SQL: &str = "\
         delete_after INTEGER \
     ); \
     CREATE INDEX IF NOT EXISTS es_events_topic_log_index ON es_events (topic, log_index); \
-    CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id);\
+    CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id); \
+    CREATE TABLE IF NOT EXISTS es_link_edges ( \
+        link_key TEXT NOT NULL, \
+        target_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
+        source_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
+        PRIMARY KEY (target_id, link_key, source_id) \
+    ); \
+    CREATE INDEX IF NOT EXISTS es_link_edges_source_id ON es_link_edges (source_id);\
 ";
 
 /// The event store's table name, and `events.ttl_chunk`'s target.
 pub const EVENTS_TABLE: &str = "es_events";
+
+/// The reverse index over `es-links`; see [`INIT_SQL`].
+pub const LINK_EDGES_TABLE: &str = "es_link_edges";
+
+/// The core tables [`INIT_SQL`] creates.
+pub const TABLES: &[&str] = &[EVENTS_TABLE, LINK_EDGES_TABLE];
 
 /// One event as it lives in the store.
 ///
@@ -167,31 +194,129 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
            FROM es_events ORDER BY log_index, part",
     )?)?;
     stmt.run_with_row_callback(|row| {
-        let log_index: i64 = row.get(1)?;
-        let part: i64 = row.get(2)?;
-        out.push(StoredEvent {
-            id: row.get::<String>(0)?,
-            log_index: log_index as u64,
-            part: part as u32,
-            topic: row.get::<String>(3)?,
-            event_kind: row.get::<String>(4)?,
-            headers: blob_at(row, 5)?,
-            body: blob_at(row, 6)?,
-            ingested_at: row.get(7)?,
-            delete_after: nullable_int_at(row, 8)?,
-        });
+        out.push(event_at(row, 0)?);
         Ok(())
     })?;
     Ok(out)
 }
 
+/// The nine `es_events` columns, in `read_all`'s order, starting at column `first`.
+fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
+    let log_index: i64 = row.get(first + 1)?;
+    let part: i64 = row.get(first + 2)?;
+    Ok(StoredEvent {
+        id: row.get::<String>(first)?,
+        log_index: log_index as u64,
+        part: part as u32,
+        topic: row.get::<String>(first + 3)?,
+        event_kind: row.get::<String>(first + 4)?,
+        headers: blob_at(row, first + 5)?,
+        body: blob_at(row, first + 6)?,
+        ingested_at: row.get(first + 7)?,
+        delete_after: nullable_int_at(row, first + 8)?,
+    })
+}
+
 /// Replace the whole store with a checkpoint's contents.
-pub fn replace_all(conn: &Conn, events: Vec<StoredEvent>) -> Result<(), LimboError> {
+///
+/// A checkpoint carries events only; `es_link_edges` is rebuilt from their stored `es-links`.
+/// Events are restored in position order, each followed by its own edges, so the skip rule in
+/// [`insert_links`] sees what `apply()` saw: an edge whose target sits at a later position was
+/// skipped when its source was applied, and is skipped here too.
+pub fn replace_all(conn: &Conn, mut events: Vec<StoredEvent>) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM es_link_edges")?)?;
     conn.execute(Sql::new("DELETE FROM es_events")?)?;
+    events.sort_by_key(|event| (event.log_index, event.part));
     for event in events {
+        let headers: Headers = serde_json::from_slice(&event.headers).map_err(|e| {
+            LimboError::ConversionError(format!("corrupt headers on event {}: {e}", event.id))
+        })?;
+        let links = links_in(&headers);
+        let source_id = event.id.clone();
         insert(conn, event)?;
+        insert_links(conn, &source_id, &links)?;
     }
     Ok(())
+}
+
+/// A part's `es-links` entries, as `(link_key, target_id)` pairs.
+///
+/// Empty when the header is absent or is not a JSON object, and an entry whose value is not a
+/// string is left out. Neither case is an error: Gate 1 and `structural_checks` already reject
+/// such a header, and `apply()` must not return an error for one.
+pub fn links_in(headers: &Headers) -> Vec<(String, String)> {
+    let Some(raw) = headers.get(bundle::ES_LINKS) else {
+        return Vec::new();
+    };
+    let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .filter_map(|(key, value)| match value {
+            serde_json::Value::String(target) => Some((key, target)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Record one edge per link from `source_id`, skipping any whose target is not stored.
+///
+/// The skip comes from the `SELECT ... FROM es_events WHERE id = ?`: a missing target gives no
+/// row to insert, so the event is still stored, and a part is never rejected because some other
+/// event was evicted.
+/// The result depends only on which ids are in `es_events`, which is apply-visible state.
+///
+/// Runs on the caller's `conn`, so the edges commit or roll back with the event insert they
+/// accompany: inside `apply()`'s part savepoint, or inside `replace_all`'s transaction.
+pub fn insert_links(
+    conn: &Conn,
+    source_id: &str,
+    links: &[(String, String)],
+) -> Result<(), LimboError> {
+    for (link_key, target_id) in links {
+        let mut stmt = conn.prepare(Sql::new(
+            "INSERT INTO es_link_edges (link_key, target_id, source_id) \
+             SELECT ?, id, ? FROM es_events WHERE id = ?",
+        )?)?;
+        stmt.bind_at(position(1), Value::build_text(link_key.clone()))?;
+        stmt.bind_at(position(2), Value::build_text(source_id.to_string()))?;
+        stmt.bind_at(position(3), Value::build_text(target_id.clone()))?;
+        stmt.run_ignore_rows()?;
+    }
+    Ok(())
+}
+
+/// The events that link to `target_id`, each with the link key it matched under.
+///
+/// `link_key` narrows the result to one key. Ordered by the source's position, then by key, since
+/// one source may link to the same target under several keys.
+pub fn links_to(
+    conn: &Conn,
+    target_id: &str,
+    link_key: Option<&str>,
+) -> Result<Vec<(String, StoredEvent)>, LimboError> {
+    let key_filter = if link_key.is_some() {
+        "AND l.link_key = ?"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT l.link_key, e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, e.body, \
+                e.ingested_at, e.delete_after \
+           FROM es_link_edges l JOIN es_events e ON e.id = l.source_id \
+          WHERE l.target_id = ? {key_filter} \
+          ORDER BY e.log_index, e.part, l.link_key"
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(target_id.to_string()))?;
+    if let Some(key) = link_key {
+        stmt.bind_at(position(2), Value::build_text(key.to_string()))?;
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push((row.get::<String>(0)?, event_at(row, 1)?));
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Reject anything that is not a plain SQL identifier.
@@ -374,5 +499,25 @@ mod tests {
         };
         assert_eq!(bound_headers.as_ptr(), headers);
         assert_eq!(bound_body.as_ptr(), body);
+    }
+
+    #[test]
+    fn links_in_reads_string_entries_and_ignores_a_malformed_header() {
+        let links = |value: &str| {
+            let mut headers = Headers::new();
+            headers.push(bundle::ES_LINKS, value.to_string());
+            links_in(&headers)
+        };
+
+        assert_eq!(links_in(&Headers::new()), vec![]);
+        assert_eq!(
+            links(r#"{"actor":"a","physical":"b","count":3}"#),
+            vec![
+                ("actor".to_string(), "a".to_string()),
+                ("physical".to_string(), "b".to_string()),
+            ]
+        );
+        assert_eq!(links("not json"), vec![]);
+        assert_eq!(links(r#"["a"]"#), vec![]);
     }
 }

@@ -1,5 +1,5 @@
-//! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta` and
-//! `es_events` tables of the group db (`turso_db`).
+//! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
+//! `es_events` and `es_link_edges` tables of the group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
@@ -37,7 +37,11 @@ use crate::types::PartOutcome;
 use crate::types::TypeConfig;
 
 /// The tables this store writes, and nothing else does.
-pub const TABLES: &[&str] = &["es_raft_state_machine_meta", event_store::EVENTS_TABLE];
+pub const TABLES: &[&str] = &[
+    "es_raft_state_machine_meta",
+    event_store::EVENTS_TABLE,
+    event_store::LINK_EDGES_TABLE,
+];
 
 const SM_META_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS es_raft_state_machine_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
@@ -454,6 +458,78 @@ mod tests {
         assert_eq!(rows[0].body, b"from the checkpoint");
     }
 
+    fn linking(n: u8, body: &str, key: &str, target: u8) -> Part<'static> {
+        let mut part = event(n, body);
+        let target = uuid::Uuid::from_bytes([target; 16]).to_string();
+        part.headers
+            .push(bundle::ES_LINKS, format!(r#"{{"{key}":"{target}"}}"#));
+        part
+    }
+
+    async fn edges(store: &StateMachineStore) -> Vec<(String, String, String)> {
+        let conn = store.db.read().await.expect("read guard");
+        let mut out = Vec::new();
+        let mut stmt = conn
+            .prepare(
+                Sql::new(
+                    "SELECT link_key, target_id, source_id FROM es_link_edges \
+                     ORDER BY target_id, link_key, source_id",
+                )
+                .expect("checked"),
+            )
+            .expect("query edges");
+        stmt.run_with_row_callback(|row| {
+            out.push((
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<String>(2)?,
+            ));
+            Ok(())
+        })
+        .expect("step edges");
+        out
+    }
+
+    /// A checkpoint carries no edges, so installing one must rebuild `es_link_edges` to exactly what
+    /// `apply()` produced — including leaving out a link whose target arrived later.
+    #[tokio::test]
+    async fn installing_a_checkpoint_rebuilds_the_same_link_edges() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([
+                // Event 1 links to event 3 before event 3 exists: skipped at apply time.
+                entry(1, leader_stamped(vec![linking(1, "early", "next", 3)])),
+                entry(
+                    2,
+                    leader_stamped(vec![event(2, "target"), linking(3, "late", "physical", 2)]),
+                ),
+                entry(3, leader_stamped(vec![linking(4, "later", "actor", 2)])),
+            ])
+            .await
+            .expect("apply");
+        let expected = edges(&source).await;
+        assert_eq!(expected.len(), 2);
+
+        let snapshot = source.build_snapshot().await.expect("build snapshot");
+        let bytes = snapshot.snapshot.into_inner();
+
+        let mut target = open(&scratch_storage());
+        // A stale edge that the checkpoint does not contain.
+        target
+            .apply([entry(
+                1,
+                leader_stamped(vec![event(9, "stale"), linking(8, "stale source", "x", 9)]),
+            )])
+            .await
+            .expect("apply target");
+        target
+            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
+            .await
+            .expect("install snapshot");
+
+        assert_eq!(edges(&target).await, expected);
+    }
+
     /// Reopening an existing store finds its schema, its rows and the last applied log id.
     #[tokio::test]
     async fn reopening_a_store_keeps_its_events() {
@@ -473,5 +549,41 @@ mod tests {
         assert_eq!(rows[0].body, b"durable");
         let (last_applied, _membership) = reopened.applied_state().await.expect("applied state");
         assert_eq!(last_applied.map(|log_id| log_id.index), Some(1));
+    }
+
+    /// `PRAGMA foreign_keys` is per connection, so the cascade must hold on the connection a
+    /// reopened store makes, not only on the one that created the schema.
+    #[tokio::test]
+    async fn evicting_a_target_cascades_its_edges_after_a_reopen() {
+        let storage = scratch_storage();
+        {
+            let mut store = open(&storage);
+            let mut target = event(2, "target");
+            target.headers.push(bundle::ES_TTL, "1000");
+            store
+                .apply([entry(
+                    1,
+                    leader_stamped(vec![target, linking(3, "source", "physical", 2)]),
+                )])
+                .await
+                .expect("apply");
+            assert_eq!(edges(&store).await.len(), 1);
+        }
+
+        let mut reopened = open(&storage);
+        let mut chunk = crate::ttl::chunk_bundle(
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "1001500");
+        reopened
+            .apply([entry(2, bundle::encode(&chunk))])
+            .await
+            .expect("apply eviction");
+
+        let rows = reopened.read_events().await.expect("read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, b"source");
+        assert_eq!(edges(&reopened).await, vec![]);
     }
 }

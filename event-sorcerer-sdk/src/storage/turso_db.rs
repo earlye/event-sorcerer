@@ -87,6 +87,9 @@ const CORE_PREFIX: &str = "es_";
 /// `turso-conformance/tests/claim_orphan_wal_policy.rs` pins that both the default `Replay` and
 /// this `Discard` setting discard the orphan WAL after a rolled-back init.
 ///
+/// The connection runs with `PRAGMA foreign_keys = ON`: the pragma is per connection, so a schema
+/// that relies on `ON DELETE CASCADE` cannot carry it in `init_sql`, which runs only on creation.
+///
 /// `init_sql` must create every table in `tables` and no other `es_` table; the result is
 /// checked against the freshness rule before the init commits, so a drift between the two fails
 /// the first open, not the first restart.
@@ -108,7 +111,12 @@ pub fn open(
         turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)).db_opts(opts),
     )
     .with_context(context)?;
-    let db = GroupDb::new(Box::new(db.connect().with_context(context)?));
+    let conn = db.connect().with_context(context)?;
+    // Per connection, off by default, and a no-op inside a transaction, so it runs here, before
+    // the init transaction and on every open. `es_link_edges` relies on its cascades.
+    conn.execute("PRAGMA foreign_keys = ON")
+        .with_context(context)?;
+    let db = GroupDb::new(Box::new(conn));
 
     let guard = db
         .conn
@@ -940,6 +948,18 @@ mod tests {
         );
 
         open_group(&storage).expect_err("a partial schema must not open");
+    }
+
+    /// The core set is every consumer's tables together, so a db missing only the last one added
+    /// (`es_link_edges`, from a build that predates it) is partial too.
+    #[test]
+    fn a_db_missing_only_the_link_edges_table_is_refused() {
+        let storage = scratch_storage();
+        open_group(&storage).expect("create");
+        prepopulate(&storage, "DROP TABLE es_link_edges");
+
+        let err = open_group(&storage).expect_err("a partial schema must not open");
+        assert!(err.to_string().contains("es_link_edges"), "{err}");
     }
 
     /// An `es_` table outside the core list is a core schema this build does not know.

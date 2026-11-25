@@ -230,6 +230,8 @@ fn store_event(
         Ok(headers) => headers,
         Err(e) => return Ok(Outcome::Rejected(format!("headers are not encodable: {e}"))),
     };
+    let links = event_store::links_in(&part.headers);
+    let source_id = id.clone();
     event_store::insert(
         conn,
         StoredEvent {
@@ -244,6 +246,9 @@ fn store_event(
             delete_after,
         },
     )?;
+    // After the insert, so a self-link finds its own row. A duplicate returned above, so only an
+    // event that actually landed adds edges.
+    event_store::insert_links(conn, &source_id, &links)?;
     Ok(Outcome::Applied)
 }
 
@@ -347,7 +352,7 @@ mod tests {
     fn store() -> Handle {
         let (db, _) = turso_db::open(
             &scratch_storage(),
-            &[event_store::EVENTS_TABLE],
+            event_store::TABLES,
             event_store::INIT_SQL,
         )
         .expect("open");
@@ -1032,6 +1037,243 @@ mod tests {
         assert_eq!(rows[0].body, b"first");
     }
 
+    fn with_links(mut part: Part<'static>, links: &str) -> Part<'static> {
+        part.headers.push(bundle::ES_LINKS, links.to_string());
+        part
+    }
+
+    /// `part` with an `es-links` header holding the single entry `key` → `target`.
+    fn with_link(part: Part<'static>, key: &str, target: &str) -> Part<'static> {
+        with_links(part, &format!(r#"{{"{key}":"{target}"}}"#))
+    }
+
+    fn edge_count(db: &Handle) -> i64 {
+        let mut count = 0;
+        let conn = db.blocking_read().expect("read guard");
+        let mut stmt = conn
+            .prepare(Sql::new("SELECT COUNT(*) FROM es_link_edges").expect("checked"))
+            .expect("count edges");
+        stmt.run_with_row_callback(|row| {
+            count = row.get::<i64>(0)?;
+            Ok(())
+        })
+        .expect("step count");
+        count
+    }
+
+    /// `(link_key, source body)` for each event linking to `target`.
+    fn linked_from(db: &Handle, target: &str, key: Option<&str>) -> Vec<(String, String)> {
+        event_store::links_to(&db.blocking_read().expect("read guard"), target, key)
+            .expect("links_to")
+            .into_iter()
+            .map(|(key, event)| (key, String::from_utf8(event.body).expect("utf8 body")))
+            .collect()
+    }
+
+    fn evict_below(db: &Handle, log_index: u64, cutoff: i64) {
+        let mut chunk = ttl::chunk_bundle(ttl::EVENTS_TTL_CHUNK, &ttl::TtlChunkBody::events(10));
+        chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, cutoff.to_string());
+        let result = apply(db, log_index, &bundle::encode(&chunk));
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+    }
+
+    #[test]
+    fn links_become_edges_that_links_to_finds_with_or_without_a_key() {
+        let db = store();
+        let target = id(1);
+        apply(
+            &db,
+            1,
+            &stamped(Bundle::single(event(&target, "alpha", "target")), None),
+        );
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    with_links(
+                        event(&id(2), "alpha", "both keys"),
+                        &format!(r#"{{"physical":"{target}","actor":"{target}"}}"#),
+                    ),
+                    with_link(event(&id(3), "beta", "physical only"), "physical", &target),
+                ],
+            ),
+            None,
+        );
+
+        assert_eq!(
+            verdicts(&apply(&db, 2, &message)),
+            vec![Outcome::Applied, Outcome::Applied]
+        );
+
+        let pair = |key: &str, body: &str| (key.to_string(), body.to_string());
+        assert_eq!(
+            linked_from(&db, &target, None),
+            vec![
+                pair("actor", "both keys"),
+                pair("physical", "both keys"),
+                pair("physical", "physical only"),
+            ]
+        );
+        assert_eq!(
+            linked_from(&db, &target, Some("physical")),
+            vec![
+                pair("physical", "both keys"),
+                pair("physical", "physical only")
+            ]
+        );
+        assert_eq!(linked_from(&db, &target, Some("acks")), vec![]);
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
+    }
+
+    #[test]
+    fn a_link_to_a_missing_target_is_skipped_and_the_event_still_lands() {
+        let db = store();
+        let part = with_link(event(&id(1), "alpha", "orphan"), "physical", &id(9));
+
+        let result = apply(&db, 1, &stamped(Bundle::single(part), None));
+
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert_eq!(stored(&db).len(), 1);
+        assert_eq!(edge_count(&db), 0);
+    }
+
+    /// Parts apply in order, so a link to a later part of the same bundle finds no row and is
+    /// skipped, while a link to an earlier part is recorded.
+    #[test]
+    fn a_link_within_a_bundle_is_recorded_only_toward_an_earlier_part() {
+        let db = store();
+
+        apply(&db, 1, &forward_and_backward_links());
+
+        assert_eq!(stored(&db).len(), 2);
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
+        assert_eq!(
+            linked_from(&db, &id(1), None),
+            vec![("previous".to_string(), "second".to_string())]
+        );
+    }
+
+    /// Two parts that link to each other: the first forward to the second, the second back.
+    fn forward_and_backward_links() -> Vec<u8> {
+        stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    with_link(event(&id(1), "alpha", "first"), "next", &id(2)),
+                    with_link(event(&id(2), "alpha", "second"), "previous", &id(1)),
+                ],
+            ),
+            None,
+        )
+    }
+
+    /// `replace_all` restores events in position order whatever order it is handed them in, so
+    /// it records the same edges `apply()` did: the backward link, not the forward one.
+    #[test]
+    fn replace_all_rebuilds_edges_in_position_order_whatever_the_input_order() {
+        let db = store();
+        apply(&db, 1, &forward_and_backward_links());
+        let mut events = stored(&db);
+        events.reverse();
+
+        let tx = db.blocking_begin().expect("begin");
+        event_store::replace_all(&tx, events).expect("replace_all");
+        tx.commit().expect("commit");
+
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
+        assert_eq!(
+            linked_from(&db, &id(1), None),
+            vec![("previous".to_string(), "second".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_self_link_is_recorded() {
+        let db = store();
+        let part = with_link(event(&id(1), "alpha", "me"), "self", &id(1));
+
+        apply(&db, 1, &stamped(Bundle::single(part), None));
+
+        assert_eq!(
+            linked_from(&db, &id(1), None),
+            vec![("self".to_string(), "me".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_event_adds_no_edges() {
+        let db = store();
+        let targets = Bundle::new(
+            Headers::new(),
+            vec![event(&id(1), "alpha", "a"), event(&id(2), "alpha", "b")],
+        );
+        apply(&db, 1, &stamped(targets, None));
+        let source = |key: &str, target: &str| {
+            Bundle::single(with_link(event(&id(3), "alpha", "source"), key, target))
+        };
+        apply(&db, 2, &stamped(source("physical", &id(1)), None));
+
+        // Same id, different links: the duplicate is dropped, and so are its links.
+        let result = apply(&db, 3, &stamped(source("actor", &id(2)), None));
+
+        assert_eq!(verdicts(&result), vec![Outcome::Duplicate]);
+        assert_eq!(edge_count(&db), 1);
+        assert_eq!(linked_from(&db, &id(2), None), vec![]);
+    }
+
+    #[test]
+    fn evicting_the_target_cascades_its_edges_away() {
+        let db = store();
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    with_ttl(event(&id(1), "alpha", "target"), 1_000),
+                    with_link(event(&id(2), "alpha", "source"), "physical", &id(1)),
+                ],
+            ),
+            None,
+        );
+        apply(&db, 1, &message);
+        assert_eq!(edge_count(&db), 1);
+
+        evict_below(&db, 2, INGESTED_AT + 1_500);
+
+        let rows = stored(&db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, b"source");
+        assert_eq!(edge_count(&db), 0);
+    }
+
+    #[test]
+    fn evicting_the_source_cascades_its_edges_away() {
+        let db = store();
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    event(&id(1), "alpha", "target"),
+                    with_ttl(
+                        with_link(event(&id(2), "alpha", "source"), "physical", &id(1)),
+                        1_000,
+                    ),
+                ],
+            ),
+            None,
+        );
+        apply(&db, 1, &message);
+        assert_eq!(edge_count(&db), 1);
+
+        evict_below(&db, 2, INGESTED_AT + 1_500);
+
+        let rows = stored(&db);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, b"target");
+        assert_eq!(edge_count(&db), 0);
+    }
+
     /// The probe distinguishes "nothing expired" from "no such table".
     ///
     /// Collapsing the two is what would make a misconfigured projection type look exactly like
@@ -1054,16 +1296,18 @@ mod tests {
         );
     }
 
-    /// The schema really does create both indexes.
+    /// The schema really does create its indexes.
     ///
-    /// Neither is needed for correctness — the chunk is ordered by the query precisely so that
-    /// it does not depend on a plan — which is why deleting both `CREATE INDEX` lines leaves
-    /// every other test green. But `event_store::INIT_SQL`'s doc and
+    /// None is needed for correctness, which is why deleting the `CREATE INDEX` lines leaves
+    /// every other test green: the eviction chunk is ordered by its query so that it does not
+    /// depend on a plan, and without `es_link_edges_source_id` the source-side cascade
+    /// scans `es_link_edges` instead of failing. But `event_store::INIT_SQL`'s doc and
     /// `claim_bounded_eviction_chunk.rs` both assert `(delete_after, id)` is "the shape
-    /// production actually has", and that cross-reference should be true rather than
-    /// aspirational. It incidentally pins that a multi-statement `execute` runs every statement.
+    /// production actually has", and `INIT_SQL`'s doc names `es_link_edges_source_id` as serving
+    /// that cascade; those cross-references should be true rather than aspirational.
+    /// It incidentally pins that a multi-statement `execute` runs every statement.
     #[test]
-    fn the_schema_creates_both_indexes() {
+    fn the_schema_creates_its_indexes() {
         let db = store();
         let mut names = Vec::new();
         let conn = db.blocking_read().expect("read guard");
@@ -1086,6 +1330,10 @@ mod tests {
             names.iter().any(|n| n == "es_events_delete_after_id"),
             "missing the eviction index, the shape the conformance test measures against; \
              found {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "es_link_edges_source_id"),
+            "missing the index for es_link_edges' source-side cascade; found {names:?}"
         );
     }
 }

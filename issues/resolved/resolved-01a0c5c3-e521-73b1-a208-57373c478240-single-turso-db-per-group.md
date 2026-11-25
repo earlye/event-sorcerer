@@ -89,9 +89,17 @@ section are to `origin/main` before the change:
 | `meta` | `es_raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:42-43`) |
 | `sm_meta` | `es_raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs:44-46`) |
 | `events` | `es_events` | state machine | — |
+| `link_edges` (added on main by #24) | `es_link_edges` | state machine | — |
 
-The indexes follow: `es_events_topic_log_index` and
-`es_events_delete_after_id`.
+The indexes follow: `es_events_topic_log_index`,
+`es_events_delete_after_id` and `es_link_edges_source_id`.
+
+The core set is therefore `es_raft_log`, `es_raft_log_meta`,
+`es_raft_state_machine_meta`, `es_events` and `es_link_edges`.
+`es_link_edges` references `es_events` with `ON DELETE CASCADE`, so the
+open path turns on `PRAGMA foreign_keys` for its connection on every
+open. The pragma is per connection, and the init SQL runs only when the
+db is created, so the pragma cannot live in the init SQL.
 
 The `es_` prefix marks event-sorcerer's **core tables**, the ones the
 SDK itself creates and the freshness rule polices (see Open path).
@@ -906,3 +914,14 @@ Implementation-time decisions.
 - The first test in `claim_checkpoint_failed_is_durable.rs`
   (`checkpoint_failed_from_commit_leaves_a_durable_commit`), which was
   red at `4769a4b` (see 2026-10-05), is green at `ff6103c3`.
+- Merging `origin/main` brought in #24, which adds the `link_edges`
+  reverse index over `es-links`. In this branch it is `es_link_edges`
+  (with index `es_link_edges_source_id`), it is created with the other
+  core tables, and it is part of the core set that `classify_schema`
+  checks, so a db that lacks it is a partial core set and is refused.
+  Its inserts take the caller's `&Conn`, so they land in the same part
+  savepoint as the event insert they accompany, and `replace_all`
+  rebuilds them inside the install transaction. Main put
+  `PRAGMA foreign_keys = ON` in the init SQL, which here runs only on
+  creation, so `turso_db::open` now runs the pragma on its connection
+  before the init transaction, on every open.
