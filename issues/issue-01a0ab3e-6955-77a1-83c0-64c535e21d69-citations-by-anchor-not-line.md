@@ -132,3 +132,14 @@ guarantees them too.
   line to find the commit that introduced it, then cite main as of that
   commit. (I proposed this rule alongside option 1. The user answered "1"
   and didn't object to the rule.)
+- Q: How should we cite upstream turso code (~40 citations), given that
+  turso isn't in our repo and the pin changed in PR #21? — A:
+  `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The turso sha comes
+  from `Cargo.lock` as of the commit that introduced the citation. Put the
+  repo name in front so that nobody looks up the sha in our repo. These
+  citations are always evidence, so they get no symbol form. Add a
+  sentence to `standards.md` describing this form for citations into
+  other repos. Rejected: an indirect "turso pin as of our commit X" form,
+  because it takes two steps to reconstruct. Also rejected: re-reading
+  every citation against today's `ff6103c3`, because that changes what the
+  author actually read.
