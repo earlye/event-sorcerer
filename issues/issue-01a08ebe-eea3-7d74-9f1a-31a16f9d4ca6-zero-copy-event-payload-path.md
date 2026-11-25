@@ -132,3 +132,9 @@ payload becomes a JSON number array.
   UTF-8 replacement, or the leader's stamp has to produce a new value.
   `multer` would still leave the outer headers and the reserved envelope
   media type to us, and it would add a dependency and a fork.
+- Addendum (user): when the parser lowercases a header name that wasn't
+  lowercase, it logs a warning such as `header XYZ was renamed to header
+  xyz` (via `tracing::warn!`), so that clients sending uppercase names can
+  be found. The leader re-encodes the stamped bundle with lowercase names
+  (`node.rs`, `bundle::encode`), so replicas decoding the log will not
+  repeat the warning; it fires once per submission, on the leader.
