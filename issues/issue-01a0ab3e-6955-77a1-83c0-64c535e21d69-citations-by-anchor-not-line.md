@@ -159,3 +159,17 @@ guarantees them too.
   with no compiling, in the style of `check-turso-pin`. Rejected: a
   non-blocking warning, because warnings get ignored. That is how about
   160 new line-number citations got in after the convention landed.
+- Q: How should text that mentions a line number without being a
+  citation (quoted old citations, grill logs, panic locations) get past
+  the check? — A: For now, an opt-out marker at the end of the line:
+  `<!-- not-a-citation -->` in markdown, `// not-a-citation` in Rust.
+  Pasted output goes in code blocks, which are already exempt. Rejected:
+  a list of exempt files, because it lets later real citations in those
+  files through. Also rejected for now: block markers. **Alternative to
+  remember:** turn it around and give citations an explicit prefix, such
+  as `citation:file.rs:32@<sha>`. The check would then validate only
+  prefixed text, and anything else that looks like `file:N` would be
+  plain text. That makes citations unambiguous and removes the need for
+  opt-out markers. It also requires every citation to carry the prefix,
+  so the check would have to catch unprefixed ones some other way, or
+  accept that it misses them.
