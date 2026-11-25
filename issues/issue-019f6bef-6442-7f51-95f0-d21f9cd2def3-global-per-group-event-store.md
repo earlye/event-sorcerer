@@ -508,4 +508,17 @@ nothing in this design is waiting on the storage engine any more.
   response that does not exist yet. `topic.created` /
   `topic.changed { recalculateExisting }` and the topic registry move
   to a new issue. Both follow-on issue edits are made in this PR.
+- Q: What does `apply()` do with an `es-links` entry whose target id is
+  not in `events` (evicted, never published, a typo, or a later part of
+  the same bundle)? — A: **Skip that edge and store the event anyway.**
+  The event keeps its `es-links` header; only the reverse-index row is
+  missing. This is deterministic, since every member holds the same
+  `events` rows at the same log index, and it keeps a publish from
+  failing because of another event's retention. Rejected: a Gate 2
+  "link target not found" rejection (publishing would depend on the
+  target's retention), and dropping the `target_id` foreign key (loses
+  the cascade cleanup). Defaults accepted alongside: snapshots keep
+  their format and `link_edges` is rebuilt from stored `es-links`
+  headers on install; a duplicate event skipped by `ON CONFLICT DO
+  NOTHING` adds no edges.
 
