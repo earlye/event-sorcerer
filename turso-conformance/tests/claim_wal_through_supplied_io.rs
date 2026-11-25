@@ -23,7 +23,12 @@ use turso_core::OpenFlags;
 
 /// Opens `name` on `io`, then writes enough that the WAL must exist.
 fn write_through(io: Arc<dyn turso_core::IO>, name: &str) -> Arc<turso_core::Connection> {
-    let db = turso_core::Database::open_file(io, name).expect("open");
+    let db = turso_core::Database::open(
+        io,
+        name,
+        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)),
+    )
+    .expect("open");
     let conn = db.connect().expect("connect");
     conn.execute("CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)")
         .expect("create table");

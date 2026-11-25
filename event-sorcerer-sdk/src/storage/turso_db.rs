@@ -101,12 +101,10 @@ pub fn open(
         },
     );
     let context = || format!("opening group db {:?}", storage.name);
-    let db = turso_core::Database::open_file_with_flags(
+    let db = turso_core::Database::open(
         storage.io.clone(),
         &storage.name,
-        turso_core::OpenFlags::default(),
-        opts,
-        None,
+        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)).db_opts(opts),
     )
     .with_context(context)?;
     let db = GroupDb::new(Box::new(db.connect().with_context(context)?));
@@ -767,8 +765,12 @@ mod tests {
 
     /// Writes `sql` into the db at `storage` with plain turso, as some other program would.
     fn prepopulate(storage: &Storage, sql: &str) {
-        let db =
-            turso_core::Database::open_file(storage.io.clone(), &storage.name).expect("open raw");
+        let db = turso_core::Database::open(
+            storage.io.clone(),
+            &storage.name,
+            turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)),
+        )
+        .expect("open raw");
         db.connect().expect("connect").execute(sql).expect("seed");
     }
 

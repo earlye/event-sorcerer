@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use turso_conformance::Scratch;
-use turso_core::{DatabaseOpts, EmptyDb, OpenFlags, OrphanWalPolicy, ReadOnlyOrphanWal};
+use turso_core::{DatabaseOpts, EmptyDb, OrphanWalPolicy, ReadOnlyOrphanWal};
 
 const EVENT_SORCERER: OrphanWalPolicy = OrphanWalPolicy::Discard {
     empty: EmptyDb::ZeroBytes,
@@ -34,12 +34,11 @@ enum WipedDb {
 
 fn open(path: &str, policy: OrphanWalPolicy) -> Arc<turso_core::Connection> {
     let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().expect("io"));
-    let db = turso_core::Database::open_file_with_flags(
+    let db = turso_core::Database::open(
         io,
         path,
-        OpenFlags::default(),
-        DatabaseOpts::new().with_orphan_wal_policy(policy),
-        None,
+        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_orphan_wal_policy(policy)),
     )
     .expect("open");
     db.connect().expect("connect")

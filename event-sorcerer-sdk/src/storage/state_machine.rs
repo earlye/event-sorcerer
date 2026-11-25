@@ -249,7 +249,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let events: Vec<StoredEvent> = serde_json::from_slice(&data).map_err(to_io)?;
 
         let tx = self.db.begin().await.map_err(to_io)?;
-        event_store::replace_all(&tx, &events).map_err(to_io)?;
+        event_store::replace_all(&tx, events).map_err(to_io)?;
         if let Some(log_id) = &meta.last_log_id {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
@@ -346,7 +346,7 @@ mod tests {
         bundle::encode(&bundle)
     }
 
-    fn event(n: u8, body: &str) -> Part {
+    fn event(n: u8, body: &str) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());

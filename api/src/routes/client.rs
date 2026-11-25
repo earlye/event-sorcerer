@@ -114,7 +114,7 @@ fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, St
         let value = value
             .to_str()
             .map_err(|_| format!("header {name} is not valid ASCII; percent-encode it"))?;
-        collected.push(name, value.to_string());
+        collected.push(name, value);
     }
     Ok(bundle::compose_message(&collected, body))
 }

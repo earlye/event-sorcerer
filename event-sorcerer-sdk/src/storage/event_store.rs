@@ -120,29 +120,39 @@ pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
 /// `ON CONFLICT DO NOTHING` rather than a plain `INSERT`: a dedup conflict is
 /// never a failure in either atomicity mode, so it must not be able to abort the
 /// transaction its bundle-mates are landing in.
-pub fn insert(conn: &Conn, event: &StoredEvent) -> Result<(), LimboError> {
+pub fn insert(conn: &Conn, event: StoredEvent) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(
         "INSERT INTO es_events \
              (id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (id) DO NOTHING",
     )?)?;
-    stmt.bind_at(position(1), Value::build_text(event.id.clone()))?;
-    stmt.bind_at(position(2), Value::from_i64(event.log_index as i64))?;
-    stmt.bind_at(position(3), Value::from_i64(event.part as i64))?;
-    stmt.bind_at(position(4), Value::build_text(event.topic.clone()))?;
-    stmt.bind_at(position(5), Value::build_text(event.event_kind.clone()))?;
-    stmt.bind_at(position(6), Value::Blob(event.headers.clone()))?;
-    stmt.bind_at(position(7), Value::Blob(event.body.clone()))?;
-    stmt.bind_at(position(8), Value::from_i64(event.ingested_at))?;
-    stmt.bind_at(
-        position(9),
+    for (index, value) in row_values(event).into_iter().enumerate() {
+        stmt.bind_at(position(index + 1), value)?;
+    }
+    stmt.run_ignore_rows()
+}
+
+/// The values `insert` binds, in the column order of its `INSERT`. Takes the event by value so
+/// its headers and body move into the bound blobs rather than being copied here. turso still
+/// copies bound blobs internally (see
+/// `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
+fn row_values(event: StoredEvent) -> [Value; 9] {
+    [
+        /* 0: id */ Value::build_text(event.id),
+        /* 1: log_index */ Value::from_i64(event.log_index as i64),
+        /* 2: part */ Value::from_i64(event.part as i64),
+        /* 3: topic */ Value::build_text(event.topic),
+        /* 4: event_kind */ Value::build_text(event.event_kind),
+        /* 5: headers */ Value::Blob(event.headers),
+        /* 6: body */ Value::Blob(event.body),
+        /* 7: ingested_at */ Value::from_i64(event.ingested_at),
+        /* 8: delete_after */
         match event.delete_after {
             Some(at) => Value::from_i64(at),
             None => Value::Null,
         },
-    )?;
-    stmt.run_ignore_rows()
+    ]
 }
 
 /// Every stored event, in position order.
@@ -176,7 +186,7 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
 }
 
 /// Replace the whole store with a checkpoint's contents.
-pub fn replace_all(conn: &Conn, events: &[StoredEvent]) -> Result<(), LimboError> {
+pub fn replace_all(conn: &Conn, events: Vec<StoredEvent>) -> Result<(), LimboError> {
     conn.execute(Sql::new("DELETE FROM es_events")?)?;
     for event in events {
         insert(conn, event)?;
@@ -332,4 +342,37 @@ pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError>
         Ok(())
     })?;
     Ok(if found { Probe::Expired } else { Probe::Quiet })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_an_event_moves_its_headers_and_body_rather_than_copying_them() {
+        let event = StoredEvent {
+            id: "id".to_string(),
+            log_index: 1,
+            part: 0,
+            topic: "t".to_string(),
+            event_kind: "k".to_string(),
+            headers: b"[]".to_vec(),
+            body: b"payload".to_vec(),
+            ingested_at: 0,
+            delete_after: None,
+        };
+        let headers = event.headers.as_ptr();
+        let body = event.body.as_ptr();
+
+        let values = row_values(event);
+
+        let Value::Blob(bound_headers) = &values[5] else {
+            panic!("headers should bind as a blob, got {:?}", values[5]);
+        };
+        let Value::Blob(bound_body) = &values[6] else {
+            panic!("body should bind as a blob, got {:?}", values[6]);
+        };
+        assert_eq!(bound_headers.as_ptr(), headers);
+        assert_eq!(bound_body.as_ptr(), body);
+    }
 }

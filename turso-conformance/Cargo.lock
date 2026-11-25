@@ -73,9 +73,9 @@ dependencies = [
 
 [[package]]
 name = "antithesis_sdk"
-version = "0.2.9"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08410fcac93669a476c006cd6c4512ac1e2b30fd117231a5d55d8a2c76599b82"
+checksum = "a8ed6751597568a284314fd9e2db420665898600109dedc7d8d9b588f00ae9c4"
 dependencies = [
  "libc",
  "libloading",
@@ -463,8 +463,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -474,9 +476,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -486,9 +490,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1343,6 +1349,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "simdutf8"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
 name = "simsimd"
 version = "6.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1572,8 +1584,8 @@ dependencies = [
 
 [[package]]
 name = "turso_core"
-version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
+version = "0.8.0"
+source = "git+https://github.com/earlye-forks/turso.git#ff6103c3017e7affdb34e9b25eb42cabe5a790e7"
 dependencies = [
  "aegis",
  "aes",
@@ -1596,6 +1608,8 @@ dependencies = [
  "either",
  "fallible-iterator",
  "fastbloom",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
  "hex",
  "icu_collator",
  "icu_locale",
@@ -1621,6 +1635,7 @@ dependencies = [
  "ryu",
  "serde_json",
  "shuttle",
+ "simdutf8",
  "simsimd",
  "smallvec",
  "strum",
@@ -1640,8 +1655,8 @@ dependencies = [
 
 [[package]]
 name = "turso_ext"
-version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
+version = "0.8.0"
+source = "git+https://github.com/earlye-forks/turso.git#ff6103c3017e7affdb34e9b25eb42cabe5a790e7"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -1650,8 +1665,8 @@ dependencies = [
 
 [[package]]
 name = "turso_macros"
-version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
+version = "0.8.0"
+source = "git+https://github.com/earlye-forks/turso.git#ff6103c3017e7affdb34e9b25eb42cabe5a790e7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1660,8 +1675,8 @@ dependencies = [
 
 [[package]]
 name = "turso_parser"
-version = "0.7.0"
-source = "git+https://github.com/earlye-forks/turso.git#4769a4bc6f461f23622a51c220497260584a15bc"
+version = "0.8.0"
+source = "git+https://github.com/earlye-forks/turso.git#ff6103c3017e7affdb34e9b25eb42cabe5a790e7"
 dependencies = [
  "bitflags",
  "memchr",

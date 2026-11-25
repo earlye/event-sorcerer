@@ -326,12 +326,11 @@ fn platform_io() -> Arc<dyn IO> {
 }
 
 fn open(io: Arc<dyn IO>, path: &str) -> Arc<Database> {
-    Database::open_file_with_flags(
+    Database::open(
         io,
         path,
-        OpenFlags::default(),
-        DatabaseOpts::new().with_orphan_wal_policy(EVENT_SORCERER),
-        None,
+        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_orphan_wal_policy(EVENT_SORCERER)),
     )
     .expect("open")
 }
