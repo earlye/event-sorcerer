@@ -41,9 +41,16 @@ fork change. The user preferred the fork route.
 
 ## Blocked by
 
-- The nqaf turso-fork issue for read-only connections / `PRAGMA
-  query_only` in `earlye/nqaf`. nqaf-secretary will provide its path.
-- A turso pin bump that includes that fork change.
+- `earlye/nqaf`
+  `issues/issue-01a214ea-e6d4-7448-82a9-701af272e82c-turso-read-only-connection-guard.md`
+  (ticket `701af272e82c`). It records two options:
+  1. `PRAGMA query_only`, if turso at the current pin `ff6103c3`
+     already honours it. In that case no fork change is needed, and
+     neither is a pin bump. nqaf-secretary is checking this.
+  2. A read-only `Connection` on the same `Database`, which needs a
+     fork change.
+- If option 2 is needed, a turso pin bump that includes the fork
+  change.
 
 ## Relevant files
 
