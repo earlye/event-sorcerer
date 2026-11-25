@@ -50,6 +50,13 @@ each claim actually holds. The red set is the NQAF backlog, in runnable form.
   conformance` recipe exists; the CI half is tracked as
   `issues/issue-01a06d04-...-run-turso-conformance-in-ci.md` and is **not done**,
   so today this consequence is live rather than mitigated.
+  *Update 2026-11-25:* the CI half is now done. The `conformance` job in
+  `.github/workflows/ci.yml` runs on every pull request and push to `main`, and
+  is not a required check. It keeps the two tiers apart: smoke red, or zero
+  smoke tests run, turns the check red; a red claim leaves the check green and
+  is reported as a warning annotation and a line in the job summary that names
+  the claim. The blocking `test` job also runs `just check-turso-pin`, which
+  compares the two lockfiles' turso revisions without compiling.
 - A failing conformance test is the strongest form of the NQAF ask that
   `standards.md` prescribes: the patch prompt ships with its own reproducer,
   and the same test becomes the acceptance check when the patch lands.
