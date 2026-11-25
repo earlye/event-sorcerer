@@ -494,3 +494,18 @@ nothing in this design is waiting on the storage engine any more.
   `generational-archival` with it. Immortality stays possible but
   becomes a deliberate group-level decision.
 
+### 2026-11-25 (grilled from `md-issue-fix`)
+
+- Q: What does this issue's PR own, given that the shared `events`
+  table, per-event `delete_after`, the governing TTL ceiling and
+  log-anchored eviction already landed under the bundle-mechanism
+  issue? — A: **Only the `link_edges` storage layer**: the table with
+  its two `ON DELETE CASCADE` foreign keys, `PRAGMA foreign_keys = ON`,
+  populating it from `es-links` during apply, and an `event_store`
+  reverse-lookup function (optionally filtered by link key), with
+  tests. The two `GET .../{id}/links[/{key}]` routes move to
+  `events-api`, which owns `/events/v1` and the `multipart/mixed`
+  response that does not exist yet. `topic.created` /
+  `topic.changed { recalculateExisting }` and the topic registry move
+  to a new issue. Both follow-on issue edits are made in this PR.
+
