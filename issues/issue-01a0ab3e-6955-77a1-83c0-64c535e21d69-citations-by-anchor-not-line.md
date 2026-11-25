@@ -173,3 +173,15 @@ guarantees them too.
   opt-out markers. It also requires every citation to carry the prefix,
   so the check would have to catch unprefixed ones some other way, or
   accept that it misses them.
+- Q: How should the PR be structured? — A: One PR, with commits in
+  dependency order:
+  1. `standards.md` additions;
+  2. anchors in the target markdown files;
+  3. one commit per citing file, converting its citations;
+  4. last, the `check-citations` recipe and CI job.
+
+  Rejected: two PRs (the check non-blocking first, then the conversion),
+  because each PR would have to re-check citations into files that the
+  other one moved. Accepted consequence: once the check is on main, any
+  open branch that still has old-style citations fails CI the next time
+  it merges main.
