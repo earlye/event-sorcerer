@@ -30,7 +30,7 @@ fn setup(tag: &str) -> (Scratch, Conn, Conn) {
 
 fn insert_batch(conn: &Conn, keys: impl IntoIterator<Item = i64>) -> turso_core::Result<()> {
     for k in keys {
-        conn.execute(&format!(
+        conn.execute(format!(
             "INSERT INTO events (k, payload) VALUES ({k}, 'p{k}')"
         ))?;
     }
@@ -171,7 +171,7 @@ fn claim_1b_concurrent_upserts_scattered_keys_do_not_conflict() {
 
 fn upsert(conn: &Conn, keys: impl IntoIterator<Item = i64>) -> turso_core::Result<()> {
     for k in keys {
-        conn.execute(&format!(
+        conn.execute(format!(
             "INSERT INTO events (k, payload) VALUES ({k}, 'upserted{k}') \
              ON CONFLICT(k) DO UPDATE SET payload = 'upserted{k}'"
         ))?;

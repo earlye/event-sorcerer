@@ -20,6 +20,12 @@ Proposed by the user during that issue's grill (Q3): enforce safety by
 typing rather than by validating strings — no transaction-control
 statement is expressible, and malformed statements don't compile.
 
+**2026-10-02.** The checked raw-SQL `Sql` newtype checks only the
+leading keyword, so a multi-statement string such as
+`"SELECT 1; COMMIT"` gets past it. That gap is accepted in `01a0c5c3`
+(its 2026-10-02 grill entry), and the typed builder closes it: a
+builder statement is one statement by construction.
+
 ## Relationship
 
 Out of scope for `01a0c5c3` by decision there: transaction lifetime is
@@ -29,8 +35,10 @@ unrelated to merging the two db files. The trait is the seam, so the
 builder lands without changing the guard.
 
 Possibly related: a turso port of `github.com/earlye/schemify`. The user
-noted it could change `01a0c5c3`'s foreign-schema rule (any schema that
-isn't exactly ours → error), so the two may want designing together.
+noted it could change `01a0c5c3`'s foreign-schema rule (as of
+2026-10-02: every `es_` core table and no unknown `es_*` table, or an
+empty schema; anything else → error), so the two may want designing
+together.
 
 ## Blocked by
 

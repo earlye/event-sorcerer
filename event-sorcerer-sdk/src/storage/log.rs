@@ -1,18 +1,18 @@
-//! `RaftLogStorage`/`RaftLogReader`, backed by a turso_core-opened file at
-//! `{storage_root}/raft_log.db`. Whole entries/votes are stored as JSON blobs (matching the
+//! `RaftLogStorage`/`RaftLogReader`, backed by the `es_raft_log` and `es_raft_log_meta` tables of
+//! the group db (`turso_db`). Whole entries/votes are stored as JSON blobs (matching the
 //! issue's JSON wire-format decision) rather than decomposed into columns — simplest schema
 //! that still gives indexed range queries on `log_index`.
 //!
 //! Durability: turso_core defaults `sync_mode` to `SyncMode::Full` (verified against the
-//! `earlye-forks/turso` source), so a committed write (whether `save_vote`'s single
-//! autocommitted statement, or `append`'s explicit BEGIN/COMMIT transaction) is fsync'd before
-//! the call returns — no explicit flush call is needed here.
+//! `earlye-forks/turso` source), so a committed write (whether `save_vote`'s one statement, or
+//! `append`'s many) is fsync'd before the call returns — no explicit flush call is needed here.
+//!
+//! Every write goes through the transaction guard, even a single statement, and every read holds
+//! the same mutex — see `turso_db` for why.
 
 use std::fmt::Debug;
 use std::ops::Bound;
 use std::ops::RangeBounds;
-use std::path::Path;
-use std::sync::Arc;
 
 use openraft::storage::LogFlushed;
 use openraft::storage::RaftLogReader;
@@ -26,15 +26,21 @@ use openraft::RaftTypeConfig;
 use openraft::StorageError;
 use openraft::StorageIOError;
 use openraft::Vote;
-use tokio::sync::Mutex;
 
-use super::turso_db;
+use super::turso_db::Conn;
+use super::turso_db::Handle;
+use super::turso_db::Sql;
+use super::unbox;
+use super::HelperResult;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
-const INIT_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL); \
-    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
+/// The tables this store writes, and nothing else does.
+pub const TABLES: &[&str] = &["es_raft_log", "es_raft_log_meta"];
+
+pub const INIT_SQL: &str = "\
+    CREATE TABLE IF NOT EXISTS es_raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL); \
+    CREATE TABLE IF NOT EXISTS es_raft_log_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
 ";
 
 /// Meta-table keys as constants rather than bare string literals scattered across call sites —
@@ -44,16 +50,12 @@ const META_LAST_PURGED: &str = "last_purged";
 
 #[derive(Clone)]
 pub struct LogStore {
-    conn: Arc<Mutex<Arc<turso_core::Connection>>>,
+    db: Handle,
 }
 
 impl LogStore {
-    pub fn open(storage_root: &Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(storage_root)?;
-        let conn = turso_db::open(&storage_root.join("raft_log.db"), INIT_SQL)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    pub fn new(db: Handle) -> Self {
+        Self { db }
     }
 }
 
@@ -85,13 +87,13 @@ fn normalize_range<RB: RangeBounds<u64>>(range: &RB) -> (Option<i64>, Option<i64
 }
 
 fn query_entries(
-    conn: &Arc<turso_core::Connection>,
+    conn: &Conn,
     lower: Option<i64>,
     upper: Option<i64>,
     order: &str,
     limit: Option<u64>,
-) -> Result<Vec<<TypeConfig as RaftTypeConfig>::Entry>, StorageError<NodeId>> {
-    let mut sql = "SELECT entry_json FROM log".to_string();
+) -> HelperResult<Vec<<TypeConfig as RaftTypeConfig>::Entry>> {
+    let mut sql = "SELECT entry_json FROM es_raft_log".to_string();
     let mut clauses = Vec::new();
     if lower.is_some() {
         clauses.push("log_index >= ?");
@@ -109,7 +111,7 @@ fn query_entries(
         sql.push_str(&format!(" LIMIT {n}"));
     }
 
-    let mut stmt = conn.prepare(&sql).map_err(to_io)?;
+    let mut stmt = conn.prepare(Sql::new(sql).map_err(to_io)?).map_err(to_io)?;
     let mut idx = 1usize;
     if let Some(l) = lower {
         stmt.bind_at(idx.try_into().unwrap(), turso_core::Value::from_i64(l))
@@ -144,8 +146,8 @@ impl RaftLogReader<TypeConfig> for LogStore {
         range: RB,
     ) -> Result<Vec<<TypeConfig as RaftTypeConfig>::Entry>, StorageError<NodeId>> {
         let (lower, upper) = normalize_range(&range);
-        let conn = self.conn.lock().await;
-        query_entries(&conn, lower, upper, "ASC", None)
+        let conn = self.db.read().await.map_err(to_io)?;
+        query_entries(&conn, lower, upper, "ASC", None).map_err(unbox)
     }
 }
 
@@ -153,11 +155,11 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
+        let conn = self.db.read().await.map_err(to_io)?;
 
-        let last_purged = read_meta::<LogId<NodeId>>(&conn, META_LAST_PURGED)?;
+        let last_purged = read_meta::<LogId<NodeId>>(&conn, META_LAST_PURGED).map_err(unbox)?;
 
-        let last = query_entries(&conn, None, None, "DESC", Some(1))?;
+        let last = query_entries(&conn, None, None, "DESC", Some(1)).map_err(unbox)?;
         let last_log_id = match last.first() {
             Some(entry) => Some(*entry.get_log_id()),
             None => last_purged,
@@ -174,13 +176,14 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
-        write_meta(&conn, META_VOTE, vote)
+        let tx = self.db.begin().await.map_err(to_io)?;
+        write_meta(&tx, META_VOTE, vote).map_err(unbox)?;
+        tx.commit().map_err(to_io)
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
-        read_meta(&conn, META_VOTE)
+        let conn = self.db.read().await.map_err(to_io)?;
+        read_meta(&conn, META_VOTE).map_err(unbox)
     }
 
     async fn append<I>(
@@ -191,68 +194,41 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     where
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
-        let conn = self.conn.lock().await;
-        conn.execute("BEGIN").map_err(to_io)?;
-
-        match append_entries(&conn, entries) {
-            Ok(()) => {
-                conn.execute("COMMIT").map_err(to_io)?;
-                callback.log_io_completed(Ok(()));
-                Ok(())
-            }
-            Err(e) => {
-                // The original error `e` is what we return regardless of whether ROLLBACK
-                // itself succeeds — but a rollback failure is still worth logging loudly: it's
-                // exactly the case where this connection may be left in an open transaction,
-                // and every subsequent BEGIN on it will fail in a way that looks unrelated to
-                // this original error without this log line to connect the two.
-                if let Err(rollback_err) = conn.execute("ROLLBACK") {
-                    tracing::error!(
-                        original_error = %e,
-                        %rollback_err,
-                        "rollback failed after append error — connection may be left in an inconsistent transaction state"
-                    );
-                }
-                Err(e)
-            }
-        }
+        let tx = self.db.begin().await.map_err(to_io)?;
+        append_entries(&tx, entries).map_err(unbox)?;
+        tx.commit().map_err(to_io)?;
+        callback.log_io_completed(Ok(()));
+        Ok(())
     }
 
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
-        let mut stmt = conn
-            .prepare("DELETE FROM log WHERE log_index >= ?")
-            .map_err(to_io)?;
-        stmt.bind_at(
-            1.try_into().unwrap(),
-            turso_core::Value::from_i64(log_id.index as i64),
+        let tx = self.db.begin().await.map_err(to_io)?;
+        delete_entries(
+            &tx,
+            "DELETE FROM es_raft_log WHERE log_index >= ?",
+            log_id.index,
         )
-        .map_err(to_io)?;
-        stmt.run_ignore_rows().map_err(to_io)
+        .map_err(unbox)?;
+        tx.commit().map_err(to_io)
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let conn = self.conn.lock().await;
-        write_meta(&conn, META_LAST_PURGED, &log_id)?;
-        let mut stmt = conn
-            .prepare("DELETE FROM log WHERE log_index <= ?")
-            .map_err(to_io)?;
-        stmt.bind_at(
-            1.try_into().unwrap(),
-            turso_core::Value::from_i64(log_id.index as i64),
+        let tx = self.db.begin().await.map_err(to_io)?;
+        write_meta(&tx, META_LAST_PURGED, &log_id).map_err(unbox)?;
+        delete_entries(
+            &tx,
+            "DELETE FROM es_raft_log WHERE log_index <= ?",
+            log_id.index,
         )
-        .map_err(to_io)?;
-        stmt.run_ignore_rows().map_err(to_io)
+        .map_err(unbox)?;
+        tx.commit().map_err(to_io)
     }
 }
 
-/// Appends every entry within a single transaction (`append`'s caller wraps this in
-/// BEGIN/COMMIT) so a failure partway through a multi-entry batch can be rolled back cleanly
-/// instead of leaving a partial write the caller believes fully failed.
-fn append_entries<I>(
-    conn: &Arc<turso_core::Connection>,
-    entries: I,
-) -> Result<(), StorageError<NodeId>>
+/// Appends every entry within a single transaction (`append` holds the guard) so a failure
+/// partway through a multi-entry batch can be rolled back cleanly instead of leaving a partial
+/// write the caller believes fully failed.
+fn append_entries<I>(conn: &Conn, entries: I) -> HelperResult<()>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
@@ -260,7 +236,12 @@ where
         let index = entry.get_log_id().index as i64;
         let json = serde_json::to_vec(&entry).map_err(to_io)?;
         let mut stmt = conn
-            .prepare("INSERT OR REPLACE INTO log (log_index, entry_json) VALUES (?, ?)")
+            .prepare(
+                Sql::new(
+                    "INSERT OR REPLACE INTO es_raft_log (log_index, entry_json) VALUES (?, ?)",
+                )
+                .map_err(to_io)?,
+            )
             .map_err(to_io)?;
         stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(index))
             .map_err(to_io)?;
@@ -271,14 +252,25 @@ where
     Ok(())
 }
 
-fn write_meta<T: serde::Serialize>(
-    conn: &Arc<turso_core::Connection>,
-    key: &str,
-    value: &T,
-) -> Result<(), StorageError<NodeId>> {
+/// Runs `sql`, a `DELETE` with one `?` for a log index.
+fn delete_entries(conn: &Conn, sql: &'static str, index: u64) -> HelperResult<()> {
+    let mut stmt = conn.prepare(Sql::new(sql).map_err(to_io)?).map_err(to_io)?;
+    stmt.bind_at(
+        1.try_into().unwrap(),
+        turso_core::Value::from_i64(index as i64),
+    )
+    .map_err(to_io)?;
+    stmt.run_ignore_rows().map_err(to_io)?;
+    Ok(())
+}
+
+fn write_meta<T: serde::Serialize>(conn: &Conn, key: &str, value: &T) -> HelperResult<()> {
     let json = serde_json::to_vec(value).map_err(to_io)?;
     let mut stmt = conn
-        .prepare("INSERT OR REPLACE INTO meta (key, value_json) VALUES (?, ?)")
+        .prepare(
+            Sql::new("INSERT OR REPLACE INTO es_raft_log_meta (key, value_json) VALUES (?, ?)")
+                .map_err(to_io)?,
+        )
         .map_err(to_io)?;
     stmt.bind_at(
         1.try_into().unwrap(),
@@ -287,16 +279,14 @@ fn write_meta<T: serde::Serialize>(
     .map_err(to_io)?;
     stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(json))
         .map_err(to_io)?;
-    stmt.run_ignore_rows().map_err(to_io)
+    stmt.run_ignore_rows().map_err(to_io)?;
+    Ok(())
 }
 
-fn read_meta<T: serde::de::DeserializeOwned>(
-    conn: &Arc<turso_core::Connection>,
-    key: &str,
-) -> Result<Option<T>, StorageError<NodeId>> {
+fn read_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> HelperResult<Option<T>> {
     let mut result = None;
     let mut stmt = conn
-        .prepare("SELECT value_json FROM meta WHERE key = ?")
+        .prepare(Sql::new("SELECT value_json FROM es_raft_log_meta WHERE key = ?").map_err(to_io)?)
         .map_err(to_io)?;
     stmt.bind_at(
         1.try_into().unwrap(),
@@ -315,4 +305,101 @@ fn read_meta<T: serde::de::DeserializeOwned>(
     })
     .map_err(to_io)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use openraft::CommittedLeaderId;
+    use openraft::Entry;
+    use openraft::EntryPayload;
+
+    use super::*;
+    use crate::storage;
+    use crate::storage::Storage;
+
+    fn log_id(index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(1, NodeId::nil()), index)
+    }
+
+    fn open(storage: &Storage) -> LogStore {
+        let (log, _state_machine, _) = storage::open(storage).expect("open");
+        log
+    }
+
+    /// `save_vote` and `purge` each write in one transaction on the shared group db. A vote or a
+    /// `last_purged` that did not survive a reopen would let a restarted member vote twice in a
+    /// term, or report entries that it had already purged.
+    #[tokio::test]
+    async fn a_vote_and_a_purge_survive_a_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let io: Arc<dyn turso_core::IO> =
+            Arc::new(turso_core::PlatformIO::new().expect("platform io"));
+        let storage = Storage::new(io, dir.path().join("group.db").to_str().expect("utf8"));
+        let vote = Vote::new(7, NodeId::nil());
+        {
+            let mut log = open(&storage);
+            log.save_vote(&vote).await.expect("save vote");
+            // `append` takes a `LogFlushed` that only openraft can build, so this test calls
+            // `append_entries` directly, which is what `append` runs.
+            let tx = log.db.begin().await.expect("begin");
+            append_entries(
+                &tx,
+                (1..=3).map(|index| Entry {
+                    log_id: log_id(index),
+                    payload: EntryPayload::Blank,
+                }),
+            )
+            .expect("append");
+            tx.commit().expect("commit");
+            log.purge(log_id(2)).await.expect("purge");
+        }
+
+        let mut log = open(&storage);
+        assert_eq!(log.read_vote().await.expect("read vote"), Some(vote));
+        let state = log.get_log_state().await.expect("log state");
+        assert_eq!(state.last_purged_log_id, Some(log_id(2)));
+        assert_eq!(state.last_log_id, Some(log_id(3)));
+        let left: Vec<u64> = log
+            .try_get_log_entries(..)
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.log_id.index)
+            .collect();
+        assert_eq!(left, vec![3], "the purge deleted entries 1 and 2");
+    }
+
+    /// `truncate` and `purge` delete through the same `delete_entries`, and only the comparison in
+    /// their SQL decides which side of the given index goes. `truncate` must delete the given
+    /// entry and every later one, and keep the earlier ones.
+    #[tokio::test]
+    async fn truncate_deletes_the_given_entry_and_every_later_one() {
+        let storage = crate::storage::turso_db::scratch_storage();
+        let mut log = open(&storage);
+        let tx = log.db.begin().await.expect("begin");
+        append_entries(
+            &tx,
+            (1..=3).map(|index| Entry {
+                log_id: log_id(index),
+                payload: EntryPayload::Blank,
+            }),
+        )
+        .expect("append");
+        tx.commit().expect("commit");
+
+        log.truncate(log_id(2)).await.expect("truncate");
+
+        let left: Vec<u64> = log
+            .try_get_log_entries(..)
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.log_id.index)
+            .collect();
+        assert_eq!(left, vec![1], "the truncate deleted entries 2 and 3");
+        let state = log.get_log_state().await.expect("log state");
+        assert_eq!(state.last_log_id, Some(log_id(1)));
+    }
 }

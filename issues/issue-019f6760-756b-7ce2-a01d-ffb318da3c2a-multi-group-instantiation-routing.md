@@ -200,13 +200,27 @@ id-collides-with-instance checks, then removing them.
 ### SDK changes
 
 The July grill's "No `event-sorcerer-sdk` changes required" no longer
-holds. Two fall out:
+holds. Three fall out:
 
 - `chunk_bundle` gains a group id so TTL/eviction events publish into
   the group-topic, retiring the fixed string `TTL_TOPIC = "es.ttl"`
   (`ttl.rs:43`).
 - The governing TTL ceiling is read from replicated config at stamp
   time rather than from `EventSorcererNode::with_governing_ttl`.
+- **The node constructor takes the group explicitly** (2026-10-02,
+  decided, not built): roughly
+  `EventSorcererNode::new(group_id, node_id, own_url, peer_urls, storage)`.
+  Creating a node tells it to join a group as `node_id`; today it is
+  never told *which* group, or that group's peer URLs. Where the group
+  comes from is a deployment-environment concern the SDK must not know
+  about. It may be operator-configured (a `--group` entry, above), or a
+  single-member, federated replication target whose `group_id` the
+  host generates (a video game, a remote clinic). So `api` owns knowing
+  which group it asks the SDK to join: the group's id and its peer
+  URLs. Today's single-group code has no group id: after
+  `single-turso-db-per-group`, `node.rs` takes `(id, own base_url,
+  Storage)`, and the hosts name the file `{root}/group.db` until this
+  issue lands.
 
 ### Out of scope
 
@@ -532,3 +546,20 @@ holds. Two fall out:
   — line numbers in prose rot the moment anyone edits the file they
   point into, and this grill shifted `vision.md` itself while citing
   it.
+
+### 2026-10-02
+
+- Decision (user, recorded during `single-turso-db-per-group`'s
+  implementation; tracked here, not built): the SDK node constructor
+  takes the group to join explicitly, roughly
+  `new(group_id, node_id, own_url, peer_urls, storage)`. Creating a node
+  tells it to join a group as `node_id`; today it is never told which
+  group, or that group's peer URLs. The group may be operator-configured
+  (the operator gives a `group_id`) or a single-member, federated
+  replication target whose `group_id` the host generates (a video game,
+  a remote clinic). The SDK must not know which: that is a
+  deployment-environment concern, so `event-sorcerer-api` is
+  responsible for knowing which group it asks the SDK to join, its id
+  and its peer URLs. Today's single-group code has no group id;
+  `node.rs` takes `(id, own base_url, Storage)` and the hosts name the
+  file `{root}/group.db` until this issue lands. See SDK changes.

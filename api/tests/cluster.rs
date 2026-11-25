@@ -16,6 +16,7 @@ use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::ttl::TtlChunkBody;
 use event_sorcerer_sdk::ttl::TtlManager;
@@ -56,6 +57,10 @@ impl TestNode {
     }
 }
 
+fn storage(root: &Path) -> Storage {
+    api::platform_storage(root).expect("storage")
+}
+
 /// `raft_prefix` is deliberately a per-call parameter, not a shared constant, so tests can prove
 /// `event_sorcerer_sdk::raft_router` isn't hardcoded to any one prefix — including differing across
 /// peers in the same cluster (see the issue's Grill Log on non-homogeneous prefixes).
@@ -64,7 +69,7 @@ async fn spawn_node(port: u16, storage_root: &Path, raft_prefix: &str) -> TestNo
     let addr = format!("127.0.0.1:{port}");
     let base_url = url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("valid URL");
     let node = Arc::new(
-        EventSorcererNode::new(id, base_url.clone(), storage_root)
+        EventSorcererNode::new(id, base_url.clone(), storage(storage_root))
             .await
             .expect("open node"),
     );
@@ -701,7 +706,7 @@ async fn spawn_single_member(
     ))
     .expect("url");
     let node = Arc::new(
-        EventSorcererNode::new(id, base_url.clone(), storage_root)
+        EventSorcererNode::new(id, base_url.clone(), storage(storage_root))
             .await
             .expect("open node")
             .with_governing_ttl(governing_ttl),

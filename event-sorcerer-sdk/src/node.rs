@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 
 use openraft::error::InitializeError;
@@ -27,9 +26,10 @@ use crate::bundle::validate::SubmissionLimits;
 use crate::bundle::validate::MAX_TTL_MILLIS;
 use crate::bundle::Bundle;
 use crate::network::NetworkFactory;
+use crate::storage;
 use crate::storage::event_store::Probe;
-use crate::storage::LogStore;
 use crate::storage::StateMachineStore;
+use crate::storage::Storage;
 use crate::storage::StoredEvent;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
@@ -58,7 +58,12 @@ pub struct EventSorcererNode {
 }
 
 impl EventSorcererNode {
-    pub async fn new(id: NodeId, base_url: url::Url, storage_root: &Path) -> anyhow::Result<Self> {
+    /// Opens on the group db `storage` names. See [`Storage`] for what the host owns.
+    ///
+    /// Takes a [`Storage`] rather than a path because the SDK should never know whether its
+    /// filesystem is real: it makes no directories and names no files. Building the IO and
+    /// naming the db are the host's job.
+    pub async fn new(id: NodeId, base_url: url::Url, storage: Storage) -> anyhow::Result<Self> {
         // Validated once, here, so every later use of `self.base_url` (`self_as_member`) can
         // rely on it already being a well-formed RAFT base URL instead of re-checking.
         Node::new(base_url.clone()).map_err(|e| anyhow::anyhow!(e))?;
@@ -73,8 +78,10 @@ impl EventSorcererNode {
         };
         let config = Arc::new(config.validate()?);
 
-        let log_store = LogStore::open(storage_root)?;
-        let state_machine = StateMachineStore::open(storage_root)?;
+        // `Created` versus `Opened` is reported, not yet acted on: what a fresh db means for this
+        // member's identity is decided elsewhere.
+        let (log_store, state_machine, freshness) = storage::open(&storage)?;
+        tracing::info!(name = %storage.name, ?freshness, "opened group storage");
         let network = NetworkFactory::new();
 
         let raft = Raft::new(id, config, network, log_store, state_machine.clone()).await?;
