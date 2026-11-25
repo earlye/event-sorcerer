@@ -1285,13 +1285,13 @@ mod tests {
 
     /// The schema really does create its indexes.
     ///
-    /// None is needed for correctness — the chunk is ordered by the query precisely so that
-    /// it does not depend on a plan — which is why deleting the `CREATE INDEX` lines leaves
-    /// every other test green. But `event_store::INIT_SQL`'s doc and
+    /// None is needed for correctness, which is why deleting the `CREATE INDEX` lines leaves
+    /// every other test green: the eviction chunk is ordered by its query so that it does not
+    /// depend on a plan, and without `link_edges_source_id` the source-side cascade scans
+    /// `link_edges` instead of failing. But `event_store::INIT_SQL`'s doc and
     /// `claim_bounded_eviction_chunk.rs` both assert `(delete_after, id)` is "the shape
-    /// production actually has", and that cross-reference should be true rather than
-    /// aspirational. `link_edges_source_id` is pinned for the same reason: `INIT_SQL`'s doc says
-    /// it serves the source-side cascade, and without it evicting a source scans `link_edges`.
+    /// production actually has", and `INIT_SQL`'s doc names `link_edges_source_id` as serving
+    /// that cascade; those cross-references should be true rather than aspirational.
     /// It incidentally pins that a multi-statement `execute` runs every statement.
     #[test]
     fn the_schema_creates_its_indexes() {
