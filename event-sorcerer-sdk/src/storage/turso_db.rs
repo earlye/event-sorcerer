@@ -76,7 +76,7 @@ pub enum Freshness {
 const CORE_PREFIX: &str = "es_";
 
 /// Opens the db named by `storage`, creating the core `tables` with `init_sql` if the db holds no
-/// tables at all. See [`freshness`] for what counts as ours.
+/// tables at all. See [`classify_schema`] for what counts as ours.
 ///
 /// The orphan-WAL policy is `Discard { empty: ZeroBytes, read_only: Ignore }`. A replayed
 /// `{name}-wal` left beside a wiped db would make the schema look empty here, and an init that
@@ -117,7 +117,7 @@ pub fn open(
         .expect("nothing else can hold a db that has just been opened");
     let tx = Tx::begin(guard, db.poison.clone(), "open").with_context(context)?;
     let found = user_tables(&tx).with_context(context)?;
-    let Some(freshness) = freshness(&found, tables) else {
+    let Some(freshness) = classify_schema(&found, tables) else {
         // A rollback failure is logged and poisons; the refusal is the error to return.
         let _ = tx.rollback();
         anyhow::bail!(
@@ -129,7 +129,7 @@ pub fn open(
     if freshness == Freshness::Created {
         tx.execute(Sql::new(init_sql)?).with_context(context)?;
         let created = user_tables(&tx).with_context(context)?;
-        if self::freshness(&created, tables) != Some(Freshness::Opened) {
+        if classify_schema(&created, tables) != Some(Freshness::Opened) {
             let _ = tx.rollback();
             anyhow::bail!(
                 "init SQL for {:?} created tables {created:?}, not all of {tables:?} with no \
@@ -155,7 +155,7 @@ pub fn open(
 ///
 /// This is the place to relax or extend when the core schema first migrates: a known older core
 /// set would be recognised here and upgraded rather than refused.
-fn freshness(found: &BTreeSet<String>, core: &[&str]) -> Option<Freshness> {
+fn classify_schema(found: &BTreeSet<String>, core: &[&str]) -> Option<Freshness> {
     debug_assert!(!core.is_empty(), "with no core tables, any db would open");
     if found.is_empty() {
         return Some(Freshness::Created);
@@ -633,13 +633,34 @@ impl Savepoint<'_> {
     }
 
     /// Undoes the savepoint's writes. Not an error path: an atomic bundle's rejection takes it.
+    ///
+    /// If the enclosing transaction has already ended, the caller's later statements would run
+    /// in autocommit, outside the guard. So that case is logged, poisons the handle, and returns
+    /// an error, rather than reporting an undo that did not happen.
     pub fn rollback(mut self) -> Result<(), LimboError> {
         self.open = false;
+        if !self.conn.backend.in_transaction() {
+            self.poison.set(format!(
+                "a {} savepoint's enclosing transaction ended before its rollback",
+                self.consumer
+            ));
+            tracing::error!(
+                consumer = self.consumer,
+                savepoint = %self.name,
+                "savepoint rollback found no enclosing transaction; group storage is poisoned \
+                 until reopened"
+            );
+            return Err(LimboError::InternalError(format!(
+                "savepoint {} has no enclosing transaction to roll back in",
+                self.name
+            )));
+        }
         self.undo()
     }
 
     /// `ROLLBACK TO` then `RELEASE`, which together discard the savepoint. Skipped when the
-    /// enclosing transaction has already ended, since the savepoint went with it.
+    /// enclosing transaction has already ended, since the savepoint went with it; only the
+    /// drop and a failed release take that path silently, and [`Self::rollback`] checks first.
     fn undo(&self) -> Result<(), LimboError> {
         if !self.conn.backend.in_transaction() {
             return Ok(());
@@ -758,10 +779,10 @@ mod tests {
 
     // --- open: freshness is schema presence ---
 
-    fn platform_storage(dir: &tempfile::TempDir) -> Storage {
+    fn platform_storage(dir: &std::path::Path) -> Storage {
         let io: Arc<dyn turso_core::IO> =
             Arc::new(turso_core::PlatformIO::new().expect("platform io"));
-        Storage::new(io, dir.path().join("group.db").to_str().expect("utf8"))
+        Storage::new(io, dir.join("group.db").to_str().expect("utf8"))
     }
 
     /// Writes `sql` into the db at `storage` with plain turso, as some other program would.
@@ -782,7 +803,7 @@ mod tests {
     #[test]
     fn a_name_with_nothing_behind_it_is_created_and_then_opened() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let storage = platform_storage(&dir);
+        let storage = platform_storage(dir.path());
 
         assert_eq!(
             open_group(&storage).expect("first open"),
@@ -796,9 +817,7 @@ mod tests {
     fn a_name_under_a_missing_directory_is_not_created() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("missing");
-        let io: Arc<dyn turso_core::IO> =
-            Arc::new(turso_core::PlatformIO::new().expect("platform io"));
-        let storage = Storage::new(io, missing.join("group.db").to_str().expect("utf8"));
+        let storage = platform_storage(&missing);
 
         let err = open_group(&storage).expect_err("the parent does not exist");
         assert!(err.to_string().contains("group.db"), "{err}");
@@ -831,7 +850,7 @@ mod tests {
     #[test]
     fn an_empty_file_is_created() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let storage = platform_storage(&dir);
+        let storage = platform_storage(dir.path());
         std::fs::File::create(&storage.name).expect("empty file");
 
         assert_eq!(open_group(&storage).expect("open"), Freshness::Created);
@@ -868,7 +887,7 @@ mod tests {
     #[test]
     fn a_db_holding_only_someone_elses_tables_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let storage = platform_storage(&dir);
+        let storage = platform_storage(dir.path());
         prepopulate(&storage, "CREATE TABLE invoices (id INTEGER PRIMARY KEY)");
 
         let err = open_group(&storage).expect_err("a foreign schema must not open");
@@ -879,7 +898,7 @@ mod tests {
     #[test]
     fn a_db_holding_only_some_of_our_tables_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let storage = platform_storage(&dir);
+        let storage = platform_storage(dir.path());
         prepopulate(
             &storage,
             "CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL)",
@@ -1387,6 +1406,41 @@ mod tests {
             fake.statements()
         );
         assert!(db.begin().await.is_err(), "poisoned");
+    }
+
+    /// A transaction that ended under a live savepoint leaves later statements in autocommit, so
+    /// an explicit rollback must not report success.
+    #[tokio::test]
+    async fn a_savepoint_rollback_with_no_enclosing_transaction_errors_and_poisons() {
+        let fake = Fake::default();
+        let db = fake.db().handle("test");
+
+        let mut tx = db.begin().await.expect("begin");
+        let sp = tx.savepoint().expect("savepoint");
+        fake.set(|s| s.in_transaction = false);
+        sp.rollback()
+            .expect_err("there was no transaction to roll back in");
+        tx.commit()
+            .expect_err("a poisoned transaction does not commit");
+
+        assert_eq!(fake.statements(), ["BEGIN", "SAVEPOINT sp_1"]);
+        assert!(db.begin().await.is_err(), "poisoned");
+    }
+
+    /// The drop cannot report an error, and the savepoint went with the transaction, so it skips.
+    #[tokio::test]
+    async fn a_savepoint_dropped_after_the_transaction_ended_issues_nothing_and_does_not_poison() {
+        let fake = Fake::default();
+        let db = fake.db().handle("test");
+
+        let mut tx = db.begin().await.expect("begin");
+        let sp = tx.savepoint().expect("savepoint");
+        fake.set(|s| s.in_transaction = false);
+        drop(sp);
+        drop(tx);
+
+        assert_eq!(fake.statements(), ["BEGIN", "SAVEPOINT sp_1"]);
+        db.begin().await.expect("not poisoned");
     }
 
     #[tokio::test]

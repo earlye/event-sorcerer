@@ -22,8 +22,8 @@
 //! works. The `replay_*` tests pin the upstream behaviour itself.
 //!
 //! `BEGIN; CREATE TABLE ...; ROLLBACK;` is the trigger because it is the shortest
-//! sequence that allocates page 1 without committing. Only this one `Discard` setting is
-//! asserted here; the fork tests the full policy matrix itself.
+//! sequence that allocates page 1 without committing. Only the default `Replay` and this
+//! one `Discard` setting are asserted here; the fork tests the full policy matrix itself.
 
 use std::sync::Arc;
 
@@ -96,11 +96,54 @@ fn orphan_a_wal(scratch: &Scratch, wiped: WipedDb) -> String {
         std::fs::File::create(&path).expect("0-byte db");
     }
     std::fs::copy(&saved, &wal).expect("restore the orphan wal");
-    assert!(
-        std::fs::metadata(&wal).expect("wal").len() > 0,
-        "the orphan wal is empty, so nothing below is exercised"
-    );
+    assert_the_wal_could_resurrect_the_old_db(&std::fs::read(&wal).expect("read the wal"));
     path
+}
+
+/// Asserts that `wal` holds a page-1 frame and a commit frame from its current
+/// generation, so a replay would bring the old schema back. Without this, a
+/// checkpoint during setup could leave a WAL that replays to nothing, and every test
+/// here would pass without exercising the discard.
+///
+/// Layout: a 32-byte WAL header with the page size at bytes 8..12 and the salts at
+/// 16..24, then frames of a 24-byte header plus one page. A frame header holds the
+/// page number at 0..4, the db size after commit at 4..8 (nonzero only on a commit
+/// frame), and the salts at 8..16. A frame whose salts differ from the header's is
+/// left over from an earlier generation and is not replayed.
+fn assert_the_wal_could_resurrect_the_old_db(wal: &[u8]) {
+    const WAL_HEADER: usize = 32;
+    const FRAME_HEADER: usize = 24;
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().expect("4"));
+
+    assert!(
+        wal.len() > WAL_HEADER,
+        "the orphan wal has no frames, so nothing below is exercised"
+    );
+    let page_size = be32(wal, 8) as usize;
+    let salts = &wal[16..24];
+    let mut page_1_frames = 0;
+    let mut commit_frames = 0;
+    for frame in wal[WAL_HEADER..].chunks_exact(FRAME_HEADER + page_size) {
+        if &frame[8..16] != salts {
+            continue;
+        }
+        if be32(frame, 0) == 1 {
+            page_1_frames += 1;
+        }
+        if be32(frame, 4) != 0 {
+            commit_frames += 1;
+        }
+    }
+    assert!(
+        page_1_frames > 0,
+        "the orphan wal has no current page-1 frame, so a replay would not bring the \
+         old schema back and nothing below is exercised"
+    );
+    assert!(
+        commit_frames > 0,
+        "the orphan wal has no current commit frame, so a replay would apply nothing \
+         and nothing below is exercised"
+    );
 }
 
 /// Opens the wiped db read-write, allocates page 1 and rolls back, then reopens and
@@ -150,8 +193,9 @@ fn discard_drops_an_orphan_wal_beside_a_zero_byte_db() {
 /// commit 3b59d4cc (tursodatabase#7995) added this, matching SQLite's
 /// `pagerOpenWalIfPresent()`. Before it, `Replay` brought the old db back here. Like
 /// `claim_checkpoint_failed_is_durable.rs`, this test exists to catch an upstream
-/// regression at the next pin bump. `orphan_a_wal` still checks that the WAL it puts
-/// back is non-empty, so a pass means that the open discarded real frames.
+/// regression at the next pin bump. `orphan_a_wal` checks that the WAL it puts back
+/// holds a current page-1 frame and a commit frame, so a pass means that the open
+/// discarded frames that would have brought the old db back.
 #[test]
 fn replay_discards_an_orphan_wal_beside_an_absent_db() {
     assert_discarded(

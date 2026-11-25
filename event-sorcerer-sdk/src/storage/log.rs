@@ -30,6 +30,8 @@ use openraft::Vote;
 use super::turso_db::Conn;
 use super::turso_db::Handle;
 use super::turso_db::Sql;
+use super::unbox;
+use super::HelperResult;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
@@ -61,14 +63,6 @@ fn to_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
     StorageError::IO {
         source: StorageIOError::new(ErrorSubject::Store, ErrorVerb::Write, &e),
     }
-}
-
-/// What the private helpers return. openraft's storage traits fix `StorageError` as the error
-/// type, and it is large, so the helpers box it and the trait methods unbox it with [`unbox`].
-type HelperResult<T> = Result<T, Box<StorageError<NodeId>>>;
-
-fn unbox(e: Box<StorageError<NodeId>>) -> StorageError<NodeId> {
-    *e
 }
 
 fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
@@ -209,32 +203,24 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
         let tx = self.db.begin().await.map_err(to_io)?;
-        let mut stmt = tx
-            .prepare(Sql::new("DELETE FROM es_raft_log WHERE log_index >= ?").map_err(to_io)?)
-            .map_err(to_io)?;
-        stmt.bind_at(
-            1.try_into().unwrap(),
-            turso_core::Value::from_i64(log_id.index as i64),
+        delete_entries(
+            &tx,
+            "DELETE FROM es_raft_log WHERE log_index >= ?",
+            log_id.index,
         )
-        .map_err(to_io)?;
-        stmt.run_ignore_rows().map_err(to_io)?;
-        drop(stmt);
+        .map_err(unbox)?;
         tx.commit().map_err(to_io)
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
         let tx = self.db.begin().await.map_err(to_io)?;
         write_meta(&tx, META_LAST_PURGED, &log_id).map_err(unbox)?;
-        let mut stmt = tx
-            .prepare(Sql::new("DELETE FROM es_raft_log WHERE log_index <= ?").map_err(to_io)?)
-            .map_err(to_io)?;
-        stmt.bind_at(
-            1.try_into().unwrap(),
-            turso_core::Value::from_i64(log_id.index as i64),
+        delete_entries(
+            &tx,
+            "DELETE FROM es_raft_log WHERE log_index <= ?",
+            log_id.index,
         )
-        .map_err(to_io)?;
-        stmt.run_ignore_rows().map_err(to_io)?;
-        drop(stmt);
+        .map_err(unbox)?;
         tx.commit().map_err(to_io)
     }
 }
@@ -266,6 +252,18 @@ where
     Ok(())
 }
 
+/// Runs `sql`, a `DELETE` with one `?` for a log index.
+fn delete_entries(conn: &Conn, sql: &'static str, index: u64) -> HelperResult<()> {
+    let mut stmt = conn.prepare(Sql::new(sql).map_err(to_io)?).map_err(to_io)?;
+    stmt.bind_at(
+        1.try_into().unwrap(),
+        turso_core::Value::from_i64(index as i64),
+    )
+    .map_err(to_io)?;
+    stmt.run_ignore_rows().map_err(to_io)?;
+    Ok(())
+}
+
 fn write_meta<T: serde::Serialize>(conn: &Conn, key: &str, value: &T) -> HelperResult<()> {
     let json = serde_json::to_vec(value).map_err(to_io)?;
     let mut stmt = conn
@@ -281,7 +279,8 @@ fn write_meta<T: serde::Serialize>(conn: &Conn, key: &str, value: &T) -> HelperR
     .map_err(to_io)?;
     stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(json))
         .map_err(to_io)?;
-    stmt.run_ignore_rows().map_err(|e| Box::new(to_io(e)))
+    stmt.run_ignore_rows().map_err(to_io)?;
+    Ok(())
 }
 
 fn read_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> HelperResult<Option<T>> {
@@ -306,4 +305,68 @@ fn read_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> HelperRe
     })
     .map_err(to_io)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use openraft::CommittedLeaderId;
+    use openraft::Entry;
+    use openraft::EntryPayload;
+
+    use super::*;
+    use crate::storage;
+    use crate::storage::Storage;
+
+    fn log_id(index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(1, NodeId::nil()), index)
+    }
+
+    fn open(storage: &Storage) -> LogStore {
+        let (log, _state_machine, _) = storage::open(storage).expect("open");
+        log
+    }
+
+    /// `save_vote` and `purge` each write in one transaction on the shared group db. A vote or a
+    /// `last_purged` that did not survive a reopen would let a restarted member vote twice in a
+    /// term, or report entries that it had already purged.
+    #[tokio::test]
+    async fn a_vote_and_a_purge_survive_a_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let io: Arc<dyn turso_core::IO> =
+            Arc::new(turso_core::PlatformIO::new().expect("platform io"));
+        let storage = Storage::new(io, dir.path().join("group.db").to_str().expect("utf8"));
+        let vote = Vote::new(7, NodeId::nil());
+        {
+            let mut log = open(&storage);
+            log.save_vote(&vote).await.expect("save vote");
+            // `append` takes a `LogFlushed` that only openraft can build, so this runs its body.
+            let tx = log.db.begin().await.expect("begin");
+            append_entries(
+                &tx,
+                (1..=3).map(|index| Entry {
+                    log_id: log_id(index),
+                    payload: EntryPayload::Blank,
+                }),
+            )
+            .expect("append");
+            tx.commit().expect("commit");
+            log.purge(log_id(2)).await.expect("purge");
+        }
+
+        let mut log = open(&storage);
+        assert_eq!(log.read_vote().await.expect("read vote"), Some(vote));
+        let state = log.get_log_state().await.expect("log state");
+        assert_eq!(state.last_purged_log_id, Some(log_id(2)));
+        assert_eq!(state.last_log_id, Some(log_id(3)));
+        let left: Vec<u64> = log
+            .try_get_log_entries(..)
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.log_id.index)
+            .collect();
+        assert_eq!(left, vec![3], "the purge deleted entries 1 and 2");
+    }
 }

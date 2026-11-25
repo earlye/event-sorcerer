@@ -3,37 +3,41 @@
 //! durable WAL commit, the connection is back in autocommit, and the committed row
 //! is there after a reopen.
 //!
-//! Blocking for the transaction guard. `Tx::commit` in
-//! `event-sorcerer-sdk/src/storage/turso_db.rs` reports `CheckpointFailed` as a
-//! successful commit, and poisons the handle only if a transaction is still open
-//! afterwards. If turso ever raises it for a commit that did not land, or leaves the
-//! connection inside the transaction, that handling is wrong.
+//! `Tx::commit` in `event-sorcerer-sdk/src/storage/turso_db.rs` depends on this
+//! claim: it reports `CheckpointFailed` as a successful commit, and poisons the
+//! handle only if a transaction is still open afterwards. If turso ever raises it for
+//! a commit that did not land, or leaves the connection inside the transaction, that
+//! handling is wrong.
 //!
-//! Read at turso `4769a4b`. `Pager::commit_wal` (`core/storage/pager.rs`) writes the
-//! frames to `{name}-wal` (`WaitWrites`, 4286), fsyncs it under the default
-//! `SyncMode::Full` (`WaitSync`, 4328; the default is set at `core/lib.rs:2321`),
-//! publishes the frames (`WalCommitDone`, 4385), and only then marks the commit for
-//! `AutoCheckpoint` (4394-4397). That happens when the WAL holds more than 1000
-//! unbackfilled frames (`should_checkpoint`, `core/storage/wal.rs:3852`; the
-//! threshold is fixed at 4620 and no pragma changes it). `Pager::commit_tx` releases
-//! the WAL write lock (3123) before it runs that checkpoint (3091). An IO error the
-//! checkpoint yields back to the VDBE is wrapped as `CheckpointFailed` because
-//! `pager.is_checkpointing()` (`core/vdbe/mod.rs:1738-1752`).
+//! **Green at the pinned `ff6103c3`.** `COMMIT` returns `CheckpointFailed`, the
+//! connection is back in autocommit, and the row is there after a reopen.
 //!
-//! **Red at `4769a4b`.** The comment there says `abort()` will not roll back, but it
-//! does try: `COMMIT`'s program can autocommit, so the `TxnCleanup::None` arm calls
-//! `rollback_current_txn` (`core/vdbe/mod.rs:2750-2755`). `Pager::rollback_tx` still
-//! sees a `Write` transaction and calls `wal.end_write_tx()` a second time
-//! (`pager.rs:3166`), and the `turso_assert!` in `WalFile::end_write_tx`
-//! (`wal.rs:3367`, always on) panics. `COMMIT` therefore never returns
-//! `CheckpointFailed`; the caller gets a panic. The commit is durable all the same:
-//! the reopen below finds the row.
+//! How turso gets there, as read at `4769a4b`; every line number in this paragraph
+//! and the next two is from `4769a4b`. `Pager::commit_wal` (`core/storage/pager.rs`)
+//! writes the frames to `{name}-wal` (`WaitWrites`, 4286), fsyncs it under the
+//! default `SyncMode::Full` (`WaitSync`, 4328; the default is set at
+//! `core/lib.rs:2321`), publishes the frames (`WalCommitDone`, 4385), and only then
+//! marks the commit for `AutoCheckpoint` (4394-4397). That happens when the WAL holds
+//! more than 1000 unbackfilled frames (`should_checkpoint`, `core/storage/wal.rs:3852`;
+//! the threshold is fixed at 4620 and no pragma changes it). `Pager::commit_tx`
+//! releases the WAL write lock (3123) before it runs that checkpoint (3091). An IO
+//! error that the checkpoint yields back to the VDBE is wrapped as `CheckpointFailed`
+//! because `pager.is_checkpointing()` (`core/vdbe/mod.rs:1738-1752`).
+//!
+//! History: the main test was red at `4769a4b`. The comment there says that
+//! `abort()` will not roll back, but it does try: `COMMIT`'s program can autocommit,
+//! so the `TxnCleanup::None` arm called `rollback_current_txn`
+//! (`core/vdbe/mod.rs:2750-2755`). `Pager::rollback_tx` still saw a `Write`
+//! transaction and called `wal.end_write_tx()` a second time (`pager.rs:3166`), and
+//! the `turso_assert!` in `WalFile::end_write_tx` (`wal.rs:3367`, always on)
+//! panicked. So at `4769a4b`, `COMMIT` never returned `CheckpointFailed`, and the
+//! caller got a panic. The commit was durable all the same: the reopen found the row.
 //!
 //! Only an IO that reports the write error through its completion reaches that path:
 //! io_uring, or a host-supplied IO. Unix `PlatformIO` returns `pwrite`/`pwritev`/
 //! `fsync` errors directly (`core/io/unix.rs:372, 442, 483`). The checkpoint then
-//! fails with `Err`, `commit_tx` logs and swallows it (`pager.rs:3100-3106`), and
-//! `COMMIT` returns `Ok`. That is pinned, green, by the second test.
+//! fails with `Err`, `commit_tx` logs and discards that error (`pager.rs:3100-3106`),
+//! and `COMMIT` returns `Ok`. The second test pins that, and it is green.
 //!
 //! The fault is injected by [`FaultyIo`], a `PlatformIO` wrapper whose files fail
 //! writes and fsyncs to one target file once armed. Only a checkpoint writes the main
@@ -483,7 +487,8 @@ fn checkpoint_failed_from_commit_leaves_a_durable_commit() {
         Outcome::Panicked(msg) => panic!(
             "COMMIT panicked instead of returning CheckpointFailed: {msg}. abort() tried \
              to roll back a commit whose WAL write lock commit_tx had already released \
-             (core/vdbe/mod.rs:1747 -> 2754 -> Pager::rollback_tx -> WalFile::end_write_tx). \
+             (at 4769a4b: core/vdbe/mod.rs:1747 -> 2754 -> Pager::rollback_tx -> \
+             WalFile::end_write_tx). \
              The commit is durable, but Tx::commit never sees the error it handles."
         ),
         Outcome::Failed(e) => panic!("COMMIT failed with {e:?}, not CheckpointFailed"),

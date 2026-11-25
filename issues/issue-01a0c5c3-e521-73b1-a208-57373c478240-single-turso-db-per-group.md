@@ -172,12 +172,12 @@ multipart/MIME bundles are large.
   1. `COMMIT` fails → `ROLLBACK`, unlock, return `Err`. Not a failure:
      turso's `CheckpointFailed`, which it raises only once the commit is
      durable in the WAL (`core/vdbe/mod.rs:1739-1752` @ `4769a4b`). That
-     returns `Ok` and logs the checkpoint error; if it somehow left the
+     returns `Ok` and logs the checkpoint error; if it leaves the
      transaction open, nobody owns it, so it poisons as in (4). Pinned
      by `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs`,
-     which is red at `4769a4b`: turso panics before returning
-     `CheckpointFailed`, and unix `PlatformIO` gets `Ok` instead (grill
-     2026-10-05).
+     which is green at `ff6103c3` (grill 2026-11-25). At `4769a4b` it
+     was red: turso panicked before returning `CheckpointFailed` (grill
+     2026-10-05). Unix `PlatformIO` gets `Ok` instead.
   2. Drop without commit (`?`, early return, panic) → log, `ROLLBACK`,
      unlock.
   3. Cancelled future → same path as (2).

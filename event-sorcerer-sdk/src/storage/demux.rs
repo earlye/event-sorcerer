@@ -406,6 +406,10 @@ mod tests {
         event_store::read_all(&db.blocking_read().expect("read guard")).expect("read")
     }
 
+    fn probe(db: &Handle, table: &str, cutoff: i64) -> event_store::Probe {
+        event_store::probe(&db.blocking_read().expect("read guard"), table, cutoff).expect("probe")
+    }
+
     /// A part-scoped Gate 2 rejection that needs no plugin: a projection chunk naming a
     /// projection type whose table does not exist.
     fn rejectable_part() -> Part<'static> {
@@ -831,21 +835,11 @@ mod tests {
         // Projection TTL is a second, independent TTL over a second table — which is why there
         // are two chunk kinds rather than one. The row at 900 outlives this cutoff.
         assert_eq!(
-            event_store::probe(
-                &db.blocking_read().expect("read guard"),
-                "widget_projections",
-                500
-            )
-            .expect("probe"),
+            probe(&db, "widget_projections", 500),
             event_store::Probe::Quiet
         );
         assert_eq!(
-            event_store::probe(
-                &db.blocking_read().expect("read guard"),
-                "widget_projections",
-                1_000
-            )
-            .expect("probe"),
+            probe(&db, "widget_projections", 1_000),
             event_store::Probe::Expired
         );
         // The event store is untouched by a projection chunk.
@@ -1047,30 +1041,15 @@ mod tests {
         let db = store();
 
         assert_eq!(
-            event_store::probe(
-                &db.blocking_read().expect("read guard"),
-                "widget_projections",
-                i64::MAX
-            )
-            .expect("probe"),
+            probe(&db, "widget_projections", i64::MAX),
             event_store::Probe::NoSuchTable
         );
         assert_eq!(
-            event_store::probe(
-                &db.blocking_read().expect("read guard"),
-                "not an identifier",
-                i64::MAX
-            )
-            .expect("probe"),
+            probe(&db, "not an identifier", i64::MAX),
             event_store::Probe::NoSuchTable
         );
         assert_eq!(
-            event_store::probe(
-                &db.blocking_read().expect("read guard"),
-                event_store::EVENTS_TABLE,
-                i64::MAX
-            )
-            .expect("probe"),
+            probe(&db, event_store::EVENTS_TABLE, i64::MAX),
             event_store::Probe::Quiet
         );
     }

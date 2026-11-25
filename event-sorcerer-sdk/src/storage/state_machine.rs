@@ -28,6 +28,8 @@ use crate::storage::turso_db::Conn;
 use crate::storage::turso_db::Handle;
 use crate::storage::turso_db::Sql;
 use crate::storage::turso_db::Tx;
+use crate::storage::unbox;
+use crate::storage::HelperResult;
 use crate::types::AppResponse;
 use crate::types::Node;
 use crate::types::NodeId;
@@ -100,14 +102,6 @@ fn to_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
     }
 }
 
-/// What the private helpers return. openraft's storage traits fix `StorageError` as the error
-/// type, and it is large, so the helpers box it and the trait methods unbox it with [`unbox`].
-type HelperResult<T> = Result<T, Box<StorageError<NodeId>>>;
-
-fn unbox(e: Box<StorageError<NodeId>>) -> StorageError<NodeId> {
-    *e
-}
-
 fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
     turso_core::LimboError::ConversionError(format!("corrupt {context}: {e}"))
 }
@@ -129,7 +123,8 @@ fn write_sm_meta<T: Serialize>(conn: &Conn, key: &str, value: &T) -> HelperResul
     .map_err(to_io)?;
     stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(json))
         .map_err(to_io)?;
-    stmt.run_ignore_rows().map_err(|e| Box::new(to_io(e)))
+    stmt.run_ignore_rows().map_err(to_io)?;
+    Ok(())
 }
 
 fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> HelperResult<Option<T>> {

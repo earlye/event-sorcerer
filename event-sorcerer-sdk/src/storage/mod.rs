@@ -10,6 +10,18 @@ pub use state_machine::StateMachineStore;
 pub use turso_db::Freshness;
 pub use turso_db::Storage;
 
+use openraft::StorageError;
+
+use crate::types::NodeId;
+
+/// What the RAFT stores' private helpers return. openraft's storage traits fix `StorageError` as the error
+/// type, and it is large, so the helpers box it and the trait methods unbox it with [`unbox`].
+type HelperResult<T> = Result<T, Box<StorageError<NodeId>>>;
+
+fn unbox(e: Box<StorageError<NodeId>>) -> StorageError<NodeId> {
+    *e
+}
+
 /// Opens a group's one db and hands each RAFT store its own handle onto it.
 pub fn open(storage: &Storage) -> anyhow::Result<(LogStore, StateMachineStore, Freshness)> {
     let tables: Vec<&str> = log::TABLES

@@ -24,7 +24,9 @@ pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
         .into_os_string()
         .into_string()
         .map_err(|path| anyhow::anyhow!("non-UTF8 storage path {path:?}"))?;
-    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new()?);
+    let io: Arc<dyn turso_core::IO> = Arc::new(
+        turso_core::PlatformIO::new().context("creating turso PlatformIO for group storage")?,
+    );
     Ok(Storage::new(io, name))
 }
 
