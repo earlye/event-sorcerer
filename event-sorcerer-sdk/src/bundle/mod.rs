@@ -85,8 +85,9 @@ pub const PART_ONLY_HEADERS: &[&str] = &[
 /// replicates are stable, and duplicate names are representable rather than silently collapsed
 /// (a duplicate is a caller error [`validate`] reports, not something to paper over here).
 ///
-/// Names and values borrow from the decoded message wherever they can be used as written, and
-/// are owned only where normalizing or unfolding had to change them.
+/// Decoded names and values borrow from the message, and are owned only where lowercasing,
+/// unfolding or lossy UTF-8 replacement had to produce new text. Values pushed by a caller are
+/// stored as given.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Headers<'a>(Vec<(Cow<'a, str>, Cow<'a, str>)>);
 
@@ -349,9 +350,8 @@ pub fn encode(bundle: &Bundle) -> Vec<u8> {
 
 /// Counts the events in an encoded message without materializing them.
 ///
-/// `decode` parses every part's header block and builds a header list for it; when the caller
-/// only needs the count, that work is wasted — paid on every member, inside the apply
-/// transaction, and again on every replay.
+/// `decode` parses every part's header block and builds a header list for it. Gate 1 needs only
+/// the count, to enforce the part limit before it decodes, so that work would be wasted there.
 ///
 /// Validates structure only down to the delimiter level: it walks the boundaries and never
 /// inspects a part's own header block. So it succeeds on a message `decode` would reject with
@@ -412,8 +412,8 @@ fn envelope_boundary(headers: &Headers) -> Result<Option<String>, BundleError> {
 ///   outer-only ones describe the submission and stay outer, everything else (including the
 ///   caller's own `Content-Type`) describes the event and becomes the part's.
 ///
-/// The result borrows from `bytes`: part bodies always, and header names and values wherever
-/// they are used as written.
+/// The result borrows from `bytes`: part bodies always, and header names and values unless
+/// lowercasing, unfolding or lossy UTF-8 replacement had to produce new text.
 pub fn decode(bytes: &[u8]) -> Result<Bundle<'_>, BundleError> {
     let (headers, body) = split_headers(bytes)?;
 
@@ -548,20 +548,17 @@ fn split_header_line<'a>(text: &Cow<'a, str>) -> Option<(Cow<'a, str>, Cow<'a, s
     }
 }
 
-/// Header names are case-insensitive, and stored lowercase. A client sending any other case is
-/// logged, so that it can be found and fixed: the name it sent is not the name that is stored.
+/// Header names are case-insensitive, and stored lowercase. A name sent in any other case is
+/// logged, so that senders of non-lowercase names show up in the logs: the name that was sent is
+/// not the name that is stored. The log line does not identify the client.
 fn push_parsed<'a>(headers: &mut Headers<'a>, name: Cow<'a, str>, value: Cow<'a, str>) {
-    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
-        headers.push(name, value);
-        return;
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        tracing::warn!(
+            "header {name} was renamed to header {}",
+            name.to_ascii_lowercase()
+        );
     }
-    let renamed = name.to_ascii_lowercase();
-    tracing::warn!(
-        original = %name,
-        renamed = %renamed,
-        "header {name} was renamed to header {renamed}"
-    );
-    headers.push(renamed, value);
+    headers.push(name, value);
 }
 
 /// Byte offsets of (end-of-headers, start-of-body) around the first blank line.
@@ -858,7 +855,6 @@ mod tests {
             assert_eq!(bodies, expected, "case {i}: bodies changed");
 
             let encoded = encode(&decoded);
-
             let twice = decode(&encoded).unwrap_or_else(|e| panic!("case {i}: {e}"));
             assert_eq!(twice.parts, decoded.parts, "case {i}: not idempotent");
         }
@@ -997,7 +993,6 @@ mod tests {
         assert_eq!(decoded.parts[0].headers.get(ES_TOPIC), Some("t"));
 
         let encoded = encode(&decoded);
-
         let again = decode(&encoded).expect("re-decode");
         assert_eq!(again.parts, decoded.parts);
         assert_eq!(again.headers.get(ES_ATOMIC), Some("false"));
@@ -1325,6 +1320,27 @@ and this epilogue is ignored\r\n";
         assert!(matches!(part.body, Cow::Borrowed(_)));
         assert!(lies_within(raw, &part.body));
         assert_borrows_from(raw, &part.headers);
+    }
+
+    #[test]
+    fn a_header_line_with_invalid_utf8_is_owned_and_its_neighbours_still_borrow() {
+        let raw = b"es-topic: t\xFF \r\nes-id: x\r\n\r\nbody";
+        let decoded = decode(raw).expect("decode");
+
+        let headers = &decoded.parts[0].headers;
+        assert_eq!(headers.get(ES_TOPIC), Some("t\u{FFFD}"));
+        for (name, value) in &headers.0 {
+            if name == ES_TOPIC {
+                assert!(matches!(name, Cow::Owned(_)) && matches!(value, Cow::Owned(_)));
+            } else {
+                assert!(matches!(name, Cow::Borrowed(_)) && lies_within(raw, name.as_bytes()));
+                assert!(matches!(value, Cow::Borrowed(_)) && lies_within(raw, value.as_bytes()));
+            }
+        }
+
+        let encoded = encode(&decoded);
+        let again = decode(&encoded).expect("re-decode");
+        assert_eq!(again.parts, decoded.parts);
     }
 
     /// The `events.headers` column holds this serialization, so it must not change shape.

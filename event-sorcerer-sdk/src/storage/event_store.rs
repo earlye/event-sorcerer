@@ -133,18 +133,20 @@ pub fn insert(conn: &Arc<Connection>, event: StoredEvent) -> Result<(), LimboErr
     stmt.run_ignore_rows()
 }
 
-/// The values `insert` binds, in column order. Takes the event by value so its headers and body
-/// move into the bound blobs rather than being copied.
+/// The values `insert` binds, in the column order of its `INSERT`. Takes the event by value so
+/// its headers and body move into the bound blobs rather than being copied here. turso still
+/// copies bound blobs internally (see earlye/nqaf).
 fn row_values(event: StoredEvent) -> [Value; 9] {
     [
-        Value::build_text(event.id),
-        Value::from_i64(event.log_index as i64),
-        Value::from_i64(event.part as i64),
-        Value::build_text(event.topic),
-        Value::build_text(event.event_kind),
-        Value::Blob(event.headers),
-        Value::Blob(event.body),
-        Value::from_i64(event.ingested_at),
+        /* 0: id */ Value::build_text(event.id),
+        /* 1: log_index */ Value::from_i64(event.log_index as i64),
+        /* 2: part */ Value::from_i64(event.part as i64),
+        /* 3: topic */ Value::build_text(event.topic),
+        /* 4: event_kind */ Value::build_text(event.event_kind),
+        /* 5: headers */ Value::Blob(event.headers),
+        /* 6: body */ Value::Blob(event.body),
+        /* 7: ingested_at */ Value::from_i64(event.ingested_at),
+        /* 8: delete_after */
         match event.delete_after {
             Some(at) => Value::from_i64(at),
             None => Value::Null,

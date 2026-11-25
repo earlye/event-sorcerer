@@ -123,11 +123,7 @@ fn apply_part(
     governing_ttl: Option<i64>,
 ) -> Result<Outcome, LimboError> {
     // Present and non-empty: `structural_checks` already required it.
-    let kind = part
-        .headers
-        .get(bundle::ES_EVENT_KIND)
-        .unwrap_or_default()
-        .to_string();
+    let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
 
     // A TTL chunk is an ordinary event whose handler fires a local action rather
     // than storing a row — the log-anchored convention
@@ -157,31 +153,28 @@ fn apply_part(
         return run_chunk(conn, &part, table, ingested_at);
     }
 
-    store_event(
-        conn,
-        log_index,
-        index,
-        part,
-        kind,
-        ingested_at,
-        governing_ttl,
-    )
+    store_event(conn, log_index, index, part, ingested_at, governing_ttl)
 }
 
 /// Land one part in the event store.
 ///
-/// Takes the part by value so its body moves into the stored row. A body decoded from the log
-/// entry borrows from it, so `into_owned` copies it once here — the owned `Vec` turso's
-/// `Value::Blob` binds; nothing else on the apply path copies it.
+/// A part decoded from the log entry borrows its body from that entry, so `into_owned` copies
+/// the body here, once, into the `Vec` that turso's `Value::Blob` requires. This is the only
+/// copy of the body in our code on the apply path; turso copies the bound blob again internally
+/// (see earlye/nqaf).
 fn store_event(
     conn: &Arc<Connection>,
     log_index: u64,
     index: usize,
     part: Part<'_>,
-    kind: String,
     ingested_at: i64,
     governing_ttl: Option<i64>,
 ) -> Result<Outcome, LimboError> {
+    let event_kind = part
+        .headers
+        .get(bundle::ES_EVENT_KIND)
+        .unwrap_or_default()
+        .to_string();
     let id = part
         .headers
         .get(bundle::ES_ID)
@@ -241,7 +234,7 @@ fn store_event(
             log_index,
             part: index as u32,
             topic,
-            event_kind: kind,
+            event_kind,
             headers,
             body: part.body.into_owned(),
             ingested_at,

@@ -4,8 +4,9 @@
 
 Surfaced while implementing `resolved-019f8c19-...-event-bundle-mechanism.md`'s
 first increment (the bundle MIME codec). Deliberately deferred: this is
-an optimization, not a correctness gap, and the representation it would
-change is entirely internal to `event-sorcerer-sdk/src/bundle/`.
+an optimization, not a correctness gap. (The representation it changes
+was first thought to be internal to `event-sorcerer-sdk/src/bundle/`;
+the grill found that it is not. See "Why this defers cheaply".)
 
 A published event's payload bytes currently get copied more than once
 on their way from the wire into storage, and again on every replica's
@@ -74,9 +75,10 @@ type, so the seam stays partly ours either way.
 ## Why this defers cheaply
 
 `AppRequest` carries the bundle as raw bytes, so the parsed
-representation never leaves `bundle/`. Switching owned→borrowed, or
-hand-rolled→`multer`, touches one module and no callers — a low-regret
-decision either way, which is why it was not worth settling up front.
+representation never crosses a serde boundary. It does leave `bundle/`,
+though: `Bundle` is public and used by `node.rs`, `ttl.rs`,
+`validate.rs`, `demux.rs` and the api integration tests, so switching
+owned→borrowed touches those callers too. The change is still low-regret.
 
 ## Relevant files
 
@@ -94,10 +96,7 @@ decision either way, which is why it was not worth settling up front.
 
 The turso question is answered: turso copies blobs internally regardless
 of ownership, so the owned `Vec` at the bind stays, and the turso-side
-saving is tracked in earlye/nqaf. The "Why this defers cheaply" section
-above is wrong on one point: `Bundle` is public and used outside
-`bundle/`, so this change touches `node.rs`, `ttl.rs`, `validate.rs`,
-`demux.rs` and the api integration tests.
+saving is tracked in earlye/nqaf.
 
 1. Apply path: build `StoredEvent` by moving the body and headers, and
    bind by move in `event_store.rs`, removing both clones.
