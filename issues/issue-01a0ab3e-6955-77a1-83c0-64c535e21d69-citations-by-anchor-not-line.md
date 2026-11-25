@@ -143,3 +143,19 @@ guarantees them too.
   because it takes two steps to reconstruct. Also rejected: re-reading
   every citation against today's `ff6103c3`, because that changes what the
   author actually read.
+- Q: Should this PR add a check that stops new line-number citations from
+  appearing? — A: Yes. Add a `just check-citations` recipe and run it as
+  its own blocking job in `.github/workflows/ci.yml`, separate from the
+  `test` job. It fails on:
+  - a `name.(md|rs|toml):N` citation without `@<sha>`;
+  - a `file.md#anchor` reference with no matching `name="anchor"`
+    definition;
+  - a cited sha that doesn't exist (`git cat-file -e`). This needs
+    `fetch-depth: 0`. `turso@<sha>` citations are skipped, because those
+    shas live in the fork.
+
+  It scans `*.md` files and comments in `*.rs` files. `standards.md` and
+  code blocks are exempt, because they hold the examples. Use grep/awk
+  with no compiling, in the style of `check-turso-pin`. Rejected: a
+  non-blocking warning, because warnings get ignored. That is how about
+  160 new line-number citations got in after the convention landed.
