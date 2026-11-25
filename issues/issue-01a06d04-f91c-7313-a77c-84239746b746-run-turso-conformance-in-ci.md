@@ -54,22 +54,10 @@ failed.
 - `issues/resolved/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
   — where the suite came from and what it currently verifies.
 
-## Next steps
-
-Not yet scoped, and one thing genuinely needs deciding first: **there
-is no CI configuration in this repo yet** (no `.github/workflows/`, no
-other runner config). So this is either the change that introduces
-one, or it waits for whatever introduces one and joins it. Worth
-resolving before scoping the job itself.
-
-Also unscoped: whether the revision-drift smoke test should instead be
-a pre-merge check, since `turso-conformance/Cargo.lock` drifting from
-the workspace's is a repo-consistency problem rather than an engine
-behaviour, and would be cheaper to catch there.
-
 ## Grill Log
 
 ### 2026-11-25
 
 - Q: Introduce the repo's first CI here, or wait for another change to set it up? — A: Introduce it here, as GitHub Actions under `.github/workflows/`.
 - Q: Should the first workflow also run the blocking `cargo test --workspace` gate? — A: Yes, as a separate `test` job; `conformance` is its own non-blocking job. Triggers: `pull_request` and pushes to `main`, no scheduled run (the fork revision is pinned by `Cargo.lock`, so a schedule would re-test the same revision).
+- Q: How should the conformance job report the two tiers, and where does the revision-drift check live? — A: Smoke (or zero tests) red turns the check red; claims run with `continue-on-error` and report through an annotation and the job summary, leaving the check green. The drift check also runs in the blocking `test` job as a cheap lockfile comparison (`just check-turso-pin`); the smoke test stays too.
