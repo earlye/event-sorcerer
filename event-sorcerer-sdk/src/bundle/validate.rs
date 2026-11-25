@@ -462,7 +462,7 @@ mod tests {
     use crate::bundle::Headers;
     use crate::bundle::Part;
 
-    fn good_part() -> Part {
+    fn good_part() -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(ES_EVENT_KIND, "test.happened");
         headers.push(ES_ID, uuid::Uuid::now_v7().to_string());
@@ -591,7 +591,8 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         bundle
             .headers
             .set(crate::bundle::ES_GOVERNING_TTL, "7776000000");
-        let replicated = crate::bundle::decode(&crate::bundle::encode(&bundle)).expect("decode");
+        let encoded = crate::bundle::encode(&bundle);
+        let replicated = crate::bundle::decode(&encoded).expect("decode");
 
         assert!(
             structural_checks(&replicated).is_empty(),

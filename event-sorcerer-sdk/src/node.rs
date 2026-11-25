@@ -183,7 +183,7 @@ impl EventSorcererNode {
     /// that sound is `decode(encode(b)).parts == b.parts`, with outer headers preserved except
     /// for `Content-Type`, which [`bundle::encode`] owns — see its docs, and the codec's
     /// round-trip tests.
-    pub async fn submit_bundle(&self, mut bundle: Bundle) -> anyhow::Result<AppResponse> {
+    pub async fn submit_bundle(&self, mut bundle: Bundle<'_>) -> anyhow::Result<AppResponse> {
         let validators: Vec<&dyn BundleValidator> =
             self.validators.iter().map(AsRef::as_ref).collect();
         gate_one(&bundle, &self.limits, &validators)?;
