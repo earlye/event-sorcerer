@@ -100,8 +100,9 @@ fn orphan_a_wal(scratch: &Scratch, wiped: WipedDb) -> String {
     path
 }
 
-/// Asserts that `wal` holds a page-1 frame and a commit frame from its current
-/// generation, so a replay would bring the old schema back. Without this, a
+/// Asserts that `wal` holds a current page-1 frame and a current commit frame, the
+/// minimum a replay needs to bring the old schema back. It counts frames whose salts
+/// match the header; it does not check their order or checksums. Without this, a
 /// checkpoint during setup could leave a WAL that replays to nothing, and every test
 /// here would pass without exercising the discard.
 ///
@@ -194,8 +195,8 @@ fn discard_drops_an_orphan_wal_beside_a_zero_byte_db() {
 /// `pagerOpenWalIfPresent()`. Before it, `Replay` brought the old db back here. Like
 /// `claim_checkpoint_failed_is_durable.rs`, this test exists to catch an upstream
 /// regression at the next pin bump. `orphan_a_wal` checks that the WAL it puts back
-/// holds a current page-1 frame and a commit frame, so a pass means that the open
-/// discarded frames that would have brought the old db back.
+/// holds a current page-1 frame and a current commit frame, the minimum a replay needs
+/// to bring the old schema back, so a pass means that the open discarded those frames.
 #[test]
 fn replay_discards_an_orphan_wal_beside_an_absent_db() {
     assert_discarded(

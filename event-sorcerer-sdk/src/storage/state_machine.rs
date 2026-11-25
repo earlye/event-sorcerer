@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(rows[0].body, b"from the checkpoint");
     }
 
-    /// Reopening an existing store finds its schema and its rows.
+    /// Reopening an existing store finds its schema, its rows and the last applied log id.
     #[tokio::test]
     async fn reopening_a_store_keeps_its_events() {
         let storage = scratch_storage();
@@ -467,9 +467,11 @@ mod tests {
         }
 
         // The second open must find the schema rather than recreate it.
-        let reopened = open(&storage);
+        let mut reopened = open(&storage);
         let rows = reopened.read_events().await.expect("read");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"durable");
+        let (last_applied, _membership) = reopened.applied_state().await.expect("applied state");
+        assert_eq!(last_applied.map(|log_id| log_id.index), Some(1));
     }
 }

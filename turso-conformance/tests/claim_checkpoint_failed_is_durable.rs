@@ -9,8 +9,8 @@
 //! a commit that did not land, or leaves the connection inside the transaction, that
 //! handling is wrong.
 //!
-//! **Green at the pinned `ff6103c3`.** `COMMIT` returns `CheckpointFailed`, the
-//! connection is back in autocommit, and the row is there after a reopen.
+//! **Green at the pinned `ff6103c3`**: `COMMIT` returns `CheckpointFailed`, and the
+//! rest of the claim holds.
 //!
 //! How turso gets there, as read at `4769a4b`; every line number in this paragraph
 //! and the next two is from `4769a4b`. `Pager::commit_wal` (`core/storage/pager.rs`)
@@ -33,11 +33,12 @@
 //! panicked. So at `4769a4b`, `COMMIT` never returned `CheckpointFailed`, and the
 //! caller got a panic. The commit was durable all the same: the reopen found the row.
 //!
-//! Only an IO that reports the write error through its completion reaches that path:
-//! io_uring, or a host-supplied IO. Unix `PlatformIO` returns `pwrite`/`pwritev`/
-//! `fsync` errors directly (`core/io/unix.rs:372, 442, 483`). The checkpoint then
-//! fails with `Err`, `commit_tx` logs and discards that error (`pager.rs:3100-3106`),
-//! and `COMMIT` returns `Ok`. The second test pins that, and it is green.
+//! Only an IO that reports the write error through its completion gets
+//! `CheckpointFailed` (at `4769a4b`, the panic): io_uring, or a host-supplied IO.
+//! Unix `PlatformIO` returns `pwrite`/`pwritev`/`fsync` errors directly
+//! (`core/io/unix.rs:372, 442, 483`). The checkpoint then fails with `Err`,
+//! `commit_tx` logs and discards that error (`pager.rs:3100-3106`), and `COMMIT`
+//! returns `Ok`. The second test pins that, and it is green.
 //!
 //! The fault is injected by [`FaultyIo`], a `PlatformIO` wrapper whose files fail
 //! writes and fsyncs to one target file once armed. Only a checkpoint writes the main

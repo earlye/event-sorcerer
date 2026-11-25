@@ -177,13 +177,19 @@ multipart/MIME bundles are large.
      by `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs`,
      which is green at `ff6103c3` (grill 2026-11-25). At `4769a4b` it
      was red: turso panicked before returning `CheckpointFailed` (grill
-     2026-10-05). Unix `PlatformIO` gets `Ok` instead.
+     2026-10-05). With unix `PlatformIO`, turso logs and discards the
+     checkpoint error and `COMMIT` returns `Ok`.
   2. Drop without commit (`?`, early return, panic) → log, `ROLLBACK`,
      unlock.
   3. Cancelled future → same path as (2).
   4. `ROLLBACK` fails → log, mark the handle **poisoned**; every later
      `begin()` errors, so the group's storage is dead until reopened.
      tokio mutexes don't poison, so poisoning is ours.
+  5. An explicit savepoint rollback finds that its enclosing transaction
+     has already ended → log, mark the handle **poisoned**, return
+     `Err`. Later statements would otherwise run in autocommit, outside
+     the guard. A dropped savepoint in the same state logs an error and
+     issues nothing, since there is nothing left to roll back.
 
   **Drop rolls back synchronously, inline** (grill 2026-09-28). Verified
   against the pinned fork (`earlye-forks/turso` @ `4b59a37`, paths under
@@ -196,9 +202,11 @@ multipart/MIME bundles are large.
   in flight when a guard drops. So `Drop` issues `ROLLBACK` /
   `ROLLBACK TO` + `RELEASE` directly, logs any error, and never panics
   (it may run while unwinding). Poisoning is only for a `ROLLBACK` that
-  actually fails (4), or the checkpoint case in (1) that leaves a
+  actually fails (4), the checkpoint case in (1) that leaves a
   transaction open (that turso contract is pinned by
-  `claim_checkpoint_failed_is_durable.rs`); there is no
+  `claim_checkpoint_failed_is_durable.rs`), or a savepoint rollback
+  that finds no enclosing transaction (5); in each case, the
+  connection's transaction state can no longer be trusted. There is no
   poison-on-uncommitted-drop fallback.
   Unverified: `ROLLBACK` with no active transaction probably errors —
   the guard must not issue one it doesn't own.

@@ -14,8 +14,9 @@ use openraft::StorageError;
 
 use crate::types::NodeId;
 
-/// What the RAFT stores' private helpers return. openraft's storage traits fix `StorageError` as the error
-/// type, and it is large, so the helpers box it and the trait methods unbox it with [`unbox`].
+/// What the RAFT stores' private helpers return. openraft's storage traits fix `StorageError` as
+/// the error type, and it is large, so the helpers box it and the trait methods unbox it with
+/// [`unbox`].
 type HelperResult<T> = Result<T, Box<StorageError<NodeId>>>;
 
 fn unbox(e: Box<StorageError<NodeId>>) -> StorageError<NodeId> {

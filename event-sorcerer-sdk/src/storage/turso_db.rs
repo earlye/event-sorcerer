@@ -401,9 +401,10 @@ impl GroupDb {
     }
 }
 
-/// Set, with what happened, when the connection may be left inside a transaction nobody owns: a
-/// rollback failed, or a checkpoint failure left a commit's transaction open. tokio mutexes do
-/// not poison, so this is ours.
+/// Set, with what happened, when the connection's transaction state can no longer be trusted:
+/// a rollback failed, a checkpoint failure left a commit's transaction open, or a savepoint's
+/// enclosing transaction ended before its explicit rollback, so that later statements would run
+/// in autocommit. tokio mutexes do not poison, so this is ours.
 #[derive(Default)]
 struct Poison(OnceLock<String>);
 
@@ -411,8 +412,7 @@ impl Poison {
     fn check(&self) -> Result<(), LimboError> {
         match self.0.get() {
             Some(reason) => Err(LimboError::InternalError(format!(
-                "group storage is poisoned: {reason}, so the connection may be left inside a \
-                 transaction; reopen the db"
+                "group storage is poisoned: {reason}; reopen the db"
             ))),
             None => Ok(()),
         }
@@ -426,9 +426,9 @@ impl Poison {
 
 /// One consumer's access to the group db.
 ///
-/// Poisoned when the connection may be stuck inside a transaction nobody owns (see [`Poison`]),
-/// so every later [`Self::begin`] and [`Self::read`], on every handle, errors until the db is
-/// reopened.
+/// Poisoned when the connection's transaction state can no longer be trusted (see [`Poison`]
+/// for the causes), so every later [`Self::begin`] and [`Self::read`], on every handle, errors
+/// until the db is reopened.
 #[derive(Clone)]
 pub struct Handle {
     conn: Arc<Mutex<Conn>>,
@@ -491,6 +491,10 @@ fn roll_back(conn: &Conn, poison: &Poison, consumer: &'static str) -> Result<(),
 ///
 /// [`Self::commit`] consumes it. Dropped uncommitted — by `?`, an early return, a panic or a
 /// cancelled future — it rolls back and releases the mutex.
+///
+/// After any statement through it returns an error, drop the `Tx` instead of reusing it: turso
+/// may have ended the transaction on that error, and later statements would then run in
+/// autocommit.
 pub struct Tx {
     guard: OwnedMutexGuard<Conn>,
     poison: Arc<Poison>,
@@ -616,7 +620,7 @@ pub struct Savepoint<'tx> {
 
 impl Savepoint<'_> {
     /// Keeps the savepoint's writes in the enclosing transaction. A failed `RELEASE` rolls the
-    /// savepoint back before returning its error.
+    /// savepoint back, if the enclosing transaction is still open, before returning its error.
     pub fn release(mut self) -> Result<(), LimboError> {
         self.open = false;
         let released = self.conn.control(&format!("RELEASE {}", self.name));
@@ -632,7 +636,8 @@ impl Savepoint<'_> {
         released
     }
 
-    /// Undoes the savepoint's writes. Not an error path: an atomic bundle's rejection takes it.
+    /// Undoes the savepoint's writes. Calling it is routine, not a failure: an atomic bundle's
+    /// rejection takes it.
     ///
     /// If the enclosing transaction has already ended, the caller's later statements would run
     /// in autocommit, outside the guard. So that case is logged, poisons the handle, and returns
@@ -658,9 +663,11 @@ impl Savepoint<'_> {
         self.undo()
     }
 
-    /// `ROLLBACK TO` then `RELEASE`, which together discard the savepoint. Skipped when the
-    /// enclosing transaction has already ended, since the savepoint went with it; only the
-    /// drop and a failed release take that path silently, and [`Self::rollback`] checks first.
+    /// `ROLLBACK TO` then `RELEASE`, which together discard the savepoint.
+    ///
+    /// Skipped when the enclosing transaction has already ended, since the savepoint went with
+    /// it. The drop and a failed release skip silently; [`Self::rollback`] checks for this case
+    /// itself and returns an error.
     fn undo(&self) -> Result<(), LimboError> {
         if !self.conn.backend.in_transaction() {
             return Ok(());
@@ -691,14 +698,24 @@ impl Deref for Savepoint<'_> {
 
 impl Drop for Savepoint<'_> {
     fn drop(&mut self) {
-        if self.open {
-            tracing::warn!(
+        if !self.open {
+            return;
+        }
+        if !self.conn.backend.in_transaction() {
+            tracing::error!(
                 consumer = self.consumer,
                 savepoint = %self.name,
-                "savepoint dropped unreleased; rolling back"
+                "savepoint dropped unreleased after its enclosing transaction ended; nothing was \
+                 rolled back"
             );
-            let _ = self.undo();
+            return;
         }
+        tracing::warn!(
+            consumer = self.consumer,
+            savepoint = %self.name,
+            "savepoint dropped unreleased; rolling back"
+        );
+        let _ = self.undo();
     }
 }
 
