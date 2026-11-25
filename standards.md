@@ -96,6 +96,16 @@ itself and needs fixing before any claim result means anything.
 Run it with `just conformance`. It is deliberately not part of
 `just test`, so a red claim never blocks the ordinary gate.
 
+CI runs it too, as the non-blocking `conformance` job in
+`.github/workflows/ci.yml`, and reports the two tiers differently.
+Smoke red, or zero smoke tests run, turns the check red. A red claim
+leaves the check green and shows up as a warning annotation and a line
+in the job summary that names the claim. Keep it that way: a red check
+invites someone (or an agent watching the PR) to "fix" engine
+behaviour in the fork. The blocking `test` job runs
+`just check-turso-pin`, which compares the turso revision in the two
+lockfiles without compiling, so revision drift fails the PR.
+
 Two mechanics worth not rediscovering. The crate carries an empty
 `[workspace]` table of its own: the root manifest's `exclude` is not
 sufficient by itself, because cargo walks *up* from the crate
