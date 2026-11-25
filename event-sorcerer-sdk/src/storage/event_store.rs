@@ -40,7 +40,9 @@ use crate::bundle::{self, Headers};
 /// event that carries the link and `target_id` the event it names. Both ids reference `events`
 /// with `ON DELETE CASCADE`, so an edge goes away when either end is evicted
 /// (`turso-conformance/tests/claim_on_delete_cascade.rs`). The primary key's order serves
-/// [`links_to`]; the `source_id` index serves the cascade from the source side.
+/// [`links_to`]; the `source_id` index serves the cascade from the source side. The cascade runs
+/// inside the eviction chunk's `DELETE`, so a chunk's bound counts events, not edges: evicting a
+/// target that many events link to deletes all of those edges in the same `apply()`.
 ///
 /// `PRAGMA foreign_keys` is per connection and off by default, so it lives here, in the SQL every
 /// connection to this schema runs on open.
@@ -233,28 +235,29 @@ pub fn replace_all(conn: &Arc<Connection>, mut events: Vec<StoredEvent>) -> Resu
 
 /// A part's `es-links` entries, as `(link_key, target_id)` pairs.
 ///
-/// Empty when the header is absent. A malformed header also yields nothing rather than an error:
-/// Gate 1 and `structural_checks` already reject one, and `apply()` must stay total.
+/// Empty when the header is absent or is not a JSON object, and an entry whose value is not a
+/// string is left out. Neither case is an error: Gate 1 and `structural_checks` already reject
+/// such a header, and `apply()` must not return an error for one.
 pub fn links_in(headers: &Headers) -> Vec<(String, String)> {
     let Some(raw) = headers.get(bundle::ES_LINKS) else {
         return Vec::new();
     };
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(serde_json::Value::Object(map)) => map
-            .into_iter()
-            .filter_map(|(key, value)| match value {
-                serde_json::Value::String(target) => Some((key, target)),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .filter_map(|(key, value)| match value {
+            serde_json::Value::String(target) => Some((key, target)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Record one edge per link from `source_id`, skipping any whose target is not stored.
 ///
-/// The skip is the `SELECT ... FROM events WHERE id = ?`: a missing target yields no row to
-/// insert, so the event still lands and the part never fails over another event's retention.
+/// The skip comes from the `SELECT ... FROM events WHERE id = ?`: a missing target gives no row to
+/// insert, so the event is still stored, and a part is never rejected because some other event
+/// was evicted.
 /// The result depends only on which ids are in `events`, which is apply-visible state.
 pub fn insert_links(
     conn: &Arc<Connection>,

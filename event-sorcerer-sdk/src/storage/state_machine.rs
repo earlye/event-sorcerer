@@ -563,4 +563,40 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"durable");
     }
+
+    /// `PRAGMA foreign_keys` is per connection, so the cascade must hold on the connection a
+    /// reopened store makes, not only on the one that created the schema.
+    #[tokio::test]
+    async fn evicting_a_target_cascades_its_edges_after_a_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let mut store = StateMachineStore::open(dir.path()).expect("open");
+            let mut target = event(2, "target");
+            target.headers.push(bundle::ES_TTL, "1000");
+            store
+                .apply([entry(
+                    1,
+                    leader_stamped(vec![target, linking(3, "source", "physical", 2)]),
+                )])
+                .await
+                .expect("apply");
+            assert_eq!(edges(&store).await.len(), 1);
+        }
+
+        let mut reopened = StateMachineStore::open(dir.path()).expect("reopen");
+        let mut chunk = crate::ttl::chunk_bundle(
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "1001500");
+        reopened
+            .apply([entry(2, bundle::encode(&chunk))])
+            .await
+            .expect("apply eviction");
+
+        let rows = reopened.read_events().await.expect("read");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, b"source");
+        assert_eq!(edges(&reopened).await, vec![]);
+    }
 }

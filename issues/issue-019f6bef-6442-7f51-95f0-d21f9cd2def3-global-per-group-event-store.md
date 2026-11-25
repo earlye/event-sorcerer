@@ -363,8 +363,8 @@ under the bundle-mechanism issue. What remains here:
   the event;
 - rebuilding it from the stored `es-links` headers when a snapshot is
   installed, with the same skip rule (snapshots keep their format);
-- an `event_store` reverse-lookup function, optionally filtered by link
-  key, with tests.
+- an `event_store` reverse-lookup function, `links_to`, optionally
+  filtered by link key, with tests.
 
 Moved out:
 
@@ -375,7 +375,7 @@ Moved out:
   relative|absolute }` and the topic registry, to
   `issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
 
-Earlier summary, kept for history: the reverse-links schema (`link_edges`), wire exposure (`GET
+Summary before the 2026-11-25 rescope: the reverse-links schema (`link_edges`), wire exposure (`GET
 .../{id}/links[/{key}]`), per-event TTL (`delete-after`, superseding
 the trigger design entirely), the foundational-vs-bootstrapped
 distinction, and the entity-creation naming (`projection-entry.upserted`
@@ -539,7 +539,7 @@ nothing in this design is waiting on the storage engine any more.
   `generational-archival` with it. Immortality stays possible but
   becomes a deliberate group-level decision.
 
-### 2026-11-25 (grilled from `md-issue-fix`)
+### 2026-11-25
 
 - Q: What does this issue's PR own, given that the shared `events`
   table, per-event `delete_after`, the governing TTL ceiling and
@@ -552,7 +552,8 @@ nothing in this design is waiting on the storage engine any more.
   `events-api`, which owns `/events/v1` and the `multipart/mixed`
   response that does not exist yet. `topic.created` /
   `topic.changed { recalculateExisting }` and the topic registry move
-  to a new issue. Both follow-on issue edits are made in this PR.
+  to a new issue. Both follow-on issues were updated in the same
+  change as this entry.
 - Q: What does `apply()` do with an `es-links` entry whose target id is
   not in `events` (evicted, never published, a typo, or a later part of
   the same bundle)? — A: **Skip that edge and store the event anyway.**
@@ -564,6 +565,6 @@ nothing in this design is waiting on the storage engine any more.
   target's retention), and dropping the `target_id` foreign key (loses
   the cascade cleanup). Defaults accepted alongside: snapshots keep
   their format and `link_edges` is rebuilt from stored `es-links`
-  headers on install; a duplicate event skipped by `ON CONFLICT DO
-  NOTHING` adds no edges.
+  headers on install; a duplicate event, which `apply()` detects with
+  a read before inserting, adds no edges.
 

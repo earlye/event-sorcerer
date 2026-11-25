@@ -24,8 +24,7 @@ retroactive change has to be a separate, explicit action.
 rows to pick up a new retention publishes `topic.changed { ttl: ...,
 recalculateExisting: relative | absolute }`. Without
 `recalculateExisting`, the change applies only to future ingestions.
-The two modes serve different needs, not two implementations of one
-need:
+The two modes serve different needs:
 
 - `relative` recomputes each row from its own ingestion time:
   `delete_after = ingested_at + new_ttl`. This extends or shortens a

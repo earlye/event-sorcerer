@@ -1028,6 +1028,11 @@ mod tests {
         part
     }
 
+    /// `part` with an `es-links` header holding the single entry `key` → `target`.
+    fn with_link(part: Part<'static>, key: &str, target: &str) -> Part<'static> {
+        with_links(part, &format!(r#"{{"{key}":"{target}"}}"#))
+    }
+
     fn edge_count(conn: &Arc<Connection>) -> i64 {
         let mut count = 0;
         let mut stmt = conn
@@ -1080,10 +1085,7 @@ mod tests {
                         event(&id(2), "alpha", "both keys"),
                         &format!(r#"{{"physical":"{target}","actor":"{target}"}}"#),
                     ),
-                    with_links(
-                        event(&id(3), "beta", "physical only"),
-                        &format!(r#"{{"physical":"{target}"}}"#),
-                    ),
+                    with_link(event(&id(3), "beta", "physical only"), "physical", &target),
                 ],
             ),
             None,
@@ -1117,10 +1119,7 @@ mod tests {
     #[test]
     fn a_link_to_a_missing_target_is_skipped_and_the_event_still_lands() {
         let (_dir, conn) = store();
-        let part = with_links(
-            event(&id(1), "alpha", "orphan"),
-            &format!(r#"{{"physical":"{}"}}"#, id(9)),
-        );
+        let part = with_link(event(&id(1), "alpha", "orphan"), "physical", &id(9));
 
         let result = apply(&conn, 1, &stamped(Bundle::single(part), None));
 
@@ -1134,26 +1133,42 @@ mod tests {
     #[test]
     fn a_link_within_a_bundle_is_recorded_only_toward_an_earlier_part() {
         let (_dir, conn) = store();
-        let message = stamped(
+
+        apply(&conn, 1, &forward_and_backward_links());
+
+        assert_eq!(stored(&conn).len(), 2);
+        assert_eq!(linked_from(&conn, &id(2), None), vec![]);
+        assert_eq!(
+            linked_from(&conn, &id(1), None),
+            vec![("previous".to_string(), "second".to_string())]
+        );
+    }
+
+    /// Two parts that link to each other: the first forward to the second, the second back.
+    fn forward_and_backward_links() -> Vec<u8> {
+        stamped(
             Bundle::new(
                 Headers::new(),
                 vec![
-                    with_links(
-                        event(&id(1), "alpha", "first"),
-                        &format!(r#"{{"next":"{}"}}"#, id(2)),
-                    ),
-                    with_links(
-                        event(&id(2), "alpha", "second"),
-                        &format!(r#"{{"previous":"{}"}}"#, id(1)),
-                    ),
+                    with_link(event(&id(1), "alpha", "first"), "next", &id(2)),
+                    with_link(event(&id(2), "alpha", "second"), "previous", &id(1)),
                 ],
             ),
             None,
-        );
+        )
+    }
 
-        apply(&conn, 1, &message);
+    /// `replace_all` restores events in position order whatever order it is handed them in, so
+    /// it records the same edges `apply()` did: the backward link, not the forward one.
+    #[test]
+    fn replace_all_rebuilds_edges_in_position_order_whatever_the_input_order() {
+        let (_dir, conn) = store();
+        apply(&conn, 1, &forward_and_backward_links());
+        let mut events = stored(&conn);
+        events.reverse();
 
-        assert_eq!(stored(&conn).len(), 2);
+        event_store::replace_all(&conn, events).expect("replace_all");
+
         assert_eq!(linked_from(&conn, &id(2), None), vec![]);
         assert_eq!(
             linked_from(&conn, &id(1), None),
@@ -1164,10 +1179,7 @@ mod tests {
     #[test]
     fn a_self_link_is_recorded() {
         let (_dir, conn) = store();
-        let part = with_links(
-            event(&id(1), "alpha", "me"),
-            &format!(r#"{{"self":"{}"}}"#, id(1)),
-        );
+        let part = with_link(event(&id(1), "alpha", "me"), "self", &id(1));
 
         apply(&conn, 1, &stamped(Bundle::single(part), None));
 
@@ -1185,25 +1197,13 @@ mod tests {
             vec![event(&id(1), "alpha", "a"), event(&id(2), "alpha", "b")],
         );
         apply(&conn, 1, &stamped(targets, None));
-        let source = |links: String| with_links(event(&id(3), "alpha", "source"), &links);
-        apply(
-            &conn,
-            2,
-            &stamped(
-                Bundle::single(source(format!(r#"{{"physical":"{}"}}"#, id(1)))),
-                None,
-            ),
-        );
+        let source = |key: &str, target: &str| {
+            Bundle::single(with_link(event(&id(3), "alpha", "source"), key, target))
+        };
+        apply(&conn, 2, &stamped(source("physical", &id(1)), None));
 
         // Same id, different links: the duplicate is dropped, and so are its links.
-        let result = apply(
-            &conn,
-            3,
-            &stamped(
-                Bundle::single(source(format!(r#"{{"actor":"{}"}}"#, id(2)))),
-                None,
-            ),
-        );
+        let result = apply(&conn, 3, &stamped(source("actor", &id(2)), None));
 
         assert_eq!(verdicts(&result), vec![Outcome::Duplicate]);
         assert_eq!(edge_count(&conn), 1);
@@ -1218,10 +1218,7 @@ mod tests {
                 Headers::new(),
                 vec![
                     with_ttl(event(&id(1), "alpha", "target"), 1_000),
-                    with_links(
-                        event(&id(2), "alpha", "source"),
-                        &format!(r#"{{"physical":"{}"}}"#, id(1)),
-                    ),
+                    with_link(event(&id(2), "alpha", "source"), "physical", &id(1)),
                 ],
             ),
             None,
@@ -1246,10 +1243,7 @@ mod tests {
                 vec![
                     event(&id(1), "alpha", "target"),
                     with_ttl(
-                        with_links(
-                            event(&id(2), "alpha", "source"),
-                            &format!(r#"{{"physical":"{}"}}"#, id(1)),
-                        ),
+                        with_link(event(&id(2), "alpha", "source"), "physical", &id(1)),
                         1_000,
                     ),
                 ],
@@ -1289,16 +1283,18 @@ mod tests {
         );
     }
 
-    /// The schema really does create both indexes.
+    /// The schema really does create its indexes.
     ///
-    /// Neither is needed for correctness — the chunk is ordered by the query precisely so that
-    /// it does not depend on a plan — which is why deleting both `CREATE INDEX` lines leaves
+    /// None is needed for correctness — the chunk is ordered by the query precisely so that
+    /// it does not depend on a plan — which is why deleting the `CREATE INDEX` lines leaves
     /// every other test green. But `event_store::INIT_SQL`'s doc and
     /// `claim_bounded_eviction_chunk.rs` both assert `(delete_after, id)` is "the shape
     /// production actually has", and that cross-reference should be true rather than
-    /// aspirational. It incidentally pins that a multi-statement `execute` runs every statement.
+    /// aspirational. `link_edges_source_id` is pinned for the same reason: `INIT_SQL`'s doc says
+    /// it serves the source-side cascade, and without it evicting a source scans `link_edges`.
+    /// It incidentally pins that a multi-statement `execute` runs every statement.
     #[test]
-    fn the_schema_creates_both_indexes() {
+    fn the_schema_creates_its_indexes() {
         let (_dir, conn) = store();
         let mut names = Vec::new();
         let mut stmt = conn
