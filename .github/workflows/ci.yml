@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  # The blocking gate.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v2
+      # Cheap lockfile comparison, no compiling. Drift means one turso pin was
+      # bumped and the other was not.
+      - run: just check-turso-pin
+      - run: just test
+
+  # Non-blocking. Do not make this a required check. See
+  # docs/adr/0003-turso-conformance-crate.md.
+  #
+  # Smoke red, or zero smoke tests run, turns this check red: the suite itself
+  # is broken. A red claim leaves the check green and is reported through a
+  # warning annotation and the job summary: it is a known gap in the fork (an
+  # NQAF ask), and a red check would invite someone to "fix" engine behaviour.
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # turso-conformance is its own workspace root, with its own Cargo.lock
+      # and target/ directory.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: turso-conformance
+      - name: Smoke
+        shell: bash
+        run: .github/scripts/conformance.sh smoke
+      - name: Claims
+        shell: bash
+        continue-on-error: true
+        run: .github/scripts/conformance.sh claims
