@@ -47,8 +47,8 @@ None. Can start immediately.
 (nothing was built or run), that turso at the current pin `ff6103c3`
 already honours `query_only` per connection. So no fork change or pin
 bump is needed. The details are in `earlye/nqaf`
-`issues/issue-01a214ea-e6d4-7448-82a9-701af272e82c-turso-read-only-connection-guard.md`
-(ticket `701af272e82c`, pushed as `ca6382f`):
+`issues/resolved/resolved-01a214ea-e6d4-7448-82a9-701af272e82c-turso-read-only-connection-guard.md`
+(ticket `701af272e82c`, resolved with no fork change in `fa7e240`):
 
 - `turso_core::Connection::set_query_only(bool)` is public
   (`core/connection.rs:3925`). `PRAGMA query_only = 1` and `= 0` are
