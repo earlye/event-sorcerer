@@ -34,7 +34,8 @@
 //! caller got a panic. The commit was durable all the same: the reopen found the row.
 //!
 //! Only an IO that reports the write error through its completion gets
-//! `CheckpointFailed` (at `4769a4b`, the panic): io_uring, or a host-supplied IO.
+//! `CheckpointFailed`, or the panic at `4769a4b`. That means io_uring or a
+//! host-supplied IO.
 //! Unix `PlatformIO` returns `pwrite`/`pwritev`/`fsync` errors directly
 //! (`core/io/unix.rs:372, 442, 483`). The checkpoint then fails with `Err`,
 //! `commit_tx` logs and discards that error (`pager.rs:3100-3106`), and `COMMIT`

@@ -598,13 +598,22 @@ impl Deref for Tx {
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        if self.open {
-            tracing::warn!(
-                consumer = self.consumer,
-                "transaction dropped uncommitted; rolling back"
-            );
-            let _ = roll_back(&self.guard, &self.poison, self.consumer);
+        if !self.open {
+            return;
         }
+        if !self.guard.backend.in_transaction() {
+            tracing::error!(
+                consumer = self.consumer,
+                "transaction dropped uncommitted after it had already ended; nothing was rolled \
+                 back"
+            );
+            return;
+        }
+        tracing::warn!(
+            consumer = self.consumer,
+            "transaction dropped uncommitted; rolling back"
+        );
+        let _ = roll_back(&self.guard, &self.poison, self.consumer);
     }
 }
 
@@ -625,13 +634,22 @@ impl Savepoint<'_> {
         self.open = false;
         let released = self.conn.control(&format!("RELEASE {}", self.name));
         if let Err(e) = &released {
-            tracing::error!(
-                error = %e,
-                consumer = self.consumer,
-                savepoint = %self.name,
-                "release failed; rolling back"
-            );
-            let _ = self.undo();
+            if self.conn.backend.in_transaction() {
+                tracing::error!(
+                    error = %e,
+                    consumer = self.consumer,
+                    savepoint = %self.name,
+                    "release failed; rolling back"
+                );
+                let _ = self.undo();
+            } else {
+                tracing::error!(
+                    error = %e,
+                    consumer = self.consumer,
+                    savepoint = %self.name,
+                    "release failed after its enclosing transaction ended; nothing was rolled back"
+                );
+            }
         }
         released
     }
@@ -666,8 +684,8 @@ impl Savepoint<'_> {
     /// `ROLLBACK TO` then `RELEASE`, which together discard the savepoint.
     ///
     /// Skipped when the enclosing transaction has already ended, since the savepoint went with
-    /// it. The drop and a failed release skip silently; [`Self::rollback`] checks for this case
-    /// itself and returns an error.
+    /// it. Every caller checks for that case first and reports it, so the skip only guards
+    /// against issuing a `ROLLBACK TO` that no transaction owns.
     fn undo(&self) -> Result<(), LimboError> {
         if !self.conn.backend.in_transaction() {
             return Ok(());

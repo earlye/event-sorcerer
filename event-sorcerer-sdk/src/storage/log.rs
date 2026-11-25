@@ -371,15 +371,12 @@ mod tests {
         assert_eq!(left, vec![3], "the purge deleted entries 1 and 2");
     }
 
-    /// `truncate` and `purge` share `delete_entries`, and only the comparison in the SQL tells
-    /// them apart. `truncate` must delete the given entry and every later one, and keep the
-    /// earlier ones.
+    /// `truncate` and `purge` delete through the same `delete_entries`, and only the comparison in
+    /// their SQL decides which side of the given index goes. `truncate` must delete the given
+    /// entry and every later one, and keep the earlier ones.
     #[tokio::test]
     async fn truncate_deletes_the_given_entry_and_every_later_one() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let io: Arc<dyn turso_core::IO> =
-            Arc::new(turso_core::PlatformIO::new().expect("platform io"));
-        let storage = Storage::new(io, dir.path().join("group.db").to_str().expect("utf8"));
+        let storage = crate::storage::turso_db::scratch_storage();
         let mut log = open(&storage);
         let tx = log.db.begin().await.expect("begin");
         append_entries(
