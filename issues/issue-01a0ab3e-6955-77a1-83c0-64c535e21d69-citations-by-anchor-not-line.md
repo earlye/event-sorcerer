@@ -97,3 +97,16 @@ guarantees them too.
 
 - PR #12 (`earlye/362474e168a1/ttl-eviction-determinism`) — must merge
   first; see **Ordering constraint**.
+
+## Grill Log
+
+### 2026-11-25
+
+- Q: PR #12 merged on 2026-09-16, so what does this work wait for now? — A:
+  `earlye/57373c478240/single-turso-db-per-group`. That branch rewrites
+  `state_machine.rs`, `log.rs`, `demux.rs` and `turso_db.rs`, which are the
+  targets of most of the navigation citations. It also edits four of the
+  markdown files with the most citations. Converting first would cause
+  conflicts, and its merge would re-break the converted citations. It is
+  expected to land within minutes, so do the whole conversion in one pass
+  after it merges.
