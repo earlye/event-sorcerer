@@ -453,7 +453,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
 
 ## Blocked by
 
-- The turso-fork orphan-WAL policy (`earlye-forks/turso`):
+- (Resolved 2026-11-25.) The turso-fork orphan-WAL policy (`earlye-forks/turso`):
   `with_orphan_wal_policy`, defaulting to `Replay`, set by our open path
   to `Discard { empty: ZeroBytes, read_only: Ignore }`. Without it the schema-presence freshness
   check is unsound (see Open path). Tracked in `earlye/nqaf`
@@ -737,8 +737,7 @@ paths are under its `core/`.
   default `Replay`, with
   `Discard { empty: EmptyDb::{ZeroBytes, OneByte, InvalidHeader}, read_only: ReadOnlyOrphanWal::{Ignore, Replay} }`
   (`core/database.rs`). So the pin-bump prerequisite under "Blocked by"
-  is met by that bump; the Acceptance 8 conformance claim is still to
-  be written.
+  is met; the Acceptance 8 conformance claim is still to be written.
 - The `{name}-log` MVCC log rename has not landed at `ff6103c3`:
   `core/storage/journal_mode.rs:61,90` still use
   `db_path.with_extension("db-log")`. It needs another fork change and

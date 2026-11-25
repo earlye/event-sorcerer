@@ -26,8 +26,8 @@
 //! place for savepoints to be half-implemented. See
 //! `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md`.
 //!
-//! Green as of turso `ff6103c3` (first at `4b59a37f`), and checked not to be
-//! vacuous, so the statements are not being accepted and ignored. One check is
+//! Green as of turso `ff6103c3` (first green at `4b59a37f`). Three checks show
+//! that turso is not accepting these statements and then ignoring them. One is
 //! asserted by a test in this file: `BEGIN` is refused after `ROLLBACK TO`. The
 //! other two were re-measured with temporary probes at both revs and are not
 //! asserted here: an unknown savepoint name errors, and a second `RELEASE` of the

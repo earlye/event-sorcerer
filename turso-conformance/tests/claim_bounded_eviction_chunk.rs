@@ -52,11 +52,12 @@
 //!
 //! Each clause in `ORDER BY delete_after, id` is only observable on a table shape
 //! whose plan would otherwise disagree with it, and no single shape observes both.
-//! Measured at `4b59a37f`, and re-measured with temporary probes at `ff6103c3` on
-//! this fixture, with identical results. Only some cells are also pinned by the
-//! controls and the 4c tests. **Rows removed**, as `removed_ids`
-//! reports them (id-ascending, since it derives from `surviving_ids`), where
-//! `none` omits the `ORDER BY` entirely and `da` omits only the tiebreak:
+//! The table shows **rows removed**, as `removed_ids` reports them (id-ascending,
+//! since it derives from `surviving_ids`), where `none` omits the `ORDER BY`
+//! entirely and `da` omits only the tiebreak. It was measured at `4b59a37f` and
+//! re-measured with temporary probes at `ff6103c3` on this fixture, with
+//! identical results. The controls and the 4c tests assert only some of the
+//! cells; the rest are probe-measured:
 //!
 //! ```text
 //! index shape                 none          da            da, id
@@ -426,10 +427,10 @@ fn claim_4b_direct_form_is_refused_rather_than_silently_unordered() {
     // reason (a renamed column, say) would otherwise look exactly like the pinned
     // refusal, and this tripwire would sit green forever with nothing behind it.
     //
-    // Matching on the message is not enough by itself, because the refusal happens
-    // before any name is resolved: it comes from the parser
-    // (`reject_delete_order_by_or_limit` in `sqlite/parser/src/parser.rs`), before
-    // `translate_delete` would resolve the table. Measured at `ff6103c3`, both of
+    // Matching on the message is not enough by itself, because the parser refuses
+    // the statement (`reject_delete_order_by_or_limit` in
+    // `sqlite/parser/src/parser.rs`) before `translate_delete` resolves any table
+    // name. Measured at `ff6103c3`, both of
     // these return `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY
     // clause is not supported in DELETE"))`:
     //
