@@ -76,7 +76,13 @@ KEY`/`PRAGMA foreign_keys` support was) — folded into
 verify-don't-assume list rather than a new issue.
 
 **Wire exposure: two routes, composing already-established
-mechanisms, not new wire concepts.**
+mechanisms, not new wire concepts.** *(Moved to
+`issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` on
+2026-11-25. That issue owns `/events/v1` and the `multipart/mixed`
+response, which is not built yet; the range-read bundle response that
+the next sentence calls "already built" does not exist. This issue
+supplies only the `event_store` reverse-lookup function that the routes
+call.)*
 `GET /events/v1/{group}/{topic}/{id}/links/{key}` (one specific link
 key) and `GET /events/v1/{group}/{topic}/{id}/links` (all keys, no key
 segment — matching the with/without-id convention already used for
@@ -156,7 +162,9 @@ deleted.
 
 **Retroactive TTL changes are still possible — per-event TTL isn't a
 one-way door, it just makes them explicit instead of implicit.**
-Changing a topic's TTL config alone only affects future ingestions
+*(Moved to
+`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+on 2026-11-25.)* Changing a topic's TTL config alone only affects future ingestions
 (the safe default). An operator wanting existing rows to also pick up
 a new retention needs a separate, opt-in action: `topic.changed { ttl:
 ..., recalculateExisting: true }` triggering a bulk `UPDATE` over the
@@ -185,7 +193,10 @@ one shared table. Everything therefore lives here.
 
 **Only the group-topic and this global event stream trivially exist —
 everything else, including the topic-metadata registry itself, is
-discoverable by reading the event stream, not special-cased.** Those
+discoverable by reading the event stream, not special-cased.**
+*(The registry and `topic.created` moved to
+`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+on 2026-11-25.)* Those
 two are structurally required by RAFT and event-sourcing directly (a
 RAFT group needs a log; event-sourcing needs an event stream); nothing
 else has that status. The topic-metadata registry (what `topic.created`
@@ -250,7 +261,10 @@ indexes, very different access patterns, one hot table), plus registry
 rows if a registry exists.
 
 **The topic registry may be an optimization, not a source of truth.**
-Reframing worth keeping: the registry is an *index* over topic
+*(This paragraph and the next, on auto-declaring unknown topics, moved
+to
+`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+on 2026-11-25.)* Reframing worth keeping: the registry is an *index* over topic
 existence, and an index is never mandatory. Omit it and "list topics"
 degrades to `SELECT DISTINCT topic FROM events` — fine for a LAN game
 with five topics, bad at scale. This is better than the
@@ -327,10 +341,41 @@ can't rescue it, since bundles are inherently cross-topic.
 - `issues/issue-019f80ab-...-events-evict-immediately.md` — a more
   surgical, causal-chain-scoped sibling to the topic-scoped
   `recalculateExisting`/GC mechanism designed here.
+- `issues/issue-01a214ba-...-topic-registry-and-ttl-recalculation.md`
+  — where `topic.created`, `topic.changed { recalculateExisting }` and
+  the registry moved on 2026-11-25.
+- `issues/issue-019f6760-...-events-api.md` — where the two reverse-link
+  routes moved on 2026-11-25.
 
 ## Next steps
 
-The reverse-links schema (`link_edges`), wire exposure (`GET
+**Scope as of 2026-11-25: this issue implements only the `link_edges`
+storage layer.** The shared `events` table, per-event `delete_after`,
+the governing TTL ceiling and log-anchored eviction already landed
+under the bundle-mechanism issue. What remains here:
+
+- the `link_edges (link_key, target_id, source_id)` table in the
+  state-machine database, with both id columns `REFERENCES events(id)
+  ON DELETE CASCADE`, and `PRAGMA foreign_keys = ON` on the connection;
+- populating it from `es-links` in `apply()`, one edge per entry, only
+  for an event that was actually inserted (a duplicate adds none), and
+  skipping an edge whose target is not in `events` while still storing
+  the event;
+- rebuilding it from the stored `es-links` headers when a snapshot is
+  installed, with the same skip rule (snapshots keep their format);
+- an `event_store` reverse-lookup function, optionally filtered by link
+  key, with tests.
+
+Moved out:
+
+- The `GET /events/v1/{group}/{topic}/{id}/links[/{key}]` routes, to
+  `issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md`, built on
+  this issue's reverse-lookup function.
+- `topic.created`, `topic.changed { ttl, recalculateExisting:
+  relative|absolute }` and the topic registry, to
+  `issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
+
+Earlier summary, kept for history: the reverse-links schema (`link_edges`), wire exposure (`GET
 .../{id}/links[/{key}]`), per-event TTL (`delete-after`, superseding
 the trigger design entirely), the foundational-vs-bootstrapped
 distinction, and the entity-creation naming (`projection-entry.upserted`

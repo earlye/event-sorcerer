@@ -1,0 +1,118 @@
+# Topic registry, `topic.created`, and `topic.changed { ttl, recalculateExisting }`
+
+## Context
+
+Split out of
+`issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
+by its 2026-11-25 grill, which scoped that issue's PR to the
+`link_edges` storage layer only. The design below was settled in that
+issue's grill log (2026-07-20, 2026-09-03, 2026-09-11); it is carried
+here so that this issue can be implemented without reading the whole
+source issue. The shared `events` table, per-event `delete_after`, the
+governing TTL ceiling and log-anchored eviction (`events.ttl_chunk`)
+already exist in `event-sorcerer-sdk/src/storage/`.
+
+**Per-event TTL is fixed at ingestion.** `delete_after` is computed once
+in `apply()`, from the leader-stamped `es-ingested-at` and the TTL that
+applied at that moment, clamped by the group's governing TTL
+(`effective = min(requested, governing)`, where an absent TTL counts as
+infinity). Changing a topic's TTL configuration therefore affects only
+events ingested afterwards. That is the safe default, and it is why a
+retroactive change has to be a separate, explicit action.
+
+**Retroactive recalculation is opt-in.** An operator who wants existing
+rows to pick up a new retention publishes `topic.changed { ttl: ...,
+recalculateExisting: relative | absolute }`. Without
+`recalculateExisting`, the change applies only to future ingestions.
+The two modes serve different needs, not two implementations of one
+need:
+
+- `relative` recomputes each row from its own ingestion time:
+  `delete_after = ingested_at + new_ttl`. This extends or shortens a
+  rolling retention window.
+- `absolute` sets every matching row to one fixed timestamp, whatever
+  its ingestion time: `delete_after = fixed_timestamp`. This serves a
+  hard compliance deadline ("everything gone by this date").
+
+Both modes stay under the governing TTL ceiling, which is computed from
+each row's own `ingested_at` in the same way as at ingestion.
+
+**Recalculation is chunked and self-paced, like eviction.** It must not
+be one giant `UPDATE` on the single serial applier, for the same reason
+that an eviction chunk is bounded
+(`docs/adr/0005-log-driven-ttl-eviction.md`). Each chunk must have a
+deterministic boundary: ordered by a key that is a group-wide constant,
+with an `id` tiebreak, as `event_store::chunk` is. `absolute` mode
+stamps an arbitrary number of rows with one identical `delete_after`,
+which is exactly the cohort the eviction chunk's `id` tiebreak exists
+for.
+
+**Every `delete_after` change must derive from the log, never from
+`now()`.** `relative` mode reads each row's stored `ingested_at`, which
+the leader stamped into the original entry. `absolute` mode's timestamp
+is carried in the `topic.changed` event itself. Neither may read a clock
+in `apply()`, and a chunk that runs from a background loop must be
+proposed as a log entry, as `events.ttl_chunk` is, rather than run as a
+local `UPDATE`. A member-local write would let two members hold
+different `delete_after` values at the same log index, and Gate 2's
+dedup reads those rows to make replicated decisions. See
+`issues/resolved/resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+
+**The topic registry self-registers; it is not special-cased.** Only the
+group-topic and the group's event stream exist without being declared,
+because RAFT and event sourcing require them directly. The registry
+that `topic.created` populates bootstraps through an ordinary
+`topic.created { name: "topics", asProjection: true, fields: ...,
+rbac: ... }` event in the group-bootstrap bundle, in the same way as any
+other `asProjection: true` topic. `fields: map<string, type>` is the
+schema that the generic admin-UI projection view
+(`issue-019f8008-75e9-...-admin-ui-generic-projection-view.md`)
+introspects. Registering a projection type is `topic.created` with
+`asProjection`, not a separate `projection-type.created` kind; the
+per-entity write marker is `projection-entry.upserted`.
+
+**Publishing to an unknown topic creates it, unless a plugin objects.**
+The safeguard is the plugin verdict (an RBAC plugin may say "this actor
+may not create topics", part-scoped for one part's topic or
+submission-scoped when the actor may create none), not a requirement to
+declare the topic first. A bundle's parts apply in order, so a part may
+publish into a topic that an earlier part of the same bundle created.
+
+**The registry is an optional index, not a source of truth.** Auto-create
+means that the topic label is accepted. Whether a declaration row is
+written depends on whether a registry is loaded. Without one, "list
+topics" falls back to `SELECT DISTINCT topic FROM events`, which is fine
+for a small deployment and slow at scale, and a topic stops existing
+when its last event is evicted.
+
+## Open
+
+- The event kind and body shape for a recalculation chunk, and which
+  component proposes it (the `ttl-manager` loop, or a sibling of it).
+- Where a topic's TTL configuration lives when no registry is loaded,
+  since `topic.changed { ttl }` needs somewhere to record it for future
+  ingestions.
+- The ordering key for a recalculation chunk. `(delete_after, id)` is
+  unsuitable, because the chunk changes `delete_after`; something like
+  `(topic, id)` with a cursor may be needed.
+
+## Relevant files
+
+- `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
+  — the source design and its grill log.
+- `issues/resolved/resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
+  and `docs/adr/0005-log-driven-ttl-eviction.md` — why a cutoff, and so
+  any `delete_after` change, must come from the log.
+- `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
+  — the causal-chain-scoped sibling of topic-scoped recalculation.
+- `issues/issue-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
+  — topics and projection types as one concept.
+- `event-sorcerer-sdk/src/storage/event_store.rs` (`chunk`) and
+  `event-sorcerer-sdk/src/storage/demux.rs` (`effective_ttl`,
+  `run_chunk`) — the existing chunk shape and TTL ceiling.
+
+## Next steps
+
+Grill the open questions above, then implement `topic.created`, the
+registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
+`apply()`.

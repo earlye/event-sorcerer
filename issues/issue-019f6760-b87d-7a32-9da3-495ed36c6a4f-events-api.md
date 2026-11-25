@@ -72,6 +72,31 @@ percent-decoding, size cap) returning 400 with nothing logged; Gate 2
 at apply time on every replica (dedup, topic, authz). Full rationale in
 `resolved-019f8c19-...-event-bundle-mechanism.md`.
 
+## Reverse-link routes (moved in from `global-per-group-event-store`, 2026-11-25)
+
+This issue owns two reverse-link routes, moved here from
+`issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
+by its 2026-11-25 grill, because this issue owns `/events/v1` and the
+`multipart/mixed` response:
+
+- `GET /events/v1/{group}/{topic}/{id}/links/{key}` — the events that
+  link to `{id}` under one link key.
+- `GET /events/v1/{group}/{topic}/{id}/links` — the events that link to
+  `{id}` under any key.
+
+Both return a `multipart/mixed` bundle of the matching source events.
+Every part carries an `es-link-key` header naming the key it matched
+under, on both routes (redundant on the single-key route, but it lets
+`es-event-card` render either route's result the same way). There is no
+separate list-of-keys part, since the keys are the distinct
+`es-link-key` values already present. Zero results is an empty bundle.
+
+Both routes are built on the `event_store` reverse-lookup function that
+the global-store issue adds over its `link_edges` table. That function
+returns `(link_key, StoredEvent)` pairs in position order. A link whose
+target was missing when the source event was applied has no edge, so it
+never appears in either route's result.
+
 ## Relevant files
 
 - `vision.md` (API surface section) — the target route shapes.
