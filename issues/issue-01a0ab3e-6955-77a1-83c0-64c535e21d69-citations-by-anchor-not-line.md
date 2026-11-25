@@ -2,101 +2,284 @@
 
 ## Context
 
-`standards.md` now carries a **Cross-document citations: anchors, not
-line numbers** section, added in PR #12. PR #12 converted only the
-citations whose *target* file was already in its own diff, because
-inserting anchor lines shifts line numbers and would have broken any
-citation into that file it was not also converting. Everything else
-still uses line ranges.
+`standards.md` has a section called **Cross-document citations:
+anchors, not line numbers**. PR #12 added it. PR #12 converted only the
+citations whose *target* file was already in its own diff. It left the
+rest alone because inserting anchor lines shifts line numbers, which
+would have broken any citation into that file that it was not also
+converting. Every other citation still uses line ranges.
 
 **The rot is demonstrated, not hypothetical.** Over PR #12's six
-self-review rounds, three separate citations went stale *because of
-edits made in that same PR* — each time pointing at plausible-looking
-but wrong text, and once at a paragraph arguing the opposite of the
+self-review rounds, three citations went stale *because of edits made
+in that same PR*. Each one then pointed at plausible-looking but wrong
+text, and one pointed at a paragraph that argued the opposite of the
 claim it was cited for. A stale range is worse than no citation,
 because it reads as verified.
+
+Since PR #12, about 160 new line-number citations have been added. No
+check stopped them, which is why this issue now adds one.
 
 The convention, in brief:
 
 - Markdown targets get `<a name="kebab-case"></a>` on its own line
-  before the block they name, cited as `file.md#kebab-case`. Named for
-  the **claim**, not the location.
-- Code targets take a sha, a symbol, or both, chosen by intent:
-  `:205-209@5e65538` is evidentiary ("what I read", permanent,
-  `git show`-able); `apply()` is navigational ("the current
-  implementation", tracks edits).
+  before the block that they name. They are cited as
+  `file.md#kebab-case`. The anchor is named for the **claim**, not the
+  location.
+- Code targets take a sha, a symbol, or both, depending on intent.
+  `:205-209@5e65538` is evidentiary: it says "this is what I read", it
+  is permanent, and `git show` can display it. `apply()` is
+  navigational: it says "read the current implementation", and it
+  follows edits.
 - A sha cannot be cited before it exists, so **the target commits
-  first, the reference second**.
+  first and the reference second**.
+
+The worked example in `standards.md` uses `apply()` at `:205-209`.
+Those were the lines of `apply()` and its `self.conn.lock().await` at
+`5e65538` (PR #10, 2026-09-12). `standards.md` pins that example to
+`a27352f`, which does not exist in this repository; it probably came
+from a branch that was squashed. The example still reads correctly,
+but its sha should be changed to `5e65538` in step 1 below.
+
+PR #23 (single-turso-db-per-group) rewrote `state_machine.rs`. On
+current `main`, `apply()` is at lines 222-231. It no longer calls
+`self.conn.lock().await`. Instead it calls `self.db.begin().await` at
+line 226, and `Handle::begin()` in `turso_db.rs` takes the connection
+mutex.
 
 ## Scope
 
-Files still carrying line-range citations after PR #12:
+This inventory was taken on 2026-11-25, on `main` after PR #23 merged
+(`623c6b7`). It counts line-number citations in `*.md` files outside
+code blocks and in comments in `*.rs` files. It excludes `target/`,
+`.git`, the examples in `standards.md`, and this issue. It matches both
+`name.(md|rs|toml):N[-M]` and the shortened forms without an extension,
+such as `events-api:162-177` or `issue-019f67cd-...:185-209`.
 
-- `docs/adr/0004-one-shared-event-store-table-per-group.md`
-- `issues/issue-019f67cd-...-per-group-storage-layout.md`
-- `issues/issue-019f6bef-...-global-per-group-event-store.md`
-- `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md`
-- `issues/issue-01a08ebe-...-zero-copy-event-payload-path.md`
-- `issues/issue-01a093bf-...-large-entry-replication-instability.md`
-- `issues/issue-01a09fd3-...-file-backed-bundle-storage.md`
-- `issues/resolved/resolved-019f628c-...-sdk-mountable-raft-router.md`
-- `issues/resolved/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
+There are **247 citations: 119 in open files and 128 in resolved
+files.** None of them carries a sha yet.
 
-Plus the residue in files PR #12 did touch, whose *targets* were out of
-its diff: `docs/adr/0005-...`,
-`issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md`,
-`issues/issue-019f80ae-...-generational-archival.md`,
-`turso-conformance/tests/claim_bounded_eviction_chunk.rs`.
+| Target kind                        | Open | Resolved | Total |
+| ---------------------------------- | ---: | -------: | ----: |
+| Our own code (`.rs`, `Cargo.toml`) |   74 |       41 |   115 |
+| Markdown in this repo              |   32 |       32 |    64 |
+| Upstream turso                     |   11 |       49 |    60 |
+| Upstream openraft                  |    2 |        4 |     6 |
+| Upstream multer                    |    0 |        2 |     2 |
 
-**Three citations are already known-wrong** and are the concrete reason
-this is worth doing rather than a tidy-up:
+Turso citations are the ones into paths such as
+`core/storage/pager.rs`, `core/storage/wal.rs`,
+`core/storage/sqlite3_ondisk.rs`, `core/storage/journal_mode.rs`,
+`core/lib.rs`, `core/connection.rs`, `core/statement.rs`,
+`core/io/*.rs`, `core/vdbe/mod.rs`, `core/translate/mod.rs` and
+`sqlite/parser/src/parser.rs`. Many of them drop the `core/` prefix.
 
-- `docs/adr/0004-...:9`
-- `issues/issue-019f67cd-...:230`
-- `issues/resolved/resolved-019f76f4-...:58`
+**Open files** (119 citations in 14 files):
+
+| Citations | File | Own | Markdown | Turso | openraft |
+| --: | --- | --: | --: | --: | --: |
+| 41 | `issues/issue-019f6760-...-multi-group-instantiation-routing.md` | 31 | 10 | | |
+| 32 | `issues/issue-01a0c184-...-retire-instance-flag.md` | 28 | 3 | | 1 |
+| 9 | `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs` | | | 9 | |
+| 9 | `issues/issue-01a09fd3-...-file-backed-bundle-storage.md` | 3 | 6 | | |
+| 8 | `docs/adr/0005-log-driven-ttl-eviction.md` | | 6 | 2 | |
+| 5 | `docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md` | 2 | 3 | | |
+| 5 | `issues/issue-01a210ce-...-raft-log-json-payload-encoding.md` | 5 | | | |
+| 3 | `docs/adr/0007-group-creation-requires-peer-agreement.md` | 2 | | | 1 |
+| 2 | `issues/issue-019f80ae-...-generational-archival.md` | | 2 | | |
+| 1 | `vision.md` | | 1 | | |
+| 1 | `turso-conformance/tests/claim_bounded_eviction_chunk.rs` | | 1 | | |
+| 1 | `docs/adr/0004-one-shared-event-store-table-per-group.md` | 1 | | | |
+| 1 | `issues/issue-019f67cd-...-per-group-storage-layout.md` | 1 | | | |
+| 1 | `issues/issue-01a093bf-...-large-entry-replication-instability.md` | 1 | | | |
+
+**Resolved files** (128 citations in 8 files):
+
+| Citations | File | Own | Markdown | Turso | Other upstream |
+| --: | --- | --: | --: | --: | --: |
+| 93 | `issues/resolved/resolved-01a0c5c3-...-single-turso-db-per-group.md` | 34 | 8 | 47 | 4 openraft |
+| 19 | `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md` | | 17 | 2 | |
+| 7 | `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` | 3 | 4 | | |
+| 4 | `issues/resolved/resolved-01a2132e-...-update-turso-to-latest-fork.md` | 2 | 2 | | |
+| 2 | `issues/resolved/resolved-01a08ebe-...-zero-copy-event-payload-path.md` | | | | 2 multer |
+| 1 | `issues/resolved/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md` | 1 | | | |
+| 1 | `issues/resolved/resolved-019f6bef-...-global-per-group-event-store.md` | | 1 | | |
+| 1 | `issues/resolved/resolved-019f628c-...-sdk-mountable-raft-router.md` | 1 | | | |
+
+The markdown targets are `vision.md`, `CONTEXT.md`, `standards.md`,
+ADRs 0003, 0004 and 0007, `issue-019f6760-...-events-api.md`,
+`issue-019f67cd-...-per-group-storage-layout.md`,
+`issue-01a08744-...-plugin-lifecycle.md`,
+`resolved-019f6bef-...-global-per-group-event-store.md`,
+`resolved-019f8c19-...-event-bundle-mechanism.md` and
+`resolved-01a09fd3-...-ttl-eviction-determinism.md`.
+
+**Citations whose target name is now ambiguous or stale.** Fix these
+while converting them:
+
+- Six citations point at `global-per-group-event-store`, either as
+  `issue-019f6bef-...` or in a short form. That issue is now
+  `issues/resolved/resolved-019f6bef-...`, and `issue-019f6bef` is now a
+  different file (`event-point-lookup-api`).
+- `issue-019f6760-...` and `issue-01a09fd3-...` each match two files.
+  Use the full slug.
+- Bare `lib.rs`, `mod.rs` and `main.rs` could mean our code or turso's.
+  Inside `resolved-01a0c5c3`, a bare `lib.rs` with a line number above
+  500 is turso's `core/lib.rs`.
+- `resolved-019f628c` cites `embedded-sdk/src/network.rs`, a path from
+  before the crate was renamed. That is correct for a resolved file
+  pinned to its sha, so leave the path alone.
+- Some citations list several ranges, such as
+  `raft_core.rs:880-896,1600-1609`. The check must match the whole
+  list.
+
+**The three `state_machine.rs:202` citations were correct when they
+were written.** They are:
+
+- `docs/adr/0004-one-shared-event-store-table-per-group.md`, line 9;
+- `issues/issue-019f67cd-...-per-group-storage-layout.md`, line 277;
+- `issues/resolved/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`,
+  line 58.
 
 All three cite `state_machine.rs:202` for `apply` being `&mut self`.
-`:202` is `applied_state()`'s closing `Ok((last_applied_log,
-last_membership))`; `apply()` is `:205` and the `self.conn.lock().await`
-that actually serialises it is `:209`. The claims they make are correct
-— only the line moved.
+They were introduced by `0ff0c1f` (PR #9, 2026-09-11), and at that
+commit `apply()` was at line 202. PR #10 (`5e65538`) then shifted
+`apply()` to line 205, which made them stale. Pinning them to
+`0ff0c1f` makes them correct without changing the line number. Their
+claim still holds on current `main`: `apply()` takes `&mut self`, and
+it serialises through `self.db.begin()`.
 
-## Ordering constraint
+## Ordering
 
-**Blocked on PR #12 merging.** Anchors inserted into `vision.md`,
-`generational-archival.md` and `events-evict-immediately.md` shift line
-numbers in exactly the files #12 modifies, so doing this first
-guarantees conflicts, and doing it on a branch off `main` concurrently
-guarantees them too.
+Nothing blocks this issue now. PR #12 merged on 2026-09-16.
+`single-turso-db-per-group` merged as PR #23 on 2026-11-25. Ordering
+mattered because both of those changes rewrote the files that these
+citations point into. Converting before they merged would have caused
+conflicts, and their merges would have broken the new citations again.
 
-## Next steps
+## Plan
 
-- Wait for #12.
-- Per target file: check for citations into it from outside the batch
-  before inserting anchors, since that is the failure this convention
-  exists to prevent. `grep -rn '{target-slug}[^ ]*:[0-9]'` is the check
-  PR #12 used.
-- Anchor names should match the claim, so reuse the nine already
-  defined (`grace-period`, `two-ttls`, `placement-tiers`,
-  `conditional-ordering-guard`, `projection-writes-are-events`,
-  `the-proposal`, `atomic-tier-argument`, `gc-requested`,
-  `group-bootstrap-metadata-projections`) rather than inventing
-  synonyms.
-- After converting, verify every referenced anchor resolves — compare
-  the set of `#anchor` references against the set of `name="anchor"`
-  definitions.
+Do all of this in one PR, with commits in the order below. Each step
+depends on the ones before it, because a sha or an anchor must exist
+before a citation can point at it.
+
+**1. `standards.md` additions (one commit).**
+
+- Add a sentence describing citations into other repositories:
+  `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The turso sha
+  is the `turso_core` revision in `Cargo.lock` as of the commit that
+  introduced the citation. For citations in `turso-conformance/`, read
+  `turso-conformance/Cargo.lock`; `just check-turso-pin` keeps the two
+  equal. The repository name comes first so that nobody looks the sha
+  up in this repository. These citations are always evidence, so they
+  get no symbol form.
+- Add the per-line opt-out marker for text that mentions a line number
+  without being a citation, such as quoted old citations, grill logs
+  and panic locations. In markdown it is `<!-- not-a-citation -->` at
+  the end of the line. In Rust it is `// not-a-citation`. Pasted output
+  goes in a code block instead, because code blocks are exempt.
+- Change the example sha from `a27352f` to `5e65538`.
+
+The grill did not decide how to cite openraft (6 citations) or multer
+(2). The obvious extension of the turso form is
+`openraft@0.9.24:src/core/sm/worker.rs:43-55`, using the crate version
+from `Cargo.lock`, because both crates come from crates.io. Confirm
+this with the user before step 3.
+
+**2. Anchors in the target markdown files (one commit).**
+
+Add anchors to the markdown targets listed under **Scope**. Before
+inserting anchors into a file, check for citations into it from
+outside this batch, because inserting lines breaks those citations.
+`grep -rn '{target-slug}[^ ]*:[0-9]'` is the check that PR #12 used.
+
+Reuse an existing anchor when it names the same claim. These anchors
+exist today:
+
+- `vision.md`: `projection-writes-are-events`,
+  `conditional-ordering-guard`, `two-ttls`, `placement-tiers`,
+  `group-bootstrap-metadata-projections`;
+- `issue-019f80ab-...-events-evict-immediately.md`:
+  `atomic-tier-argument`, `gc-requested`;
+- `issue-019f80ae-...-generational-archival.md`: `the-proposal`,
+  `grace-period`.
+
+For example, the citations of `vision.md:705-747` and
+`vision.md:707-728` probably belong on
+`group-bootstrap-metadata-projections`, which is at line 705. Where no
+anchor fits, name a new one for the claim that the citing text makes,
+not for the heading that it happens to sit under.
+
+**3. Convert citations (one commit per citing file).**
+
+Open files (`issues/*.md`, `docs/adr/`, `vision.md`, `CONTEXT.md`,
+and `.rs` comments):
+
+- Our own code becomes `file.rs symbol() :N-M@<sha>`, for example
+  `log.rs append() :52@<sha>`. Use the symbol alone only when the
+  citation points at a whole function or type rather than particular
+  lines. To find the sha, run `git log -S` on the citing line to find
+  the commit that introduced it, and cite `main` as of that commit.
+  Keep the line numbers as they were at that sha.
+- Turso code becomes `turso@<turso-sha>:path:N-M`, with no symbol.
+- Markdown targets become `file.md#anchor`.
+
+Resolved files (`issues/resolved/*`):
+
+- Code citations keep their line numbers. Pin them to the sha that was
+  current when the issue was resolved (`:N-M@<sha>`), which `git log`
+  on the citing file shows. If the line was already wrong at that sha,
+  correct the line number too. Turso citations use the `turso@` form.
+- Markdown citations become anchors, as in open files.
+- At the bottom of each resolved file that changes, add a short note.
+  It should say that the citations were converted to the anchor/sha
+  convention afterwards, and it should link to this issue.
+
+**4. The `check-citations` check (last commit).**
+
+Add a `just check-citations` recipe. Write it in grep/awk with nothing
+to compile, in the style of `check-turso-pin` in the `justfile`. Run it
+as its own blocking job in `.github/workflows/ci.yml`, separate from
+the `test` job. That job needs `fetch-depth: 0` so that old shas are
+available.
+
+The check scans `*.md` files and comments in `*.rs` files. It exempts
+`standards.md`, code blocks, and lines that end with the
+not-a-citation marker. It fails on:
+
+- a `name.(md|rs|toml):N` citation without `@<sha>`, including the
+  shortened forms without an extension and lists of several ranges;
+- a `file.md#anchor` reference with no matching `name="anchor"`
+  definition;
+- a cited sha that does not exist, tested with `git cat-file -e`. It
+  skips `turso@<sha>` citations, because those shas live in the fork.
+
+After the PR merges, the user must mark the new job as a required
+check in branch protection. Once the check is on `main`, any open
+branch that still has old-style citations will fail CI the next time
+it merges `main`.
+
+An alternative was recorded but not chosen: give citations an explicit
+prefix, such as `citation:file.rs:32@<sha>`, and validate only
+prefixed text. See the grill log for the trade-off.
 
 ## Relevant files
 
-- `standards.md` — the convention this implements, added by PR #12.
-- `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md` —
-  the worked example: nine anchors, 21 converted citations, four
-  sha-pinned code citations.
-
-## Blocked by
-
-- PR #12 (`earlye/362474e168a1/ttl-eviction-determinism`) — must merge
-  first; see **Ordering constraint**.
+- `standards.md`, the section **Cross-document citations: anchors, not
+  line numbers**: the convention that this issue implements and
+  extends.
+- `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md`:
+  the worked example from PR #12, with nine anchors, 21 converted
+  citations and four sha-pinned code citations. It still has 19
+  unconverted citations whose targets were outside PR #12's diff.
+- `issues/resolved/resolved-01a0c5c3-...-single-turso-db-per-group.md`:
+  the largest single job, with 93 citations, 47 of them into turso.
+- `event-sorcerer-sdk/src/storage/state_machine.rs` and
+  `event-sorcerer-sdk/src/storage/turso_db.rs`: the most-cited own
+  code, rewritten by PR #23.
+- `justfile` (`check-turso-pin`): the style for the new recipe.
+- `.github/workflows/ci.yml`: where the new job goes.
+- `Cargo.lock` and `turso-conformance/Cargo.lock`: the source of the
+  turso sha for each citation.
 
 ## Grill Log
 
