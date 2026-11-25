@@ -453,17 +453,18 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
 
 ## Blocked by
 
-- (Resolved 2026-11-25.) The turso-fork orphan-WAL policy (`earlye-forks/turso`):
-  `with_orphan_wal_policy`, defaulting to `Replay`, set by our open path
-  to `Discard { empty: ZeroBytes, read_only: Ignore }`. Without it the schema-presence freshness
+- (The fork option landed at `ff6103c3` on 2026-11-25. Event-sorcerer's
+  open path does not set `Discard` yet, and Acceptance 8 is still open.)
+  The turso-fork orphan-WAL policy (`earlye-forks/turso`):
+  `with_orphan_wal_policy`, defaulting to `Replay`, which our open path
+  will set to `Discard { empty: ZeroBytes, read_only: Ignore }`. Without it the schema-presence freshness
   check is unsound (see Open path). Tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b729-7cc3-97e6-e8b99cb808f0-turso-discard-orphan-wal.md`.
   nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
   it had no `turso/` directory when this was written, so setting that
   up was a prerequisite. Landing either fork option means bumping
-  event-sorcerer's turso pin. The orphan-WAL option has landed, and the
-  pin moved to `ff6103c3` on 2026-11-25 (see the Grill Log entry for
-  that date). The Acceptance 8 conformance claim is still to be written.
+  event-sorcerer's turso pin. The pin moved to `ff6103c3` on 2026-11-25
+  (see the Grill Log entry for that date).
 - Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).

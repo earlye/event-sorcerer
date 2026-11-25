@@ -18,12 +18,13 @@
 //! Measured with a probe at `ff6103c3`, the error is
 //! `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY clause is not supported in DELETE"))`,
 //! raised by `reject_delete_order_by_or_limit` in `parse_delete_without_cte`
-//! (`sqlite/parser/src/parser.rs`). `claim_4b` asserts only that the statement
-//! fails, that the message names ORDER BY, and that no rows are removed; it does
-//! not pin the variant or the full text. The same function also refuses `LIMIT`
-//! alone on a `DELETE`, with a different message that names LIMIT instead
-//! (`near "LIMIT": syntax error: LIMIT clause is not supported in DELETE`). That
-//! was measured with a probe at `ff6103c3` and is not asserted by any test here.
+//! (`sqlite/parser/src/parser.rs`). When the statement fails, `claim_4b`
+//! asserts only that the message names ORDER BY and that no rows are removed; it
+//! does not pin the variant or the full text. The same function also refuses
+//! `LIMIT` alone on a `DELETE`, with a different message that names LIMIT
+//! instead (`near "LIMIT": syntax error: LIMIT clause is not supported in
+//! DELETE`). That was measured with a probe at `ff6103c3` and is not asserted by
+//! any test here.
 //! Turso does not support the clause, and this design does not ask it to.
 //!
 //! How it got here:
@@ -31,8 +32,8 @@
 //! - **At `4b59a37f`** the parser accepted `order_by` and `limit` on
 //!   `Stmt::Delete`, and an unconditional guard in the translator refused the
 //!   statement with `ParseError("ORDER BY clause is not supported in DELETE")`.
-//!   No NQAF ask was filed then (2026-09-16), because the refusal already
-//!   satisfied `claim_4b`.
+//!   No NQAF ask was filed then (2026-09-16): the design uses the subselect
+//!   spelling, so nothing here needs the direct form.
 //! - **At `066f6629`** the fork had re-mirrored upstream, and upstream had removed
 //!   `order_by` and `limit` from `Stmt::Delete`. The parser then rejected the
 //!   statement at the `ORDER` token with a generic `ParseUnexpectedToken`, which
@@ -57,7 +58,7 @@
 //! entirely and `da` omits only the tiebreak. It was measured at `4b59a37f` and
 //! re-measured with temporary probes at `ff6103c3` on this fixture, with
 //! identical results. The controls and the 4c tests assert only some of the
-//! cells; the rest are probe-measured:
+//! cells. The rest were measured only with temporary probes:
 //!
 //! ```text
 //! index shape                 none          da            da, id
@@ -430,9 +431,9 @@ fn claim_4b_direct_form_is_refused_rather_than_silently_unordered() {
     // Matching on the message is not enough by itself, because the parser refuses
     // the statement (`reject_delete_order_by_or_limit` in
     // `sqlite/parser/src/parser.rs`) before `translate_delete` resolves any table
-    // name. Measured at `ff6103c3`, both of
-    // these return `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY
-    // clause is not supported in DELETE"))`:
+    // name. Measured at `ff6103c3`, both of these return
+    // `LexerError(Custom("near \"ORDER\": syntax error: ORDER BY clause is not
+    // supported in DELETE"))`:
     //
     //     DELETE FROM events WHERE expires_at   < 500 ORDER BY ... LIMIT 3
     //     DELETE FROM eventz WHERE delete_after < 500 ORDER BY ... LIMIT 3
