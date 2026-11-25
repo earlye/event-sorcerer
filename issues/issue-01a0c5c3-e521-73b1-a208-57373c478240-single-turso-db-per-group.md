@@ -461,9 +461,9 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   nqaf ("not-quite-a-fork") lands fork changes as replayable prompts;
   it has no `turso/` directory yet, so setting that up is a
   prerequisite. Landing either fork option means bumping
-  event-sorcerer's turso pin, currently `4b59a37`. The pin bump and the
-  Acceptance 8 conformance claim wait until nqaf's `scripts/apply`
-  lands the change in `earlye-forks/turso`.
+  event-sorcerer's turso pin. The orphan-WAL option has landed, and the
+  pin moved to `ff6103c3` on 2026-11-25 (see the Grill Log entry for
+  that date). The Acceptance 8 conformance claim is still to be written.
 - Precedes
   `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).
