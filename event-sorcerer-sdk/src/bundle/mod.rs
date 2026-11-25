@@ -552,7 +552,9 @@ fn split_header_line<'a>(text: &Cow<'a, str>) -> Option<(Cow<'a, str>, Cow<'a, s
 
 /// Header names are case-insensitive, and stored lowercase. When `log_renames` is set, a name
 /// sent in any other case is logged, because the name that was sent is not the name that is
-/// stored. The log line does not identify the client.
+/// stored. The log line does not identify the client. Headers that arrive as HTTP headers have
+/// already been lowercased by the HTTP stack, so only header blocks inside a message body can
+/// trigger it.
 fn push_parsed<'a>(
     headers: &mut Headers<'a>,
     name: Cow<'a, str>,
