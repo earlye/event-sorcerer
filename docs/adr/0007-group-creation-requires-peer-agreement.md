@@ -9,11 +9,11 @@ initializing it or starting empty and catching up.
 
 Today only the first condition is checked, and the local half of the
 check is weaker than it looks. `bootstrap()` swallows
-`InitializeError::NotAllowed` (`node.rs:235-238`), which openraft
+`InitializeError::NotAllowed` (`node.rs bootstrap() :235-238@bf07b3a`), which openraft
 defines purely in terms of *this* node's persisted `vote` and
 `last_log_id`; it says nothing about the group. `spawn_bootstrap`
 polls each peer's `/cluster/metrics` until it returns success and
-reads only the HTTP status (`lib.rs:32`), discarding a body that
+reads only the HTTP status (`api/src/lib.rs spawn_bootstrap() :32@bf07b3a`), discarding a body that
 already contains `current_leader`, `membership_config` and `state`.
 So a node whose storage has been wiped — a fresh volume, a container
 with ephemeral disk, an operator clearing a directory — passes the
@@ -21,7 +21,7 @@ local check, finds its peers reachable, and calls `initialize()` on a
 group that is already running. openraft's own docs name the outcome:
 "More than one node performing `initialize()` with the same config is
 safe, with different config will result in split brain condition"
-(`openraft/src/raft/mod.rs:710`). Nothing covers this: no test in
+(`openraft@0.9.24:src/raft/mod.rs:710`). Nothing covers this: no test in
 `api/tests/cluster.rs` bootstraps twice or restarts a node against an
 existing `storage_root`.
 
