@@ -4,7 +4,7 @@
 
 Blocker identified while grilling the "Implement admin UI" issue
 (`resolved-019f3da9-...-implement-admin-ui.md`). vision.md's "Consistency
-and replication" section (`vision.md:674`) describes `{group}`-scoped
+and replication" section (`vision.md#group-scoped-topics`) describes `{group}`-scoped
 topics: an instance declares `rafts=` (groups it's a voting member of)
 and can be a voting member of several otherwise-unrelated groups at
 once (ordinary multi-raft). Originally titled "Groups/topics data
@@ -21,24 +21,24 @@ as the first consumer.
 
 ## Relevant files
 
-- `vision.md:674` (Consistency and replication) — the group/`rafts=`/
-  `remote=` model; `vision.md:705-747` — group bootstrap.
+- `vision.md#group-scoped-topics` (Consistency and replication) — the group/`rafts=`/
+  `remote=` model; `vision.md#group-bootstrap-metadata-projections` — group bootstrap.
 - `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode` wraps exactly
   one `openraft::Raft` instance (one log, one state machine, one
-  `storage_root`) — no group/topic concept; `node.rs:222-241`
-  (`bootstrap`) swallows the local-only `InitializeError::NotAllowed`.
+  `storage_root`) — no group/topic concept; `node.rs bootstrap() :222-241@bf07b3a`
+  swallows the local-only `InitializeError::NotAllowed`.
 - `event-sorcerer-sdk/src/routes.rs` — `raft_router`'s own doc comment
   already anticipates this: *"a caller `.nest()`s wherever it likes...
   one call per group"* (also see `resolved-019f628c-...-sdk-mountable-raft-router.md`).
   The SDK's router is prefix-agnostic; `DEFAULT_RAFT_PREFIX` is
-  `api`'s own choice, at `api/src/routes/mod.rs:18`.
-- `event-sorcerer-sdk/src/ttl.rs:43` — `TTL_TOPIC`, the fixed string
+  `api`'s own choice, at `api/src/routes/mod.rs DEFAULT_RAFT_PREFIX :18@bf07b3a`.
+- `event-sorcerer-sdk/src/ttl.rs TTL_TOPIC :43@bf07b3a` — `TTL_TOPIC`, the fixed string
   `"es.ttl"` this issue retires in favour of the group-topic.
 - `api/src/routes/admin.rs` — current cluster-wide (non-group-scoped)
-  admin operations, to become per-group; `admin.rs:90-94` is the
+  admin operations, to become per-group; `admin.rs metrics() :90-94@bf07b3a` is the
   metrics handler, which already serves the whole `RaftMetrics`
   including the node id.
-- `api/src/lib.rs:11-78` — `spawn_bootstrap`, which polls every peer's
+- `api/src/lib.rs spawn_bootstrap() :11-78@bf07b3a` — `spawn_bootstrap`, which polls every peer's
   `/cluster/metrics` for liveness and discards the body.
 - `issues/issue-019f6761-...-metrics-as-events-convention.md` — where
   the bootstrap-bundle pattern was first recorded, discovered while
@@ -71,7 +71,7 @@ id-collides-with-instance checks, then removing them.
   `/{group-id}` at parse time, so `A@http://a:9001/raft` in group `G1`
   becomes the membership entry `http://a:9001/raft/G1`. The convention
   fixes only the suffix, so per-peer prefix freedom survives
-  (`api/tests/cluster.rs:92-96` runs three nodes at `/raft`,
+  (`api/tests/cluster.rs three_node_convergence_and_leader_failover() :92-96@bf07b3a` runs three nodes at `/raft`,
   `/internal/raft/v1` and `/x`) and `network.rs` is untouched. A peer
   that does not follow the convention is still addable at runtime via
   `add-learner`, which takes a verbatim `base_url`.
@@ -109,7 +109,7 @@ id-collides-with-instance checks, then removing them.
   every group this node runs. None of them can diverge replicas:
   `SubmissionLimits` is Gate 1 only by design, TTL interval is local
   pacing, and chunk size rides in the replicated body. Keeping the
-  byte limit instance-wide also keeps `routes/mod.rs:33-41`'s
+  byte limit instance-wide also keeps `routes/mod.rs router() :33-41@bf07b3a`'s
   invariant trivially true — a follower must never refuse an entry its
   leader already accepted — whereas a per-group byte limit would need
   per-group route layering.
@@ -139,9 +139,9 @@ id-collides-with-instance checks, then removing them.
   peer reachable, **and** none of them reporting the group as already
   initialized. The second is new and closes a live split-brain hole —
   `spawn_bootstrap` already fetches each peer's `/cluster/metrics`
-  and discards the body (`lib.rs:32`), while the handler already
+  and discards the body (`lib.rs spawn_bootstrap() :32@bf07b3a`), while the handler already
   serves the whole `RaftMetrics` including `current_leader`,
-  `membership_config` and `state` (`admin.rs:90-94`). The
+  `membership_config` and `state` (`admin.rs metrics() :90-94@bf07b3a`). The
   all-peers-reachable rule is today's behaviour and is kept rather
   than relaxed to a quorum: it is stricter, and it already protects a
   partitioned node from creating a fork.
@@ -159,7 +159,7 @@ id-collides-with-instance checks, then removing them.
 - Gating the submit on a successful `initialize()` makes re-bootstrap
   idempotent for free: openraft refuses to initialize an
   already-initialized group, so a restart never re-submits.
-  `vision.md:726-728`'s "check topic-name uniqueness before
+  `vision.md#group-bootstrap-metadata-projections`'s "check topic-name uniqueness before
   submitting" stops being load-bearing. The
   `--bootstrap-group` flag therefore stays in a deployment's config
   permanently and is a no-op after the first success.
@@ -205,7 +205,7 @@ holds. Three fall out:
 
 - `chunk_bundle` gains a group id so TTL/eviction events publish into
   the group-topic, retiring the fixed string `TTL_TOPIC = "es.ttl"`
-  (`ttl.rs:43`).
+  (`ttl.rs TTL_TOPIC :43@bf07b3a`).
 - The governing TTL ceiling is read from replicated config at stamp
   time rather than from `EventSorcererNode::with_governing_ttl`.
 - **The node constructor takes the group explicitly** (2026-10-02,
@@ -237,7 +237,7 @@ holds. Three fall out:
   the wire and the trait is only about who parses a body.
 - Storage-derived instance identity and URL-only peer declaration:
   `issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`.
-- `main.rs:28-38` builds the advertised URL as
+- `main.rs main() :28-38@bf07b3a` builds the advertised URL as
   `http://{http_addr}{prefix}` with a hardcoded scheme and no
   advertise-address override, so binding `0.0.0.0` advertises an
   undialable URL into replicated membership. Pre-existing bug, not
@@ -328,7 +328,7 @@ holds. Three fall out:
 - Q: The former blocker resolved 2026-09-17, but only half of what
   this issue's "Blocked by" asked for arrived: the `atomic` policy
   exists (the `es-atomic` header, default `true`, honoured by Gate 2's
-  savepoint rollback in `storage/demux.rs:102`), while there is still
+  savepoint rollback in `storage/demux.rs apply_bundle() :102@bf07b3a`), while there is still
   no `Event` type — `submit_bundle` takes `Bundle { headers, parts }`
   with raw-byte parts. Does this issue own the group-bootstrap bundle
   submit anyway, or defer it again? — A: Own it. After `initialize()`
@@ -336,8 +336,8 @@ holds. Three fall out:
   submits one atomic bundle (`group.created`, plus `topic.created` per
   always-present topic) via `submit_bundle`, building the parts by
   hand — no `Event` type or SDK addition needed. The bootstrap path
-  (`api/src/lib.rs:15` `spawn_bootstrap`, which also hardcodes
-  `/cluster/metrics` at `lib.rs:29`) is already being rewritten
+  (`api/src/lib.rs spawn_bootstrap() :15@bf07b3a`, which also hardcodes
+  `/cluster/metrics` at `lib.rs spawn_bootstrap() :29@bf07b3a`) is already being rewritten
   per-group by this issue; deferring would mean shipping a group whose
   existence is recorded nowhere in its own log and reopening this same
   path later. `events-api` owns the inbound `POST /events/v1/{group}`
@@ -347,12 +347,12 @@ holds. Three fall out:
   codec trait — JSON first (universal, easy), protobuf via plugin
   (compact, fast), XML supported for those who want it. The wire
   format already carries this per part: a part keeps its own
-  `Content-Type` untouched (`bundle/mod.rs:292`), so the encoding is
+  `Content-Type` untouched (`bundle/mod.rs encode() :292@bf07b3a`), so the encoding is
   self-describing on the wire and the trait is only about who parses
   a body. This issue emits JSON and does not build the trait.
 - Q: Which topics must every group always have? — A: Not this issue's
   question to settle — topics are effectively auto-created (Gate 2 at
-  `storage/demux.rs:183` reads `es-topic` and writes it as a column
+  `storage/demux.rs store_event() :183@bf07b3a` reads `es-topic` and writes it as a column
   with no registry existence check), so a group needs no prepopulated
   topic list. Group config is the one that must always exist.
 - Q: Does a group get a human-readable name distinct from its opaque
@@ -363,8 +363,8 @@ holds. Three fall out:
   precisely because its name is *derivable* (the group's own id), so
   it needs no `topic.created` to be addressable; a topic named by the
   fixed string `group-config` would need one to be discoverable, which
-  is the chicken-and-egg `vision.md:1616` closed, and would add a
-  second always-exists exception where `vision.md:749` allows only the
+  is the chicken-and-egg `vision.md#group-topic-closes-bootstrap-loop` closed, and would add a
+  second always-exists exception where `vision.md#only-two-streams-trivially-exist` allows only the
   group-topic and the global per-group event stream. Group
   configuration is instead a `group.configured {key, value}` event
   published into the group-topic (e.g.
@@ -390,7 +390,7 @@ holds. Three fall out:
   of this issue; and the set of event kinds in the bundle —
   `group.configured`, plugin declarations, RBAC — needs no support
   from this issue at all, since unknown kinds just flow through.
-  `vision.md:713-715`'s `{id, name, rbac}` payload shape is therefore
+  `vision.md#group-bootstrap-metadata-projections`'s `{id, name, rbac}` payload shape is therefore
   superseded: that content is now per-deployment config, not a shape
   the server knows.
 - Q: Which call carries the bootstrap bundle, and does `api` inspect
@@ -408,7 +408,7 @@ holds. Three fall out:
   file for the `--group`/peer grammar. Submitting is gated on a
   successful `initialize()`, which makes re-bootstrap idempotency
   automatic — openraft refuses to initialize an already-initialized
-  group, so a restart never re-submits and `vision.md:726-728`'s
+  group, so a restart never re-submits and `vision.md#group-bootstrap-metadata-projections`'s
   "check topic-name uniqueness before submitting" stops being
   load-bearing. A group created with no bundle is legal: it simply has
   no recorded name or config. `api` does make one check — a part with
@@ -418,7 +418,7 @@ holds. Three fall out:
   write a permanently wrong claim into a fresh log and that no later
   gate detects.
 - Q: Does `group.created` carry `id` in its body as well as `es-id`?
-  — A: No — `es-id` alone. `vision.md:1608-1610` already defines
+  — A: No — `es-id` alone. `vision.md#es-id-is-created-entity-id` already defines
   `es-id` on an `{entity}.created` event as the created entity's own
   id, so a body `id` field duplicates it and lets a bundle disagree
   with itself. It also matters for the check above: `api` reads
@@ -433,22 +433,22 @@ holds. Three fall out:
   instance-wide, per-group CLI syntax, or replicated config? — A:
   Instance-wide for four of the five; no per-group CLI syntax for any.
   A trace confirmed none of them can diverge replicas today:
-  `SubmissionLimits` is Gate 1 only by design (`validate.rs:169-176`
+  `SubmissionLimits` is Gate 1 only by design (`validate.rs SubmissionLimits :169-176@bf07b3a`
   — "a limit consulted at apply time could make replicas disagree
   about whether an already-committed entry is acceptable"), apply time
-  re-runs structural checks only (`demux.rs:60-65`); TTL interval is
+  re-runs structural checks only (`demux.rs apply_bundle() :60-65@bf07b3a`); TTL interval is
   local pacing; chunk size rides in the replicated body and is clamped
-  at apply (`ttl.rs:130`). Keeping the byte limit instance-wide also
-  keeps `routes/mod.rs:33-41`'s invariant trivially true — a follower
+  at apply (`ttl.rs TtlChunkBody::decode() :128@bf07b3a`). Keeping the byte limit instance-wide also
+  keeps `routes/mod.rs router() :33-41@bf07b3a`'s invariant trivially true — a follower
   must never refuse an entry its leader already accepted, so the RAFT
   peer nest stays `DefaultBodyLimit::disable()`d, whereas a per-group
   byte limit would need per-group route layering.
 - Q: Does governing TTL move onto replicated group config now, or
   later? — A: Now, in this issue. Today it is a per-node builder value
-  stamped into the entry at ingest (`node.rs:194-200`) and read back
-  from the entry at apply (`demux.rs:77-80`), so replicas never
+  stamped into the entry at ingest (`node.rs submit_bundle() :194-200@bf07b3a`) and read back
+  from the entry at apply (`demux.rs apply_bundle() :77-80@bf07b3a`), so replicas never
   diverge — but the ceiling in force is whichever node was leader,
-  which `node.rs:108-125` already calls out as disappearing "once
+  which `node.rs with_governing_ttl() :108-125@bf07b3a` already calls out as disappearing "once
   group configuration is itself replicated state". That state now
   exists in the design, so this issue builds the minimal
   **group-configuration projection**: apply `group.configured
@@ -456,7 +456,7 @@ holds. Three fall out:
   read the ceiling from it at stamp time. The stamp stays and Gate 2
   is untouched; only the ceiling's *source* moves. This is the first
   thing in the codebase to read configuration out of replicated state
-  — every knob today is a constructor argument (`main.rs:36-55`). The
+  — every knob today is a constructor argument (`main.rs main() :36-55@bf07b3a`). The
   leader's read may be stale, which is harmless: whatever it stamps is
   authoritative for that entry.
 - Q: What happens to `--governing-ttl-millis` once the ceiling lives
@@ -466,14 +466,14 @@ holds. Three fall out:
   per-node flag was always the wrong shape. No new route is needed to
   set it: an operator puts it in the bootstrap bundle at creation, or
   submits a `group.configured` event through the ordinary write path
-  afterwards. `cli.rs:60-68`'s note that "every member of a group
+  afterwards. `cli.rs Cli::governing_ttl_millis :60-68@bf07b3a`'s note that "every member of a group
   should be given the same value" goes away with the flag.
-- Q: `TTL_TOPIC` is the fixed string `"es.ttl"` (`ttl.rs:43`), the
+- Q: `TTL_TOPIC` is the fixed string `"es.ttl"` (`ttl.rs TTL_TOPIC :43@bf07b3a`), the
   pattern `CONTEXT.md` warns against. Leave it, or thread a group id
   into `chunk_bundle`? — A: Thread it — TTL/eviction events publish
   into the group-topic, where control-plane events already live. The
   premise that made leaving it safe was that a chunk event is
-  discarded before storage (`demux.rs:132-152` short-circuits before
+  discarded before storage (`demux.rs apply_part() :132-152@bf07b3a` short-circuits before
   `store_event`), but an eviction record is an audit trail of what was
   deleted and should be retained, and its own retention is itself
   configurable. Once retained, `"es.ttl"` becomes a stored value in
@@ -508,18 +508,18 @@ holds. Three fall out:
   yields membership entries `http://a:9001/raft/G1` and
   `http://b:9001/internal/raft/v1/G1`. The convention fixes only the
   suffix, so per-peer prefix freedom survives —
-  `api/tests/cluster.rs:92-96` runs three nodes at `/raft`,
+  `api/tests/cluster.rs three_node_convergence_and_leader_failover() :92-96@bf07b3a` runs three nodes at `/raft`,
   `/internal/raft/v1` and `/x` deliberately — and `network.rs` is
   untouched. Writing each peer URL out in full was the alternative and
   was rejected for repeating the group uuid once per peer. The escape
   hatch for a peer that does not follow the convention already exists:
   `add-learner` takes a verbatim `base_url` from the request body
-  (`admin.rs:66,73,76`), so the CLI convention is a bootstrap
+  (`admin.rs add_learner() :66,73,76@bf07b3a`), so the CLI convention is a bootstrap
   convenience, not a constraint on membership.
 - Note (corrects an assumption in the 2026-07-22 entry): a peer's
   `base_url` is that peer's RAFT *mount point*, not the instance root.
-  `network.rs:86` string-appends a bare `append`/`vote`/`snapshot`
-  onto it, while the bootstrap poll at `lib.rs:28-29` uses
+  `network.rs send_rpc() :86@bf07b3a` string-appends a bare `append`/`vote`/`snapshot`
+  onto it, while the bootstrap poll at `lib.rs spawn_bootstrap() :28-29@bf07b3a` uses
   `Url::set_path("/cluster/metrics")`, which replaces the path and
   reuses only scheme/host/port. Both call sites are consistent, but
   the one field does double duty as "raft RPC prefix" and "authority
@@ -527,7 +527,7 @@ holds. Three fall out:
   (`/cluster/{group}/metrics`) start being polled.
 - Q: Should the flag be `--create-group` or keep "bootstrap"
   vocabulary? — A: `--bootstrap-group <group-id>[=<bundle-path>]`.
-  "Bootstrap" is already the repo's word for this act — `vision.md:707`
+  "Bootstrap" is already the repo's word for this act — `vision.md#group-bootstrap-metadata-projections`
   says "Group bootstrap is an atomic event bundle", the function is
   `spawn_bootstrap`, and the thing the flag takes is literally the
   bootstrap bundle — while "leader" was the misleading part.
