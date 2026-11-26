@@ -158,21 +158,56 @@ to do.
 carry an anchor without littering it. The two forms answer different
 questions and the choice is about intent:
 
-- `state_machine.rs:205-209@a27352f` — **evidentiary**: "this is what I
-  read." Permanent, verifiable with `git show a27352f:path`, and the
+- `state_machine.rs:205-209@5e65538` — **evidentiary**: "this is what I
+  read." Permanent, verifiable with `git show 5e65538:path`, and the
   same thing GitHub's `y` permalink produces. The right default for a
   claim resting on specific code.
 - `state_machine.rs apply()` — **navigational**: "read the current
   implementation." Tracks edits, which the sha form deliberately does
   not.
 
-Carry both where a reader might want either:
-`state_machine.rs apply() :205-209@a27352f`. The failure mode to avoid
-is a reader following an evidentiary citation expecting current code.
+**The default for our own code is both:**
+`state_machine.rs apply() :205-209@5e65538`. The reader gets the lines
+that the author read and the symbol to find today's version. Use the
+symbol alone only when the citation points at a whole function or
+type rather than at particular lines. The failure mode to avoid is a
+reader following an evidentiary citation expecting current code.
+
+**Code in another repository** puts the repository name and its sha
+first: `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The name
+comes first so that nobody looks the sha up in this repository. For
+turso, the sha is the `turso_core` revision in `Cargo.lock` at the
+commit that introduced the citation. Citations in `turso-conformance/`
+read `turso-conformance/Cargo.lock` instead; `just check-turso-pin`
+keeps the two equal. These citations are always evidence, so they
+have no symbol form.
+
+**Code from a crates.io dependency** uses the crate and its version:
+`openraft@0.9.24:src/core/sm/worker.rs:43-55`. Take the version from
+`Cargo.lock` at the commit that introduced the citation. A published
+version cannot change, so it is as permanent as a sha.
+
+**Text that mentions a line number without citing it**, such as a
+quoted old citation, a grill log entry or a panic location, ends with
+a marker: `<!-- not-a-citation -->` in markdown, `// not-a-citation`
+in Rust. Pasted output goes in a code block instead, because code
+blocks are exempt.
+
+**Resolved issues** are a record of what their author read. Pin their
+code citations to the sha that was current when the citation was
+written, and keep the line numbers. If you convert the citations in a
+resolved file after the fact, add a short note at the bottom of the
+file that says so.
 
 **Ordering constraint:** a sha cannot be cited before it exists, so
 **the target commits first and the reference second** — split the work
 across two commits where one change would otherwise contain both.
+
+`just check-citations` enforces these forms. It scans markdown outside
+code blocks and Rust comments, and it skips this file. It fails on a
+line-number citation without `@<sha>`, on a `file.md#anchor` with no
+matching `name="anchor"`, and on a sha that is not a commit in this
+repository.
 
 ## Rust: background task cancellation
 
