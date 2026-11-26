@@ -487,7 +487,7 @@ nothing in this design is waiting on the storage engine any more.
   the FK claim holds with no exceptions.
 
 <a name="ingestion-time-is-leader-assigned"></a>
-- **`ingestion_time` (~line 141) has an unstated determinism
+- **`ingestion_time` (`#delete-after-from-ingestion-time`) has an unstated determinism
   requirement.** `delete_after = ingestion_time + ttl` is replicated
   state, so `ingestion_time` must be **leader-assigned pre-commit and
   carried inside the log entry**, never `now()` read in `apply()` — or
