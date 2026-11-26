@@ -699,7 +699,7 @@ implicit, recorded the way increment one's were:
   there and members are unaffected.
 - **A chunk carries no `cutoff` field — the cutoff is the entry's own
   `es-ingested-at`.**
-  `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md:177-178`
+  `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md#ttl-chunk-event-kinds`
   spells the payload `{ cutoff, max_events }`, but a cutoff in the body
   arrives from the client, while ADR 0005's requirement is that it be
   *leader-stamped*. The entry
@@ -940,7 +940,7 @@ Deferred, tracked separately:
   written inside the demux transaction? — A: **already settled by the
   merged code**, both ways. The state machine opens its own
   `state_machine.db`, separate from `raft_log.db`
-  (`storage/state_machine.rs:64`, `storage/log.rs:52`), so the event
+  (`storage/state_machine.rs:64@044156e`, `storage/log.rs:52@044156e`), so the event
   store joins the state machine's database, not the log's. And
   `last_applied_log` is already written inside the same transaction as
   the entry's payload, last per entry, deliberately — the watermark
@@ -950,7 +950,7 @@ Deferred, tracked separately:
   in-transaction plugin writes) inherit that without each needing its
   own proof.
 - Q: `apply()` wraps the *whole batch* of entries in one
-  `BEGIN`/`COMMIT` (`storage/state_machine.rs:209-227`). How does an
+  `BEGIN`/`COMMIT` (`storage/state_machine.rs apply() :209-227@044156e`). How does an
   `es-atomic: true` rejection unwind one bundle without discarding its
   batch-mates? — A: **`SAVEPOINT` per entry inside the existing batch
   transaction.** Naming, per **Bundle** in `CONTEXT.md`: the savepoint
@@ -1041,7 +1041,7 @@ Deferred, tracked separately:
 - Q: `state_machine.db` holds an `applied` table storing each bundle
   whole. Does it survive the demux? — A: no. It appears in no design
   document and holds a second copy of bytes the RAFT log already
-  carries; `per-group-storage-layout:46-56` had in fact already
+  carries; `per-group-storage-layout#per-topic-copies-purge-independently` had in fact already
   rejected a collapsed "applied" table by name, in favour of demux by
   the same deterministic `apply()` that runs on every member. It exists
   only as scaffolding from the period when `apply()` had no schema to
@@ -1054,7 +1054,7 @@ Deferred, tracked separately:
 - Q: Must the deletion of an expired event be deterministic across
   members, or may it stay local maintenance? — A: deterministic, and
   the reason is Gate 2. Dedup is `ON CONFLICT DO NOTHING` against live
-  event rows (`events-api:162-177` chose that substrate deliberately,
+  event rows (`events-api#dedup-against-live-event-rows` chose that substrate deliberately,
   so that dedup memory tracks the topic's own retention rather than
   RAFT's independent compaction cadence). A self-paced local sweep
   therefore decides a replicated verdict: at the same log index one
@@ -1068,7 +1068,7 @@ Deferred, tracked separately:
   deletion lag.** It appears to make presence irrelevant, but the
   predicate is `delete_after > now()`, and a wall-clock read inside
   `apply()` is precisely what the `ingestion_time` rule forbids
-  (`global-per-group-event-store:414-420`). It relocates the
+  (`global-per-group-event-store#ingestion-time-is-leader-assigned`). It relocates the
   nondeterminism rather than removing it.
 - Q: Does per-part deletion rescue the rejected pointer design, where
   event rows locate bodies rather than holding them? — A: yes, on the
@@ -1109,3 +1109,9 @@ Deferred, tracked separately:
   which is the same defect as an unsynchronised eviction sweep.
   Explored in
   `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+
+---
+
+_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
+resolved. See
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._
