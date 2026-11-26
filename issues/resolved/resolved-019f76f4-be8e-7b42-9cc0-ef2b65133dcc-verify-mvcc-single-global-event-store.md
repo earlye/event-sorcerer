@@ -55,8 +55,8 @@ in time. Enumerating them corrects the original framing:
 many connections, or many ordinary publishers, all converge on the
 group's single authoritative writer: a group's RAFT log is a total
 order, openraft's `RaftCore` is one task, and both `append_to_log` and
-`apply` are serialized by it (`state_machine.rs:202` — `apply(&mut
-self, entries)`; `apply_entries` at line 320 iterates in commit
+`apply` are serialized by it (`state_machine.rs:202@0ff0c1f` — `apply(&mut
+self, entries)`; `apply_entries` at `:320@0ff0c1f` iterates in commit
 order). Upstream connection count multiplies concurrency *before*
 storage, then funnels. So **topic-vs-topic contention never
 materialises for published events** — which is the specific rationale
@@ -481,3 +481,9 @@ nothing here blocks. What it hands off:
   conflict detection passing means that choice costs nothing it was not
   already prepared to pay, and the per-topic-table fallback the bundle
   work had leaned away from is retired rather than merely unused.
+
+---
+
+_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
+resolved. See
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._
