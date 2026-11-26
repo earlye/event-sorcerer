@@ -43,7 +43,7 @@ identity to be a conjunction across two independently-wipeable stores.
 already made the one-file decision. Its Context section records that it began as
 exactly this question — "What started as 'does a group's log and state
 machine need separate files' grew into a full per-group storage
-design" — and its `#one-file-per-group-many-tables` paragraph settles it:
+design" — and its `issue-019f67cd-...-per-group-storage-layout.md#one-file-per-group-many-tables` paragraph settles it:
 
 > **Storage layout: one shared turso file per group, many tables, not
 > one file per topic/type.** Considered and rejected: physically
@@ -928,5 +928,7 @@ Implementation-time decisions.
 
 ---
 
-_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
-resolved. See `issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

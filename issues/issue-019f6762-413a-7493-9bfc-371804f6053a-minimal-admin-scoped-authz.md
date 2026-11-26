@@ -12,7 +12,7 @@ other topic gets restricted." The `implement-admin-ui` issue's own
 "admin-scoped" framing relies on this existing.
 
 vision.md's full Authentication and authorization section
-(`#authn-authz-design`) is a large, mostly-resolved design (identity classes,
+(`vision.md#authn-authz-design`) is a large, mostly-resolved design (identity classes,
 authenticate-outside/authorize-inside split, field-level read masks,
 redaction pipeline ordering) but none of it is implemented in the
 codebase yet — there's no identity/token verification, no per-topic

@@ -41,17 +41,17 @@ continues.
 - `issues/issue-019f6761-...-causal-tracing-links.md` — where the
   apprentice tier was discovered (2026-09-02/03 Grill Log), via
   `es-positions` needing a group id for client-originated events.
-- `vision.md` (`#mobile-process-lifecycle`, `#raft-of-one-is-a-local-log`) —
+- `vision.md` (`vision.md#mobile-process-lifecycle`, `vision.md#raft-of-one-is-a-local-log`) —
   the raft-of-one/embedded-library model
   an apprentice actually is, and the mobile-lifecycle constraints.
-- `vision.md` (`#wasmtime-jit-forbidden-on-ios`) — "iOS forbids third-party JITs," waved
+- `vision.md` (`vision.md#wasmtime-jit-forbidden-on-ios`) — "iOS forbids third-party JITs," waved
   off as moot because WASM was assumed server-side; an
   apprentice-in-WASM on iOS un-moots it.
 
 ## Two tiers: thin client and apprentice
 
 Settled while grilling `issue-019f6761-...-causal-tracing-links.md`
-(2026-09-02/03). `vision.md`'s Library layering (`#library-layering-three-crates`)
+(2026-09-02/03). `vision.md`'s Library layering (`vision.md#library-layering-three-crates`)
 defines `client-sdk` as the client side of the wire protocol "for
 anyone consuming a *remote* instance rather than embedding a local
 one" — and offers exactly those two alternatives. That framing misses

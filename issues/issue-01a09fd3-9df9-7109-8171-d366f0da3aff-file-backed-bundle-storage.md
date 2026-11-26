@@ -241,12 +241,12 @@ with it.
   `applied` table (`INIT_SQL :35@044156e`) that increment two removes.
   **Updated 2026-09-25:** removed (`87c4bbc`).
 - `issues/resolved/resolved-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
-  — bodies-in-rows (`#bodies-copied-at-demux`), the rejected pointer design and its
-  retention objection (`#pointer-design-rejected`, `#bundles-table-recouples-compaction`), raw bytes as the entry payload
-  (`#entry-payload-is-raw-bytes`), and the effects-inside-the-transaction rule
-  (`#plugin-effects-inside-transaction`).
+  — bodies-in-rows (`resolved-019f8c19-...-event-bundle-mechanism.md#bodies-copied-at-demux`), the rejected pointer design and its
+  retention objection (`resolved-019f8c19-...-event-bundle-mechanism.md#pointer-design-rejected`, `resolved-019f8c19-...-event-bundle-mechanism.md#bundles-table-recouples-compaction`), raw bytes as the entry payload
+  (`resolved-019f8c19-...-event-bundle-mechanism.md#entry-payload-is-raw-bytes`), and the effects-inside-the-transaction rule
+  (`resolved-019f8c19-...-event-bundle-mechanism.md#plugin-effects-inside-transaction`).
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
-  — independent purge cadences (`#per-topic-copies-purge-independently`), the rejected
+  — independent purge cadences (`issue-019f67cd-...-per-group-storage-layout.md#per-topic-copies-purge-independently`), the rejected
   `sorcery_events` pre-routing table, and the eviction loop this
   interacts with.
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`

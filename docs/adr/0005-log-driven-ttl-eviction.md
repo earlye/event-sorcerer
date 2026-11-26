@@ -8,9 +8,9 @@ log entry, never `now()` read in `apply()` — or members compute
 different `delete_after` values and diverge." The *moment of deletion*
 was left to a local mechanism: a chunked, self-paced background sweep
 running `DELETE WHERE delete_after < now()`
-(`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`, `#uniform-eviction-delete`),
+(`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`, `issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`),
 named in `docs/adr/0004-...#eviction-is-a-background-writer` as a writer distinct from `apply()`
-and, per `#row-granularity-is-a-performance-property`, able to "run genuinely concurrently with it".
+and, per `0004-one-shared-event-store-table-per-group.md#row-granularity-is-a-performance-property`, able to "run genuinely concurrently with it".
 
 That is sound only while nothing inside `apply()` reads what the sweep
 deletes. Gate 2 dedup does. Duplicate detection is `ON CONFLICT (id)
@@ -36,7 +36,7 @@ The mechanism is not new to the project.
 for checkpointing — "an ordinary event whose `apply()` handler fires
 the local trigger. Because apply is ordered, every member fires it at
 exactly the same *state* ... whatever the wall-clock time or however
-far behind the member was" — and `#convention-worth-naming` notes it is "not a
+far behind the member was" — and `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming` notes it is "not a
 one-off pattern" and is "worth naming as a convention rather than
 inventing twice."
 `issue-019f80ab-...-events-evict-immediately.md#gc-requested` already
@@ -135,7 +135,8 @@ open and correct one expectation it carried.
   unconditional check in the translator
   (`turso@4b59a37:core/translate/mod.rs:287-289`) that reads as a `ParseError` only
   because `bail_parse_error!` is the macro it uses. An NQAF ask is
-  therefore available and would be cheap — ADR 0003 `#failing-test-is-the-nqaf-ask` makes the
+  therefore available and would be cheap — ADR 0003
+  (`docs/adr/0003-turso-conformance-crate.md#failing-test-is-the-nqaf-ask`) makes the
   failing conformance test itself "the strongest form" of one — but it
   is **deferred, not filed** (2026-09-16): nothing here depends on it
   landing, and upstream is expected to reach it unprompted. The

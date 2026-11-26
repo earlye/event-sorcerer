@@ -61,6 +61,7 @@ That reconstruction is agent-mediated and lossy, which is the reason
 
 ---
 
-_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
-resolved. See
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
 `issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

@@ -92,7 +92,8 @@
 //! So 4c runs three times, and the trio is the property: the chunk's result does
 //! not depend on which index the member happens to have.
 //!
-//! ADR 0003 `#every-claim-needs-a-control` requires a falsifier, and there is one
+//! ADR 0003 (`docs/adr/0003-turso-conformance-crate.md#every-claim-needs-a-control`)
+//! requires a falsifier, and there is one
 //! per clause, because each column of that table needs its own. `control_unordered_chunk_takes_the_
 //! scan_order` pins that dropping the whole clause still takes a different set on
 //! `NO_INDEX`; `control_tiebreak_omission_takes_the_index_order` pins that
@@ -335,7 +336,8 @@ fn run_chunk(conn: &Conn, sql: String) -> Vec<i64> {
     removed_ids(&before, &surviving_ids(conn))
 }
 
-/// **The control ADR 0003 requires** (`#every-claim-needs-a-control`: "Every claim
+/// **The control ADR 0003 requires**
+/// (`docs/adr/0003-turso-conformance-crate.md#every-claim-needs-a-control`: "Every claim
 /// needs a control that must fail... Without one, a green claim is unfalsifiable").
 ///
 /// Pins that on an un-indexed table the unordered chunk really does take a
@@ -369,7 +371,8 @@ fn control_unordered_chunk_takes_the_scan_order() {
 /// out of the plan, this cell becomes `EXPECTED_FIRST_CHUNK` by agreement rather
 /// than by the query. `subselect_chunk` could then drop `, id` with every test
 /// still green — which is precisely the unfalsifiable green ADR 0003
-/// `#every-claim-needs-a-control` forbids, and the second time this file has had it.
+/// (`docs/adr/0003-turso-conformance-crate.md#every-claim-needs-a-control`) forbids,
+/// and the second time this file has had it.
 #[test]
 fn control_tiebreak_omission_takes_the_index_order() {
     let (_scratch, conn) = setup("control-tiebreak", DESC_ID_INDEX);

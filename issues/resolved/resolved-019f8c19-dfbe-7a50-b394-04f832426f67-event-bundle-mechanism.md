@@ -79,7 +79,7 @@ This surfaced while grilling
 step wants to submit a real `group.created {id: group-id, name, rbac}`
 followed by `topic.created` for a group's standard topics (e.g. its
 metrics topic), atomically — vision.md's "Group bootstrap is an atomic
-event bundle" (Consistency and replication section, `#group-bootstrap-metadata-projections`).
+event bundle" (Consistency and replication section, `vision.md#group-bootstrap-metadata-projections`).
 That requires:
 
 - A real `Event` type: kind (`es-event-kind`, e.g. `topic.created`),
@@ -105,10 +105,10 @@ was spun out as its own issue rather than absorbed there.
 - `api/src/routes/client.rs` — the current toy `/client/write`,
   `/client/read` harness; its doc comment already flags the state
   machine as a placeholder.
-- `vision.md` (Consistency and replication section, `#group-bootstrap-metadata-projections`) —
+- `vision.md` (Consistency and replication section, `vision.md#group-bootstrap-metadata-projections`) —
   the `group.created`/`topic.created` atomic-bundle bootstrap model.
-- `vision.md` (`#publish-header-set` through
-  `#bundle-atomicity-atomic-or-lenient`) — `es-event-kind`, `atomic` bundle
+- `vision.md` (`vision.md#publish-header-set` through
+  `vision.md#bundle-atomicity-atomic-or-lenient`) — `es-event-kind`, `atomic` bundle
   policy, `multipart/mixed` demux mechanism.
 - `event-sorcerer-sdk/src/types.rs` — `AppRequest { payload: Vec<u8> }`
   (openraft's `D`) and `AppResponse { log_index: u64 }`, the two types
@@ -1113,6 +1113,7 @@ Deferred, tracked separately:
 
 ---
 
-_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
-resolved. See
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
 `issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

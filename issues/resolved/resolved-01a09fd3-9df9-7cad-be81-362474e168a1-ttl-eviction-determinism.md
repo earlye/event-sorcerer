@@ -56,13 +56,13 @@ there is no tombstone table, no id index, no bloom filter.
 small transaction, paced by a configurable **nicety duration** and
 falling back to an idle cadence when caught up
 (`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), executing
-`DELETE WHERE delete_after < now()` (`#uniform-eviction-delete`). `now()` is read by
+`DELETE WHERE delete_after < now()` (`issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`). `now()` is read by
 whichever process runs the sweep, at whatever moment it runs.
 `docs/adr/0004-...#eviction-is-a-background-writer` names eviction explicitly as a writer
 distinct from `apply()` — "The shared event-store table has exactly
 one latency-sensitive writer (`apply()`); its other writers — chunked
 TTL eviction and `recalculateExisting` — are background and
-latency-insensitive" — and `#row-granularity-is-a-performance-property` records that turso's row-granular
+latency-insensitive" — and `0004-one-shared-event-store-table-per-group.md#row-granularity-is-a-performance-property` records that turso's row-granular
 conflict detection lets it "run genuinely concurrently with `apply()`".
 So the event store has a second writer that is unsynchronised with the
 log.
@@ -161,7 +161,7 @@ form for checkpointing: "an ordinary event whose `apply()` handler
 fires the local trigger. Because apply is ordered, every member fires
 it at exactly the same *state* — applying entry N means the state
 machine is precisely post-N, whatever the wall-clock time or however
-far behind the member was." The same file, `#convention-worth-naming`, observes that
+far behind the member was." The same file, `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming`, observes that
 this is "Not a one-off pattern" and is "Worth naming as a convention
 rather than inventing twice." Routine TTL eviction is the third
 instance.
@@ -205,8 +205,8 @@ unconditional guard in the **translator**,
 because `bail_parse_error!` is the macro it uses.
 
 So an NQAF ask *is* possible here, contrary to what this issue first
-recorded — and it is **deferred rather than filed** (2026-09-16). ADR
-0003 `#failing-test-is-the-nqaf-ask` calls a failing conformance test "the strongest form of
+recorded — and it is **deferred rather than filed** (2026-09-16). ADR 0003
+(`docs/adr/0003-turso-conformance-crate.md#failing-test-is-the-nqaf-ask`) calls a failing conformance test "the strongest form of
 the NQAF ask ... the patch prompt ships with its own reproducer, and
 the same test becomes the acceptance check when the patch lands", and
 `claim_4b`'s `direct_chunk` already is that reproducer: the grammar
@@ -479,7 +479,7 @@ is deferred rather than answered:**
   no longer exists as a concept. Its surgical
   `events.evict_immediately` half is unaffected — it deletes directly
   rather than setting `delete_after`, which is why its own Atomic-tier
-  argument (`#atomic-tier-argument`) held all along.
+  argument (`issue-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`) held all along.
 - **What chunk size is actually right?** Currently reasoned about but
   not measured, and it is the knob trading stall length against log
   traffic. Wants a benchmark, in the same category as
@@ -496,38 +496,38 @@ is deferred rather than answered:**
 ## Relevant files
 
 - `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
-  dedup's substrate and window (`#dedup-against-live-event-rows`).
+  dedup's substrate and window (`issue-019f6760-...-events-api.md#dedup-against-live-event-rows`).
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
-  — the chunking and pacing design (`#eviction-always-chunks`), the uniform eviction
-  query (`#uniform-eviction-delete`), and the Atomic-tier determinism argument this
-  extends (`#apply-time-validation-is-deterministic`).
+  — the chunking and pacing design (`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), the uniform eviction
+  query (`issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`), and the Atomic-tier determinism argument this
+  extends (`issue-019f67cd-...-per-group-storage-layout.md#apply-time-validation-is-deterministic`).
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
   — `delete_after`, the governing TTL, and the `ingestion_time`
-  determinism fix (`#ingestion-time-is-leader-assigned`) that is this issue's precedent.
+  determinism fix (`resolved-019f6bef-...-global-per-group-event-store.md#ingestion-time-is-leader-assigned`) that is this issue's precedent.
 - `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
-  — `events.gc_requested` (`#gc-requested`) and the Atomic-tier
+  — `events.gc_requested` (`issue-019f80ab-...-events-evict-immediately.md#gc-requested`) and the Atomic-tier
   argument whose contrapositive is this issue
-  (`#atomic-tier-argument`).
+  (`issue-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`).
 - `issues/issue-01a08744-476f-7866-abff-c4e6e8d7f1fc-plugin-lifecycle.md`
   — the ordinary-event-fires-a-local-trigger convention
-  (`#log-anchored-trigger`, `#convention-worth-naming`).
+  (`issue-01a08744-...-plugin-lifecycle.md#log-anchored-trigger`, `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming`).
 - `issues/issue-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
   — a second wall-clock trigger, resolved here as safe once re-scoped
-  to bytes-only (`#the-proposal`, `#grace-period`).
+  to bytes-only (`issue-019f80ae-...-generational-archival.md#the-proposal`, `issue-019f80ae-...-generational-archival.md#grace-period`).
 - `issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — hardlinked lifetimes, the two storage shapes, and the
   no-replicated-state-depends-on-shape invariant this issue's
   apply-visible rule generalises.
 - `vision.md` — projection TTL as a second independent TTL
-  (`#two-ttls`), projection writes as ordinary events
-  (`#projection-writes-are-events`), the conditional-ordering guard
-  (`#conditional-ordering-guard`), the three placement tiers
-  (`#placement-tiers`), and open `6924`, whose refresh-on-read arm this
+  (`vision.md#two-ttls`), projection writes as ordinary events
+  (`vision.md#projection-writes-are-events`), the conditional-ordering guard
+  (`vision.md#conditional-ordering-guard`), the three placement tiers
+  (`vision.md#placement-tiers`), and open `6924`, whose refresh-on-read arm this
   issue closes.
 - `CONTEXT.md` — **Log-anchored** and **Apply-visible state**, added by
   this grill.
 - `docs/adr/0004-one-shared-event-store-table-per-group.md` — names
-  eviction as a concurrent second writer (`#eviction-is-a-background-writer`).
+  eviction as a concurrent second writer (`0004-one-shared-event-store-table-per-group.md#eviction-is-a-background-writer`).
 - `docs/adr/0005-log-driven-ttl-eviction.md` — the decision recorded
   here. Its "that design needs revisiting on its own terms" and
   "`generational-archival` is left inconsistent" consequences are both
@@ -863,6 +863,7 @@ is deferred rather than answered:**
 
 ---
 
-_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
-resolved. See
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
 `issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

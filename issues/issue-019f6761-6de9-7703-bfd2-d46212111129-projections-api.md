@@ -42,9 +42,9 @@ continues.
 
 ## Relevant files
 
-- `vision.md` (API surface section, `#api-surface-routes`) — the target
+- `vision.md` (API surface section, `vision.md#api-surface-routes`) — the target
   route shapes, field-selection, and collection-filtering behavior.
-- `vision.md` (Core model > Projections, `#external-projector-model`) — external
+- `vision.md` (Core model > Projections, `vision.md#external-projector-model`) — external
   projector model, and the "prefer many small projection types"
   addendum.
 - `issues/issue-019f6c0c-...-query-filter-grammar.md` — the

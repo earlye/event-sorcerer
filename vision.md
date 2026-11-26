@@ -955,7 +955,6 @@ upstream and pulling upstream history down whenever it happens to have
 a connection, then going fully offline for hours or days between.
 
 <a name="upstream-never-dials"></a>
-<a name="clinic-ttls-must-span-disconnection"></a>
 Nothing above requires new architecture for this — it's the same
 federation model from Consistency and replication, just at device
 scale instead of datacenter scale. A clinic's laptop is an instance
@@ -970,8 +969,10 @@ upstream's topics via `remote=`, and a push-style replicator that
 subscribes to its *own* local topic and publishes those events into a
 foreign-mirror topic hosted at the upstream. Both are just the clinic
 acting as an ordinary outbound client of the upstream; the upstream
-never needs to dial anyone (see `e961`). A long disconnection is an
-extreme case of the
+never needs to dial anyone (see `e961`).
+
+<a name="clinic-ttls-must-span-disconnection"></a>
+A long disconnection is an extreme case of the
 replication-lag-vs-TTL condition already named as an open question,
 which means upstream topics a clinic depends on need TTLs wide enough
 to survive realistic field connectivity gaps — days, not minutes — a

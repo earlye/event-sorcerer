@@ -284,7 +284,7 @@ endpoint as a liveness ping.
 
 - `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
   settles a `--group` peer grammar that this issue changes. That issue
-  has already recorded the sequencing in this one's favour (`#do-retire-instance-flag-first`):
+  has already recorded the sequencing in this one's favour (`issue-019f6760-...-multi-group-instantiation-routing.md#do-retire-instance-flag-first`):
   "Do `retire-instance-flag` first. It replaces operator-declared peer
   ids with generated, storage-persisted instance ids, which deletes the
   peer-id half of the `--group` grammar below."

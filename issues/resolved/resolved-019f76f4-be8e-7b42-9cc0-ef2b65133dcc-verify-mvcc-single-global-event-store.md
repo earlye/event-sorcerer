@@ -237,7 +237,7 @@ not the preferred one — and in the event, not needed.
 
 **Checked and clear:** the subscribe/ack path adds no writer. Ack/nack
 and follow-on events travel back over the same WebSocket and are
-ordinary publishes — `vision.md` (Wire protocol, `#publish-assigns-raft-sequence`): "the
+ordinary publishes — `vision.md` (Wire protocol, `vision.md#publish-assigns-raft-sequence`): "the
 service assigns the RAFT-log-ordered sequence" — so they funnel through
 the leader and serial `apply()` like anything else.
 
@@ -316,8 +316,8 @@ guards.
 - `docs/adr/0004-one-shared-event-store-table-per-group.md` — why the
   per-topic MVCC rationale is retired and the layout no longer depends
   on row granularity.
-- `vision.md` (Wire protocol, `#publish-assigns-raft-sequence` — ack/nack and follow-on
-  events are ordinary RAFT-sequenced publishes; `#per-subscription-ack-durability` —
+- `vision.md` (Wire protocol, `vision.md#publish-assigns-raft-sequence` — ack/nack and follow-on
+  events are ordinary RAFT-sequenced publishes; `vision.md#per-subscription-ack-durability` —
   per-subscription ack-durability, the undesigned cursor-state write
   path).
 - `standards.md` (Vendored dependency: Turso; Unverified engine claims
@@ -484,6 +484,7 @@ nothing here blocks. What it hands off:
 
 ---
 
-_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
-resolved. See
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
 `issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

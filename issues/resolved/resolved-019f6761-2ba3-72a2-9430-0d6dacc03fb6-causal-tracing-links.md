@@ -42,15 +42,15 @@ is just a raft-of-one group. See "Resolved design" below.
   *links* design work happened (see Grill Log), plus the header set and
   the `ON CONFLICT (id) DO NOTHING` dedup that `es-positions` merging
   composes with.
-- `vision.md` (`#raft-of-one-is-a-local-log`) — the raft-of-one/embedded-library model
+- `vision.md` (`vision.md#raft-of-one-is-a-local-log`) — the raft-of-one/embedded-library model
   that turns out to already describe a client-as-apprentice.
-- `vision.md` (`#no-global-order-across-peers`,
-  `#clinic-ttls-must-span-disconnection`) — the no-cross-group-ordering
+- `vision.md` (`vision.md#no-global-order-across-peers`,
+  `vision.md#clinic-ttls-must-span-disconnection`) — the no-cross-group-ordering
   argument, and the open replication-lag-vs-TTL question the lag
   measurement serves.
 - `issues/resolved/resolved-019f6bef-...-global-per-group-event-store.md` —
-  `link_edges` (`#link-edges-fk-cascade`), whose FK claim this corrects, and
-  `ingestion_time` (`#delete-after-from-ingestion-time`), which shares the leader-assignment
+  `link_edges` (`resolved-019f6bef-...-global-per-group-event-store.md#link-edges-fk-cascade`), whose FK claim this corrects, and
+  `ingestion_time` (`resolved-019f6bef-...-global-per-group-event-store.md#delete-after-from-ingestion-time`), which shares the leader-assignment
   requirement.
 - `issues/issue-019f6762-...-minimal-admin-scoped-authz.md` — the
   `replicate` scope that gates position entries.
@@ -467,7 +467,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   client's claim a scalar header, a position-less list entry, or folded
   into the first entry? — A: None of those. **The client gets a real
   position, because a client keeping a local log is a
-  single-voter group** — already in `vision.md` (`#raft-of-one-is-a-local-log`): a
+  single-voter group** — already in `vision.md` (`vision.md#raft-of-one-is-a-local-log`): a
   raft-of-one "degenerates to a durable, ordered local log with a
   trivial, permanent self-leader," embedded as a library, syncing via
   the same `remote=` push/pull already designed for it. So the `group`
@@ -524,7 +524,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   `issue-019f6ce8-...-cross-language-sdk-generation.md`. In brief: an
   apprentice embeds a local engine *and* consumes a remote instance,
   which is the third case `vision.md`'s Library layering
-  (`#library-layering-three-crates`) does not contemplate — so `client-sdk` becomes two tiers
+  (`vision.md#library-layering-three-crates`) does not contemplate — so `client-sdk` becomes two tiers
   (thin wire client; apprentice), durability is an application property
   rather than a platform one (a web game vs. a PWA in the same
   browser), the two tiers must share one API surface with the durable
@@ -694,6 +694,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
 
 ---
 
-_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
-resolved. See
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
 `issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._
