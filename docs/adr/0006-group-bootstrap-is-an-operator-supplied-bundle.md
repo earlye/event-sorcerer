@@ -1,6 +1,6 @@
 # The group bootstrap bundle is supplied by the operator, not built by the server
 
-`vision.md:707-728` specified the server emitting the group's first
+`vision.md#group-bootstrap-metadata-projections` specified the server emitting the group's first
 entries itself: `group.created {id, name, rbac}` followed by
 `topic.created` for whatever topics every group should always have,
 all under the `atomic` bundle policy. `POST /cluster/{group}/init`
@@ -21,12 +21,12 @@ replication and must never re-announce `group.created`.
 
 ## Considered Options
 
-- **The server builds the bundle** (`vision.md:707-728`) — rejected,
+- **The server builds the bundle** (`vision.md#group-bootstrap-metadata-projections`) — rejected,
   for three reasons that arrived separately.
 
   First, it forces `api` to *encode* bodies, which makes body encoding
   — JSON, protobuf, XML — this issue's problem. It is not: a part
-  carries its own `Content-Type` untouched (`bundle/mod.rs:292`), so
+  carries its own `Content-Type` untouched (`bundle/mod.rs encode() :292@bf07b3a`), so
   the encoding is self-describing on the wire, and the only open
   question is who parses a body. Decoding an already-encoded document
   and submitting it needs no answer to that question at all.
@@ -38,7 +38,7 @@ replication and must never re-announce `group.created`.
   belongs to the authorization issue; and there is no list of topics a
   group must always have, because topics are effectively auto-created
   — Gate 2 reads `es-topic` and writes it as a column with no registry
-  existence check (`storage/demux.rs:183`).
+  existence check (`storage/demux.rs store_event() :183@bf07b3a`).
 
   Third, a server-built bundle couples group creation to whatever set
   of event kinds happens to exist when it is written. An opaque bundle
@@ -54,7 +54,7 @@ replication and must never re-announce `group.created`.
   file copied between deployments without its id edited — an error
   that would otherwise write a permanently wrong claim into a fresh
   log, which no later gate detects. Because `es-id` is the sole
-  carrier of the group id (`vision.md:1608-1610`; no body `id` field),
+  carrier of the group id (`vision.md#es-id-is-created-entity-id`; no body `id` field),
   the check is a header compare and needs no codec.
 - **A group created with no bundle is legal.** It has no recorded name
   and no configuration, and both can be supplied later by submitting
