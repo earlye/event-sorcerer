@@ -41,16 +41,17 @@ continues.
 - `issues/issue-019f6761-...-causal-tracing-links.md` — where the
   apprentice tier was discovered (2026-09-02/03 Grill Log), via
   `es-positions` needing a group id for client-originated events.
-- `vision.md` (~line 885-903) — the raft-of-one/embedded-library model
+- `vision.md` (`#mobile-process-lifecycle`, `#raft-of-one-is-a-local-log`) —
+  the raft-of-one/embedded-library model
   an apprentice actually is, and the mobile-lifecycle constraints.
-- `vision.md` (~line 543-545) — "iOS forbids third-party JITs," waved
+- `vision.md` (`#wasmtime-jit-forbidden-on-ios`) — "iOS forbids third-party JITs," waved
   off as moot because WASM was assumed server-side; an
   apprentice-in-WASM on iOS un-moots it.
 
 ## Two tiers: thin client and apprentice
 
 Settled while grilling `issue-019f6761-...-causal-tracing-links.md`
-(2026-09-02/03). `vision.md`'s Library layering (~line 1005-1035)
+(2026-09-02/03). `vision.md`'s Library layering (`#library-layering-three-crates`)
 defines `client-sdk` as the client side of the wire protocol "for
 anyone consuming a *remote* instance rather than embedding a local
 one" — and offers exactly those two alternatives. That framing misses
@@ -58,12 +59,12 @@ a third thing, which is what most real clients are:
 
 **An apprentice is both at once** — it embeds a local engine *and*
 consumes a remote instance. Since "the replicator is just a
-`client-sdk` consumer" (~line 1035), an apprentice is
+`client-sdk` consumer" (`vision.md#replicator-is-a-client-sdk-consumer`), an apprentice is
 `event-sorcerer-sdk` + a replicator, in the target language. From its
 own perspective it is a replica of every group it subscribes to and a
 producer replicated by every group it publishes to, using the `remote=`
 push/pull mechanism already designed for the offline-clinic case
-(~line 836-843) — no new replication concept required.
+(`vision.md#upstream-never-dials`) — no new replication concept required.
 
 So `client-sdk` is two tiers, not one:
 
@@ -135,7 +136,7 @@ the knob.** One in-memory structure holds both published and received
 events, mirroring the engine's single per-group event store, so the two
 tiers differ only in backend durability. That subsumes the queue shape
 rather than competing with it: set the bound to evict on ack and a
-high-rate publisher (`vision.md` ~line 355's per-tick player-movement
+high-rate publisher (`vision.md#durability-tier-per-projection-question`'s per-tick player-movement
 stream) gets exactly drain-and-forget, while a larger bound gives the
 admin UI's live views real local projections — which is why JavaScript
 was in scope in the first place
@@ -144,7 +145,7 @@ Retention is policy in both tiers, one mechanism.
 
 **Consequence worth stating: an apprentice position is never resolvable
 by anyone.** Nothing can fetch an event out of an apprentice's log —
-`vision.md` ~line 843 is explicit that the upstream never dials anyone,
+`vision.md#upstream-never-dials` is explicit that the upstream never dials anyone,
 so a group holding a provenance entry that names a client position can
 never dereference it. Under evict-on-ack the event is gone locally the
 moment it is acknowledged, too. Those entries are therefore purely
@@ -154,7 +155,7 @@ be said out loud so no consumer is built expecting to follow one.
 
 **A single-voter group needs no RAFT protocol**, which bounds the
 apprentice's scope sharply: no elections, no heartbeats, no joint
-consensus, no peer replication (`vision.md` ~line 893-903 — it
+consensus, no peer replication (`vision.md#raft-of-one-is-a-local-log` — it
 "degenerates to a durable, ordered local log with a trivial, permanent
 self-leader"). The `BEGIN CONCURRENT`/MVCC concern
 (`resolved-019f76f4-...`) also evaporates at this tier: one writer.
@@ -173,15 +174,15 @@ per-language.
 
 **Mobile is the case that settles it, and it settles it toward FFI.**
 WASM is the option that *breaks* on iOS, not the safe one: `wasmtime`
-JIT-compiles and iOS forbids third-party JITs (`vision.md` ~line
-543-545, which dismisses this as moot precisely because it assumed WASM
+JIT-compiles and iOS forbids third-party JITs (`vision.md#wasmtime-jit-forbidden-on-ios`,
+which dismisses this as moot precisely because it assumed WASM
 was server-side), leaving an interpreter or AOT path. Native Rust has
 no such restriction. `matrix-rust-sdk` is the close production
 analogue — a local durable store plus a sync engine against a remote,
 shipped to both iOS and Android from one Rust core via UniFFI.
 The alternative, Swift and Kotlin apprentice ports, means hand-writing
 a crash-consistent ordered log twice on the two platforms whose
-lifecycles actively fight it (~line 885-903: iOS suspends
+lifecycles actively fight it (`vision.md#mobile-process-lifecycle`: iOS suspends
 aggressively, Android trending the same way via Doze) — the worst place
 to keep independent implementations of fsync-ordering logic.
 
