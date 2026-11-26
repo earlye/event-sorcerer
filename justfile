@@ -51,3 +51,10 @@ check-turso-pin:
         exit 1
     fi
     echo "check-turso-pin: turso_core is at $workspace in both lockfiles."
+
+# Cross-document citations must use anchors or sha-pinned line numbers, as
+# standards.md's "Cross-document citations" section describes. This reads the
+# markdown and Rust comments and compiles nothing. It checks that each cited sha
+# exists, so it needs the full git history, not a shallow clone.
+check-citations:
+    .github/scripts/check-citations.sh

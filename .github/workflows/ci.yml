@@ -22,6 +22,18 @@ jobs:
       - run: just check-turso-pin
       - run: just test
 
+  # Blocking. Fails on line-number citations without a sha, anchors with no
+  # target, and shas that are not commits here. See standards.md,
+  # "Cross-document citations". fetch-depth: 0 because cited shas can be old.
+  citations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: extractions/setup-just@v2
+      - run: just check-citations
+
   # Non-blocking. Do not make this a required check. See
   # docs/adr/0003-turso-conformance-crate.md.
   #

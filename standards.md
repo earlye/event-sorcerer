@@ -207,9 +207,10 @@ across two commits where one change would otherwise contain both.
 
 `just check-citations` enforces these forms. It scans markdown outside
 code blocks and Rust comments, and it skips this file. It fails on a
-line-number citation without `@<sha>`, on a `file.md#anchor` with no
-matching `name="anchor"`, and on a sha that is not a commit in this
-repository.
+line-number citation without `@<sha>`, on a line number written as
+prose (`~line 843`), on a `file.md#anchor` with no matching
+`name="anchor"`, and on a sha that is not a commit in this repository.
+It runs as the blocking `citations` job in CI.
 
 ## Rust: background task cancellation
 
