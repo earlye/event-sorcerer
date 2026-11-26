@@ -35,10 +35,9 @@ The convention, in brief:
 
 The worked example in `standards.md` uses `apply()` at `:205-209`. <!-- not-a-citation -->
 Those were the lines of `apply()` and its `self.conn.lock().await` at
-`5e65538` (PR #10, 2026-09-12). `standards.md` pins that example to
+`5e65538` (PR #10, 2026-09-12). `standards.md` pinned that example to
 `a27352f`, which does not exist in this repository; it probably came
-from a branch that was squashed. The example still reads correctly,
-but its sha should be changed to `5e65538` in step 1 below.
+from a branch that was squashed. Step 1 changes it to `5e65538`.
 
 PR #23 (single-turso-db-per-group) rewrote `state_machine.rs`. On
 current `main`, `apply()` is at lines 222-231. It no longer calls
@@ -216,7 +215,7 @@ Open files (`issues/*.md`, `docs/adr/`, `vision.md`, `CONTEXT.md`,
 and `.rs` comments):
 
 - Our own code becomes `file.rs symbol() :N-M@<sha>`, for example
-  `log.rs append() :52@<sha>`. Use the symbol alone only when the
+  `log.rs append() :52@<sha>`. Use the symbol alone only when the <!-- not-a-citation -->
   citation points at a whole function or type rather than particular
   lines. To find the sha, run `git log -S` on the citing line to find
   the commit that introduced it, and cite `main` as of that commit.
@@ -254,10 +253,12 @@ not-a-citation marker. It fails on:
 - a cited sha that does not exist, tested with `git cat-file -e`. It
   skips `turso@<sha>` citations, because those shas live in the fork.
 
-After the PR merges, the user must mark the new job as a required
-check in branch protection. Once the check is on `main`, any open
-branch that still has old-style citations will fail CI the next time
-it merges `main`.
+GitHub can't make the new job a required check on this repository.
+It is a private repository on the free plan, and the branch protection
+and rulesets APIs return 403. A red `citations` job turns the PR red
+and should be treated as blocking, but it does not stop a merge. Once
+the check is on `main`, any open branch that still has old-style
+citations will fail CI the next time it merges `main`.
 
 An alternative was recorded but not chosen: give citations an explicit
 prefix, such as `citation:file.rs:32@<sha>`, and validate only <!-- not-a-citation -->
@@ -291,9 +292,8 @@ prefixed text. See the grill log for the trade-off.
   `state_machine.rs`, `log.rs`, `demux.rs` and `turso_db.rs`, which are the
   targets of most of the navigation citations. It also edits four of the
   markdown files with the most citations. Converting first would cause
-  conflicts, and its merge would re-break the converted citations. It is
-  expected to land within minutes, so do the whole conversion in one pass
-  after it merges.
+  conflicts, and its merge would re-break the converted citations. Do the
+  whole conversion in one pass after it merges.
 - Q: How should citations in `issues/resolved/*` be handled, given that
   those files are a historical record? — A: Code citations keep their line
   numbers and get pinned to the sha that was current when the issue was
@@ -307,15 +307,15 @@ prefixed text. See the grill log for the trade-off.
   them to symbol citations that follow the current code, because that
   rewrites what the author actually read.
 - Q: In open issues and ADRs, which form should citations into our own
-  code take? — A: Both forms by default, e.g. `log.rs append() :52@<sha>`.
+  code take? — A: Both forms by default, e.g. `log.rs append() :52@<sha>`. <!-- not-a-citation -->
   Use the symbol alone only when the citation points at a whole function
   or type rather than particular lines. Rejected: judging the intent of
   each of the ~130 citations, because a reviewer can't easily check those
   judgments. Also rejected: symbol only, because it loses the evidence of
   what the author read. To recover the sha, use `git log -S` on the citing
   line to find the commit that introduced it, then cite main as of that
-  commit. (I proposed this rule alongside option 1. The user answered "1"
-  and didn't object to the rule.)
+  commit. The user accepted the `git log -S` rule along with the
+  both-forms default.
 - Q: How should we cite upstream turso code (~40 citations), given that
   turso isn't in our repo and the pin changed in PR #21? — A:
   `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The turso sha comes <!-- not-a-citation -->

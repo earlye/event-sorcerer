@@ -203,14 +203,34 @@ file that says so.
 
 **Ordering constraint:** a sha cannot be cited before it exists, so
 **the target commits first and the reference second** — split the work
-across two commits where one change would otherwise contain both.
+across two commits where one change would otherwise contain both. A PR
+that cites its own commits must be merged with a merge commit, because
+a squash or rebase merge leaves those shas unreachable.
 
 `just check-citations` enforces these forms. It scans markdown outside
-code blocks and Rust comments, and it skips this file. It fails on a
-line-number citation without `@<sha>`, on a line number written as
-prose (`~line 843`), on a `file.md#anchor` with no matching
-`name="anchor"`, and on a sha that is not a commit in this repository.
-It runs as the blocking `citations` job in CI.
+code blocks and `//` comments in Rust. It skips the citations in this
+file, but the anchors that this file defines still count as targets.
+It fails on:
+
+- a line-number citation without `@<sha>`. The file name may end in
+  md, rs, toml, ts, py, yml, yaml, sh, lock, json, sql or c, or be a
+  short form such as `ADR 0005` or an issue's description. A symbol
+  followed by `:N` (`apply() :205`) and any backticked `:N` count too.
+  A citation that starts with any `<word>@<ref>:` prefix is into
+  another repository and passes.
+- a line number written as prose (`~line 843`).
+- a `file.md#anchor` with no matching `name="anchor"`. The file part
+  may also be shortened with `...` or be an issue's description. A
+  bare `#anchor` fails when no markdown file defines it, if it is
+  kebab-case or backticked. That includes GitHub heading links such as
+  `[toc](#some-heading)`. Anchors and their definitions must be
+  kebab-case.
+- a sha that is not a commit in this repository.
+- a code fence that is never closed.
+
+It runs as the `citations` job in CI. A failure turns the PR red and
+should be treated as blocking, although GitHub does not enforce it on
+this repository's plan.
 
 ## Rust: background task cancellation
 
