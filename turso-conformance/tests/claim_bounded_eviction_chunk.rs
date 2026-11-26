@@ -92,8 +92,8 @@
 //! So 4c runs three times, and the trio is the property: the chunk's result does
 //! not depend on which index the member happens to have.
 //!
-//! ADR 0003 `:56-60` requires a falsifier, and there is one per clause, because
-//! each column of that table needs its own. `control_unordered_chunk_takes_the_
+//! ADR 0003 `#every-claim-needs-a-control` requires a falsifier, and there is one
+//! per clause, because each column of that table needs its own. `control_unordered_chunk_takes_the_
 //! scan_order` pins that dropping the whole clause still takes a different set on
 //! `NO_INDEX`; `control_tiebreak_omission_takes_the_index_order` pins that
 //! dropping only `, id` still takes a different set on `DESC_ID_INDEX`. Without
@@ -228,9 +228,9 @@ const DESC_ID_INDEX: Option<&str> = Some("delete_after, id DESC");
 ///
 /// This is fixture realism, **not** a pinned turso claim, and the distinction
 /// matters on a file whose whole point is separating measured from assumed.
-/// `issue-019f6bef-...-global-per-group-event-store.md:145-152` is explicit that
-/// NULL exclusion needs no verification: "any comparison against `NULL` evaluates
-/// to `NULL`, not `TRUE`, so `WHERE delete_after < now()` naturally excludes
+/// `resolved-019f6bef-...-global-per-group-event-store.md#null-delete-after-never-evicts`
+/// is explicit that NULL exclusion needs no verification: "any comparison against
+/// `NULL` evaluates to `NULL`, not `TRUE`, so `WHERE delete_after < now()` naturally excludes
 /// null-`delete_after` rows ... This is ANSI SQL behavior, not a turso-specific
 /// claim — doesn't need the same verify-don't-assume treatment as the
 /// turso-specific claims elsewhere in this design." What a `NOT NULL` fixture
@@ -335,8 +335,8 @@ fn run_chunk(conn: &Conn, sql: String) -> Vec<i64> {
     removed_ids(&before, &surviving_ids(conn))
 }
 
-/// **The control ADR 0003 requires** (`:56-60`: "Every claim needs a control that
-/// must fail... Without one, a green claim is unfalsifiable").
+/// **The control ADR 0003 requires** (`#every-claim-needs-a-control`: "Every claim
+/// needs a control that must fail... Without one, a green claim is unfalsifiable").
 ///
 /// Pins that on an un-indexed table the unordered chunk really does take a
 /// different set from the ordered one. If this ever goes green-by-agreement — both
@@ -368,8 +368,8 @@ fn control_unordered_chunk_takes_the_scan_order() {
 /// If a future turso normalises `id DESC` on a rowid alias, or costs that index
 /// out of the plan, this cell becomes `EXPECTED_FIRST_CHUNK` by agreement rather
 /// than by the query. `subselect_chunk` could then drop `, id` with every test
-/// still green — which is precisely the unfalsifiable green ADR 0003 `:56-60`
-/// forbids, and the second time this file has had it.
+/// still green — which is precisely the unfalsifiable green ADR 0003
+/// `#every-claim-needs-a-control` forbids, and the second time this file has had it.
 #[test]
 fn control_tiebreak_omission_takes_the_index_order() {
     let (_scratch, conn) = setup("control-tiebreak", DESC_ID_INDEX);
