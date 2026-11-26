@@ -1,22 +1,22 @@
 # TTL eviction is triggered by an event in the log, not by a local sweep
 
 An event's retention is replicated state, and
-`issue-019f6bef-...-global-per-group-event-store.md:414-420` already
+`resolved-019f6bef-...-global-per-group-event-store.md#ingestion-time-is-leader-assigned` already
 ensures its *value* is: `delete_after = ingestion_time + ttl`, with
 `ingestion_time` "leader-assigned pre-commit and carried inside the
 log entry, never `now()` read in `apply()` — or members compute
 different `delete_after` values and diverge." The *moment of deletion*
 was left to a local mechanism: a chunked, self-paced background sweep
 running `DELETE WHERE delete_after < now()`
-(`issue-019f67cd-...-per-group-storage-layout.md:185-209`, `:235`),
-named in `docs/adr/0004-...:45-47` as a writer distinct from `apply()`
-and, per `:55-56`, able to "run genuinely concurrently with it".
+(`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`, `#uniform-eviction-delete`),
+named in `docs/adr/0004-...#eviction-is-a-background-writer` as a writer distinct from `apply()`
+and, per `#row-granularity-is-a-performance-property`, able to "run genuinely concurrently with it".
 
 That is sound only while nothing inside `apply()` reads what the sweep
 deletes. Gate 2 dedup does. Duplicate detection is `ON CONFLICT (id)
 DO NOTHING` against the live event rows, with the dedup window
 deliberately tracking the event's retention rather than the log's
-(`issue-019f6760-...-events-api.md:162-165`), and nothing outlives an
+(`issue-019f6760-...-events-api.md#dedup-against-live-event-rows`), and nothing outlives an
 event row for dedup purposes. So a bundle carrying an `es-id` whose
 earlier copy has expired but not been swept everywhere applies as a
 duplicate on a member that has not yet swept and as a fresh insert on
@@ -32,11 +32,11 @@ wholesale by compaction on RAFT's own cadence, and the decoupling of
 compaction from TTL is unaffected.
 
 The mechanism is not new to the project.
-`issue-01a08744-...-plugin-lifecycle.md:118-124` states it generally
+`issue-01a08744-...-plugin-lifecycle.md#log-anchored-trigger` states it generally
 for checkpointing — "an ordinary event whose `apply()` handler fires
 the local trigger. Because apply is ordered, every member fires it at
 exactly the same *state* ... whatever the wall-clock time or however
-far behind the member was" — and `:126-130` notes it is "not a
+far behind the member was" — and `#convention-worth-naming` notes it is "not a
 one-off pattern" and is "worth naming as a convention rather than
 inventing twice."
 `issue-019f80ab-...-events-evict-immediately.md#gc-requested` already
@@ -91,10 +91,10 @@ cutoff and making it authoritative is the change.
   is defensible; it is recorded here so it is a known property rather
   than a discovered one.
 - **Eviction competes with publishing for the applier.**
-  `issue-019f67cd-...:185-209` designed chunking and a **nicety
+  `issue-019f67cd-...#eviction-always-chunks` designed chunking and a **nicety
   duration** on the assumption that eviction was a background,
   latency-insensitive second writer that at worst contended for the
-  table — an assumption `docs/adr/0004-...:44-58` then relied on. Under
+  table — an assumption `docs/adr/0004-...#eviction-is-a-background-writer` then relied on. Under
   this decision eviction occupies the single serial applier instead.
   That design needs revisiting on its own terms: the chunk bound is
   still wanted, but pacing between chunks now means pacing the log,
@@ -102,7 +102,7 @@ cutoff and making it authoritative is the change.
 - **Each sweep costs a log entry**, with the quorum round-trip and log
   space that implies, for work that was previously local and free.
 - **Row-granular MVCC conflict detection loses its remaining
-  purpose here.** `docs/adr/0004-...:50-57` keeps it as a performance
+  purpose here.** `docs/adr/0004-...#row-granularity-is-a-performance-property` keeps it as a performance
   property because it lets eviction run without pausing appends. With
   eviction inside `apply()` there is nothing to run concurrently with;
   the claim remains pinned in `turso-conformance`, but the event store
@@ -131,11 +131,11 @@ open and correct one expectation it carried.
   no `SQLITE_ENABLE_UPDATE_DELETE_LIMIT` to turn it on as in stock
   SQLite. It is however **one guard away from working, not absent**:
   the grammar parses `order_by` and `limit` into `Stmt::Delete`
-  (`sqlite/parser/src/parser.rs:4639-4659`), and the refusal is an
+  (`turso@4b59a37:sqlite/parser/src/parser.rs:4639-4659`), and the refusal is an
   unconditional check in the translator
-  (`core/translate/mod.rs:287-289`) that reads as a `ParseError` only
+  (`turso@4b59a37:core/translate/mod.rs:287-289`) that reads as a `ParseError` only
   because `bail_parse_error!` is the macro it uses. An NQAF ask is
-  therefore available and would be cheap — ADR 0003 `:53-55` makes the
+  therefore available and would be cheap — ADR 0003 `#failing-test-is-the-nqaf-ask` makes the
   failing conformance test itself "the strongest form" of one — but it
   is **deferred, not filed** (2026-09-16): nothing here depends on it
   landing, and upstream is expected to reach it unprompted. The
@@ -176,7 +176,7 @@ open and correct one expectation it carried.
   it describes advance under a single outer commit, so no entry applies
   twice.
 - **The vocabulary is now in `CONTEXT.md`** — **log-anchored** for the
-  trigger convention (a name `issue-01a08744-...:126-130` asked for)
+  trigger convention (a name `issue-01a08744-...#convention-worth-naming` asked for)
   and **apply-visible state** for the invariant this generalises to:
   everything `apply()` reads must be a deterministic function of the
   log prefix.
