@@ -27,7 +27,7 @@ doesn't account for.
   routes, all on one server; becomes an explicit `.nest(prefix, event_sorcerer_sdk::raft_router(node))`
   call, one per group.
 - `embedded-sdk/src/network.rs` — outbound `RaftNetwork`/`RaftNetworkFactory` impl; currently
-  hardcodes `http://{addr}/raft/{uri}` in `send_rpc` (line 83), needs to use `Node.base_url`
+  hardcodes `http://{addr}/raft/{uri}` in `send_rpc` (`:83@75f68a4`), needs to use `Node.base_url`
   instead.
 - `embedded-sdk/src/types.rs` — `Node = openraft::BasicNode` (bare `addr: String`); becomes a
   custom type holding `base_url: Url`.
@@ -83,7 +83,7 @@ new user-facing behavior. Concretely:
   `event_sorcerer_sdk::raft_router(node: Arc<EventSorcererNode>) -> axum::Router` — one call per
   group. The caller does its own `.nest(prefix, ...)` (or `.merge()`, or serves it on a dedicated
   listener) with zero involvement from the SDK.
-- Q: The outbound RAFT network client (`embedded-sdk/src/network.rs:83`) currently hardcodes
+- Q: The outbound RAFT network client (`embedded-sdk/src/network.rs send_rpc() :83@75f68a4`) currently hardcodes
   `http://{addr}/raft/{uri}`, and `Node = openraft::BasicNode` only holds `addr: String`. Once the
   inbound prefix is caller-chosen (and potentially non-homogeneous across peers), how does the
   outbound client learn the right URL per peer? — A: Replace `Node` with a type holding a single
@@ -106,3 +106,9 @@ new user-facing behavior. Concretely:
   exercised. This issue is effectively a refactor correcting the original implementation's
   blurring of the sdk/api boundary, not new user-facing behavior — the existing convergence/
   failover assertions stay the acceptance bar, just re-plumbed.
+
+---
+
+_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
+resolved. See
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._
