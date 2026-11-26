@@ -58,3 +58,9 @@ check-turso-pin:
 # exists, so it needs the full git history, not a shallow clone.
 check-citations:
     .github/scripts/check-citations.sh
+
+# Runs check-citations against fixtures in a temporary git repository and
+# compares its output with an exact expected list. It shows that each rule
+# still fails when it should, on this machine's awk.
+check-citations-selftest:
+    .github/scripts/check-citations-selftest.sh

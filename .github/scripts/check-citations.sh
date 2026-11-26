@@ -2,42 +2,72 @@
 # Check that cross-document citations follow standards.md's
 # "Cross-document citations" section. See that section for the forms.
 #
-# Scans *.md files (outside fenced code blocks) and comments in *.rs files.
-# Skips standards.md, target/, .git and ignored files, and any line that ends
-# with the not-a-citation marker (`<!-- not-a-citation -->` in markdown,
-# `// not-a-citation` in Rust). `just check-citations` runs it, and so does the
-# `citations` job in .github/workflows/ci.yml.
+# Scans *.md files (outside fenced code blocks) and `//` comments in *.rs
+# files. Skips target/, .git and ignored files, and any line that ends with the
+# not-a-citation marker (`<!-- not-a-citation -->` in markdown,
+# `// not-a-citation` in Rust). It skips the citations in standards.md, but the
+# anchors that standards.md defines still count as targets. `just
+# check-citations` runs it, and so does the `citations` job in
+# .github/workflows/ci.yml. `just check-citations-selftest` checks the checker.
 #
 # Fails on:
 #   line-number  a `name.ext:N`, `name.ext:N-M` or `name.ext:N-M,P-Q` citation
-#                that has no trailing `@<sha>`. Shortened names count too:
-#                `issue-<hex8>-...`, `resolved-<hex8>-...`, `docs/adr/NNNN-...`,
-#                `ADR NNNN`, `RI`, `justfile`, and the description part of any
-#                issue or ADR filename (`events-api`), and a quoted relative
-#                `:N-M` whose file was named earlier. A citation prefixed by
-#                `<repo-or-crate>@<ref>:` (turso@<sha>:, openraft@0.9.24:) is
+#                that has no trailing `@<sha>`. The extensions are md, rs, toml,
+#                ts, py, yml, yaml, sh, lock, json, sql and c. A closing
+#                backtick may sit between the name and `:N`. Shortened names
+#                count too: `issue-<hex8>-...`, `resolved-<hex8>-...`,
+#                `docs/adr/NNNN-...`, `ADR NNNN`, `RI` (short for
+#                retire-instance-flag in one resolved issue), `justfile`,
+#                `.gitignore`, and the description part of any issue or ADR
+#                filename (`events-api`). A symbol followed by a space and
+#                `:N` (`apply() :205`) needs `@<sha>` too. Any backticked `:N`,
+#                `:N-M` or `:N-M,P-Q` counts as a relative citation; other uses
+#                of that shape need the not-a-citation marker. A citation
+#                prefixed by `<word>@<ref>:` (turso@<sha>:, openraft@0.9.24:) is
 #                into another repository and passes.
-#   anchor       `file.md#anchor` (the file may be shortened with `...`) whose
-#                target has no `name="anchor"` definition. A bare `#anchor`
-#                passes when any markdown file in the repository defines it.
+#   anchor       `file.md#anchor` whose target has no `name="anchor"`
+#                definition. The file part may be shortened with `...`, or be
+#                an issue or ADR description (`events-api#anchor`) or `RI`. A
+#                bare `#anchor` passes when any markdown file in the repository
+#                defines it. A bare reference is only checked when it is
+#                kebab-case or backticked, so a GitHub heading link such as
+#                `[toc](#some-heading)` fails when no file defines that name.
+#                Anchor references and `name="..."` definitions must be
+#                kebab-case.
 #   prose        a line number written as prose: `~line N`, `~lines N-M`, a
 #                `~line` at the end of a line with the number on the next
 #                line, or a file name followed by `~N` (`vision.md` ~1385).
-#   sha          `@<hex sha>` that `git cat-file -e <sha>^{commit}` cannot
-#                resolve. `<name>@<sha>:` (another repository) is skipped.
-#                Old shas need the full history, so CI checks out with
-#                `fetch-depth: 0`.
+#   sha          `@<hex sha>` that git cannot resolve to exactly one commit.
+#                `<word>@<sha>:` (another repository) is skipped. Old shas need
+#                the full history, so CI checks out with `fetch-depth: 0`.
+#   fence        a markdown code fence that is never closed. A fence closes
+#                only on a line that holds nothing but the fence characters.
+#
+# Exits 0 when clean, 1 when it finds problems, and 2 when awk cannot run it.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
+# Every awk and sort here runs in the C locale, so BSD awk (macOS), mawk and
+# gawk (Ubuntu) all match bytes the same way. The `…` in the patterns is then
+# three bytes, which works both in an alternation and in a bracket expression.
+export LC_ALL=C
+
+# The patterns use ERE intervals such as {7,40}. An awk without them would
+# match nothing and report no problems, so stop here instead.
+if ! echo abc1234 | awk '/^[a-f0-9]{7}$/ { ok = 1 } END { exit !ok }'; then
+    echo "check-citations: $(command -v awk) does not support ERE intervals such as {7}." >&2
+    echo "  Every rule would match nothing. Install gawk, or a mawk newer than 2020." >&2
+    exit 2
+fi
+
 files() {
-    git ls-files -co --exclude-standard -- '*.md' '*.rs' |
-        grep -Ev '(^|/)target/' |
-        sort
+    git -c core.quotePath=false ls-files -z -co --exclude-standard -- '*.md' '*.rs' |
+        grep -zEv '(^|/)target/' |
+        sort -z
 }
 
 # Description slugs from issue and ADR filenames, e.g. `events-api`.
-slugs="$(files | grep -E '^(issues/|docs/adr/)' | sed -E \
+slugs="$(files | tr '\0' '\n' | grep -E '^(issues/|docs/adr/)' | sed -E \
     -e 's#.*/##' -e 's#\.md$##' \
     -e 's#^(issue|resolved)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-##' \
     -e 's#^[0-9]{4}-##' | grep -- - | sort -u | paste -sd'|' -)"
@@ -45,9 +75,35 @@ slugs="$(files | grep -E '^(issues/|docs/adr/)' | sed -E \
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-files | tr '\n' '\0' | xargs -0 awk -v slugs="$slugs" '
+files | xargs -0 awk -v slugs="$slugs" '
 function emit(kind, a, b) { printf "%s\t%s:%d\t%s\t%s\n", kind, FILENAME, FNR, a, b }
-FNR == 1 { fence = ""; pend = ""; is_md = (FILENAME ~ /\.md$/); skip_refs = (FILENAME == "standards.md") }
+# Where a Rust `//` comment starts, or 0. Skips `//` inside string literals.
+function comment_start(l,    i, n, ch, q) {
+    if (l ~ /^[ \t]*\/\//) return 1
+    n = length(l); q = 0
+    for (i = 1; i < n; i++) {
+        ch = substr(l, i, 1)
+        if (q) { if (ch == "\\") i++; else if (ch == "\"") q = 0; continue }
+        if (ch == "\"") q = 1
+        else if (ch == "'\''" && substr(l, i, 4) ~ /^'\''\\.'\''$/) i += 3
+        else if (ch == "'\''" && substr(l, i, 3) ~ /^'\''.'\''$/) i += 2
+        else if (substr(l, i, 2) == "//" && i > 1 && substr(l, i - 1, 1) ~ /[ \t;{}]/) return i
+    }
+    return 0
+}
+BEGIN {
+    name = "([A-Za-z0-9_.\\/…-]*\\.(md|rs|toml|ts|py|yml|yaml|sh|lock|json|sql|c)|justfile|\\.gitignore|(issue|resolved)-[0-9a-f]{8}[A-Za-z0-9_.…-]*|docs\\/adr\\/[0-9]{4}[A-Za-z0-9_.…-]*|ADR[ -]?[0-9]{4}|RI"
+    if (slugs != "") name = name "|" slugs
+    name = name ")"
+    nums = ":[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*"
+    re = name "`?" nums
+    spaced = "[]A-Za-z0-9_)]`? " nums
+    slug_re = "^(" slugs ")$"
+}
+FNR == 1 {
+    if (fence != "") printf "FENCE\t%s\t\t\n", fence_at
+    fence = ""; pend = ""; is_md = (FILENAME ~ /\.md$/); skip_refs = (FILENAME == "standards.md")
+}
 {
     line = $0
     # A `~line` that ended the previous line, with its number on this one.
@@ -58,9 +114,10 @@ FNR == 1 { fence = ""; pend = ""; is_md = (FILENAME ~ /\.md$/); skip_refs = (FIL
     }
     if (is_md) {
         if (match(line, /^[ \t]*(```+|~~~+)/)) {
-            m = substr(line, RSTART, RLENGTH); sub(/^[ \t]*/, "", m)
-            if (fence == "") { fence = m; next }
-            if (substr(m, 1, 1) == substr(fence, 1, 1) && length(m) >= length(fence)) { fence = ""; next }
+            m = substr(line, RSTART, RLENGTH); rest = substr(line, RSTART + RLENGTH)
+            sub(/^[ \t]*/, "", m)
+            if (fence == "") { fence = m; fence_at = FILENAME ":" FNR; next }
+            if (substr(m, 1, 1) == substr(fence, 1, 1) && length(m) >= length(fence) && rest ~ /^[ \t]*$/) { fence = ""; next }
         }
         if (fence != "") next
         # Anchor definitions, collected from every markdown file.
@@ -74,39 +131,41 @@ FNR == 1 { fence = ""; pend = ""; is_md = (FILENAME ~ /\.md$/); skip_refs = (FIL
         text = line
     } else {
         if (line ~ /\/\/ not-a-citation[ \t]*$/) next
-        if (match(line, /^[ \t]*\/\//)) text = line
-        else if (match(line, /[ \t]\/\/[ \t\/!]/)) text = substr(line, RSTART)
-        else next
+        c = comment_start(line)
+        if (!c) next
+        text = substr(line, c)
+        sub(/^[ \t]*\/\/[\/!]?/, " ", text)
     }
     # Drop URLs, so that ports and URL fragments are not read as citations.
-    gsub(/[a-z]+:\/\/[^ \t)>`"\]]*/, " ", text)
+    gsub(/[a-z]+:\/\/[^] \t)>`"]*/, " ", text)
 
     # line-number citations
-    name = "([A-Za-z0-9_.\\/…-]*\\.(md|rs|toml|ts|py|yml|yaml|sh|lock)|justfile|\\.gitignore|(issue|resolved)-[0-9a-f]{8}[A-Za-z0-9_.…-]*|docs\\/adr\\/[0-9]{4}[A-Za-z0-9_.…-]*|ADR[ -]?[0-9]{4}|RI"
-    if (slugs != "") name = name "|" slugs
-    name = name ")"
-    re = name ":[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*"
-    s = text; off = 0
+    s = text
     while (match(s, re)) {
-        st = RSTART; ln = RLENGTH
-        tok = substr(s, st, ln)
-        before = substr(s, 1, st - 1)
-        after = substr(s, st + ln)
-        s = after
-        prev = substr(before, length(before), 1)
-        if (prev ~ /[A-Za-z0-9_.\/-]/) continue
+        tok = substr(s, RSTART, RLENGTH)
+        before = substr(s, 1, RSTART - 1)
+        s = substr(s, RSTART + RLENGTH)
+        if (substr(before, length(before), 1) ~ /[A-Za-z0-9_.\/-]/) continue
         if (before ~ /[A-Za-z0-9_-]+@[A-Za-z0-9._+-]+:$/) continue
-        if (after ~ /^@[0-9a-f]{7,40}([^0-9A-Za-z_]|$)/) continue
-        emit("FAIL", "line-number citation without @<sha>", tok)
+        if (s ~ /^@[0-9a-f]{7,40}([^0-9A-Za-z_]|$)/) continue
+        emit("FAIL", tok, "")
     }
 
-    # Relative citations: a quoted `:N` or `:N-M` whose file was named
-    # earlier in the sentence.
+    # A symbol, a space and `:N`, as in `apply() :205`.
+    s = text
+    while (match(s, spaced)) {
+        tok = substr(s, RSTART, RLENGTH)
+        s = substr(s, RSTART + RLENGTH)
+        if (s ~ /^@[0-9a-f]{7,40}([^0-9A-Za-z_]|$)/) continue
+        sub(/^[^:]*/, "", tok)
+        emit("FAIL", tok, "")
+    }
+
+    # Relative citations: any backticked `:N`, `:N-M` or `:N-M,P-Q`.
     s = text
     while (match(s, /`:[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*`/)) {
-        tok = substr(s, RSTART + 1, RLENGTH - 2)
+        emit("FAIL", substr(s, RSTART + 1, RLENGTH - 2), "")
         s = substr(s, RSTART + RLENGTH)
-        emit("FAIL", "line-number citation without @<sha>", tok)
     }
 
     # Prose line numbers: `~line N`, `~lines N-M`, and a file name followed
@@ -131,11 +190,10 @@ FNR == 1 { fence = ""; pend = ""; is_md = (FILENAME ~ /\.md$/); skip_refs = (FIL
 
     # anchor references
     s = text
-    while (match(s, /[A-Za-z0-9_.\/…-]*#[a-z][a-z0-9-]*[a-z0-9]/)) {
-        st = RSTART; ln = RLENGTH
-        tok = substr(s, st, ln)
-        before = substr(s, 1, st - 1)
-        s = substr(s, st + ln)
+    while (match(s, /[A-Za-z0-9_.\/…-]*#[A-Za-z0-9_-]+/)) {
+        tok = substr(s, RSTART, RLENGTH)
+        before = substr(s, 1, RSTART - 1)
+        s = substr(s, RSTART + RLENGTH)
         prev = substr(before, length(before), 1)
         if (prev ~ /[A-Za-z0-9_&]/) continue
         spec = tok; sub(/#.*/, "", spec)
@@ -145,7 +203,7 @@ FNR == 1 { fence = ""; pend = ""; is_md = (FILENAME ~ /\.md$/); skip_refs = (FIL
             # quoted, so that prose like "#1" or "#tag" is not checked.
             if (anc !~ /-/ && prev != "`") continue
             emit("BARE", anc, "")
-        } else if (spec ~ /\.md$/ || spec ~ /(\.\.\.|…)/) {
+        } else if (spec ~ /\.md$/ || spec ~ /(\.\.\.|…)/ || spec == "RI" || spec ~ slug_re) {
             emit("REF", spec, anc)
         }
     }
@@ -153,66 +211,80 @@ FNR == 1 { fence = ""; pend = ""; is_md = (FILENAME ~ /\.md$/); skip_refs = (FIL
     # shas
     s = text
     while (match(s, /@[0-9a-f]{7,40}/)) {
-        st = RSTART; ln = RLENGTH
-        sha = substr(s, st + 1, ln - 1)
-        before = substr(s, 1, st - 1)
-        after = substr(s, st + ln)
-        s = after
-        if (after ~ /^[0-9A-Za-z_]/) continue
-        if (before ~ /[A-Za-z][A-Za-z0-9_-]*$/ && after ~ /^:/) continue
+        sha = substr(s, RSTART + 1, RLENGTH - 1)
+        before = substr(s, 1, RSTART - 1)
+        s = substr(s, RSTART + RLENGTH)
+        if (s ~ /^[0-9A-Za-z_]/) continue
+        if (before ~ /[A-Za-z][A-Za-z0-9_-]*$/ && s ~ /^:/) continue
         emit("SHA", sha, "")
     }
-}' > "$work/raw"
+}
+END { if (fence != "") printf "FENCE\t%s\t\t\n", fence_at }' > "$work/raw"
 
-files | grep '\.md$' > "$work/mdfiles"
+files | tr '\0' '\n' | grep '\.md$' > "$work/mdfiles"
 
-# Resolve shas in one git call.
+# Resolve shas in one git call. --batch-check prints one line per input line,
+# in order, and its second field is the object type, or "missing" or
+# "ambiguous". Anything other than a commit is a bad sha.
 awk -F'\t' '$1 == "SHA" { print $3 }' "$work/raw" | sort -u > "$work/shas"
-: > "$work/badshas"
-if [[ -s "$work/shas" ]]; then
-    sed 's/$/^{commit}/' "$work/shas" | git cat-file --batch-check 2>/dev/null |
-        awk '/ missing$/ { sub(/\^\{commit\} missing$/, ""); print }' > "$work/badshas"
-fi
+sed 's/$/^{commit}/' "$work/shas" | git cat-file --batch-check |
+    paste "$work/shas" - | awk -F'\t' '{ split($2, f, " ") } f[2] != "commit" { print $1 }' > "$work/badshas"
 
 awk -F'\t' '
 FILENAME == ARGV[1] { md[++nmd] = $0; next }
 FILENAME == ARGV[2] { bad[$0] = 1; next }
-$1 == "DEF" { split($2, loc, ":"); def[loc[1] SUBSEP $3] = 1; anydef[$3] = 1; next }
+$1 == "DEF" { split($2, loc, ":"); def[loc[1] SUBSEP $3] = 1; anydef[$3] = 1; row[++n] = $0; next }
 { row[++n] = $0 }
 function base(p) { sub(/.*\//, "", p); return p }
-function candidates(spec,    i, p, pre, suf, k, out, f) {
+function slug(f) {
+    f = base(f); sub(/\.md$/, "", f)
+    sub(/^(issue|resolved)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/, "", f)
+    sub(/^[0-9]{4}-/, "", f)
+    return f
+}
+# 0: no markdown file matches spec. 1: one does, but none defines anc.
+# 2: a matching file defines anc.
+function lookup(spec, anc,    i, f, k, pre, suf, p, st) {
     sub(/^(\.\.?\/)+/, "", spec)
     gsub(/…/, "...", spec)
-    out = ""
+    if (spec == "RI") spec = "retire-instance-flag"
     k = index(spec, "...")
-    if (k) { pre = substr(spec, 1, k - 1); suf = substr(spec, k + 3) }
+    if (k) {
+        pre = substr(spec, 1, k - 1); suf = substr(spec, k + 3)
+        if (suf != "" && suf !~ /\.md$/) suf = suf ".md"
+    }
+    st = 0
     for (i = 1; i <= nmd; i++) {
         f = md[i]
         if (k) {
             p = (pre ~ /\// ? f : base(f))
             if (index(p, pre) != 1) continue
-            if (suf != "") {
-                if (suf !~ /\.md$/) suf = suf ".md"
-                if (length(f) < length(suf) || substr(f, length(f) - length(suf) + 1) != suf) continue
-            }
-        } else if (f != spec && substr(f, length(f) - length(spec)) != "/" spec) continue
-        out = out f "\n"
+            if (suf != "" && (length(f) < length(suf) || substr(f, length(f) - length(suf) + 1) != suf)) continue
+        } else if (spec ~ /\.md$/) {
+            if (f != spec && substr(f, length(f) - length(spec)) != "/" spec) continue
+        } else if (slug(f) != spec) continue
+        if ((f SUBSEP anc) in def) return 2
+        st = 1
     }
-    return out
+    return st
 }
+function kebab(a) { return a ~ /^[a-z0-9]+(-[a-z0-9]+)*$/ }
 END {
     for (i = 1; i <= n; i++) {
         split(row[i], r, "\t")
-        if (r[1] == "FAIL") print r[2] ": line-number: " r[4] " has no @<sha>"
+        if (r[1] == "DEF") { if (!kebab(r[3])) print r[2] ": anchor: name=\"" r[3] "\" is not kebab-case" }
+        else if (r[1] == "FAIL") print r[2] ": line-number: " r[3] " has no @<sha>"
         else if (r[1] == "PROSE") print r[2] ": prose: \"" r[3] "\" cites a line number; use an anchor or file:N@<sha>"
-        else if (r[1] == "SHA" && (r[3] in bad)) print r[2] ": sha: @" r[3] " is not a commit in this repository"
-        else if (r[1] == "BARE" && !(r[3] in anydef)) print r[2] ": anchor: #" r[3] " is not defined in any markdown file"
-        else if (r[1] == "REF") {
-            c = candidates(r[3])
-            if (c == "") { print r[2] ": anchor: " r[3] "#" r[4] " names no markdown file"; continue }
-            nc = split(c, cs, "\n"); ok = 0
-            for (j = 1; j < nc; j++) if ((cs[j] SUBSEP r[4]) in def) ok = 1
-            if (!ok) print r[2] ": anchor: " r[3] "#" r[4] " has no name=\"" r[4] "\" in the target"
+        else if (r[1] == "SHA") { if (r[3] in bad) print r[2] ": sha: @" r[3] " is not a commit in this repository" }
+        else if (r[1] == "FENCE") { split(r[2], loc, ":"); print r[2] ": fence: the fence opened at line " loc[2] " is never closed" }
+        else if (r[1] == "BARE") {
+            if (!kebab(r[3])) print r[2] ": anchor: #" r[3] " is not kebab-case"
+            else if (!(r[3] in anydef)) print r[2] ": anchor: #" r[3] " is not defined in any markdown file"
+        } else if (r[1] == "REF") {
+            if (!kebab(r[4])) { print r[2] ": anchor: " r[3] "#" r[4] " is not kebab-case"; continue }
+            st = lookup(r[3], r[4])
+            if (st == 0) print r[2] ": anchor: " r[3] "#" r[4] " names no markdown file"
+            else if (st == 1) print r[2] ": anchor: " r[3] "#" r[4] " has no name=\"" r[4] "\" in the target"
         }
     }
 }' "$work/mdfiles" "$work/badshas" "$work/raw" | sort -t: -k1,1 -k2,2n > "$work/out"

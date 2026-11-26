@@ -22,9 +22,13 @@ jobs:
       - run: just check-turso-pin
       - run: just test
 
-  # Blocking. Fails on line-number citations without a sha, anchors with no
-  # target, and shas that are not commits here. See standards.md,
-  # "Cross-document citations". fetch-depth: 0 because cited shas can be old.
+  # Fails on line-number citations without a sha, line numbers written as
+  # prose (`~line N`), anchors with no target, and shas that are not commits
+  # here. See standards.md, "Cross-document citations". A failure turns the PR
+  # red and should be treated as blocking. GitHub does not enforce it, because
+  # this repository's plan cannot mark a check as required.
+  # fetch-depth: 0 because cited shas can be old. The self-test runs first, so
+  # that a checker that matches nothing on this runner's awk fails the job.
   citations:
     runs-on: ubuntu-latest
     steps:
@@ -32,6 +36,7 @@ jobs:
         with:
           fetch-depth: 0
       - uses: extractions/setup-just@v2
+      - run: just check-citations-selftest
       - run: just check-citations
 
   # Non-blocking. Do not make this a required check. See
