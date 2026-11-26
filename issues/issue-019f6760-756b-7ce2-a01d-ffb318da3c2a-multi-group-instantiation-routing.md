@@ -543,7 +543,7 @@ holds. Three fall out:
 - Note: several line citations in this file were wrong on first write
   and were corrected in a follow-up pass. The underlying problem is
   tracked as
-  `issues/issue-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`
+  `issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`
   — line numbers in prose rot the moment anyone edits the file they
   point into, and this grill shifted `vision.md` itself while citing
   it.

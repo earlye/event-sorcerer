@@ -581,7 +581,7 @@ is deferred rather than answered:**
   correction beneath it quotes that sentence verbatim in order to date
   it ("written before `file-backed-bundle-storage`"). Rewriting the
   quoted text would break the quotation, which is the failure
-  `issue-01a0ab3e-...-citations-by-anchor-not-line.md` exists to stop.
+  `resolved-01a0ab3e-...-citations-by-anchor-not-line.md` exists to stop.
   Preserve-and-layer is the house convention precisely for this.
 
 ### 2026-09-14

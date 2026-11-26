@@ -373,7 +373,7 @@ The grill paused before these. Each is live:
   already ("the metrics poll becomes semantically load-bearing").
 - **Citations.** This file uses line numbers throughout, against
   `standards.md#cite-by-anchor-not-line` ("Cross-document citations: anchors, not line
-  numbers") and `issue-01a0ab3e-...-citations-by-anchor-not-line.md`.
+  numbers") and `resolved-01a0ab3e-...-citations-by-anchor-not-line.md`.
   The original `admin.rs:88-92` citation was already off by two. <!-- not-a-citation -->
 
 ## Grill Log
