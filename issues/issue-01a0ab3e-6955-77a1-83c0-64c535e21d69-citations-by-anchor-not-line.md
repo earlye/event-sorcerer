@@ -23,7 +23,7 @@ The convention, in brief:
 
 - Markdown targets get `<a name="kebab-case"></a>` on its own line
   before the block that they name. They are cited as
-  `file.md#kebab-case`. The anchor is named for the **claim**, not the
+  `file.md#kebab-case`. The anchor is named for the **claim**, not the <!-- not-a-citation -->
   location.
 - Code targets take a sha, a symbol, or both, depending on intent.
   `:205-209@5e65538` is evidentiary: it says "this is what I read", it
@@ -33,7 +33,7 @@ The convention, in brief:
 - A sha cannot be cited before it exists, so **the target commits
   first and the reference second**.
 
-The worked example in `standards.md` uses `apply()` at `:205-209`.
+The worked example in `standards.md` uses `apply()` at `:205-209`. <!-- not-a-citation -->
 Those were the lines of `apply()` and its `self.conn.lock().await` at
 `5e65538` (PR #10, 2026-09-12). `standards.md` pins that example to
 `a27352f`, which does not exist in this repository; it probably came
@@ -53,7 +53,7 @@ This inventory was taken on 2026-11-25, on `main` after PR #23 merged
 code blocks and in comments in `*.rs` files. It excludes `target/`,
 `.git`, the examples in `standards.md`, and this issue. It matches both
 `name.(md|rs|toml):N[-M]` and the shortened forms without an extension,
-such as `events-api:162-177` or `issue-019f67cd-...:185-209`.
+such as `events-api:162-177` or `issue-019f67cd-...:185-209`. <!-- not-a-citation -->
 
 There are **247 citations: 119 in open files and 128 in resolved
 files.** None of them carries a sha yet.
@@ -129,10 +129,10 @@ while converting them:
   before the crate was renamed. That is correct for a resolved file
   pinned to its sha, so leave the path alone.
 - Some citations list several ranges, such as
-  `raft_core.rs:880-896,1600-1609`. The check must match the whole
+  `raft_core.rs:880-896,1600-1609`. The check must match the whole <!-- not-a-citation -->
   list.
 
-**The three `state_machine.rs:202` citations were correct when they
+**The three `state_machine.rs:202` citations were correct when they <!-- not-a-citation -->
 were written.** They are:
 
 - `docs/adr/0004-one-shared-event-store-table-per-group.md`, line 9;
@@ -140,7 +140,7 @@ were written.** They are:
 - `issues/resolved/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`,
   line 58.
 
-All three cite `state_machine.rs:202` for `apply` being `&mut self`.
+All three cite `state_machine.rs:202` for `apply` being `&mut self`. <!-- not-a-citation -->
 They were introduced by `0ff0c1f` (PR #9, 2026-09-11), and at that
 commit `apply()` was at line 202. PR #10 (`5e65538`) then shifted
 `apply()` to line 205, which made them stale. Pinning them to
@@ -165,7 +165,7 @@ before a citation can point at it.
 **1. `standards.md` additions (one commit).**
 
 - Add a sentence describing citations into other repositories:
-  `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The turso sha
+  `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The turso sha <!-- not-a-citation -->
   is the `turso_core` revision in `Cargo.lock` as of the commit that
   introduced the citation. For citations in `turso-conformance/`, read
   `turso-conformance/Cargo.lock`; `just check-turso-pin` keeps the two
@@ -204,8 +204,8 @@ exist today:
 - `issue-019f80ae-...-generational-archival.md`: `the-proposal`,
   `grace-period`.
 
-For example, the citations of `vision.md:705-747` and
-`vision.md:707-728` probably belong on
+For example, the citations of `vision.md:705-747` and <!-- not-a-citation -->
+`vision.md:707-728` probably belong on <!-- not-a-citation -->
 `group-bootstrap-metadata-projections`, which is at line 705. Where no
 anchor fits, name a new one for the claim that the citing text makes,
 not for the heading that it happens to sit under.
@@ -222,7 +222,7 @@ and `.rs` comments):
   the commit that introduced it, and cite `main` as of that commit.
   Keep the line numbers as they were at that sha.
 - Turso code becomes `turso@<turso-sha>:path:N-M`, with no symbol.
-- Markdown targets become `file.md#anchor`.
+- Markdown targets become `file.md#anchor`. <!-- not-a-citation -->
 
 Resolved files (`issues/resolved/*`):
 
@@ -249,7 +249,7 @@ not-a-citation marker. It fails on:
 
 - a `name.(md|rs|toml):N` citation without `@<sha>`, including the
   shortened forms without an extension and lists of several ranges;
-- a `file.md#anchor` reference with no matching `name="anchor"`
+- a `file.md#anchor` reference with no matching `name="anchor"` <!-- not-a-citation -->
   definition;
 - a cited sha that does not exist, tested with `git cat-file -e`. It
   skips `turso@<sha>` citations, because those shas live in the fork.
@@ -260,7 +260,7 @@ branch that still has old-style citations will fail CI the next time
 it merges `main`.
 
 An alternative was recorded but not chosen: give citations an explicit
-prefix, such as `citation:file.rs:32@<sha>`, and validate only
+prefix, such as `citation:file.rs:32@<sha>`, and validate only <!-- not-a-citation -->
 prefixed text. See the grill log for the trade-off.
 
 ## Relevant files
@@ -303,7 +303,7 @@ prefixed text. See the grill log for the trade-off.
   changes gets a short note at the bottom saying that its citations were
   converted to the anchor/sha convention afterwards, and linking to this
   issue. Rejected: leaving resolved files frozen, because that leaves the
-  known-wrong `resolved-019f76f4:58` in place. Also rejected: converting
+  known-wrong `resolved-019f76f4:58` in place. Also rejected: converting <!-- not-a-citation -->
   them to symbol citations that follow the current code, because that
   rewrites what the author actually read.
 - Q: In open issues and ADRs, which form should citations into our own
@@ -318,7 +318,7 @@ prefixed text. See the grill log for the trade-off.
   and didn't object to the rule.)
 - Q: How should we cite upstream turso code (~40 citations), given that
   turso isn't in our repo and the pin changed in PR #21? — A:
-  `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The turso sha comes
+  `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The turso sha comes <!-- not-a-citation -->
   from `Cargo.lock` as of the commit that introduced the citation. Put the
   repo name in front so that nobody looks up the sha in our repo. These
   citations are always evidence, so they get no symbol form. Add a
@@ -332,7 +332,7 @@ prefixed text. See the grill log for the trade-off.
   its own blocking job in `.github/workflows/ci.yml`, separate from the
   `test` job. It fails on:
   - a `name.(md|rs|toml):N` citation without `@<sha>`;
-  - a `file.md#anchor` reference with no matching `name="anchor"`
+  - a `file.md#anchor` reference with no matching `name="anchor"` <!-- not-a-citation -->
     definition;
   - a cited sha that doesn't exist (`git cat-file -e`). This needs
     `fetch-depth: 0`. `turso@<sha>` citations are skipped, because those
@@ -351,7 +351,7 @@ prefixed text. See the grill log for the trade-off.
   a list of exempt files, because it lets later real citations in those
   files through. Also rejected for now: block markers. **Alternative to
   remember:** turn it around and give citations an explicit prefix, such
-  as `citation:file.rs:32@<sha>`. The check would then validate only
+  as `citation:file.rs:32@<sha>`. The check would then validate only <!-- not-a-citation -->
   prefixed text, and anything else that looks like `file:N` would be
   plain text. That makes citations unambiguous and removes the need for
   opt-out markers. It also requires every citation to carry the prefix,
