@@ -281,7 +281,7 @@ itself if needed) is follow-on work.
   argument for disjoint per-topic tables assumed concurrent
   topic-vs-topic writers, which the write path does not produce:
   openraft's `RaftCore` is one task and `apply` is `&mut self`
-  (`state_machine.rs:202`), so every published event — however many
+  (`state_machine.rs apply() :202@0ff0c1f`), so every published event — however many
   publishers or **Event apprentices** on however many connections —
   funnels into one serial applier. The eviction chunking/pacing design
   in the entries above is unaffected and still applies, now against
