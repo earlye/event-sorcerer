@@ -215,6 +215,7 @@ Consequences:
   with the ordinary consequence that the effective cap can change with
   leadership, exactly as a rate limit would.
 
+<a name="bodies-copied-at-demux"></a>
 **Bodies are copied into event rows at demux; the bundle is not a
 storage location.** `apply()` splits the multipart message into parts
 and inserts them into the global per-group event store
@@ -222,6 +223,7 @@ and inserts them into the global per-group event store
 `parts[]` => `BEGIN` => `INSERT`xN => `COMMIT`. Nothing retains the raw
 multipart message past that point.
 
+<a name="pointer-design-rejected"></a>
 Considered and rejected: **a `bundles` table holding the raw message,
 with event rows as `(bundle-id, offset)` pointers into it.** Genuinely
 attractive — zero-copy demux, verbatim bytes retained for future
@@ -240,6 +242,7 @@ bundles `group.created` + `topic.created`; an ack bundles follow-ons
 bound for arbitrary topics), so one never-TTL part pins every
 short-TTL part's body in the same blob.
 
+<a name="bundles-table-recouples-compaction"></a>
 Also noted while rejecting it: a separate `bundles` table would
 substantially re-propose the `sorcery_events` pre-routing table that
 `per-group-storage-layout` already rejected, on that issue's own
@@ -331,6 +334,7 @@ advances when unrelated topics commit, and it can't count how many
 events in its own topic it skipped. `events-api`'s
 `?since=`/`?until=`/`?length=` semantics need to say so.
 
+<a name="apply-must-be-total"></a>
 **Validation happens at two gates with different jobs, because
 `apply()` must be total.** Once an entry commits, every replica must
 apply it forever, including replicas that join later and replay it —
@@ -347,6 +351,8 @@ moves on. The poison pill is only an `apply()` that errors or panics.
   naming the bad parts and nothing enters the log. This applies
   regardless of the atomicity knob: **`lenient` never means "tolerate
   a malformed part,"** only "tolerate a dedup conflict."
+
+<a name="gate-2-is-deterministic"></a>
 - **Gate 2 — at apply time, on every replica.** Dedup conflicts, plus
   topic and authz concerns. These can't be settled at Gate 1 because
   another entry can commit between the leader's check and the apply,
@@ -380,6 +386,7 @@ wraps a bare `Vec<u8>`. Since a log entry *is* a bundle, this is the
 one concrete code change the issue implies, and the only part buildable
 against today's tree.
 
+<a name="entry-payload-is-raw-bytes"></a>
 Rejected: **a parsed `AppRequest { parts: Vec<EventPart> }`**, headers
 and body split out on the leader and replicated as a structure.
 Replication correctness would then depend on serde round-tripping
@@ -534,6 +541,8 @@ aggregate those into one diagnostic rather than N.
   Under event-at-a-time validation the context must report what
   actually applied, not what was submitted, or a plugin authorizes a
   later part against a state that never existed.
+
+<a name="plugin-effects-inside-transaction"></a>
 - **A plugin's effects must live entirely inside the transaction.**
   Anything outside SQL survives a rollback and breaks all-or-nothing.
 

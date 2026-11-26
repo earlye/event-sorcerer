@@ -117,6 +117,7 @@ writing the *same* row, which must conflict. Without it a green claim
 is unfalsifiable: it could equally mean the probe never actually
 overlapped and the behaviour was never exercised.
 
+<a name="verified-turso-revision"></a>
 As of 2026-11-25 every current claim (MVCC conflict granularity,
 `ON DELETE CASCADE`, savepoint `ROLLBACK TO`, the bounded eviction
 chunk) passes against turso `ff6103c3`, so the suite is fully green
@@ -124,6 +125,7 @@ and holds no open NQAF asks. It stays in place as the
 regression guard for NQAF re-mirrors, which reconstruct fork changes
 lossily and could silently drop a behaviour the product depends on.
 
+<a name="cite-by-anchor-not-line"></a>
 ## Cross-document citations: anchors, not line numbers
 
 These docs cite each other constantly, and line numbers rot silently —

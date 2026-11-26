@@ -57,9 +57,13 @@ each claim actually holds. The red set is the NQAF backlog, in runnable form.
   is reported as a warning annotation and a line in the job summary that names
   the claim. The blocking `test` job also runs `just check-turso-pin`, which
   compares the two lockfiles' turso revisions without compiling.
+
+<a name="failing-test-is-the-nqaf-ask"></a>
 - A failing conformance test is the strongest form of the NQAF ask that
   `standards.md` prescribes: the patch prompt ships with its own reproducer,
   and the same test becomes the acceptance check when the patch lands.
+
+<a name="every-claim-needs-a-control"></a>
 - Every claim needs a **control** that must fail — for the MVCC claim, two
   transactions writing the same row, which must conflict. Without one, a green
   claim is unfalsifiable: it could equally mean the probe never overlapped and
@@ -74,6 +78,7 @@ each claim actually holds. The red set is the NQAF backlog, in runnable form.
 
 ## Status
 
+<a name="verified-turso-revision"></a>
 Written and green as of 2026-09-03. Both initial claims (MVCC conflict
 granularity, `ON DELETE CASCADE`) passed against turso `4b59a37` (see
 `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`). As of

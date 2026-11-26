@@ -148,6 +148,7 @@ can use a plain, native `FOREIGN KEY ... ON DELETE CASCADE` pointing
 dynamic targets) that no longer exists once everything collapses into
 one table.
 
+<a name="null-delete-after-never-evicts"></a>
 **`delete_after = NULL` means never-evict — no special-casing needed.**
 Standard SQL comparison semantics already do the right thing: any
 comparison against `NULL` evaluates to `NULL`, not `TRUE`, so `WHERE
@@ -482,6 +483,8 @@ nothing in this design is waiting on the storage engine any more.
   `source_id`. Positions now live in their own `es-positions` header and
   their own table, so every `link_edges` value is a local event id and
   the FK claim holds with no exceptions.
+
+<a name="ingestion-time-is-leader-assigned"></a>
 - **`ingestion_time` (~line 141) has an unstated determinism
   requirement.** `delete_after = ingestion_time + ttl` is replicated
   state, so `ingestion_time` must be **leader-assigned pre-commit and

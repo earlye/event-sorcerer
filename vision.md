@@ -671,6 +671,7 @@ escape hatches for what needs something different (`8245`, `c20b`) —
 now with two independent escape-hatch axes instead of one conflated
 choice.
 
+<a name="group-scoped-topics"></a>
 ## Consistency and replication
 
 **Every topic has exactly one authoritative writer: a group.**
@@ -746,6 +747,7 @@ uniqueness check.** The submit is gated on a successful
 already-initialized group, so a restart never re-submits and the
 bootstrap flag can stay in a deployment's config permanently.
 
+<a name="only-two-streams-trivially-exist"></a>
 **Only the group-topic and the global per-group event stream (Data
 storage model) trivially exist — everything else bootstraps via this
 same event bundle, with no other special-cased exception.** Those two
@@ -1060,6 +1062,8 @@ obvious going in.
   file APIs to an app's private storage directory, so the engine can
   only assume standard buffered file I/O plus `fsync`, nothing lower-
   level.
+
+<a name="storage-root-is-caller-supplied"></a>
 - **The storage root is always a caller-supplied path, never
   discovered internally.** Every platform has a different convention
   for "where does an app's data live" (a k8s PVC mount, a docker
@@ -1605,9 +1609,13 @@ many-part bundle on a high-volume topic could otherwise accumulate.
 
 - `es-event-kind` — e.g. `topic.created`, or an application-defined
   kind.
+
+<a name="es-id-is-created-entity-id"></a>
 - `es-id` — the event's own opaque identity (idempotency/dedup key);
   for a `{entity}.created`-kind event, also the created entity's own id
   (see Causal tracing).
+
+<a name="group-topic-closes-bootstrap-loop"></a>
 - `es-topic` — which topic this event publishes into. **Always
   required, never absent.** A group's own id is its own topic (the
   group-topic), which trivially exists the moment the group does —
@@ -2595,6 +2603,7 @@ replication automatically tenant-safe").
   into a literal indexed `DELETE FROM events WHERE type = ? AND
   published_at < ?` instead of hand-built sweep logic.
 
+  <a name="one-file-per-group-matches-8245"></a>
   Two things kept this from being a clean "yes" when first raised here,
   both accepted as known, deferred risk rather than blockers on the
   decision actually made: (1) **"very performant" needs an actual number

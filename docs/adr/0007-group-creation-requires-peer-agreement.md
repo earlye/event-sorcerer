@@ -38,6 +38,8 @@ currently throws away.
   Requiring all declared peers is also today's behaviour, not a new
   restriction, and it already protects a partitioned node from
   creating a fork of a group it cannot see.
+
+<a name="no-in-place-recovery"></a>
 - **Let the wiped node start and catch up by replication** —
   rejected. It works mechanically, and it is what an operator expects
   from a stateless service, but it reintroduces the RAFT lost-disk

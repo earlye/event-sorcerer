@@ -53,6 +53,7 @@ an in-memory backend for a LAN-party game server, a paranoid durable
 one for a banking deployment, a read-only directory baked into the
 executable.
 
+<a name="pluggable-by-composition"></a>
 **Pluggable by composition, not by configuration.** The field holds a
 live trait object, not a serialized description of one. The SDK
 therefore never knows the set of backends; a third party supplies one
@@ -97,6 +98,7 @@ The trait is small: `IO` requires only `open_file` and `remove_file`,
 (`core/io/memory.rs`) ships in-tree as a working reference, and
 `OpenFlags::ReadOnly` already exists for the embedded-directory case.
 
+<a name="take-turso-io-itself"></a>
 **The trait we take is `turso_core::IO` itself**, not one of our own
 wrapping it. Decoupling from turso is explicitly not a goal of this
 issue: the SDK is already turso-coupled far more deeply than a config
@@ -160,6 +162,7 @@ event ids — `es-id` is supplied by the caller. But an input is not an
 unchecked input: the multi-group bundle check (`es-event-kind:
 group.created` implies `es-id == group id`) is the same shape.
 
+<a name="sdk-validates-instance-id-on-open"></a>
 The SDK enforces, on open:
 
 | group storage | host supplies | result |
@@ -440,6 +443,7 @@ The grill paused before these. Each is live:
   upstream-experimental and is why the turso-conformance crate exists
   (ADR 0003). That is `issue-019f67cd`'s problem.
 
+  <a name="independent-fates"></a>
   The split has one genuine virtue nobody wrote down: independent
   fates — a corrupt `state_machine.db` can be discarded and rebuilt by
   replaying the log. The freshness rule below preserves it.

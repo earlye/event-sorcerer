@@ -12,6 +12,7 @@ over any number of connections, multiply concurrency *upstream* of storage and
 then funnel into that one serial applier. Topic-vs-topic write contention never
 materialises, so disjoint tables buy nothing against it.
 
+<a name="vision-one-file-per-group"></a>
 `vision.md` had already stated this, in the storage-engine discussion that chose
 turso: SQLite being single-writer-per-file is "not obviously a problem since RAFT
 already serializes writes through one leader per group (one file per group
@@ -41,6 +42,7 @@ index (`topic_id`, `log_index`) on that table.
 
 ## Consequences
 
+<a name="eviction-is-a-background-writer"></a>
 - The design no longer depends on turso's MVCC conflict detection being
   row-granular. The shared event-store table has exactly one latency-sensitive
   writer (`apply()`); its other writers — chunked TTL eviction and
@@ -48,6 +50,8 @@ index (`topic_id`, `log_index`) on that table.
   take the same connection lock `apply()` uses. `per-group-storage-layout`'s
   nicety duration already exists to keep such a run from starving publish
   traffic. **The layout is correct even under table-level granularity.**
+
+<a name="row-granularity-is-a-performance-property"></a>
 - Row granularity remains worth having, but as a performance property rather
   than a design prerequisite: it is what lets eviction proceed without pausing
   appends. It is pinned in `turso-conformance` (ADR 0003), no longer a blocker

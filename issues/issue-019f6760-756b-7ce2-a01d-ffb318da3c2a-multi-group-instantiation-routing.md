@@ -50,6 +50,7 @@ as the first consumer.
 Implementation shape settled across the 2026-07-15, 2026-07-22 and
 2026-09-18/21 grills.
 
+<a name="do-retire-instance-flag-first"></a>
 **Sequencing.** Do
 `issues/issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
 first. It replaces operator-declared peer ids with generated,

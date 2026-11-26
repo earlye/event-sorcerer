@@ -168,6 +168,7 @@ instance.
 
 ## The mechanism
 
+<a name="ttl-chunk-event-kinds"></a>
 **Two event kinds, one per target table**, since the event store and
 the projection store have deliberately independent TTLs
 (`vision.md#two-ttls`) and so may want independent chunk sizing and
