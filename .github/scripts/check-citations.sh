@@ -103,8 +103,10 @@ BEGIN {
     name = name ")"
     nums = ":[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*"
     re = name "`?" nums
-    # No digits before the space, so that "3 :1" is not read as a citation.
-    spaced = "[]A-Za-z_)]`? " nums
+    # A cited name, or a symbol that does not end in a digit, then a space and
+    # `:N`. A bare digit before the space is not enough, so that "3 :1" is not
+    # read as a citation, but `ADR 0001 :3` is.
+    spaced = "(" name "`?|[]A-Za-z_)]`?) " nums
     slug_re = "^(" slugs ")$"
 }
 FNR == 1 {

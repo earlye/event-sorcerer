@@ -77,6 +77,10 @@ bad $md 'See state_machine.rs apply() :205-209 here.' "$(nosha ':205-209')"
 bad $md 'See `state_machine.rs apply() :205-209`.' "$(nosha ':205-209')"
 bad $md 'See `apply()` :205.' "$(nosha ':205')"
 bad $md 'See value[0] :3.' "$(nosha ':3')"
+# A short name that ends in a digit, a space and `:N`.
+bad $md 'See ADR 0001 :3.' "$(nosha ':3')"
+bad $md 'See ADR-0001 :4.' "$(nosha ':4')"
+bad $md 'See docs/adr/0001 :5.' "$(nosha ':5')"
 # line-number: any backticked `:N`, including a port.
 bad $md 'Lines `:12-14` of it.' "$(nosha ':12-14')"
 bad $md 'It listens on `:8080`.' "$(nosha ':8080')"
