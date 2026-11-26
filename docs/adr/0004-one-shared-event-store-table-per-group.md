@@ -6,8 +6,8 @@ non-contending concurrent writers when those writers touch disjoint *tables*, so
 per-topic tables would let different topics be written in parallel. That reason
 does not survive contact with the write path. A group's RAFT log is a total
 order with one authoritative writer; openraft's `RaftCore` is a single task, and
-`apply` is `&mut self` (`state_machine.rs:202`) iterating entries in commit order
-(`apply_entries`, line 320). Publishers, and **Event apprentices** forwarding
+`apply` is `&mut self` (`state_machine.rs apply() :202@0ff0c1f`) iterating entries in commit order
+(`state_machine.rs apply_entries() :320@0ff0c1f`). Publishers, and **Event apprentices** forwarding
 over any number of connections, multiply concurrency *upstream* of storage and
 then funnel into that one serial applier. Topic-vs-topic write contention never
 materialises, so disjoint tables buy nothing against it.
@@ -16,7 +16,7 @@ materialises, so disjoint tables buy nothing against it.
 `vision.md` had already stated this, in the storage-engine discussion that chose
 turso: SQLite being single-writer-per-file is "not obviously a problem since RAFT
 already serializes writes through one leader per group (one file per group
-matches `8245` cleanly)" (~line 2524). The per-topic split's concurrency
+matches `8245` cleanly)" (`vision.md#one-file-per-group-matches-8245`). The per-topic split's concurrency
 rationale contradicted the vision document's own model of the write path; this
 ADR restores the agreement rather than establishing something new.
 
