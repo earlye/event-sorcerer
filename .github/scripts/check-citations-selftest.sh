@@ -9,7 +9,9 @@
 # must print for it. The test then checks that:
 #   - the checker exits 1 and prints exactly the expected messages;
 #   - after the bad fixtures are removed, it exits 0 on the rest;
-#   - it exits 2 when awk cannot run it.
+#   - it exits 2 when awk lacks ERE interval support (any other non-zero
+#     status means the checker itself failed);
+#   - in a repository with no issues/ or docs/adr/, it still reports problems.
 #
 # Not covered: a short sha that matches more than one commit. Making two
 # commits share a 7-character prefix takes tens of thousands of commits.
@@ -89,6 +91,7 @@ ok $md 'See x.rs:9 here. <!-- not-a-citation -->'
 ok $md 'Fetch http://localhost:8080/path#frag-ment and https://x.example/a.rs:12.'
 ok $md 'At 10:30, std::io::Error hit 50% of 3:1 cases, issue #12 in C# and &#8230;.'
 ok $md 'Run `cargo test` in the `x.rs` file.'
+ok $md 'Ratio was 3 :1 overall.'
 
 # prose
 bad $md 'See ~line 12.' "$(prose '~line 12')"
@@ -122,6 +125,14 @@ ok $md 'See issue-01234567-89ab-7cde-8f01-23456789abcd-target-doc.md#real-anchor
 ok $md 'See issues/issue-01234567-...-target-doc.md#real-anchor and target-doc#real-anchor.'
 ok $md 'See RI#ri-anchor, 0001-some-decision.md#adr-anchor and `#std-anchor`.'
 ok $md 'See #word and `#real-anchor`.'
+# Only `<a name=...>` defines an anchor, so a prose name="..." neither defines
+# one nor has to be kebab-case.
+ok $md 'The form sets name="ghost" and name="Some_Value".'
+bad $md 'See `#ghost`.' 'anchor: #ghost is not defined in any markdown file'
+# A marked definition skips the kebab-case check.
+ok $md 'Example: `<a name="Foo_Bar">` <!-- not-a-citation -->'
+# A bare reference must start with a letter.
+ok $md 'Steps #3-5 of the plan.'
 
 # Code fences. A fence with an info string does not close an open fence, so
 # the line after the real close is prose again.
@@ -208,7 +219,21 @@ if [[ $status -ne 2 ]]; then
     failed=1
 fi
 
+# 4. A repository with no issues/ or docs/adr/ files still gets scanned.
+bare="$tmp/bare"
+mkdir -p "$bare/.github/scripts"
+cp "$checker" "$bare/.github/scripts/check-citations.sh"
+printf '%s\n' 'See x.rs:1.' > "$bare/only.md"
+git -C "$bare" init -q
+status=0
+(cd "$bare" && .github/scripts/check-citations.sh) > "$tmp/actual" 2> "$tmp/stderr" || status=$?
+if [[ $status -ne 1 ]] || [[ "$(cat "$tmp/actual")" != "only.md:1: $(nosha 'x.rs:1')" ]]; then
+    echo "check-citations-selftest: expected one problem and exit 1 in a repository with no issues/ or docs/adr/, got $status:" >&2
+    cat "$tmp/actual" "$tmp/stderr" >&2
+    failed=1
+fi
+
 if [[ $failed -ne 0 ]]; then
     exit 1
 fi
-echo "check-citations-selftest: $cases failure cases and 2 exit-status checks passed."
+echo "check-citations-selftest: $cases failure cases and 3 exit-status checks passed."

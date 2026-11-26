@@ -23,8 +23,9 @@ jobs:
       - run: just test
 
   # Fails on line-number citations without a sha, line numbers written as
-  # prose (`~line N`), anchors with no target, and shas that are not commits
-  # here. See standards.md, "Cross-document citations". A failure turns the PR
+  # prose (`~line N`), anchors with no target, anchors that are not
+  # kebab-case, shas that are not commits here, and code fences that are never
+  # closed. See standards.md, "Cross-document citations". A failure turns the PR
   # red and should be treated as blocking. GitHub does not enforce it, because
   # this repository's plan cannot mark a check as required.
   # fetch-depth: 0 because cited shas can be old. The self-test runs first, so

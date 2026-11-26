@@ -26,14 +26,17 @@
 #                prefixed by `<word>@<ref>:` (turso@<sha>:, openraft@0.9.24:) is
 #                into another repository and passes.
 #   anchor       `file.md#anchor` whose target has no `name="anchor"`
-#                definition. The file part may be shortened with `...`, or be
-#                an issue or ADR description (`events-api#anchor`) or `RI`. A
-#                bare `#anchor` passes when any markdown file in the repository
-#                defines it. A bare reference is only checked when it is
-#                kebab-case or backticked, so a GitHub heading link such as
-#                `[toc](#some-heading)` fails when no file defines that name.
-#                Anchor references and `name="..."` definitions must be
-#                kebab-case.
+#                definition. Only `<a name="...">` defines an anchor; a
+#                `name="..."` elsewhere in prose does not. The file part may be
+#                shortened with `...`, or be an issue or ADR description
+#                (`events-api#anchor`) or `RI`. A bare `#anchor` passes when any
+#                markdown file in the repository defines it. A bare reference
+#                is only checked when it starts with a letter and is kebab-case
+#                or backticked, so a GitHub heading link such as
+#                `[toc](#some-heading)` fails when no file defines that name,
+#                and `#3-5` is not checked. Anchor references and
+#                `<a name="...">` definitions must be kebab-case, unless the
+#                definition's line carries the not-a-citation marker.
 #   prose        a line number written as prose: `~line N`, `~lines N-M`, a
 #                `~line` at the end of a line with the number on the next
 #                line, or a file name followed by `~N` (`vision.md` ~1385).
@@ -43,7 +46,8 @@
 #   fence        a markdown code fence that is never closed. A fence closes
 #                only on a line that holds nothing but the fence characters.
 #
-# Exits 0 when clean, 1 when it finds problems, and 2 when awk cannot run it.
+# Exits 0 when clean, 1 when it finds problems, and 2 when awk lacks ERE
+# interval support. Any other non-zero status means the script itself failed.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -66,11 +70,13 @@ files() {
         sort -z
 }
 
-# Description slugs from issue and ADR filenames, e.g. `events-api`.
-slugs="$(files | tr '\0' '\n' | grep -E '^(issues/|docs/adr/)' | sed -E \
+# Description slugs from issue and ADR filenames, e.g. `events-api`. The
+# `|| true` keeps pipefail from ending the script when a repository has no
+# such files; the awk code below handles an empty `slugs`.
+slugs="$(files | tr '\0' '\n' | { grep -E '^(issues/|docs/adr/)' || true; } | sed -E \
     -e 's#.*/##' -e 's#\.md$##' \
     -e 's#^(issue|resolved)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-##' \
-    -e 's#^[0-9]{4}-##' | grep -- - | sort -u | paste -sd'|' -)"
+    -e 's#^[0-9]{4}-##' | { grep -- - || true; } | sort -u | paste -sd'|' -)"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -97,7 +103,8 @@ BEGIN {
     name = name ")"
     nums = ":[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*"
     re = name "`?" nums
-    spaced = "[]A-Za-z0-9_)]`? " nums
+    # No digits before the space, so that "3 :1" is not read as a citation.
+    spaced = "[]A-Za-z_)]`? " nums
     slug_re = "^(" slugs ")$"
 }
 FNR == 1 {
@@ -120,14 +127,16 @@ FNR == 1 {
             if (substr(m, 1, 1) == substr(fence, 1, 1) && length(m) >= length(fence) && rest ~ /^[ \t]*$/) { fence = ""; next }
         }
         if (fence != "") next
-        # Anchor definitions, collected from every markdown file.
+        # Anchor definitions, collected from every markdown file. A marked line
+        # still defines its anchors, but they skip the kebab-case check.
+        marked = (line ~ /<!-- not-a-citation -->[ \t]*$/)
         s = line
-        while (match(s, /name="[^"]+"/)) {
-            emit("DEF", substr(s, RSTART + 6, RLENGTH - 7), "")
+        while (match(s, /<a name="[^"]+"/)) {
+            emit("DEF", substr(s, RSTART + 9, RLENGTH - 10), marked ? "marked" : "")
             s = substr(s, RSTART + RLENGTH)
         }
         if (skip_refs) next
-        if (line ~ /<!-- not-a-citation -->[ \t]*$/) next
+        if (marked) next
         text = line
     } else {
         if (line ~ /\/\/ not-a-citation[ \t]*$/) next
@@ -200,7 +209,9 @@ FNR == 1 {
         anc = tok; sub(/^[^#]*#/, "", anc)
         if (spec == "") {
             # Bare `#word` is only an anchor reference when it is kebab-case or
-            # quoted, so that prose like "#1" or "#tag" is not checked.
+            # quoted, so that prose like "#1" or "#tag" is not checked. It must
+            # start with a letter, so that a range like "#3-5" is not checked.
+            if (anc !~ /^[A-Za-z]/) continue
             if (anc !~ /-/ && prev != "`") continue
             emit("BARE", anc, "")
         } else if (spec ~ /\.md$/ || spec ~ /(\.\.\.|…)/ || spec == "RI" || spec ~ slug_re) {
@@ -272,7 +283,7 @@ function kebab(a) { return a ~ /^[a-z0-9]+(-[a-z0-9]+)*$/ }
 END {
     for (i = 1; i <= n; i++) {
         split(row[i], r, "\t")
-        if (r[1] == "DEF") { if (!kebab(r[3])) print r[2] ": anchor: name=\"" r[3] "\" is not kebab-case" }
+        if (r[1] == "DEF") { if (r[4] != "marked" && !kebab(r[3])) print r[2] ": anchor: name=\"" r[3] "\" is not kebab-case" }
         else if (r[1] == "FAIL") print r[2] ": line-number: " r[3] " has no @<sha>"
         else if (r[1] == "PROSE") print r[2] ": prose: \"" r[3] "\" cites a line number; use an anchor or file:N@<sha>"
         else if (r[1] == "SHA") { if (r[3] in bad) print r[2] ": sha: @" r[3] " is not a commit in this repository" }

@@ -37,7 +37,7 @@ The worked example in `standards.md` uses `apply()` at `:205-209`. <!-- not-a-ci
 Those were the lines of `apply()` and its `self.conn.lock().await` at
 `5e65538` (PR #10, 2026-09-12). `standards.md` pinned that example to
 `a27352f`, which does not exist in this repository; it probably came
-from a branch that was squashed. Step 1 changes it to `5e65538`.
+from a branch that was squashed. Step 1 changed it to `5e65538`.
 
 PR #23 (single-turso-db-per-group) rewrote `state_machine.rs`. On
 current `main`, `apply()` is at lines 222-231. It no longer calls
@@ -255,7 +255,7 @@ not-a-citation marker. It fails on:
 
 GitHub can't make the new job a required check on this repository.
 It is a private repository on the free plan, and the branch protection
-and rulesets APIs return 403. A red `citations` job turns the PR red
+and rulesets APIs return 403. A failing `citations` job turns the PR red
 and should be treated as blocking, but it does not stop a merge. Once
 the check is on `main`, any open branch that still has old-style
 citations will fail CI the next time it merges `main`.

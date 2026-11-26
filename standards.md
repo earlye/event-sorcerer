@@ -224,7 +224,8 @@ It fails on:
   bare `#anchor` fails when no markdown file defines it, if it is
   kebab-case or backticked. That includes GitHub heading links such as
   `[toc](#some-heading)`. Anchors and their definitions must be
-  kebab-case.
+  kebab-case. Use a bare `#anchor` only for an anchor in the same
+  file. For another file, name it (`vision.md#two-ttls`).
 - a sha that is not a commit in this repository.
 - a code fence that is never closed.
 
