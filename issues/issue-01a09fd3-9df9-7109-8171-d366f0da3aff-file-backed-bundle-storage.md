@@ -9,13 +9,13 @@ in full before anything is built against either.
 **A member stores a bundle's bytes more than once.** The RAFT log
 holds the whole encoded bundle as the entry payload —
 `CREATE TABLE IF NOT EXISTS log (log_index INTEGER PRIMARY KEY,
-entry_json BLOB NOT NULL)` (`event-sorcerer-sdk/src/storage/log.rs:36`),
+entry_json BLOB NOT NULL)` (`event-sorcerer-sdk/src/storage/log.rs INIT_SQL :36@044156e`),
 carrying `AppRequest { message: Vec<u8> }`. The settled demux design
 then copies each part's body again into event rows:
 "`apply()` splits the multipart message into parts and inserts them
 into the global per-group event store ... Nothing retains the raw
 multipart message past that point"
-(`resolved-019f8c19-...-event-bundle-mechanism.md:171-176`). That is two
+(`resolved-019f8c19-...-event-bundle-mechanism.md#bodies-copied-at-demux`). That is two
 copies with different lifetimes — the log's bounded by compaction, the
 store's by per-event `delete_after`.
 
@@ -28,12 +28,12 @@ store's by per-event `delete_after`.
 A third exists in code with no design behind it:
 `CREATE TABLE IF NOT EXISTS applied (log_index INTEGER PRIMARY KEY,
 payload BLOB NOT NULL)`
-(`event-sorcerer-sdk/src/storage/state_machine.rs:35`), which records
+(`event-sorcerer-sdk/src/storage/state_machine.rs INIT_SQL :35@044156e`), which records
 each entry whole as a placeholder until Gate 2 demuxes for real. It
 appears in no design document and does not survive increment two.
 
 > **Updated 2026-09-25 (single-turso-db-per-group grill):** it is gone
-> — removed by `87c4bbc` (increment two). `state_machine.rs:35` now
+> — removed by `87c4bbc` (increment two). `state_machine.rs:35@33580a5` now
 > falls inside the imports; the state machine's tables are `sm_meta`
 > (to become `es_raft_state_machine_meta`) and `events` (to become
 > `es_events`).
@@ -51,7 +51,7 @@ The two remaining copies are the ones this issue is about.
 > link count (`st_nlink` as refcount), enumeration for snapshots, and
 > fsync — kept in the same per-group struct because db and bundle files
 > must agree after a crash and snapshot together. It is not a turso-`IO`
-> adapter over one `fs`: RI:96-112 rejected wrapping `turso_core::IO`
+> adapter over one `fs`: `issue-01a0c184-...-retire-instance-flag.md#take-turso-io-itself` rejected wrapping `turso_core::IO`
 > (completion-based `File` makes the adapter costly). Its backend set
 > is narrower than `io`'s (object stores lack atomic rename and
 > hardlinks), and this proposal's one-filesystem constraint (hardlinks
@@ -84,10 +84,10 @@ applied, and applies it differently.
 Constraining TTL deletion to parts whose entry is already below the
 compaction point restores safety and destroys the point: it re-couples
 TTL to compaction, the coupling
-`issue-019f67cd-...-per-group-storage-layout.md:55-65` exists to break
+`issue-019f67cd-...-per-group-storage-layout.md#per-topic-copies-purge-independently` exists to break
 ("each topic's own copy is purged independently by that topic's own
 TTL. No shared cadence, no conflict") and which
-`resolved-019f8c19-...:196-202` names as the reason a bundles-table
+`resolved-019f8c19-...#bundles-table-recouples-compaction` names as the reason a bundles-table
 pointer design would fail.
 
 **Hardlinks resolve it exactly.** Two directory entries, one inode.
@@ -112,7 +112,7 @@ index.** One inode regardless of part count. Byte-exactness is literal
 rather than reconstructed: the file *is* what the client sent, so a
 lagging follower's re-send is a `sendfile` and signature verification
 over the whole document remains possible indefinitely — which is the
-property `resolved-019f8c19-...:329-345` cites when choosing raw bytes
+property `resolved-019f8c19-...#entry-payload-is-raw-bytes` cites when choosing raw bytes
 for the entry payload in the first place. Per-part space is not
 reclaimable by deletion, only by crypto-shredding, so a part's bytes
 persist until the whole bundle dies.
@@ -140,7 +140,7 @@ this design.
 
 ## What this changes about the rejected pointer design
 
-`resolved-019f8c19-...:178-196` rejected event rows as
+`resolved-019f8c19-...#pointer-design-rejected` rejected event rows as
 `(bundle-id, offset)` pointers into a retained raw message. The
 objection was retention, not structure: "an event row would then be an
 *index entry*, so evicting it deletes a pointer and leaves the body
@@ -200,7 +200,7 @@ with it.
   wants a benchmark rather than a guess; it is the one number here
   that cannot be reasoned to.
 - **A file write is outside SQL**, which
-  `resolved-019f8c19-...:490-491` forbids for anything participating in
+  `resolved-019f8c19-...#plugin-effects-inside-transaction` forbids for anything participating in
   a bundle's atomicity: "A plugin's effects must live entirely inside
   the transaction. Anything outside SQL survives a rollback and breaks
   all-or-nothing." The write must therefore precede the transaction
@@ -236,17 +236,17 @@ with it.
 ## Relevant files
 
 - `event-sorcerer-sdk/src/storage/log.rs` — the log's current
-  entry storage (`:36`).
+  entry storage (`INIT_SQL :36@044156e`).
 - `event-sorcerer-sdk/src/storage/state_machine.rs` — the placeholder
-  `applied` table (`:35`) that increment two removes.
+  `applied` table (`INIT_SQL :35@044156e`) that increment two removes.
   **Updated 2026-09-25:** removed (`87c4bbc`).
 - `issues/resolved/resolved-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
-  — bodies-in-rows (`:171-176`), the rejected pointer design and its
-  retention objection (`:178-202`), raw bytes as the entry payload
-  (`:329-345`), and the effects-inside-the-transaction rule
-  (`:490-491`).
+  — bodies-in-rows (`#bodies-copied-at-demux`), the rejected pointer design and its
+  retention objection (`#pointer-design-rejected`, `#bundles-table-recouples-compaction`), raw bytes as the entry payload
+  (`#entry-payload-is-raw-bytes`), and the effects-inside-the-transaction rule
+  (`#plugin-effects-inside-transaction`).
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
-  — independent purge cadences (`:55-65`), the rejected
+  — independent purge cadences (`#per-topic-copies-purge-independently`), the rejected
   `sorcery_events` pre-routing table, and the eviction loop this
   interacts with.
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
