@@ -51,6 +51,7 @@ comparable system, and is expected to matter for other applications
 too — any `client-sdk` consumer should be able to query it, not just
 the admin UI.
 
+<a name="link-edges-fk-cascade"></a>
 **Concrete design: a dedicated `link_edges` table** — `(link_key,
 target_id, source_id)`, one row per entry in an event's `es-links`
 map. An event with id `C` and `es-links: {"physical": "A"}` produces
@@ -161,6 +162,7 @@ removed later by an explicit admin purge, and `link_edges`'
 FK+CASCADE still fires correctly regardless of *why* a row was
 deleted.
 
+<a name="delete-after-from-ingestion-time"></a>
 **Retroactive TTL changes are still possible — per-event TTL isn't a
 one-way door, it just makes them explicit instead of implicit.**
 *(Moved to
