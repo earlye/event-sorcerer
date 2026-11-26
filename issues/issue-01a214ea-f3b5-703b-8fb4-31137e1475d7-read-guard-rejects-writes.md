@@ -54,15 +54,15 @@ bump is needed. The details are in `earlye/nqaf`
 (ticket `701af272e82c`, resolved with no fork change in `fa7e240`):
 
 - `turso_core::Connection::set_query_only(bool)` is public
-  (`core/connection.rs:3925`). `PRAGMA query_only = 1` and `= 0` are
+  (`turso@ff6103c:core/connection.rs:3925`). `PRAGMA query_only = 1` and `= 0` are
   equivalent.
 - While it's on, INSERT, UPDATE, DELETE, DDL, VACUUM, REINDEX and
   writing pragmas fail when the statement is compiled, with "Cannot
   execute write statement in query_only mode"
-  (`core/translate/mod.rs:164-196`). Cached statements are prepared
+  (`turso@ff6103c:core/translate/mod.rs:164-196`). Cached statements are prepared
   again, so they're refused too.
 - It does no IO, so it works with `MemoryIO`.
-- Upstream tests cover it (`bindings/rust/tests/integration_tests.rs:1082`).
+- Upstream tests cover it (`turso@ff6103c:bindings/rust/tests/integration_tests.rs:1082`).
 - Limits: any code holding the connection can turn it off again, so it
   guards against mistakes, not hostile callers. No VDBE-level check
   backs it up.

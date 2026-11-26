@@ -11,8 +11,8 @@ metrics/health topics to admin-scoped identities the same way any
 other topic gets restricted." The `implement-admin-ui` issue's own
 "admin-scoped" framing relies on this existing.
 
-vision.md's full Authentication and authorization section (~line
-1278-1506) is a large, mostly-resolved design (identity classes,
+vision.md's full Authentication and authorization section
+(`vision.md#authn-authz-design`) is a large, mostly-resolved design (identity classes,
 authenticate-outside/authorize-inside split, field-level read masks,
 redaction pipeline ordering) but none of it is implemented in the
 codebase yet — there's no identity/token verification, no per-topic
@@ -119,8 +119,8 @@ of the original chain of blockers spun out from grilling
   it first looked.** An earlier form of that design gated provenance
   entries behind a `replicate` scope; that collapsed, because an
   **Event apprentice** pushing its own copy upstream and a replicator
-  forwarding a third party's are the same operation (`vision.md` ~line
-  843: "both are just the clinic acting as an ordinary outbound client
+  forwarding a third party's are the same operation (`vision.md#upstream-never-dials`:
+  "both are just the clinic acting as an ordinary outbound client
   of the upstream"). There is no publisher class to gate on, so
   provenance falls under ordinary per-topic publish authz.
 - What survives for this issue: whether a topic can be **configured to

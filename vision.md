@@ -231,6 +231,7 @@ a downstream — so those entries are purely informational labels.
 
 ### Projections
 
+<a name="external-projector-model"></a>
 External projector processes subscribe to the event stream (HTTP/WS)
 and `PUT` derived entity state back into the service. The service
 itself does not run projection logic — it hosts the log, the
@@ -435,12 +436,16 @@ check.
   entirely event-sorcerer's own, layered above whichever storage
   engine is chosen, and still needs designing regardless of this
   finding.
+
+<a name="durability-tier-per-projection-question"></a>
 - Can durability tier differ between a topic and its own projections?
   E.g. a high-volume, low-durability "player movement" stream feeding
   a low-volume, high-durability "player currency" projection derived
   from it. Nothing here rules this out — TTL already works this way,
   independently per event type vs. per projection type — but it
   hasn't been stated as intentional until now.
+
+<a name="per-subscription-ack-durability"></a>
 - Per-**subscription** ack-durability is a distinct axis from the two
   above, confirmed while grilling `events-api`: the same topic can
   have consumers with wildly different tolerance for redelivery — a
@@ -622,6 +627,8 @@ it:**
   runaway or malicious module) is a defense-in-depth layer beyond
   authz alone — even an *authorized* but buggy or malicious module
   can't corrupt the host process.
+
+<a name="wasmtime-jit-forbidden-on-ios"></a>
 - **Cross-platform portability for the WASM case specifically — with
   one sharp exception to watch.** A single compiled WASM module runs
   identically across targets without per-platform native builds. But
@@ -671,6 +678,7 @@ escape hatches for what needs something different (`8245`, `c20b`) —
 now with two independent escape-hatch axes instead of one conflated
 choice.
 
+<a name="group-scoped-topics"></a>
 ## Consistency and replication
 
 **Every topic has exactly one authoritative writer: a group.**
@@ -746,6 +754,7 @@ uniqueness check.** The submit is gated on a successful
 already-initialized group, so a restart never re-submits and the
 bootstrap flag can stay in a deployment's config permanently.
 
+<a name="only-two-streams-trivially-exist"></a>
 **Only the group-topic and the global per-group event stream (Data
 storage model) trivially exist — everything else bootstraps via this
 same event bundle, with no other special-cased exception.** Those two
@@ -857,6 +866,7 @@ configuration — which topics get mirrored where, and which physical
 locations a group's members happen to run in — not a different build
 or a different core protocol.
 
+<a name="no-global-order-across-peers"></a>
 **What this trades away — and why that isn't actually optional.**
 There is no system-guaranteed global total order across peers, and
 this isn't a simplification chosen over a harder-but-possible
@@ -944,6 +954,7 @@ response setting) runs its own local instance, pushing its own events
 upstream and pulling upstream history down whenever it happens to have
 a connection, then going fully offline for hours or days between.
 
+<a name="upstream-never-dials"></a>
 Nothing above requires new architecture for this — it's the same
 federation model from Consistency and replication, just at device
 scale instead of datacenter scale. A clinic's laptop is an instance
@@ -958,8 +969,10 @@ upstream's topics via `remote=`, and a push-style replicator that
 subscribes to its *own* local topic and publishes those events into a
 foreign-mirror topic hosted at the upstream. Both are just the clinic
 acting as an ordinary outbound client of the upstream; the upstream
-never needs to dial anyone (see `e961`). A long disconnection is an
-extreme case of the
+never needs to dial anyone (see `e961`).
+
+<a name="clinic-ttls-must-span-disconnection"></a>
+A long disconnection is an extreme case of the
 replication-lag-vs-TTL condition already named as an open question,
 which means upstream topics a clinic depends on need TTLs wide enough
 to survive realistic field connectivity gaps — days, not minutes — a
@@ -1026,6 +1039,7 @@ intermittent-connectivity deployments — directly on phones and
 tablets. That last category isn't just "another OS to build for." It
 changes the storage question more than it first looks like it would.
 
+<a name="mobile-process-lifecycle"></a>
 **The mobile wrinkle is bigger than storage: it's process lifecycle.**
 A phone or tablet can't run event-sorcerer as an independent,
 always-alive OS daemon the way a laptop or server can. iOS in
@@ -1037,6 +1051,7 @@ execution limits). Practically, this means event-sorcerer has to ship
 as an embeddable library a host app links against, not a standalone
 binary, on these platforms.
 
+<a name="raft-of-one-is-a-local-log"></a>
 That sounds like it threatens the whole "raft-of-one" edge-device
 model from earlier — but it doesn't, and here's why: a single-voter
 RAFT group has no one to heartbeat or hold leader elections with. It
@@ -1060,6 +1075,8 @@ obvious going in.
   file APIs to an app's private storage directory, so the engine can
   only assume standard buffered file I/O plus `fsync`, nothing lower-
   level.
+
+<a name="storage-root-is-caller-supplied"></a>
 - **The storage root is always a caller-supplied path, never
   discovered internally.** Every platform has a different convention
   for "where does an app's data live" (a k8s PVC mount, a docker
@@ -1149,6 +1166,7 @@ build from scratch if avoidable.
 
 ## Library layering: event-sorcerer-sdk, api, client-sdk
 
+<a name="library-layering-three-crates"></a>
 "Library, not server" implies a specific crate boundary, not just a
 deployment nuance:
 
@@ -1178,6 +1196,7 @@ deployment nuance:
    anyone consuming a *remote* instance rather than embedding a local
    one.
 
+<a name="replicator-is-a-client-sdk-consumer"></a>
 **This reuses itself: the replicator is just a `client-sdk`
 consumer.** The `remote=` push/pull replication behavior (Consistency
 and replication) — subscribe here, publish there under a foreign
@@ -1396,12 +1415,14 @@ needs its own answer.
 
 ## API surface
 
+<a name="api-surface-routes"></a>
 Every route is versioned (`v1`) and scoped by `{group}`, since one
 instance can host multiple groups (`8245`) and every route touching a
 topic or projection needs to know which group's namespace it's
 addressing — extended consistently here from the group-scoping the
 projection routes below were specified with.
 
+<a name="publish-assigns-raft-sequence"></a>
 - **`POST /events/v1/{group}`** — publish one event, or an atomic
   bundle of several (see Atomic multi-event bundles, below), into a
   topic hosted by `{group}`. Caller supplies event kind, topic (always
@@ -1601,13 +1622,18 @@ ordinary project-specific namespacing, chosen short over
 `event-sorcerer-` given how much repeated per-header overhead a
 many-part bundle on a high-volume topic could otherwise accumulate.
 
+<a name="publish-header-set"></a>
 **Concrete header set, as settled by grilling `events-api`:**
 
 - `es-event-kind` — e.g. `topic.created`, or an application-defined
   kind.
+
+<a name="es-id-is-created-entity-id"></a>
 - `es-id` — the event's own opaque identity (idempotency/dedup key);
   for a `{entity}.created`-kind event, also the created entity's own id
   (see Causal tracing).
+
+<a name="group-topic-closes-bootstrap-loop"></a>
 - `es-topic` — which topic this event publishes into. **Always
   required, never absent.** A group's own id is its own topic (the
   group-topic), which trivially exists the moment the group does —
@@ -1754,6 +1780,7 @@ the common case (one event) stays exactly as already specified.
 its raw payload, untouched — MIME parts carry binary content natively,
 so this doesn't reopen the base64 problem SSE would have caused.
 
+<a name="bundle-is-itself-an-event"></a>
 ~~**A bundle is itself an event, referable from its own parts' `es-links`
 — which is what lets a delivered event be traced back to physically
 arriving as part of a bundle, with no new link type needed.** The
@@ -1777,7 +1804,7 @@ arrived together," so the own-`es-id`-published-into-the-group-topic
 step is retired: it briefly existed and the address makes it
 unnecessary. Each part's `physical` link points at that address, and
 the audit handle ("what happened to bundle X") is the address too.
-Recorded in `CONTEXT.md`'s **Bundle** entry (`CONTEXT.md:115-126`),
+Recorded in `CONTEXT.md`'s **Bundle** entry (`CONTEXT.md#bundle-has-address-not-identity`),
 which is now the definition of record.
 
 **Ack/nack is just a part with `es-event-kind: ack` or `nack` — not a
@@ -1798,6 +1825,7 @@ not one combined policy** (matching this vision's existing practice of
 decomposing tradeoffs into orthogonal axes rather than one conflated
 choice, e.g. Durability tiers' three axes):
 
+<a name="bundle-atomicity-atomic-or-lenient"></a>
 - **Atomicity: `atomic` or `lenient` (default).** `lenient` demuxes
   each part independently — a dedup conflict on one part (it already
   landed from an earlier partial attempt) just no-ops that part while
@@ -1891,6 +1919,7 @@ failed attempt — but this hasn't been worked through in detail.
 
 ## Authentication and authorization
 
+<a name="authn-authz-design"></a>
 `3b25` bundled three concerns of very different urgency. Auth/authz
 can't stay deferred the way the other two can — every enterprise-grade
 claim implicitly promises "and only the right identities can do
@@ -2595,6 +2624,7 @@ replication automatically tenant-safe").
   into a literal indexed `DELETE FROM events WHERE type = ? AND
   published_at < ?` instead of hand-built sweep logic.
 
+  <a name="one-file-per-group-matches-8245"></a>
   Two things kept this from being a clean "yes" when first raised here,
   both accepted as known, deferred risk rather than blockers on the
   decision actually made: (1) **"very performant" needs an actual number

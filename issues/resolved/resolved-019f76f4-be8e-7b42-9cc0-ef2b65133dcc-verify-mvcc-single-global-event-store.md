@@ -55,8 +55,8 @@ in time. Enumerating them corrects the original framing:
 many connections, or many ordinary publishers, all converge on the
 group's single authoritative writer: a group's RAFT log is a total
 order, openraft's `RaftCore` is one task, and both `append_to_log` and
-`apply` are serialized by it (`state_machine.rs:202` — `apply(&mut
-self, entries)`; `apply_entries` at line 320 iterates in commit
+`apply` are serialized by it (`state_machine.rs:202@0ff0c1f` — `apply(&mut
+self, entries)`; `apply_entries` at `:320@0ff0c1f` iterates in commit
 order). Upstream connection count multiplies concurrency *before*
 storage, then funnels. So **topic-vs-topic contention never
 materialises for published events** — which is the specific rationale
@@ -237,12 +237,12 @@ not the preferred one — and in the event, not needed.
 
 **Checked and clear:** the subscribe/ack path adds no writer. Ack/nack
 and follow-on events travel back over the same WebSocket and are
-ordinary publishes — `vision.md` (Wire protocol, ~line 1385): "the
+ordinary publishes — `vision.md` (Wire protocol, `vision.md#publish-assigns-raft-sequence`): "the
 service assigns the RAFT-log-ordered sequence" — so they funnel through
 the leader and serial `apply()` like anything else.
 
 **Flagged, not resolved:** `vision.md`'s per-subscription
-**ack-durability** axis (~line 438) implies persisted cursor state
+**ack-durability** axis (`vision.md#per-subscription-ack-durability`) implies persisted cursor state
 whose write path is not designed yet. That is a candidate concurrent
 writer, but to subscription state rather than the event store, so it
 does not bear on this issue's claims.
@@ -316,8 +316,8 @@ guards.
 - `docs/adr/0004-one-shared-event-store-table-per-group.md` — why the
   per-topic MVCC rationale is retired and the layout no longer depends
   on row granularity.
-- `vision.md` (Wire protocol, ~line 1385 — ack/nack and follow-on
-  events are ordinary RAFT-sequenced publishes; ~line 438 —
+- `vision.md` (Wire protocol, `vision.md#publish-assigns-raft-sequence` — ack/nack and follow-on
+  events are ordinary RAFT-sequenced publishes; `vision.md#per-subscription-ack-durability` —
   per-subscription ack-durability, the undesigned cursor-state write
   path).
 - `standards.md` (Vendored dependency: Turso; Unverified engine claims
@@ -425,9 +425,9 @@ nothing here blocks. What it hands off:
   per-topic tables was never a fix for the pairs that actually
   contend, making NQAF the only option rather than the preferred of
   two. Checked and clear: the subscribe/ack path adds no writer
-  (`vision.md` ~1385 — ack/nack and follow-on events are ordinary
+  (`vision.md#publish-assigns-raft-sequence` — ack/nack and follow-on events are ordinary
   RAFT-sequenced publishes). Flagged, not resolved: per-subscription
-  ack-durability (`vision.md` ~438) implies undesigned persisted
+  ack-durability (`vision.md#per-subscription-ack-durability`) implies undesigned persisted
   cursor state — a candidate concurrent writer, but to subscription
   state, not the event store.
 - Q: Should the granularity claim be retargeted rather than just
@@ -481,3 +481,10 @@ nothing here blocks. What it hands off:
   conflict detection passing means that choice costs nothing it was not
   already prepared to pay, and the per-topic-table fallback the bundle
   work had leaned away from is retired rather than merely unused.
+
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

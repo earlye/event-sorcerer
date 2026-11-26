@@ -115,6 +115,7 @@ assumed: RAFT itself has no replicated checkpoint — the Raft paper has
 each server snapshot independently — and openraft exposes only local
 calls, `raft.trigger().snapshot()` and `trigger().purge_log(upto)`.
 
+<a name="log-anchored-trigger"></a>
 But this system can promote it: an ordinary event whose `apply()`
 handler fires the local trigger. Because apply is ordered, every member
 fires it at exactly the same *state* — applying entry N means the state
@@ -123,6 +124,7 @@ far behind the member was — giving a coordinated checkpoint at a known
 log index. That makes a plugin-transition window closable by design
 rather than by operational convention.
 
+<a name="convention-worth-naming"></a>
 Not a one-off pattern: `events-evict-immediately` already proposes
 `events.gc_requested` ("run the eviction loop now, bypassing
 throttling"). Same promotion of a local maintenance operation into a
@@ -216,6 +218,8 @@ Owned jointly with `event-bundle-mechanism`, which owns the bundle half.
   Without this, `[disable{rbac}, ...]` makes disabling authz
   self-authorizing — anyone who can publish a bundle turns rbac off in
   part 0 and sails through the rest.
+
+<a name="plugins-invoked-per-part"></a>
 - **Plugins are invoked per-part, with the whole bundle as context** —
   what came before (already applied), what comes after (not yet), and
   the computed resulting plugin set.

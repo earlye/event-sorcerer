@@ -5,7 +5,7 @@
 A group's storage is two turso files today —
 `{storage_root}/raft_log.db` and `{storage_root}/state_machine.db`,
 opened independently by `LogStore::open` and `StateMachineStore::open`
-(`event-sorcerer-sdk/src/node.rs:76-77`). This issue makes it **one turso db
+(`event-sorcerer-sdk/src/node.rs:76-77@9bb6cdb`). This issue makes it **one turso db
 per group, opened from the caller-supplied per-group
 `storage = { io, name }`** — a live `turso_core::IO` plus an opaque,
 IO-interpreted name (see Open path). event-sorcerer names no file and
@@ -19,16 +19,16 @@ structs, which became two `turso_db::open` calls. The milestone issue
 behind that commit discusses the storage *engine* at length and never
 mentions file count.
 
-The only written rationale refutes itself. `turso_db.rs:4-7` says the
+The only written rationale refutes itself. `turso_db.rs:4-7@9bb6cdb` says the
 stores "each get their own file per `vision.md`'s 'one file per group'
-framing (here: one file per store, per node)" — while `vision.md:2603`
+framing (here: one file per store, per node)" — while `vision.md#one-file-per-group-matches-8245`
 actually says:
 
 > SQLite is single-writer-per-file even in WAL mode — not obviously a
 > problem since RAFT already serializes writes through one leader per
 > group (**one file per group** matches `8245` cleanly)
 
-quoted forward into `docs/adr/0004-one-shared-event-store-table-per-group.md:17`.
+quoted forward into `docs/adr/0004-one-shared-event-store-table-per-group.md#vision-one-file-per-group`.
 So the code cites the doc while inverting it, and the comment is stale
 on its own terms.
 
@@ -40,10 +40,10 @@ identity to be a conjunction across two independently-wipeable stores.
 ## Relationship to the per-group storage layout issue
 
 `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
-already made the one-file decision. Its line 6 records that it began as
+already made the one-file decision. Its Context section records that it began as
 exactly this question — "What started as 'does a group's log and state
 machine need separate files' grew into a full per-group storage
-design" — and its line 86 settles it:
+design" — and its `issue-019f67cd-...-per-group-storage-layout.md#one-file-per-group-many-tables` paragraph settles it:
 
 > **Storage layout: one shared turso file per group, many tables, not
 > one file per topic/type.** Considered and rejected: physically
@@ -65,17 +65,17 @@ The union is clean — no table or index name collides:
 
 - `log(log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL)` and
   `meta(key TEXT PRIMARY KEY, value_json BLOB NOT NULL)` —
-  `storage/log.rs:36-37`
+  `storage/log.rs:36-37@9bb6cdb`
 - `sm_meta(key TEXT PRIMARY KEY, value_json BLOB NOT NULL)` —
-  `storage/state_machine.rs:39`
+  `storage/state_machine.rs:39@9bb6cdb`
 - `events(id, log_index, part, topic, event_kind, headers, body,
   ingested_at, delete_after)` plus `events_topic_log_index` and
-  `events_delete_after_id` — `storage/event_store.rs:37-49`, already
+  `events_delete_after_id` — `storage/event_store.rs:37-49@9bb6cdb`, already
   concatenated into the state machine's init SQL at
-  `state_machine.rs:71`
+  `state_machine.rs:71@9bb6cdb`
 
 The placeholder `applied(log_index, payload)` table that other issues
-cite at `state_machine.rs:35` is already gone (removed by `87c4bbc`,
+cite at `state_machine.rs:35` is already gone (removed by `87c4bbc`, <!-- not-a-citation -->
 increment two); the state machine file holds only `sm_meta` and
 `events`.
 
@@ -86,8 +86,8 @@ section are to `origin/main` before the change:
 | today | merged | writer | keys |
 | --- | --- | --- | --- |
 | `log` | `es_raft_log` | log store | — |
-| `meta` | `es_raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:42-43`) |
-| `sm_meta` | `es_raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs:44-46`) |
+| `meta` | `es_raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:42-43@33580a5`) |
+| `sm_meta` | `es_raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs:44-46@33580a5`) |
 | `events` | `es_events` | state machine | — |
 | `link_edges` (added on main by #24) | `es_link_edges` | state machine | — |
 
@@ -115,17 +115,17 @@ free. Where the identity row lives is `retire-instance-flag`'s call.
 
 openraft 0.9 runs the log and the state machine on **different tasks**:
 log IO on the `RaftCore` task, the state machine on its own spawned
-worker (`openraft/src/core/sm/worker.rs:43-55`, and
-`src/docs/internal/threading.md:5-9,28-30`). So `append` and `apply`
+worker (`openraft@0.9.24:src/core/sm/worker.rs:43-55`, and
+`openraft@0.9.24:src/docs/internal/threading.md:5-9,28-30`). So `append` and `apply`
 genuinely interleave.
 
 Each store holds its own `Arc<Mutex<Arc<turso_core::Connection>>>`
-(`log.rs:46-47`, `state_machine.rs:64-65`), and a turso `Connection` has
+(`log.rs:46-47@33580a5`, `state_machine.rs:64-65@33580a5`), and a turso `Connection` has
 one transaction state, so today's two bare `BEGIN`/`COMMIT` sites
 cannot see each other once they share a file. Both stores use raw SQL
-transaction control — `log.rs:195-218` (`append`),
-`state_machine.rs:208-225` (`apply`), `state_machine.rs:247-280`
-(`install_snapshot`), and `demux.rs:83,104-109`
+transaction control — `log.rs:195-218@9bb6cdb` (`append`),
+`state_machine.rs:208-225@9bb6cdb` (`apply`), `state_machine.rs:247-280@9bb6cdb`
+(`install_snapshot`), and `demux.rs:83,104-109@9bb6cdb`
 (`SAVEPOINT`/`ROLLBACK TO`/`RELEASE` nested inside `apply`'s `BEGIN`).
 
 The two options considered:
@@ -134,15 +134,15 @@ The two options considered:
    interleaved `BEGIN` — but log appends wait behind a slow `apply`.
 2. **One file, two connections.** Needs `PRAGMA journal_mode = mvcc` and
    `BEGIN CONCURRENT`. turso's WAL write lock is per-file
-   (`core/storage/wal.rs:885-890`), our open path sets no pragma at all
-   (`turso_db.rs:9-16`), and MVCC "is controlled only by the database
-   header" (`turso core/lib.rs:1854`). Upstream-experimental; the
-   turso-conformance crate guards it (`turso-conformance/src/lib.rs:15-25`,
+   (`turso@4b59a37:core/storage/wal.rs:885-890`), our open path sets no pragma at all
+   (`turso_db.rs:9-16@9bb6cdb`), and MVCC "is controlled only by the database
+   header" (`turso@4b59a37:core/lib.rs:1854`). Upstream-experimental; the
+   turso-conformance crate guards it (`turso-conformance/src/lib.rs:15-25@9bb6cdb`,
    `tests/claim_mvcc_granularity.rs`).
 
 **openraft already serializes the worst case.** 0.9.24 queues appends
 and vote saves behind an in-progress `install_snapshot`
-(`raft_core.rs:880-896,1600-1609`), so a shared mutex adds no new
+(`openraft@0.9.24:src/core/raft_core.rs:880-896,1600-1609`), so a shared mutex adds no new
 install-time stall; only `PurgeLog` runs concurrently with an install
 today, and it would now wait. The stall that remains is `append` (and
 replication's log reads) behind a large `apply` — plausible once
@@ -179,7 +179,7 @@ multipart/MIME bundles are large.
   destructor, which cannot return it):
   1. `COMMIT` fails → `ROLLBACK`, unlock, return `Err`. Not a failure:
      turso's `CheckpointFailed`, which it raises only once the commit is
-     durable in the WAL (`core/vdbe/mod.rs:1739-1752` @ `4769a4b`). That
+     durable in the WAL (`turso@4769a4b:core/vdbe/mod.rs:1739-1752`). That
      returns `Ok` and logs the checkpoint error; if it leaves the
      transaction open, nobody owns it, so it poisons as in (4). Pinned
      by `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs`,
@@ -204,10 +204,10 @@ multipart/MIME bundles are large.
   **Drop rolls back synchronously, inline** (grill 2026-09-28). Verified
   against the pinned fork (`earlye-forks/turso` @ `4b59a37`, paths under
   `core/`): `Connection::execute` drives its own IO
-  (`connection.rs:1677-1698`, `statement.rs:674-685`), and on Linux
-  `UnixIO` is blocking syscalls (`io/unix.rs:81-83,317-338`). Full
-  rollback is in-memory (`storage/pager.rs:3114-3140`); the savepoint
-  subjournal is always `MemoryIO` (`storage/pager.rs:1856-1871`). tokio
+  (`turso@4b59a37:core/connection.rs:1677-1698`, `turso@4b59a37:core/statement.rs:674-685`), and on Linux
+  `UnixIO` is blocking syscalls (`turso@4b59a37:core/io/unix.rs:81-83,317-338`). Full
+  rollback is in-memory (`turso@4b59a37:core/storage/pager.rs:3114-3140`); the savepoint
+  subjournal is always `MemoryIO` (`turso@4b59a37:core/storage/pager.rs:1856-1871`). tokio
   cancels only at `.await` and `execute` has none, so no statement is
   in flight when a guard drops. So `Drop` issues `ROLLBACK` /
   `ROLLBACK TO` + `RELEASE` directly when the transaction is still
@@ -242,7 +242,7 @@ The strongest-sounding defence of two files was that a corrupt
 `state_machine.db` could be discarded and rebuilt by replaying
 `raft_log.db`. It never held (grill Q9):
 
-- ADR 0007:41-58 forbids in-place recovery of a damaged member — it is
+- ADR 0007 (`docs/adr/0007-...#no-in-place-recovery`) forbids in-place recovery of a damaged member — it is
   removed and re-added by membership change with a fresh identity.
 - No code rebuilds the state machine from the local log.
 - The default snapshot policy purges the log, so after the first
@@ -255,15 +255,15 @@ log, losing either file already did — so the merge makes nothing worse.
 
 ## Open path
 
-`turso_db::open` (`turso_db.rs:8-18`) is rewritten (grill Q6, Q8, Q10,
+`turso_db::open` (`turso_db.rs:8-18@33580a5`) is rewritten (grill Q6, Q8, Q10,
 Q12):
 
 - **`storage = { io, name }`**, supplied by the host per
-  `vision.md:1063` and matching turso's own
+  `vision.md#storage-root-is-caller-supplied` and matching turso's own
   `Database::open_file(io, path)`. `io` is the live
   `Arc<dyn turso_core::IO>` at the SDK; the serializable config for it
   exists only in the api crate, resolved through its registry
-  (RI:55-63). `name` — deliberately not `path` — is **opaque and
+  (RI#pluggable-by-composition). `name` — deliberately not `path` — is **opaque and
   IO-interpreted**: a filesystem path for `PlatformIO`, a map key for
   `MemoryIO`, a lookup key for an embedded store. The SDK names
   nothing. Reference-server default for `PlatformIO`:
@@ -279,7 +279,7 @@ Q12):
   the deferred store-level trait.
 - **Sidecars.** turso derives the WAL by suffixing `name`
   (`{name}-wal`). The MVCC log is today `db_path.with_extension("db-log")`
-  — `{stem}.db-log`, not a suffix (`storage/journal_mode.rs:61,90`) —
+  — `{stem}.db-log`, not a suffix (`turso@4b59a37:core/storage/journal_mode.rs:61,90`) —
   and becomes `{name}-log` under the fork option below. The SDK
   documents them on `storage`: a host copying the db takes its
   sidecars, and **wiping a db means wiping its sidecars**.
@@ -308,10 +308,10 @@ Q12):
 
   This issue only reports the signal; the identity row and what to do
   with the signal belong to `retire-instance-flag`.
-- The stale `turso_db.rs:4-7` comment is **deleted**, not reworded.
+- The stale `turso_db.rs:4-7@33580a5` comment is **deleted**, not reworded.
 - **The SDK makes no directories.** The per-store
-  `std::fs::create_dir_all(storage_root)` calls (`log.rs:52`,
-  `state_machine.rs:70`) are **deleted**; a parent that must exist is
+  `std::fs::create_dir_all(storage_root)` calls (`log.rs:52@33580a5`,
+  `state_machine.rs:70@33580a5`) are **deleted**; a parent that must exist is
   the IO's or the host's concern. This holds with no exceptions: there
   is no path-based constructor either (2026-10-02). The hosts
   (`api/src/main.rs`, `api/tests/cluster.rs`, through
@@ -321,14 +321,14 @@ Q12):
   here and in the next bullet are under `core/` of `earlye-forks/turso`
   @ `4b59a37`). Only
   WAL-internal checksums and salts are validated
-  (`storage/sqlite3_ondisk.rs:1713-1754,1809-1840`); open always loads
-  `{path}-wal` if present (`lib.rs:1383-1387,1957-2022`). A 0-byte db
-  shows an in-memory default page 1 (`lib.rs:730-736`), so the schema
+  (`turso@4b59a37:core/storage/sqlite3_ondisk.rs:1713-1754,1809-1840`); open always loads
+  `{path}-wal` if present (`turso@4b59a37:core/lib.rs:1383-1387,1957-2022`). A 0-byte db
+  shows an in-memory default page 1 (`turso@4b59a37:core/lib.rs:730-736`), so the schema
   looks empty and our check says `Created`. Reproduced: if init
   commits, the old tables stay hidden, including after a reopen; but
   `BEGIN; CREATE TABLE …; ROLLBACK;` resurrects the old db permanently,
   all rows, `integrity_check` ok. A crash after `allocate_page1`
-  (`storage/pager.rs:5182-5257`) writes page 1 to the db file and is
+  (`turso@4b59a37:core/storage/pager.rs:5182-5257`) writes page 1 to the db file and is
   inferred from the code to do the same — not reproduced.
   A wiped member would come back with its old identity and vote, which
   is what ADR 0007 exists to prevent. SQLite's defence is deleting the
@@ -392,22 +392,22 @@ Q12):
   path still sets `Discard { empty: ZeroBytes, read_only: Ignore }` as a
   second layer of defence, in case upstream changes this behaviour.
 - **Sidecar reach.** The WAL is opened through `io.open_file` on the
-  supplied IO (`storage/wal.rs:5639`), and so is the MVCC log
-  (`storage/journal_mode.rs:95`). But MVCC still reaches `std::fs`: the
+  supplied IO (`turso@4b59a37:core/storage/wal.rs:5639`), and so is the MVCC log
+  (`turso@4b59a37:core/storage/journal_mode.rs:95`). But MVCC still reaches `std::fs`: the
   log name is `{stem}.db-log` (above), so `foo.sqlite` and `foo.db`
   collide; `logical_log_exists` uses `Path::exists` +
-  `metadata().unwrap()` on every open (`journal_mode.rs:59-63`, called
-  `lib.rs:1726,2100`; an existing log in WAL mode → `Corrupt`,
-  `lib.rs:1893-1898`). **Decision:** a second **configurable fork
+  `metadata().unwrap()` on every open (`turso@4b59a37:core/storage/journal_mode.rs:59-63`, called
+  `turso@4b59a37:core/lib.rs:1726,2100`; an existing log in WAL mode → `Corrupt`,
+  `turso@4b59a37:core/lib.rs:1893-1898`). **Decision:** a second **configurable fork
   option** names the MVCC log `{name}-log` and does its existence check
   through the supplied IO. Not blocking here — prerequisite for the
   `BEGIN CONCURRENT` follow-up. Tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b72a-7142-be6a-e873dd930ace-turso-mvcc-log-through-io.md`.
   Known remaining `std::fs` reach: the path
-  is canonicalised via `std::fs::canonicalize` (`lib.rs:2045-2056`), and
+  is canonicalised via `std::fs::canonicalize` (`turso@4b59a37:core/lib.rs:2045-2056`), and
   a process-wide registry keyed by `(dev, ino)` from `std::fs::metadata`
   returns an already-open `Database` with its original IO, ignoring the
-  passed one (`io/mod.rs:91-99`, `lib.rs:936-971,993-1004`). Two groups
+  passed one (`turso@4b59a37:core/io/mod.rs:91-99`, `turso@4b59a37:core/lib.rs:936-971,993-1004`). Two groups
   sharing a name therefore get one `Database`, the schema check says
   `Opened`, and `retire-instance-flag`'s identity-mismatch guard fires —
   the correct outcome, so the registry stays.
@@ -438,7 +438,7 @@ Q12):
    in the PR.
 7. New turso-conformance claim: turso opens the WAL through
    `io.open_file` on the supplied IO (verified by reading,
-   `storage/wal.rs:5639`) — e.g. a `MemoryIO`-backed db leaves nothing
+   `turso@4b59a37:core/storage/wal.rs:5639`) — e.g. a `MemoryIO`-backed db leaves nothing
    on disk and `{name}-wal` appears in the IO. With the fork's MVCC-log
    option on, the claim also asserts the MVCC log is `{name}-log`,
    opened and existence-checked through the IO. The `std::fs` reach of
@@ -499,7 +499,7 @@ Q12):
   second trait (directories, atomic rename, hardlinks and link count,
   enumeration, fsync), in the same per-group struct because db and
   bundle files must agree after a crash and snapshot together. Not a
-  turso-`IO` adapter over one `fs` — RI:96-112 rejected wrapping
+  turso-`IO` adapter over one `fs` — RI#take-turso-io-itself rejected wrapping
   `turso_core::IO`. `fs` is added with that proposal, not now; still
   per-member, never replicated.
 - **Revisiting the foreign-schema rule** if a turso port of
@@ -507,27 +507,27 @@ Q12):
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/storage/turso_db.rs:4-7` — the stale comment
-  that is the whole stated rationale, to delete; `:8-18` the open path,
+- `event-sorcerer-sdk/src/storage/turso_db.rs:4-7@9bb6cdb` — the stale comment
+  that is the whole stated rationale, to delete; `:8-18@33580a5` the open path,
   no pragmas, no created/opened signal.
-- `event-sorcerer-sdk/src/storage/log.rs:36-37,42-43,46-47,52-53,195-218`
-  (`:52` and `state_machine.rs:70` are the `create_dir_all` calls to
+- `event-sorcerer-sdk/src/storage/log.rs:36-37,42-43,46-47,52-53,195-218@33580a5`
+  (`:52@33580a5` and `state_machine.rs:70@33580a5` are the `create_dir_all` calls to
   delete)
-- `event-sorcerer-sdk/src/storage/state_machine.rs:39,44-46,64-65,70-72,208-225,247-280`
-- `event-sorcerer-sdk/src/storage/event_store.rs:37-49`
-- `event-sorcerer-sdk/src/storage/demux.rs:83,104-109` — savepoints
+- `event-sorcerer-sdk/src/storage/state_machine.rs:39,44-46,64-65,70-72,208-225,247-280@33580a5`
+- `event-sorcerer-sdk/src/storage/event_store.rs:37-49@33580a5`
+- `event-sorcerer-sdk/src/storage/demux.rs:83,104-109@33580a5` — savepoints
   nested inside `apply`'s transaction.
-- `event-sorcerer-sdk/src/node.rs:61,76-77` — both stores opened from
+- `event-sorcerer-sdk/src/node.rs:61,76-77@33580a5` — both stores opened from
   the same `storage_root`.
 - `api/tests/cluster.rs` — must pass with only its construction changed
   (Acceptance 5).
-- `turso-conformance/src/lib.rs:15-25`,
+- `turso-conformance/src/lib.rs:15-25@33580a5`,
   `turso-conformance/tests/claim_savepoint_rollback_to.rs`,
   `claim_mvcc_granularity.rs` — the MVCC incantation and standing claims.
-- `docs/adr/0007-group-creation-requires-peer-agreement.md:41-58` — no
+- `docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery` — no
   in-place recovery of a damaged member.
-- `vision.md:1063` (caller-supplied storage), `vision.md:2603`,
-  `docs/adr/0004-one-shared-event-store-table-per-group.md:17` ("one file
+- `vision.md#storage-root-is-caller-supplied` (caller-supplied storage), `vision.md#one-file-per-group-matches-8245`,
+  `docs/adr/0004-one-shared-event-store-table-per-group.md#vision-one-file-per-group` ("one file
   per group").
 
 ## Migration
@@ -535,7 +535,7 @@ Q12):
 None needed. There is no Dockerfile, compose file, k8s manifest or CI in
 the repo; the only deployment artifacts are `dev-single/tmprocs.yml` and
 `dev-cluster/tmprocs.yml`, and `dev-single/data` and `dev-cluster/data`
-are both gitignored (`.gitignore:3-4`). There is no installed base.
+are both gitignored (`.gitignore:3-4@9bb6cdb`). There is no installed base.
 
 ## Blocking
 
@@ -585,7 +585,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   per-consumer connections changes the interface's internals, not its
   callers. Research behind the answer: openraft 0.9.24 already queues
   appends and vote saves behind an in-progress `install_snapshot`
-  (`raft_core.rs:880-896,1600-1609`), so the shared mutex adds no new
+  (`openraft@0.9.24:src/core/raft_core.rs:880-896,1600-1609`), so the shared mutex adds no new
   install-time stall — only `PurgeLog` runs concurrently today, and it
   would now wait. The MVCC path is viable when wanted: turso-conformance
   passes 24/24 including savepoints under `BEGIN CONCURRENT`
@@ -636,7 +636,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   connections on one file under plain WAL, readers see only committed
   data and don't block the writer.
 - Q: Does this issue deliver the created-vs-opened signal that
-  `retire-instance-flag` needs (RI:167-172)? — A: Yes — this issue
+  `retire-instance-flag` needs (RI#sdk-validates-instance-id-on-open)? — A: Yes — this issue
   rewrites the open path. `open` returns `Created | Opened` with the
   db. Freshness is **schema presence**, checked inside the init
   transaction (no event-sorcerer tables in `sqlite_schema` →
@@ -651,7 +651,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   `sm_meta` → `raft_state_machine_meta` (`last_applied_log`,
   `last_membership`). Both are RAFT bookkeeping, so the prefix is on
   both — `raft_meta` beside `sm_meta` would have implied the latter
-  isn't. Keys are disjoint (`log.rs:42-43`, `state_machine.rs:44-45`)
+  isn't. Keys are disjoint (`log.rs:42-43@33580a5`, `state_machine.rs:44-45@33580a5`)
   so a merge was safe, but one-writer-per-table keeps ownership
   structural once consumers get their own connections. No installed
   base, so renames are free. The identity row's home is
@@ -660,7 +660,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   `raft_log`. The file name is **not event-sorcerer's concern**: the
   per-group `storage` config field (RI's
   `{ groups: [ { id, instance-id, storage, peers } ] }`) is the
-  database *file* path, supplied by the host, per `vision.md:1063`'s
+  database *file* path, supplied by the host, per `vision.md#storage-root-is-caller-supplied`'s
   "the library takes a path". The reference server may default it to
   `group.db`. The SDK names only the sidecars turso can't avoid
   (`{path}-wal`, MVCC's log), and `storage`'s docs must say so, so a
@@ -669,7 +669,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   identity instead of *checking* it, so a mistyped group id or two
   groups sharing a directory open fresh files, `open` reports
   `Created`, and RI's refuse-on-mismatch guard never fires. For `ls`
-  legibility the host names the path. The stale `turso_db.rs:4-7`
+  legibility the host names the path. The stale `turso_db.rs:4-7@33580a5`
   comment is deleted, not reworded. Unverified: that turso discards an
   orphan `-wal` left beside a wiped db file (SQLite does), which
   matters to the schema-presence freshness check.
@@ -686,7 +686,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   used".
 - Q: Does "independent fates" (rebuild a corrupt state machine from
   the local log) defend the two-file split? — A: No; it never held.
-  ADR 0007:41-58 forbids in-place recovery of a damaged member — it is
+  ADR 0007 (`docs/adr/0007-...#no-in-place-recovery`) forbids in-place recovery of a damaged member — it is
   removed and re-added by membership change with a fresh identity; no
   code rebuilds the state machine from the local log; and the default
   snapshot policy purges the log, leaving nothing to replay after the
@@ -694,7 +694,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   which is ADR 0007's prescription for any lost storage. Single-member
   groups (`dev-single`) lose the group on corruption either way — with
   two files and a purged log, losing either file already did — so the
-  merge makes nothing worse. RI:386's "can be discarded and rebuilt by
+  merge makes nothing worse. RI#independent-fates's "can be discarded and rebuilt by
   replaying the log" is corrected accordingly.
 - Q: Acceptance tests? — A: (1) `open`: nonexistent path → `Created`;
   reopen → `Opened`; empty file → `Created`; any other schema —
@@ -727,18 +727,18 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   pointing here, not deleted. (`raft_events` would now mislead beside
   the separate `events` table.)
 - Q: Q8 made `storage` a db file path, but `retire-instance-flag`
-  Decision 1 (RI:55-128) made it a live `turso_core::IO` trait object —
+  Decision 1 (RI#pluggable-by-composition) made it a live `turso_core::IO` trait object —
   and storage may not be a filesystem at all. Reconcile? — A:
   `storage = { io, name }`, matching turso's own
   `Database::open_file(io, path)`. `io` is the live
   `Arc<dyn turso_core::IO>` at the SDK; the serializable
   config-for-a-trait exists only in the api crate, resolved through its
-  registry (RI:55-63). `name` — deliberately not `path` — is an opaque,
+  registry (RI#pluggable-by-composition). `name` — deliberately not `path` — is an opaque,
   IO-interpreted name: a filesystem path for `PlatformIO`, a map key
   for `MemoryIO`, a lookup key for an embedded store. turso derives
   sidecars by suffixing it (`{name}-wal`, MVCC's log); the SDK names
   nothing else. The SDK makes no directories: `create_dir_all`
-  (`log.rs:52`, `state_machine.rs:70`) is deleted; a parent that must
+  (`log.rs:52@33580a5`, `state_machine.rs:70@33580a5`) is deleted; a parent that must
   exist is the IO's or host's concern. Reference-server default for
   `PlatformIO`: `{base}/{group-id}/group.db`. Unverified: that turso
   opens the WAL/MVCC sidecars through `io.open_file` rather than
@@ -754,7 +754,7 @@ are both gitignored (`.gitignore:3-4`). There is no installed base.
   `{ io, fs, name }`, where `fs` is a second trait providing those —
   kept in the same per-group struct because db and bundle files must
   agree after a crash and snapshot together. Not collapsed into one
-  `fs` with a turso-`IO` adapter on top: RI:96-112 already rejected
+  `fs` with a turso-`IO` adapter on top: RI#take-turso-io-itself already rejected
   wrapping `turso_core::IO` (completion-based `File` makes the adapter
   costly). `fs` is added with that proposal, not now. Its backend set
   is narrower (object stores lack atomic rename/hardlinks) and its
@@ -768,11 +768,11 @@ paths are under its `core/`.
 - Q: If turso can't `ROLLBACK` from `Drop`, poison-on-uncommitted-drop
   makes every cancelled future — including openraft's shutdown — kill
   the group. Accept that fallback? — A: Moot; it can.
-  `Connection::execute` drives its own IO (`connection.rs:1677-1698`,
-  `statement.rs:674-685`), `UnixIO` is blocking syscalls on Linux
-  (`io/unix.rs:81-83,317-338`), full rollback is in-memory
-  (`storage/pager.rs:3114-3140`), and the savepoint subjournal is
-  always `MemoryIO` (`storage/pager.rs:1856-1871`). tokio cancels only
+  `Connection::execute` drives its own IO (`turso@4b59a37:core/connection.rs:1677-1698`,
+  `turso@4b59a37:core/statement.rs:674-685`), `UnixIO` is blocking syscalls on Linux
+  (`turso@4b59a37:core/io/unix.rs:81-83,317-338`), full rollback is in-memory
+  (`turso@4b59a37:core/storage/pager.rs:3114-3140`), and the savepoint subjournal is
+  always `MemoryIO` (`turso@4b59a37:core/storage/pager.rs:1856-1871`). tokio cancels only
   at `.await`, and `execute` has none, so no statement is in flight
   when a guard drops. `Drop` rolls back synchronously inline, logs any
   error, never panics (it may run while unwinding). The
@@ -785,13 +785,13 @@ paths are under its `core/`.
   `ROLLBACK` with no active transaction probably errors.
 - Q: turso replays an orphan `{name}-wal` beside a wiped db — who
   defends? — A: Only WAL-internal checksums and salts are validated
-  (`storage/sqlite3_ondisk.rs:1713-1754,1809-1840`) and open always
-  loads the WAL if present (`lib.rs:1383-1387,1957-2022`); a 0-byte db
-  shows a default page 1 (`lib.rs:730-736`), so the schema looks empty
+  (`turso@4b59a37:core/storage/sqlite3_ondisk.rs:1713-1754,1809-1840`) and open always
+  loads the WAL if present (`turso@4b59a37:core/lib.rs:1383-1387,1957-2022`); a 0-byte db
+  shows a default page 1 (`turso@4b59a37:core/lib.rs:730-736`), so the schema looks empty
   and we say `Created`. Reproduced: a committed init keeps the old
   tables hidden, including after a reopen, but `BEGIN; CREATE TABLE …;
   ROLLBACK;` resurrects the old db permanently; a crash after
-  `allocate_page1` (`storage/pager.rs:5182-5257`) is inferred from the
+  `allocate_page1` (`turso@4b59a37:core/storage/pager.rs:5182-5257`) is inferred from the
   code to do the same, not reproduced — a wiped member returns with its
   old identity and vote, what ADR 0007 exists to prevent. The
   2026-09-24 "SQLite discards it" rationale was wrong in mechanism.
@@ -804,17 +804,17 @@ paths are under its `core/`.
   `io.open_file` in `open` (misses the crash-after-page-1 window);
   docs only (covers operators, not crashes).
 - Q: MVCC log naming and `std::fs` reach? — A: The WAL
-  (`storage/wal.rs:5639`) and MVCC log (`storage/journal_mode.rs:95`)
+  (`turso@4b59a37:core/storage/wal.rs:5639`) and MVCC log (`turso@4b59a37:core/storage/journal_mode.rs:95`)
   open through `io.open_file`. But the MVCC log is
-  `db_path.with_extension("db-log")` (`journal_mode.rs:61,90`), so
+  `db_path.with_extension("db-log")` (`turso@4b59a37:core/storage/journal_mode.rs:61,90`), so
   `foo.sqlite` and `foo.db` collide, and `logical_log_exists` uses
-  `std::fs` on every open (`journal_mode.rs:59-63`, `lib.rs:1726,2100`;
-  existing log in WAL mode → `Corrupt`, `lib.rs:1893-1898`). Decision:
+  `std::fs` on every open (`turso@4b59a37:core/storage/journal_mode.rs:59-63`, `turso@4b59a37:core/lib.rs:1726,2100`;
+  existing log in WAL mode → `Corrupt`, `turso@4b59a37:core/lib.rs:1893-1898`). Decision:
   a second configurable fork option names it `{name}-log` and checks
   existence through the supplied IO. Not blocking; prerequisite for
   `BEGIN CONCURRENT`. Known, accepted `std::fs` reach:
-  `std::fs::canonicalize` (`lib.rs:2045-2056`) and the process-wide
-  `(dev, ino)` registry (`io/mod.rs:91-99`, `lib.rs:936-971,993-1004`),
+  `std::fs::canonicalize` (`turso@4b59a37:core/lib.rs:2045-2056`) and the process-wide
+  `(dev, ino)` registry (`turso@4b59a37:core/io/mod.rs:91-99`, `turso@4b59a37:core/lib.rs:936-971,993-1004`),
   which hands two groups sharing a name one `Database` — the schema
   check says `Opened` and `retire-instance-flag`'s identity-mismatch
   guard fires, the correct outcome.
@@ -861,23 +861,23 @@ Implementation-time decisions.
 - Q: Does `CheckpointFailed` from `COMMIT` mean the commit failed? —
   A: No; turso raises it only for IO errors during the post-commit
   checkpoint, after the WAL is durable, and means to skip rollback
-  (`vdbe/mod.rs:1738-1752`). The WAL frames are written, fsynced under
+  (`turso@4769a4b:core/vdbe/mod.rs:1738-1752`). The WAL frames are written, fsynced under
   the default `SyncMode::Full` and published before the commit is
-  marked for auto-checkpoint (`storage/pager.rs:4286-4397` @
-  `4769a4b`). The guard treats it as committed and poisons only if a
+  marked for auto-checkpoint (`turso@4769a4b:core/storage/pager.rs:4286-4397`).
+  The guard treats it as committed and poisons only if a
   transaction remains open. Pinned by
   `claim_checkpoint_failed_is_durable.rs` so an upstream change is
   caught at the next pin bump.
 
   The claim is red at `4769a4b`. `abort()` does try to roll back
-  (`vdbe/mod.rs:2750-2755`), `Pager::rollback_tx` releases the WAL write
-  lock a second time (`storage/pager.rs:3166`), and the always-on
-  `turso_assert!` in `WalFile::end_write_tx` (`storage/wal.rs:3367`)
+  (`turso@4769a4b:core/vdbe/mod.rs:2750-2755`), `Pager::rollback_tx` releases the WAL write
+  lock a second time (`turso@4769a4b:core/storage/pager.rs:3166`), and the always-on
+  `turso_assert!` in `WalFile::end_write_tx` (`turso@4769a4b:core/storage/wal.rs:3367`)
   panics, so `COMMIT` panics instead of returning `CheckpointFailed`.
   The commit is durable regardless. Only an IO that reports write errors
   through the completion (io_uring, a host-supplied IO) reaches that
   path. Unix `PlatformIO` returns them directly, `commit_tx` swallows
-  the checkpoint error (`storage/pager.rs:3100-3106`), and `COMMIT`
+  the checkpoint error (`turso@4769a4b:core/storage/pager.rs:3100-3106`), and `COMMIT`
   returns `Ok`; that case is pinned green in the same file.
 
 ### 2026-11-25
@@ -892,7 +892,7 @@ Implementation-time decisions.
   is met. Merged into this branch, which had pinned `4769a4b`;
   `ff6103c3` contains `4769a4b`, so the branch takes the newer pin.
 - The `{name}-log` MVCC log rename has not landed at `ff6103c3`:
-  `core/storage/journal_mode.rs:61,90` still use
+  `turso@ff6103c:core/storage/journal_mode.rs:61,90` still use
   `db_path.with_extension("db-log")`. It needs another fork change and
   another pin bump.
 - Q: The control test `control_replay_resurrects_the_wiped_db` fails at
@@ -925,3 +925,10 @@ Implementation-time decisions.
   `PRAGMA foreign_keys = ON` in the init SQL, which here runs only on
   creation, so `turso_db::open` now runs the pragma on its connection
   before the init transaction, on every open.
+
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

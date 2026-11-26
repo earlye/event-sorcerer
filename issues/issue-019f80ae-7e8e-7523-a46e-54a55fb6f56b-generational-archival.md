@@ -52,8 +52,8 @@ per member.
 storage makes a read slow or failing, a fetch inside `apply()` is
 ambient nondeterminism, and a *failed* fetch is worse than divergence
 — an `apply()` that errors is the one genuine poison pill
-(`resolved-019f8c19-...:290-294`). The plugin contract does not currently
-*hand* a plugin anything archivable: `issue-01a08744-...:219-221`
+(`resolved-019f8c19-...#apply-must-be-total`). The plugin contract does not currently
+*hand* a plugin anything archivable: `issue-01a08744-...#plugins-invoked-per-part`
 describes what a plugin is invoked with — "per-part, with the whole
 bundle as context" — and that bundle's bytes are always warm. But it
 describes the input, not a prohibition on reaching further, so the

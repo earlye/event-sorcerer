@@ -31,17 +31,17 @@ That reconstruction is agent-mediated and lossy, which is the reason
   paper over.
 - Update the text that names `4b59a37` as the verified rev, if the
   claims still hold:
-  - `standards.md:111`
-  - `docs/adr/0003-turso-conformance-crate.md:71`
+  - `standards.md#verified-turso-revision`
+  - `docs/adr/0003-turso-conformance-crate.md#verified-turso-revision`
   - the "Green / Settled / Measured as of `4b59a37f`" notes in
     `turso-conformance/tests/claim_savepoint_rollback_to.rs` and
     `turso-conformance/tests/claim_bounded_eviction_chunk.rs`
 
 ## Relevant files
 
-- `event-sorcerer-sdk/Cargo.toml:8`: the unpinned `turso_core` git
+- `event-sorcerer-sdk/Cargo.toml:8@0e6d691`: the unpinned `turso_core` git
   dependency.
-- `turso-conformance/Cargo.toml:26`: the same dependency for the
+- `turso-conformance/Cargo.toml:26@0e6d691`: the same dependency for the
   conformance crate.
 - `Cargo.lock`, `turso-conformance/Cargo.lock`: where `4b59a37` is
   actually pinned.
@@ -58,3 +58,10 @@ That reconstruction is agent-mediated and lossy, which is the reason
 - `issues/issue-01a06d04-f91c-7313-a77c-84239746b746-run-turso-conformance-in-ci.md`:
   with CI running the conformance suite, a bump like this would be
   checked automatically.
+
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

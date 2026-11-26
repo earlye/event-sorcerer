@@ -79,13 +79,13 @@ This surfaced while grilling
 step wants to submit a real `group.created {id: group-id, name, rbac}`
 followed by `topic.created` for a group's standard topics (e.g. its
 metrics topic), atomically — vision.md's "Group bootstrap is an atomic
-event bundle" (Consistency and replication section, ~line 619-652).
+event bundle" (Consistency and replication section, `vision.md#group-bootstrap-metadata-projections`).
 That requires:
 
 - A real `Event` type: kind (`es-event-kind`, e.g. `topic.created`),
   topic, payload — replacing the current raw-bytes toy state machine.
 - All-or-nothing bundling — vision.md describes this as a
-  `multipart/mixed` demux mechanism (~line 1601-1605) governed by an
+  `multipart/mixed` demux mechanism (`vision.md#bundle-atomicity-atomic-or-lenient`) governed by an
   `atomic`/`lenient` policy. That axis is retired below in favour of a
   single `es-atomic` header defaulting to atomic; bootstrap needs the
   atomic behaviour, which is now the default rather than an opt-in.
@@ -105,9 +105,10 @@ was spun out as its own issue rather than absorbed there.
 - `api/src/routes/client.rs` — the current toy `/client/write`,
   `/client/read` harness; its doc comment already flags the state
   machine as a placeholder.
-- `vision.md` (Consistency and replication section, ~line 588-670) —
+- `vision.md` (Consistency and replication section, `vision.md#group-bootstrap-metadata-projections`) —
   the `group.created`/`topic.created` atomic-bundle bootstrap model.
-- `vision.md` (~line 1445-1605) — `es-event-kind`, `atomic` bundle
+- `vision.md` (`vision.md#publish-header-set` through
+  `vision.md#bundle-atomicity-atomic-or-lenient`) — `es-event-kind`, `atomic` bundle
   policy, `multipart/mixed` demux mechanism.
 - `event-sorcerer-sdk/src/types.rs` — `AppRequest { payload: Vec<u8> }`
   (openraft's `D`) and `AppResponse { log_index: u64 }`, the two types
@@ -215,6 +216,7 @@ Consequences:
   with the ordinary consequence that the effective cap can change with
   leadership, exactly as a rate limit would.
 
+<a name="bodies-copied-at-demux"></a>
 **Bodies are copied into event rows at demux; the bundle is not a
 storage location.** `apply()` splits the multipart message into parts
 and inserts them into the global per-group event store
@@ -222,6 +224,7 @@ and inserts them into the global per-group event store
 `parts[]` => `BEGIN` => `INSERT`xN => `COMMIT`. Nothing retains the raw
 multipart message past that point.
 
+<a name="pointer-design-rejected"></a>
 Considered and rejected: **a `bundles` table holding the raw message,
 with event rows as `(bundle-id, offset)` pointers into it.** Genuinely
 attractive — zero-copy demux, verbatim bytes retained for future
@@ -240,6 +243,7 @@ bundles `group.created` + `topic.created`; an ack bundles follow-ons
 bound for arbitrary topics), so one never-TTL part pins every
 short-TTL part's body in the same blob.
 
+<a name="bundles-table-recouples-compaction"></a>
 Also noted while rejecting it: a separate `bundles` table would
 substantially re-propose the `sorcery_events` pre-routing table that
 `per-group-storage-layout` already rejected, on that issue's own
@@ -306,7 +310,7 @@ the same conclusion the rejected pointer design was groping toward
 (membership *locates* an event, it doesn't *reference* another one —
 ADR-0001's distinction), without the retention leak. vision.md's "a
 bundle is itself an event, referable from its own parts' `es-links`"
-(~line 1704) is superseded.
+(`vision.md#bundle-is-itself-an-event`) is superseded.
 
 **Taxonomy, aligned across the two levels:** a **bundle** is a RAFT
 message — one multipart MIME message carrying 1+ events, one RAFT log
@@ -331,6 +335,7 @@ advances when unrelated topics commit, and it can't count how many
 events in its own topic it skipped. `events-api`'s
 `?since=`/`?until=`/`?length=` semantics need to say so.
 
+<a name="apply-must-be-total"></a>
 **Validation happens at two gates with different jobs, because
 `apply()` must be total.** Once an entry commits, every replica must
 apply it forever, including replicas that join later and replay it —
@@ -347,6 +352,8 @@ moves on. The poison pill is only an `apply()` that errors or panics.
   naming the bad parts and nothing enters the log. This applies
   regardless of the atomicity knob: **`lenient` never means "tolerate
   a malformed part,"** only "tolerate a dedup conflict."
+
+<a name="gate-2-is-deterministic"></a>
 - **Gate 2 — at apply time, on every replica.** Dedup conflicts, plus
   topic and authz concerns. These can't be settled at Gate 1 because
   another entry can commit between the leader's check and the apply,
@@ -380,6 +387,7 @@ wraps a bare `Vec<u8>`. Since a log entry *is* a bundle, this is the
 one concrete code change the issue implies, and the only part buildable
 against today's tree.
 
+<a name="entry-payload-is-raw-bytes"></a>
 Rejected: **a parsed `AppRequest { parts: Vec<EventPart> }`**, headers
 and body split out on the leader and replicated as a structure.
 Replication correctness would then depend on serde round-tripping
@@ -534,6 +542,8 @@ aggregate those into one diagnostic rather than N.
   Under event-at-a-time validation the context must report what
   actually applied, not what was submitted, or a plugin authorizes a
   later part against a state that never existed.
+
+<a name="plugin-effects-inside-transaction"></a>
 - **A plugin's effects must live entirely inside the transaction.**
   Anything outside SQL survives a rollback and breaks all-or-nothing.
 
@@ -690,7 +700,7 @@ implicit, recorded the way increment one's were:
   there and members are unaffected.
 - **A chunk carries no `cutoff` field — the cutoff is the entry's own
   `es-ingested-at`.**
-  `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md:177-178`
+  `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md#ttl-chunk-event-kinds`
   spells the payload `{ cutoff, max_events }`, but a cutoff in the body
   arrives from the client, while ADR 0005's requirement is that it be
   *leader-stamped*. The entry
@@ -931,7 +941,7 @@ Deferred, tracked separately:
   written inside the demux transaction? — A: **already settled by the
   merged code**, both ways. The state machine opens its own
   `state_machine.db`, separate from `raft_log.db`
-  (`storage/state_machine.rs:64`, `storage/log.rs:52`), so the event
+  (`storage/state_machine.rs:64@044156e`, `storage/log.rs:52@044156e`), so the event
   store joins the state machine's database, not the log's. And
   `last_applied_log` is already written inside the same transaction as
   the entry's payload, last per entry, deliberately — the watermark
@@ -941,7 +951,7 @@ Deferred, tracked separately:
   in-transaction plugin writes) inherit that without each needing its
   own proof.
 - Q: `apply()` wraps the *whole batch* of entries in one
-  `BEGIN`/`COMMIT` (`storage/state_machine.rs:209-227`). How does an
+  `BEGIN`/`COMMIT` (`storage/state_machine.rs apply() :209-227@044156e`). How does an
   `es-atomic: true` rejection unwind one bundle without discarding its
   batch-mates? — A: **`SAVEPOINT` per entry inside the existing batch
   transaction.** Naming, per **Bundle** in `CONTEXT.md`: the savepoint
@@ -1032,7 +1042,7 @@ Deferred, tracked separately:
 - Q: `state_machine.db` holds an `applied` table storing each bundle
   whole. Does it survive the demux? — A: no. It appears in no design
   document and holds a second copy of bytes the RAFT log already
-  carries; `per-group-storage-layout:46-56` had in fact already
+  carries; `per-group-storage-layout#per-topic-copies-purge-independently` had in fact already
   rejected a collapsed "applied" table by name, in favour of demux by
   the same deterministic `apply()` that runs on every member. It exists
   only as scaffolding from the period when `apply()` had no schema to
@@ -1045,7 +1055,7 @@ Deferred, tracked separately:
 - Q: Must the deletion of an expired event be deterministic across
   members, or may it stay local maintenance? — A: deterministic, and
   the reason is Gate 2. Dedup is `ON CONFLICT DO NOTHING` against live
-  event rows (`events-api:162-177` chose that substrate deliberately,
+  event rows (`events-api#dedup-against-live-event-rows` chose that substrate deliberately,
   so that dedup memory tracks the topic's own retention rather than
   RAFT's independent compaction cadence). A self-paced local sweep
   therefore decides a replicated verdict: at the same log index one
@@ -1059,7 +1069,7 @@ Deferred, tracked separately:
   deletion lag.** It appears to make presence irrelevant, but the
   predicate is `delete_after > now()`, and a wall-clock read inside
   `apply()` is precisely what the `ingestion_time` rule forbids
-  (`global-per-group-event-store:414-420`). It relocates the
+  (`global-per-group-event-store#ingestion-time-is-leader-assigned`). It relocates the
   nondeterminism rather than removing it.
 - Q: Does per-part deletion rescue the rejected pointer design, where
   event rows locate bodies rather than holding them? — A: yes, on the
@@ -1100,3 +1110,10 @@ Deferred, tracked separately:
   which is the same defect as an unsynchronised eviction sweep.
   Explored in
   `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

@@ -117,6 +117,7 @@ writing the *same* row, which must conflict. Without it a green claim
 is unfalsifiable: it could equally mean the probe never actually
 overlapped and the behaviour was never exercised.
 
+<a name="verified-turso-revision"></a>
 As of 2026-11-25 every current claim (MVCC conflict granularity,
 `ON DELETE CASCADE`, savepoint `ROLLBACK TO`, the bounded eviction
 chunk) passes against turso `ff6103c3`, so the suite is fully green
@@ -124,6 +125,7 @@ and holds no open NQAF asks. It stays in place as the
 regression guard for NQAF re-mirrors, which reconstruct fork changes
 lossily and could silently drop a behaviour the product depends on.
 
+<a name="cite-by-anchor-not-line"></a>
 ## Cross-document citations: anchors, not line numbers
 
 These docs cite each other constantly, and line numbers rot silently —
@@ -158,21 +160,78 @@ to do.
 carry an anchor without littering it. The two forms answer different
 questions and the choice is about intent:
 
-- `state_machine.rs:205-209@a27352f` — **evidentiary**: "this is what I
-  read." Permanent, verifiable with `git show a27352f:path`, and the
+- `state_machine.rs:205-209@5e65538` — **evidentiary**: "this is what I
+  read." Permanent, verifiable with `git show 5e65538:path`, and the
   same thing GitHub's `y` permalink produces. The right default for a
   claim resting on specific code.
 - `state_machine.rs apply()` — **navigational**: "read the current
   implementation." Tracks edits, which the sha form deliberately does
   not.
 
-Carry both where a reader might want either:
-`state_machine.rs apply() :205-209@a27352f`. The failure mode to avoid
-is a reader following an evidentiary citation expecting current code.
+**The default for our own code is both:**
+`state_machine.rs apply() :205-209@5e65538`. The reader gets the lines
+that the author read and the symbol to find today's version. Use the
+symbol alone only when the citation points at a whole function or
+type rather than at particular lines. The failure mode to avoid is a
+reader following an evidentiary citation expecting current code.
+
+**Code in another repository** puts the repository name and its sha
+first: `turso@<turso-sha>:core/storage/pager.rs:3114-3140`. The name
+comes first so that nobody looks the sha up in this repository. For
+turso, the sha is the `turso_core` revision in `Cargo.lock` at the
+commit that introduced the citation. Citations in `turso-conformance/`
+read `turso-conformance/Cargo.lock` instead; `just check-turso-pin`
+keeps the two equal. These citations are always evidence, so they
+have no symbol form.
+
+**Code from a crates.io dependency** uses the crate and its version:
+`openraft@0.9.24:src/core/sm/worker.rs:43-55`. Take the version from
+`Cargo.lock` at the commit that introduced the citation. A published
+version cannot change, so it is as permanent as a sha.
+
+**Text that mentions a line number without citing it**, such as a
+quoted old citation, a grill log entry or a panic location, ends with
+a marker: `<!-- not-a-citation -->` in markdown, `// not-a-citation`
+in Rust. Pasted output goes in a code block instead, because code
+blocks are exempt.
+
+**Resolved issues** are a record of what their author read. Pin their
+code citations to the sha that was current when the citation was
+written, and keep the line numbers. If you convert the citations in a
+resolved file after the fact, add a short note at the bottom of the
+file that says so.
 
 **Ordering constraint:** a sha cannot be cited before it exists, so
 **the target commits first and the reference second** — split the work
-across two commits where one change would otherwise contain both.
+across two commits where one change would otherwise contain both. A PR
+that cites its own commits must be merged with a merge commit, because
+a squash or rebase merge leaves those shas unreachable.
+
+`just check-citations` enforces these forms. It scans markdown outside
+code blocks and `//` comments in Rust. It skips the citations in this
+file, but the anchors that this file defines still count as targets.
+It fails on:
+
+- a line-number citation without `@<sha>`. The file name may end in
+  md, rs, toml, ts, py, yml, yaml, sh, lock, json, sql or c, or be a
+  short form such as `ADR 0005` or an issue's description. A symbol
+  followed by `:N` (`apply() :205`) and any backticked `:N` count too.
+  A citation that starts with any `<word>@<ref>:` prefix is into
+  another repository and passes.
+- a line number written as prose (`~line 843`).
+- a `file.md#anchor` with no matching `name="anchor"`. The file part
+  may also be shortened with `...` or be an issue's description. A
+  bare `#anchor` fails when no markdown file defines it, if it is
+  kebab-case or backticked. That includes GitHub heading links such as
+  `[toc](#some-heading)`. Anchors and their definitions must be
+  kebab-case. Use a bare `#anchor` only for an anchor in the same
+  file. For another file, name it (`vision.md#two-ttls`).
+- a sha that is not a commit in this repository.
+- a code fence that is never closed.
+
+It runs as the `citations` job in CI. A failure turns the PR red and
+should be treated as blocking, although GitHub does not enforce it on
+this repository's plan.
 
 ## Rust: background task cancellation
 

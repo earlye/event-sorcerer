@@ -43,7 +43,7 @@ deterministic input.
 **The dedup half.** Duplicate detection is `INSERT ... ON CONFLICT
 (id) DO NOTHING` against the live event rows, and the dedup window is
 deliberately the event's own retention rather than the log's:
-`issue-019f6760-...-events-api.md:162-165` — "Not against
+`issue-019f6760-...-events-api.md#dedup-against-live-event-rows` — "Not against
 `raft_events` — against the target topic's own `{topic-id}_events`
 table, whose retention matches that topic's own TTL rather than RAFT's
 independent compaction cadence." (Written before
@@ -55,14 +55,14 @@ there is no tombstone table, no id index, no bloom filter.
 **The eviction half.** Eviction is a chunked loop, each chunk its own
 small transaction, paced by a configurable **nicety duration** and
 falling back to an idle cadence when caught up
-(`issue-019f67cd-...-per-group-storage-layout.md:185-209`), executing
-`DELETE WHERE delete_after < now()` (`:235`). `now()` is read by
+(`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), executing
+`DELETE WHERE delete_after < now()` (`issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`). `now()` is read by
 whichever process runs the sweep, at whatever moment it runs.
-`docs/adr/0004-...:45-47` names eviction explicitly as a writer
+`docs/adr/0004-...#eviction-is-a-background-writer` names eviction explicitly as a writer
 distinct from `apply()` — "The shared event-store table has exactly
 one latency-sensitive writer (`apply()`); its other writers — chunked
 TTL eviction and `recalculateExisting` — are background and
-latency-insensitive" — and `:55-56` records that turso's row-granular
+latency-insensitive" — and `0004-one-shared-event-store-table-per-group.md#row-granularity-is-a-performance-property` records that turso's row-granular
 conflict detection lets it "run genuinely concurrently with `apply()`".
 So the event store has a second writer that is unsynchronised with the
 log.
@@ -76,16 +76,16 @@ bytes, different state and different `AppResponse`. Nothing in the
 input distinguishes the two outcomes.
 
 **What this contradicts.**
-`resolved-019f8c19-...-event-bundle-mechanism.md:303-310` places dedup at
+`resolved-019f8c19-...-event-bundle-mechanism.md#gate-2-is-deterministic` places dedup at
 Gate 2 on the grounds that apply-time state is identical everywhere:
 dedup conflicts "are perfectly deterministic at
 Gate 2 since the state they read is an Atomic-tier projection
 maintained by the same `apply()` — every replica sees identical state
 at that exact log index." Two things are wrong with that as applied to
 the event store. The state is not maintained by `apply()` alone —
-`docs/adr/0004-...:45-47` names two other writers. And the claim was
+`docs/adr/0004-...#eviction-is-a-background-writer` names two other writers. And the claim was
 widened without argument from the one it derives from:
-`issue-019f67cd-...:140-145` establishes it for **topic and authz
+`issue-019f67cd-...#apply-time-validation-is-deterministic` establishes it for **topic and authz
 state** — "every replica reads identical topic/authz state at the same
 log index, so an apply-time rejection is a consistent decision rather
 than a divergence." Topic and authz state have no TTL and no
@@ -95,7 +95,7 @@ was extended to.
 
 **The vocabulary for this already exists in the repo, twice, without
 being pointed here.**
-`issue-019f6bef-...-global-per-group-event-store.md:414-420` fixes a
+`resolved-019f6bef-...-global-per-group-event-store.md#ingestion-time-is-leader-assigned` fixes a
 sibling defect: `delete_after = ingestion_time + ttl` is
 replicated state, so `ingestion_time` "must be **leader-assigned
 pre-commit and carried inside the log entry**, never `now()` read in
@@ -117,7 +117,7 @@ and make expiry a read-side predicate: an expired-but-present row is
 invisible, so physical divergence stops mattering. It does not work
 for dedup. The predicate is `delete_after > now()`, and evaluating it
 inside `apply()` is a wall-clock read inside `apply()` — exactly what
-`issue-019f6bef-...:414-420` forbids, for exactly the same reason.
+`resolved-019f6bef-...#ingestion-time-is-leader-assigned` forbids, for exactly the same reason.
 Members applying the same entry at different wall-clock moments get
 different answers. The nondeterminism is relocated from the sweep into
 the predicate, not removed.
@@ -156,18 +156,19 @@ wrong for what replaces it, too, since "requested" carries exactly the
 advisory framing this resolution removes.
 
 The pattern is established and named.
-`issue-01a08744-...-plugin-lifecycle.md:118-124` states it in general
+`issue-01a08744-...-plugin-lifecycle.md#log-anchored-trigger` states it in general
 form for checkpointing: "an ordinary event whose `apply()` handler
 fires the local trigger. Because apply is ordered, every member fires
 it at exactly the same *state* — applying entry N means the state
 machine is precisely post-N, whatever the wall-clock time or however
-far behind the member was." The same file, `:126-130`, observes that
+far behind the member was." The same file, `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming`, observes that
 this is "Not a one-off pattern" and is "Worth naming as a convention
 rather than inventing twice." Routine TTL eviction is the third
 instance.
 
 ## The mechanism
 
+<a name="ttl-chunk-event-kinds"></a>
 **Two event kinds, one per target table**, since the event store and
 the projection store have deliberately independent TTLs
 (`vision.md#two-ttls`) and so may want independent chunk sizing and
@@ -196,16 +197,16 @@ drafted expecting the stock-SQLite situation, where
 `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`. Turso has no such flag, and
 returns `ParseError("ORDER BY clause is not supported in DELETE")`,
 which invites the conclusion that its grammar lacks the clause. It
-does not: `sqlite/parser/src/parser.rs:4639-4659` parses `order_by`
+does not: `turso@4b59a37:sqlite/parser/src/parser.rs:4639-4659` parses `order_by`
 and `limit` into `Stmt::Delete` and even enforces SQLite's coupling
 rule ("ORDER BY without LIMIT on DELETE"). The refusal is an
 unconditional guard in the **translator**,
-`core/translate/mod.rs:287-289`, and reads as a `ParseError` only
+`turso@4b59a37:core/translate/mod.rs:287-289`, and reads as a `ParseError` only
 because `bail_parse_error!` is the macro it uses.
 
 So an NQAF ask *is* possible here, contrary to what this issue first
-recorded — and it is **deferred rather than filed** (2026-09-16). ADR
-0003 `:53-55` calls a failing conformance test "the strongest form of
+recorded — and it is **deferred rather than filed** (2026-09-16). ADR 0003
+(`docs/adr/0003-turso-conformance-crate.md#failing-test-is-the-nqaf-ask`) calls a failing conformance test "the strongest form of
 the NQAF ask ... the patch prompt ships with its own reproducer, and
 the same test becomes the acceptance check when the patch lands", and
 `claim_4b`'s `direct_chunk` already is that reproducer: the grammar
@@ -252,7 +253,7 @@ to reach this on its own. The avenue is open and unused.
   explicitly not a turso claim.** `delete_after = NULL` is the
   never-evict marker, and `generational-archival` now leans on it too,
   since a bytes-only archive keeps the row with `delete_after = NULL`.
-  `issue-019f6bef-...:145-152` settles the semantics and declines to
+  `resolved-019f6bef-...#null-delete-after-never-evicts` settles the semantics and declines to
   pin them: "any comparison against `NULL` evaluates to `NULL`, not
   `TRUE`, so `WHERE delete_after < now()` naturally excludes
   null-`delete_after` rows ... This is ANSI SQL behavior, not a
@@ -341,7 +342,7 @@ loop:
   across many rows and manufactures a backlog instantly.
 
 **The nicety duration is retired, not ported.** It existed because
-eviction was a concurrent second writer (`docs/adr/0004-...:55-56`)
+eviction was a concurrent second writer (`docs/adr/0004-...#row-granularity-is-a-performance-property`)
 contending for the table with no shared queue to arbitrate. There is
 now a shared queue and it arbitrates: everything funnels through one
 serial applier (`state_machine.rs apply() :205-209@5e65538`), a FIFO, so a publish
@@ -362,7 +363,7 @@ stall length* against *log traffic*. A million-row backlog at chunk
 1000 is 1000 entries and 1000 bounded stalls; at chunk 100, 10000
 entries and shorter stalls. The old knob's
 group-default-with-per-topic-override scoping
-(`issue-019f67cd-...:200-209`) does not carry over either, since one
+(`issue-019f67cd-...#nicety-duration`) does not carry over either, since one
 chunk sweeps a whole shared table against a group-wide cutoff and has
 no per-topic meaning.
 
@@ -384,7 +385,7 @@ Enumerating Gate 2's readers goes stale on every new feature. The
 standing rule instead, now in `CONTEXT.md` as **apply-visible state**:
 **everything `apply()` reads must be a deterministic function of the
 log prefix**, with **log-anchored** naming the trigger half — a name
-`issue-01a08744-...:126-130` explicitly asked for.
+`issue-01a08744-...#convention-worth-naming` explicitly asked for.
 
 The line is *what the log determined*, not where the bytes live. An
 event's body and headers arrived through the log and are apply-visible
@@ -408,9 +409,9 @@ Two operative rules fall out:
   Anything wanting historical bodies at apply time is asking for a
   possible cold-storage fetch inside the state machine, and a *failed*
   fetch is worse than divergence — an `apply()` that errors is the one
-  genuine poison pill (`resolved-019f8c19-...:290-294`). Nothing in the
+  genuine poison pill (`resolved-019f8c19-...#apply-must-be-total`). Nothing in the
   plugin contract hands a plugin a historical body today —
-  `issue-01a08744-...:219-221` scopes the invocation *input* to the
+  `issue-01a08744-...#plugins-invoked-per-part` scopes the invocation *input* to the
   bundle being applied — but it describes what a plugin is given
   rather than forbidding it to reach further, which is why this is
   stated as a rule here rather than cited as one there.
@@ -426,7 +427,7 @@ Two operative rules fall out:
   is defensible; it needs stating rather than discovering.
 - **Eviction work moves onto `apply()`'s critical path.** The
   chunking and pacing design at
-  `issue-019f67cd-...-per-group-storage-layout.md:185-209` assumed
+  `issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks` assumed
   eviction was off to the side and latency-insensitive. Under this
   resolution eviction occupies the applier instead. That design has
   now been revisited rather than merely flagged: chunking survives as
@@ -478,7 +479,7 @@ is deferred rather than answered:**
   no longer exists as a concept. Its surgical
   `events.evict_immediately` half is unaffected — it deletes directly
   rather than setting `delete_after`, which is why its own Atomic-tier
-  argument (`#atomic-tier-argument`) held all along.
+  argument (`issue-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`) held all along.
 - **What chunk size is actually right?** Currently reasoned about but
   not measured, and it is the knob trading stall length against log
   traffic. Wants a benchmark, in the same category as
@@ -495,38 +496,38 @@ is deferred rather than answered:**
 ## Relevant files
 
 - `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
-  dedup's substrate and window (`:162-177`).
+  dedup's substrate and window (`issue-019f6760-...-events-api.md#dedup-against-live-event-rows`).
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
-  — the chunking and pacing design (`:185-209`), the uniform eviction
-  query (`:235`), and the Atomic-tier determinism argument this
-  extends (`:140-145`).
+  — the chunking and pacing design (`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), the uniform eviction
+  query (`issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`), and the Atomic-tier determinism argument this
+  extends (`issue-019f67cd-...-per-group-storage-layout.md#apply-time-validation-is-deterministic`).
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
   — `delete_after`, the governing TTL, and the `ingestion_time`
-  determinism fix (`:414-420`) that is this issue's precedent.
+  determinism fix (`resolved-019f6bef-...-global-per-group-event-store.md#ingestion-time-is-leader-assigned`) that is this issue's precedent.
 - `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
-  — `events.gc_requested` (`#gc-requested`) and the Atomic-tier
+  — `events.gc_requested` (`issue-019f80ab-...-events-evict-immediately.md#gc-requested`) and the Atomic-tier
   argument whose contrapositive is this issue
-  (`#atomic-tier-argument`).
+  (`issue-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`).
 - `issues/issue-01a08744-476f-7866-abff-c4e6e8d7f1fc-plugin-lifecycle.md`
   — the ordinary-event-fires-a-local-trigger convention
-  (`:118-130`).
+  (`issue-01a08744-...-plugin-lifecycle.md#log-anchored-trigger`, `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming`).
 - `issues/issue-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
   — a second wall-clock trigger, resolved here as safe once re-scoped
-  to bytes-only (`#the-proposal`, `#grace-period`).
+  to bytes-only (`issue-019f80ae-...-generational-archival.md#the-proposal`, `issue-019f80ae-...-generational-archival.md#grace-period`).
 - `issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — hardlinked lifetimes, the two storage shapes, and the
   no-replicated-state-depends-on-shape invariant this issue's
   apply-visible rule generalises.
 - `vision.md` — projection TTL as a second independent TTL
-  (`#two-ttls`), projection writes as ordinary events
-  (`#projection-writes-are-events`), the conditional-ordering guard
-  (`#conditional-ordering-guard`), the three placement tiers
-  (`#placement-tiers`), and open `6924`, whose refresh-on-read arm this
+  (`vision.md#two-ttls`), projection writes as ordinary events
+  (`vision.md#projection-writes-are-events`), the conditional-ordering guard
+  (`vision.md#conditional-ordering-guard`), the three placement tiers
+  (`vision.md#placement-tiers`), and open `6924`, whose refresh-on-read arm this
   issue closes.
 - `CONTEXT.md` — **Log-anchored** and **Apply-visible state**, added by
   this grill.
 - `docs/adr/0004-one-shared-event-store-table-per-group.md` — names
-  eviction as a concurrent second writer (`:44-58`).
+  eviction as a concurrent second writer (`0004-one-shared-event-store-table-per-group.md#eviction-is-a-background-writer`).
 - `docs/adr/0005-log-driven-ttl-eviction.md` — the decision recorded
   here. Its "that design needs revisiting on its own terms" and
   "`generational-archival` is left inconsistent" consequences are both
@@ -580,7 +581,7 @@ is deferred rather than answered:**
   correction beneath it quotes that sentence verbatim in order to date
   it ("written before `file-backed-bundle-storage`"). Rewriting the
   quoted text would break the quotation, which is the failure
-  `issue-01a0ab3e-...-citations-by-anchor-not-line.md` exists to stop.
+  `resolved-01a0ab3e-...-citations-by-anchor-not-line.md` exists to stop.
   Preserve-and-layer is the house convention precisely for this.
 
 ### 2026-09-14
@@ -602,7 +603,7 @@ is deferred rather than answered:**
   is the single outer commit, not idempotence.)
 - Q: Does the **nicety duration** survive? — A: **No, retired.** It
   existed because eviction was a concurrent second writer
-  (`docs/adr/0004-...:55-56`) contending for the table with no shared
+  (`docs/adr/0004-...#row-granularity-is-a-performance-property`) contending for the table with no shared
   queue to arbitrate. There is now a shared queue and it arbitrates: a
   publish submitted while chunk N applies lands between N and N+1
   automatically. The driving loop is closed on the `AppResponse`
@@ -709,7 +710,7 @@ is deferred rather than answered:**
   total work, different distribution. This is the revisiting
   `docs/adr/0005-...` called for, not a rename: the old knob's
   group-default-with-per-topic-override scoping
-  (`issue-019f67cd-...:200-209`) does not carry over either, since one
+  (`issue-019f67cd-...#nicety-duration`) does not carry over either, since one
   chunk sweeps the whole shared table against a group-wide cutoff and
   has no per-topic meaning.
 - Q: Is ttl-manager leader-only? — A: **No.** It submits like any other
@@ -746,7 +747,7 @@ is deferred rather than answered:**
   reads must be a deterministic function of the log prefix**, now
   named **apply-visible state** in `CONTEXT.md`, alongside
   **log-anchored** for the trigger half (a name
-  `issue-01a08744-...:126-130` explicitly asked for).
+  `issue-01a08744-...#convention-worth-naming` explicitly asked for).
 - Q: Are files on disk excluded from apply-visible state? — A: **No —
   the line is what the log determined, not where the bytes live.** An
   event's body and headers came through the log and are apply-visible
@@ -845,9 +846,9 @@ is deferred rather than answered:**
   archived body.** Cold storage makes a read slow or failing; a fetch
   inside `apply()` is ambient nondeterminism, and a *failed* fetch is
   worse than divergence — it is an `apply()` that errors, which
-  `resolved-019f8c19-...:290-294` names as the one genuine poison pill.
+  `resolved-019f8c19-...#apply-must-be-total` names as the one genuine poison pill.
   The plugin contract does not currently hand a plugin anything
-  archivable: `issue-01a08744-...:219-221` describes the invocation
+  archivable: `issue-01a08744-...#plugins-invoked-per-part` describes the invocation
   input as the bundle being applied — "invoked per-part, with the
   whole bundle as context — what came before (already applied), what
   comes after (not yet)", where "what came before" means earlier parts
@@ -859,3 +860,10 @@ is deferred rather than answered:**
   historical bodies at apply time is asking for a cold-storage fetch
   inside the state machine, and the answer is no regardless of
   archival.
+
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

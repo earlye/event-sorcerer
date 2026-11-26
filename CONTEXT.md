@@ -130,6 +130,7 @@ it, since learners don't affect quorum).
 _Avoid_: read replica (acceptable as a plain-English gloss, not as the
 canonical term)
 
+<a name="bundle-has-address-not-identity"></a>
 **Bundle**:
 A RAFT message: one multipart MIME message carrying **1 or more
 events**, applied as exactly one RAFT log entry. Addressed `(group,

@@ -33,11 +33,11 @@ the crates, not assumed):
 
 - **`multer` 3.1.0** — copies twice. `StreamBuffer::poll_stream`
   unconditionally does `self.buf.extend_from_slice(&data)`
-  (`src/buffer.rs:48`), so the whole body lands in multer's own
+  (`multer@3.1.0:src/buffer.rs:48`), so the whole body lands in multer's own
   `BytesMut` regardless of input; its internal slicing after that is
   zero-copy (`split_to().freeze()`), but `Field::bytes()` then builds a
   fresh `BytesMut` and copies each chunk in again
-  (`src/field.rs:125-130`). `.chunk()` can dodge the second copy only
+  (`multer@3.1.0:src/field.rs:125-130`). `.chunk()` can dodge the second copy only
   when the field happens to be contiguous.
 - **`mailparse`** — headers borrow from the input; `get_body_raw()`
   allocates.
@@ -155,3 +155,10 @@ payload becomes a JSON number array.
   the apply path moves instead of cloning. No criterion benchmark. A
   request span to put client identity in the warning was offered and not
   taken.
+
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

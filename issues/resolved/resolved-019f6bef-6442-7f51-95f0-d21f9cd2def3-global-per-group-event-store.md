@@ -51,6 +51,7 @@ comparable system, and is expected to matter for other applications
 too — any `client-sdk` consumer should be able to query it, not just
 the admin UI.
 
+<a name="link-edges-fk-cascade"></a>
 **Concrete design: a dedicated `link_edges` table** — `(link_key,
 target_id, source_id)`, one row per entry in an event's `es-links`
 map. An event with id `C` and `es-links: {"physical": "A"}` produces
@@ -118,7 +119,7 @@ against its own wall clock deletes at a time unrelated to any log
 index, so at the same index one member still holds an expired row and
 another does not. That is invisible until something reads those rows to
 make a replicated decision — and Gate 2's dedup does exactly that, by
-design (see the idempotency entry in `events-api:162-177`, which chose
+design (see the idempotency entry in `events-api#dedup-against-live-event-rows`, which chose
 live event rows as the dedup substrate so that dedup memory would track
 the topic's own retention rather than RAFT's compaction cadence). The
 cutoff must therefore come from the log rather than from `now()`; see
@@ -148,6 +149,7 @@ can use a plain, native `FOREIGN KEY ... ON DELETE CASCADE` pointing
 dynamic targets) that no longer exists once everything collapses into
 one table.
 
+<a name="null-delete-after-never-evicts"></a>
 **`delete_after = NULL` means never-evict — no special-casing needed.**
 Standard SQL comparison semantics already do the right thing: any
 comparison against `NULL` evaluates to `NULL`, not `TRUE`, so `WHERE
@@ -160,6 +162,7 @@ removed later by an explicit admin purge, and `link_edges`'
 FK+CASCADE still fires correctly regardless of *why* a row was
 deleted.
 
+<a name="delete-after-from-ingestion-time"></a>
 **Retroactive TTL changes are still possible — per-event TTL isn't a
 one-way door, it just makes them explicit instead of implicit.**
 *(Moved to
@@ -482,7 +485,9 @@ nothing in this design is waiting on the storage engine any more.
   `source_id`. Positions now live in their own `es-positions` header and
   their own table, so every `link_edges` value is a local event id and
   the FK claim holds with no exceptions.
-- **`ingestion_time` (~line 141) has an unstated determinism
+
+<a name="ingestion-time-is-leader-assigned"></a>
+- **`ingestion_time` (`#delete-after-from-ingestion-time`) has an unstated determinism
   requirement.** `delete_after = ingestion_time + ttl` is replicated
   state, so `ingestion_time` must be **leader-assigned pre-commit and
   carried inside the log entry**, never `now()` read in `apply()` — or
@@ -568,3 +573,9 @@ nothing in this design is waiting on the storage engine any more.
   headers on install; a duplicate event, which `apply()` detects with
   a read before inserting, adds no edges.
 
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._

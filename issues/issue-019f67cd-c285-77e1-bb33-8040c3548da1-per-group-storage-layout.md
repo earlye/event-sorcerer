@@ -52,6 +52,7 @@ their logical expiry if RAFT only compacts infrequently.
 > topics-as-ordinary-events, and the chunked/self-paced eviction loop
 > with its nicety duration.
 
+<a name="per-topic-copies-purge-independently"></a>
 **Resolution: one physical row set per topic, not one shared log.**
 The RAFT consensus log itself (append/vote/leader-election — the
 mechanical protocol data) stays one thing per group, but the
@@ -92,6 +93,7 @@ creation is low-volume, the whole metadata projection (name + RBAC
 together) stays at the Atomic tier rather than splitting fields across
 tiers.
 
+<a name="one-file-per-group-many-tables"></a>
 **Storage layout: one shared turso file per group, many tables, not
 one file per topic/type.** Considered and rejected: physically
 separate files per topic/projection-type (`log_{id}.db`,
@@ -176,6 +178,7 @@ is far more natural as one multi-row insert into a shared table than as
 inserts across N dynamically-named ones. Not closed, but the lean has
 shifted; see that issue for the full set of carried-in notes.
 
+<a name="apply-time-validation-is-deterministic"></a>
 **This issue's Atomic-tier argument got its payoff.** The claim that
 routing and authz "can't tolerate a gap between event committed and
 derived state visible" is exactly what makes apply-time validation
@@ -226,6 +229,7 @@ itself if needed) is follow-on work.
 
 ### 2026-07-16
 
+<a name="eviction-always-chunks"></a>
 - Q: How does TTL eviction actually execute against a `{topic-id}_events`
   table without risking one huge, lock-holding transaction (e.g. right
   after an operator *reduces* a topic's TTL, creating a large one-time
@@ -244,6 +248,8 @@ itself if needed) is follow-on work.
   limit means caught-up, and the loop falls back to the normal idle
   cadence. This gives fast, unattended catch-up after a TTL reduction
   without one big transaction, while staying cheap in steady state.
+
+<a name="nicety-duration"></a>
 - Q: Should catch-up run at full speed (zero delay between full
   chunks)? — A: No — an operator-tunable **nicety duration**, an ISO
   8601 duration string (e.g. `PT0.5s`, default `PT0S`), inserted
@@ -268,13 +274,14 @@ itself if needed) is follow-on work.
 
 ### 2026-09-03
 
+<a name="uniform-eviction-delete"></a>
 - Propagated from `resolved-019f76f4-...`'s grill. **This issue's
   per-topic-table split is superseded** — see the note at the top and
   `docs/adr/0004-one-shared-event-store-table-per-group.md`. The MVCC
   argument for disjoint per-topic tables assumed concurrent
   topic-vs-topic writers, which the write path does not produce:
   openraft's `RaftCore` is one task and `apply` is `&mut self`
-  (`state_machine.rs:202`), so every published event — however many
+  (`state_machine.rs apply() :202@0ff0c1f`), so every published event — however many
   publishers or **Event apprentices** on however many connections —
   funnels into one serial applier. The eviction chunking/pacing design
   in the entries above is unaffected and still applies, now against

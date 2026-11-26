@@ -16,20 +16,22 @@
 //! and the next two is from `4769a4b`. `Pager::commit_wal` (`core/storage/pager.rs`)
 //! writes the frames to `{name}-wal` (`WaitWrites`, 4286), fsyncs it under the
 //! default `SyncMode::Full` (`WaitSync`, 4328; the default is set at
-//! `core/lib.rs:2321`), publishes the frames (`WalCommitDone`, 4385), and only then
-//! marks the commit for `AutoCheckpoint` (4394-4397). That happens when the WAL holds
-//! more than 1000 unbackfilled frames (`should_checkpoint`, `core/storage/wal.rs:3852`;
-//! the threshold is fixed at 4620 and no pragma changes it). `Pager::commit_tx`
-//! releases the WAL write lock (3123) before it runs that checkpoint (3091). An IO
-//! error that the checkpoint yields back to the VDBE is wrapped as `CheckpointFailed`
-//! because `pager.is_checkpointing()` (`core/vdbe/mod.rs:1738-1752`).
+//! `turso@4769a4b:core/lib.rs:2321`), publishes the frames (`WalCommitDone`, 4385),
+//! and only then marks the commit for `AutoCheckpoint` (4394-4397). That happens when
+//! the WAL holds more than 1000 unbackfilled frames (`should_checkpoint`,
+//! `turso@4769a4b:core/storage/wal.rs:3852`; the threshold is fixed at 4620 and no
+//! pragma changes it). `Pager::commit_tx` releases the WAL write lock (3123) before it
+//! runs that checkpoint (3091). An IO error that the checkpoint yields back to the
+//! VDBE is wrapped as `CheckpointFailed` because `pager.is_checkpointing()`
+//! (`turso@4769a4b:core/vdbe/mod.rs:1738-1752`).
 //!
 //! History: the main test was red at `4769a4b`. The comment there says that
 //! `abort()` will not roll back, but it does try: `COMMIT`'s program can autocommit,
 //! so the `TxnCleanup::None` arm called `rollback_current_txn`
-//! (`core/vdbe/mod.rs:2750-2755`). `Pager::rollback_tx` still saw a `Write`
-//! transaction and called `wal.end_write_tx()` a second time (`pager.rs:3166`), and
-//! the `turso_assert!` in `WalFile::end_write_tx` (`wal.rs:3367`, always on)
+//! (`turso@4769a4b:core/vdbe/mod.rs:2750-2755`). `Pager::rollback_tx` still saw a
+//! `Write` transaction and called `wal.end_write_tx()` a second time
+//! (`turso@4769a4b:core/storage/pager.rs:3166`), and the `turso_assert!` in
+//! `WalFile::end_write_tx` (`turso@4769a4b:core/storage/wal.rs:3367`, always on)
 //! panicked. So at `4769a4b`, `COMMIT` never returned `CheckpointFailed`, and the
 //! caller got a panic. The commit was durable all the same: the reopen found the row.
 //!
@@ -37,9 +39,10 @@
 //! `CheckpointFailed`, or the panic at `4769a4b`. That means io_uring or a
 //! host-supplied IO.
 //! Unix `PlatformIO` returns `pwrite`/`pwritev`/`fsync` errors directly
-//! (`core/io/unix.rs:372, 442, 483`). The checkpoint then fails with `Err`,
-//! `commit_tx` logs and discards that error (`pager.rs:3100-3106`), and `COMMIT`
-//! returns `Ok`. The second test pins that, and it is green.
+//! (`turso@4769a4b:core/io/unix.rs:372,442,483`). The checkpoint then fails with
+//! `Err`, `commit_tx` logs and discards that error
+//! (`turso@4769a4b:core/storage/pager.rs:3100-3106`), and `COMMIT` returns `Ok`.
+//! The second test pins that, and it is green.
 //!
 //! The fault is injected by [`FaultyIo`], a `PlatformIO` wrapper whose files fail
 //! writes and fsyncs to one target file once armed. Only a checkpoint writes the main
@@ -399,8 +402,8 @@ fn probe(tag: &str, target: Target, delivery: Delivery, blob: usize) -> Probe {
     let db_file_changed = db_file_len(&path) != db_len;
 
     // Turso's process-wide registry hands a still-live `Database` back for the same
-    // file (`core/lib.rs:1267-1269`), and that would answer from its own pager, not
-    // from disk. It holds only a `Weak`, so once the last strong ref is gone the
+    // file (`turso@4769a4b:core/lib.rs:1267-1269`), and that would answer from its own
+    // pager, not from disk. It holds only a `Weak`, so once the last strong ref is gone the
     // reopen builds a new `Database` from the files. Dropping is closer to a restart
     // than `open_with_flags_bypass_registry`, which would also need its own
     // `DatabaseStorage`.

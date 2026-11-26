@@ -184,6 +184,8 @@ logic).
   a separate percent-encoding pass on this field. All prior mentions
   of "parent map"/`parent-{view}` in this log and in `vision.md` are
   superseded by `links`/`links: {...}`.
+
+<a name="dedup-against-live-event-rows"></a>
 - Q: Idempotency — how is a duplicate publish (same `id`) detected and
   handled? — A: Not against `raft_events` — against the target
   topic's own `{topic-id}_events` table, whose retention matches that

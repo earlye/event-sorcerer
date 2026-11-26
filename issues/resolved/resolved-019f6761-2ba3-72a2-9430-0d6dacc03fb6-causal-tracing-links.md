@@ -42,14 +42,15 @@ is just a raft-of-one group. See "Resolved design" below.
   *links* design work happened (see Grill Log), plus the header set and
   the `ON CONFLICT (id) DO NOTHING` dedup that `es-positions` merging
   composes with.
-- `vision.md` (~line 893-903) — the raft-of-one/embedded-library model
+- `vision.md` (`vision.md#raft-of-one-is-a-local-log`) — the raft-of-one/embedded-library model
   that turns out to already describe a client-as-apprentice.
-- `vision.md` (~line 755-780, 846) — the no-cross-group-ordering
+- `vision.md` (`vision.md#no-global-order-across-peers`,
+  `vision.md#clinic-ttls-must-span-disconnection`) — the no-cross-group-ordering
   argument, and the open replication-lag-vs-TTL question the lag
   measurement serves.
-- `issues/issue-019f6bef-...-global-per-group-event-store.md` —
-  `link_edges` (~line 54-76), whose FK claim this corrects, and
-  `ingestion_time` (~line 141), which shares the leader-assignment
+- `issues/resolved/resolved-019f6bef-...-global-per-group-event-store.md` —
+  `link_edges` (`resolved-019f6bef-...-global-per-group-event-store.md#link-edges-fk-cascade`), whose FK claim this corrects, and
+  `ingestion_time` (`resolved-019f6bef-...-global-per-group-event-store.md#delete-after-from-ingestion-time`), which shares the leader-assignment
   requirement.
 - `issues/issue-019f6762-...-minimal-admin-scoped-authz.md` — the
   `replicate` scope that gates position entries.
@@ -108,7 +109,7 @@ per-topic publish authz that already exists. The `replicate`-scope gate
 first recorded here **collapsed** once clients turned out to be
 apprentices: an apprentice pushing its own copy upstream and a
 replicator forwarding someone else's are structurally the same
-operation — `vision.md` ~line 843 says so directly ("both are just the
+operation — `vision.md#upstream-never-dials` says so directly ("both are just the
 clinic acting as an ordinary outbound client of the upstream") — so
 there is no publisher class left to gate on. Entries are unverifiable
 claims either way. A copy's own entry is server-appended at publication
@@ -178,7 +179,7 @@ leader-assigned pre-commit and carried inside the log entry, never
 `now()` in `apply()`, or members diverge.
 
 **Apprentices.** A client keeping a local log is a single-voter group
-(`vision.md` ~line 893-903), so its entries are ordinary triples under
+(`vision.md#raft-of-one-is-a-local-log`), so its entries are ordinary triples under
 its own self-minted UUIDv7 group id. Hard invariant: an apprentice may
 reuse its group id across restarts **only if** its index is durably
 monotonic across restarts; otherwise it must mint a fresh id at every
@@ -270,7 +271,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
 ### 2026-09-02
 
 - Q: `link_edges`
-  (`issue-019f6bef-...-global-per-group-event-store.md`, ~line 54-76)
+  (`resolved-019f6bef-...-global-per-group-event-store.md#link-edges-fk-cascade`)
   gives every `es-links` entry two `FOREIGN KEY ... ON DELETE CASCADE`
   columns into the group's own event store, and leans on both columns
   targeting that one table as the reason no custom cleanup trigger is
@@ -285,8 +286,8 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   for position-valued keys, a uniform string encoding of positions, or
   by pulling positions out of `es-links` altogether? — A: Pull them
   out. A link references *another event*; a position locates *this*
-  event — they only ever shared a map for the convenience `vision.md`
-  (~line 110) brags about ("no separate replication metadata concept is
+  event — they only ever shared a map for the convenience
+  `vision.md:108-109@44440bc` brags about ("no separate replication metadata concept is
   needed"), and that convenience is exactly what breaks the schema.
   With positions gone, `es-links` is uniformly `name -> local event
   id`, string-valued, and `link_edges`' two-FK-CASCADE design holds
@@ -294,8 +295,8 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
 - Q: Locally-produced events have positions too — is this really a
   replica-only concept? — A: No, and framing it as one was the original
   mistake. `log_index` is already server-emitted read-side metadata on
-  subscribe delivery (`vision.md` ~line 1540) and deliberately absent
-  from the publish header set (~line 1443-1470): a publisher can't
+  subscribe delivery (`vision.md:1540@44440bc`) and deliberately absent
+  from the publish header set (`vision.md#publish-header-set`): a publisher can't
   supply it, since the index doesn't exist until the log appends the
   entry. So a local position already exists in the model — just
   unnamed, and under-specified next to `CONTEXT.md`'s canonical Event
@@ -340,8 +341,8 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   foreign group, and `vision.md` puts group discovery/placement out of
   scope. Two consequences to carry forward: provenance entries are
   **claims by the publisher**, advisory rather than authoritative
-  (consistent with the "best-effort ordering" framing at `vision.md`
-  ~line 107), so an ordinary client can forge them and authz may want
+  (consistent with the "best-effort ordering" framing at
+  `vision.md:108@5f2c254`), so an ordinary client can forge them and authz may want
   the header restricted to replicator-class identities; and
   sender-local truncation is what caps per-event provenance size.
   (**Corrected 2026-09-03** — this originally claimed truncation was
@@ -383,11 +384,11 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   never `now()` read in `apply()` — otherwise every member computes a
   different value and replicated state diverges. The same latent
   requirement applies to `ingestion_time` in
-  `issue-019f6bef-...-global-per-group-event-store.md` (~line 141),
+  `resolved-019f6bef-...-global-per-group-event-store.md#delete-after-from-ingestion-time`,
   which that issue never states; a copy's own-entry stamp and its
   ingestion time should be one leader-assigned reading, not two.
   Note this does mean a group stores *other* groups' clock readings, in
-  `group-observed-at`. That is reconciled with `vision.md` ~line 762-770
+  `group-observed-at`. That is reconciled with `vision.md#no-global-order-across-peers`
   not by avoiding foreign clocks but by what the field may be used for
   — see the next entry.
 - Q: Should an entry carry a second, upstream-claimed timestamp for
@@ -401,7 +402,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   `observed-at - group-observed-at` on any entry is the replication lag
   from *that* group to here, which is
   precisely the measurement `vision.md`'s open replication-lag-vs-TTL
-  question needs (~line 846: upstream topics a clinic depends on "need
+  question needs (`vision.md#clinic-ttls-must-span-disconnection`: upstream topics a clinic depends on "need
   TTLs wide enough to survive realistic field connectivity gaps — days,
   not minutes") and which nothing in the design currently produces.
   Per-event rather than aggregate, so one stuck event stays diagnosable
@@ -409,7 +410,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   **Hard rule: a lag metric only, never an ordering key** — the two
   stamps come from unsynchronized clocks, so a difference can be
   negative, and treating it as an order would be the cross-group
-  ordering primitive `vision.md` ~line 762-770 rejects outright.
+  ordering primitive `vision.md#no-global-order-across-peers` rejects outright.
   Considered and not chosen: dropping the second stamp and having
   replicators publish aggregate lag into their group's metrics topic
   (`issue-019f6761-...-metrics-as-events-convention.md`), since a
@@ -423,9 +424,9 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   object, since this is a list, not a name-keyed map). Each element is
   `{group, topic, index, observed-at, group-observed-at}`. Rejected
   `stream-position`: `stream` already carries two loads in `vision.md`
-  (37 uses — "the event stream" as the subscribe feed at ~line 156,
-  642, 726, and "upstream/downstream" as replication direction at ~line
-  84, 827-840), so `stream-position` most naturally reads as "position
+  (37 uses — "the event stream" as the subscribe feed at
+  `vision.md:156,642,726@741a13e`, and "upstream/downstream" as replication
+  direction at `vision.md:84,827-840@741a13e`), so `stream-position` most naturally reads as "position
   within the subscribe feed," i.e. bare `log_index` — narrower than the
   `(group, topic, log-index)` triple this holds. `CONTEXT.md` also has
   no **Stream** entry to disambiguate, while **Event position** is
@@ -438,7 +439,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   stamps 4:59 and `B`'s downstream `C` stamps 4:58, so the values need
   not be monotonic along a replication chain and a computed lag can
   come out negative. Ordinary NTP skew is enough to produce this; the
-  relativistic case (`vision.md` ~line 755-780) is the same phenomenon
+  relativistic case (`vision.md#no-global-order-across-peers`) is the same phenomenon
   with no fix available even in principle. This is precisely why the
   field is barred from being an ordering key.
   Rules that follow for consumers: never sort by `group-observed-at`,
@@ -466,7 +467,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   client's claim a scalar header, a position-less list entry, or folded
   into the first entry? — A: None of those. **The client gets a real
   position, because a client keeping a local log is a
-  single-voter group** — already in `vision.md` (~line 893-903): a
+  single-voter group** — already in `vision.md` (`vision.md#raft-of-one-is-a-local-log`): a
   raft-of-one "degenerates to a durable, ordered local log with a
   trivial, permanent self-leader," embedded as a library, syncing via
   the same `remote=` push/pull already designed for it. So the `group`
@@ -522,8 +523,8 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   "Engine strategy," with the scope narrowing recorded in
   `issue-019f6ce8-...-cross-language-sdk-generation.md`. In brief: an
   apprentice embeds a local engine *and* consumes a remote instance,
-  which is the third case `vision.md`'s Library layering (~line
-  1005-1035) does not contemplate — so `client-sdk` becomes two tiers
+  which is the third case `vision.md`'s Library layering
+  (`vision.md#library-layering-three-crates`) does not contemplate — so `client-sdk` becomes two tiers
   (thin wire client; apprentice), durability is an application property
   rather than a platform one (a web game vs. a PWA in the same
   browser), the two tiers must share one API surface with the durable
@@ -534,7 +535,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   it **collapses**, and the entry above is corrected. It rested on
   "only replicators forward copies," but an apprentice pushing its own
   copy upstream and a replicator forwarding a third party's are the
-  same operation — `vision.md` ~line 843 states it outright ("both are
+  same operation — `vision.md#upstream-never-dials` states it outright ("both are
   just the clinic acting as an ordinary outbound client of the
   upstream"). There is no publisher class to gate on, so position
   entries are governed by ordinary per-topic publish authz and remain
@@ -630,8 +631,8 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   a configuration where provenance is present but timelessly useless —
   and under the `origin-only` default that would have been the *common*
   configuration, stranding the end-to-end lag measurement
-  (`observed-at − origin's group-observed-at`) that `vision.md` ~line
-  846's TTL-sizing question actually needs.
+  (`observed-at − origin's group-observed-at`) that
+  `vision.md#clinic-ttls-must-span-disconnection`'s TTL-sizing question actually needs.
   The privacy argument, the only real case for it, dissolves:
   - *Cross-org leakage* — stripping B's timestamp while keeping B's
     entry still discloses that B touched the event, the more sensitive
@@ -690,3 +691,10 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   apprentices," which is a plain-English collection and not a consensus
   unit — the `sorcerer` prefix disambiguates the consensus unit without
   adding a second concept.
+
+---
+
+_On 2026-11-25, after this issue was resolved, its citations were
+converted to anchors and sha-pinned line numbers (see
+`standards.md#cite-by-anchor-not-line`). The conversion is tracked in
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._
