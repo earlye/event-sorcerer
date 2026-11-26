@@ -6,7 +6,7 @@ Surfaced while grilling
 `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
 on 2026-09-21, chasing a split-brain hazard in group bootstrap.
 
-`--instance` is a CLI flag (`api/src/cli.rs:13-14`, documented as "also
+`--instance` is a CLI flag (`api/src/cli.rs Cli::instance :13-14@bf07b3a`, documented as "also
 the openraft NodeId"), so it lives in a systemd unit or k8s manifest
 rather than in the node's storage. A node whose disk is wiped therefore
 comes back with **the same NodeId and an empty raft log** — the classic
@@ -83,14 +83,14 @@ in the binary.
 
 **This costs almost nothing, because the seam already exists and is
 already threaded.** `turso_core` is a direct dependency
-(`event-sorcerer-sdk/Cargo.toml:8`) and its `IO` trait is public at the
+(`event-sorcerer-sdk/Cargo.toml:8@9bb6cdb`) and its `IO` trait is public at the
 crate root. `Database::open_file(io, path)` takes it as its first
-parameter, and `turso_db.rs:12` already constructs one —
+parameter, and `turso_db.rs open() :12@9bb6cdb` already constructs one —
 `Arc::new(turso_core::PlatformIO::new()?)` — and discards the choice.
 That line is the entire hardcoding. Making `turso_db::open` accept the
 IO rather than build it is a signature change at three call sites
-(`log.rs:53`, `state_machine.rs:72`, `demux.rs:349`) plus the duplicate
-construction in `turso-conformance/src/lib.rs:16`.
+(`log.rs LogStore::open() :53@9bb6cdb`, `state_machine.rs StateMachineStore::open() :72@9bb6cdb`, `demux.rs store() :349@9bb6cdb`) plus the duplicate
+construction in `turso-conformance/src/lib.rs open_mvcc() :16@9bb6cdb`.
 
 The trait is small: `IO` requires only `open_file` and `remove_file`,
 `File` adds seven methods, and the `Clock` supertrait adds two with
@@ -104,7 +104,7 @@ wrapping it. Decoupling from turso is explicitly not a goal of this
 issue: the SDK is already turso-coupled far more deeply than a config
 field would make it — `turso_core::Value` is threaded through roughly
 sixty call sites, `LimboError` appears in store function signatures
-(`log.rs:66`, `state_machine.rs:101`) rather than only at the boundary,
+(`log.rs corrupt() :66@9bb6cdb`, `state_machine.rs corrupt() :101@9bb6cdb`) rather than only at the boundary,
 and ADR 0003 exists because unverified turso behaviour needed its own
 conformance crate. An abstraction erected here to avoid coupling that
 already pervades the storage layer would buy nothing and cost an
@@ -124,8 +124,8 @@ this one does not block it: when a store trait arrives, the config
 field's type changes from one trait object to another and nothing
 settled about identity or freshness is affected.
 
-**The one misfit is mkdir.** `std::fs::create_dir_all` at `log.rs:52`
-and `state_machine.rs:70` are the SDK's only direct filesystem calls in
+**The one misfit is mkdir.** `std::fs::create_dir_all` at `log.rs LogStore::open() :52@9bb6cdb`
+and `state_machine.rs StateMachineStore::open() :70@9bb6cdb` are the SDK's only direct filesystem calls in
 non-test code — everything else goes through turso, and snapshots never
 touch disk (they are a JSON blob row in `sm_meta`). `turso_core::IO`
 has no directory concept, so those two calls must become no-ops or move
@@ -174,10 +174,10 @@ The SDK enforces, on open:
 This closes a hazard the earlier draft of this issue created. The node
 id is already embedded in persisted state — openraft writes
 `Vote<NodeId>` under the log store's `"vote"` meta key
-(`storage/log.rs:176-184`), every log entry's `LogId` carries a
+(`storage/log.rs save_vote() read_vote() :176-184@9bb6cdb`), every log entry's `LogId` carries a
 `CommittedLeaderId` naming the proposing node, and
 `sm_meta.last_membership` holds the member set by uuid
-(`storage/state_machine.rs:157,198`). Without the check, a node could
+(`storage/state_machine.rs build_snapshot() applied_state() :157,198@9bb6cdb`). Without the check, a node could
 come back with a fresh uuid sitting on a log, vote and membership that
 all name the old one: not in its own membership, not recognising its
 own vote. The check makes that state unreachable.
@@ -188,7 +188,7 @@ one of these am I*.
 
 It also requires each storage backend to answer **"did I create this,
 or open it?"**. No backend can today: `turso_db::open`
-(`storage/turso_db.rs:8-18`) is `CREATE TABLE IF NOT EXISTS`-shaped and
+(`storage/turso_db.rs open() :8-18@9bb6cdb`) is `CREATE TABLE IF NOT EXISTS`-shaped and
 reports open and create identically. Freshness becomes part of the
 storage interface.
 
@@ -238,22 +238,22 @@ half of the `--group` grammar settled in the multi-group grill:
 one less uuid an operator has to keep consistent across manifests —
 and the discovery path already exists: `/cluster/{group}/metrics`
 serves the whole serialized `RaftMetrics` including the node id
-(`api/src/routes/admin.rs:88-92`), and the multi-group issue is
+(`api/src/routes/admin.rs metrics() :90-94@bf07b3a`), and the multi-group issue is
 already changing bootstrap to read that body instead of using the
 endpoint as a liveness ping.
 
 ## Relevant files
 
-- `api/src/cli.rs:13-14` — `#[arg(long)] pub instance: Uuid`, the flag
+- `api/src/cli.rs Cli::instance :13-14@bf07b3a` — `#[arg(long)] pub instance: Uuid`, the flag
   to retire.
-- `api/src/cli.rs:121-144` — `PeerSpec`, whose `id@url` grammar becomes
+- `api/src/cli.rs PeerSpec :121-144@bf07b3a` — `PeerSpec`, whose `id@url` grammar becomes
   URL-only.
-- `api/src/cli.rs:106-118` — `Cli::validate()`, which today rejects
+- `api/src/cli.rs Cli::validate() :106-118@bf07b3a` — `Cli::validate()`, which today rejects
   duplicate `--rafts` ids and a peer id equal to `--instance`; both
   checks disappear with the ids.
-- `api/src/main.rs:28-38` — builds `self_base_url` and passes
+- `api/src/main.rs main() :28-38@bf07b3a` — builds `self_base_url` and passes
   `args.instance` to `EventSorcererNode::new`.
-- `api/src/routes/admin.rs:88-92` — the metrics handler that already
+- `api/src/routes/admin.rs metrics() :90-94@bf07b3a` — the metrics handler that already
   serves the node id on the wire.
 - `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::new(id,
   base_url, storage)` (a `Storage`, not a path, since 2026-10-02); the
@@ -284,7 +284,7 @@ endpoint as a liveness ping.
 
 - `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
   settles a `--group` peer grammar that this issue changes. That issue
-  has already recorded the sequencing in this one's favour (`:55-61`):
+  has already recorded the sequencing in this one's favour (`#do-retire-instance-flag-first`):
   "Do `retire-instance-flag` first. It replaces operator-declared peer
   ids with generated, storage-persisted instance ids, which deletes the
   peer-id half of the `--group` grammar below."
@@ -297,7 +297,7 @@ Decision 3 says the SDK accepts a supplied `instance-id` when storage
 is fresh and refuses it when storage records a different one. That
 needs "fresh" defined, and nothing can answer it today:
 `turso_db::open` is `CREATE TABLE IF NOT EXISTS`-shaped and reports
-open and create identically (`storage/turso_db.rs:8-18`). With the
+open and create identically (`storage/turso_db.rs open() :8-18@9bb6cdb`). With the
 `turso_core::IO` trait in hand the signal is cheap — check existence
 before opening with `OpenFlags::Create` — but it is new surface.
 
@@ -342,11 +342,11 @@ The grill paused before these. Each is live:
   double duty against the `:` in `http://`, so the split must be
   leftmost-`:` only.
 - **`Cli::validate()`'s replacement.** It seeds a `HashSet` with
-  `self.instance` and rejects duplicate peer ids (`cli.rs:106-118`).
+  `self.instance` and rejects duplicate peer ids (`cli.rs Cli::validate() :106-118@9bb6cdb`).
   Both checks disappear with the ids; the analogous duplicate-URL and
   self-URL checks do not exist anywhere today.
 - **What `create_dir_all` becomes** for non-filesystem backends
-  (`log.rs:52`, `state_machine.rs:70` — the SDK's only direct
+  (`log.rs LogStore::open() :52@9bb6cdb`, `state_machine.rs StateMachineStore::open() :70@9bb6cdb` — the SDK's only direct
   filesystem calls). `turso_core::IO` has no directory concept.
   **Answered 2026-09-25** by single-turso-db-per-group Q12: deleted;
   the SDK makes no directories.
@@ -368,13 +368,13 @@ The grill paused before these. Each is live:
   operator must read the current set from metrics and re-post it minus
   the dead id.
 - **`RaftMetrics` becomes a protocol.** Peer discovery reads `id` off a
-  verbatim-serialized openraft struct (`admin.rs:90-94`), pinning a
+  verbatim-serialized openraft struct (`admin.rs metrics() :90-94@9bb6cdb`), pinning a
   dependency's field names into bootstrap. ADR 0007 half-concedes this
   already ("the metrics poll becomes semantically load-bearing").
 - **Citations.** This file uses line numbers throughout, against
-  `standards.md:116` ("Cross-document citations: anchors, not line
+  `standards.md#cite-by-anchor-not-line` ("Cross-document citations: anchors, not line
   numbers") and `issue-01a0ab3e-...-citations-by-anchor-not-line.md`.
-  The original `admin.rs:88-92` citation was already off by two.
+  The original `admin.rs:88-92` citation was already off by two. <!-- not-a-citation -->
 
 ## Grill Log
 
@@ -403,7 +403,7 @@ The grill paused before these. Each is live:
   into the trait object the SDK takes, since a struct holding a trait
   object cannot be serialized. Explored rather than asked: the seam is
   already threaded — `turso_core::IO` is public, `Database::open_file`
-  takes it, and `turso_db.rs:12` constructs and discards the choice.
+  takes it, and `turso_db.rs open() :12@9bb6cdb` constructs and discards the choice.
   Rejected: an SDK-side backend enum (limits pluggability to shipped
   variants and needs a standalone identity read, opening storage twice
   per boot).
@@ -421,11 +421,11 @@ The grill paused before these. Each is live:
   `RaftLogStorage` and `RaftStateMachine` as two traits. Both files are
   present in the first code commit (`f2b73e7`), whose deliverable was
   enumerated as the two traits; the milestone issue behind it never
-  mentions file count. The only written rationale, `turso_db.rs:4-7`,
+  mentions file count. The only written rationale, `turso_db.rs open() :4-7@9bb6cdb`,
   refutes itself — it cites `vision.md`'s "one file per group" framing
-  and then does "one file per store, per node", while `vision.md:2603`
+  and then does "one file per store, per node", while `vision.md#one-file-per-group-matches-8245`
   says "one file per group matches cleanly" (quoted forward into ADR
-  0004). `issue-019f67cd-...-per-group-storage-layout.md:86-91` has
+  0004). `issue-019f67cd-...-per-group-storage-layout.md#one-file-per-group-many-tables` has
   already decided on "one shared turso file per group, many tables",
   explicitly rejecting physically separate files for losing cross-table
   atomicity, and lists these three files as "to be superseded".
@@ -435,7 +435,7 @@ The grill paused before these. Each is live:
   already non-colliding across files that never required it). What
   blocks it is concurrency: openraft 0.9 runs log IO on the `RaftCore`
   task and the state machine on its own spawned worker
-  (`sm/worker.rs:43-55`), so `append` and `apply` genuinely interleave.
+  (`openraft@0.9.24:src/core/sm/worker.rs:43-55`), so `append` and `apply` genuinely interleave.
   One file with one shared connection stays correct but puts log
   appends behind a slow `apply`, `install_snapshot`'s full
   `replace_all` included. Two connections to one file needs
@@ -449,8 +449,9 @@ The grill paused before these. Each is live:
   replaying the log. The freshness rule below preserves it.
 
   > **Updated 2026-09-25 (single-turso-db-per-group grill):** corrected
-  > — independent fates never held. ADR 0007:41-58 forbids in-place
-  > recovery of a damaged member (remove and re-add with a fresh
+  > — independent fates never held. ADR 0007
+  > (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`)
+  > forbids in-place recovery of a damaged member (remove and re-add with a fresh
   > identity); no code rebuilds the state machine from the local log;
   > and the default snapshot policy purges the log, leaving nothing to
   > replay after the first compaction. There is nothing for the
