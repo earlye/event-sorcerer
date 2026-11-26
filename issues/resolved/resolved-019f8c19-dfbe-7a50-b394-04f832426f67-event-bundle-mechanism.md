@@ -79,7 +79,7 @@ This surfaced while grilling
 step wants to submit a real `group.created {id: group-id, name, rbac}`
 followed by `topic.created` for a group's standard topics (e.g. its
 metrics topic), atomically — vision.md's "Group bootstrap is an atomic
-event bundle" (Consistency and replication section, ~line 619-652).
+event bundle" (Consistency and replication section, `#group-bootstrap-metadata-projections`).
 That requires:
 
 - A real `Event` type: kind (`es-event-kind`, e.g. `topic.created`),
@@ -105,7 +105,7 @@ was spun out as its own issue rather than absorbed there.
 - `api/src/routes/client.rs` — the current toy `/client/write`,
   `/client/read` harness; its doc comment already flags the state
   machine as a placeholder.
-- `vision.md` (Consistency and replication section, ~line 588-670) —
+- `vision.md` (Consistency and replication section, `#group-bootstrap-metadata-projections`) —
   the `group.created`/`topic.created` atomic-bundle bootstrap model.
 - `vision.md` (~line 1445-1605) — `es-event-kind`, `atomic` bundle
   policy, `multipart/mixed` demux mechanism.
