@@ -1785,7 +1785,7 @@ arrived together," so the own-`es-id`-published-into-the-group-topic
 step is retired: it briefly existed and the address makes it
 unnecessary. Each part's `physical` link points at that address, and
 the audit handle ("what happened to bundle X") is the address too.
-Recorded in `CONTEXT.md`'s **Bundle** entry (`CONTEXT.md:115-126`),
+Recorded in `CONTEXT.md`'s **Bundle** entry (`CONTEXT.md#bundle-has-address-not-identity`),
 which is now the definition of record.
 
 **Ack/nack is just a part with `es-event-kind: ack` or `nack` — not a
