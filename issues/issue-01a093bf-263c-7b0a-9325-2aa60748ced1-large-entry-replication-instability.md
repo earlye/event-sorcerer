@@ -47,7 +47,7 @@ JSON cost of a `Vec<u8>` payload, measured directly with `serde_json`:
 
 Two things compound:
 
-1. **The peer RPC encodes entries as JSON.** `network.rs:91` sends
+1. **The peer RPC encodes entries as JSON.** `network.rs send_rpc() :91@5e65538` sends
    `.json(&req)`, and `AppRequest.message` is a `Vec<u8>`, which
    `serde_json` renders as a decimal array — about 4 bytes on the wire
    per payload byte, plus the encode/decode cost above, paid once per
