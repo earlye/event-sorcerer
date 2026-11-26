@@ -85,7 +85,7 @@ That requires:
 - A real `Event` type: kind (`es-event-kind`, e.g. `topic.created`),
   topic, payload — replacing the current raw-bytes toy state machine.
 - All-or-nothing bundling — vision.md describes this as a
-  `multipart/mixed` demux mechanism (~line 1601-1605) governed by an
+  `multipart/mixed` demux mechanism (`vision.md#bundle-atomicity-atomic-or-lenient`) governed by an
   `atomic`/`lenient` policy. That axis is retired below in favour of a
   single `es-atomic` header defaulting to atomic; bootstrap needs the
   atomic behaviour, which is now the default rather than an opt-in.
@@ -107,7 +107,8 @@ was spun out as its own issue rather than absorbed there.
   machine as a placeholder.
 - `vision.md` (Consistency and replication section, `#group-bootstrap-metadata-projections`) —
   the `group.created`/`topic.created` atomic-bundle bootstrap model.
-- `vision.md` (~line 1445-1605) — `es-event-kind`, `atomic` bundle
+- `vision.md` (`#publish-header-set` through
+  `#bundle-atomicity-atomic-or-lenient`) — `es-event-kind`, `atomic` bundle
   policy, `multipart/mixed` demux mechanism.
 - `event-sorcerer-sdk/src/types.rs` — `AppRequest { payload: Vec<u8> }`
   (openraft's `D`) and `AppResponse { log_index: u64 }`, the two types
@@ -309,7 +310,7 @@ the same conclusion the rejected pointer design was groping toward
 (membership *locates* an event, it doesn't *reference* another one —
 ADR-0001's distinction), without the retention leak. vision.md's "a
 bundle is itself an event, referable from its own parts' `es-links`"
-(~line 1704) is superseded.
+(`vision.md#bundle-is-itself-an-event`) is superseded.
 
 **Taxonomy, aligned across the two levels:** a **bundle** is a RAFT
 message — one multipart MIME message carrying 1+ events, one RAFT log
