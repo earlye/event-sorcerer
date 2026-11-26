@@ -118,7 +118,7 @@ against its own wall clock deletes at a time unrelated to any log
 index, so at the same index one member still holds an expired row and
 another does not. That is invisible until something reads those rows to
 make a replicated decision — and Gate 2's dedup does exactly that, by
-design (see the idempotency entry in `events-api:162-177`, which chose
+design (see the idempotency entry in `events-api#dedup-against-live-event-rows`, which chose
 live event rows as the dedup substrate so that dedup memory would track
 the topic's own retention rather than RAFT's compaction cadence). The
 cutoff must therefore come from the log rather than from `now()`; see
@@ -571,3 +571,8 @@ nothing in this design is waiting on the storage engine any more.
   headers on install; a duplicate event, which `apply()` detects with
   a read before inserting, adds no edges.
 
+---
+
+_Citations in this file were converted to the anchor/sha convention on 2026-11-25, after it was
+resolved. See
+`issues/resolved/resolved-01a0ab3e-6955-77a1-83c0-64c535e21d69-citations-by-anchor-not-line.md`._
