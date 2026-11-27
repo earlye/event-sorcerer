@@ -5,7 +5,7 @@ evicts one causal chain early: the root event and every event that
 links to a chain member under the one named key, transitively. It is
 for a leak scoped to one chain, where a topic-wide retention change
 would remove too much
-(`issue-019f80ab-...-events-evict-immediately.md`).
+(`resolved-019f80ab-...-events-evict-immediately.md`).
 
 A chain has no upper bound on its size, and everything that deletes
 events runs on the single serial applier. One `apply()` that deleted a

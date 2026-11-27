@@ -2,8 +2,8 @@
 
 ## Context
 
-Follow-up from `issue-019f80ab-...-events-evict-immediately.md`
-(`issue-019f80ab-...-events-evict-immediately.md#residual-copies`).
+Follow-up from `resolved-019f80ab-...-events-evict-immediately.md`
+(`resolved-019f80ab-...-events-evict-immediately.md#residual-copies`).
 `events.evict_immediately` removes a causal chain from `es_events` with
 an ordinary `DELETE`, and ends by storing `events.evict_completed`.
 After that, the evicted events are gone from query results, but copies
@@ -44,7 +44,7 @@ copy would make log compaction less urgent for eviction.
 
 ## Relevant files
 
-- `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
+- `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
   — the purge design whose residual copies this cleans up.
 - `issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — RAFT log plaintext window and crypto-shredding.

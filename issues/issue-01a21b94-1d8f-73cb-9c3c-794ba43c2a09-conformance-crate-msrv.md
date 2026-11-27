@@ -3,7 +3,7 @@
 ## Context
 
 Found while running `turso-conformance/tests/claim_recursive_cte_chain_delete.rs`
-for `issue-019f80ab-...-events-evict-immediately.md`. On a machine
+for `resolved-019f80ab-...-events-evict-immediately.md`. On a machine
 whose default toolchain is rustc 1.89.0, `just conformance` fails to
 build, because `turso-conformance/Cargo.lock` resolves `roaring` to
 0.11.5, which requires rustc 1.90. The suite ran with

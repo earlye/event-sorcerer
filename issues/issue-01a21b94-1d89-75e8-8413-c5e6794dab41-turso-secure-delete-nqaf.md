@@ -2,8 +2,8 @@
 
 ## Context
 
-Follow-up from `issue-019f80ab-...-events-evict-immediately.md`
-(`issue-019f80ab-...-events-evict-immediately.md#residual-copies`).
+Follow-up from `resolved-019f80ab-...-events-evict-immediately.md`
+(`resolved-019f80ab-...-events-evict-immediately.md#residual-copies`).
 An ordinary `DELETE` does not overwrite the deleted rows' bytes. They
 stay in free pages of the database file until those pages are reused,
 so an event that `events.evict_immediately` or TTL eviction removed
@@ -34,7 +34,7 @@ per-node procedure, which overlaps with
 
 ## Relevant files
 
-- `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
+- `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
   — the compliance motivation.
 - `standards.md` (Patching forked dependencies via NQAF; Unverified
   engine claims go in `turso-conformance`).

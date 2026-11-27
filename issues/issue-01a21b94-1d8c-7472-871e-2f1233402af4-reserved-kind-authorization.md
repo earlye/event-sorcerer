@@ -2,7 +2,7 @@
 
 ## Context
 
-Follow-up from `issue-019f80ab-...-events-evict-immediately.md`, whose
+Follow-up from `resolved-019f80ab-...-events-evict-immediately.md`, whose
 grill put authorization out of scope for that issue and asked for it
 to be handled for every reserved kind at once.
 
@@ -54,7 +54,7 @@ rather than inventing a second one.
 
 ## Relevant files
 
-- `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
+- `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
   — the evict kinds and their lifecycle.
 - `issues/issue-019f6762-413a-7493-9bfc-371804f6053a-minimal-admin-scoped-authz.md`
   — per-topic RBAC and `SecurityContext`.
