@@ -74,7 +74,7 @@ fn check_instance_id(
 
 /// The member id an existing group db records, or an error if it records none.
 fn required_instance_id(conn: &Conn, storage: &Storage) -> anyhow::Result<NodeId> {
-    log::recorded_instance_id(conn)?.ok_or_else(|| {
+    log::instance_id_row(conn)?.ok_or_else(|| {
         anyhow::anyhow!(
             "{:?} holds this group's tables but records no member id; wipe the storage (the db \
              and its sidecars) and start again",

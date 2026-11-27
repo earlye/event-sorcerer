@@ -481,11 +481,10 @@ async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
     let b = spawn_node(19502, &dir.path().join("b"), "/raft").await;
     let c = spawn_node(19503, &dir.path().join("c"), "/internal/raft").await;
 
-    let peers = [&b, &c]
-        .iter()
-        .map(|peer| peer.base_url.as_str().parse().expect("valid --rafts entry"))
-        .collect();
-    let bootstrap = api::spawn_bootstrap(a.node.clone(), peers);
+    let bootstrap = api::spawn_bootstrap(
+        a.node.clone(),
+        peer_specs(&[b.base_url.to_string(), c.base_url.to_string()]),
+    );
 
     let nodes = [&a, &b, &c];
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -590,37 +589,82 @@ async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
     let a = spawn_node(19901, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19902, &dir.path().join("b"), "/raft").await;
 
-    let entries = [b.base_url.to_string(), format!("{}/", b.base_url)];
-    let peers = entries
-        .iter()
-        .map(|url| url.parse().expect("valid --rafts entry"))
-        .collect();
-    let err = tokio::time::timeout(
-        Duration::from_secs(10),
-        api::spawn_bootstrap(a.node.clone(), peers),
-    )
-    .await
-    .expect("bootstrap gave up in time")
-    .expect("bootstrap task")
-    .expect_err("two entries for one member must fail");
+    let err = bootstrap_error(&a, &[b.base_url.to_string(), format!("{}/", b.base_url)]).await;
     assert!(err.to_string().contains("reach the same member"), "{err}");
 
-    let self_entry = [format!("{}/", a.base_url)];
-    let peers = self_entry
-        .iter()
-        .map(|url| url.parse().expect("valid --rafts entry"))
-        .collect();
-    let err = tokio::time::timeout(
-        Duration::from_secs(10),
-        api::spawn_bootstrap(a.node.clone(), peers),
-    )
-    .await
-    .expect("bootstrap gave up in time")
-    .expect("bootstrap task")
-    .expect_err("an entry for this instance must fail");
+    let err = bootstrap_error(&a, &[format!("{}/", a.base_url)]).await;
     assert!(err.to_string().contains("is this instance"), "{err}");
 
     assert_eq!(a.node.metrics().current_leader, None);
+}
+
+/// A peer that answers `/cluster/metrics` without an `id` is not an event-sorcerer api, and
+/// waiting will not change that, so bootstrap fails at once and names the entry.
+#[tokio::test]
+async fn spawn_bootstrap_fails_when_a_peer_reports_no_member_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19903, &dir.path().join("a"), "/raft").await;
+    let stranger = axum::Router::new().route(
+        "/cluster/metrics",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({ "current_leader": null })) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:19904")
+        .await
+        .expect("bind");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, stranger).await;
+    });
+
+    let entry = "http://127.0.0.1:19904/raft".to_string();
+    let err = bootstrap_error(&a, std::slice::from_ref(&entry)).await;
+    let err = err.to_string();
+    assert!(err.contains("no member `id`"), "{err}");
+    assert!(err.contains(&entry), "{err}");
+    assert_eq!(a.node.metrics().current_leader, None);
+}
+
+/// `--rafts` entries, parsed the way the CLI parses them.
+fn peer_specs(urls: &[String]) -> Vec<api::cli::PeerSpec> {
+    urls.iter()
+        .map(|url| url.parse().expect("valid --rafts entry"))
+        .collect()
+}
+
+/// Runs bootstrap from `node` against `urls` and returns the error it must end with.
+async fn bootstrap_error(node: &TestNode, urls: &[String]) -> anyhow::Error {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(node.node.clone(), peer_specs(urls)),
+    )
+    .await
+    .expect("bootstrap gave up in time")
+    .expect("bootstrap task")
+    .expect_err("bootstrap must fail")
+}
+
+/// `main` must exit when bootstrap fails, and keep serving when it succeeds.
+#[tokio::test]
+async fn serve_while_bootstrapping_ends_on_a_bootstrap_failure_only() {
+    let failed = tokio::spawn(async { anyhow::bail!("bootstrap refused") });
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        api::serve_while_bootstrapping(std::future::pending(), Some(failed)),
+    )
+    .await
+    .expect("a failed bootstrap ends serving")
+    .expect_err("and the error is returned");
+    assert!(err.to_string().contains("bootstrap refused"), "{err}");
+
+    let succeeded = tokio::spawn(async { Ok(()) });
+    let still_serving = tokio::time::timeout(
+        Duration::from_millis(300),
+        api::serve_while_bootstrapping(std::future::pending(), Some(succeeded)),
+    )
+    .await;
+    assert!(
+        still_serving.is_err(),
+        "a successful bootstrap must leave the server running"
+    );
 }
 
 #[tokio::test]

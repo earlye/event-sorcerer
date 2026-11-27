@@ -1,13 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context as _;
 use api::cli::Cli;
 use api::routes;
 use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 use event_sorcerer_sdk::ttl::TtlManager;
-use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
 use tracing_subscriber::EnvFilter;
@@ -28,8 +26,6 @@ async fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     args.validate()?;
 
-    let self_base_url = args.self_base_url()?;
-
     // `{storage_root}/group.db` for the one group this binary runs. Becomes
     // `{base}/{group-id}/group.db` when multi-group lands; see
     // `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
@@ -39,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
             instance_id,
-            base_url: Node::new(self_base_url).map_err(|e| anyhow::anyhow!(e))?,
+            base_url: args.self_node()?,
             storage,
         })
         .await?
@@ -62,26 +58,17 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("ttl eviction disabled; events will outlive their retention");
     }
 
-    let bootstrap = args
+    let bootstrap_task = args
         .bootstrap_leader
         .then(|| api::spawn_bootstrap(node.clone(), args.rafts.clone()));
 
     let app = routes::router(node, routes::DEFAULT_RAFT_PREFIX, args.max_bundle_bytes);
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
-    // Serve until the server stops, but exit as soon as bootstrap fails: a node that cannot
-    // form its cluster should not stay up looking healthy.
     let serve = async {
         axum::serve(listener, app)
             .await
             .map_err(anyhow::Error::from)
     };
-    let bootstrap = async {
-        match bootstrap {
-            Some(handle) => handle.await.context("cluster bootstrap task panicked")?,
-            None => Ok(()),
-        }
-    };
-    tokio::try_join!(serve, bootstrap)?;
-    Ok(())
+    api::serve_while_bootstrapping(serve, bootstrap_task).await
 }

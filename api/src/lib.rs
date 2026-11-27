@@ -32,10 +32,32 @@ pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
 }
 
 /// The reference server's identity policy: the member id `storage` records, or a new one when
-/// the storage is fresh. A wiped disk therefore comes back as a new member, never as the old one
-/// with its vote forgotten.
+/// the storage is fresh. A wiped disk therefore comes back with a new id, and never reopens the
+/// old member's storage under the old one.
+///
+/// That does not stop peers from treating it as the old member. They still list the old id
+/// at this URL, and RAFT requests do not name their recipient, so until an operator removes
+/// the old id from the membership, a node at that URL answers for it with a fresh vote. See
+/// `issues/issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
 pub fn member_id(storage: &Storage) -> anyhow::Result<NodeId> {
-    Ok(recorded_instance_id(storage)?.unwrap_or_else(uuid::Uuid::now_v7))
+    Ok(recorded_instance_id(storage)?.unwrap_or_else(NodeId::now_v7))
+}
+
+/// Runs `serve` until it ends, and returns early with an error if `bootstrap` (when there is
+/// one) fails. A successful bootstrap leaves `serve` running. A node that cannot form its
+/// cluster should not stay up looking healthy.
+pub async fn serve_while_bootstrapping(
+    serve: impl std::future::Future<Output = anyhow::Result<()>>,
+    bootstrap: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+) -> anyhow::Result<()> {
+    let bootstrap = async {
+        match bootstrap {
+            Some(handle) => handle.await.context("cluster bootstrap task panicked")?,
+            None => Ok(()),
+        }
+    };
+    tokio::try_join!(serve, bootstrap)?;
+    Ok(())
 }
 
 /// The one field of a peer's `/cluster/metrics` body that bootstrap reads: openraft's
@@ -51,9 +73,10 @@ struct PeerMetrics {
 /// (`peers` empty) this bootstraps immediately. Reused by both the `api` binary and the
 /// cluster integration tests.
 ///
-/// The task ends with an error when a peer's metrics carry no `id`, when two entries reach the
-/// same member, or when `initialize()` fails. `main` exits on that error, so a misconfigured
-/// `--rafts` stops the process instead of leaving it serving with no cluster.
+/// The task ends with an error when a peer's metrics carry no `id`, when an entry reaches this
+/// instance itself or two entries reach the same member, or when `initialize()` fails. `main`
+/// exits on that error (see [`serve_while_bootstrapping`]), so a misconfigured `--rafts` stops
+/// the process instead of leaving it serving with no cluster.
 pub fn spawn_bootstrap(
     node: Arc<EventSorcererNode>,
     peers: Vec<cli::PeerSpec>,
@@ -71,35 +94,33 @@ pub fn spawn_bootstrap(
             let mut metrics_url = peer_url.clone();
             metrics_url.set_path("/cluster/metrics");
             let id = loop {
-                match client.get(metrics_url.clone()).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        match resp.json::<PeerMetrics>().await {
+                // reqwest reports a failed body read and a failed JSON decode as the same error
+                // kind, so the body is read and decoded separately: the first is retried, the
+                // second is not.
+                let failure = match client.get(metrics_url.clone()).send().await {
+                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                        Ok(body) => match serde_json::from_slice::<PeerMetrics>(&body) {
                             Ok(metrics) => break metrics.id,
                             // The body arrived but has no member `id`: not an event-sorcerer
                             // api, or an incompatible one. Waiting will not change that.
-                            Err(e) if e.is_decode() => anyhow::bail!(
+                            Err(e) => anyhow::bail!(
                                 "{metrics_url} answered, but its body has no member `id` field \
                                  (is `{peer_url}` an event-sorcerer api?): {e}"
                             ),
-                            Err(e) => {
-                                tracing::debug!(peer = %peer_url, error = %e, attempts, "reading peer metrics failed, retrying");
-                            }
-                        }
-                    }
-                    Ok(resp) => {
-                        tracing::debug!(peer = %peer_url, status = %resp.status(), attempts, "peer not ready yet");
-                    }
-                    Err(e) => {
-                        tracing::debug!(peer = %peer_url, error = %e, attempts, "peer unreachable, retrying");
-                    }
-                }
+                        },
+                        Err(e) => format!("reading the metrics body failed: {e}"),
+                    },
+                    Ok(resp) => format!("metrics answered {}", resp.status()),
+                    Err(e) => format!("unreachable: {e}"),
+                };
+                tracing::debug!(peer = %peer_url, %failure, attempts, "peer not ready, retrying");
                 attempts += 1;
                 // Not a retry cap — bootstrap should keep waiting as long as it takes for a
                 // slow peer to come up — just an escalating log level so a genuinely stuck
                 // bootstrap (misconfigured `--rafts` address, peer that never starts) is
                 // visible to an operator instead of retrying silently forever.
                 if attempts.is_multiple_of(25) {
-                    tracing::warn!(peer = %peer_url, attempts, "still waiting for peer to become reachable");
+                    tracing::warn!(peer = %peer_url, attempts, last_failure = %failure, "still waiting for peer");
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             };

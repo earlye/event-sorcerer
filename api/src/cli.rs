@@ -101,12 +101,13 @@ impl Cli {
     /// This instance's own advertised RAFT peer-RPC URL — the bind address plus wherever
     /// `routes::router` mounts `event_sorcerer_sdk::raft_router` (see
     /// [`routes::DEFAULT_RAFT_PREFIX`]), since that's what peers will dial directly.
-    pub fn self_base_url(&self) -> anyhow::Result<url::Url> {
-        Ok(url::Url::parse(&format!(
+    pub fn self_node(&self) -> anyhow::Result<Node> {
+        let url = url::Url::parse(&format!(
             "http://{}{}",
             self.http_addr,
             routes::DEFAULT_RAFT_PREFIX
-        ))?)
+        ))?;
+        Node::new(url).map_err(|e| anyhow::anyhow!("invalid --http-addr: {e}"))
     }
 
     /// Cross-field validation `clap` can't express on its own: no two `--rafts` entries may
@@ -115,11 +116,11 @@ impl Cli {
     /// mistake at startup with a message that names the entry; bootstrap catches the spellings
     /// it misses (`localhost` for `127.0.0.1`, say) once it reads the peers' ids.
     pub fn validate(&self) -> anyhow::Result<()> {
-        let self_base_url = self.self_base_url()?;
+        let self_node = self.self_node()?;
         let mut seen = std::collections::HashSet::new();
         for peer in &self.rafts {
             let url = peer.node.base_url();
-            if *url == self_base_url {
+            if url == self_node.base_url() {
                 anyhow::bail!("--rafts lists this instance's own URL: {url}");
             }
             if !seen.insert(url) {
@@ -264,10 +265,10 @@ mod tests {
 
     #[test]
     fn rejects_an_id_at_url_entry() {
-        assert!(PeerSpec::from_str(
-            "019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft"
-        )
-        .is_err());
+        let entry = "019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft";
+        let err = PeerSpec::from_str(entry).unwrap_err().to_string();
+        assert!(err.contains("a full RAFT base URL"), "{err}");
+        assert!(err.contains(entry), "{err}");
     }
 
     #[test]

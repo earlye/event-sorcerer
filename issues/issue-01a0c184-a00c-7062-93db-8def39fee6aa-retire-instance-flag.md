@@ -348,9 +348,10 @@ rejected. This section is the scope of the fix.
 - Remove the pinned uuids from `dev-cluster/tmprocs.yml` and
   `dev-single/tmprocs.yml`, and list peers by URL only.
 - Rewrite the tmprocs header comment. It should say that `rm -rf data`
-  is the normal reset, and that wiping a single node now needs
-  `change-membership` and then `add-learner`. This issue adds no
-  recovery recipe.
+  is the normal reset, and that wiping a single node needs
+  `change-membership` to remove the old id before the node restarts,
+  then `add-learner` and `change-membership` again to make the new id a
+  voter. This issue adds no recovery tooling or tests for those routes.
 - Update every mention of `--instance` or `instance=` in `vision.md`,
   in the `cli.rs` doc comments, and in `node.rs`.
 
@@ -376,6 +377,10 @@ rejected. This section is the scope of the fix.
   and the question of whether `change-membership` needs a form that
   takes ids to remove:
   `issues/issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
+  That issue also records a gap that this one does not close: peers
+  still reach a wiped node at its old URL, and RAFT requests do not name
+  their recipient, so the node answers for its old id with a fresh vote
+  until that id is removed from the membership.
 - Recording the group id in the identity row, and splitting `--group`
   at the leftmost `:` only, belong to the multi-group issue.
 

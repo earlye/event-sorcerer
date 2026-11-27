@@ -2,20 +2,28 @@
 
 ## Context
 
-Surfaced while grilling
+Found while planning
 `issues/issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
 on 2026-11-26.
 
 Since `--instance` was retired, a node whose storage is wiped comes
-back with a freshly minted identity. Its peers still list the old id as
-a member and never contact the new one, so it stays uninitialized until
-an operator changes the membership (ADR 0007 forbids recovering it in
-place:
-`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`).
+back with a freshly minted identity. ADR 0007 forbids recovering it in
+place under the old one
+(`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`).
 The prescribed recovery is an operator running
 `/cluster/change-membership` to drop the dead id, then
 `/cluster/add-learner` for the new one, then `change-membership` again
 to promote it.
+
+The node does not reopen its storage under the old id, but nothing
+stops its peers from treating it as the old member. They still list the
+old id at the node's URL, and openraft 0.9's Vote and AppendEntries
+requests do not name their recipient. A wiped node that restarts at the
+same URL therefore answers requests meant for the old id, with a fresh
+vote, which is the lost-disk hazard that ADR 0007 rejects. Until that
+is closed (for example, by checking a target id on RAFT requests), the
+recovery must remove the old id **before** the wiped node restarts.
+The recovery test should show this hazard.
 
 Neither route has a test anywhere (`api/src/routes/admin.rs`; no
 coverage in `api/tests/cluster.rs`). The recovery path that
@@ -29,10 +37,13 @@ whether the route wants a delta form.
 
 ## Scope
 
-- Cluster test: three-member cluster; wipe one member's storage and
-  restart it with a new id; recover it with `change-membership` →
-  `add-learner` → `change-membership`; assert that it catches up and
-  serves reads.
+- Cluster test: three-member cluster; stop one member and wipe its
+  storage; remove its old id with `change-membership`; restart it with
+  a new id; recover it with `add-learner` → `change-membership`; assert
+  that it catches up and serves reads.
+- Cluster test that shows the hazard above: a wiped member restarted
+  at the same URL before its old id is removed answers votes for that
+  id.
 - Unit/route tests for each handler's error paths (unknown id, a
   learner whose base URL is unreachable, a member set that excludes the
   leader).

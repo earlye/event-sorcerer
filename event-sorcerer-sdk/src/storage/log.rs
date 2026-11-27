@@ -232,7 +232,9 @@ pub(super) fn record_instance_id(conn: &Conn, id: NodeId) -> anyhow::Result<()> 
     Ok(write_meta(conn, META_INSTANCE_ID, &id).map_err(unbox)?)
 }
 
-pub(super) fn recorded_instance_id(conn: &Conn) -> anyhow::Result<Option<NodeId>> {
+/// The identity row alone: `None` when the row is missing. Callers decide whether a missing row
+/// is an error; [`super::recorded_instance_id`] treats it as one.
+pub(super) fn instance_id_row(conn: &Conn) -> anyhow::Result<Option<NodeId>> {
     Ok(read_meta(conn, META_INSTANCE_ID).map_err(unbox)?)
 }
 

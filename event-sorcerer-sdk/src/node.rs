@@ -51,7 +51,7 @@ pub struct NodeConfig {
 
 pub struct EventSorcererNode {
     pub id: NodeId,
-    pub base_url: url::Url,
+    pub base_url: Node,
     pub raft: Raft<TypeConfig>,
     state_machine: StateMachineStore,
     /// Gate 1 admission control. Leader-local by design — see [`SubmissionLimits`].
@@ -81,9 +81,6 @@ impl EventSorcererNode {
             base_url,
             storage,
         } = config;
-        // A `Node` is a validated RAFT base URL, so every later use of `self.base_url`
-        // (`self_as_member`) can rely on that instead of re-checking.
-        let base_url = base_url.into_base_url();
 
         // Shortened from openraft's defaults so the dev/test cluster converges and re-elects
         // quickly; still generous enough to avoid flakiness on a loaded dev machine.
@@ -265,11 +262,7 @@ impl EventSorcererNode {
     }
 
     pub fn self_as_member(&self) -> (NodeId, Node) {
-        (
-            self.id,
-            Node::new(self.base_url.clone())
-                .expect("self.base_url came from NodeConfig's validated Node"),
-        )
+        (self.id, self.base_url.clone())
     }
 
     pub async fn add_learner(&self, id: NodeId, base_url: url::Url) -> anyhow::Result<()> {
