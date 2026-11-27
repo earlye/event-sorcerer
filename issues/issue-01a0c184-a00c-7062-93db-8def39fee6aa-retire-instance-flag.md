@@ -261,6 +261,9 @@ endpoint as a liveness ping.
 
 ## Blocked by
 
+> **Updated 2026-11-26:** no longer blocked. `single-turso-db-per-group` is resolved
+> (`issues/resolved/resolved-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`).
+
 - `issues/issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
   — **the open question below depends on it.** Decision 3 requires a
   definition of "fresh" for a group's storage. With two independently
@@ -289,92 +292,102 @@ endpoint as a liveness ping.
   ids with generated, storage-persisted instance ids, which deletes the
   peer-id half of the `--group` grammar below."
 
-## Open questions
+## Implementation plan (settled 2026-11-26)
 
-### Q4 — what makes a group's storage "fresh"? (blocked)
+The 2026-11-26 grill answered the open questions that used to be here.
+The Grill Log has the reasoning and the alternatives that were
+rejected. This section is the scope of the fix.
 
-Decision 3 says the SDK accepts a supplied `instance-id` when storage
-is fresh and refuses it when storage records a different one. That
-needs "fresh" defined, and nothing can answer it today:
-`turso_db::open` is `CREATE TABLE IF NOT EXISTS`-shaped and reports
-open and create identically (`storage/turso_db.rs open() :8-18@9bb6cdb`). With the
-`turso_core::IO` trait in hand the signal is cheap — check existence
-before opening with `OpenFlags::Create` — but it is new surface.
+### SDK (`event-sorcerer-sdk`)
 
-> **Updated 2026-09-25 (single-turso-db-per-group grill Q6):** file
-> existence was rejected as the freshness signal — a crash between
-> create and init, or a stray empty file, leaves a file that exists but
-> is fresh. Freshness is **schema presence**, checked inside the init
-> transaction.
+- **Node config.** `EventSorcererNode::new` takes a single-group config
+  struct (`instance_id: Uuid`, `base_url`, `storage`) in place of the
+  positional `id`. One node is one group membership. Multi-group will
+  run several nodes in one process, so the SDK gets no `groups: [...]`
+  list and no group id.
+- **Identity row.** Add an `instance_id` key to `es_raft_log_meta`,
+  next to `vote`. No new table is needed, so the core table set and
+  `classify_schema` stay unchanged.
+- **Check on open.** `storage::open` takes the supplied `instance_id`:
 
-**Proposed and not accepted:** identity as a `meta` row in
-`raft_log.db` next to `vote` (so identity and vote share a write path
-and cannot be lost independently — the hazard is vote reuse, and a vote
-without an identity is the same failure relocated), with freshness as a
-**conjunction**: every store for the group was newly created by this
-open, and an absent identity row over any surviving content refuses to
-start rather than minting.
+  | db | row | result |
+  | --- | --- | --- |
+  | `Created` | — | insert the row **inside the init transaction**, then start |
+  | `Opened` | equals the supplied id | start |
+  | `Opened` | differs | refuse |
+  | `Opened` | missing | refuse, and tell the operator to wipe the storage |
 
-The conjunction was judged problematic. Resolving the single-`group.db`
-issue first collapses it: one store, one freshness answer, with
-identity, `vote` and `last_membership` atomically co-resident.
+  The row must be written in the init transaction. A separate write
+  would let a crash leave a schema with no identity, and every later
+  boot would refuse that db.
+- **Peek.** `storage::recorded_instance_id(&Storage) ->
+  anyhow::Result<Option<Uuid>>` reads without creating anything:
+  - an empty schema returns `None`
+  - an `Opened` db returns its row
+  - a missing row returns an error
+  - a schema that `classify_schema` refuses returns an error
 
-> **Updated 2026-09-25 (single-turso-db-per-group grill):** the
-> freshness half is answered — `Created | Opened` by schema presence
-> (see the note under Decision 3). The table names are now
-> `es_raft_log_meta` (`vote`, `last_purged`) and
-> `es_raft_state_machine_meta` (`last_applied_log`, `last_membership`,
-> `current_snapshot`), `es_` marking core tables (2026-10-02); the
-> identity row's home is still this issue's
-> call. Suggestion from that grill: the identity row should record the
-> **group id** as well as `instance-id`, so two groups configured with
-> the same `storage` are refused rather than sharing a db. (An
-> SDK-chosen id in the *name* was rejected there because it selects storage by
-> identity instead of checking it.)
+### Reference server (`api`)
 
-### Q5 and beyond — not yet reached
+- Remove `--instance`. `main.rs` applies the minting policy:
+  `recorded_instance_id(&storage)?.unwrap_or_else(Uuid::now_v7)`.
+- `--rafts` becomes a URL-only list (`--rafts http://h:9002/raft,...`),
+  and `PeerSpec` loses its id.
+- `spawn_bootstrap` deserializes each peer's `/cluster/metrics` body
+  into a minimal `PeerMetrics { id: Uuid }` and builds the member map
+  from those ids. Only openraft's `id` field name becomes part of the
+  contract.
+- `Cli::validate()` rejects duplicate peer URLs, and rejects a peer URL
+  equal to `self_base_url`.
+- The admin routes (`/cluster/init`, `add-learner`,
+  `change-membership`) keep taking explicit ids.
 
-The grill paused before these. Each is live:
+### Dev cluster and docs
 
-- **Does a CLI grammar survive at all**, now that a config object is
-  the interface? If `--group` remains, it constructs the config rather
-  than being the source of truth — and URL-only peers make `:` do
-  double duty against the `:` in `http://`, so the split must be
-  leftmost-`:` only.
-- **`Cli::validate()`'s replacement.** It seeds a `HashSet` with
-  `self.instance` and rejects duplicate peer ids (`cli.rs Cli::validate() :106-118@9bb6cdb`).
-  Both checks disappear with the ids; the analogous duplicate-URL and
-  self-URL checks do not exist anywhere today.
-- **What `create_dir_all` becomes** for non-filesystem backends
-  (`log.rs LogStore::open() :52@9bb6cdb`, `state_machine.rs StateMachineStore::open() :70@9bb6cdb` — the SDK's only direct
-  filesystem calls). `turso_core::IO` has no directory concept.
-  **Answered 2026-09-25** by single-turso-db-per-group Q12: deleted;
-  the SDK makes no directories.
-- **The dev-cluster ergonomics regression.** `dev-cluster/tmprocs.yml`
-  pins three uuids and its header comment says they are fixed "so this
-  file can reference each peer's identity without a chicken-and-egg
-  problem" — the exact thing this issue deletes. Today
-  `rm -rf data/b && just run` works because B returns with the same id
-  and rejoins by replication, which is precisely the unsafety ADR 0007
-  names and also what makes the dev loop forgiving. Afterwards B is a
-  stranger, the guard refuses it, and recovery needs
-  `change-membership` then `add-learner`.
-- **Test gaps the remedy depends on.** No test anywhere restarts a node
-  against an existing `storage_root` (ADR 0007 says so explicitly), so
-  nothing would catch an identity regenerated over surviving data. And
-  neither `/cluster/add-learner` nor `/cluster/change-membership` has
-  any test, though both are the prescribed recovery. `change_membership`
-  also takes an absolute member set rather than a remove-delta, so an
-  operator must read the current set from metrics and re-post it minus
-  the dead id.
-- **`RaftMetrics` becomes a protocol.** Peer discovery reads `id` off a
-  verbatim-serialized openraft struct (`admin.rs metrics() :90-94@9bb6cdb`), pinning a
-  dependency's field names into bootstrap. ADR 0007 half-concedes this
-  already ("the metrics poll becomes semantically load-bearing").
-- **Citations.** This file uses line numbers throughout, against
-  `standards.md#cite-by-anchor-not-line` ("Cross-document citations: anchors, not line
-  numbers") and `resolved-01a0ab3e-...-citations-by-anchor-not-line.md`.
-  The original `admin.rs:88-92` citation was already off by two. <!-- not-a-citation -->
+- Remove the pinned uuids from `dev-cluster/tmprocs.yml` and
+  `dev-single/tmprocs.yml`, and list peers by URL only.
+- Rewrite the tmprocs header comment. It should say that `rm -rf data`
+  is the normal reset, and that wiping a single node now needs
+  `change-membership` and then `add-learner`. This issue adds no
+  recovery recipe.
+- Update every mention of `--instance` or `instance=` in `vision.md`,
+  in the `cli.rs` doc comments, and in `node.rs`.
+
+### Tests
+
+1. SDK tests:
+   - a fresh db records the id
+   - a reopen with the same id succeeds
+   - a reopen with a different id is refused
+   - an `Opened` db with no row is refused
+   - `recorded_instance_id` on an empty db, a db with a recorded id,
+     and a db with no row
+2. `api/tests/cluster.rs`: spawn a node, shut it down, and spawn it
+   again on the same storage with the peeked id. It serves with the
+   same id, and a different id is refused.
+3. Bootstrap with URL-only peers forms a three-member cluster from ids
+   that it discovers through metrics.
+4. CLI tests: URL-only `--rafts`, duplicate URLs, and a self URL.
+
+### Out of scope, tracked separately
+
+- Tests for `/cluster/add-learner` and `/cluster/change-membership`,
+  and the question of whether `change-membership` needs a form that
+  takes ids to remove:
+  `issues/issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
+- Recording the group id in the identity row, and splitting `--group`
+  at the leftmost `:` only, belong to the multi-group issue.
+
+## Questions answered before the 2026-11-26 grill
+
+- **What makes a group's storage "fresh"?** The presence of our schema,
+  checked inside the init transaction, which yields `Created` or
+  `Opened`. Settled by
+  `resolved-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`.
+- **What `create_dir_all` becomes.** It is deleted, and the SDK makes no
+  directories (same issue, Q12).
+- **`RaftMetrics` becomes a protocol.** Accepted, but limited to the one
+  `id` field through `PeerMetrics`.
 
 ## Grill Log
 
@@ -518,3 +531,12 @@ The grill paused before these. Each is live:
   `add-learner`, `change-membership`) keep explicit ids. Docs and
   comments naming `--instance` (`vision.md`, `cli.rs`, `node.rs`) are
   updated in scope.
+- Q: Dev cluster and tests? (final question) — A: The pinned uuids
+  leave both tmprocs files. The tmprocs header comment says that
+  `rm -rf data` is the normal reset, and that recovering one node needs
+  `change-membership` and then `add-learner`. This issue adds no
+  recovery recipe. Tests: SDK unit tests for the identity check and the
+  peek, a node-level restart test on existing storage, URL-only
+  bootstrap, and CLI URL validation. The missing tests for
+  `add-learner` and `change-membership` are tracked in
+  `issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
