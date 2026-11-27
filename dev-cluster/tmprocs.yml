@@ -14,8 +14,9 @@
 #      `/cluster/metrics`, minus the old id. The route takes the whole set, not an id to remove.
 #   3. Start the node. For node A, drop `--bootstrap-leader` first: with it, a fresh A
 #      initializes a member set of its own, and nothing refuses that.
-#   4. Read the node's new id from its own `/cluster/metrics`, and POST it to the leader's
-#      `/cluster/add-learner`.
+#   4. Read the node's new id from its own `/cluster/metrics`, and POST
+#      `{"id": "<new id>", "base_url": "<its RAFT URL, e.g. http://127.0.0.1:9002/raft>"}` to the
+#      leader's `/cluster/add-learner`.
 #   5. POST `/cluster/change-membership` again with the new id included, to make it a voter.
 #
 # tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which

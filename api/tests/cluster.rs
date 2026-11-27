@@ -506,14 +506,17 @@ async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
         .expect("bootstrap task")
         .expect("bootstrap succeeds");
 
-    let voters: std::collections::BTreeSet<Uuid> = a
-        .node
+    assert_eq!(voters(&a), nodes.iter().map(|n| n.id).collect());
+}
+
+/// The voter ids in `node`'s current membership.
+fn voters(node: &TestNode) -> std::collections::BTreeSet<Uuid> {
+    node.node
         .metrics()
         .membership_config
         .membership()
         .voter_ids()
-        .collect();
-    assert_eq!(voters, nodes.iter().map(|n| n.id).collect());
+        .collect()
 }
 
 /// The reference server's boot path, run the way `main` runs it: `api::member_id` peeks the
@@ -529,6 +532,12 @@ async fn a_restarted_node_keeps_the_id_its_storage_records() {
         None
     );
     let id = api::member_id(&storage(&root)).expect("mint");
+    let other_fresh = api::member_id(&storage(&dir.path().join("other"))).expect("mint");
+    assert_ne!(id, other_fresh, "each fresh storage gets its own id");
+    assert!(
+        !id.is_nil() && !other_fresh.is_nil(),
+        "a minted id is not nil"
+    );
     let first = spawn_node_as(id, 19801, &root, "/raft")
         .await
         .expect("first boot opens the storage it just peeked");
@@ -602,14 +611,10 @@ async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
 
 /// No membership was written: bootstrap failed before calling `initialize()`.
 fn assert_uninitialized(node: &TestNode) {
-    let voters = node
-        .node
-        .metrics()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .count();
-    assert_eq!(voters, 0, "bootstrap must fail before initializing");
+    assert!(
+        voters(node).is_empty(),
+        "bootstrap must fail before initializing"
+    );
 }
 
 /// Bootstrap keeps waiting for a peer that is not up yet, as it must when every node of a
@@ -618,9 +623,8 @@ fn assert_uninitialized(node: &TestNode) {
 async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19905, &dir.path().join("a"), "/raft").await;
-    let b_url = "http://127.0.0.1:19906/raft".to_string();
-
-    let bootstrap = api::spawn_bootstrap(a.node.clone(), peer_specs(std::slice::from_ref(&b_url)));
+    let bootstrap =
+        api::spawn_bootstrap(a.node.clone(), peer_specs(&["http://127.0.0.1:19906/raft"]));
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(
         !bootstrap.is_finished(),
@@ -633,14 +637,7 @@ async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
         .expect("bootstrap finished once the peer was up")
         .expect("bootstrap task")
         .expect("bootstrap succeeds");
-    let voters: std::collections::BTreeSet<Uuid> = a
-        .node
-        .metrics()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .collect();
-    assert_eq!(voters, [a.id, b.id].into_iter().collect());
+    assert_eq!(voters(&a), [a.id, b.id].into_iter().collect());
 }
 
 /// A peer that answers `/cluster/metrics` without an `id` is not an event-sorcerer api, and
@@ -660,23 +657,22 @@ async fn spawn_bootstrap_fails_when_a_peer_reports_no_member_id() {
         let _ = axum::serve(listener, stranger).await;
     });
 
-    let entry = "http://127.0.0.1:19904/raft".to_string();
-    let err = bootstrap_error(&a, std::slice::from_ref(&entry)).await;
-    let err = err.to_string();
+    let entry = "http://127.0.0.1:19904/raft";
+    let err = bootstrap_error(&a, &[entry]).await.to_string();
     assert!(err.contains("no member `id`"), "{err}");
-    assert!(err.contains(&entry), "{err}");
+    assert!(err.contains(entry), "{err}");
     assert_uninitialized(&a);
 }
 
 /// `--rafts` entries, parsed the way the CLI parses them.
-fn peer_specs(urls: &[String]) -> Vec<api::cli::PeerSpec> {
+fn peer_specs(urls: &[impl AsRef<str>]) -> Vec<api::cli::PeerSpec> {
     urls.iter()
-        .map(|url| url.parse().expect("valid --rafts entry"))
+        .map(|url| url.as_ref().parse().expect("valid --rafts entry"))
         .collect()
 }
 
 /// Runs bootstrap from `node` against `urls` and returns the error it must end with.
-async fn bootstrap_error(node: &TestNode, urls: &[String]) -> anyhow::Error {
+async fn bootstrap_error(node: &TestNode, urls: &[impl AsRef<str>]) -> anyhow::Error {
     tokio::time::timeout(
         Duration::from_secs(10),
         api::spawn_bootstrap(node.node.clone(), peer_specs(urls)),
