@@ -590,6 +590,101 @@ async fn a_restarted_node_keeps_the_id_its_storage_records() {
     assert_eq!(metrics["id"], id.to_string());
 }
 
+/// A member whose storage is wiped comes back at the same URL with a new id, while its old id is
+/// still in the membership. Its peers keep sending RAFT requests for the old id to that URL. The
+/// node must refuse them, rather than answer for a member whose vote and log it does not have,
+/// and the remaining two members must keep the group writable.
+#[tokio::test]
+async fn a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let c_root = dir.path().join("c");
+    let a = spawn_node(19151, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19152, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19153, &c_root, "/raft").await;
+    a.node
+        .bootstrap(std::collections::BTreeMap::from([
+            a.node.self_as_member(),
+            b.node.self_as_member(),
+            c.node.self_as_member(),
+        ]))
+        .await
+        .expect("bootstrap");
+    let old_c = c.id;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if c.node.metrics().current_leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("c never saw a leader");
+    c.kill().await;
+    let _ = c.server.await;
+    drop(c.node);
+    std::fs::remove_dir_all(&c_root).expect("wipe c's storage");
+
+    let leader = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let leader = a.node.metrics().current_leader;
+            if let Some(id) = leader.filter(|id| *id != old_c) {
+                if b.node.metrics().current_leader == Some(id) {
+                    break if id == a.id { &a } else { &b };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a and b never agreed on a leader without c");
+
+    let wiped = spawn_node(19153, &c_root, "/raft").await;
+    assert_ne!(wiped.id, old_c, "a wiped member gets a new id");
+    assert!(
+        voters(leader).contains(&old_c),
+        "the old id is still a voter"
+    );
+
+    // A vote request addressed to the old id, at a term well past the group's.
+    let term = leader.node.metrics().current_term + 10;
+    let resp = reqwest::Client::new()
+        .post(wiped.base_url.join("raft/vote").expect("vote URL"))
+        .header(
+            event_sorcerer_sdk::routes::ES_TARGET_MEMBER,
+            old_c.to_string(),
+        )
+        .json(&openraft::raft::VoteRequest {
+            vote: openraft::Vote::new(term, a.id),
+            last_log_id: None,
+        })
+        .send()
+        .await
+        .expect("send vote");
+    assert_eq!(resp.status(), reqwest::StatusCode::MISDIRECTED_REQUEST);
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains(&old_c.to_string()) && body.contains(&wiped.id.to_string()),
+        "{body}"
+    );
+
+    // Give the leader's replication to the old id several heartbeats to reach the wiped node. It
+    // must refuse all of them, so it learns no membership, no leader and no log.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let metrics = wiped.node.metrics();
+    assert_eq!(metrics.vote.leader_id().term, 0, "the wiped node voted");
+    assert_eq!(metrics.current_leader, None);
+    assert_eq!(metrics.last_log_index, None);
+    assert_eq!(voters(&wiped), std::collections::BTreeSet::new());
+
+    leader
+        .node
+        .submit_bundle(one_event(b"two of three voters"))
+        .await
+        .expect("the remaining two members still commit");
+}
+
 /// `Cli::validate` compares URLs exactly, so a trailing `/` gets past it, for two entries that
 /// reach one peer or for an entry that reaches this instance itself. Bootstrap must then fail,
 /// naming the entry, before it initializes anything, rather than form a cluster with fewer

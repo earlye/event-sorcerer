@@ -3,8 +3,9 @@
 //! higher-level, CLI-shaped operations (`submit`, `bootstrap`, `add_learner`, ...) on top of
 //! it. `raft` itself is public rather than hidden behind pass-through wrappers: the peer-RPC
 //! routes (`crate::routes::raft_router`) call `append_entries`/`vote`/`install_snapshot` on it
-//! directly, matching openraft's own reference network layer — those three calls are pure
-//! delegation with no added logic, so wrapping them here would only add indirection.
+//! directly, matching openraft's own reference network layer. The router checks that each
+//! request is addressed to this member before it delegates; the calls themselves add nothing,
+//! so wrapping them here would only add indirection.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

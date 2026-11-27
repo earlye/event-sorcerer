@@ -6,9 +6,10 @@
 # `rm -rf data` is the normal reset: every node comes back fresh with a new id, and A bootstraps a
 # new cluster.
 #
-# Wiping a single node's data needs more care. The node comes back with a new id, but its peers
-# still send requests for its old id to its URL, and it would answer them with a fresh vote. To
-# recover it (docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery):
+# Wiping a single node's data needs more care. The node comes back with a new id. Its peers still
+# send requests for its old id to its URL, and it refuses them (HTTP 421) until the membership is
+# changed. The recommended recovery order
+# (docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery):
 #   1. Keep the wiped node stopped.
 #   2. POST the leader's `/cluster/change-membership` with the voter set from its
 #      `/cluster/metrics`, minus the old id. The route takes the whole set, not an id to remove.

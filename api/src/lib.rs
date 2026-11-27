@@ -35,12 +35,10 @@ pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
 /// the storage is fresh. A wiped disk therefore comes back with a new id, and never reopens the
 /// old member's storage under the old one.
 ///
-/// That does not stop peers from treating it as the old member. They still list the old id
-/// at this URL, and RAFT requests do not name their recipient
-/// (`openraft@0.9.24:src/raft/message/vote.rs:13-16`,
-/// `openraft@0.9.24:src/raft/message/append_entries.rs:14-27`), so until an operator removes the
-/// old id from the membership, a node at that URL answers for it with a fresh vote. See
-/// `issues/issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
+/// Peers still list the old id at this URL until an operator changes the membership, and keep
+/// sending RAFT requests for it here. The SDK's RAFT router refuses those with 421, because each
+/// request names the member it is addressed to (see `event_sorcerer_sdk::routes`), so the new
+/// id never answers for the old one.
 pub fn member_id(storage: &Storage) -> anyhow::Result<NodeId> {
     Ok(recorded_instance_id(storage)?.unwrap_or_else(NodeId::now_v7))
 }

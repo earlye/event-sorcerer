@@ -299,6 +299,15 @@ endpoint as a liveness ping.
 The Grill Log has the reasoning and the alternatives that were
 rejected. This section is the scope of the fix.
 
+> **Added 2026-11-27 (self-review):** the RAFT network layer now sends
+> the target member id on every request, in an `es-target-member`
+> header, and `raft_router` answers 421 Misdirected Request, before
+> openraft sees the request, when that id is missing or is not this
+> node's. The client maps a 421 to `Unreachable`. This closes the gap
+> that "Out of scope" below describes: a wiped node at its old URL no
+> longer answers for its old id. Removing the old id before the restart
+> is still the recommended recovery order, but it is no longer required.
+
 ### SDK (`event-sorcerer-sdk`)
 
 - **Node config.** `EventSorcererNode::new` takes a single-group config
@@ -383,7 +392,8 @@ rejected. This section is the scope of the fix.
   their recipient (`openraft@0.9.24:src/raft/message/vote.rs:13-16`,
   `openraft@0.9.24:src/raft/message/append_entries.rs:14-27`), so the
   node answers for its old id with a fresh vote until that id is
-  removed from the membership.
+  removed from the membership. (Closed in this PR after all; see the
+  2026-11-27 note under "Implementation plan".)
 - Recording the group id in the identity row, and splitting `--group`
   at the leftmost `:` only, belong to the multi-group issue.
 

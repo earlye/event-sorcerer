@@ -10,6 +10,9 @@ pub use state_machine::StateMachineStore;
 pub use turso_db::Freshness;
 pub use turso_db::Storage;
 
+#[cfg(test)]
+pub(crate) use turso_db::scratch_storage;
+
 use openraft::StorageError;
 
 use crate::types::NodeId;

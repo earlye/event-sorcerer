@@ -15,17 +15,13 @@ The prescribed recovery is an operator running
 `/cluster/add-learner` for the new one, then `change-membership` again
 to promote it.
 
-The node does not reopen its storage under the old id, but nothing
-stops its peers from treating it as the old member. They still list the
-old id at the node's URL, and openraft 0.9's Vote and AppendEntries
-requests do not name their recipient
-(`openraft@0.9.24:src/raft/message/vote.rs:13-16`,
-`openraft@0.9.24:src/raft/message/append_entries.rs:14-27`). A wiped node that restarts at the
-same URL therefore answers requests meant for the old id, with a fresh
-vote, which is the lost-disk hazard that ADR 0007 rejects. Until that
-is closed (for example, by checking a target id on RAFT requests), the
-recovery must remove the old id **before** the wiped node restarts.
-The recovery test should show this hazard.
+A wiped node that restarted at the same URL used to answer RAFT
+requests that peers still addressed to its old id, with a fresh vote.
+PR #30 closed that: every RAFT request now names its target member id,
+and a node refuses requests for any other id with 421
+(`a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id` in
+`api/tests/cluster.rs`). Removing the old id before the restart is
+still the recommended order, but it is no longer required for safety.
 
 Neither route has a test anywhere (`api/src/routes/admin.rs`; no
 coverage in `api/tests/cluster.rs`). The recovery path that
@@ -43,9 +39,6 @@ whether the route wants a delta form.
   storage; remove its old id with `change-membership`; restart it with
   a new id; recover it with `add-learner` → `change-membership`; assert
   that it catches up and serves reads.
-- Cluster test that shows the hazard above: a wiped member restarted
-  at the same URL before its old id is removed answers votes for that
-  id.
 - Unit/route tests for each handler's error paths (unknown id, a
   learner whose base URL is unreachable, a member set that excludes the
   leader).
