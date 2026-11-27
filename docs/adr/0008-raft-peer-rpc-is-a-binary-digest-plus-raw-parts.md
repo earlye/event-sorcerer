@@ -9,8 +9,9 @@ that happened at about 512 KiB.
 
 The request is now a small **digest** (vote, `prev_log_id`, `leader_commit`,
 and for each entry its log id, kind and payload length) followed by each
-entry's payload as a length-delimited part that carries its own
-`Content-Type`/`Content-Length`. A bundle payload is the multipart MIME message
+`Normal` entry's payload as a length-delimited part that carries its own
+`Content-Type`/`Content-Length`. A `Membership` entry is small and rare, so it
+travels inside the digest; a `Blank` entry has no payload. A bundle payload is the multipart MIME message
 as the leader encoded it after admitting it, with its stamps. From there the
 bytes are never re-encoded: a follower's log holds exactly what the leader
 proposed. The digest is encoded with bincode 1.3.3,

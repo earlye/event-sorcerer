@@ -157,14 +157,17 @@ pub struct SnapshotDigest {
     pub len: u64,
 }
 
-/// Why a framed body could not be built or read.
+/// Why a framed body could not be built or read, or a raft log row could not be joined back into
+/// an entry ([`EntryDigest::join`]).
 #[derive(Debug)]
 pub enum FrameError {
     /// bincode could not encode or decode the digest.
     Digest(bincode::Error),
     /// The body ended before something it promised.
     Truncated { reading: &'static str },
-    /// A payload's length disagrees with the length that the digest gives for it.
+    /// An entry's payload is not the length that its digest gives. Reached when a raft log row's
+    /// payload disagrees with its metadata; a part whose `Content-Length` disagrees with the
+    /// digest is [`Self::Malformed`].
     LengthMismatch { digest: u64, actual: u64 },
     /// A part's `Content-Type` is not the type that the digest calls for.
     TypeMismatch {
@@ -671,16 +674,21 @@ mod tests {
 
     #[test]
     fn a_repeated_part_header_is_rejected() {
-        let tampered = replace_once(
-            &one_large_entry(),
-            b"Content-Length: 1000",
-            b"Content-Type: abcdef",
-        );
-        let err = decode_append(Bytes::from(tampered)).expect_err("repeated header");
-        assert!(
-            matches!(&err, FrameError::Malformed(why) if why.contains("twice")),
-            "{err}"
-        );
+        // Each header in turn becomes a second copy of the other, at the same byte count.
+        for (from, to) in [
+            (&b"Content-Length: 1000"[..], &b"Content-Type: abcdef"[..]),
+            (
+                &b"Content-Type: message/global"[..],
+                &b"Content-Length:         1000"[..],
+            ),
+        ] {
+            let tampered = replace_once(&one_large_entry(), from, to);
+            let err = decode_append(Bytes::from(tampered)).expect_err("repeated header");
+            assert!(
+                matches!(&err, FrameError::Malformed(why) if why.contains("twice")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
