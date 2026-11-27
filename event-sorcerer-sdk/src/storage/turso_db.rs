@@ -303,6 +303,9 @@ trait Backend: Send {
     /// Is a transaction open? A guard only rolls back one that is, so it never issues a
     /// `ROLLBACK` it does not own — after a `COMMIT` that failed and already rolled back, say.
     fn in_transaction(&self) -> bool;
+    /// Turns turso's per-connection `query_only` on or off. While it is on, a statement that
+    /// writes is refused when it is compiled.
+    fn set_query_only(&self, on: bool);
 }
 
 impl Backend for Arc<turso_core::Connection> {
@@ -316,6 +319,10 @@ impl Backend for Arc<turso_core::Connection> {
 
     fn in_transaction(&self) -> bool {
         !self.get_auto_commit()
+    }
+
+    fn set_query_only(&self, on: bool) {
+        turso_core::Connection::set_query_only(self, on)
     }
 }
 
@@ -518,6 +525,8 @@ impl Tx {
         consumer: &'static str,
     ) -> Result<Self, LimboError> {
         poison.check()?;
+        // The last holder may have been a `Read`, which left the connection query-only.
+        guard.backend.set_query_only(false);
         guard.control("BEGIN")?;
         Ok(Self {
             guard,
@@ -747,8 +756,20 @@ impl Drop for Savepoint<'_> {
 
 /// The mutex, held for reads outside a transaction.
 ///
-/// Nothing stops a write through it, but such a write runs in autocommit, outside the guard and
-/// its rollback; writes belong in a [`Tx`].
+/// The connection is query-only while a `Read` holds it. A statement that writes — `INSERT`,
+/// `UPDATE`, `DELETE`, DDL, or a pragma that writes the db — fails when turso compiles it, with
+/// "Cannot execute write statement in query_only mode", so nothing runs in autocommit. Writes
+/// belong in a [`Tx`]. A pragma that only changes a connection setting, such as `foreign_keys`,
+/// is not a write and still runs.
+///
+/// `Read::new` turns `query_only` on and `Tx::begin` turns it off, so whichever guard takes the
+/// mutex sets the mode that it needs, and a `Read` that is dropped or panics cannot leave a later
+/// `Tx` read-only. The connection's other writes — `open`'s `foreign_keys` pragma, and the
+/// rollbacks and savepoints that a `Tx` issues — run before any `Read` exists or inside a `Tx`.
+///
+/// This guards against mistakes, not hostile code: `PRAGMA query_only = 0` through a `Read` turns
+/// it off again. `turso-conformance/tests/claim_query_only_refuses_writes.rs` pins the turso
+/// behaviour that this relies on.
 pub struct Read {
     guard: OwnedMutexGuard<Conn>,
 }
@@ -756,6 +777,7 @@ pub struct Read {
 impl Read {
     fn new(guard: OwnedMutexGuard<Conn>, poison: &Poison) -> Result<Self, LimboError> {
         poison.check()?;
+        guard.backend.set_query_only(true);
         Ok(Self { guard })
     }
 }
@@ -1078,6 +1100,60 @@ mod tests {
         assert!(keys(&second).await.is_empty());
     }
 
+    // --- the read guard ---
+
+    fn is_query_only_refusal(e: &LimboError) -> bool {
+        e.to_string().contains("query_only")
+    }
+
+    /// Without `query_only`, the insert would run in autocommit and survive the `Read`.
+    #[tokio::test]
+    async fn a_write_through_a_read_is_refused_and_reads_still_work() {
+        let db = scratch_db();
+        let tx = db.begin().await.expect("begin");
+        insert(&tx, 1);
+        tx.commit().expect("commit");
+
+        {
+            let read = db.read().await.expect("read");
+            let err = read
+                .execute(sql("INSERT INTO t (k) VALUES (2)"))
+                .expect_err("a write through a Read is refused");
+            assert!(is_query_only_refusal(&err), "{err}");
+            let err = read
+                .prepare(sql("DELETE FROM t"))
+                .err()
+                .expect("a write prepared through a Read is refused");
+            assert!(is_query_only_refusal(&err), "{err}");
+
+            let mut stmt = read
+                .prepare(sql("SELECT k FROM t ORDER BY k"))
+                .expect("a read through a Read is allowed");
+            let mut seen = Vec::new();
+            stmt.run_with_row_callback(|row| {
+                seen.push(row.get::<i64>(0)?);
+                Ok(())
+            })
+            .expect("step");
+            assert_eq!(seen, vec![1]);
+        }
+
+        assert_eq!(keys(&db).await, vec![1], "the refused writes left nothing");
+    }
+
+    /// `query_only` is per connection, and every handle shares one, so a `Tx` must turn it off.
+    #[tokio::test]
+    async fn a_transaction_after_a_read_can_write() {
+        let db = scratch_db();
+        drop(db.read().await.expect("read"));
+
+        let tx = db.begin().await.expect("begin");
+        insert(&tx, 1);
+        tx.commit().expect("commit");
+
+        assert_eq!(keys(&db).await, vec![1]);
+    }
+
     // --- savepoints ---
 
     #[tokio::test]
@@ -1290,6 +1366,9 @@ mod tests {
         fn in_transaction(&self) -> bool {
             self.0.lock().unwrap().in_transaction
         }
+
+        /// The fake runs no SQL, so it has nothing to refuse.
+        fn set_query_only(&self, _on: bool) {}
     }
 
     #[tokio::test]
