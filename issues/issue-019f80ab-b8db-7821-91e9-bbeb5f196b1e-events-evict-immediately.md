@@ -148,3 +148,13 @@ needs to happen iteratively in application code instead.
   read filter (Q1). Rejected: the caller re-publishing until
   `remaining` is 0, because a caller that dies leaves a half-done purge
   with no record on the cluster.
+- Q: Which placement tier does the ongoing-purges projection use? — A:
+  **Atomic** (`vision.md#placement-tiers`). The row is inserted in the
+  same `apply()` that applies the request, on every replica, so no
+  replica can hold the request without the row. Durable-Relayed is
+  ruled out because its window (request committed, row not yet logged)
+  could lose a purge on leader failover. Each `events.evict_chunk` is
+  Atomic too: the recursive delete and the removal of the finished row
+  happen in that entry's `apply()`. The leader's purge loop is not a
+  projector. It only proposes chunk entries, like `TtlManager`, and
+  holds no state of its own.
