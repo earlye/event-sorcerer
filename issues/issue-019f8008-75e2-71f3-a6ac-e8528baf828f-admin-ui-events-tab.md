@@ -19,7 +19,7 @@ active mode:
   the topic's own chronological order. Uses the already-designed
   bounded range-read route directly
   (`GET /events/v1/{group}/{topic}?since=&length=`,
-  `issue-019f6bef-...-event-point-lookup-api.md`) — no new capability
+  `resolved/resolved-019f6bef-...-event-point-lookup-api.md`) — no new capability
   needed for this mode.
 - **`links[{key}]` mode** — children are events whose `es-links[key]`
   points *at* this card's event (what this event caused, not what it
@@ -44,7 +44,7 @@ active mode:
   decisions this tab's implementation builds on.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md` — the
   reverse-links capability `links[{key}]` mode depends on.
-- `issues/issue-019f6bef-...-event-point-lookup-api.md` — the
+- `issues/resolved/resolved-019f6bef-...-event-point-lookup-api.md` — the
   point-lookup/range-read routes both modes read from.
 
 ## `es-event-card` component design

@@ -22,6 +22,7 @@ use serde::Serialize;
 
 use crate::storage::demux;
 use crate::storage::event_store;
+use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
@@ -100,6 +101,22 @@ impl StateMachineStore {
     pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
         let conn = self.db.read().await?;
         event_store::read_all(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// The event with this id in `topic`, if this member has it stored.
+    pub async fn read_event(&self, topic: &str, id: &str) -> anyhow::Result<Option<StoredEvent>> {
+        let conn = self.db.read().await?;
+        event_store::read_one(&conn, topic, id).map_err(anyhow::Error::from)
+    }
+
+    /// The events this member has stored in `topic` within `range`, in position order.
+    pub async fn read_range(
+        &self,
+        topic: &str,
+        range: &EventRange,
+    ) -> anyhow::Result<Vec<StoredEvent>> {
+        let conn = self.db.read().await?;
+        event_store::read_range(&conn, topic, range).map_err(anyhow::Error::from)
     }
 
     /// Is there any row in `table` that a chunk with this cutoff would remove?

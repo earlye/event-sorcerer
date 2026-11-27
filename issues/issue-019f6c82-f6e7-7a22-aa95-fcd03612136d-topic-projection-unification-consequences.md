@@ -58,7 +58,7 @@ now so nothing breaks silently, not resolved.
    that change or duplicate the existing "stay live" story?
 4. Does the read API stay split (`GET
    /projections/v1/{group}/{type}/{id}` vs. the event point-lookup API,
-   `issue-019f6bef-...-event-point-lookup-api.md`) or merge into one,
+   `resolved/resolved-019f6bef-...-event-point-lookup-api.md`) or merge into one,
    now that the underlying storage concept is unified?
 5. Does `vision.md`'s TTL section ("two independent things: event
    window TTL vs projection TTL") still hold as stated now that storage
@@ -75,7 +75,7 @@ now so nothing breaks silently, not resolved.
 - `issues/issue-019f6761-...-projections-api.md` — where this
   surfaced.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md`
-- `issues/issue-019f6bef-...-event-point-lookup-api.md`
+- `issues/resolved/resolved-019f6bef-...-event-point-lookup-api.md`
 - `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
 - `issues/issue-019f67cd-...-per-group-storage-layout.md` —
   Durability tiers axis reconciliation.
