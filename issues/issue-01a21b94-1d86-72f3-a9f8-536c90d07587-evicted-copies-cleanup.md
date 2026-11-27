@@ -1,0 +1,53 @@
+# Remove the copies of evicted events that survive the DELETE
+
+## Context
+
+Follow-up from `issue-019f80ab-...-events-evict-immediately.md`
+(`issue-019f80ab-...-events-evict-immediately.md#residual-copies`).
+`events.evict_immediately` removes a causal chain from `es_events` with
+an ordinary `DELETE`, and ends by storing `events.evict_completed`.
+After that, the evicted events are gone from query results, but copies
+of them still exist on every replica:
+
+- **The snapshot blob.** `current_snapshot` in
+  `es_raft_state_machine_meta` holds a JSON copy of every event that
+  was stored when the snapshot was built. An evicted event stays in it
+  until the next snapshot replaces it, and a lagging follower can still
+  be sent that snapshot.
+- **The RAFT log.** `es_raft_log` holds the original bundle that
+  carried each event, until log compaction removes that entry.
+
+Both are per-node, local actions rather than replicated state: each
+replica rebuilds its own snapshot and compacts its own log. They
+therefore cannot simply run inside the `events.evict_completed`
+`apply()`, and they need their own design. Questions to settle:
+
+- What triggers the rebuild and the compaction on each replica:
+  observing `events.evict_completed` in `apply()` and then scheduling
+  local work, or something else?
+- Can each node compact its log as far as the evicted entries, given
+  that openraft decides how much log to keep for followers that are
+  behind?
+- What happens to an old snapshot that is already being sent to a
+  follower when the purge completes?
+- How does an operator confirm that every replica has finished?
+
+Free pages in the database file are a third copy. They are covered
+separately by `issue-01a21b94-...-turso-secure-delete-nqaf.md`.
+
+`issue-01a09fd3-...-file-backed-bundle-storage.md` discusses the same
+plaintext window in the RAFT log, which it bounds by compaction rather
+than by TTL, and proposes crypto-shredding (per-part keys held in the
+event row) for the compact bundle shape. Any design here should be
+checked against that direction, since crypto-shredding of the log
+copy would make log compaction less urgent for eviction.
+
+## Relevant files
+
+- `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
+  — the purge design whose residual copies this cleans up.
+- `issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+  — RAFT log plaintext window and crypto-shredding.
+- `event-sorcerer-sdk/src/storage/state_machine.rs`
+  `META_CURRENT_SNAPSHOT`, `get_current_snapshot` — where the snapshot
+  blob is kept.

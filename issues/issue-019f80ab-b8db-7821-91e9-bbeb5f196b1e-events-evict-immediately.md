@@ -2,7 +2,7 @@
 
 ## Context
 
-Surfaced while grilling `issue-019f6bef-...-global-per-group-event-store.md`'s
+Surfaced while grilling `resolved-019f6bef-...-global-per-group-event-store.md`'s
 retroactive-TTL-change design (`topic.changed { recalculateExisting,
 mode: relative|absolute }`), itself motivated by a compliance scenario:
 events in a topic are found to contain secrets and need evicting ASAP.
@@ -13,6 +13,101 @@ startOfChain: eventId }` — evict one specific event and everything
 transitively caused by it (walking the `link_edges` reverse-links
 mechanism), for when the leak is scoped to one causal chain, not an
 entire topic's contents.
+
+<a name="decided-design"></a>
+
+## Decided design
+
+This section summarizes the 2026-11-26 Grill Log below. Where older
+text further down disagrees with it, this section wins.
+
+**The request.** A client publishes
+`events.evict_immediately { eventsCausedViaLink, startOfChain }` to
+the reserved topic `es.evict` (a sibling of `es.ttl`). Unlike a TTL
+chunk, the request is **stored** in `es_events`, and the TTL of
+`es.evict` governs how long it is kept. It is the lasting record of
+the purge. Its body holds only an id and a link key, never the
+secret. Validation rejects a request that carries `es-links`: a link
+to `startOfChain` would make the request a member of the chain that it
+purges. The target travels only in the body.
+
+**The ongoing-purges table (Atomic tier).** The request's own
+`apply()` inserts a row into a replicated ongoing-purges table, keyed
+by the request's log position and holding
+`(start_of_chain, link_key)`. Because the insert happens in the same
+`apply()` on every replica, no replica can hold the request without
+the row. Durable-Relayed was ruled out, because a leader failover in
+the window between the request committing and the row being logged
+could lose the purge. See `vision.md#placement-tiers`.
+
+**The purge loop.** The group leader runs a purge loop, built like
+`TtlManager` in `event-sorcerer-sdk/src/ttl.rs`. While the table has
+rows, it proposes internal, unstored
+`events.evict_chunk { startOfChain, eventsCausedViaLink, max_events }`
+entries for the first row in request order, so one purge runs at a
+time. The loop holds no state of its own and is not a projector. The
+cluster, not the caller, drives the purge to completion, so it
+survives crashes and leader changes.
+
+<a name="chunk-is-one-recursive-delete"></a>
+
+**Each chunk is one statement.** A chunk's `apply()` runs a single
+`WITH RECURSIVE ... DELETE`. The statement is seeded with
+`startOfChain`, follows the one link key, uses `UNION` so that
+self-links collapse, orders the chain's members newest-first by
+`(log_index, part)`, and deletes at most `max_events` of them.
+`turso-conformance/tests/claim_recursive_cte_chain_delete.rs` verifies
+this at turso `ff6103c3` under both WAL and MVCC. Deleting newest-first
+is safe because an edge is only recorded when its target already
+exists. Every event therefore comes later in the log than its cause,
+so whatever survives a chunk is a prefix of the chain and is still
+reachable from the root. The accepted cost is that the root, which
+often holds the secret, is deleted last.
+
+**Progress and completion are stored events.** They are written in
+`es.evict` inside the chunk's own `apply()`, each with a `logical`
+link to the request and with an id and position derived from the
+chunk entry.
+
+- Each chunk that deletes something stores
+  `events.evict_progress { request, deleted: n }`.
+- The chunk that finds the chain empty removes the ongoing-purges row
+  and stores `events.evict_completed { request, deleted: <total> }`.
+  The total is the sum of the progress events that link to the
+  request.
+
+They carry counts only, not ids, because a list of ids in one event
+has no upper bound.
+
+<a name="missing-root-accepted"></a>
+
+**A missing root is accepted.** If `startOfChain` is not stored, the
+request still goes through the same lifecycle and ends in
+`events.evict_completed { deleted: 0 }`.
+
+<a name="orphan-limit"></a>
+
+**Orphan limit (documented, not fixed).** When a root expires by TTL,
+the cascade removes its edges. Descendants that have longer TTLs can
+then no longer be reached from that root, so a purge must start from
+a root that is still stored.
+
+<a name="residual-copies"></a>
+
+**Residual copies (documented, not fixed).** "Evicted" means gone from
+query results and harder to recover, not physically erased. Copies
+survive the `DELETE` in three places: the snapshot blob
+(`current_snapshot` in `es_raft_state_machine_meta`), the original
+bundle in `es_raft_log`, and free pages in the database file. Turso
+does not support `PRAGMA secure_delete`. Follow-ups:
+`issue-01a21b94-...-evicted-copies-cleanup.md` and
+`issue-01a21b94-...-turso-secure-delete-nqaf.md`.
+
+**Authorization is out of scope.** Gating who may publish reserved
+`events.*` kinds is tracked for all of them together in
+`issue-01a21b94-...-reserved-kind-authorization.md`.
+
+## Background and superseded notes
 
 <a name="atomic-tier-argument"></a>
 
@@ -28,6 +123,12 @@ severity-sensitive compliance action (no risk of the worker crashing/
 lagging mid-walk and leaving a partial purge). A good addition to the
 Atomic tier's worked-example list in `vision.md`, alongside
 topic-metadata.
+
+> **Updated 2026-11-26:** the purge now runs as bounded chunks, so a
+> purge is partial between chunks. What prevents a *stranded* partial
+> purge is the Atomic-tier ongoing-purges row, which the leader's
+> purge loop keeps working from until it is gone. See
+> [Decided design](#decided-design).
 
 <a name="gc-requested"></a>
 
@@ -77,23 +178,45 @@ can fully close). Worth an NQAF ask for `secure_delete` support, and
 honest documentation that eviction means "gone from query results,
 much less likely to be recoverable," not an absolute guarantee.
 
-**Also worth verifying (not assumed):** whether turso supports `WITH
+> **Updated 2026-11-26:** still true. The NQAF ask is now
+> `issue-01a21b94-...-turso-secure-delete-nqaf.md`, and the limit is
+> documented under [Residual copies](#residual-copies).
+
+~~**Also worth verifying (not assumed):** whether turso supports `WITH
 RECURSIVE` (the natural way to express "everything transitively
 reachable via `link_edges`" as one query) — if not, the chain-walk
-needs to happen iteratively in application code instead.
+needs to happen iteratively in application code instead.~~
+
+**Answered 2026-11-26:** turso supports it for this use.
+`turso-conformance/tests/claim_recursive_cte_chain_delete.rs` passes at
+turso `ff6103c3` under WAL and MVCC, so each chunk is one
+`WITH RECURSIVE ... DELETE` statement (see
+[Each chunk is one statement](#chunk-is-one-recursive-delete)).
+turso's `COMPAT.md` row that lists `WITH RECURSIVE` as unsupported is
+out of date for this revision.
 
 ## Relevant files
 
-- `issues/issue-019f6bef-...-global-per-group-event-store.md` —
-  `link_edges`, `delete_after`, the topic-scoped `recalculateExisting`
+- `issues/resolved/resolved-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
+  — `link_edges`, `delete_after`, the topic-scoped `recalculateExisting`
   mechanism this is a more surgical sibling to.
-- `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
-  — similar verify-don't-assume pattern for turso claims; this issue
-  has its own separate verification needs (`WITH RECURSIVE`, `VACUUM`,
-  `secure_delete`).
-- `vision.md` (In-process projectors section — Atomic tier worked
-  examples).
+- `issues/resolved/resolved-019f76f4-be8e-7b42-9cc0-ef2b65133dcc-verify-mvcc-single-global-event-store.md`
+  — similar verify-don't-assume pattern for turso claims.
+- `turso-conformance/tests/claim_recursive_cte_chain_delete.rs` — the
+  claim that the chunk's `WITH RECURSIVE ... DELETE` deletes exactly the
+  expected members.
+- `event-sorcerer-sdk/src/ttl.rs` `TtlManager`, `EVENTS_TTL_CHUNK`,
+  `TTL_TOPIC` — the leader loop and reserved-topic pattern that the
+  purge loop and `es.evict` follow.
+- `docs/adr/0005-log-driven-ttl-eviction.md` — log-anchored chunked
+  eviction, which `events.evict_chunk` mirrors.
+- `vision.md#placement-tiers` — Atomic tier; this belongs in its
+  worked-example list.
 - `standards.md` (Patching forked dependencies via NQAF).
+- Follow-ups: `issue-01a21b94-...-evicted-copies-cleanup.md`,
+  `issue-01a21b94-...-turso-secure-delete-nqaf.md`,
+  `issue-01a21b94-...-reserved-kind-authorization.md`,
+  `issue-01a21b94-...-conformance-crate-msrv.md`.
 
 ## Grill Log
 
