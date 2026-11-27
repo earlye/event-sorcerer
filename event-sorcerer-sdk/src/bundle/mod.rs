@@ -322,7 +322,7 @@ pub fn compose_message(headers: &Headers, body: &[u8]) -> Vec<u8> {
 /// preserved except for `Content-Type`. [`crate::EventSorcererNode::submit_bundle`] depends on
 /// that: it is what lets a leader reuse its Gate 1 parse instead of re-parsing what it replicated.
 pub fn encode(bundle: &Bundle) -> Vec<u8> {
-    let boundary = choose_boundary(bundle);
+    let boundary = choose_boundary(&bundle.parts);
     let mut headers = bundle.headers.clone();
     headers.set(
         CONTENT_TYPE,
@@ -332,12 +332,37 @@ pub fn encode(bundle: &Bundle) -> Vec<u8> {
     let mut out = Vec::new();
     write_headers(&mut out, &headers);
     out.extend_from_slice(b"\r\n");
+    write_parts(&mut out, &bundle.parts, &boundary);
+    out
+}
 
-    for part in &bundle.parts {
+/// The media type of a read response that carries several events, one per part.
+///
+/// Reads use plain `multipart/mixed` rather than [`ENVELOPE_MEDIA_TYPE`]. A response is never
+/// decoded back into a submission, so the ambiguity described on [`ENVELOPE_MEDIA_TYPE`] cannot
+/// arise, and ordinary MIME tooling can split it.
+pub const MIXED_MEDIA_TYPE: &str = "multipart/mixed";
+
+/// Encodes `parts` as a `multipart/mixed` HTTP response body. Returns the `Content-Type` value,
+/// which carries the boundary, and the body.
+///
+/// Unlike [`encode`], the body has no outer header block, because HTTP carries the response's
+/// headers out-of-band. Zero parts encode as the close delimiter alone.
+pub fn encode_mixed(parts: &[Part]) -> (String, Vec<u8>) {
+    let boundary = choose_boundary(parts);
+    let mut body = Vec::new();
+    write_parts(&mut body, parts, &boundary);
+    (format!("{MIXED_MEDIA_TYPE}; boundary={boundary}"), body)
+}
+
+/// Each part as a delimiter, its header block, a blank line and its body, then the close
+/// delimiter.
+fn write_parts(out: &mut Vec<u8>, parts: &[Part], boundary: &str) {
+    for part in parts {
         out.extend_from_slice(b"--");
         out.extend_from_slice(boundary.as_bytes());
         out.extend_from_slice(b"\r\n");
-        write_headers(&mut out, &part.headers);
+        write_headers(out, &part.headers);
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&part.body);
         out.extend_from_slice(b"\r\n");
@@ -345,7 +370,6 @@ pub fn encode(bundle: &Bundle) -> Vec<u8> {
     out.extend_from_slice(b"--");
     out.extend_from_slice(boundary.as_bytes());
     out.extend_from_slice(b"--\r\n");
-    out
 }
 
 /// Counts the events in an encoded message without materializing them.
@@ -436,14 +460,14 @@ pub fn decode(bytes: &[u8]) -> Result<Bundle<'_>, BundleError> {
 
 /// A boundary guaranteed not to occur in any part body or header value, so encoding can never
 /// produce a message that decodes into different parts than it was built from.
-fn choose_boundary(bundle: &Bundle) -> String {
+fn choose_boundary(parts: &[Part]) -> String {
     // The first candidate collides only if a payload happens to contain this exact fresh UUID,
     // so the loop realistically runs once; it exists because "realistically" is not "never",
     // and a silent collision corrupts the bundle rather than failing loudly.
     loop {
         let candidate = format!("es-bundle-{}", uuid::Uuid::now_v7());
         let needle = candidate.as_bytes();
-        let collides = bundle.parts.iter().any(|p| {
+        let collides = parts.iter().any(|p| {
             find_subslice(&p.body, needle).is_some()
                 || p.headers.iter().any(|(k, v)| {
                     find_subslice(k.as_bytes(), needle).is_some()
@@ -1172,6 +1196,40 @@ and this epilogue is ignored\r\n";
         assert_eq!(decoded.parts.len(), 2);
         assert_eq!(*decoded.parts[0].body, *b"first");
         assert_eq!(*decoded.parts[1].body, *b"second");
+    }
+
+    fn mixed_boundary(content_type: &str) -> &str {
+        content_type
+            .strip_prefix(MIXED_MEDIA_TYPE)
+            .and_then(|rest| rest.strip_prefix("; boundary="))
+            .expect("a multipart/mixed content type")
+    }
+
+    /// `encode_mixed` writes the same part framing `decode` reads, under a `multipart/mixed`
+    /// content type. The test swaps in the envelope type only because `decode` splits only that
+    /// type; it would read a `multipart/mixed` message as one unwrapped event.
+    #[test]
+    fn encode_mixed_parts_survive_a_decode() {
+        let mut first = part("a", b"first");
+        first.headers.push(CONTENT_TYPE, "text/plain");
+        let parts = vec![first, part("b", b"--not-a-delimiter\r\nsecond")];
+        let (content_type, body) = encode_mixed(&parts);
+        let boundary = mixed_boundary(&content_type);
+
+        let mut headers = Headers::new();
+        headers.push(
+            CONTENT_TYPE,
+            format!("{ENVELOPE_MEDIA_TYPE}; boundary={boundary}"),
+        );
+        let message = compose_message(&headers, &body);
+        assert_eq!(decode(&message).expect("decode").parts, parts);
+    }
+
+    #[test]
+    fn encode_mixed_of_no_parts_is_the_close_delimiter_alone() {
+        let (content_type, body) = encode_mixed(&[]);
+        let boundary = mixed_boundary(&content_type);
+        assert_eq!(body, format!("--{boundary}--\r\n").into_bytes());
     }
 
     #[test]
