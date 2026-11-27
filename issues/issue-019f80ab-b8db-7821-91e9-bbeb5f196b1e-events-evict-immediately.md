@@ -118,3 +118,16 @@ needs to happen iteratively in application code instead.
   shape. Rejected: one unbounded delete (stalls the serial applier, see
   `issue-01a214ba`), and copying member ids into a queue table first
   (the same unbounded write, moved).
+- Q: Walk the chain with `WITH RECURSIVE`, or with a loop in Rust? — A:
+  Let a `turso-conformance` claim decide. Write a claim that a
+  `WITH RECURSIVE ... DELETE` chunk (seeded with `startOfChain`,
+  following one link key, `UNION` to collapse self-links, ordered by
+  `(log_index, part)` descending, `LIMIT max_events`) deletes exactly
+  the expected members, with a control that must fail. If the claim
+  holds, keep it and implement the chunk as that single statement. If
+  it does not, drop the claim and implement a breadth-first walk in
+  Rust over the `(target_id, link_key)` primary-key prefix, then delete
+  the newest `max_events` members by id. The planner was not expected
+  to help either way: the CTE performs the same index lookups the loop
+  would, and turso runs in-process, so one statement saves no round
+  trips.
