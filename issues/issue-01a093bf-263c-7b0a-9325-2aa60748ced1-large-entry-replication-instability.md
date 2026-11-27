@@ -113,3 +113,10 @@ would trade a visible failure for an invisible one.
 - Only then pick between a binary peer encoding and operator-set
   timeouts — doing the tuning first would mask how much the encoding
   costs.
+
+## Grill Log
+
+### 2026-11-26
+
+- Q: Do existing on-disk logs need a migration or a dual-format reader if the entry encoding changes? — A: No. The project is pre-release; wipe logs and start over.
+- Q: What should the peer encoding optimise for? — A: Parse speed, avoiding copies, avoiding branches, simplicity, and debuggability (the motivation behind a MIME/HTTP-header proposal).
