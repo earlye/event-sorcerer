@@ -457,9 +457,9 @@ fn run_evict_chunk(
     Ok(Outcome::Applied)
 }
 
-/// The position parts a chunk at `index` gives its progress and completion events: after every
-/// part the bundle itself carries, two slots per part. Unique within the entry, and a function of
-/// the entry alone. `None` only if they do not fit a `u32`.
+/// The part numbers for the progress and completion events of the chunk at `index`. They come
+/// after the bundle's own parts, two per chunk, so they are unique within the entry and depend only
+/// on the entry. Returns `None` if either does not fit a `u32`.
 fn tally_parts(parts: usize, index: usize) -> Option<(u32, u32)> {
     let progress = parts.checked_add(index.checked_mul(2)?)?;
     Some((

@@ -209,7 +209,7 @@ request is itself stored, in the reserved topic `es.evict`, and is the
 lasting record of the purge. The chain is deleted in bounded chunks,
 newest first, so the root goes last; each chunk that deletes something
 records a progress count, and the chunk that leaves the chain empty
-also records the total as the purge's completion. A purge starts from its
+records the total as the purge's completion. A purge starts from its
 root and walks only toward events that link to it, so it reaches
 nothing once the root is gone: when a root expires by TTL its edges go
 with it, and descendants with longer retention can no longer be

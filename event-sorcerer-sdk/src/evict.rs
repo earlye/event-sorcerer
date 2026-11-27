@@ -35,7 +35,8 @@ pub const EVENTS_EVICT_IMMEDIATELY: &str = "events.evict_immediately";
 pub const EVENTS_EVICT_CHUNK: &str = "events.evict_chunk";
 /// Written by a chunk that deleted something. Stored.
 pub const EVENTS_EVICT_PROGRESS: &str = "events.evict_progress";
-/// Written by the chunk that left the chain empty, after its own progress event. Stored.
+/// Written by the chunk that left the chain empty, after that chunk's progress event if it deleted
+/// anything. Stored.
 pub const EVENTS_EVICT_COMPLETED: &str = "events.evict_completed";
 
 /// The reserved topic that requests, progress and completion events are stored in, and the label
@@ -196,11 +197,10 @@ pub const DEFAULT_MAX_CHUNKS_PER_PASS: usize = 16;
 /// The leader loop that proposes chunks for ongoing purges.
 ///
 /// Built like [`crate::ttl::TtlManager`]: a client of the log rather than a writer inside the state
-/// machine. Every member runs it, but only the leader's proposals are accepted; a follower's fail
-/// with `ForwardToLeader`. It holds no state of its
-/// own. Each pass reads the oldest row of `es_evict_purges` and proposes a chunk for it, so after a
-/// leader change the new leader resumes from the replicated table. One purge at a time, in request
-/// order.
+/// machine. Every member runs it, but only the leader's proposals are accepted; a follower's
+/// proposals fail with `ForwardToLeader`. It holds no state of its own. Each pass reads the oldest
+/// row of `es_evict_purges` and proposes a chunk for it, so after a leader change the new leader
+/// resumes from the replicated table. One purge at a time, in request order.
 pub struct PurgeManager {
     node: Arc<EventSorcererNode>,
     max_events: u64,

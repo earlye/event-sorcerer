@@ -42,10 +42,10 @@ The decision has four parts.
 4. **Progress and completion are events written by the chunk's
    `apply()`.** A chunk that deletes something stores
    `events.evict_progress { request, deleted }`. The chunk that leaves
-   the chain empty also stores
-   `events.evict_completed { request, deleted }`,
-   with `deleted` summed over the progress events linked to the
-   request. Both go in `es.evict` with a `logical` link to the request.
+   the chain empty then stores
+   `events.evict_completed { request, deleted }`, with `deleted`
+   summed over the progress events linked to the request. A chunk that
+   finds the chain already empty writes only the completion. Both go in `es.evict` with a `logical` link to the request.
    Their ids and positions are functions of the chunk entry's own
    position, so every member writes the same bytes.
 
