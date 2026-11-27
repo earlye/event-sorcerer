@@ -200,6 +200,109 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
     Ok(out)
 }
 
+/// The event with this id, if it is stored in `topic`.
+///
+/// An id stored under a different topic is `None`, the same as an id that was never published
+/// or has been evicted: the caller addressed the event through `topic`, and it is not there.
+pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
+           FROM es_events WHERE id = ? AND topic = ?",
+    )?)?;
+    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
+    stmt.bind_at(position(2), Value::build_text(topic.to_string()))?;
+    let mut found = None;
+    stmt.run_with_row_callback(|row| {
+        found = Some(event_at(row, 0)?);
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Where a bounded read of one topic stops, as subscribe's `?until=` spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    /// Stop after the last event at this log index. Inclusive.
+    Index(u64),
+    /// Stop before the first event ingested after this time, in milliseconds since the epoch.
+    /// Inclusive.
+    IngestedAt(i64),
+}
+
+/// The bounds of a read over one topic: subscribe's `?since=`, `?until=` and `?length=`.
+///
+/// Positions are in group-log space, so `since` and an index `until` name RAFT entry indexes,
+/// not ordinals within the topic. When more than one bound is given, the first one reached ends
+/// the read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventRange {
+    /// Only events after this log index. Exclusive, so a client resumes by passing the last
+    /// index it saw.
+    pub since: Option<u64>,
+    pub until: Option<Until>,
+    /// At most this many events.
+    pub length: Option<u64>,
+}
+
+/// The events in `topic` within `range`, in position order.
+///
+/// A time bound ends the read at the first event ingested after it, rather than filtering such
+/// events out. `ingested_at` is each leader's own clock reading, so it need not rise with the log
+/// index across a leader change. Stopping at the first one keeps the read a prefix of the
+/// topic's history, which is what "the first bound reached wins" means for a stream.
+pub fn read_range(
+    conn: &Conn,
+    topic: &str,
+    range: &EventRange,
+) -> Result<Vec<StoredEvent>, LimboError> {
+    let mut sql = String::from(
+        "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
+           FROM es_events WHERE topic = ?",
+    );
+    let mut binds = vec![Value::build_text(topic.to_string())];
+    if let Some(since) = range.since {
+        sql.push_str(" AND log_index > ?");
+        binds.push(Value::from_i64(clamp_index(since)));
+    }
+    if let Some(Until::Index(until)) = range.until {
+        sql.push_str(" AND log_index <= ?");
+        binds.push(Value::from_i64(clamp_index(until)));
+    }
+    sql.push_str(" ORDER BY log_index, part");
+    if let Some(length) = range.length {
+        sql.push_str(" LIMIT ?");
+        binds.push(Value::from_i64(clamp_index(length)));
+    }
+
+    let mut stmt = conn.prepare(Sql::new(sql)?)?;
+    for (index, value) in binds.into_iter().enumerate() {
+        stmt.bind_at(position(index + 1), value)?;
+    }
+    let mut out = Vec::new();
+    let mut past_time_bound = false;
+    stmt.run_with_row_callback(|row| {
+        if past_time_bound {
+            return Ok(());
+        }
+        let event = event_at(row, 0)?;
+        if let Some(Until::IngestedAt(until)) = range.until {
+            if event.ingested_at > until {
+                past_time_bound = true;
+                return Ok(());
+            }
+        }
+        out.push(event);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// A client-supplied `u64` as a SQL integer. Log indexes are stored as `i64`, so any value past
+/// `i64::MAX` already lies beyond every stored row and saturating keeps the comparison correct.
+fn clamp_index(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// The nine `es_events` columns, in `read_all`'s order, starting at column `first`.
 fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
     let log_index: i64 = row.get(first + 1)?;
