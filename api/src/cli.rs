@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use anyhow::Context as _;
 use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::types::Node;
@@ -23,7 +24,8 @@ pub struct Cli {
     /// Peer list as `raft-base-url`s, comma-separated. Empty means single-member mode. Each is
     /// that peer's own full RAFT peer-RPC URL (whatever prefix that peer's operator mounted it
     /// at — not necessarily the same prefix as this instance's own). Bootstrap reads each
-    /// peer's id from that peer's `/cluster/metrics`.
+    /// peer's id from that peer's `/cluster/metrics`. Only a node with `--bootstrap-leader` runs
+    /// bootstrap; other nodes check this list with [`Cli::validate`] and then ignore it.
     #[arg(long, value_delimiter = ',')]
     pub rafts: Vec<PeerSpec>,
 
@@ -102,19 +104,22 @@ impl Cli {
     /// `routes::router` mounts `event_sorcerer_sdk::raft_router` (see
     /// [`routes::DEFAULT_RAFT_PREFIX`]), since that's what peers will dial directly.
     pub fn self_node(&self) -> anyhow::Result<Node> {
+        let invalid = || format!("invalid --http-addr `{}`", self.http_addr);
         let url = url::Url::parse(&format!(
             "http://{}{}",
             self.http_addr,
             routes::DEFAULT_RAFT_PREFIX
-        ))?;
-        Node::new(url).map_err(|e| anyhow::anyhow!("invalid --http-addr: {e}"))
+        ))
+        .with_context(invalid)?;
+        Node::new(url).map_err(|e| anyhow::anyhow!("{}: {e}", invalid()))
     }
 
     /// Cross-field validation `clap` can't express on its own: no two `--rafts` entries may
     /// share a URL, and no peer URL may equal this instance's own. Either would make bootstrap
     /// discover the same id twice and fail. This check compares URLs exactly, so it catches the
-    /// mistake at startup with a message that names the entry; bootstrap catches the spellings
-    /// it misses (`localhost` for `127.0.0.1`, say) once it reads the peers' ids.
+    /// mistake at startup with a message that names the entry. On the bootstrap leader,
+    /// bootstrap catches the spellings it misses (`localhost` for `127.0.0.1`, say) once it reads
+    /// the peers' ids.
     pub fn validate(&self) -> anyhow::Result<()> {
         let self_node = self.self_node()?;
         let mut seen = std::collections::HashSet::new();

@@ -322,7 +322,7 @@ rejected. This section is the scope of the fix.
   would let a crash leave a schema with no identity, and every later
   boot would refuse that db.
 - **Peek.** `storage::recorded_instance_id(&Storage) ->
-  anyhow::Result<Option<Uuid>>` reads without creating anything:
+  anyhow::Result<Option<Uuid>>` reads without creating the schema:
   - an empty schema returns `None`
   - an `Opened` db returns its row
   - a missing row returns an error
@@ -330,8 +330,9 @@ rejected. This section is the scope of the fix.
 
 ### Reference server (`api`)
 
-- Remove `--instance`. `main.rs` applies the minting policy:
-  `recorded_instance_id(&storage)?.unwrap_or_else(Uuid::now_v7)`.
+- Remove `--instance`. `api::member_id`, which `main.rs` calls, applies
+  the minting policy:
+  `recorded_instance_id(&storage)?.unwrap_or_else(NodeId::now_v7)`.
 - `--rafts` becomes a URL-only list (`--rafts http://h:9002/raft,...`),
   and `PeerSpec` loses its id.
 - `spawn_bootstrap` deserializes each peer's `/cluster/metrics` body
@@ -339,7 +340,7 @@ rejected. This section is the scope of the fix.
   from those ids. Only openraft's `id` field name becomes part of the
   contract.
 - `Cli::validate()` rejects duplicate peer URLs, and rejects a peer URL
-  equal to `self_base_url`.
+  equal to this instance's own (`Cli::self_node`).
 - The admin routes (`/cluster/init`, `add-learner`,
   `change-membership`) keep taking explicit ids.
 
@@ -379,8 +380,10 @@ rejected. This section is the scope of the fix.
   `issues/issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
   That issue also records a gap that this one does not close: peers
   still reach a wiped node at its old URL, and RAFT requests do not name
-  their recipient, so the node answers for its old id with a fresh vote
-  until that id is removed from the membership.
+  their recipient (`openraft@0.9.24:src/raft/message/vote.rs:13-16`,
+  `openraft@0.9.24:src/raft/message/append_entries.rs:14-27`), so the
+  node answers for its old id with a fresh vote until that id is
+  removed from the membership.
 - Recording the group id in the identity row, and splitting `--group`
   at the leftmost `:` only, belong to the multi-group issue.
 
@@ -541,7 +544,16 @@ rejected. This section is the scope of the fix.
   leave both tmprocs files. The tmprocs header comment says that
   `rm -rf data` is the normal reset, and that recovering one node needs
   `change-membership` and then `add-learner`. This issue adds no
-  recovery recipe. Tests: SDK unit tests for the identity check and the
+  recovery recipe.
+
+  > **Updated 2026-11-27 (self-review):** the shipped header does give
+  > a recipe, because review found that the order matters: remove the
+  > old id while the wiped node is stopped, then start it (without
+  > `--bootstrap-leader` for node A), `add-learner`, and
+  > `change-membership` again to make it a voter. See "Out of scope"
+  > above for the gap that makes the order matter.
+
+  Tests: SDK unit tests for the identity check and the
   peek, a node-level restart test on existing storage, URL-only
   bootstrap, and CLI URL validation. The missing tests for
   `add-learner` and `change-membership` are tracked in

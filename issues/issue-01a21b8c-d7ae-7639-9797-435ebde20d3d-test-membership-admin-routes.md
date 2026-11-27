@@ -18,7 +18,9 @@ to promote it.
 The node does not reopen its storage under the old id, but nothing
 stops its peers from treating it as the old member. They still list the
 old id at the node's URL, and openraft 0.9's Vote and AppendEntries
-requests do not name their recipient. A wiped node that restarts at the
+requests do not name their recipient
+(`openraft@0.9.24:src/raft/message/vote.rs:13-16`,
+`openraft@0.9.24:src/raft/message/append_entries.rs:14-27`). A wiped node that restarts at the
 same URL therefore answers requests meant for the old id, with a fresh
 vote, which is the lost-disk hazard that ADR 0007 rejects. Until that
 is closed (for example, by checking a target id on RAFT requests), the

@@ -581,8 +581,10 @@ async fn a_restarted_node_keeps_the_id_its_storage_records() {
     assert_eq!(metrics["id"], id.to_string());
 }
 
-/// `Cli::validate` compares URLs exactly, so a trailing `/` gets past it. Bootstrap must then
-/// fail, naming the entry, rather than drop a member or leave the node up with no cluster.
+/// `Cli::validate` compares URLs exactly, so a trailing `/` gets past it, for two entries that
+/// reach one peer or for an entry that reaches this instance itself. Bootstrap must then fail,
+/// naming the entry, before it initializes anything, rather than form a cluster with fewer
+/// members than `--rafts` lists or leave the node up with no cluster.
 #[tokio::test]
 async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -595,7 +597,50 @@ async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
     let err = bootstrap_error(&a, &[format!("{}/", a.base_url)]).await;
     assert!(err.to_string().contains("is this instance"), "{err}");
 
-    assert_eq!(a.node.metrics().current_leader, None);
+    assert_uninitialized(&a);
+}
+
+/// No membership was written: bootstrap failed before calling `initialize()`.
+fn assert_uninitialized(node: &TestNode) {
+    let voters = node
+        .node
+        .metrics()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .count();
+    assert_eq!(voters, 0, "bootstrap must fail before initializing");
+}
+
+/// Bootstrap keeps waiting for a peer that is not up yet, as it must when every node of a
+/// cluster starts at once, and finishes once the peer appears.
+#[tokio::test]
+async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19905, &dir.path().join("a"), "/raft").await;
+    let b_url = "http://127.0.0.1:19906/raft".to_string();
+
+    let bootstrap = api::spawn_bootstrap(a.node.clone(), peer_specs(std::slice::from_ref(&b_url)));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap must keep retrying an unreachable peer"
+    );
+
+    let b = spawn_node(19906, &dir.path().join("b"), "/raft").await;
+    tokio::time::timeout(Duration::from_secs(10), bootstrap)
+        .await
+        .expect("bootstrap finished once the peer was up")
+        .expect("bootstrap task")
+        .expect("bootstrap succeeds");
+    let voters: std::collections::BTreeSet<Uuid> = a
+        .node
+        .metrics()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    assert_eq!(voters, [a.id, b.id].into_iter().collect());
 }
 
 /// A peer that answers `/cluster/metrics` without an `id` is not an event-sorcerer api, and
@@ -620,7 +665,7 @@ async fn spawn_bootstrap_fails_when_a_peer_reports_no_member_id() {
     let err = err.to_string();
     assert!(err.contains("no member `id`"), "{err}");
     assert!(err.contains(&entry), "{err}");
-    assert_eq!(a.node.metrics().current_leader, None);
+    assert_uninitialized(&a);
 }
 
 /// `--rafts` entries, parsed the way the CLI parses them.
@@ -665,6 +710,16 @@ async fn serve_while_bootstrapping_ends_on_a_bootstrap_failure_only() {
         still_serving.is_err(),
         "a successful bootstrap must leave the server running"
     );
+
+    let panicked = tokio::spawn(async { panic!("bootstrap panicked on purpose") });
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        api::serve_while_bootstrapping(std::future::pending(), Some(panicked)),
+    )
+    .await
+    .expect("a panicked bootstrap ends serving")
+    .expect_err("and is reported");
+    assert!(format!("{err:#}").contains("panicked"), "{err:#}");
 }
 
 #[tokio::test]

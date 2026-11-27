@@ -36,8 +36,9 @@ pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
 /// old member's storage under the old one.
 ///
 /// That does not stop peers from treating it as the old member. They still list the old id
-/// at this URL, and RAFT requests do not name their recipient, so until an operator removes
-/// the old id from the membership, a node at that URL answers for it with a fresh vote. See
+/// at this URL, and RAFT requests do not name their recipient
+/// (`openraft@0.9.24:src/raft/message/vote.rs:13-16`), so until an operator removes the old id
+/// from the membership, a node at that URL answers for it with a fresh vote. See
 /// `issues/issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
 pub fn member_id(storage: &Storage) -> anyhow::Result<NodeId> {
     Ok(recorded_instance_id(storage)?.unwrap_or_else(NodeId::now_v7))
@@ -95,8 +96,8 @@ pub fn spawn_bootstrap(
             metrics_url.set_path("/cluster/metrics");
             let id = loop {
                 // reqwest reports a failed body read and a failed JSON decode as the same error
-                // kind, so the body is read and decoded separately: the first is retried, the
-                // second is not.
+                // kind (`reqwest@0.12.28:src/async_impl/response.rs:272,296`), so the body is
+                // read and decoded separately: the first is retried, the second is not.
                 let failure = match client.get(metrics_url.clone()).send().await {
                     Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                         Ok(body) => match serde_json::from_slice::<PeerMetrics>(&body) {
@@ -126,7 +127,8 @@ pub fn spawn_bootstrap(
             };
             // `Cli::validate` compares URLs exactly, so two spellings of one address
             // (`localhost` and `127.0.0.1`, or a trailing `/`) get this far. Both report the same
-            // id, and inserting the second would silently drop a member.
+            // id, and inserting the second would silently replace the first, leaving fewer
+            // members than `--rafts` lists.
             anyhow::ensure!(
                 id != self_id,
                 "--rafts entry {peer_url} is this instance: it reports this instance's own id \
@@ -142,10 +144,16 @@ pub fn spawn_bootstrap(
             tracing::info!(peer = %peer_url, %id, "discovered peer");
         }
 
+        let members_len = members.len();
         node.bootstrap(members)
             .await
             .context("cluster bootstrap failed")?;
-        tracing::info!("cluster bootstrap complete");
+        // `bootstrap` also returns `Ok` when the group was already initialized, as it is when a
+        // bootstrap leader restarts, so this does not mean a new cluster was formed.
+        tracing::info!(
+            members = members_len,
+            "cluster bootstrap done (initialized, or already initialized)"
+        );
         Ok(())
     })
 }

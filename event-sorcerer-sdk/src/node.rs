@@ -39,7 +39,6 @@ use crate::types::TypeConfig;
 
 /// What [`EventSorcererNode::new`] takes: one instance's membership in one group. An instance in
 /// several groups runs one node per group.
-#[derive(Clone)]
 pub struct NodeConfig {
     /// This member's identity in the group, openraft's NodeId. Supplied by the host, never
     /// minted here; checked against the identity `storage` records (see [`storage::open`]).
