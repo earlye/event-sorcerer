@@ -137,12 +137,6 @@ fn apply_part(
     index: usize,
     part: Part<'_>,
 ) -> Result<Outcome, LimboError> {
-    let Entry {
-        log_index,
-        ingested_at,
-        governing_ttl,
-        ..
-    } = entry;
     // Present and non-empty: `structural_checks` already required it.
     let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
 
@@ -165,7 +159,7 @@ fn apply_part(
             conn,
             &part,
             event_store::EVENTS_TABLE.to_string(),
-            ingested_at,
+            entry.ingested_at,
         );
     }
     if kind == ttl::PROJECTION_ENTRY_TTL_CHUNK {
@@ -180,10 +174,10 @@ fn apply_part(
             )));
         };
         let table = ttl::projection_table(projection_type);
-        return run_chunk(conn, &part, table, ingested_at);
+        return run_chunk(conn, &part, table, entry.ingested_at);
     }
 
-    store_event(conn, log_index, index, part, ingested_at, governing_ttl)
+    store_event(conn, entry, index, part)
 }
 
 /// Land one part in the event store.
@@ -194,12 +188,16 @@ fn apply_part(
 /// (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
 fn store_event(
     conn: &Conn,
-    log_index: u64,
+    entry: Entry,
     index: usize,
     part: Part<'_>,
-    ingested_at: i64,
-    governing_ttl: Option<i64>,
 ) -> Result<Outcome, LimboError> {
+    let Entry {
+        log_index,
+        ingested_at,
+        governing_ttl,
+        ..
+    } = entry;
     let event_kind = part
         .headers
         .get(bundle::ES_EVENT_KIND)
@@ -321,9 +319,10 @@ fn run_chunk(conn: &Conn, part: &Part, table: String, cutoff: i64) -> Result<Out
 /// and an atomic rollback of the request's bundle takes the row with it, since both are written
 /// inside the bundle's savepoint.
 ///
-/// Two rejections beyond `store_event`'s own. `es-links` on the request: a link to the root would
-/// make the request a member of the chain it purges, or lose its edge to the cascade, so the target
-/// travels only in the body. A request whose root is its own id: the purge would delete the request
+/// Two rejections beyond `store_event`'s own. `es-links` on the request: a link to the root under
+/// the purged key would make the request a member of the chain it purges, and under any other key
+/// the edge would be removed by the cascade when the root is deleted. So the target travels only
+/// in the body. A request whose root is its own id: the purge would delete the request
 /// it is recording progress against. A root that is not stored is *not* a rejection; that purge
 /// completes with `deleted: 0`.
 fn apply_evict_request(
@@ -355,14 +354,7 @@ fn apply_evict_request(
         )));
     }
 
-    let outcome = store_event(
-        conn,
-        entry.log_index,
-        index,
-        part,
-        entry.ingested_at,
-        entry.governing_ttl,
-    )?;
+    let outcome = store_event(conn, entry, index, part)?;
     if outcome == Outcome::Applied {
         event_store::insert_purge(
             conn,
@@ -387,15 +379,16 @@ fn apply_evict_request(
 ///   `events.evict_completed { request, deleted }`, where `deleted` sums the progress events
 ///   linked to the request.
 ///
-/// `deleted` is the chain count before the chunk minus the count after it, both read with the
-/// companion query, rather than an engine's rows-changed statistic. "Empty" is the after-count
-/// being zero, so the chunk that takes the last member also completes the purge.
+/// `deleted` is `min(before, max_events)`, where `before` is the chain count read with the
+/// companion query, rather than an engine's rows-changed statistic. The delete removes exactly
+/// that many members (`turso-conformance/tests/claim_recursive_cte_chain_delete.rs`), so the
+/// chain is empty after the chunk when `deleted == before`, and the chunk that takes the last
+/// member also completes the purge.
 ///
 /// A chunk whose request has no ongoing purge is `Applied` and changes nothing. That is the
 /// ordinary fate of a chunk proposed from a stale read, for example by a new leader that had not
-/// yet applied the chunk that completed the purge. Chunks are convergent, not idempotent
-/// (`docs/adr/0005-log-driven-ttl-eviction.md`): this one has nothing left to converge on. It is
-/// not a rejection because the purge loop warns on rejections, and this case is routine.
+/// yet applied the chunk that completed the purge. It is not a rejection, because the purge loop
+/// treats rejections as failures and this case is routine.
 fn run_evict_chunk(
     conn: &Conn,
     entry: Entry,
@@ -408,10 +401,7 @@ fn run_evict_chunk(
     };
     // Computed before anything is deleted, so an entry too large to address its tallies is
     // rejected whole rather than half-applied.
-    let (Some(progress_part), Some(completed_part)) = (
-        tally_part(entry.parts, index, 0),
-        tally_part(entry.parts, index, 1),
-    ) else {
+    let Some((progress_part, completed_part)) = tally_parts(entry.parts, index) else {
         return Ok(Outcome::Rejected(
             "too many parts to give this chunk's tallies a position".to_string(),
         ));
@@ -435,8 +425,12 @@ fn run_evict_chunk(
     let key = &purge.link_key;
     let before = event_store::chain_count(conn, root, key)?;
     event_store::chain_chunk(conn, root, key, body.max_events)?;
-    let after = event_store::chain_count(conn, root, key)?;
-    let deleted = before.saturating_sub(after);
+    let deleted = before.min(body.max_events);
+    debug_assert_eq!(
+        event_store::chain_count(conn, root, key)?,
+        before - deleted,
+        "a chunk must delete exactly min(before, max_events) members"
+    );
 
     if deleted > 0 {
         store_tally(
@@ -448,7 +442,7 @@ fn run_evict_chunk(
             deleted,
         )?;
     }
-    if after == 0 {
+    if deleted == before {
         let total = recorded_total(conn, &purge.request_id)?;
         event_store::delete_purge(conn, purge.log_index, purge.part)?;
         store_tally(
@@ -463,15 +457,15 @@ fn run_evict_chunk(
     Ok(Outcome::Applied)
 }
 
-/// The position part a chunk at `index` gives its progress (`which = 0`) or completion
-/// (`which = 1`) event: after every part the bundle itself carries, two slots per part. Unique
-/// within the entry, and a function of the entry alone. `None` only if it does not fit a `u32`.
-fn tally_part(parts: usize, index: usize, which: usize) -> Option<u32> {
-    parts
-        .checked_add(index.checked_mul(2)?)?
-        .checked_add(which)?
-        .try_into()
-        .ok()
+/// The position parts a chunk at `index` gives its progress and completion events: after every
+/// part the bundle itself carries, two slots per part. Unique within the entry, and a function of
+/// the entry alone. `None` only if they do not fit a `u32`.
+fn tally_parts(parts: usize, index: usize) -> Option<(u32, u32)> {
+    let progress = parts.checked_add(index.checked_mul(2)?)?;
+    Some((
+        progress.try_into().ok()?,
+        progress.checked_add(1)?.try_into().ok()?,
+    ))
 }
 
 /// Store a progress or completion event, written by `apply()` itself.
@@ -480,7 +474,7 @@ fn tally_part(parts: usize, index: usize, which: usize) -> Option<u32> {
 /// own stamps exactly as a client event's would: `ingested_at` is the chunk entry's, and with no
 /// `es-ttl` of its own its `delete_after` is the governing ceiling's. Its id is a function of its
 /// position. If a client already published an event with that id, the tally is dropped as a
-/// duplicate, the same on every member.
+/// duplicate, the same on every member, and each member logs a warning.
 fn store_tally(
     conn: &Conn,
     entry: Entry,
@@ -489,49 +483,58 @@ fn store_tally(
     request: &str,
     deleted: u64,
 ) -> Result<(), LimboError> {
+    let id = evict::synthesized_id(entry.log_index, position);
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, event_kind);
-    headers.push(
-        bundle::ES_ID,
-        evict::synthesized_id(entry.log_index, position),
-    );
+    headers.push(bundle::ES_ID, id.clone());
     headers.push(bundle::ES_TOPIC, evict::EVICT_TOPIC);
     headers.push(
         bundle::ES_LINKS,
         serde_json::json!({ evict::TALLY_LINK: request }).to_string(),
     );
     headers.push(bundle::CONTENT_TYPE, "application/json");
-    let body = evict::EvictTallyBody {
-        request: request.to_string(),
-        deleted,
+    let body = evict::EvictTallyBody::new(request, deleted).encode();
+    let outcome = store_event(conn, entry, position as usize, Part::new(headers, body))?;
+    if outcome != Outcome::Applied {
+        tracing::warn!(
+            request,
+            id,
+            event_kind,
+            ?outcome,
+            "evict tally was not stored"
+        );
     }
-    .encode();
-    store_event(
-        conn,
-        entry.log_index,
-        position as usize,
-        Part::new(headers, body),
-        entry.ingested_at,
-        entry.governing_ttl,
-    )?;
     Ok(())
 }
 
 /// The sum of `deleted` over the progress events linked to `request`.
 ///
-/// Read through the link edges, so it counts only progress events whose edge was recorded: if the
-/// request itself was evicted before a chunk ran, that chunk's progress event lands without an
-/// edge and is not counted here.
+/// Read through the link edges, so it counts only progress events whose edge to the request still
+/// exists. If the request itself has been evicted, the cascade has removed the edges from every
+/// progress event to it, earlier ones included, and later progress events land without one, so
+/// the total counts none of them.
 fn recorded_total(conn: &Conn, request: &str) -> Result<u64, LimboError> {
     let mut total = 0u64;
     for (_, event) in event_store::links_to(conn, request, Some(evict::TALLY_LINK))? {
         if event.event_kind != evict::EVENTS_EVICT_PROGRESS {
             continue;
         }
-        if let Ok(tally) = evict::EvictTallyBody::decode(&event.body) {
-            if tally.request == request {
+        match evict::EvictTallyBody::decode(&event.body) {
+            Ok(tally) if tally.request == request => {
                 total = total.saturating_add(tally.deleted);
             }
+            Ok(tally) => tracing::warn!(
+                request,
+                event_id = %event.id,
+                names = %tally.request,
+                "progress event names another request; left out of the completion total"
+            ),
+            Err(e) => tracing::warn!(
+                request,
+                event_id = %event.id,
+                error = %e,
+                "progress event body does not decode; left out of the completion total"
+            ),
         }
     }
     Ok(total)
@@ -1607,13 +1610,6 @@ mod tests {
             .collect()
     }
 
-    fn tally(request: &str, deleted: u64) -> evict::EvictTallyBody {
-        evict::EvictTallyBody {
-            request: request.to_string(),
-            deleted,
-        }
-    }
-
     /// The chain under `physical` from R is R, A, B, C, D. The distractors: Z, which the root
     /// links *to*; X, which links into the chain under `logical` only; and U, U1, an unrelated
     /// `physical` chain.
@@ -1774,22 +1770,22 @@ mod tests {
                 (
                     evict::EVENTS_EVICT_PROGRESS.to_string(),
                     (8, 1),
-                    tally(&request, 2)
+                    evict::EvictTallyBody::new(&request, 2)
                 ),
                 (
                     evict::EVENTS_EVICT_PROGRESS.to_string(),
                     (9, 1),
-                    tally(&request, 2)
+                    evict::EvictTallyBody::new(&request, 2)
                 ),
                 (
                     evict::EVENTS_EVICT_PROGRESS.to_string(),
                     (10, 1),
-                    tally(&request, 1)
+                    evict::EvictTallyBody::new(&request, 1)
                 ),
                 (
                     evict::EVENTS_EVICT_COMPLETED.to_string(),
                     (10, 2),
-                    tally(&request, 5)
+                    evict::EvictTallyBody::new(&request, 5)
                 ),
             ]
         );
@@ -1802,6 +1798,59 @@ mod tests {
             assert_eq!(event.ingested_at, INGESTED_AT);
             assert_eq!(event.delete_after, None);
         }
+    }
+
+    /// `es_evict_purges` has no foreign key to `es_events` on purpose: the request's own retention
+    /// can run out mid-purge, and the purge must still finish. The completion's total then counts
+    /// none of the progress, because the cascade took every progress edge with the request
+    /// (`docs/adr/0008-chain-purge.md`, Consequences).
+    #[test]
+    fn a_purge_outlives_its_request() {
+        let db = store();
+        chain_fixture(&db);
+        let request = id(50);
+        let root = id(2);
+        apply(
+            &db,
+            7,
+            &stamped(
+                Bundle::single(with_ttl(
+                    evict_request_part(&request, &root, "physical"),
+                    1_000,
+                )),
+                None,
+            ),
+        );
+        evict_chunk(&db, 8, &request, &root, "physical", 2);
+
+        let mut ttl_chunk = crate::ttl::chunk_bundle(
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        ttl_chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, (INGESTED_AT + 1_500).to_string());
+        apply(&db, 9, &bundle::encode(&ttl_chunk));
+        assert!(
+            !stored(&db).iter().any(|e| e.id == request),
+            "the request has expired"
+        );
+        assert_eq!(purges(&db).len(), 1, "its purge has not");
+
+        evict_chunk(&db, 10, &request, &root, "physical", 2);
+        evict_chunk(&db, 11, &request, &root, "physical", 2);
+
+        assert_eq!(surviving(&db), vec!["Z", "X", "U", "U1"]);
+        assert_eq!(purges(&db), vec![]);
+        assert_eq!(
+            tallies(&db).last(),
+            Some(&(
+                evict::EVENTS_EVICT_COMPLETED.to_string(),
+                (11, 2),
+                evict::EvictTallyBody::new(&request, 0)
+            )),
+            "with the request gone, no progress edge is left to count"
+        );
     }
 
     #[test]
@@ -1856,7 +1905,7 @@ mod tests {
             vec![(
                 evict::EVENTS_EVICT_COMPLETED.to_string(),
                 (3, 2),
-                tally(&request, 0)
+                evict::EvictTallyBody::new(&request, 0)
             )],
             "no progress event, and a completion of zero"
         );
@@ -1896,12 +1945,12 @@ mod tests {
                 (
                     evict::EVENTS_EVICT_PROGRESS.to_string(),
                     (4, 1),
-                    tally(&request, 2)
+                    evict::EvictTallyBody::new(&request, 2)
                 ),
                 (
                     evict::EVENTS_EVICT_COMPLETED.to_string(),
                     (4, 2),
-                    tally(&request, 2)
+                    evict::EvictTallyBody::new(&request, 2)
                 ),
             ]
         );
@@ -2042,12 +2091,12 @@ mod tests {
 
     #[test]
     fn tally_positions_follow_the_bundles_own_parts() {
-        assert_eq!(tally_part(1, 0, 0), Some(1));
-        assert_eq!(tally_part(1, 0, 1), Some(2));
+        assert_eq!(tally_parts(1, 0), Some((1, 2)));
         // A chunk at part 1 of a three-part bundle: after parts 0..=2 and after part 0's slots.
-        assert_eq!(tally_part(3, 1, 0), Some(5));
-        assert_eq!(tally_part(3, 1, 1), Some(6));
-        assert_eq!(tally_part(u32::MAX as usize, 1, 0), None);
+        assert_eq!(tally_parts(3, 1), Some((5, 6)));
+        assert_eq!(tally_parts(u32::MAX as usize, 1), None);
+        // The progress slot fits but the completion slot does not.
+        assert_eq!(tally_parts(u32::MAX as usize, 0), None);
     }
 
     /// The schema really does create its indexes.

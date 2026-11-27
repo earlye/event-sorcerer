@@ -1051,7 +1051,7 @@ fn linked_event(id: Uuid, body: &[u8], key: &str, target: Uuid) -> Part<'static>
 /// A chain purge, end to end across three members.
 ///
 /// The request records its purge on every member in the request's own `apply()`. The leader's
-/// purge loop then proposes chunks until one finds the chain empty, and every member, the
+/// purge loop then proposes chunks until one leaves the chain empty, and every member, the
 /// followers included, ends with the same store: the chain gone, the distractor kept, the
 /// request, progress and completion events identical, and no ongoing purge left.
 #[tokio::test]
@@ -1168,13 +1168,7 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
         .iter()
         .map(|e| (e.event_kind.clone(), e.body.clone()))
         .collect();
-    let tally = |deleted: u64| {
-        evict::EvictTallyBody {
-            request: request.clone(),
-            deleted,
-        }
-        .encode()
-    };
+    let tally = |deleted: u64| evict::EvictTallyBody::new(&request, deleted).encode();
     assert_eq!(
         summary,
         vec![
@@ -1195,4 +1189,101 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
         .await
         .expect("idle purge pass");
     assert_eq!(idle, 0);
+}
+
+/// Purges run one at a time in request order, and a pass stops at its per-pass bound.
+///
+/// The request ids are chosen so that id order is the reverse of log order: a loop that picked
+/// purges by request id, rather than by the request's position, would start on the wrong chain.
+#[tokio::test]
+async fn purges_run_in_request_order_and_a_pass_is_bounded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19708, &dir.path().join("a"), None).await;
+
+    // Two chains under `physical`: R1 <- A1 and R2 <- A2.
+    let (r1, a1, r2, a2) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    for (event, body, target) in [
+        (r1, b"R1", None),
+        (a1, b"A1", Some(r1)),
+        (r2, b"R2", None),
+        (a2, b"A2", Some(r2)),
+    ] {
+        let part = match target {
+            Some(target) => linked_event(event, body, "physical", target),
+            None => linked_event(event, body, "unrelated", event),
+        };
+        node.node
+            .submit_bundle(Bundle::single(part))
+            .await
+            .expect("submit chain member");
+    }
+
+    let (lower_id, higher_id) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+    for (request, root) in [(&higher_id, r1), (&lower_id, r2)] {
+        node.node
+            .submit_bundle(evict::request_bundle(
+                request.clone(),
+                &evict::EvictRequestBody::new(root.to_string(), "physical"),
+            ))
+            .await
+            .expect("submit the request");
+    }
+    let bodies = || async {
+        node.node
+            .read_events()
+            .await
+            .expect("read")
+            .into_iter()
+            .filter(|e| e.event_kind == "test.happened")
+            .map(|e| String::from_utf8(e.body).expect("utf8"))
+            .collect::<Vec<_>>()
+    };
+    let one_at_a_time = || {
+        PurgeManager::new(node.node.clone())
+            .with_max_events(1)
+            .with_max_chunks_per_pass(1)
+    };
+
+    assert_eq!(one_at_a_time().run_once().await.expect("first pass"), 1);
+    assert_eq!(
+        bodies().await,
+        vec!["R1", "R2", "A2"],
+        "the older request's chain goes first, newest member first"
+    );
+
+    assert_eq!(one_at_a_time().run_once().await.expect("second pass"), 1);
+    assert_eq!(bodies().await, vec!["R2", "A2"]);
+    let remaining = node.node.ongoing_purges().await.expect("purges");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].request_id, lower_id);
+
+    let proposed = PurgeManager::new(node.node.clone())
+        .with_max_events(1)
+        .run_once()
+        .await
+        .expect("third pass");
+    assert_eq!(proposed, 2, "an unbounded pass finishes the second purge");
+    assert!(bodies().await.is_empty());
+
+    let completions: Vec<evict::EvictTallyBody> = node
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .filter(|e| e.event_kind == evict::EVENTS_EVICT_COMPLETED)
+        .map(|e| evict::EvictTallyBody::decode(&e.body).expect("a tally body"))
+        .collect();
+    assert_eq!(
+        completions,
+        vec![
+            evict::EvictTallyBody::new(&higher_id, 2),
+            evict::EvictTallyBody::new(&lower_id, 2),
+        ]
+    );
 }

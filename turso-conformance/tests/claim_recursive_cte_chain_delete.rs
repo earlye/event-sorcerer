@@ -1,6 +1,6 @@
 //! Claim: a `WITH RECURSIVE` chain walk can drive a bounded, ordered `DELETE`.
 //!
-//! The events-evict-immediately design evicts a whole causal chain: the root
+//! A chain purge (`docs/adr/0008-chain-purge.md`) evicts a whole causal chain: the root
 //! event plus every event that links to it, transitively, under one link key.
 //! It does so in chunks, so that one `apply()` on the serial applier never
 //! deletes an unbounded number of rows. Each chunk is this one statement:
@@ -143,8 +143,8 @@ const UNION_ALL_COUNT_SQL: &str = "\
 ///   first.
 /// - `Z` is the oldest event. A chain member links *to* it, so a walk that runs
 ///   in the target direction picks it up.
-/// - `U` and `U1` form an unrelated `'physical'` chain. `X` also links to `U`,
-///   and chain member `D` links to `U` through `'logical'`.
+/// - `U` and `U1` form an unrelated `'physical'` chain. Chain member `D`
+///   links to `U` through `'logical'`.
 const EVENTS: [(&str, i64, i64); 13] = [
     ("Z", 0, 5),
     ("R", 1, 0),
@@ -199,9 +199,9 @@ const ONE_LEVEL_FIRST_CHUNK: [&str; 2] = ["A", "B"];
 /// events that it reaches.
 const ANY_KEY_FIRST_CHUNK: [&str; 2] = ["X", "Y"];
 
-/// The depth bound for the `UNION ALL` control, and the number of chain members
-/// the deduplicated walk visits.
+/// The depth bound for the `UNION ALL` control.
 const UNION_ALL_DEPTH: i64 = 12;
+/// The number of chain members the deduplicated walk visits.
 const CHAIN_LEN: i64 = CHAIN_NEWEST_FIRST.len() as i64;
 
 /// How long one statement may run before the test treats it as a hang.

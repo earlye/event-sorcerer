@@ -101,7 +101,7 @@ pub struct Cli {
     /// proposes chunks for them, in seconds. Zero disables it.
     ///
     /// Shorter than the TTL interval by default, because a purge is a response to a leak and
-    /// an idle pass costs one indexed read. As with TTL, only the leader's pass gets anywhere.
+    /// an idle pass costs one indexed read. As with TTL, only the leader's pass proposes anything.
     #[arg(long, default_value_t = 1)]
     pub evict_interval_secs: u64,
 
@@ -223,6 +223,19 @@ mod tests {
         let err = Cli::try_parse_from(args).expect_err("should be refused");
 
         assert!(err.to_string().contains("is not in"), "{err}");
+    }
+
+    #[test]
+    fn an_out_of_range_purge_chunk_size_is_refused_at_startup() {
+        let above = (event_sorcerer_sdk::ttl::MAX_MAX_EVENTS + 1).to_string();
+        for value in ["0", above.as_str()] {
+            let mut args: Vec<String> = base().into_iter().map(String::from).collect();
+            args.extend(["--evict-chunk-events".to_string(), value.to_string()]);
+
+            let err = Cli::try_parse_from(args).expect_err("should be refused");
+
+            assert!(err.to_string().contains("is not in"), "{value}: {err}");
+        }
     }
 
     #[test]

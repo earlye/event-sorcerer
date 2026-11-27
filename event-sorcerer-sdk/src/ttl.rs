@@ -81,7 +81,7 @@ pub struct TtlChunkBody {
     pub projection_type: Option<String>,
 }
 
-fn default_max_events() -> u64 {
+pub(crate) fn default_max_events() -> u64 {
     DEFAULT_MAX_EVENTS
 }
 

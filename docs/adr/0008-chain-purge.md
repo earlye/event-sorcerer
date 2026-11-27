@@ -3,8 +3,8 @@
 `events.evict_immediately { start_of_chain, events_caused_via_link }`
 evicts one causal chain early: the root event and every event that
 links to a chain member under the one named key, transitively. It is
-the surgical sibling of a topic-wide retention change, for a leak that
-is scoped to one chain
+for a leak scoped to one chain, where a topic-wide retention change
+would remove too much
 (`issue-019f80ab-...-events-evict-immediately.md`).
 
 A chain has no upper bound on its size, and everything that deletes
@@ -38,11 +38,12 @@ The decision has four parts.
    `TtlManager`, reads the oldest row of `es_evict_purges` and proposes
    a chunk for it, one purge at a time in request order. It keeps no
    state of its own, so a new leader resumes from the replicated table.
-   The chunk that finds the chain empty removes the row.
+   The chunk that leaves the chain empty removes the row.
 4. **Progress and completion are events written by the chunk's
    `apply()`.** A chunk that deletes something stores
-   `events.evict_progress { request, deleted }`. The chunk that finds
-   the chain empty stores `events.evict_completed { request, deleted }`,
+   `events.evict_progress { request, deleted }`. The chunk that leaves
+   the chain empty also stores
+   `events.evict_completed { request, deleted }`,
    with `deleted` summed over the progress events linked to the
    request. Both go in `es.evict` with a `logical` link to the request.
    Their ids and positions are functions of the chunk entry's own
@@ -51,6 +52,8 @@ The decision has four parts.
 A request whose root is not stored is accepted and completes with
 `deleted: 0`. A request that carries `es-links` is rejected, because a
 link to the root would make the request a member of the chain it purges.
+A request that names itself as `start_of_chain` is rejected too, since
+the purge would delete the record that it reports against.
 
 ## Considered Options
 
@@ -93,9 +96,12 @@ link to the root would make the request a member of the chain it purges.
   Rebuilding the checkpoint and compacting the log after
   `events.evict_completed` are follow-ups.
 - **The completed total counts only progress events whose link to the
-  request was recorded.** If the request expires from `es.evict` while
-  its purge is still running, later progress events land without an
-  edge, and the total leaves them out.
+  request still exists.** If the request expires from `es.evict` while
+  its purge is still running, the cascade removes the edges from every
+  progress event to it, earlier ones included, and later progress
+  events land without one. The completed total then counts none of
+  them. The purge itself still finishes, because `es_evict_purges` has
+  no foreign key to the request.
 - **Publishing `events.*` kinds is not gated.** Anyone who can publish
   can request a purge, or publish a fake progress event that a
   completion total would count. Gating the reserved kinds as a group is

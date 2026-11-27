@@ -49,7 +49,7 @@ use crate::bundle::{self, Headers};
 /// on for the connection it makes.
 ///
 /// `es_evict_purges` holds the ongoing chain purges: one row per applied `events.evict_immediately`
-/// request whose chain has not yet been found empty, keyed by the request's own position. It has
+/// request whose chain has not yet been emptied, keyed by the request's own position. It has
 /// no foreign key to `es_events`, because a purge must outlive its request if the request's own
 /// retention runs out first. See [`OngoingPurge`].
 pub const INIT_SQL: &str = "\
@@ -488,7 +488,7 @@ pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError>
 /// One ongoing chain purge: a row of `es_evict_purges`.
 ///
 /// Inserted in the same `apply()` that stores its `events.evict_immediately` request, and removed
-/// in the `apply()` of the chunk that finds the chain empty. `(log_index, part)` is the request's
+/// in the `apply()` of the chunk that leaves the chain empty. `(log_index, part)` is the request's
 /// position, so ordering by it is request order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OngoingPurge {

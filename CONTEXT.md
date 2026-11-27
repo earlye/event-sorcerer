@@ -208,8 +208,8 @@ It is for a leak scoped to one chain rather than a whole topic. The
 request is itself stored, in the reserved topic `es.evict`, and is the
 lasting record of the purge. The chain is deleted in bounded chunks,
 newest first, so the root goes last; each chunk that deletes something
-records a progress count, and the chunk that finds the chain empty
-records the total as the purge's completion. A purge starts from its
+records a progress count, and the chunk that leaves the chain empty
+also records the total as the purge's completion. A purge starts from its
 root and walks only toward events that link to it, so it reaches
 nothing once the root is gone: when a root expires by TTL its edges go
 with it, and descendants with longer retention can no longer be
@@ -222,7 +222,7 @@ _Avoid_: "secure delete", "erasure" — the purge guarantees neither.
 
 **Ongoing purge**:
 A **Chain purge** whose request has been applied and whose chain has
-not yet been found empty. It is replicated state, recorded in the same
+not yet been emptied. It is replicated state, recorded in the same
 `apply()` as its request, so no member holds the request without it.
 The group leader works through ongoing purges one at a time, in request
 order, by proposing chunks; it keeps no record of its own, so a new

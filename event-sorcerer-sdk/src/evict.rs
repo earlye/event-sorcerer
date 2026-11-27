@@ -6,15 +6,16 @@
 //! Applying the request stores it in `es.evict` like any other event and, in the same `apply()`,
 //! records an ongoing purge in `es_evict_purges` (Atomic tier, `vision.md#placement-tiers`). The
 //! leader's [`PurgeManager`] then proposes `events.evict_chunk` entries for the oldest ongoing
-//! purge until a chunk finds its chain empty and removes the row. Each chunk deletes the newest
-//! members first, so the root goes last. `docs/adr/0008-chain-purge.md` records the design and
-//! the options it rejected.
+//! purge until a chunk leaves its chain empty; that chunk removes the row. Each chunk deletes the
+//! newest members first, so the root goes last. `docs/adr/0008-chain-purge.md` records the design
+//! and the options it rejected.
 //!
 //! The progress and completion events are written by the chunk's own `apply()`, not by the loop,
 //! so a leader that crashes between a chunk and its bookkeeping cannot lose a count. Their ids and
 //! positions come from the chunk entry ([`synthesized_id`]), so every member writes the same bytes.
 //!
-//! The handlers live in `storage::demux`; this module owns the vocabulary and the driver.
+//! This module defines the event kinds, their bodies and the leader loop; `storage::demux` applies
+//! them.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use crate::node::EventSorcererNode;
 use crate::storage::event_store::OngoingPurge;
 use crate::ttl::{is_not_leader, DEFAULT_MAX_EVENTS, MAX_MAX_EVENTS};
 use crate::types::Outcome;
+use anyhow::bail;
 
 /// The request: purge one chain. Stored.
 pub const EVENTS_EVICT_IMMEDIATELY: &str = "events.evict_immediately";
@@ -33,7 +35,7 @@ pub const EVENTS_EVICT_IMMEDIATELY: &str = "events.evict_immediately";
 pub const EVENTS_EVICT_CHUNK: &str = "events.evict_chunk";
 /// Written by a chunk that deleted something. Stored.
 pub const EVENTS_EVICT_PROGRESS: &str = "events.evict_progress";
-/// Written by the chunk that found the chain empty. Stored.
+/// Written by the chunk that left the chain empty, after its own progress event. Stored.
 pub const EVENTS_EVICT_COMPLETED: &str = "events.evict_completed";
 
 /// The reserved topic that requests, progress and completion events are stored in, and the label
@@ -91,12 +93,8 @@ pub struct EvictChunkBody {
     pub request: String,
     pub start_of_chain: String,
     pub events_caused_via_link: String,
-    #[serde(default = "default_max_events")]
+    #[serde(default = "crate::ttl::default_max_events")]
     pub max_events: u64,
-}
-
-fn default_max_events() -> u64 {
-    DEFAULT_MAX_EVENTS
 }
 
 impl EvictChunkBody {
@@ -137,6 +135,13 @@ pub struct EvictTallyBody {
 }
 
 impl EvictTallyBody {
+    pub fn new(request: impl Into<String>, deleted: u64) -> Self {
+        Self {
+            request: request.into(),
+            deleted,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a tally body is always serializable")
     }
@@ -191,7 +196,8 @@ pub const DEFAULT_MAX_CHUNKS_PER_PASS: usize = 16;
 /// The leader loop that proposes chunks for ongoing purges.
 ///
 /// Built like [`crate::ttl::TtlManager`]: a client of the log rather than a writer inside the state
-/// machine, run by every member, of which only the leader gets anywhere. It holds no state of its
+/// machine. Every member runs it, but only the leader's proposals are accepted; a follower's fail
+/// with `ForwardToLeader`. It holds no state of its
 /// own. Each pass reads the oldest row of `es_evict_purges` and proposes a chunk for it, so after a
 /// leader change the new leader resumes from the replicated table. One purge at a time, in request
 /// order.
@@ -225,6 +231,8 @@ impl PurgeManager {
     ///
     /// The read is advisory, like `TtlManager`'s probe. A member whose table lags can propose a
     /// chunk for a purge that has already completed; `apply()` treats that chunk as a no-op.
+    ///
+    /// A rejected chunk ends the pass with an error, so that [`Self::run`] counts it as a failure.
     pub async fn run_once(&self) -> anyhow::Result<usize> {
         let mut proposed = 0;
         while proposed < self.max_chunks_per_pass {
@@ -235,18 +243,19 @@ impl PurgeManager {
             let response = self.node.submit_bundle(chunk_bundle(&body)).await?;
             proposed += 1;
 
-            // A rejected chunk comes back `Ok`. Without this check the loop would propose the
-            // same doomed chunk until the pass bound, every interval, and nobody would read why.
+            // A rejected chunk comes back `Ok`. Without this check the loop would re-propose the
+            // rejected chunk up to the pass bound every interval, and the reason would never be
+            // logged.
             if let Some(reason) = response.parts.iter().find_map(|part| match &part.outcome {
                 Outcome::Rejected(reason) => Some(reason),
                 _ => None,
             }) {
-                tracing::warn!(
-                    request = %purge.request_id,
-                    %reason,
-                    "evict chunk rejected; this purge is not advancing"
+                bail!(
+                    "evict chunk for request {} at ({}, {}) was rejected: {reason}",
+                    purge.request_id,
+                    purge.log_index,
+                    purge.part
                 );
-                break;
             }
         }
         Ok(proposed)
