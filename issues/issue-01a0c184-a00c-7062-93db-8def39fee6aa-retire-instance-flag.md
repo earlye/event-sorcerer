@@ -505,3 +505,16 @@ The grill paused before these. Each is live:
   pluggability limit). Rejected: an `FnOnce(Option<Uuid>) -> Uuid`
   callback (one open, odder API); returning freshness from `new`
   (`Raft::new` needs the id at construction).
+- Q: CLI shape, bootstrap discovery, `validate()` replacement? — A:
+  `--instance` is removed; `--rafts` becomes URL-only
+  (`--rafts http://h:9002/raft,http://h:9003/raft`) and `PeerSpec`
+  loses its id. (`--group` does not exist yet, so the leftmost-`:`
+  concern belongs to the multi-group issue.) `spawn_bootstrap`
+  deserializes each peer's `/cluster/metrics` body into a minimal
+  `PeerMetrics { id: Uuid }`, pinning only openraft's `id` field name
+  rather than all of `RaftMetrics`, and builds the member map from
+  those ids. `validate()` rejects duplicate peer URLs and a peer URL
+  equal to `self_base_url`. Admin routes (`/cluster/init`,
+  `add-learner`, `change-membership`) keep explicit ids. Docs and
+  comments naming `--instance` (`vision.md`, `cli.rs`, `node.rs`) are
+  updated in scope.
