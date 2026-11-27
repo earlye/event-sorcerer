@@ -94,3 +94,27 @@ needs to happen iteratively in application code instead.
 - `vision.md` (In-process projectors section — Atomic tier worked
   examples).
 - `standards.md` (Patching forked dependencies via NQAF).
+
+## Grill Log
+
+### 2026-11-26
+
+- Q: Should one `events.evict_immediately` entry delete the whole chain,
+  or a bounded number of events? — A: Bounded chunks, newest-first.
+  Each entry walks the chain from `startOfChain` (following the single
+  `eventsCausedViaLink` key), sorts the members by log position
+  `(log_index, part)`, and deletes the last `max_events` of them in one
+  transaction. The proposer re-issues until nothing remains. This is
+  safe because an edge is only recorded when its target already exists,
+  so every event comes later in the log than its cause: whatever
+  survives a chunk is a prefix of the chain, and still reachable from
+  the root. Under one key each event has at most one cause (`es-links`
+  is a JSON object), so the chain is a tree; self-links are skipped.
+  Accepted cost: the root, often the event holding the secret, is
+  deleted last. That delay is small next to detection latency. If
+  root-first ever matters, the evict event could be projected into a
+  list of chains being evicted that reads filter against, at a cost to
+  read speed; that can be added later without changing the event's
+  shape. Rejected: one unbounded delete (stalls the serial applier, see
+  `issue-01a214ba`), and copying member ids into a queue table first
+  (the same unbounded write, moved).
