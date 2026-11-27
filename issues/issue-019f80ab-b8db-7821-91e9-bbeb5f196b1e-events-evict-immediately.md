@@ -189,3 +189,14 @@ needs to happen iteratively in application code instead.
   and having the leader loop publish progress as separate entries (a
   leader crash between a chunk and its progress entry would lose the
   count).
+- Q: What about the copies that survive the `DELETE` (the snapshot blob
+  in `es_raft_state_machine_meta`, the bundle in `es_raft_log`, and
+  free pages in the database file), and who may publish the request? —
+  A: Out of scope for the fix, but documented: "evicted" means gone
+  from query results and harder to recover, not physically erased.
+  Follow-up issues: rebuilding the snapshot and compacting the log on
+  each replica after `events.evict_completed` (local actions on each
+  node, needing their own design); an NQAF ask for turso
+  `secure_delete`; and gating publication of every reserved `events.*`
+  kind (`events.ttl_chunk` is ungated today too), rather than gating
+  this one alone.
