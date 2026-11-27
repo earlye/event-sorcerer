@@ -464,3 +464,18 @@ The grill paused before these. Each is live:
   problematic. Deferred behind
   `issue-01a0c5c3-...-single-turso-db-per-group.md`, which collapses the
   conjunction to a single answer. Grill paused here.
+
+### 2026-11-26
+
+- Q: How much of Decision 1's config object lands in this issue — a
+  single-group config, the full `{ groups: [...] }` shape with one
+  group, or no API change? — A: Single-group. `EventSorcererNode::new`
+  takes a config struct carrying `instance_id: Uuid`, `base_url` and
+  `storage`, replacing the positional `id`. Multi-group will mean
+  *several `EventSorcererNode`s in one process, one per group
+  membership*, so the per-group config **is** the node config and the
+  `groups: [...]` list is the reference server's concern, never the
+  SDK's. No group id is introduced here (none exists in the code
+  today); recording it in the identity row moves to the multi-group
+  issue. Peers stay out of the SDK struct — only the reference
+  server's bootstrap uses them.
