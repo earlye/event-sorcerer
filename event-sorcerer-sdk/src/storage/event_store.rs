@@ -299,7 +299,7 @@ pub fn read_range(
 
 /// A client-supplied `u64` as a SQL integer. Log indexes are stored as `i64`, so an index past
 /// `i64::MAX` already lies beyond every stored row, and a `LIMIT` of `i64::MAX` is as good as
-/// none. Saturating keeps both comparisons correct.
+/// none. Saturating keeps the `since` and `until` comparisons and the `LIMIT` correct.
 fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
