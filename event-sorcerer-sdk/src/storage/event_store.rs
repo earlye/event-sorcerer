@@ -189,10 +189,9 @@ fn row_values(event: StoredEvent) -> [Value; 9] {
 /// element.
 pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
     let mut out = Vec::new();
-    let mut stmt = conn.prepare(Sql::new(
-        "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
-           FROM es_events ORDER BY log_index, part",
-    )?)?;
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "{SELECT_EVENTS} ORDER BY log_index, part"
+    ))?)?;
     stmt.run_with_row_callback(|row| {
         out.push(event_at(row, 0)?);
         Ok(())
@@ -205,10 +204,9 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
 /// An id stored under a different topic is `None`, the same as an id that was never published
 /// or has been evicted: the caller addressed the event through `topic`, and it is not there.
 pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
-           FROM es_events WHERE id = ? AND topic = ?",
-    )?)?;
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "{SELECT_EVENTS} WHERE id = ? AND topic = ?"
+    ))?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     stmt.bind_at(position(2), Value::build_text(topic.to_string()))?;
     let mut found = None;
@@ -219,7 +217,7 @@ pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent
     Ok(found)
 }
 
-/// Where a bounded read of one topic stops, as subscribe's `?until=` spells it.
+/// Where a bounded read of one topic stops: the `?until=` query parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Until {
     /// Stop after the last event at this log index. Inclusive.
@@ -229,16 +227,20 @@ pub enum Until {
     IngestedAt(i64),
 }
 
-/// The bounds of a read over one topic: subscribe's `?since=`, `?until=` and `?length=`.
+/// The bounds of a read over one topic: the `?since=`, `?until=` and `?length=` query parameters.
 ///
-/// Positions are in group-log space, so `since` and an index `until` name RAFT entry indexes,
-/// not ordinals within the topic. When more than one bound is given, the first one reached ends
-/// the read.
+/// `since` and an index `until` are RAFT log indexes, not positions within the topic. When both
+/// `until` and `length` are given, the first one reached ends the read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EventRange {
-    /// Only events after this log index. Exclusive, so a client resumes by passing the last
-    /// index it saw.
+    /// Only events after this log index. Exclusive.
+    ///
+    /// One log entry can hold several events of the same topic, and `length` counts events, so
+    /// a page cut short by `length` can end partway through an entry. Passing that entry's index
+    /// as the next `since` would skip the rest of it. A client can resume safely only from the
+    /// index of an entry that it has read to the end.
     pub since: Option<u64>,
+    /// Where the read stops; see [`Until`].
     pub until: Option<Until>,
     /// At most this many events.
     pub length: Option<u64>,
@@ -248,30 +250,27 @@ pub struct EventRange {
 ///
 /// A time bound ends the read at the first event ingested after it, rather than filtering such
 /// events out. `ingested_at` is each leader's own clock reading, so it need not rise with the log
-/// index across a leader change. Stopping at the first one keeps the read a prefix of the
-/// topic's history, which is what "the first bound reached wins" means for a stream.
+/// index across a leader change. Stopping at the first one keeps the result a contiguous run of
+/// the topic's history with no gaps, the same as the other bounds.
 pub fn read_range(
     conn: &Conn,
     topic: &str,
     range: &EventRange,
 ) -> Result<Vec<StoredEvent>, LimboError> {
-    let mut sql = String::from(
-        "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
-           FROM es_events WHERE topic = ?",
-    );
+    let mut sql = format!("{SELECT_EVENTS} WHERE topic = ?");
     let mut binds = vec![Value::build_text(topic.to_string())];
     if let Some(since) = range.since {
         sql.push_str(" AND log_index > ?");
-        binds.push(Value::from_i64(clamp_index(since)));
+        binds.push(Value::from_i64(saturating_i64(since)));
     }
     if let Some(Until::Index(until)) = range.until {
         sql.push_str(" AND log_index <= ?");
-        binds.push(Value::from_i64(clamp_index(until)));
+        binds.push(Value::from_i64(saturating_i64(until)));
     }
     sql.push_str(" ORDER BY log_index, part");
     if let Some(length) = range.length {
         sql.push_str(" LIMIT ?");
-        binds.push(Value::from_i64(clamp_index(length)));
+        binds.push(Value::from_i64(saturating_i64(length)));
     }
 
     let mut stmt = conn.prepare(Sql::new(sql)?)?;
@@ -297,13 +296,18 @@ pub fn read_range(
     Ok(out)
 }
 
-/// A client-supplied `u64` as a SQL integer. Log indexes are stored as `i64`, so any value past
-/// `i64::MAX` already lies beyond every stored row and saturating keeps the comparison correct.
-fn clamp_index(value: u64) -> i64 {
+/// A client-supplied `u64` as a SQL integer. Log indexes are stored as `i64`, so an index past
+/// `i64::MAX` already lies beyond every stored row, and a `LIMIT` of `i64::MAX` is as good as
+/// none. Saturating keeps both comparisons correct.
+fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The nine `es_events` columns, in `read_all`'s order, starting at column `first`.
+/// The nine columns that [`event_at`] reads, in its order.
+const SELECT_EVENTS: &str = "SELECT id, log_index, part, topic, event_kind, headers, body, \
+                             ingested_at, delete_after FROM es_events";
+
+/// The nine `es_events` columns, in `SELECT_EVENTS`'s order, starting at column `first`.
 fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
     let log_index: i64 = row.get(first + 1)?;
     let part: i64 = row.get(first + 2)?;
@@ -622,5 +626,103 @@ mod tests {
         );
         assert_eq!(links("not json"), vec![]);
         assert_eq!(links(r#"["a"]"#), vec![]);
+    }
+
+    /// Events in `topic`, as `(log_index, part, ingested_at)`, stored with the production schema.
+    fn store_with(events: &[(u64, u32, i64)]) -> crate::storage::turso_db::Handle {
+        let (db, _) = crate::storage::turso_db::open(
+            &crate::storage::turso_db::scratch_storage(),
+            TABLES,
+            INIT_SQL,
+        )
+        .expect("open");
+        let db = db.handle("test");
+        let tx = db.blocking_begin().expect("begin");
+        for &(log_index, part, ingested_at) in events {
+            let event = StoredEvent {
+                id: format!("{log_index}.{part}"),
+                log_index,
+                part,
+                topic: "t".to_string(),
+                event_kind: "k".to_string(),
+                headers: b"[]".to_vec(),
+                body: Vec::new(),
+                ingested_at,
+                delete_after: None,
+            };
+            insert(&tx, event).expect("insert");
+        }
+        tx.commit().expect("commit");
+        db
+    }
+
+    fn ids_in_range(db: &crate::storage::turso_db::Handle, range: EventRange) -> Vec<String> {
+        read_range(&db.blocking_read().expect("read guard"), "t", &range)
+            .expect("read")
+            .into_iter()
+            .map(|event| event.id)
+            .collect()
+    }
+
+    /// `ingested_at` can fall after a leader change. The read stops at the first event past the
+    /// bound rather than skipping it, so a later event with an earlier time is not returned.
+    #[test]
+    fn a_time_bound_stops_the_read_rather_than_filtering() {
+        let db = store_with(&[(1, 0, 100), (2, 0, 300), (3, 0, 200)]);
+        let until = |at| EventRange {
+            until: Some(Until::IngestedAt(at)),
+            ..EventRange::default()
+        };
+
+        assert_eq!(ids_in_range(&db, until(250)), vec!["1.0"]);
+        assert_eq!(ids_in_range(&db, until(100)), vec!["1.0"]);
+        assert_eq!(ids_in_range(&db, until(99)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn events_in_one_entry_come_back_in_part_order_and_length_can_split_the_entry() {
+        let db = store_with(&[(5, 2, 0), (5, 0, 0), (5, 1, 0), (7, 0, 0)]);
+
+        assert_eq!(
+            ids_in_range(&db, EventRange::default()),
+            vec!["5.0", "5.1", "5.2", "7.0"]
+        );
+        assert_eq!(
+            ids_in_range(
+                &db,
+                EventRange {
+                    length: Some(2),
+                    ..EventRange::default()
+                }
+            ),
+            vec!["5.0", "5.1"]
+        );
+        // Resuming with the split entry's index skips its last event; see `EventRange::since`.
+        assert_eq!(
+            ids_in_range(
+                &db,
+                EventRange {
+                    since: Some(5),
+                    ..EventRange::default()
+                }
+            ),
+            vec!["7.0"]
+        );
+    }
+
+    #[test]
+    fn bounds_past_i64_max_saturate() {
+        let db = store_with(&[(1, 0, 0), (2, 0, 0)]);
+
+        let since_max = EventRange {
+            since: Some(u64::MAX),
+            ..EventRange::default()
+        };
+        assert_eq!(ids_in_range(&db, since_max), Vec::<String>::new());
+        let length_max = EventRange {
+            length: Some(u64::MAX),
+            ..EventRange::default()
+        };
+        assert_eq!(ids_in_range(&db, length_max), vec!["1.0", "2.0"]);
     }
 }

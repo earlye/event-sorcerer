@@ -339,7 +339,7 @@ pub fn encode(bundle: &Bundle) -> Vec<u8> {
 /// The media type of a read response that carries several events, one per part.
 ///
 /// Reads use plain `multipart/mixed` rather than [`ENVELOPE_MEDIA_TYPE`]. A response is never
-/// decoded back into a submission, so the ambiguity that reserved the envelope token does not
+/// decoded back into a submission, so the ambiguity described on [`ENVELOPE_MEDIA_TYPE`] cannot
 /// arise, and ordinary MIME tooling can split it.
 pub const MIXED_MEDIA_TYPE: &str = "multipart/mixed";
 
@@ -1198,18 +1198,23 @@ and this epilogue is ignored\r\n";
         assert_eq!(*decoded.parts[1].body, *b"second");
     }
 
+    fn mixed_boundary(content_type: &str) -> &str {
+        content_type
+            .strip_prefix(MIXED_MEDIA_TYPE)
+            .and_then(|rest| rest.strip_prefix("; boundary="))
+            .expect("a multipart/mixed content type")
+    }
+
     /// `encode_mixed` writes the same part framing `decode` reads, under a `multipart/mixed`
-    /// content type. The test swaps in the envelope type only because `decode` refuses to split
-    /// anything else.
+    /// content type. The test swaps in the envelope type only because `decode` splits only that
+    /// type; it would read a `multipart/mixed` message as one unwrapped event.
     #[test]
     fn encode_mixed_parts_survive_a_decode() {
         let mut first = part("a", b"first");
         first.headers.push(CONTENT_TYPE, "text/plain");
         let parts = vec![first, part("b", b"--not-a-delimiter\r\nsecond")];
         let (content_type, body) = encode_mixed(&parts);
-        let boundary = content_type
-            .strip_prefix("multipart/mixed; boundary=")
-            .expect("a multipart/mixed content type");
+        let boundary = mixed_boundary(&content_type);
 
         let mut headers = Headers::new();
         headers.push(
@@ -1223,9 +1228,7 @@ and this epilogue is ignored\r\n";
     #[test]
     fn encode_mixed_of_no_parts_is_the_close_delimiter_alone() {
         let (content_type, body) = encode_mixed(&[]);
-        let boundary = content_type
-            .strip_prefix("multipart/mixed; boundary=")
-            .expect("a multipart/mixed content type");
+        let boundary = mixed_boundary(&content_type);
         assert_eq!(body, format!("--{boundary}--\r\n").into_bytes());
     }
 

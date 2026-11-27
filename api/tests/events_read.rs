@@ -126,19 +126,21 @@ fn envelope_headers(headers: &HeaderMap) -> Vec<(String, String)> {
 
 /// Splits a `multipart/mixed` response into `(headers, body)` per part. `bundle::decode` splits
 /// only the envelope media type, so the boundary is carried over to that type first. `decode`
-/// refuses a bundle with no parts, which a read legitimately returns, so that case is read here.
+/// refuses a bundle with no parts, which a read can return, so this helper handles that case
+/// itself.
 fn parts_of(content_type: &str, body: &[u8]) -> Vec<(Headers<'static>, Vec<u8>)> {
     let boundary = content_type
-        .strip_prefix("multipart/mixed; boundary=")
+        .strip_prefix(bundle::MIXED_MEDIA_TYPE)
+        .and_then(|rest| rest.strip_prefix("; boundary="))
         .unwrap_or_else(|| panic!("not multipart/mixed: {content_type}"));
+    if body == format!("--{boundary}--\r\n").as_bytes() {
+        return Vec::new();
+    }
     let mut outer = Headers::new();
     outer.push(
         bundle::CONTENT_TYPE,
         format!("{}; boundary={boundary}", bundle::ENVELOPE_MEDIA_TYPE),
     );
-    if body == format!("--{boundary}--\r\n").as_bytes() {
-        return Vec::new();
-    }
     let message = bundle::compose_message(&outer, body);
     bundle::decode(&message)
         .expect("decode the response")
@@ -196,6 +198,75 @@ async fn a_point_lookup_returns_the_event_envelope() {
     assert_eq!(headers[bundle::ES_LINKS], links);
     assert_eq!(headers["content-type"], "application/json");
     assert_eq!(&response.bytes().await.expect("body")[..], b"{\"total\":3}");
+}
+
+/// A part inside a wrapped bundle can carry any header that Gate 1 accepts. Only the envelope
+/// headers come back, on both routes, so a publisher cannot set this server's response headers.
+#[tokio::test]
+async fn only_envelope_headers_are_returned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = Uuid::now_v7().to_string();
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_ID, id.clone());
+    headers.push(bundle::ES_TOPIC, "orders");
+    headers.push("content-type", "text/plain");
+    headers.push("content-length", "1");
+    headers.push("set-cookie", "session=stolen");
+    headers.push("x-note", "hello");
+    headers.push("x(y)", "z");
+    let body = b"a body longer than one byte".to_vec();
+    let (bundle_type, message) =
+        bundle::encode_mixed(&[bundle::Part::new(headers, body.as_slice())]);
+    let boundary = bundle_type
+        .strip_prefix(bundle::MIXED_MEDIA_TYPE)
+        .expect("multipart/mixed");
+    let response: serde_json::Value = server
+        .http
+        .post(server.url("/client/write"))
+        .header(
+            "content-type",
+            format!("{}{boundary}", bundle::ENVELOPE_MEDIA_TYPE),
+        )
+        .body(message)
+        .send()
+        .await
+        .expect("write")
+        .json()
+        .await
+        .expect("write response");
+    assert_eq!(response["parts"][0]["outcome"], "applied", "{response}");
+
+    let lookup = server.get(&format!("/events/v1/{GROUP}/orders/{id}")).await;
+    assert_eq!(lookup.status(), StatusCode::OK);
+    for name in ["set-cookie", "x-note", "x(y)"] {
+        assert!(lookup.headers().get(name).is_none(), "{name}");
+    }
+    assert_eq!(lookup.headers()["content-type"], "text/plain");
+    assert_eq!(lookup.bytes().await.expect("body").to_vec(), body);
+
+    let range = server.get(&format!("/events/v1/{GROUP}/orders")).await;
+    let content_type = range.headers()["content-type"]
+        .to_str()
+        .expect("ascii")
+        .to_string();
+    let parts = parts_of(&content_type, &range.bytes().await.expect("body"));
+    let names: Vec<_> = parts[0]
+        .0
+        .iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            bundle::ES_EVENT_KIND,
+            bundle::ES_ID,
+            bundle::ES_TOPIC,
+            "content-type"
+        ]
+    );
+    assert_eq!(parts[0].1, body);
 }
 
 #[tokio::test]
@@ -374,7 +445,8 @@ async fn an_empty_range_is_an_empty_bundle() {
         .publish("orders", &Uuid::now_v7().to_string(), "x", &[])
         .await;
 
-    // A topic nothing was published to, and a range past the end of one that has events.
+    // A topic nothing was published to, a range past the end of one that has events, and a
+    // zero-length range.
     for path in [
         format!("/events/v1/{GROUP}/nothing-here"),
         format!("/events/v1/{GROUP}/orders?since={index}"),
@@ -392,7 +464,7 @@ async fn an_empty_range_is_an_empty_bundle() {
 async fn a_malformed_bound_is_a_400() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
-    for query in ["since=-1", "length=many", "until=last-tuesday"] {
+    for query in ["since=-1", "length=many", "until=last-tuesday", "lenght=10"] {
         let response = server
             .get(&format!("/events/v1/{GROUP}/orders?{query}"))
             .await;
