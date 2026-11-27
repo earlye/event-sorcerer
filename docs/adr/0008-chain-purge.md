@@ -1,0 +1,106 @@
+# A chain purge is an Atomic-tier ongoing-purges table driven by a leader chunk loop
+
+`events.evict_immediately { start_of_chain, events_caused_via_link }`
+evicts one causal chain early: the root event and every event that
+links to a chain member under the one named key, transitively. It is
+the surgical sibling of a topic-wide retention change, for a leak that
+is scoped to one chain
+(`issue-019f80ab-...-events-evict-immediately.md`).
+
+A chain has no upper bound on its size, and everything that deletes
+events runs on the single serial applier. One `apply()` that deleted a
+whole chain would stall every publish behind it, which is the reason
+TTL eviction is chunked (`docs/adr/0005-log-driven-ttl-eviction.md`).
+So a purge needs several log entries, and something has to keep
+proposing them until the chain is gone, across crashes and leader
+changes.
+
+The decision has four parts.
+
+1. **The request records an ongoing purge in its own `apply()`.**
+   Applying `events.evict_immediately` stores the request in the
+   reserved topic `es.evict` like any event and, in the same `apply()`,
+   inserts a row into the replicated table `es_evict_purges`, keyed by
+   the request's position `(log_index, part)` and holding the request
+   id, the root and the link key. This is the Atomic tier
+   (`vision.md#placement-tiers`): no member can hold the request
+   without the row. Checkpoints carry the table, since nothing else
+   records it.
+2. **Chunks delete newest first.** An `events.evict_chunk` entry runs
+   one `WITH RECURSIVE` statement that walks the chain from the root
+   under the one key and deletes the newest `max_events` stored members
+   by `(log_index, part)`. An edge is recorded only when its target is
+   already stored, so every member is newer than the member it links
+   to, and whatever a chunk leaves behind is still reachable from the
+   root. The root goes last. The statement is pinned by
+   `turso-conformance/tests/claim_recursive_cte_chain_delete.rs`.
+3. **A leader loop proposes the chunks.** `PurgeManager`, built like
+   `TtlManager`, reads the oldest row of `es_evict_purges` and proposes
+   a chunk for it, one purge at a time in request order. It keeps no
+   state of its own, so a new leader resumes from the replicated table.
+   The chunk that finds the chain empty removes the row.
+4. **Progress and completion are events written by the chunk's
+   `apply()`.** A chunk that deletes something stores
+   `events.evict_progress { request, deleted }`. The chunk that finds
+   the chain empty stores `events.evict_completed { request, deleted }`,
+   with `deleted` summed over the progress events linked to the
+   request. Both go in `es.evict` with a `logical` link to the request.
+   Their ids and positions are functions of the chunk entry's own
+   position, so every member writes the same bytes.
+
+A request whose root is not stored is accepted and completes with
+`deleted: 0`. A request that carries `es-links` is rejected, because a
+link to the root would make the request a member of the chain it purges.
+
+## Considered Options
+
+- **One unbounded `DELETE` per request** — rejected. It stalls the
+  serial applier for the length of the chain, the same stall that made
+  TTL eviction chunked.
+- **Copy the chain's member ids into a queue table first, then delete
+  from the queue** — rejected. Copying the ids is the same unbounded
+  write as deleting them, moved to a different table.
+- **The caller re-publishes until nothing remains** — rejected. A
+  caller that dies leaves a half-done purge with no record on the
+  cluster.
+- **Record the ongoing purge Durable-Relayed** (the leader appends the
+  row as a later entry) — rejected. Between the request committing and
+  the row being logged, a leader failover could lose the purge.
+- **Walk the chain in Rust instead of `WITH RECURSIVE`** — not needed.
+  This was the fallback if turso could not run the recursive statement;
+  the conformance claim shows it can at `ff6103c3`.
+- **Keep the running total in a column of the ongoing-purges row** —
+  rejected. The progress events already hold it, and they outlive the
+  row.
+- **Have the leader loop publish progress as separate entries** —
+  rejected. A leader crash between a chunk and its progress entry
+  would lose the count.
+
+## Consequences
+
+- **The root, often the event holding the secret, is deleted last.**
+  The delay is small next to the time it takes to detect a leak. If
+  root-first ever matters, reads could filter against the ongoing
+  purges without changing the request's shape.
+- **Purge promptness is coupled to leader liveness**, as TTL eviction
+  is: with no leader there are no chunks.
+- **A purge cannot reach descendants of a root that is already gone.**
+  When a root expires by TTL, the cascade removes its edges, so a purge
+  must start from a root that is still stored.
+- **"Evicted" does not mean physically erased.** Copies survive in the
+  stored checkpoint, in RAFT log entries not yet compacted, and in free
+  pages of the database file, and turso has no `secure_delete`.
+  Rebuilding the checkpoint and compacting the log after
+  `events.evict_completed` are follow-ups.
+- **The completed total counts only progress events whose link to the
+  request was recorded.** If the request expires from `es.evict` while
+  its purge is still running, later progress events land without an
+  edge, and the total leaves them out.
+- **Publishing `events.*` kinds is not gated.** Anyone who can publish
+  can request a purge, or publish a fake progress event that a
+  completion total would count. Gating the reserved kinds as a group is
+  a follow-up; `events.ttl_chunk` has the same gap today.
+- **The checkpoint format changed** from a bare list of events to
+  events plus ongoing purges, and the group db gained a core table. A
+  db created before this change has an incomplete set of core tables,
+  and `turso_db::open` refuses it.

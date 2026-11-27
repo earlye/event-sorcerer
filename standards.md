@@ -118,10 +118,13 @@ is unfalsifiable: it could equally mean the probe never actually
 overlapped and the behaviour was never exercised.
 
 <a name="verified-turso-revision"></a>
-As of 2026-11-25 every current claim (MVCC conflict granularity,
+As of 2026-11-27 every current claim (MVCC conflict granularity,
 `ON DELETE CASCADE`, savepoint `ROLLBACK TO`, the bounded eviction
-chunk) passes against turso `ff6103c3`, so the suite is fully green
-and holds no open NQAF asks. It stays in place as the
+chunk, the `WITH RECURSIVE` chain-delete chunk in
+`claim_recursive_cte_chain_delete`) passes against turso `ff6103c3`,
+so the suite is fully green and holds no open NQAF asks. turso's
+`COMPAT.md` still lists `WITH RECURSIVE` as unsupported; that row is
+out of date for this revision. It stays in place as the
 regression guard for NQAF re-mirrors, which reconstruct fork changes
 lossily and could silently drop a behaviour the product depends on.
 

@@ -534,7 +534,10 @@ mapping:
   triggering event is committed but its derived state isn't yet. That
   atomicity, not just latency, is what rules this tier in for anything
   that can't tolerate such a gap (e.g. topic/projection-type metadata,
-  per Observability).
+  per Observability, and the ongoing-purge row that
+  `events.evict_immediately` records, so that no member holds a purge
+  request without the record that drives it —
+  `docs/adr/0008-chain-purge.md`).
 - **Durable-Relayed** — leader computes once, replicates the result,
   not the computation. The middle tier: the group leader runs the
   projector a single time and appends the *output* (a projection
