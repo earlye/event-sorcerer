@@ -493,3 +493,15 @@ The grill paused before these. Each is live:
   separate `es_member` table (changes the core set for no gain);
   adopting the supplied id when the row is missing (leaves the hazard
   open for every pre-change db).
+- Q: How does the reference server mint, given the SDK needs the id
+  before `new`? — A: The SDK exposes a read-only peek,
+  `storage::recorded_instance_id(&Storage) -> anyhow::Result<Option<Uuid>>`:
+  empty schema → `None`; `Opened` → its row; missing row or a schema
+  `classify_schema` refuses → error. It never creates the schema.
+  `main.rs` does `recorded_instance_id(&storage)?.unwrap_or_else(Uuid::now_v7)`
+  and passes the result in, so policy stays in the host. Accepted cost:
+  storage is opened twice per boot (the 2026-09-21 objection to a
+  standalone identity read was really about the backend enum's
+  pluggability limit). Rejected: an `FnOnce(Option<Uuid>) -> Uuid`
+  callback (one open, odder API); returning freshness from `new`
+  (`Raft::new` needs the id at construction).
