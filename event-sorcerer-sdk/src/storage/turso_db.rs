@@ -757,15 +757,14 @@ impl Drop for Savepoint<'_> {
 /// The mutex, held for reads outside a transaction.
 ///
 /// The connection is query-only while a `Read` holds it. A statement that writes — `INSERT`,
-/// `UPDATE`, `DELETE`, DDL, or a pragma that writes the db — fails when turso compiles it, with
-/// "Cannot execute write statement in query_only mode", so nothing runs in autocommit. Writes
-/// belong in a [`Tx`]. A pragma that only changes a connection setting, such as `foreign_keys`,
-/// is not a write and still runs.
+/// `UPDATE`, `DELETE`, DDL, or a pragma that writes the db, such as `user_version` — fails when
+/// turso compiles it, with "Cannot execute write statement in query_only mode", so nothing runs
+/// in autocommit. Writes belong in a [`Tx`]. A pragma that only changes a connection setting,
+/// such as `foreign_keys`, is not a write and still runs.
 ///
 /// `Read::new` turns `query_only` on and `Tx::begin` turns it off, so whichever guard takes the
 /// mutex sets the mode that it needs, and a `Read` that is dropped or panics cannot leave a later
-/// `Tx` read-only. The connection's other writes — `open`'s `foreign_keys` pragma, and the
-/// rollbacks and savepoints that a `Tx` issues — run before any `Read` exists or inside a `Tx`.
+/// `Tx` read-only.
 ///
 /// This guards against mistakes, not hostile code: `PRAGMA query_only = 0` through a `Read` turns
 /// it off again. `turso-conformance/tests/claim_query_only_refuses_writes.rs` pins the turso
@@ -829,7 +828,10 @@ mod tests {
     }
 
     async fn keys(db: &Handle) -> Vec<i64> {
-        let conn = db.read().await.expect("read");
+        keys_in(&db.read().await.expect("read"))
+    }
+
+    fn keys_in(conn: &Conn) -> Vec<i64> {
         let mut stmt = conn
             .prepare(sql("SELECT k FROM t ORDER BY k"))
             .expect("prepare");
@@ -1126,16 +1128,7 @@ mod tests {
                 .expect("a write prepared through a Read is refused");
             assert!(is_query_only_refusal(&err), "{err}");
 
-            let mut stmt = read
-                .prepare(sql("SELECT k FROM t ORDER BY k"))
-                .expect("a read through a Read is allowed");
-            let mut seen = Vec::new();
-            stmt.run_with_row_callback(|row| {
-                seen.push(row.get::<i64>(0)?);
-                Ok(())
-            })
-            .expect("step");
-            assert_eq!(seen, vec![1]);
+            assert_eq!(keys_in(&read), vec![1], "a read through a Read is allowed");
         }
 
         assert_eq!(keys(&db).await, vec![1], "the refused writes left nothing");
