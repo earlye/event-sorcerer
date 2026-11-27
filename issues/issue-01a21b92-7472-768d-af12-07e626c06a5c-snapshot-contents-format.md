@@ -12,8 +12,9 @@ reads every event with `event_store::read_all` and encodes the list with
 as arrays of decimal numbers, about 4x their size. The whole store is
 also built in memory as a single document.
 
-That fix changes how the snapshot RPC *transports* a chunk: a binary
-digest, then the chunk as one raw part, instead of JSON wrapped in JSON.
+The large-entry fix (ADR 0008) changes how the snapshot RPC
+*transports* a chunk: a binary digest, then the chunk as one raw part,
+instead of JSON wrapped in JSON.
 It does not change what a snapshot contains.
 
 openraft sends a snapshot to a follower that falls more than 5000

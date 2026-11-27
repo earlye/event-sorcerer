@@ -9,7 +9,7 @@ during its grill on 2026-11-26.
 `EventSorcererNode::new` in `event-sorcerer-sdk/src/node.rs` hardcodes
 `heartbeat_interval: 100`, `election_timeout_min: 300` and
 `election_timeout_max: 600`. These are twice openraft 0.9.24's defaults
-(50 / 150 / 300), not shorter as a code comment used to claim.
+(50 / 150 / 300).
 
 In openraft 0.9.24, `heartbeat_interval` is also the time limit for each
 `append_entries` call, and there is no separate setting for it. It

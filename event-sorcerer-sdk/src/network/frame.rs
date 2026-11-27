@@ -57,7 +57,7 @@ pub const BODY_CONTENT_TYPE: &str = "application/octet-stream";
 const LEN_PREFIX: usize = 8;
 
 /// A part's header block is two short lines. Bounding the search for its end keeps a corrupt
-/// body from making the decoder scan payload bytes looking for one.
+/// body from making the decoder scan through a whole payload looking for one.
 const MAX_PART_HEADER: usize = 256;
 
 /// An `append` request with every payload replaced by its kind and length.
@@ -71,13 +71,20 @@ pub struct AppendDigest {
 
 /// One log entry without its payload bytes. The raft log stores this as the entry's metadata
 /// column, beside the raw payload, as well as sending it in an [`AppendDigest`].
+///
+/// Its serde shape, and [`PayloadDigest`]'s, is therefore both the stored log format (JSON in
+/// `es_raft_log.meta_json`) and the wire format (bincode). Renaming, reordering or adding a field
+/// or variant makes existing logs unreadable and splits old members from new ones. The layout
+/// probe in `storage::log` checks only columns, so it does not catch such a change; treat one
+/// as a format change (see `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct EntryDigest {
     pub log_id: LogId<NodeId>,
     pub payload: PayloadDigest,
 }
 
-/// Mirrors [`EntryPayload`], holding a `Normal` payload's length in place of its bytes.
+/// Mirrors [`EntryPayload`], holding a `Normal` payload's length in place of its bytes. Its serde
+/// shape is a stored format; see [`EntryDigest`].
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum PayloadDigest {
     Blank,
@@ -408,10 +415,9 @@ impl Reader {
         let content_length = content_length
             .ok_or_else(|| FrameError::Malformed("a part has no Content-Length".into()))?;
         if content_length != len {
-            return Err(FrameError::LengthMismatch {
-                digest: len,
-                actual: content_length,
-            });
+            return Err(FrameError::Malformed(format!(
+                "a part's Content-Length is {content_length}, but the digest gives {len}"
+            )));
         }
 
         self.pos += header_len + 4;
@@ -632,9 +638,20 @@ mod tests {
         .expect("encode")
     }
 
+    /// The payload holds a header terminator past `MAX_PART_HEADER`, so a search that is not
+    /// bounded would find it and fail differently, on a bad header line.
     #[test]
-    fn a_part_header_with_no_end_is_rejected_without_scanning_the_payload() {
-        let tampered = replace_once(&one_large_entry(), b"1000\r\n\r\n", b"1000\r\nXX");
+    fn a_part_header_with_no_end_is_rejected_after_a_bounded_search() {
+        let mut payload = vec![b'a'; 1000];
+        payload[400..404].copy_from_slice(b"\r\n\r\n");
+        let body = encode_append(AppendEntriesRequest::<TypeConfig> {
+            vote: Vote::new(1, NodeId::nil()),
+            prev_log_id: None,
+            entries: vec![normal(1, &payload)],
+            leader_commit: None,
+        })
+        .expect("encode");
+        let tampered = replace_once(&body, b"1000\r\n\r\n", b"1000\r\nXX");
         let err = decode_append(Bytes::from(tampered)).expect_err("no header end");
         assert!(
             matches!(&err, FrameError::Malformed(why) if why.contains("longer than")),
@@ -674,14 +691,35 @@ mod tests {
         let err = decode_append(Bytes::from(tampered)).expect_err("mismatched length");
         assert!(
             matches!(
-                err,
-                FrameError::LengthMismatch {
-                    digest: 12,
-                    actual: 13
-                }
+                &err,
+                FrameError::Malformed(why)
+                    if why == "a part's Content-Length is 13, but the digest gives 12"
             ),
             "{err}"
         );
+    }
+
+    /// ADR 0008 decides on fixed-width little-endian integers and an 8-byte little-endian length
+    /// prefix. Round trips cannot tell that layout from a variable-width one, so this checks the
+    /// bytes themselves.
+    #[test]
+    fn the_digest_uses_fixed_width_little_endian_integers() {
+        let body = encode_append(AppendEntriesRequest::<TypeConfig> {
+            vote: Vote::new(1, NodeId::nil()),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: Some(log_id(5)),
+        })
+        .expect("encode");
+        // With no entries there are no parts, so the digest runs to the end of the body.
+        assert_eq!(
+            body[..8],
+            ((body.len() - 8) as u64).to_le_bytes(),
+            "the length prefix"
+        );
+        // The digest ends with `leader_commit`'s index, then the length of `entries`.
+        let tail: Vec<u8> = [5u64.to_le_bytes(), 0u64.to_le_bytes()].concat();
+        assert!(body.ends_with(&tail), "{body:?}");
     }
 
     #[test]

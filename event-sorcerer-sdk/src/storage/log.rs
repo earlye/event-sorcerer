@@ -43,8 +43,8 @@ use crate::types::TypeConfig;
 /// The tables this store writes, and nothing else does.
 pub const TABLES: &[&str] = &["es_raft_log", "es_raft_log_meta"];
 
-/// Fails to prepare on a log written before the payload moved to its own column, which held
-/// whole entries in `entry_json`. See `turso_db::open`.
+/// Fails to prepare on a log in the older layout, which stored each whole entry in one
+/// `entry_json` column. See `turso_db::open`.
 pub const LAYOUT_PROBES: &[&str] =
     &["SELECT log_index, meta_json, payload FROM es_raft_log LIMIT 0"];
 
@@ -136,8 +136,7 @@ fn query_entries(
     let mut entries = Vec::new();
     stmt.run_with_row_callback(|row| {
         let index: i64 = row.get(0)?;
-        let value: &turso_core::Value = row.get(1)?;
-        let turso_core::Value::Blob(meta) = value else {
+        let turso_core::Value::Blob(meta) = row.get::<&turso_core::Value>(1)? else {
             return Err(turso_core::LimboError::ConversionError(format!(
                 "log entry {index}: expected blob metadata"
             )));
