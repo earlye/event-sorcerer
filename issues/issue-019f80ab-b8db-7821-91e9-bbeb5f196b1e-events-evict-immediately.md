@@ -158,3 +158,13 @@ needs to happen iteratively in application code instead.
   happen in that entry's `apply()`. The leader's purge loop is not a
   projector. It only proposes chunk entries, like `TtlManager`, and
   holds no state of its own.
+- Q: Is the request itself kept as an event? — A: Yes. The
+  `events.evict_immediately` request is stored in `es_events` under a
+  reserved topic, `es.evict` (alongside `es.ttl`), and that topic's TTL
+  governs it. It is the lasting record of the purge once the
+  ongoing-purges row is gone, and its body holds only an id and a link
+  key, never the secret. `events.evict_chunk` entries are not stored,
+  like `ttl_chunk`. The request must not carry `es-links`: a link to
+  `startOfChain` would make the request a member of the chain it
+  purges, or lose its edge to the cascade. Validation rejects a request
+  that has `es-links`; the target travels only in the body.
