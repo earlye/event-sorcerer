@@ -47,6 +47,11 @@ use crate::bundle::{self, Headers};
 /// The cascade needs `PRAGMA foreign_keys`, which is per connection and off by default. This SQL
 /// runs only when the group db is created, so the pragma is not here: `turso_db::open` turns it
 /// on for the connection it makes.
+///
+/// `es_evict_purges` holds the ongoing chain purges: one row per applied `events.evict_immediately`
+/// request whose chain has not yet been found empty, keyed by the request's own position. It has
+/// no foreign key to `es_events`, because a purge must outlive its request if the request's own
+/// retention runs out first. See [`OngoingPurge`].
 pub const INIT_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS es_events ( \
         id TEXT PRIMARY KEY, \
@@ -67,7 +72,15 @@ pub const INIT_SQL: &str = "\
         source_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
         PRIMARY KEY (target_id, link_key, source_id) \
     ); \
-    CREATE INDEX IF NOT EXISTS es_link_edges_source_id ON es_link_edges (source_id);\
+    CREATE INDEX IF NOT EXISTS es_link_edges_source_id ON es_link_edges (source_id); \
+    CREATE TABLE IF NOT EXISTS es_evict_purges ( \
+        log_index INTEGER NOT NULL, \
+        part INTEGER NOT NULL, \
+        request_id TEXT NOT NULL, \
+        start_of_chain TEXT NOT NULL, \
+        link_key TEXT NOT NULL, \
+        PRIMARY KEY (log_index, part) \
+    );\
 ";
 
 /// The event store's table name, and `events.ttl_chunk`'s target.
@@ -76,8 +89,11 @@ pub const EVENTS_TABLE: &str = "es_events";
 /// The reverse index over `es-links`; see [`INIT_SQL`].
 pub const LINK_EDGES_TABLE: &str = "es_link_edges";
 
+/// The ongoing chain purges; see [`INIT_SQL`] and [`OngoingPurge`].
+pub const PURGES_TABLE: &str = "es_evict_purges";
+
 /// The core tables [`INIT_SQL`] creates.
-pub const TABLES: &[&str] = &[EVENTS_TABLE, LINK_EDGES_TABLE];
+pub const TABLES: &[&str] = &[EVENTS_TABLE, LINK_EDGES_TABLE, PURGES_TABLE];
 
 /// One event as it lives in the store.
 ///
@@ -467,6 +483,181 @@ pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError>
         Ok(())
     })?;
     Ok(if found { Probe::Expired } else { Probe::Quiet })
+}
+
+/// One ongoing chain purge: a row of `es_evict_purges`.
+///
+/// Inserted in the same `apply()` that stores its `events.evict_immediately` request, and removed
+/// in the `apply()` of the chunk that finds the chain empty. `(log_index, part)` is the request's
+/// position, so ordering by it is request order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OngoingPurge {
+    pub log_index: u64,
+    pub part: u32,
+    /// The request's `es-id`.
+    pub request_id: String,
+    pub start_of_chain: String,
+    pub link_key: String,
+}
+
+const PURGE_COLUMNS: &str = "log_index, part, request_id, start_of_chain, link_key";
+
+fn purge_at(row: &turso_core::Row) -> Result<OngoingPurge, LimboError> {
+    let log_index: i64 = row.get(0)?;
+    let part: i64 = row.get(1)?;
+    Ok(OngoingPurge {
+        log_index: log_index as u64,
+        part: part as u32,
+        request_id: row.get::<String>(2)?,
+        start_of_chain: row.get::<String>(3)?,
+        link_key: row.get::<String>(4)?,
+    })
+}
+
+/// Record an ongoing purge.
+pub fn insert_purge(conn: &Conn, purge: &OngoingPurge) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT INTO es_evict_purges ({PURGE_COLUMNS}) VALUES (?, ?, ?, ?, ?)"
+    ))?)?;
+    stmt.bind_at(position(1), Value::from_i64(purge.log_index as i64))?;
+    stmt.bind_at(position(2), Value::from_i64(purge.part as i64))?;
+    stmt.bind_at(position(3), Value::build_text(purge.request_id.clone()))?;
+    stmt.bind_at(position(4), Value::build_text(purge.start_of_chain.clone()))?;
+    stmt.bind_at(position(5), Value::build_text(purge.link_key.clone()))?;
+    stmt.run_ignore_rows()
+}
+
+fn select_purges(
+    conn: &Conn,
+    sql: Sql,
+    request_id: Option<&str>,
+) -> Result<Vec<OngoingPurge>, LimboError> {
+    let mut stmt = conn.prepare(sql)?;
+    if let Some(request_id) = request_id {
+        stmt.bind_at(position(1), Value::build_text(request_id.to_string()))?;
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(purge_at(row)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Every ongoing purge, in request order.
+pub fn read_purges(conn: &Conn) -> Result<Vec<OngoingPurge>, LimboError> {
+    select_purges(
+        conn,
+        Sql::new(format!(
+            "SELECT {PURGE_COLUMNS} FROM es_evict_purges ORDER BY log_index, part"
+        ))?,
+        None,
+    )
+}
+
+/// The oldest ongoing purge: the one the purge loop works on next.
+pub fn first_purge(conn: &Conn) -> Result<Option<OngoingPurge>, LimboError> {
+    Ok(select_purges(
+        conn,
+        Sql::new(format!(
+            "SELECT {PURGE_COLUMNS} FROM es_evict_purges ORDER BY log_index, part LIMIT 1"
+        ))?,
+        None,
+    )?
+    .pop())
+}
+
+/// The oldest ongoing purge for this request id, if any.
+///
+/// "Oldest" matters only if one id names two requests: an evicted request's id is free to arrive
+/// again (see [`contains`]), so a second request with the same id can be applied while the first
+/// is still running. Both then resolve to the older row until it finishes.
+pub fn purge_for_request(
+    conn: &Conn,
+    request_id: &str,
+) -> Result<Option<OngoingPurge>, LimboError> {
+    Ok(select_purges(
+        conn,
+        Sql::new(format!(
+            "SELECT {PURGE_COLUMNS} FROM es_evict_purges WHERE request_id = ? \
+              ORDER BY log_index, part LIMIT 1"
+        ))?,
+        Some(request_id),
+    )?
+    .pop())
+}
+
+/// Remove the purge recorded at this request position.
+pub fn delete_purge(conn: &Conn, log_index: u64, part: u32) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "DELETE FROM es_evict_purges WHERE log_index = ? AND part = ?",
+    )?)?;
+    stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(2), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Replace every ongoing purge with a checkpoint's.
+pub fn replace_purges(conn: &Conn, purges: &[OngoingPurge]) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM es_evict_purges")?)?;
+    for purge in purges {
+        insert_purge(conn, purge)?;
+    }
+    Ok(())
+}
+
+/// The chain under one link key: `?1` and every event that links to a member under `?2`,
+/// transitively. `UNION`, not `UNION ALL`, so a self-link or a cycle ends the walk.
+const CHAIN_CTE: &str = "\
+    WITH RECURSIVE chain(id) AS ( \
+      SELECT ?1 \
+      UNION \
+      SELECT e.source_id FROM es_link_edges e JOIN chain c ON e.target_id = c.id \
+       WHERE e.link_key = ?2 \
+    ) ";
+
+/// How many members of the chain from `root` under `link_key` are still stored.
+///
+/// Counts stored events rather than `chain` rows, because the seed `SELECT ?1` puts the root into
+/// `chain` even once the root is gone. Spelled as the companion query in
+/// `turso-conformance/tests/claim_recursive_cte_chain_delete.rs`.
+pub fn chain_count(conn: &Conn, root: &str, link_key: &str) -> Result<u64, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "{CHAIN_CTE}SELECT count(*) FROM es_events WHERE id IN (SELECT id FROM chain)"
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(root.to_string()))?;
+    stmt.bind_at(position(2), Value::build_text(link_key.to_string()))?;
+    let mut count = 0;
+    stmt.run_with_row_callback(|row| {
+        count = row.get::<i64>(0)?;
+        Ok(())
+    })?;
+    Ok(count as u64)
+}
+
+/// Delete the newest `max_events` stored members of the chain from `root` under `link_key`.
+///
+/// The statement is the one `turso-conformance/tests/claim_recursive_cte_chain_delete.rs`
+/// measures. Newest first by `(log_index, part)`: an edge is recorded only when its target is
+/// already stored, so every member is newer than the member it links to, and what a chunk leaves
+/// behind is still connected to the root. The root goes last. `ORDER BY`/`LIMIT` sit in a
+/// subselect for the same reason as in [`chunk`]. Edges of deleted events go by `ON DELETE
+/// CASCADE`.
+pub fn chain_chunk(
+    conn: &Conn,
+    root: &str,
+    link_key: &str,
+    max_events: u64,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "{CHAIN_CTE}DELETE FROM es_events WHERE id IN ( \
+           SELECT id FROM es_events WHERE id IN (SELECT id FROM chain) \
+           ORDER BY log_index DESC, part DESC LIMIT ?3)"
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(root.to_string()))?;
+    stmt.bind_at(position(2), Value::build_text(link_key.to_string()))?;
+    stmt.bind_at(position(3), Value::from_i64(max_events as i64))?;
+    stmt.run_ignore_rows()
 }
 
 #[cfg(test)]

@@ -315,7 +315,7 @@ impl TtlManager {
 }
 
 /// Is this the ordinary "you are not the leader" refusal?
-fn is_not_leader(error: &anyhow::Error) -> bool {
+pub(crate) fn is_not_leader(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>(),
         Some(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))
