@@ -635,6 +635,7 @@ mod tests {
             &crate::storage::turso_db::scratch_storage(),
             TABLES,
             INIT_SQL,
+            &[],
         )
         .expect("open");
         let db = db.handle("test");
