@@ -3,7 +3,7 @@
 ## Context
 
 Found while planning
-`issues/issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
+`issues/resolved/resolved-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
 on 2026-11-26.
 
 Since `--instance` was retired, a node whose storage is wiped comes

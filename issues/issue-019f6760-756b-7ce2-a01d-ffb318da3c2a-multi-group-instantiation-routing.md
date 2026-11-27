@@ -52,7 +52,7 @@ Implementation shape settled across the 2026-07-15, 2026-07-22 and
 
 <a name="do-retire-instance-flag-first"></a>
 **Sequencing.** Do
-`issues/issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
+`issues/resolved/resolved-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
 first. It replaces operator-declared peer ids with generated,
 storage-persisted instance ids, which deletes the peer-id half of the
 `--group` grammar below. Implementing this issue first means writing
@@ -236,7 +236,7 @@ holds. Three fall out:
   own `Content-Type` untouched, so the encoding is self-describing on
   the wire and the trait is only about who parses a body.
 - Storage-derived instance identity and URL-only peer declaration:
-  `issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`.
+  `resolved-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`.
 - `main.rs main() :28-38@bf07b3a` builds the advertised URL as
   `http://{http_addr}{prefix}` with a hardcoded scheme and no
   advertise-address override, so binding `0.0.0.0` advertises an
@@ -533,7 +533,7 @@ holds. Three fall out:
   bootstrap bundle — while "leader" was the misleading part.
 - Q: Given a wiped disk returns the same `--instance` uuid from config,
   does this issue fix identity too? — A: No. Tracked as
-  `issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
+  `resolved-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
   with the recommendation that instance id become generated,
   storage-persisted node-local state, and that peers then be declared
   by URL alone with their ids discovered from
