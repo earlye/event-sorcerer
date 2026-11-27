@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
@@ -217,51 +218,53 @@ async fn three_node_convergence_and_leader_failover() {
     assert_eq!(converged[0][1].log_index, http_write_index);
     assert_eq!(converged[0][1].body, vec![1u8, 2, 3]);
 
-    // A bundle far larger than a toy payload, replicated across all three nodes. Covers the
+    // Bundles far larger than a toy payload, replicated across all three nodes. Covers the
     // body-limit wiring: before it, a router-wide layer applied ahead of `.nest(...)` left the
     // RAFT peer routes on axum's default while `/client/write` was exempt.
     //
-    // 128 KiB and not larger, deliberately. Entries cross the peer RPC as JSON, where a `Vec<u8>`
-    // renders as a decimal array at 4x (measured), and this node config uses a 300-600 ms
-    // election timeout with a 100 ms heartbeat — short, to make dev clusters converge fast. Past
-    // roughly half a megabyte the replication of one entry outlasts the election window, a
-    // follower calls an election mid-flight, and the write fails with a 503 or never returns.
-    // That ceiling is real and sits well below any body limit; it is tracked in
-    // `issue-01a093bf-...-large-entry-replication-instability.md`, not worked around here.
-    let big = vec![b'x'; 128 * 1024];
-    let big_resp = http_client
-        .post(format!("http://{}/client/write", nodes[leader_idx].addr))
-        .header(bundle::ES_EVENT_KIND, "test.happened")
-        .header(bundle::ES_ID, Uuid::now_v7().to_string())
-        .header(bundle::ES_TOPIC, "cluster-test")
-        .body(big.clone())
-        // A stall here must fail the test rather than hang it: if followers refuse the entry,
-        // `client_write` never returns and the response never comes.
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .expect("http write");
-    let status = big_resp.status();
-    let text = big_resp.text().await.expect("body");
-    assert!(status.is_success(), "big write -> {status}: {text}");
-    let big_resp: serde_json::Value = serde_json::from_str(&text).expect("decode write response");
-    let big_index = big_resp["index"].as_u64().expect("index in response");
+    // Also the regression test for large entries. When the peer RPC sent entries as JSON, a
+    // bundle past roughly half a megabyte could not replicate within openraft's per-call time
+    // limit (`heartbeat_interval`), and the write failed with a 503 or never returned. The peer
+    // RPC now sends each payload as raw bytes (`event_sorcerer_sdk::network::frame`), and both
+    // sizes here are well under `--max-bundle-bytes`'s default.
+    for (i, size) in [1024 * 1024, 3 * 1024 * 1024].into_iter().enumerate() {
+        let big = vec![b'x'; size];
+        let big_resp = http_client
+            .post(format!("http://{}/client/write", nodes[leader_idx].addr))
+            .header(bundle::ES_EVENT_KIND, "test.happened")
+            .header(bundle::ES_ID, Uuid::now_v7().to_string())
+            .header(bundle::ES_TOPIC, "cluster-test")
+            .body(big.clone())
+            // A stall here must fail the test rather than hang it: if followers refuse the
+            // entry, `client_write` never returns and the response never comes.
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .expect("http write");
+        let status = big_resp.status();
+        let text = big_resp.text().await.expect("body");
+        assert!(status.is_success(), "{size}-byte write -> {status}: {text}");
+        let big_resp: serde_json::Value =
+            serde_json::from_str(&text).expect("decode write response");
+        let big_index = big_resp["index"].as_u64().expect("index in response");
 
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let applied = read_all(&nodes).await;
-            if applied.iter().all(|a| a.len() == 3) {
-                break;
+        let expected_len = 3 + i;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let applied = read_all(&nodes).await;
+                if applied.iter().all(|a| a.len() == expected_len) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("a bundle over the default body limit did not replicate to every node");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("a {size}-byte bundle did not replicate to every node"));
 
-    for applied in read_all(&nodes).await {
-        assert_eq!(applied[2].log_index, big_index);
-        assert_eq!(applied[2].body, big);
+        for applied in read_all(&nodes).await {
+            assert_eq!(applied[expected_len - 1].log_index, big_index);
+            assert_eq!(applied[expected_len - 1].body, big);
+        }
     }
 
     // Kill the leader and confirm the remaining 2 (still a quorum of 3) elect a new leader and
@@ -311,7 +314,7 @@ async fn three_node_convergence_and_leader_failover() {
         loop {
             let a = survivors[0].node.read_events().await.unwrap();
             let b = survivors[1].node.read_events().await.unwrap();
-            if a == b && a.len() == 4 {
+            if a == b && a.len() == 5 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -321,8 +324,8 @@ async fn three_node_convergence_and_leader_failover() {
     .expect("survivors did not converge on the post-failover write");
 
     let final_applied = survivors[0].node.read_events().await.unwrap();
-    assert_eq!(final_applied[3].log_index, post_failover_resp.index);
-    assert_eq!(final_applied[3].body, b"after failover");
+    assert_eq!(final_applied[4].log_index, post_failover_resp.index);
+    assert_eq!(final_applied[4].body, b"after failover");
 }
 
 /// Convergence is observed over the **event store**, not over the entries it was demuxed from:
@@ -1034,4 +1037,97 @@ async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the
         rows[0].delete_after,
         Some(rows[0].ingested_at + MAX_TTL_MILLIS)
     );
+}
+
+/// A bundle over `--max-bundle-bytes`'s default is refused before anything is proposed, with a
+/// client error, rather than being replicated until it fails or hangs.
+///
+/// The limit is taken from the CLI parser rather than from the constant, so that this covers the
+/// default that the binary actually wires up.
+#[tokio::test]
+async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
+    use clap::Parser as _;
+
+    let limit = api::cli::Cli::try_parse_from([
+        "api",
+        "--instance",
+        "019f5ee7-e086-7042-9404-484c9cb14449",
+        "--storage-root",
+        "/unused",
+        "--http-addr",
+        "127.0.0.1:0",
+    ])
+    .expect("the defaults parse")
+    .max_bundle_bytes;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = Uuid::now_v7();
+    let addr = "127.0.0.1:19708".to_string();
+    let base_url = url::Url::parse(&format!(
+        "http://{addr}{}",
+        api::routes::DEFAULT_RAFT_PREFIX
+    ))
+    .expect("url");
+    let node = Arc::new(
+        EventSorcererNode::new(id, base_url, storage(&dir.path().join("a")))
+            .await
+            .expect("open node")
+            .with_limits(SubmissionLimits {
+                max_encoded_bytes: Some(limit),
+                max_parts: None,
+            }),
+    );
+    let app = api::routes::router(node.clone(), api::routes::DEFAULT_RAFT_PREFIX, Some(limit));
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    node.bootstrap(std::collections::BTreeMap::from([node.self_as_member()]))
+        .await
+        .expect("bootstrap");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while node.metrics().current_leader.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("single member did not become leader");
+    let last_log_before = node.metrics().last_log_index;
+
+    let post = |size: usize| {
+        let addr = addr.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("http://{addr}/client/write"))
+                .header(bundle::ES_EVENT_KIND, "test.happened")
+                .header(bundle::ES_ID, Uuid::now_v7().to_string())
+                .header(bundle::ES_TOPIC, "limit-test")
+                .body(vec![b'x'; size])
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .expect("http write")
+        }
+    };
+
+    // A body exactly at the limit passes the transport, and the bundle composed from it (the body
+    // plus its headers) is over the limit, so Gate 1 refuses it.
+    let at_limit = post(limit).await;
+    assert_eq!(at_limit.status(), 400);
+    let text = at_limit.text().await.expect("body");
+    assert!(
+        text.contains(&format!("over the {limit}-byte limit")),
+        "{text}"
+    );
+
+    // A body over the limit is refused by the transport before Gate 1 sees it.
+    assert_eq!(post(limit + 1).await.status(), 413);
+
+    assert_eq!(
+        node.metrics().last_log_index,
+        last_log_before,
+        "a rejected bundle must not reach the log"
+    );
+    assert!(node.read_events().await.expect("read").is_empty());
+    server.abort();
 }

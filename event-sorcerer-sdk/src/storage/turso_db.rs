@@ -944,7 +944,7 @@ mod tests {
         let storage = platform_storage(dir.path());
         prepopulate(
             &storage,
-            "CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL)",
+            "CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, meta_json BLOB NOT NULL, payload BLOB)",
         );
 
         open_group(&storage).expect_err("a partial schema must not open");

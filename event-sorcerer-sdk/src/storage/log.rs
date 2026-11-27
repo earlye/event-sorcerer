@@ -1,7 +1,9 @@
 //! `RaftLogStorage`/`RaftLogReader`, backed by the `es_raft_log` and `es_raft_log_meta` tables of
-//! the group db (`turso_db`). Whole entries/votes are stored as JSON blobs (matching the
-//! issue's JSON wire-format decision) rather than decomposed into columns — simplest schema
-//! that still gives indexed range queries on `log_index`.
+//! the group db (`turso_db`). An entry is stored as two columns: its metadata, an
+//! [`EntryDigest`] as JSON, and its payload, the bundle's raw bytes (NULL for an entry without a
+//! `Normal` payload). The payload never passes through serde, on disk or on the wire; see
+//! `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`. Votes and other meta
+//! values are small and stay whole JSON blobs.
 //!
 //! Durability: turso_core defaults `sync_mode` to `SyncMode::Full` (verified against the
 //! `earlye-forks/turso` source), so a committed write (whether `save_vote`'s one statement, or
@@ -27,11 +29,14 @@ use openraft::StorageError;
 use openraft::StorageIOError;
 use openraft::Vote;
 
+use bytes::Bytes;
+
 use super::turso_db::Conn;
 use super::turso_db::Handle;
 use super::turso_db::Sql;
 use super::unbox;
 use super::HelperResult;
+use crate::network::frame::EntryDigest;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
@@ -39,7 +44,7 @@ use crate::types::TypeConfig;
 pub const TABLES: &[&str] = &["es_raft_log", "es_raft_log_meta"];
 
 pub const INIT_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS es_raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL); \
+    CREATE TABLE IF NOT EXISTS es_raft_log (log_index INTEGER PRIMARY KEY, meta_json BLOB NOT NULL, payload BLOB); \
     CREATE TABLE IF NOT EXISTS es_raft_log_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
 ";
 
@@ -65,7 +70,7 @@ fn to_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
     }
 }
 
-fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
+fn corrupt(context: &str, e: impl std::fmt::Display) -> turso_core::LimboError {
     turso_core::LimboError::ConversionError(format!("corrupt {context}: {e}"))
 }
 
@@ -93,7 +98,7 @@ fn query_entries(
     order: &str,
     limit: Option<u64>,
 ) -> HelperResult<Vec<<TypeConfig as RaftTypeConfig>::Entry>> {
-    let mut sql = "SELECT entry_json FROM es_raft_log".to_string();
+    let mut sql = "SELECT meta_json, payload FROM es_raft_log".to_string();
     let mut clauses = Vec::new();
     if lower.is_some() {
         clauses.push("log_index >= ?");
@@ -126,14 +131,23 @@ fn query_entries(
     let mut entries = Vec::new();
     stmt.run_with_row_callback(|row| {
         let value: &turso_core::Value = row.get(0)?;
-        let turso_core::Value::Blob(bytes) = value else {
+        let turso_core::Value::Blob(meta) = value else {
             return Err(turso_core::LimboError::ConversionError(
                 "expected blob".into(),
             ));
         };
-        let entry: <TypeConfig as RaftTypeConfig>::Entry =
-            serde_json::from_slice(bytes).map_err(|e| corrupt("log entry", e))?;
-        entries.push(entry);
+        let meta: EntryDigest =
+            serde_json::from_slice(meta).map_err(|e| corrupt("log entry metadata", e))?;
+        let payload = match row.get::<&turso_core::Value>(1)? {
+            turso_core::Value::Null => None,
+            turso_core::Value::Blob(bytes) => Some(Bytes::copy_from_slice(bytes)),
+            _ => {
+                return Err(turso_core::LimboError::ConversionError(
+                    "expected blob or null payload".into(),
+                ))
+            }
+        };
+        entries.push(meta.join(payload).map_err(|e| corrupt("log entry", e))?);
         Ok(())
     })
     .map_err(to_io)?;
@@ -234,18 +248,25 @@ where
 {
     for entry in entries {
         let index = entry.get_log_id().index as i64;
-        let json = serde_json::to_vec(&entry).map_err(to_io)?;
+        let (meta, payload) = EntryDigest::split(entry);
+        let meta = serde_json::to_vec(&meta).map_err(to_io)?;
+        let payload = match payload {
+            Some(bytes) => turso_core::Value::Blob(bytes.to_vec()),
+            None => turso_core::Value::Null,
+        };
         let mut stmt = conn
             .prepare(
                 Sql::new(
-                    "INSERT OR REPLACE INTO es_raft_log (log_index, entry_json) VALUES (?, ?)",
+                    "INSERT OR REPLACE INTO es_raft_log (log_index, meta_json, payload) VALUES (?, ?, ?)",
                 )
                 .map_err(to_io)?,
             )
             .map_err(to_io)?;
         stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(index))
             .map_err(to_io)?;
-        stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(json))
+        stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(meta))
+            .map_err(to_io)?;
+        stmt.bind_at(3.try_into().unwrap(), payload)
             .map_err(to_io)?;
         stmt.run_ignore_rows().map_err(to_io)?;
     }
@@ -369,6 +390,45 @@ mod tests {
             .map(|entry| entry.log_id.index)
             .collect();
         assert_eq!(left, vec![3], "the purge deleted entries 1 and 2");
+    }
+
+    /// Metadata and payload are stored in separate columns, so every payload kind must come back
+    /// as it went in: a `Normal` payload byte for byte (including an empty one, which must not
+    /// read back as a missing payload), and `Blank` and `Membership` with no payload at all.
+    #[tokio::test]
+    async fn every_payload_kind_round_trips_through_the_log() {
+        let storage = crate::storage::turso_db::scratch_storage();
+        let mut log = open(&storage);
+        let member = NodeId::now_v7();
+        let node = crate::types::Node::new(url::Url::parse("http://127.0.0.1:9001/raft").unwrap())
+            .unwrap();
+        let normal = |index, message: &[u8]| Entry::<TypeConfig> {
+            log_id: log_id(index),
+            payload: EntryPayload::Normal(crate::types::AppRequest {
+                message: Bytes::copy_from_slice(message),
+            }),
+        };
+        let written = vec![
+            normal(1, b"\x00\xffbundle bytes"),
+            Entry {
+                log_id: log_id(2),
+                payload: EntryPayload::Blank,
+            },
+            Entry {
+                log_id: log_id(3),
+                payload: EntryPayload::Membership(openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([member])],
+                    std::collections::BTreeMap::from([(member, node)]),
+                )),
+            },
+            normal(4, b""),
+        ];
+        let tx = log.db.begin().await.expect("begin");
+        append_entries(&tx, written.clone()).expect("append");
+        tx.commit().expect("commit");
+
+        let read = log.try_get_log_entries(..).await.expect("entries");
+        assert_eq!(format!("{read:?}"), format!("{written:?}"));
     }
 
     /// `truncate` and `purge` delete through the same `delete_entries`, and only the comparison in

@@ -8,21 +8,34 @@
 //! relative (`/append`, not `/raft/append`) so the caller's own `.nest(prefix, ...)` supplies
 //! the prefix — this crate never assumes what that prefix is, or that it's the same across
 //! peers (see `issue-019f628c-...-sdk-mountable-raft-router.md`'s Grill Log).
+//!
+//! `append` and `snapshot` take the framed body that [`crate::network::frame`] describes;
+//! `vote` takes JSON. A body that does not frame correctly is answered with 400, which the
+//! sender's `send_rpc` reports to openraft as a network error.
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::post;
 use axum::Json;
 use axum::Router;
-use openraft::raft::AppendEntriesRequest;
 use openraft::raft::AppendEntriesResponse;
-use openraft::raft::InstallSnapshotRequest;
 use openraft::raft::InstallSnapshotResponse;
 use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
 
+use crate::network::frame;
+use crate::network::frame::FrameError;
 use crate::EventSorcererNode;
+
+fn bad_frame(rpc: &'static str) -> impl FnOnce(FrameError) -> (StatusCode, String) {
+    move |e| {
+        tracing::warn!(rpc, error = %e, "rejected a peer request that does not frame");
+        (StatusCode::BAD_REQUEST, format!("{rpc}: {e}"))
+    }
+}
 
 pub fn raft_router(node: Arc<EventSorcererNode>) -> Router {
     Router::new()
@@ -34,9 +47,13 @@ pub fn raft_router(node: Arc<EventSorcererNode>) -> Router {
 
 async fn append(
     State(node): State<Arc<EventSorcererNode>>,
-    Json(req): Json<AppendEntriesRequest<crate::TypeConfig>>,
-) -> Json<Result<AppendEntriesResponse<uuid::Uuid>, openraft::error::RaftError<uuid::Uuid>>> {
-    Json(node.raft.append_entries(req).await)
+    body: Bytes,
+) -> Result<
+    Json<Result<AppendEntriesResponse<uuid::Uuid>, openraft::error::RaftError<uuid::Uuid>>>,
+    (StatusCode, String),
+> {
+    let req = frame::decode_append(body).map_err(bad_frame("append"))?;
+    Ok(Json(node.raft.append_entries(req).await))
 }
 
 async fn vote(
@@ -48,12 +65,16 @@ async fn vote(
 
 async fn snapshot(
     State(node): State<Arc<EventSorcererNode>>,
-    Json(req): Json<InstallSnapshotRequest<crate::TypeConfig>>,
-) -> Json<
-    Result<
-        InstallSnapshotResponse<uuid::Uuid>,
-        openraft::error::RaftError<uuid::Uuid, openraft::error::InstallSnapshotError>,
+    body: Bytes,
+) -> Result<
+    Json<
+        Result<
+            InstallSnapshotResponse<uuid::Uuid>,
+            openraft::error::RaftError<uuid::Uuid, openraft::error::InstallSnapshotError>,
+        >,
     >,
+    (StatusCode, String),
 > {
-    Json(node.raft.install_snapshot(req).await)
+    let req = frame::decode_snapshot(body).map_err(bad_frame("snapshot"))?;
+    Ok(Json(node.raft.install_snapshot(req).await))
 }

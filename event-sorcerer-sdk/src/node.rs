@@ -68,8 +68,10 @@ impl EventSorcererNode {
         // rely on it already being a well-formed RAFT base URL instead of re-checking.
         Node::new(base_url.clone()).map_err(|e| anyhow::anyhow!(e))?;
 
-        // Shortened from openraft's defaults so the dev/test cluster converges and re-elects
-        // quickly; still generous enough to avoid flakiness on a loaded dev machine.
+        // Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded dev
+        // machine. `heartbeat_interval` is also the time limit openraft puts on each
+        // `append_entries` call, so it sets the largest entry that can replicate; see
+        // `--max-bundle-bytes` in `api`'s CLI.
         let config = Config {
             heartbeat_interval: 100,
             election_timeout_min: 300,
@@ -211,7 +213,12 @@ impl EventSorcererNode {
             return Err(RejectionReport::single(rejection).into());
         }
 
-        let resp = self.raft.client_write(AppRequest { message }).await?;
+        let resp = self
+            .raft
+            .client_write(AppRequest {
+                message: message.into(),
+            })
+            .await?;
         Ok(resp.data)
     }
 

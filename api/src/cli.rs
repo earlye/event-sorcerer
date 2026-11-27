@@ -5,6 +5,20 @@ use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use uuid::Uuid;
 
+/// The default for `--max-bundle-bytes`: 64 MiB, a quarter of the largest bundle measured to
+/// replicate.
+///
+/// Measured on 2026-11-27 on one machine, with a 3-member group in one release-build process
+/// talking over loopback HTTP and the 100 ms `heartbeat_interval`. Bundles of 1 to 256 MiB, three
+/// writes at each size, all committed and reached every member with no change of term. From
+/// about 48 MiB, some `append_entries` calls ran out of time and were sent again, and the write
+/// still committed. At 384 MiB members called elections and a write returned 503.
+///
+/// Loopback is far faster than a real network, so a real group's ceiling is lower. At 1 Gbit/s,
+/// 100 ms carries about 12 MB, so a group on such a link should set the flag lower than this
+/// default; that ceiling has not been measured.
+pub const DEFAULT_MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Matches `vision.md`'s `instance={uuidv7} rafts={peer},{peer},{peer}` CLI shape.
 #[derive(Parser, Debug)]
 pub struct Cli {
@@ -34,22 +48,27 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub bootstrap_leader: bool,
 
-    /// Largest bundle this node will admit, in bytes. Unset means no limit — including at the
-    /// transport, whose own body ceiling is set from this same value (see `routes::router`), so
-    /// a bundle is never refused by a limit the operator did not choose.
+    /// Largest bundle this node will admit, in bytes.
     ///
-    /// A practical ceiling sits well below any value worth setting here: past roughly half a
-    /// megabyte, replicating one entry outlasts this build's election window and the write
-    /// churns leadership or stalls. See
-    /// `issues/issue-01a093bf-...-large-entry-replication-instability.md`.
+    /// A bundle over the limit is rejected at Gate 1 with a 400, before anything is proposed.
+    /// The transport's body ceiling on `/client/write` is set from this same value (see
+    /// `routes::router`), so a request body that is itself over the limit gets a 413 instead.
     ///
-    /// event-sorcerer ships no limit of its own: a bundle is bounded by what one RAFT entry and
-    /// one `apply()` pass can carry, which is a deployment property. Enforced at Gate 1 only, so
-    /// it needs no agreement between members — a limit consulted at apply time could have two
-    /// replicas disagree about an entry that is already committed. The ordinary consequence is
-    /// that the effective limit changes with leadership, exactly as a rate limit would.
-    #[arg(long)]
-    pub max_bundle_bytes: Option<usize>,
+    /// The limit exists because replication has a ceiling. openraft uses `heartbeat_interval`
+    /// (100 ms in this build) as the time limit for each `append_entries` call, and sends the
+    /// entry again when a call runs out of time. A bundle that a follower cannot receive and
+    /// append in about that time is sent over and over, and a follower that goes too long
+    /// without a complete request calls an election, so the write fails with a 503 or hangs.
+    /// So `heartbeat_interval` and the speed of the link between members set the ceiling. See
+    /// `DEFAULT_MAX_BUNDLE_BYTES` in `api/src/cli.rs` for the measurement behind the default; on a slower link
+    /// than the one measured, set this lower.
+    ///
+    /// Enforced at Gate 1 only, so it needs no agreement between members — a limit consulted at
+    /// apply time could have two replicas disagree about an entry that is already committed. The
+    /// ordinary consequence is that the effective limit changes with leadership, exactly as a
+    /// rate limit would.
+    #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
+    pub max_bundle_bytes: usize,
 
     /// Most events one bundle may carry. Unset means no limit. Same Gate 1 scoping as
     /// `--max-bundle-bytes`.
@@ -177,6 +196,7 @@ mod tests {
         );
         assert_eq!(cli.ttl_interval_secs, 30);
         assert_eq!(cli.governing_ttl_millis, None);
+        assert_eq!(cli.max_bundle_bytes, super::DEFAULT_MAX_BUNDLE_BYTES);
     }
 
     /// The bound exists so an operator hears about a bad ceiling before any traffic, rather
