@@ -5,6 +5,7 @@ use api::cli::Cli;
 use api::routes;
 use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
+use event_sorcerer_sdk::evict::PurgeManager;
 use event_sorcerer_sdk::ttl::TtlManager;
 use event_sorcerer_sdk::EventSorcererNode;
 use tracing_subscriber::EnvFilter;
@@ -58,6 +59,16 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(manager.run(interval));
     } else {
         tracing::warn!("ttl eviction disabled; events will outlive their retention");
+    }
+
+    // Chain purges are recorded by `apply()`, but each chunk is a log entry that something has
+    // to propose. Like the TTL loop, every member runs this and only the leader gets anywhere.
+    if args.evict_interval_secs > 0 {
+        let manager = PurgeManager::new(node.clone()).with_max_events(args.evict_chunk_events);
+        let interval = Duration::from_secs(args.evict_interval_secs);
+        tokio::spawn(manager.run(interval));
+    } else {
+        tracing::warn!("chain purges disabled; events.evict_immediately requests will not run");
     }
 
     if args.bootstrap_leader {
