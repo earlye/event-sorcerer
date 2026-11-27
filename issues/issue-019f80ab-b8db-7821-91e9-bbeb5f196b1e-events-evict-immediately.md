@@ -135,3 +135,16 @@ needs to happen iteratively in application code instead.
   so the chunk is the single `WITH RECURSIVE ... DELETE` statement.
   turso's `COMPAT.md` row saying that `WITH RECURSIVE` is unsupported is
   out of date for this revision.
+- Q: Who sends the follow-up chunks? — A: The cluster, not the caller.
+  Applying `events.evict_immediately` projects the request into a
+  replicated "ongoing purges" table, keyed by the request's log
+  position, holding `(start_of_chain, link_key)`. The group leader
+  keeps a purge loop running, built like `TtlManager`: while the table
+  has rows, it proposes internal `events.evict_chunk { startOfChain,
+  eventsCausedViaLink, max_events }` entries for the first row (request
+  order, one purge at a time). The chunk that finds the chain empty
+  deletes the row. This survives crashes and leader changes because the
+  table is applied state, and the table is also the hook for a future
+  read filter (Q1). Rejected: the caller re-publishing until
+  `remaining` is 0, because a caller that dies leaves a half-done purge
+  with no record on the cluster.
