@@ -130,4 +130,8 @@ needs to happen iteratively in application code instead.
   the newest `max_events` members by id. The planner was not expected
   to help either way: the CTE performs the same index lookups the loop
   would, and turso runs in-process, so one statement saves no round
-  trips.
+  trips. **Result: the claim holds** at turso `ff6103c3`, under both WAL
+  and MVCC (`turso-conformance/tests/claim_recursive_cte_chain_delete.rs`),
+  so the chunk is the single `WITH RECURSIVE ... DELETE` statement.
+  turso's `COMPAT.md` row saying that `WITH RECURSIVE` is unsupported is
+  out of date for this revision.
