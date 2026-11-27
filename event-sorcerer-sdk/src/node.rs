@@ -27,6 +27,7 @@ use crate::bundle::validate::MAX_TTL_MILLIS;
 use crate::bundle::Bundle;
 use crate::network::NetworkFactory;
 use crate::storage;
+use crate::storage::event_store::EventRange;
 use crate::storage::event_store::Probe;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
@@ -218,6 +219,22 @@ impl EventSorcererNode {
     /// Every event this member has stored, in position order.
     pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
         self.state_machine.read_events().await
+    }
+
+    /// The event with this id in `topic`, if this member has it stored. A local read: a lagging
+    /// follower may not have it yet.
+    pub async fn read_event(&self, topic: &str, id: &str) -> anyhow::Result<Option<StoredEvent>> {
+        self.state_machine.read_event(topic, id).await
+    }
+
+    /// The events this member has stored in `topic` within `range`, in position order. A local
+    /// read, like [`Self::read_event`].
+    pub async fn read_range(
+        &self,
+        topic: &str,
+        range: &EventRange,
+    ) -> anyhow::Result<Vec<StoredEvent>> {
+        self.state_machine.read_range(topic, range).await
     }
 
     /// `ttl-manager`'s probe: does this member hold anything a chunk with this cutoff would

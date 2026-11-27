@@ -1,5 +1,6 @@
 mod admin;
 mod client;
+mod events;
 
 use std::sync::Arc;
 
@@ -49,6 +50,7 @@ pub fn router(
     Router::new()
         .merge(admin::router())
         .merge(client::router(max_bundle_bytes))
+        .merge(events::router())
         .with_state(node.clone())
         .nest(
             raft_prefix,
