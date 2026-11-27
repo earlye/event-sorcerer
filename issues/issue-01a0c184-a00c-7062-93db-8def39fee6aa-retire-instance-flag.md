@@ -479,3 +479,17 @@ The grill paused before these. Each is live:
   today); recording it in the identity row moves to the multi-group
   issue. Peers stay out of the SDK struct — only the reference
   server's bootstrap uses them.
+- Q: Where does the identity row live, and how is it written? — A: An
+  `instance_id` key in `es_raft_log_meta`, next to `vote` (no new
+  table, so the core table set and `classify_schema` are unchanged;
+  identity and vote share a table and are lost together).
+  `storage::open` takes the supplied `instance_id` and, on `Created`,
+  inserts the row **inside the init transaction** — a separate write
+  after init would let a crash leave schema-but-no-identity, which
+  the next boot would read as `Opened` and refuse forever. On
+  `Opened`: match → start; mismatch → refuse; **missing row → refuse**
+  with a message to wipe the storage. Wiping existing `data/`
+  directories once is accepted: none matter today. Rejected: a
+  separate `es_member` table (changes the core set for no gain);
+  adopting the supplied id when the row is missing (leaves the hazard
+  open for every pre-change db).
