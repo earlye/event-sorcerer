@@ -3,7 +3,7 @@
 ## Context
 
 Split out of
-`issue-01a093bf-263c-7b0a-9325-2aa60748ced1-large-entry-replication-instability.md`
+`resolved-01a093bf-263c-7b0a-9325-2aa60748ced1-large-entry-replication-instability.md`
 during its grill on 2026-11-26.
 
 `build_snapshot` in `event-sorcerer-sdk/src/storage/state_machine.rs`

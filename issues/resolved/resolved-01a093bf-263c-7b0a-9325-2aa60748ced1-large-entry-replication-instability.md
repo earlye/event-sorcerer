@@ -139,7 +139,7 @@ the wire format decision.
   — timeouts set by the operator rather than hardcoded.
 
 This fix also resolves
-`issue-01a210ce-4f49-7406-8148-8c86f0b91acc-raft-log-json-payload-encoding.md`
+`resolved-01a210ce-4f49-7406-8148-8c86f0b91acc-raft-log-json-payload-encoding.md`
 (JSON number arrays in the raft log and on the wire). Its migration
 concern does not apply, because no migration is needed.
 

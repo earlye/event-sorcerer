@@ -19,5 +19,5 @@ test would check against.
   guarantees that a Jepsen test would need to verify.
 - `dev-cluster/tmprocs.yml` — the existing multi-node local cluster
   setup; a possible starting point for a test cluster.
-- `issues/issue-01a093bf-263c-7b0a-9325-2aa60748ced1-large-entry-replication-instability.md`
+- `issues/resolved/resolved-01a093bf-263c-7b0a-9325-2aa60748ced1-large-entry-replication-instability.md`
   — a known replication instability that fault injection may touch.

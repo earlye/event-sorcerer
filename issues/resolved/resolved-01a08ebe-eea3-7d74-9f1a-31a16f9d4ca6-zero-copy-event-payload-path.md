@@ -133,7 +133,7 @@ payload becomes a JSON number array.
   `Cow` bodies and header values) so the leader's validation stops
   allocating, accepting the public API change. File the JSON encoding of
   the raft log and the turso `op_variable` clone as separate issues.
-  (Filed: `issues/issue-01a210ce-4f49-7406-8148-8c86f0b91acc-raft-log-json-payload-encoding.md`
+  (Filed: `issues/resolved/resolved-01a210ce-4f49-7406-8148-8c86f0b91acc-raft-log-json-payload-encoding.md`
   here, and `issues/issue-01a210ce-5a8a-7422-b909-9efaaf498bbd-turso-op-variable-clones-params.md`
   in earlye/nqaf.)
 - Q: Borrowing hand-rolled parser, or an NQAF-patched `multer`? — A: Keep

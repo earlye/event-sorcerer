@@ -82,14 +82,14 @@ Turso citations are the ones into paths such as
 | 9 | `issues/issue-01a09fd3-...-file-backed-bundle-storage.md` | 3 | 6 | | |
 | 8 | `docs/adr/0005-log-driven-ttl-eviction.md` | | 6 | 2 | |
 | 5 | `docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md` | 2 | 3 | | |
-| 5 | `issues/issue-01a210ce-...-raft-log-json-payload-encoding.md` | 5 | | | |
+| 5 | `issues/resolved/resolved-01a210ce-...-raft-log-json-payload-encoding.md` | 5 | | | |
 | 3 | `docs/adr/0007-group-creation-requires-peer-agreement.md` | 2 | | | 1 |
 | 2 | `issues/issue-019f80ae-...-generational-archival.md` | | 2 | | |
 | 1 | `vision.md` | | 1 | | |
 | 1 | `turso-conformance/tests/claim_bounded_eviction_chunk.rs` | | 1 | | |
 | 1 | `docs/adr/0004-one-shared-event-store-table-per-group.md` | 1 | | | |
 | 1 | `issues/issue-019f67cd-...-per-group-storage-layout.md` | 1 | | | |
-| 1 | `issues/issue-01a093bf-...-large-entry-replication-instability.md` | 1 | | | |
+| 1 | `issues/resolved/resolved-01a093bf-...-large-entry-replication-instability.md` | 1 | | | |
 
 **Resolved files** (128 citations in 8 files):
 
