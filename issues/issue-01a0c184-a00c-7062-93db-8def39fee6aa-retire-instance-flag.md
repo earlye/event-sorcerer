@@ -262,7 +262,9 @@ endpoint as a liveness ping.
 ## Blocked by
 
 > **Updated 2026-11-26:** no longer blocked. `single-turso-db-per-group` is resolved
-> (`issues/resolved/resolved-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`).
+> (`issues/resolved/resolved-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`),
+> and the open question it blocked is answered under "Questions answered before the 2026-11-26
+> grill".
 
 - `issues/issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
   — **the open question below depends on it.** Decision 3 requires a
@@ -294,7 +296,6 @@ endpoint as a liveness ping.
 
 ## Implementation plan (settled 2026-11-26)
 
-The 2026-11-26 grill answered the open questions that used to be here.
 The Grill Log has the reasoning and the alternatives that were
 rejected. This section is the scope of the fix.
 

@@ -933,6 +933,29 @@ mod tests {
         }
     }
 
+    /// An `on_open` failure on a fresh db rolls the schema back with it, so a row `on_open`
+    /// writes can never be missing from a schema that committed.
+    #[test]
+    fn an_on_open_failure_rolls_back_the_init() {
+        let storage = scratch_storage();
+        let err = open(
+            &storage,
+            &["es_a"],
+            "CREATE TABLE es_a (x)",
+            |_, freshness| {
+                assert_eq!(freshness, Freshness::Created);
+                anyhow::bail!("on_open refused")
+            },
+        )
+        .err()
+        .expect("the on_open error is returned");
+        assert!(err.to_string().contains("on_open refused"), "{err}");
+
+        let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", |_, _| Ok(()))
+            .expect("the init was rolled back");
+        assert_eq!(freshness, Freshness::Created);
+    }
+
     /// turso creates the file on open, so a file that exists but holds nothing — a crash between
     /// creation and init, or a stray `touch` — must still count as fresh.
     #[test]

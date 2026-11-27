@@ -3,11 +3,12 @@ use std::str::FromStr;
 
 use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
+use event_sorcerer_sdk::types::Node;
 
 use crate::routes;
 
-/// Matches `vision.md`'s `rafts={peer},{peer},{peer}` CLI shape. There is no identity flag:
-/// `main` reads this member's id from its storage, or mints one when the storage is fresh.
+/// Matches `vision.md`'s `rafts={peer},{peer},{peer}` CLI shape. `main` reads this member's id
+/// from its storage, or mints one when the storage is fresh.
 #[derive(Parser, Debug)]
 pub struct Cli {
     /// Caller-supplied storage root — never discovered internally, per `vision.md`'s Data
@@ -21,8 +22,8 @@ pub struct Cli {
 
     /// Peer list as `raft-base-url`s, comma-separated. Empty means single-member mode. Each is
     /// that peer's own full RAFT peer-RPC URL (whatever prefix that peer's operator mounted it
-    /// at — not necessarily the same prefix as this instance's own). Peer ids are not
-    /// configured: bootstrap reads each one from that peer's `/cluster/metrics`.
+    /// at — not necessarily the same prefix as this instance's own). Bootstrap reads each
+    /// peer's id from that peer's `/cluster/metrics`.
     #[arg(long, value_delimiter = ',')]
     pub rafts: Vec<PeerSpec>,
 
@@ -110,26 +111,29 @@ impl Cli {
 
     /// Cross-field validation `clap` can't express on its own: no two `--rafts` entries may
     /// share a URL, and no peer URL may equal this instance's own. Either would make bootstrap
-    /// discover the same id twice, and the duplicate key in the `BTreeMap<NodeId, Node>` it
-    /// builds would drop a member the operator intended to include with no error anywhere.
+    /// discover the same id twice and fail. This check compares URLs exactly, so it catches the
+    /// mistake at startup with a message that names the entry; bootstrap catches the spellings
+    /// it misses (`localhost` for `127.0.0.1`, say) once it reads the peers' ids.
     pub fn validate(&self) -> anyhow::Result<()> {
         let self_base_url = self.self_base_url()?;
         let mut seen = std::collections::HashSet::new();
         for peer in &self.rafts {
-            if peer.base_url == self_base_url {
-                anyhow::bail!("--rafts lists this instance's own URL: {}", peer.base_url);
+            let url = peer.node.base_url();
+            if *url == self_base_url {
+                anyhow::bail!("--rafts lists this instance's own URL: {url}");
             }
-            if !seen.insert(&peer.base_url) {
-                anyhow::bail!("duplicate peer URL in --rafts: {}", peer.base_url);
+            if !seen.insert(url) {
+                anyhow::bail!("duplicate peer URL in --rafts: {url}");
             }
         }
         Ok(())
     }
 }
 
+/// One `--rafts` entry: a peer's validated RAFT base URL.
 #[derive(Clone, Debug)]
 pub struct PeerSpec {
-    pub base_url: url::Url,
+    pub node: Node,
 }
 
 impl FromStr for PeerSpec {
@@ -138,11 +142,9 @@ impl FromStr for PeerSpec {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let base_url = url::Url::parse(s)
             .map_err(|e| anyhow::anyhow!("expected a full RAFT base URL, got `{s}`: {e}"))?;
-        let node = event_sorcerer_sdk::types::Node::new(base_url)
+        let node = Node::new(base_url)
             .map_err(|e| anyhow::anyhow!("invalid `--rafts` entry `{s}`: {e}"))?;
-        Ok(Self {
-            base_url: node.into_base_url(),
-        })
+        Ok(Self { node })
     }
 }
 
@@ -216,7 +218,11 @@ mod tests {
         cli.validate()
             .expect("distinct peers, none of them this instance");
 
-        let urls: Vec<&str> = cli.rafts.iter().map(|p| p.base_url.as_str()).collect();
+        let urls: Vec<&str> = cli
+            .rafts
+            .iter()
+            .map(|p| p.node.base_url().as_str())
+            .collect();
         assert_eq!(
             urls,
             [

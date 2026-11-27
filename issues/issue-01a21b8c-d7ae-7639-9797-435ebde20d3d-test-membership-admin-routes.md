@@ -6,9 +6,11 @@ Surfaced while grilling
 `issues/issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
 on 2026-11-26.
 
-Once `--instance` is retired, a node whose storage is wiped comes back
-with a freshly minted identity. Its peers still list the old id as a
-member, so the node is refused as a stranger (ADR 0007,
+Since `--instance` was retired, a node whose storage is wiped comes
+back with a freshly minted identity. Its peers still list the old id as
+a member and never contact the new one, so it stays uninitialized until
+an operator changes the membership (ADR 0007 forbids recovering it in
+place:
 `docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`).
 The prescribed recovery is an operator running
 `/cluster/change-membership` to drop the dead id, then
@@ -41,5 +43,5 @@ whether the route wants a delta form.
 
 - `api/src/routes/admin.rs` — `add_learner`, `change_membership`,
   `metrics` handlers.
-- `api/tests/cluster.rs` — `spawn_node`, `kill`; no respawn on existing
-  storage exists before `retire-instance-flag`.
+- `api/tests/cluster.rs` — `spawn_node`, `spawn_node_as` (respawns on
+  existing storage), `kill`.

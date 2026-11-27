@@ -1,16 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use api::cli::Cli;
 use api::routes;
 use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
-use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::ttl::TtlManager;
+use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
 use tracing_subscriber::EnvFilter;
-use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,15 +34,12 @@ async fn main() -> anyhow::Result<()> {
     // `{base}/{group-id}/group.db` when multi-group lands; see
     // `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
     let storage = api::platform_storage(&args.storage_root)?;
-    // The reference server's identity policy: the id the storage records, or a new one when the
-    // storage is fresh. A wiped disk therefore comes back as a new member, never as the old one
-    // with its vote forgotten.
-    let instance_id = recorded_instance_id(&storage)?.unwrap_or_else(Uuid::now_v7);
-    tracing::info!(%instance_id, "starting as this member");
+    let instance_id = api::member_id(&storage)?;
+    tracing::info!(%instance_id, "starting with member id");
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
             instance_id,
-            base_url: self_base_url.clone(),
+            base_url: Node::new(self_base_url).map_err(|e| anyhow::anyhow!(e))?,
             storage,
         })
         .await?
@@ -65,13 +62,26 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("ttl eviction disabled; events will outlive their retention");
     }
 
-    if args.bootstrap_leader {
-        api::spawn_bootstrap(node.clone(), instance_id, self_base_url, args.rafts.clone());
-    }
+    let bootstrap = args
+        .bootstrap_leader
+        .then(|| api::spawn_bootstrap(node.clone(), args.rafts.clone()));
 
     let app = routes::router(node, routes::DEFAULT_RAFT_PREFIX, args.max_bundle_bytes);
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
-    axum::serve(listener, app).await?;
+    // Serve until the server stops, but exit as soon as bootstrap fails: a node that cannot
+    // form its cluster should not stay up looking healthy.
+    let serve = async {
+        axum::serve(listener, app)
+            .await
+            .map_err(anyhow::Error::from)
+    };
+    let bootstrap = async {
+        match bootstrap {
+            Some(handle) => handle.await.context("cluster bootstrap task panicked")?,
+            None => Ok(()),
+        }
+    };
+    tokio::try_join!(serve, bootstrap)?;
     Ok(())
 }

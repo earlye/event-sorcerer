@@ -13,6 +13,7 @@ pub use turso_db::Storage;
 use openraft::StorageError;
 
 use crate::types::NodeId;
+use turso_db::Conn;
 
 /// What the RAFT stores' private helpers return. openraft's storage traits fix `StorageError` as
 /// the error type, and it is large, so the helpers box it and the trait methods unbox it with
@@ -40,24 +41,9 @@ pub fn open(
     instance_id: NodeId,
 ) -> anyhow::Result<(LogStore, StateMachineStore, Freshness)> {
     let init_sql = format!("{}{}", log::INIT_SQL, state_machine::init_sql());
-    let (db, freshness) =
-        turso_db::open(
-            storage,
-            &core_tables(),
-            &init_sql,
-            |conn, freshness| match freshness {
-                Freshness::Created => log::record_instance_id(conn, instance_id),
-                Freshness::Opened => match log::recorded_instance_id(conn)? {
-                    Some(recorded) if recorded == instance_id => Ok(()),
-                    Some(recorded) => anyhow::bail!(
-                        "{:?} records instance id {recorded}, but this node was given \
-                     {instance_id}; refusing to start as a member the storage does not belong to",
-                        storage.name
-                    ),
-                    None => Err(no_instance_id(storage)),
-                },
-            },
-        )?;
+    let (db, freshness) = turso_db::open(storage, &core_tables(), &init_sql, |conn, freshness| {
+        check_instance_id(conn, freshness, storage, instance_id)
+    })?;
     Ok((
         LogStore::new(db.handle("log")),
         StateMachineStore::new(db.handle("state machine")),
@@ -65,20 +51,47 @@ pub fn open(
     ))
 }
 
-/// The instance id the group db at `storage` records, or `None` if it holds no schema yet.
-/// Creates nothing, so a host can decide what id to hand [`open`] before opening.
-pub fn recorded_instance_id(storage: &Storage) -> anyhow::Result<Option<NodeId>> {
-    turso_db::peek(storage, &core_tables(), |conn| {
-        log::recorded_instance_id(conn)?.ok_or_else(|| no_instance_id(storage))
+/// Records `instance_id` in a db that was just created, or refuses an existing db that records
+/// any other id.
+fn check_instance_id(
+    conn: &Conn,
+    freshness: Freshness,
+    storage: &Storage,
+    instance_id: NodeId,
+) -> anyhow::Result<()> {
+    if freshness == Freshness::Created {
+        return log::record_instance_id(conn, instance_id);
+    }
+    let recorded = required_instance_id(conn, storage)?;
+    anyhow::ensure!(
+        recorded == instance_id,
+        "{:?} records member id {recorded}, but this node was given {instance_id}; refusing to \
+         start as a member the storage does not belong to",
+        storage.name
+    );
+    Ok(())
+}
+
+/// The member id an existing group db records, or an error if it records none.
+fn required_instance_id(conn: &Conn, storage: &Storage) -> anyhow::Result<NodeId> {
+    log::recorded_instance_id(conn)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{:?} holds this group's tables but records no member id; wipe the storage (the db \
+             and its sidecars) and start again",
+            storage.name
+        )
     })
 }
 
-fn no_instance_id(storage: &Storage) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{:?} holds this group's tables but records no instance id, so nothing says which member \
-         it belongs to; wipe the storage (the db and its sidecars) and start again",
-        storage.name
-    )
+/// The member id the group db at `storage` records, or `None` if it holds no schema yet.
+/// Creates no schema, so a host can decide what id to hand [`open`] before opening.
+///
+/// Errors if the db holds the group's tables but no id, or holds a schema that [`open`] would
+/// refuse.
+pub fn recorded_instance_id(storage: &Storage) -> anyhow::Result<Option<NodeId>> {
+    turso_db::peek(storage, &core_tables(), |conn| {
+        required_instance_id(conn, storage)
+    })
 }
 
 #[cfg(test)]
@@ -92,8 +105,8 @@ mod tests {
         open(storage, id).map(|(_, _, freshness)| freshness)
     }
 
-    /// Deletes the identity row with plain turso, leaving the rest of the schema intact.
-    fn delete_instance_id(storage: &Storage) {
+    /// Runs `sql` on `storage` through plain turso, bypassing the group db's checks.
+    fn raw_execute(storage: &Storage, sql: &str) {
         let db = turso_core::Database::open(
             storage.io.clone(),
             &storage.name,
@@ -102,8 +115,16 @@ mod tests {
         .expect("open raw");
         db.connect()
             .expect("connect")
-            .execute("DELETE FROM es_raft_log_meta WHERE key = 'instance_id'")
-            .expect("delete");
+            .execute(sql)
+            .expect("raw execute");
+    }
+
+    /// Deletes the identity row, leaving the rest of the schema intact.
+    fn delete_instance_id(storage: &Storage) {
+        raw_execute(
+            storage,
+            "DELETE FROM es_raft_log_meta WHERE key = 'instance_id'",
+        );
     }
 
     #[test]
@@ -177,16 +198,7 @@ mod tests {
     #[test]
     fn peeking_a_db_the_freshness_rule_refuses_is_an_error() {
         let storage = scratch_storage();
-        let db = turso_core::Database::open(
-            storage.io.clone(),
-            &storage.name,
-            turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)),
-        )
-        .expect("open raw");
-        db.connect()
-            .expect("connect")
-            .execute("CREATE TABLE invoices (id INTEGER PRIMARY KEY)")
-            .expect("seed");
+        raw_execute(&storage, "CREATE TABLE invoices (id INTEGER PRIMARY KEY)");
 
         let err = recorded_instance_id(&storage).expect_err("a foreign schema");
         assert!(err.to_string().contains("invoices"), "{err}");

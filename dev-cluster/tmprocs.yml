@@ -4,10 +4,12 @@
 # C are reachable, so `just run` needs no manual bootstrap step.
 #
 # `rm -rf data` is the normal reset: every node comes back fresh with a new id, and A bootstraps a
-# new cluster. Wiping a single node's data is not: that node comes back as a stranger to the
-# others, so it needs `/cluster/change-membership` to remove its old id and then
-# `/cluster/add-learner` to bring it back in under its new one (see
-# docs/adr/0007-group-creation-requires-peer-agreement.md).
+# new cluster. Wiping a single node's data is not: that node comes back with a new id that the
+# others do not list, so it needs `/cluster/change-membership` to remove its old id,
+# `/cluster/add-learner` to add it under its new one, and `/cluster/change-membership` again to
+# make it a voter (see docs/adr/0007-group-creation-requires-peer-agreement.md). Wiping node A
+# alone is worse: `--bootstrap-leader` makes it initialize a new member set on its own, and
+# nothing refuses that yet.
 #
 # tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
 # is why this lives in its own subdirectory rather than the repo root alongside dev-single/.

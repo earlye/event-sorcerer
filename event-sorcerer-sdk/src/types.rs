@@ -3,8 +3,8 @@ use std::io::Cursor;
 use serde::Deserialize;
 use serde::Serialize;
 
-/// A member identity: the UUID by which one instance is known inside one group (`CONTEXT.md`'s
-/// **Member identity**). Recorded in that group's storage, which refuses any other.
+/// A member identity: the UUID by which one instance is known inside one group
+/// (`CONTEXT.md#member-identity`). Recorded in that group's storage, which refuses any other.
 pub type NodeId = uuid::Uuid;
 
 /// A peer's full RAFT base URL — protocol, host, port, and whatever prefix that peer's own

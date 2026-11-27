@@ -44,7 +44,8 @@ pub struct NodeConfig {
     /// This member's identity in the group, openraft's NodeId. Supplied by the host, never
     /// minted here; checked against the identity `storage` records (see [`storage::open`]).
     pub instance_id: NodeId,
-    pub base_url: url::Url,
+    /// The RAFT base URL this member advertises to its peers.
+    pub base_url: Node,
     pub storage: Storage,
 }
 
@@ -80,9 +81,9 @@ impl EventSorcererNode {
             base_url,
             storage,
         } = config;
-        // Validated once, here, so every later use of `self.base_url` (`self_as_member`) can
-        // rely on it already being a well-formed RAFT base URL instead of re-checking.
-        Node::new(base_url.clone()).map_err(|e| anyhow::anyhow!(e))?;
+        // A `Node` is a validated RAFT base URL, so every later use of `self.base_url`
+        // (`self_as_member`) can rely on that instead of re-checking.
+        let base_url = base_url.into_base_url();
 
         // Shortened from openraft's defaults so the dev/test cluster converges and re-elects
         // quickly; still generous enough to avoid flakiness on a loaded dev machine.
@@ -94,8 +95,8 @@ impl EventSorcererNode {
         };
         let config = Arc::new(config.validate()?);
 
-        // Refuses a db that records a different id, so the vote, log and membership openraft
-        // reads back all name `id` as this member.
+        // Refuses a db that records a different id, or no id at all, so this member reads back
+        // its vote, log and membership under the id it was given.
         let (log_store, state_machine, freshness) = storage::open(&storage, id)?;
         tracing::info!(name = %storage.name, ?freshness, "opened group storage");
         let network = NetworkFactory::new();
@@ -267,7 +268,7 @@ impl EventSorcererNode {
         (
             self.id,
             Node::new(self.base_url.clone())
-                .expect("self.base_url was already validated in EventSorcererNode::new"),
+                .expect("self.base_url came from NodeConfig's validated Node"),
         )
     }
 

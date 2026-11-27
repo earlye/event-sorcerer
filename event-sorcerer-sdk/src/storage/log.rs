@@ -229,11 +229,11 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 }
 
 pub(super) fn record_instance_id(conn: &Conn, id: NodeId) -> anyhow::Result<()> {
-    write_meta(conn, META_INSTANCE_ID, &id).map_err(|e| anyhow::Error::new(*e))
+    Ok(write_meta(conn, META_INSTANCE_ID, &id).map_err(unbox)?)
 }
 
 pub(super) fn recorded_instance_id(conn: &Conn) -> anyhow::Result<Option<NodeId>> {
-    read_meta(conn, META_INSTANCE_ID).map_err(|e| anyhow::Error::new(*e))
+    Ok(read_meta(conn, META_INSTANCE_ID).map_err(unbox)?)
 }
 
 /// Appends every entry within a single transaction (`append` holds the guard) so a failure

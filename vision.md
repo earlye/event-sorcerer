@@ -695,8 +695,7 @@ event-sorcerer \
 
 No identity is configured. An instance is known inside each group by
 a member id that the group's storage records, and the reference
-server mints a new one when that storage is fresh (`CONTEXT.md`'s
-**Member identity**).
+server mints a new one when that storage is fresh (`CONTEXT.md#member-identity`).
 
 `rafts=` is the set of groups this instance holds a full replica of and
 actively participates in (leader election, writes, checkpoints). One

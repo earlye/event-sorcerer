@@ -83,7 +83,7 @@ async fn spawn_node_as(
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
             instance_id: id,
-            base_url: base_url.clone(),
+            base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
         })
         .await?,
@@ -481,17 +481,11 @@ async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
     let b = spawn_node(19502, &dir.path().join("b"), "/raft").await;
     let c = spawn_node(19503, &dir.path().join("c"), "/internal/raft").await;
 
-    api::spawn_bootstrap(
-        a.node.clone(),
-        a.id,
-        a.base_url.clone(),
-        [&b, &c]
-            .iter()
-            .map(|peer| api::cli::PeerSpec {
-                base_url: peer.base_url.clone(),
-            })
-            .collect(),
-    );
+    let peers = [&b, &c]
+        .iter()
+        .map(|peer| peer.base_url.as_str().parse().expect("valid --rafts entry"))
+        .collect();
+    let bootstrap = api::spawn_bootstrap(a.node.clone(), peers);
 
     let nodes = [&a, &b, &c];
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -508,6 +502,10 @@ async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
     })
     .await
     .expect("cluster driven by spawn_bootstrap never elected a leader");
+    bootstrap
+        .await
+        .expect("bootstrap task")
+        .expect("bootstrap succeeds");
 
     let voters: std::collections::BTreeSet<Uuid> = a
         .node
@@ -519,14 +517,22 @@ async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
     assert_eq!(voters, nodes.iter().map(|n| n.id).collect());
 }
 
-/// The reference server's restart path: peek the id the storage records, then open with it.
-/// Opening the same storage under any other id is refused, so a member cannot come back as a
-/// stranger sitting on a log and vote that name its old self.
+/// The reference server's boot path, run the way `main` runs it: `api::member_id` peeks the
+/// storage and mints an id when it is fresh, then the node opens with that id. On restart the
+/// same call returns the recorded id. Opening the storage under any other id is refused, so a
+/// node cannot reuse a log and vote that were recorded under a different id.
 #[tokio::test]
 async fn a_restarted_node_keeps_the_id_its_storage_records() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("a");
-    let first = spawn_node(19801, &root, "/raft").await;
+    assert_eq!(
+        recorded_instance_id(&storage(&root)).expect("peek fresh"),
+        None
+    );
+    let id = api::member_id(&storage(&root)).expect("mint");
+    let first = spawn_node_as(id, 19801, &root, "/raft")
+        .await
+        .expect("first boot opens the storage it just peeked");
     first
         .node
         .bootstrap(std::collections::BTreeMap::from([first
@@ -534,25 +540,27 @@ async fn a_restarted_node_keeps_the_id_its_storage_records() {
             .self_as_member()]))
         .await
         .expect("bootstrap");
-    let id = first.id;
     first.kill().await;
     let _ = first.server.await;
     drop(first.node);
 
-    let recorded = recorded_instance_id(&storage(&root)).expect("peek");
-    assert_eq!(recorded, Some(id));
+    let recorded = api::member_id(&storage(&root)).expect("peek");
+    assert_eq!(recorded, id);
 
     let other = Uuid::now_v7();
-    let err = match spawn_node_as(other, 19801, &root, "/raft").await {
-        Ok(_) => panic!("a different id must be refused"),
-        Err(e) => format!("{e:#}"),
-    };
+    let err = format!(
+        "{:#}",
+        spawn_node_as(other, 19801, &root, "/raft")
+            .await
+            .err()
+            .expect("a different id must be refused")
+    );
     assert!(
         err.contains(&id.to_string()) && err.contains(&other.to_string()),
         "{err}"
     );
 
-    let again = spawn_node_as(recorded.expect("recorded"), 19801, &root, "/raft")
+    let again = spawn_node_as(recorded, 19801, &root, "/raft")
         .await
         .expect("reopen with the recorded id");
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -572,6 +580,47 @@ async fn a_restarted_node_keeps_the_id_its_storage_records() {
         .await
         .expect("decode metrics");
     assert_eq!(metrics["id"], id.to_string());
+}
+
+/// `Cli::validate` compares URLs exactly, so a trailing `/` gets past it. Bootstrap must then
+/// fail, naming the entry, rather than drop a member or leave the node up with no cluster.
+#[tokio::test]
+async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19901, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19902, &dir.path().join("b"), "/raft").await;
+
+    let entries = [b.base_url.to_string(), format!("{}/", b.base_url)];
+    let peers = entries
+        .iter()
+        .map(|url| url.parse().expect("valid --rafts entry"))
+        .collect();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(a.node.clone(), peers),
+    )
+    .await
+    .expect("bootstrap gave up in time")
+    .expect("bootstrap task")
+    .expect_err("two entries for one member must fail");
+    assert!(err.to_string().contains("reach the same member"), "{err}");
+
+    let self_entry = [format!("{}/", a.base_url)];
+    let peers = self_entry
+        .iter()
+        .map(|url| url.parse().expect("valid --rafts entry"))
+        .collect();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(a.node.clone(), peers),
+    )
+    .await
+    .expect("bootstrap gave up in time")
+    .expect("bootstrap task")
+    .expect_err("an entry for this instance must fail");
+    assert!(err.to_string().contains("is this instance"), "{err}");
+
+    assert_eq!(a.node.metrics().current_leader, None);
 }
 
 #[tokio::test]
@@ -792,7 +841,7 @@ async fn spawn_single_member(
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
             instance_id: id,
-            base_url: base_url.clone(),
+            base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
         })
         .await
