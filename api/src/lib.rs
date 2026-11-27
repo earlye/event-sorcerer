@@ -30,10 +30,18 @@ pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
     Ok(Storage::new(io, name))
 }
 
-/// Makes `just run` self-sufficient: waits for every peer to become reachable, then
-/// initializes the cluster with the full member set in one `initialize()` call — no manual
-/// `/cluster/init` step needed. In single-member mode (`peers` empty) this bootstraps
-/// immediately. Reused by both the `api` binary and the cluster integration tests.
+/// The one field of a peer's `/cluster/metrics` body that bootstrap reads: openraft's
+/// `RaftMetrics::id`, that peer's own member identity.
+#[derive(serde::Deserialize)]
+struct PeerMetrics {
+    id: uuid::Uuid,
+}
+
+/// Makes `just run` self-sufficient: waits for every peer to become reachable, reads each
+/// peer's id from its `/cluster/metrics`, then initializes the cluster with the full member set
+/// in one `initialize()` call — no manual `/cluster/init` step needed. In single-member mode
+/// (`peers` empty) this bootstraps immediately. Reused by both the `api` binary and the
+/// cluster integration tests.
 pub fn spawn_bootstrap(
     node: Arc<EventSorcererNode>,
     self_id: uuid::Uuid,
@@ -41,6 +49,14 @@ pub fn spawn_bootstrap(
     peers: Vec<cli::PeerSpec>,
 ) {
     tokio::spawn(async move {
+        let self_node = match Node::new(self_base_url) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!("invalid self RAFT base URL, cluster bootstrap aborted: {e}");
+                return;
+            }
+        };
+        let mut members = BTreeMap::from([(self_id, self_node)]);
         let client = reqwest::Client::new();
         for peer in &peers {
             let mut attempts: u32 = 0;
@@ -49,9 +65,9 @@ pub fn spawn_bootstrap(
             // same scheme/host/port as the peer's RAFT base URL, different path.
             let mut metrics_url = peer.base_url.clone();
             metrics_url.set_path("/cluster/metrics");
-            loop {
+            let resp = loop {
                 match client.get(metrics_url.clone()).send().await {
-                    Ok(resp) if resp.status().is_success() => break,
+                    Ok(resp) if resp.status().is_success() => break resp,
                     Ok(resp) => {
                         tracing::debug!(peer = %peer.base_url, status = %resp.status(), attempts, "peer not ready yet");
                     }
@@ -68,19 +84,14 @@ pub fn spawn_bootstrap(
                     tracing::warn!(peer = %peer.base_url, attempts, "still waiting for peer to become reachable");
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-
-        let mut members = BTreeMap::new();
-        let self_node = match Node::new(self_base_url) {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::error!("invalid self RAFT base URL, cluster bootstrap aborted: {e}");
-                return;
-            }
-        };
-        members.insert(self_id, self_node);
-        for peer in &peers {
+            };
+            let id = match resp.json::<PeerMetrics>().await {
+                Ok(metrics) => metrics.id,
+                Err(e) => {
+                    tracing::error!(peer = %peer.base_url, "peer metrics carry no member id, cluster bootstrap aborted: {e}");
+                    return;
+                }
+            };
             let peer_node = match Node::new(peer.base_url.clone()) {
                 Ok(n) => n,
                 Err(e) => {
@@ -88,7 +99,13 @@ pub fn spawn_bootstrap(
                     return;
                 }
             };
-            members.insert(peer.id, peer_node);
+            // Two URLs that reach the same node (`localhost` and `127.0.0.1`, say) report the
+            // same id, and the second insert would silently drop a member.
+            if let Some(earlier) = members.insert(id, peer_node) {
+                tracing::error!(peer = %peer.base_url, %id, earlier = %earlier.base_url(), "peer reports a member id that another URL already reported, cluster bootstrap aborted");
+                return;
+            }
+            tracing::info!(peer = %peer.base_url, %id, "discovered peer");
         }
 
         if let Err(e) = node.bootstrap(members).await {

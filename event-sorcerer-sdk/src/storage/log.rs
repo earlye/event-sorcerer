@@ -47,6 +47,9 @@ pub const INIT_SQL: &str = "\
 /// a typo here is a compile error instead of `read_meta` silently returning `Ok(None)`.
 const META_VOTE: &str = "vote";
 const META_LAST_PURGED: &str = "last_purged";
+/// Which member of the group this storage belongs to. The vote, every log id and the membership
+/// name members by id; this row says which of them is this one.
+const META_INSTANCE_ID: &str = "instance_id";
 
 #[derive(Clone)]
 pub struct LogStore {
@@ -225,6 +228,14 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 }
 
+pub(super) fn record_instance_id(conn: &Conn, id: NodeId) -> anyhow::Result<()> {
+    write_meta(conn, META_INSTANCE_ID, &id).map_err(|e| anyhow::Error::new(*e))
+}
+
+pub(super) fn recorded_instance_id(conn: &Conn) -> anyhow::Result<Option<NodeId>> {
+    read_meta(conn, META_INSTANCE_ID).map_err(|e| anyhow::Error::new(*e))
+}
+
 /// Appends every entry within a single transaction (`append` holds the guard) so a failure
 /// partway through a multi-entry batch can be rolled back cleanly instead of leaving a partial
 /// write the caller believes fully failed.
@@ -324,7 +335,7 @@ mod tests {
     }
 
     fn open(storage: &Storage) -> LogStore {
-        let (log, _state_machine, _) = storage::open(storage).expect("open");
+        let (log, _state_machine, _) = storage::open(storage, NodeId::nil()).expect("open");
         log
     }
 

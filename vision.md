@@ -688,10 +688,15 @@ member of at startup — group placement is a manual, operator-time
 decision, not something the software manages automatically:
 
 ```
-event-sorcerer instance={uuidv7} \
+event-sorcerer \
   rafts={peer},{peer},{peer} \
   remote={other-instance-url},{other-instance-url}
 ```
+
+No identity is configured. An instance is known inside each group by
+a member id that the group's storage records, and the reference
+server mints a new one when that storage is fresh (`CONTEXT.md`'s
+**Member identity**).
 
 `rafts=` is the set of groups this instance holds a full replica of and
 actively participates in (leader election, writes, checkpoints). One
@@ -1085,7 +1090,7 @@ obvious going in.
   access to). The library takes a path; whoever embeds it — an
   operator's config, or a host mobile app — is responsible for
   supplying the right one. This is already consistent with how
-  `instance=`/`rafts=` are configured; it just needs to hold for
+  `rafts=` is configured; it just needs to hold for
   storage too.
 
 **This sharpens `fab8` (RAFT library and storage engine) rather than

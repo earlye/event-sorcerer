@@ -37,6 +37,17 @@ use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
+/// What [`EventSorcererNode::new`] takes: one instance's membership in one group. An instance in
+/// several groups runs one node per group.
+#[derive(Clone)]
+pub struct NodeConfig {
+    /// This member's identity in the group, openraft's NodeId. Supplied by the host, never
+    /// minted here; checked against the identity `storage` records (see [`storage::open`]).
+    pub instance_id: NodeId,
+    pub base_url: url::Url,
+    pub storage: Storage,
+}
+
 pub struct EventSorcererNode {
     pub id: NodeId,
     pub base_url: url::Url,
@@ -63,7 +74,12 @@ impl EventSorcererNode {
     /// Takes a [`Storage`] rather than a path because the SDK should never know whether its
     /// filesystem is real: it makes no directories and names no files. Building the IO and
     /// naming the db are the host's job.
-    pub async fn new(id: NodeId, base_url: url::Url, storage: Storage) -> anyhow::Result<Self> {
+    pub async fn new(config: NodeConfig) -> anyhow::Result<Self> {
+        let NodeConfig {
+            instance_id: id,
+            base_url,
+            storage,
+        } = config;
         // Validated once, here, so every later use of `self.base_url` (`self_as_member`) can
         // rely on it already being a well-formed RAFT base URL instead of re-checking.
         Node::new(base_url.clone()).map_err(|e| anyhow::anyhow!(e))?;
@@ -78,9 +94,9 @@ impl EventSorcererNode {
         };
         let config = Arc::new(config.validate()?);
 
-        // `Created` versus `Opened` is reported, not yet acted on: what a fresh db means for this
-        // member's identity is decided elsewhere.
-        let (log_store, state_machine, freshness) = storage::open(&storage)?;
+        // Refuses a db that records a different id, so the vote, log and membership openraft
+        // reads back all name `id` as this member.
+        let (log_store, state_machine, freshness) = storage::open(&storage, id)?;
         tracing::info!(name = %storage.name, ?freshness, "opened group storage");
         let network = NetworkFactory::new();
 
@@ -234,8 +250,8 @@ impl EventSorcererNode {
     ///
     /// Only `InitializeError::NotAllowed` (this node is already initialized) is swallowed —
     /// that's the sole case openraft's own docs say is safe to ignore. `NotInMembers` (the
-    /// given member set doesn't include this node — e.g. a typo'd `--instance` UUID) is a real
-    /// configuration bug and is propagated, not silently treated as success.
+    /// given member set doesn't include this node's own id) is a real configuration bug and is
+    /// propagated, not silently treated as success.
     pub async fn bootstrap(&self, members: BTreeMap<NodeId, Node>) -> anyhow::Result<()> {
         match self.raft.initialize(members).await {
             Ok(()) => Ok(()),

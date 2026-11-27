@@ -354,7 +354,7 @@ mod tests {
     }
 
     fn open(storage: &Storage) -> StateMachineStore {
-        let (_log, state_machine, _) = storage::open(storage).expect("open");
+        let (_log, state_machine, _) = storage::open(storage, NodeId::nil()).expect("open");
         state_machine
     }
 
