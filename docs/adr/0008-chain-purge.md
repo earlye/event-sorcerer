@@ -45,9 +45,10 @@ The decision has four parts.
    the chain empty then stores
    `events.evict_completed { request, deleted }`, with `deleted`
    summed over the progress events linked to the request. A chunk that
-   finds the chain already empty writes only the completion. Both go in `es.evict` with a `logical` link to the request.
-   Their ids and positions are functions of the chunk entry's own
-   position, so every member writes the same bytes.
+   finds the chain already empty writes only the completion. Both go in
+   `es.evict` with a `logical` link to the request. Their ids and
+   positions are functions of the chunk entry's own position, so every
+   member writes the same bytes.
 
 A request whose root is not stored is accepted and completes with
 `deleted: 0`. A request that carries `es-links` is rejected, because a
