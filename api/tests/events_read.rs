@@ -156,8 +156,8 @@ fn parts_of(content_type: &str, body: &[u8]) -> Vec<(Headers<'static>, Vec<u8>)>
         .collect()
 }
 
-/// The `es-id` of each part in a range response, in order.
-async fn ids_in(response: reqwest::Response) -> Vec<String> {
+/// The parts of a successful range response, as `(headers, body)`.
+async fn parts_in(response: reqwest::Response) -> Vec<(Headers<'static>, Vec<u8>)> {
     assert_eq!(response.status(), StatusCode::OK);
     let content_type = response.headers()["content-type"]
         .to_str()
@@ -165,6 +165,12 @@ async fn ids_in(response: reqwest::Response) -> Vec<String> {
         .to_string();
     let body = response.bytes().await.expect("body");
     parts_of(&content_type, &body)
+}
+
+/// The `es-id` of each part in a range response, in order.
+async fn ids_in(response: reqwest::Response) -> Vec<String> {
+    parts_in(response)
+        .await
         .into_iter()
         .map(|(headers, _)| headers.get(bundle::ES_ID).expect("es-id").to_string())
         .collect()
@@ -202,6 +208,7 @@ async fn a_point_lookup_returns_the_event_envelope() {
 
 /// A part inside a wrapped bundle can carry any header that Gate 1 accepts. Only the envelope
 /// headers come back, on both routes, so a publisher cannot set this server's response headers.
+/// An `es-*` name that HTTP rejects is left off the point lookup rather than failing it.
 #[tokio::test]
 async fn only_envelope_headers_are_returned() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -216,6 +223,7 @@ async fn only_envelope_headers_are_returned() {
     headers.push("set-cookie", "session=stolen");
     headers.push("x-note", "hello");
     headers.push("x(y)", "z");
+    headers.push("es-x(y)", "z");
     let body = b"a body longer than one byte".to_vec();
     let (bundle_type, message) =
         bundle::encode_mixed(&[bundle::Part::new(headers, body.as_slice())]);
@@ -240,18 +248,14 @@ async fn only_envelope_headers_are_returned() {
 
     let lookup = server.get(&format!("/events/v1/{GROUP}/orders/{id}")).await;
     assert_eq!(lookup.status(), StatusCode::OK);
-    for name in ["set-cookie", "x-note", "x(y)"] {
+    for name in ["set-cookie", "x-note"] {
         assert!(lookup.headers().get(name).is_none(), "{name}");
     }
+    assert_eq!(lookup.headers()[bundle::ES_ID], id.as_str());
     assert_eq!(lookup.headers()["content-type"], "text/plain");
     assert_eq!(lookup.bytes().await.expect("body").to_vec(), body);
 
-    let range = server.get(&format!("/events/v1/{GROUP}/orders")).await;
-    let content_type = range.headers()["content-type"]
-        .to_str()
-        .expect("ascii")
-        .to_string();
-    let parts = parts_of(&content_type, &range.bytes().await.expect("body"));
+    let parts = parts_in(server.get(&format!("/events/v1/{GROUP}/orders")).await).await;
     let names: Vec<_> = parts[0]
         .0
         .iter()
@@ -263,7 +267,8 @@ async fn only_envelope_headers_are_returned() {
             bundle::ES_EVENT_KIND,
             bundle::ES_ID,
             bundle::ES_TOPIC,
-            "content-type"
+            "content-type",
+            "es-x(y)"
         ]
     );
     assert_eq!(parts[0].1, body);
@@ -348,17 +353,12 @@ async fn a_range_page_honours_since_until_and_length() {
     let page = |query: String| format!("/events/v1/{GROUP}/orders{query}");
 
     // No bounds: the whole topic, in order, with full envelopes.
-    let response = server.get(&page(String::new())).await;
-    let content_type = response.headers()["content-type"]
-        .to_str()
-        .unwrap()
-        .to_string();
-    let parts = parts_of(&content_type, &response.bytes().await.unwrap());
+    let parts = parts_in(server.get(&page(String::new())).await).await;
     assert_eq!(parts.len(), 5);
     assert_eq!(parts[2].0.get(bundle::ES_TOPIC), Some("orders"));
     assert_eq!(parts[2].1, b"body 2");
 
-    // `since` is exclusive: resuming from the last index seen.
+    // `since` is exclusive: the event at that index is not returned.
     assert_eq!(
         ids_in(server.get(&page(format!("?since={}", index(1)))).await).await,
         ids(2..5)

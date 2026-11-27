@@ -85,16 +85,22 @@ async fn read_one(
 
 /// One event as an HTTP response: its envelope headers as response headers, its payload as the
 /// body.
+///
+/// Gate 1 accepts some header names that HTTP does not, such as `es-x(y)`. Such a header is
+/// omitted, with a warning, rather than failing every lookup of the event; the range route,
+/// which writes names into the body as text, still returns it.
 fn envelope_response(event: StoredEvent) -> anyhow::Result<Response> {
     let headers = envelope_headers(&event)?;
     let mut response = Response::new(Body::from(event.body));
     for (name, value) in headers.iter() {
-        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-            anyhow::anyhow!(
-                "stored event {}: header name {name:?} is not valid in HTTP: {e}",
-                event.id
-            )
-        })?;
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            tracing::warn!(
+                event = %event.id,
+                header = name,
+                "stored header name is not valid in HTTP; omitted from the point lookup"
+            );
+            continue;
+        };
         let header_value = HeaderValue::from_str(value).map_err(|e| {
             anyhow::anyhow!(
                 "stored event {}: value of header {name} is not valid in HTTP: {e}",
@@ -126,19 +132,20 @@ async fn read_range(
         .read_range(&topic, &range)
         .await
         .map_err(|e| internal("events/read_range", &topic, e))?;
+    mixed_response(&events).map_err(|e| internal("events/read_range", &topic, e))
+}
 
+/// Several events as one `multipart/mixed` response, one part per event.
+fn mixed_response(events: &[StoredEvent]) -> anyhow::Result<Response> {
     let mut parts = Vec::with_capacity(events.len());
-    for event in &events {
-        let headers =
-            envelope_headers(event).map_err(|e| internal("events/read_range", &topic, e))?;
-        parts.push(Part::new(headers, event.body.as_slice()));
+    for event in events {
+        parts.push(Part::new(envelope_headers(event)?, event.body.as_slice()));
     }
     let (content_type, body) = bundle::encode_mixed(&parts);
-
     let mut response = Response::new(Body::from(body));
-    let content_type = HeaderValue::from_str(&content_type)
-        .map_err(|e| internal("events/read_range", &topic, e))?;
-    response.headers_mut().insert(CONTENT_TYPE, content_type);
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_str(&content_type)?);
     Ok(response)
 }
 

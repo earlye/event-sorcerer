@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(links(r#"["a"]"#), vec![]);
     }
 
-    /// Events in `topic`, as `(log_index, part, ingested_at)`, stored with the production schema.
+    /// Events in topic `t`, as `(log_index, part, ingested_at)`, stored with the production schema.
     fn store_with(events: &[(u64, u32, i64)]) -> crate::storage::turso_db::Handle {
         let (db, _) = crate::storage::turso_db::open(
             &crate::storage::turso_db::scratch_storage(),
