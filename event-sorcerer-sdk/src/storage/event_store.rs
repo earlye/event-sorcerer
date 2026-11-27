@@ -251,7 +251,8 @@ pub struct EventRange {
 /// A time bound ends the read at the first event ingested after it, rather than filtering such
 /// events out. `ingested_at` is each leader's own clock reading, so it need not rise with the log
 /// index across a leader change. Stopping at the first one keeps the result a contiguous run of
-/// the topic's history with no gaps, the same as the other bounds.
+/// the topic's history with no gaps, the same as the other bounds. `run_with_row_callback` cannot
+/// end a statement early, so the rows after a time bound are still scanned, and then discarded.
 pub fn read_range(
     conn: &Conn,
     topic: &str,
@@ -664,7 +665,7 @@ mod tests {
             .collect()
     }
 
-    /// `ingested_at` can fall after a leader change. The read stops at the first event past the
+    /// `ingested_at` can go backwards after a leader change. The read stops at the first event past the
     /// bound rather than skipping it, so a later event with an earlier time is not returned.
     #[test]
     fn a_time_bound_stops_the_read_rather_than_filtering() {

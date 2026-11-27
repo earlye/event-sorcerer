@@ -10,10 +10,11 @@
 //!   parameters. Any other query parameter is a 400, so that a misspelled bound is not read as
 //!   no bound.
 //!
-//! Each part carries the same envelope headers as a point lookup. A part inside a wrapped bundle
-//! may have been published with other headers as well (Gate 1 accepts any token), and those are
-//! left out: on a point lookup they would become HTTP response headers, where a publisher could
-//! set `content-length`, `set-cookie` and the like on this server's responses.
+//! Each part carries the same envelope headers as a point lookup, except that a point lookup
+//! leaves out a header name that HTTP rejects (see `envelope_response`). A part inside a wrapped
+//! bundle may have been published with other headers as well (Gate 1 accepts any token), and
+//! those are left out: on a point lookup they would become HTTP response headers, where a
+//! publisher could set `content-length`, `set-cookie` and the like on this server's responses.
 //!
 //! These are one-shot reads, not a replacement for the planned WebSocket subscribe route, which
 //! will stream history and then live events over one connection.

@@ -105,6 +105,11 @@ impl Server {
     async fn head(&self, path: &str) -> reqwest::Response {
         self.http.head(self.url(path)).send().await.expect("head")
     }
+
+    /// The `es-id` of each part in the range response at `path`, in order.
+    async fn ids_at(&self, path: &str) -> Vec<String> {
+        ids_in(self.get(path).await).await
+    }
 }
 
 /// The `es-*` headers and `content-type` of a response, which is everything the envelope
@@ -350,72 +355,36 @@ async fn a_range_page_honours_since_until_and_length() {
         published[range].iter().map(|(_, id)| id.clone()).collect()
     };
     let index = |n: usize| published[n].0;
-    let page = |query: String| format!("/events/v1/{GROUP}/orders{query}");
+    let page = |query: &str| format!("/events/v1/{GROUP}/orders{query}");
 
     // No bounds: the whole topic, in order, with full envelopes.
-    let parts = parts_in(server.get(&page(String::new())).await).await;
+    let parts = parts_in(server.get(&page("")).await).await;
     assert_eq!(parts.len(), 5);
     assert_eq!(parts[2].0.get(bundle::ES_TOPIC), Some("orders"));
     assert_eq!(parts[2].1, b"body 2");
 
     // `since` is exclusive: the event at that index is not returned.
-    assert_eq!(
-        ids_in(server.get(&page(format!("?since={}", index(1)))).await).await,
-        ids(2..5)
-    );
+    let since = format!("?since={}", index(1));
+    assert_eq!(server.ids_at(&page(&since)).await, ids(2..5));
     // An index `until` is inclusive.
-    assert_eq!(
-        ids_in(server.get(&page(format!("?until={}", index(2)))).await).await,
-        ids(0..3)
-    );
+    let until = format!("?until={}", index(2));
+    assert_eq!(server.ids_at(&page(&until)).await, ids(0..3));
+    // `since` and `until` together.
+    let both = format!("?since={}&until={}&length=10", index(0), index(3));
+    assert_eq!(server.ids_at(&page(&both)).await, ids(1..4));
     // `length` counts delivered events.
-    assert_eq!(
-        ids_in(
-            server
-                .get(&page(format!("?since={}&length=2", index(0))))
-                .await
-        )
-        .await,
-        ids(1..3)
-    );
+    let length = format!("?since={}&length=2", index(0));
+    assert_eq!(server.ids_at(&page(&length)).await, ids(1..3));
     // The first bound reached wins, whichever it is.
-    assert_eq!(
-        ids_in(
-            server
-                .get(&page(format!("?until={}&length=4", index(1))))
-                .await
-        )
-        .await,
-        ids(0..2)
-    );
-    assert_eq!(
-        ids_in(
-            server
-                .get(&page(format!("?until={}&length=1", index(3))))
-                .await
-        )
-        .await,
-        ids(0..1)
-    );
+    let until_first = format!("?until={}&length=4", index(1));
+    assert_eq!(server.ids_at(&page(&until_first)).await, ids(0..2));
+    let length_first = format!("?until={}&length=1", index(3));
+    assert_eq!(server.ids_at(&page(&length_first)).await, ids(0..1));
     // A timestamp `until`, either side of every event.
-    assert_eq!(
-        ids_in(
-            server
-                .get(&page("?until=1970-01-01T00:00:00Z".into()))
-                .await
-        )
-        .await,
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        ids_in(
-            server
-                .get(&page("?until=9999-01-01T00:00:00Z".into()))
-                .await
-        )
-        .await,
-        ids(0..5)
-    );
+    let before = page("?until=1970-01-01T00:00:00Z");
+    assert_eq!(server.ids_at(&before).await, Vec::<String>::new());
+    let after = page("?until=9999-01-01T00:00:00Z");
+    assert_eq!(server.ids_at(&after).await, ids(0..5));
 }
 
 #[tokio::test]
@@ -452,11 +421,7 @@ async fn an_empty_range_is_an_empty_bundle() {
         format!("/events/v1/{GROUP}/orders?since={index}"),
         format!("/events/v1/{GROUP}/orders?length=0"),
     ] {
-        assert_eq!(
-            ids_in(server.get(&path).await).await,
-            Vec::<String>::new(),
-            "{path}"
-        );
+        assert_eq!(server.ids_at(&path).await, Vec::<String>::new(), "{path}");
     }
 }
 
@@ -495,7 +460,9 @@ async fn the_read_routes_coexist_with_the_subscribe_route() {
 
     // The range route still serves the topic named `subscribe`.
     assert_eq!(
-        ids_in(server.get(&format!("/events/v1/{GROUP}/subscribe")).await).await,
+        server
+            .ids_at(&format!("/events/v1/{GROUP}/subscribe"))
+            .await,
         vec![id]
     );
 }
