@@ -50,7 +50,8 @@ pub struct Cli {
 
     /// Largest bundle this node will admit, in bytes.
     ///
-    /// A bundle over the limit is rejected at Gate 1 with a 400, before anything is proposed.
+    /// A bundle over the limit is rejected with a 400 when it is submitted, before anything is
+    /// proposed.
     /// The transport's body ceiling on `/client/write` is set from this same value (see
     /// `routes::router`), so a request body that is itself over the limit gets a 413 instead.
     ///
@@ -59,15 +60,21 @@ pub struct Cli {
     /// entry again when a call runs out of time. A bundle that a follower cannot receive and
     /// append in about that time is sent over and over, and a follower that goes too long
     /// without a complete request calls an election, so the write fails with a 503 or hangs.
-    /// So `heartbeat_interval` and the speed of the link between members set the ceiling. See
-    /// `DEFAULT_MAX_BUNDLE_BYTES` in `api/src/cli.rs` for the measurement behind the default; on a slower link
-    /// than the one measured, set this lower.
+    /// So `heartbeat_interval` and the speed of the link between members set the ceiling. The
+    /// default was measured with members talking over loopback; on a real network, set this
+    /// lower.
     ///
     /// Enforced at Gate 1 only, so it needs no agreement between members — a limit consulted at
     /// apply time could have two replicas disagree about an entry that is already committed. The
     /// ordinary consequence is that the effective limit changes with leadership, exactly as a
     /// rate limit would.
-    #[arg(long, default_value_t = DEFAULT_MAX_BUNDLE_BYTES)]
+    ///
+    /// Zero is refused at startup: it would reject every bundle.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_BUNDLE_BYTES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..),
+    )]
     pub max_bundle_bytes: usize,
 
     /// Most events one bundle may carry. Unset means no limit. Same Gate 1 scoping as
@@ -217,6 +224,17 @@ mod tests {
     fn a_zero_chunk_size_is_refused_at_startup() {
         let mut args = base();
         args.extend(["--ttl-chunk-events", "0"]);
+
+        let err = Cli::try_parse_from(args).expect_err("should be refused");
+
+        assert!(err.to_string().contains("is not in"), "{err}");
+    }
+
+    /// Zero would reject every bundle the node is sent.
+    #[test]
+    fn a_zero_bundle_size_limit_is_refused_at_startup() {
+        let mut args = base();
+        args.extend(["--max-bundle-bytes", "0"]);
 
         let err = Cli::try_parse_from(args).expect_err("should be refused");
 

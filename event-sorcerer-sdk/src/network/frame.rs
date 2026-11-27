@@ -20,11 +20,12 @@
 //! can be read past the digest; the decoder checks that they agree with the digest. A body is
 //! accepted only if its parts account for every byte of it, exactly.
 //!
-//! On receive, each payload is a [`Bytes::slice`] of the request body, so a bundle reaches the
-//! follower's log entry without being copied.
+//! On receive, each payload is a [`Bytes::slice`] of the request body, so a bundle reaches
+//! openraft on the follower without being copied. Writing it to the raft log copies it once.
 
 use std::fmt;
 
+use bincode::Options;
 use bytes::Bytes;
 use openraft::raft::AppendEntriesRequest;
 use openraft::raft::InstallSnapshotRequest;
@@ -155,19 +156,18 @@ pub enum FrameError {
     /// bincode could not encode or decode the digest.
     Digest(bincode::Error),
     /// The body ended before something it promised.
-    Truncated {
-        reading: &'static str,
-    },
-    /// A part's length or type disagrees with the digest, or the parts do not cover the body.
-    LengthMismatch {
-        digest: u64,
-        actual: u64,
-    },
+    Truncated { reading: &'static str },
+    /// A payload's length disagrees with the length that the digest gives for it.
+    LengthMismatch { digest: u64, actual: u64 },
+    /// A part's `Content-Type` is not the type that the digest calls for.
     TypeMismatch {
         expected: &'static str,
         found: String,
     },
+    /// Bytes remain after the last part that the digest names.
     TrailingBytes(usize),
+    /// Anything else that does not parse, such as a bad part header, or a payload whose presence
+    /// disagrees with the entry's kind.
     Malformed(String),
 }
 
@@ -178,7 +178,7 @@ impl fmt::Display for FrameError {
             Self::Truncated { reading } => write!(f, "body ended while reading {reading}"),
             Self::LengthMismatch { digest, actual } => write!(
                 f,
-                "the digest gives a payload length of {digest}, but the part is {actual} bytes"
+                "the digest gives a payload length of {digest}, but the payload is {actual} bytes"
             ),
             Self::TypeMismatch { expected, found } => {
                 write!(f, "expected a part of type {expected}, found {found}")
@@ -277,7 +277,34 @@ pub fn decode_snapshot(body: Bytes) -> Result<InstallSnapshotRequest<TypeConfig>
 /// Decodes only the digest at the front of a framed body, for logging or for inspecting a body
 /// that was saved to a file.
 pub fn read_digest<D: DeserializeOwned>(body: &[u8]) -> Result<D, FrameError> {
-    Reader::new(Bytes::copy_from_slice(body)).digest()
+    split_digest(body).map(|(digest, _)| digest)
+}
+
+/// Decodes the length prefix and the digest at the front of `body`, and returns the digest and
+/// the number of bytes the two take up.
+fn split_digest<D: DeserializeOwned>(body: &[u8]) -> Result<(D, usize), FrameError> {
+    let prefix = body.get(..LEN_PREFIX).ok_or(FrameError::Truncated {
+        reading: "the digest length",
+    })?;
+    let len = u64::from_le_bytes(prefix.try_into().expect("8 bytes"));
+    let bytes = usize::try_from(len)
+        .ok()
+        .and_then(|len| body.get(LEN_PREFIX..LEN_PREFIX.checked_add(len)?))
+        .ok_or(FrameError::Truncated {
+            reading: "the digest",
+        })?;
+    // The same layout as `bincode::serialize`, which `encode` uses. Decoding from a slice, with
+    // the digest's own length as the limit, means that a corrupt length inside the digest is an
+    // error rather than an allocation of that size; the reader that `bincode::deserialize_from`
+    // uses allocates first. Trailing bytes are rejected: a digest whose stated length is longer
+    // than its contents is as malformed as a short one.
+    let digest = bincode::options()
+        .with_fixint_encoding()
+        .with_little_endian()
+        .with_limit(len)
+        .reject_trailing_bytes()
+        .deserialize(bytes)?;
+    Ok((digest, LEN_PREFIX + bytes.len()))
 }
 
 fn encode<D: Serialize>(digest: &D, parts: &[(&str, Bytes)]) -> Result<Vec<u8>, FrameError> {
@@ -321,22 +348,8 @@ impl Reader {
     }
 
     fn digest<D: DeserializeOwned>(&mut self) -> Result<D, FrameError> {
-        let prefix = self.take(LEN_PREFIX, "the digest length")?;
-        let len = u64::from_le_bytes(prefix[..].try_into().expect("8 bytes"));
-        let len = usize::try_from(len).map_err(|_| FrameError::Truncated {
-            reading: "the digest",
-        })?;
-        let bytes = self.take(len, "the digest")?;
-        // `deserialize_from` rather than `deserialize`, which ignores trailing bytes: a digest
-        // whose stated length is longer than its contents is as malformed as a short one.
-        let mut rest = &bytes[..];
-        let digest = bincode::deserialize_from(&mut rest)?;
-        if !rest.is_empty() {
-            return Err(FrameError::Malformed(format!(
-                "the digest length is {len}, but the digest ends {} bytes early",
-                rest.len()
-            )));
-        }
+        let (digest, consumed) = split_digest(&self.body[self.pos..])?;
+        self.pos += consumed;
         Ok(digest)
     }
 
@@ -366,12 +379,18 @@ impl Reader {
                 .split_once(':')
                 .ok_or_else(|| FrameError::Malformed(format!("bad part header line {line:?}")))?;
             let value = value.trim();
-            if name.eq_ignore_ascii_case("content-type") && content_type.is_none() {
-                content_type = Some(value);
-            } else if name.eq_ignore_ascii_case("content-length") && content_length.is_none() {
-                content_length = Some(value.parse::<u64>().map_err(|_| {
+            let twice = || FrameError::Malformed(format!("part header {name:?} appears twice"));
+            if name.eq_ignore_ascii_case("content-type") {
+                if content_type.replace(value).is_some() {
+                    return Err(twice());
+                }
+            } else if name.eq_ignore_ascii_case("content-length") {
+                let parsed = value.parse::<u64>().map_err(|_| {
                     FrameError::Malformed(format!("bad part Content-Length {value:?}"))
-                })?);
+                })?;
+                if content_length.replace(parsed).is_some() {
+                    return Err(twice());
+                }
             } else {
                 return Err(FrameError::Malformed(format!(
                     "unexpected part header {name:?}"
@@ -557,7 +576,94 @@ mod tests {
         let mut body = encode_append(request()).expect("encode");
         let len = u64::from_le_bytes(body[..8].try_into().unwrap());
         body[..8].copy_from_slice(&(len - 1).to_le_bytes());
-        assert!(decode_append(Bytes::from(body)).is_err());
+        let err = decode_append(Bytes::from(body)).expect_err("short stated length");
+        assert!(matches!(err, FrameError::Digest(_)), "{err}");
+    }
+
+    #[test]
+    fn a_digest_shorter_than_its_stated_length_is_rejected() {
+        // No entries, so no part header follows that could fail first.
+        let req = AppendEntriesRequest::<TypeConfig> {
+            vote: Vote::new(1, NodeId::nil()),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        let mut body = encode_append(req).expect("encode");
+        let len = u64::from_le_bytes(body[..8].try_into().unwrap());
+        body[..8].copy_from_slice(&(len + 1).to_le_bytes());
+        body.push(0);
+        let err = decode_append(Bytes::from(body)).expect_err("long stated length");
+        assert!(matches!(err, FrameError::Digest(_)), "{err}");
+    }
+
+    /// A length inside the digest is read from the body, so a corrupt one must fail the decode
+    /// rather than make the follower allocate that many bytes.
+    #[test]
+    fn a_huge_length_inside_the_digest_is_an_error_not_an_allocation() {
+        let req = InstallSnapshotRequest::<TypeConfig> {
+            vote: Vote::new(1, NodeId::nil()),
+            meta: SnapshotMeta {
+                snapshot_id: "zz".into(),
+                ..SnapshotMeta::default()
+            },
+            offset: 0,
+            data: vec![],
+            done: true,
+        };
+        let body = encode_snapshot(req).expect("encode");
+        let mut huge = (u64::MAX / 2).to_le_bytes().to_vec();
+        huge.extend_from_slice(b"zz");
+        let mut stated = 2u64.to_le_bytes().to_vec();
+        stated.extend_from_slice(b"zz");
+        let tampered = replace_once(&body, &stated, &huge);
+        let err = decode_snapshot(Bytes::from(tampered)).expect_err("huge string length");
+        assert!(matches!(err, FrameError::Digest(_)), "{err}");
+    }
+
+    /// One `Normal` entry whose payload is far longer than a part header may be.
+    fn one_large_entry() -> Vec<u8> {
+        encode_append(AppendEntriesRequest::<TypeConfig> {
+            vote: Vote::new(1, NodeId::nil()),
+            prev_log_id: None,
+            entries: vec![normal(1, &[b'a'; 1000])],
+            leader_commit: None,
+        })
+        .expect("encode")
+    }
+
+    #[test]
+    fn a_part_header_with_no_end_is_rejected_without_scanning_the_payload() {
+        let tampered = replace_once(&one_large_entry(), b"1000\r\n\r\n", b"1000\r\nXX");
+        let err = decode_append(Bytes::from(tampered)).expect_err("no header end");
+        assert!(
+            matches!(&err, FrameError::Malformed(why) if why.contains("longer than")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_part_header_is_rejected() {
+        let tampered = replace_once(&one_large_entry(), b"Content-Type", b"Content-Tipe");
+        let err = decode_append(Bytes::from(tampered)).expect_err("unknown header");
+        assert!(
+            matches!(&err, FrameError::Malformed(why) if why.contains("unexpected")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_repeated_part_header_is_rejected() {
+        let tampered = replace_once(
+            &one_large_entry(),
+            b"Content-Length: 1000",
+            b"Content-Type: abcdef",
+        );
+        let err = decode_append(Bytes::from(tampered)).expect_err("repeated header");
+        assert!(
+            matches!(&err, FrameError::Malformed(why) if why.contains("twice")),
+            "{err}"
+        );
     }
 
     #[test]

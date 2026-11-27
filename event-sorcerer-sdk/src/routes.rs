@@ -10,7 +10,7 @@
 //! peers (see `issue-019f628c-...-sdk-mountable-raft-router.md`'s Grill Log).
 //!
 //! `append` and `snapshot` take the framed body that [`crate::network::frame`] describes;
-//! `vote` takes JSON. A body that does not frame correctly is answered with 400, which the
+//! `vote` takes JSON. A body that cannot be decoded is answered with 400, which the
 //! sender's `send_rpc` reports to openraft as a network error.
 
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use crate::EventSorcererNode;
 
 fn bad_frame(rpc: &'static str) -> impl FnOnce(FrameError) -> (StatusCode, String) {
     move |e| {
-        tracing::warn!(rpc, error = %e, "rejected a peer request that does not frame");
+        tracing::warn!(rpc, error = %e, "rejected a malformed peer request");
         (StatusCode::BAD_REQUEST, format!("{rpc}: {e}"))
     }
 }

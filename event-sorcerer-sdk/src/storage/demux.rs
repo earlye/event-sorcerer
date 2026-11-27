@@ -354,6 +354,7 @@ mod tests {
             &scratch_storage(),
             event_store::TABLES,
             event_store::INIT_SQL,
+            &[],
         )
         .expect("open");
         db.handle("test")

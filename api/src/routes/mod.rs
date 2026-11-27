@@ -25,7 +25,8 @@ pub const DEFAULT_RAFT_PREFIX: &str = "/raft";
 /// Three route groups with genuinely different needs, which is why this is not one router-wide
 /// layer:
 ///
-/// - **`/client/write`** takes the operator's limit, or none when the flag is unset. This is the
+/// - **`/client/write`** takes `max_bundle_bytes`, or no limit when it is `None`. The `api`
+///   binary always passes a value, because `--max-bundle-bytes` has a default. This is the
 ///   ingress the limit is *about*.
 /// - **Admin routes** keep axum's 2 MB default. They take small JSON bodies and have nothing to
 ///   do with bundles, so a router-wide `disable()` would strip their only guard and let one

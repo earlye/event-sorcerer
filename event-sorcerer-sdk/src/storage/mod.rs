@@ -31,7 +31,7 @@ pub fn open(storage: &Storage) -> anyhow::Result<(LogStore, StateMachineStore, F
         .copied()
         .collect();
     let init_sql = format!("{}{}", log::INIT_SQL, state_machine::init_sql());
-    let (db, freshness) = turso_db::open(storage, &tables, &init_sql)?;
+    let (db, freshness) = turso_db::open(storage, &tables, &init_sql, log::LAYOUT_PROBES)?;
     Ok((
         LogStore::new(db.handle("log")),
         StateMachineStore::new(db.handle("state machine")),

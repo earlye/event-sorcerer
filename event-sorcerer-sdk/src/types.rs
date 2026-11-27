@@ -72,8 +72,9 @@ impl Default for Node {
 /// stamp) live *inside* these bytes, not alongside them, so nothing is lost on the way to a
 /// follower.
 ///
-/// `Bytes` rather than `Vec<u8>` so that a follower's entry can share the peer request's body
-/// instead of copying out of it (`crate::network::frame`). Neither the peer RPC nor the raft log
+/// `Bytes` rather than `Vec<u8>` so that the entry a follower hands to openraft can share the
+/// peer request's body instead of copying out of it (`crate::network::frame`). Writing it to the
+/// raft log still copies it once. Neither the peer RPC nor the raft log
 /// passes this through serde; the derive exists because openraft requires its app data to be
 /// serde-capable.
 #[derive(Serialize, Deserialize, Clone, Debug)]

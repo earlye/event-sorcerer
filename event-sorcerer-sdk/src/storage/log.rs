@@ -43,6 +43,11 @@ use crate::types::TypeConfig;
 /// The tables this store writes, and nothing else does.
 pub const TABLES: &[&str] = &["es_raft_log", "es_raft_log_meta"];
 
+/// Fails to prepare on a log written before the payload moved to its own column, which held
+/// whole entries in `entry_json`. See `turso_db::open`.
+pub const LAYOUT_PROBES: &[&str] =
+    &["SELECT log_index, meta_json, payload FROM es_raft_log LIMIT 0"];
+
 pub const INIT_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS es_raft_log (log_index INTEGER PRIMARY KEY, meta_json BLOB NOT NULL, payload BLOB); \
     CREATE TABLE IF NOT EXISTS es_raft_log_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
@@ -98,7 +103,7 @@ fn query_entries(
     order: &str,
     limit: Option<u64>,
 ) -> HelperResult<Vec<<TypeConfig as RaftTypeConfig>::Entry>> {
-    let mut sql = "SELECT meta_json, payload FROM es_raft_log".to_string();
+    let mut sql = "SELECT log_index, meta_json, payload FROM es_raft_log".to_string();
     let mut clauses = Vec::new();
     if lower.is_some() {
         clauses.push("log_index >= ?");
@@ -130,24 +135,28 @@ fn query_entries(
 
     let mut entries = Vec::new();
     stmt.run_with_row_callback(|row| {
-        let value: &turso_core::Value = row.get(0)?;
+        let index: i64 = row.get(0)?;
+        let value: &turso_core::Value = row.get(1)?;
         let turso_core::Value::Blob(meta) = value else {
-            return Err(turso_core::LimboError::ConversionError(
-                "expected blob".into(),
-            ));
+            return Err(turso_core::LimboError::ConversionError(format!(
+                "log entry {index}: expected blob metadata"
+            )));
         };
-        let meta: EntryDigest =
-            serde_json::from_slice(meta).map_err(|e| corrupt("log entry metadata", e))?;
-        let payload = match row.get::<&turso_core::Value>(1)? {
+        let meta: EntryDigest = serde_json::from_slice(meta)
+            .map_err(|e| corrupt(&format!("log entry {index} metadata"), e))?;
+        let payload = match row.get::<&turso_core::Value>(2)? {
             turso_core::Value::Null => None,
             turso_core::Value::Blob(bytes) => Some(Bytes::copy_from_slice(bytes)),
             _ => {
-                return Err(turso_core::LimboError::ConversionError(
-                    "expected blob or null payload".into(),
-                ))
+                return Err(turso_core::LimboError::ConversionError(format!(
+                    "log entry {index}: expected blob or null payload"
+                )))
             }
         };
-        entries.push(meta.join(payload).map_err(|e| corrupt("log entry", e))?);
+        entries.push(
+            meta.join(payload)
+                .map_err(|e| corrupt(&format!("log entry {index}"), e))?,
+        );
         Ok(())
     })
     .map_err(to_io)?;
@@ -429,6 +438,90 @@ mod tests {
 
         let read = log.try_get_log_entries(..).await.expect("entries");
         assert_eq!(format!("{read:?}"), format!("{written:?}"));
+    }
+
+    /// A log written before the payload got its own column has the same table names, so only the
+    /// layout probe tells it apart. It must be refused when it is opened, with a message that
+    /// says what to do, not on the first read with a missing-column error.
+    #[test]
+    fn a_log_in_the_old_layout_is_refused_when_it_is_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let io: Arc<dyn turso_core::IO> =
+            Arc::new(turso_core::PlatformIO::new().expect("platform io"));
+        let storage = Storage::new(io, dir.path().join("group.db").to_str().expect("utf8"));
+        let tables: Vec<&str> = TABLES
+            .iter()
+            .chain(crate::storage::state_machine::TABLES)
+            .copied()
+            .collect();
+        let old_init = format!(
+            "{}{}",
+            INIT_SQL.replace(
+                "meta_json BLOB NOT NULL, payload BLOB",
+                "entry_json BLOB NOT NULL"
+            ),
+            crate::storage::state_machine::init_sql()
+        );
+        assert_ne!(
+            old_init,
+            format!("{INIT_SQL}{}", crate::storage::state_machine::init_sql())
+        );
+        crate::storage::turso_db::open(&storage, &tables, &old_init, &[]).expect("old layout");
+
+        let err = storage::open(&storage)
+            .err()
+            .expect("the old layout must be refused");
+
+        assert!(err.to_string().contains("older layout"), "{err:#}");
+    }
+
+    /// A row whose payload disagrees with its metadata is reported as corrupt, naming the entry,
+    /// rather than read back as some other entry.
+    #[tokio::test]
+    async fn a_row_whose_payload_disagrees_with_its_metadata_is_an_error() {
+        use crate::network::frame::PayloadDigest;
+
+        let meta = |payload| {
+            let json = serde_json::to_string(&EntryDigest {
+                log_id: log_id(1),
+                payload,
+            })
+            .expect("json");
+            format!("'{}'", json.replace('\'', "''"))
+        };
+        let rows = [
+            // A normal entry with no payload.
+            (meta(PayloadDigest::Normal { len: 3 }), "NULL"),
+            // A normal entry whose payload is not the length that its metadata gives.
+            (meta(PayloadDigest::Normal { len: 3 }), "X'0102'"),
+            // A blank entry that has a payload.
+            (meta(PayloadDigest::Blank), "X'01'"),
+        ];
+        for (meta, payload) in rows {
+            let storage = crate::storage::turso_db::scratch_storage();
+            let mut log = open(&storage);
+            let tx = log.db.begin().await.expect("begin");
+            tx.execute(
+                Sql::new(format!(
+                    "INSERT INTO es_raft_log (log_index, meta_json, payload) \
+                     VALUES (1, CAST({meta} AS BLOB), {payload})"
+                ))
+                .expect("sql"),
+            )
+            .expect("insert");
+            tx.commit().expect("commit");
+
+            let err = log
+                .try_get_log_entries(..)
+                .await
+                .expect_err("an inconsistent row must not read back");
+            // The metadata itself is well formed, so only the disagreement can fail the read.
+            let err = err.to_string();
+            assert!(
+                err.contains("corrupt log entry 1:"),
+                "{meta} {payload}: {err}"
+            );
+        }
     }
 
     /// `truncate` and `purge` delete through the same `delete_entries`, and only the comparison in

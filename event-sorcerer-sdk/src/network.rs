@@ -8,7 +8,8 @@
 //! keep-alive). Repeated heartbeats to the same peer reuse the same pooled connection.
 //!
 //! `append` and `snapshot` send a framed binary body ([`frame`]); `vote` carries no payload
-//! and stays JSON. Every response is JSON: responses are small and carry no payload.
+//! and stays JSON. Every successful response is JSON: responses are small and carry no payload.
+//! An error status carries a plain-text reason.
 
 pub mod frame;
 
@@ -149,8 +150,9 @@ enum RequestBody {
     Framed(Vec<u8>),
 }
 
-/// Encoding our own request types cannot fail in practice; if it ever did, the peer was never
-/// contacted, which openraft treats like any other failed send.
+/// Encoding our own request types cannot fail in practice. If it ever did, the peer was never
+/// contacted, and the call is reported as `RPCError::Network`, which openraft retries at once,
+/// without backoff (see `send_rpc`).
 fn encode_failed<E: std::error::Error + 'static, Err: std::error::Error>(
     uri: &str,
     e: E,

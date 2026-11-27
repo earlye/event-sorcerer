@@ -1043,7 +1043,8 @@ async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the
 /// client error, rather than being replicated until it fails or hangs.
 ///
 /// The limit is taken from the CLI parser rather than from the constant, so that this covers the
-/// default that the binary actually wires up.
+/// default that the parser produces. The wiring in `main.rs` is repeated here by hand, not
+/// exercised.
 #[tokio::test]
 async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
     use clap::Parser as _;
@@ -1130,4 +1131,28 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
     );
     assert!(node.read_events().await.expect("read").is_empty());
     server.abort();
+}
+
+/// A peer body that cannot be decoded, such as the JSON that the peer RPC used to send, is
+/// answered with a 400 that names the RPC, and never reaches openraft.
+#[tokio::test]
+async fn a_peer_request_that_cannot_be_decoded_gets_a_400() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let member = spawn_single_member(19709, &dir.path().join("a"), None).await;
+    let last_log_before = member.node.metrics().last_log_index;
+
+    for rpc in ["append", "snapshot"] {
+        let resp = reqwest::Client::new()
+            .post(format!("{}/{rpc}", member.base_url))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(r#"{"vote":{},"entries":[]}"#)
+            .send()
+            .await
+            .expect("http");
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{rpc}");
+        let body = resp.text().await.expect("body");
+        assert!(body.starts_with(&format!("{rpc}: ")), "{rpc}: {body}");
+    }
+    assert_eq!(member.node.metrics().last_log_index, last_log_before);
+    member.kill().await;
 }

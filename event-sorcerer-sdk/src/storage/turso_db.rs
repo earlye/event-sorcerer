@@ -93,10 +93,16 @@ const CORE_PREFIX: &str = "es_";
 /// `init_sql` must create every table in `tables` and no other `es_` table; the result is
 /// checked against the freshness rule before the init commits, so a drift between the two fails
 /// the first open, not the first restart.
+///
+/// `layout_probes` are statements that must prepare on an existing db, such as a `SELECT` of every
+/// column the code reads. The freshness rule checks only table names, so a probe is what catches
+/// a db whose tables have an older layout. This build does not migrate one; the error tells the
+/// operator to delete the db instead.
 pub fn open(
     storage: &Storage,
     tables: &[&str],
     init_sql: &str,
+    layout_probes: &[&str],
 ) -> anyhow::Result<(GroupDb, Freshness)> {
     let opts = turso_core::DatabaseOpts::new().with_orphan_wal_policy(
         turso_core::OrphanWalPolicy::Discard {
@@ -134,6 +140,19 @@ pub fn open(
             storage.name
         );
     };
+    if freshness == Freshness::Opened {
+        for probe in layout_probes {
+            let probed = tx.prepare(Sql::new(*probe)?).map(drop);
+            if let Err(e) = probed {
+                let _ = tx.rollback();
+                anyhow::bail!(
+                    "{:?} holds the core tables in an older layout ({e}); this build does not \
+                     migrate it, so delete the db (and its -wal) to start this member fresh",
+                    storage.name
+                );
+            }
+        }
+    }
     if freshness == Freshness::Created {
         tx.execute(Sql::new(init_sql)?).with_context(context)?;
         let created = user_tables(&tx).with_context(context)?;
@@ -791,6 +810,7 @@ mod tests {
             &scratch_storage(),
             &["t"],
             "CREATE TABLE t (k INTEGER PRIMARY KEY)",
+            &[],
         )
         .expect("open");
         assert_eq!(freshness, Freshness::Created);
@@ -879,10 +899,10 @@ mod tests {
         ] {
             let storage = scratch_storage();
             assert!(
-                open(&storage, tables, init_sql).is_err(),
+                open(&storage, tables, init_sql, &[]).is_err(),
                 "the init does not match the core list"
             );
-            let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)")
+            let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[])
                 .expect("the refused init was rolled back");
             assert_eq!(freshness, Freshness::Created);
         }
@@ -1061,6 +1081,7 @@ mod tests {
             &scratch_storage(),
             &["t"],
             "CREATE TABLE t (k INTEGER PRIMARY KEY)",
+            &[],
         )
         .expect("open");
         let (first, second) = (db.handle("test"), db.handle("test"));
@@ -1184,6 +1205,7 @@ mod tests {
             "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
              CREATE TABLE child (parent_id INTEGER \
                  REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);",
+            &[],
         )
         .expect("open");
         let db = db.handle("test");

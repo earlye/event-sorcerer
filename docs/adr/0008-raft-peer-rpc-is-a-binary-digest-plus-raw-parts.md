@@ -11,8 +11,9 @@ The request is now a small **digest** (vote, `prev_log_id`, `leader_commit`,
 and for each entry its log id, kind and payload length) followed by each
 entry's payload as a length-delimited part that carries its own
 `Content-Type`/`Content-Length`. A bundle payload is the multipart MIME message
-exactly as the client posted it, so the bytes are never re-encoded on the way
-from the client to a follower's log. The digest is encoded with bincode 1.3.3,
+as the leader encoded it after admitting it, with its stamps. From there the
+bytes are never re-encoded: a follower's log holds exactly what the leader
+proposed. The digest is encoded with bincode 1.3.3,
 using fixed-width little-endian integers, which are native on amd64 and arm64.
 
 ## Considered Options
@@ -33,7 +34,8 @@ using fixed-width little-endian integers, which are native on amd64 and arm64.
 
 - bincode is unmaintained (RUSTSEC-2025-0141). Its maintainers consider 1.3.3
   complete. If it ever needs a fix, or if we move to wincode and need wincode to
-  understand serde types, take the crate through nqaf rather than patching it
-  in place.
+  understand serde types, fork the crate through nqaf, as the "Patching forked
+  dependencies" section of `standards.md` describes, rather than patching it in
+  place.
 - A digest cannot be read with `head`. A decoded dump of it is needed for
   debugging.
