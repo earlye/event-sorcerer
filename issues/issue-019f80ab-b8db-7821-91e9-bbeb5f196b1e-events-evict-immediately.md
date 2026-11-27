@@ -168,3 +168,24 @@ needs to happen iteratively in application code instead.
   `startOfChain` would make the request a member of the chain it
   purges, or lose its edge to the cascade. Validation rejects a request
   that has `es-links`; the target travels only in the body.
+- Q: What if `startOfChain` is not stored? — A: Accept it anyway. Every
+  request gets the same lifecycle (request, chunks, completion); a
+  request whose root is missing ends in `completed { deleted: 0 }`.
+  Document the orphan limit: when a root expires by TTL, the cascade
+  removes its edges, so descendants with longer TTLs can no longer be
+  reached from it, and a purge must start from a root that is still
+  stored. Rejected: rejecting the request, which would give a typo
+  faster feedback but makes the lifecycle inconsistent.
+- Q: How are progress and completion recorded? — A: As stored events in
+  `es.evict`, written inside the chunk's own `apply()` (Atomic), each
+  with a `logical` link to the request and an id and position derived
+  from the chunk entry. Each chunk that deletes something stores
+  `events.evict_progress { request, deleted: n }`. The chunk that finds
+  the chain empty removes the ongoing-purges row and stores
+  `events.evict_completed { request, deleted: <total> }`, summing the
+  progress events linked to the request. Counts only, not ids: a list
+  of ids in one event has no upper bound. Rejected: a `deleted` column
+  on the ongoing-purges row (the log holds the running total instead),
+  and having the leader loop publish progress as separate entries (a
+  leader crash between a chunk and its progress entry would lose the
+  count).
