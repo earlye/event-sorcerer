@@ -16,9 +16,11 @@
 //! prepare again on its next step. That is why this file checks `prepare` as well as `execute`,
 //! and a statement prepared before `query_only` was turned on.
 //!
-//! Green as of turso `ff6103c3`. If a claim other than
-//! `claim_query_only_refuses_a_write_prepared_before_it` goes red, the `Read` guard no longer
-//! refuses writes, and the fallback is a read-only `Connection` on the same `Database`.
+//! Green as of turso `ff6103c3`. If `claim_query_only_refuses_writes_when_compiled` goes red, the
+//! `Read` guard no longer refuses writes. If `claim_query_only_allows_reads` goes red, reads
+//! through a `Read` fail. If `claim_turning_query_only_off_restores_writes` goes red, a `Tx` taken
+//! after a `Read` cannot write. In each case the fallback is a read-only `Connection` on the same
+//! `Database`.
 
 use std::sync::Arc;
 use turso_conformance::{open_mvcc, Scratch};

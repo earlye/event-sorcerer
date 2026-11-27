@@ -758,7 +758,7 @@ impl Drop for Savepoint<'_> {
 ///
 /// The connection is query-only while a `Read` holds it. A statement that writes — `INSERT`,
 /// `UPDATE`, `DELETE`, DDL, or a pragma that writes the db, such as `user_version` — fails when
-/// turso compiles it, with "Cannot execute write statement in query_only mode", so nothing runs
+/// turso compiles it, with "Cannot execute write statement in query_only mode", so no write runs
 /// in autocommit. Writes belong in a [`Tx`]. A pragma that only changes a connection setting,
 /// such as `foreign_keys`, is not a write and still runs.
 ///
