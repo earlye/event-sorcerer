@@ -44,9 +44,13 @@ pub fn open(
     instance_id: NodeId,
 ) -> anyhow::Result<(LogStore, StateMachineStore, Freshness)> {
     let init_sql = format!("{}{}", log::INIT_SQL, state_machine::init_sql());
-    let (db, freshness) = turso_db::open(storage, &core_tables(), &init_sql, |conn, freshness| {
-        check_instance_id(conn, freshness, storage, instance_id)
-    })?;
+    let (db, freshness) = turso_db::open(
+        storage,
+        &core_tables(),
+        &init_sql,
+        log::LAYOUT_PROBES,
+        |conn, freshness| check_instance_id(conn, freshness, storage, instance_id),
+    )?;
     Ok((
         LogStore::new(db.handle("log")),
         StateMachineStore::new(db.handle("state machine")),

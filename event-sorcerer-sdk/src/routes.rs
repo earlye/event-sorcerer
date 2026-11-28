@@ -9,16 +9,22 @@
 //! the prefix — this crate never assumes what that prefix is, or that it's the same across
 //! peers (see `issue-019f628c-...-sdk-mountable-raft-router.md`'s Grill Log).
 //!
+//! `append` and `snapshot` take the framed body that [`crate::network::frame`] describes;
+//! `vote` takes JSON. A body that cannot be decoded is answered with 400, which the
+//! sender's `send_rpc` reports to openraft as a network error.
+//!
 //! Every request must name the member id that it is addressed to, in the [`ES_TARGET_MEMBER`]
 //! header. openraft 0.9's Vote, AppendEntries and InstallSnapshot messages do not name their
 //! recipient (`openraft@0.9.24:src/raft/message/vote.rs:13-16`,
 //! `openraft@0.9.24:src/raft/message/append_entries.rs:14-27`). Without this check, a node whose
 //! storage was wiped, and that came back at the same URL with a new id, would answer the requests
 //! that peers still address to its old id, and would grant a vote with none of the old member's
-//! state. The router answers 421 Misdirected Request before openraft sees such a request.
+//! state. The router answers 421 Misdirected Request before openraft sees such a request, and
+//! before it decodes a framed body.
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::Request;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -28,19 +34,26 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::Json;
 use axum::Router;
-use openraft::raft::AppendEntriesRequest;
 use openraft::raft::AppendEntriesResponse;
-use openraft::raft::InstallSnapshotRequest;
 use openraft::raft::InstallSnapshotResponse;
 use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
 
+use crate::network::frame;
+use crate::network::frame::FrameError;
 use crate::types::NodeId;
 use crate::EventSorcererNode;
 
 /// The request header that names the member id a RAFT request is addressed to. `network.rs` sets
 /// it on every request, from the target id that openraft passes to `new_client`.
 pub const ES_TARGET_MEMBER: &str = "es-target-member";
+
+fn bad_frame(rpc: &'static str) -> impl FnOnce(FrameError) -> (StatusCode, String) {
+    move |e| {
+        tracing::warn!(rpc, error = %e, "rejected a malformed peer request");
+        (StatusCode::BAD_REQUEST, format!("{rpc}: {e}"))
+    }
+}
 
 pub fn raft_router(node: Arc<EventSorcererNode>) -> Router {
     Router::new()
@@ -84,9 +97,13 @@ async fn require_target_member(
 
 async fn append(
     State(node): State<Arc<EventSorcererNode>>,
-    Json(req): Json<AppendEntriesRequest<crate::TypeConfig>>,
-) -> Json<Result<AppendEntriesResponse<uuid::Uuid>, openraft::error::RaftError<uuid::Uuid>>> {
-    Json(node.raft.append_entries(req).await)
+    body: Bytes,
+) -> Result<
+    Json<Result<AppendEntriesResponse<uuid::Uuid>, openraft::error::RaftError<uuid::Uuid>>>,
+    (StatusCode, String),
+> {
+    let req = frame::decode_append(body).map_err(bad_frame("append"))?;
+    Ok(Json(node.raft.append_entries(req).await))
 }
 
 async fn vote(
@@ -98,14 +115,18 @@ async fn vote(
 
 async fn snapshot(
     State(node): State<Arc<EventSorcererNode>>,
-    Json(req): Json<InstallSnapshotRequest<crate::TypeConfig>>,
-) -> Json<
-    Result<
-        InstallSnapshotResponse<uuid::Uuid>,
-        openraft::error::RaftError<uuid::Uuid, openraft::error::InstallSnapshotError>,
+    body: Bytes,
+) -> Result<
+    Json<
+        Result<
+            InstallSnapshotResponse<uuid::Uuid>,
+            openraft::error::RaftError<uuid::Uuid, openraft::error::InstallSnapshotError>,
+        >,
     >,
+    (StatusCode, String),
 > {
-    Json(node.raft.install_snapshot(req).await)
+    let req = frame::decode_snapshot(body).map_err(bad_frame("snapshot"))?;
+    Ok(Json(node.raft.install_snapshot(req).await))
 }
 
 #[cfg(test)]
@@ -114,6 +135,7 @@ mod tests {
     use openraft::network::RPCOption;
     use openraft::network::RaftNetwork;
     use openraft::network::RaftNetworkFactory;
+    use openraft::raft::AppendEntriesRequest;
     use openraft::Vote;
 
     use super::*;
@@ -229,5 +251,35 @@ mod tests {
             .await
             .expect("a vote addressed to this member is handled");
         assert!(resp.vote_granted);
+    }
+
+    /// The framed `append` carries the target in the same header as the JSON `vote`, and the
+    /// router refuses it before it decodes the body or hands it to openraft.
+    #[tokio::test]
+    async fn a_framed_append_addressed_to_another_member_is_refused_and_not_persisted() {
+        let (node, base_url) = serve_node().await;
+        let peer = Node::new(base_url).expect("valid RAFT URL");
+        let mut factory = NetworkFactory::new();
+        let option = || RPCOption::new(std::time::Duration::from_secs(5));
+        let append = || AppendEntriesRequest::<crate::TypeConfig> {
+            vote: Vote::new_committed(5, NodeId::now_v7()),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+
+        let mut wrong = factory.new_client(NodeId::now_v7(), &peer).await;
+        match wrong.append_entries(append(), option()).await {
+            Err(RPCError::Unreachable(_)) => {}
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
+        assert_eq!(vote_term(&node), 0, "the refused append was persisted");
+
+        let mut right = factory.new_client(node.id, &peer).await;
+        right
+            .append_entries(append(), option())
+            .await
+            .expect("an append addressed to this member is handled");
+        assert_eq!(vote_term(&node), 5);
     }
 }

@@ -7,9 +7,15 @@
 //! constructing a new `Client` per RPC (which the reference example does, defeating HTTP
 //! keep-alive). Repeated heartbeats to the same peer reuse the same pooled connection.
 //!
-//! Every request names the member id that openraft addressed it to, in the
+//! `append` and `snapshot` send a framed binary body ([`frame`]); `vote` carries no payload
+//! and stays JSON. Every successful response is JSON: responses are small and carry no payload.
+//! An error status carries a plain-text reason.
+//!
+//! Every request, framed or JSON, names the member id that openraft addressed it to, in the
 //! [`ES_TARGET_MEMBER`] header, and a peer that is not that member answers 421. See
 //! `crate::routes` for why.
+
+pub mod frame;
 
 use openraft::error::NetworkError;
 use openraft::error::RPCError;
@@ -25,7 +31,6 @@ use openraft::raft::InstallSnapshotResponse;
 use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 
 use crate::routes::ES_TARGET_MEMBER;
 use crate::types::Node;
@@ -77,13 +82,12 @@ pub struct NetworkConnection {
 impl NetworkConnection {
     /// Boxes its error, which is large; the [`RaftNetwork`] methods unbox it, since openraft fixes
     /// their error type.
-    async fn send_rpc<Req, Resp, Err>(
+    async fn send_rpc<Resp, Err>(
         &self,
         uri: &str,
-        req: Req,
+        body: RequestBody,
     ) -> Result<Resp, Box<RPCError<NodeId, Node, RaftError<NodeId, Err>>>>
     where
-        Req: Serialize,
         Err: std::error::Error + DeserializeOwned,
         Resp: DeserializeOwned,
     {
@@ -92,26 +96,31 @@ impl NetworkConnection {
         // necessarily the same prefix as any other peer.
         let url = format!("{}/{}", self.base_url.as_str().trim_end_matches('/'), uri);
 
-        let resp = self
+        let request = self
             .client
             .post(&url)
-            .header(ES_TARGET_MEMBER, self.target.to_string())
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| {
-                // A connection that never established or timed out waiting for one both mean
-                // "this peer is currently unreachable" to openraft's replication backoff policy
-                // (`RPCError::Network` does not back off at all, per openraft's replication
-                // module — only `Unreachable` does), so both are classified the same way here.
-                if e.is_connect() || e.is_timeout() {
-                    tracing::debug!(peer = %self.base_url, rpc = uri, error = %e, "peer unreachable");
-                    RPCError::Unreachable(Unreachable::new(&e))
-                } else {
-                    tracing::warn!(peer = %self.base_url, rpc = uri, error = %e, "RPC send failed");
-                    RPCError::Network(NetworkError::new(&e))
-                }
-            })?;
+            .header(ES_TARGET_MEMBER, self.target.to_string());
+        let request = match body {
+            RequestBody::Json(json) => request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json),
+            RequestBody::Framed(framed) => request
+                .header(reqwest::header::CONTENT_TYPE, frame::BODY_CONTENT_TYPE)
+                .body(framed),
+        };
+        let resp = request.send().await.map_err(|e| {
+            // A connection that never established or timed out waiting for one both mean
+            // "this peer is currently unreachable" to openraft's replication backoff policy
+            // (`RPCError::Network` does not back off at all, per openraft's replication
+            // module — only `Unreachable` does), so both are classified the same way here.
+            if e.is_connect() || e.is_timeout() {
+                tracing::debug!(peer = %self.base_url, rpc = uri, error = %e, "peer unreachable");
+                RPCError::Unreachable(Unreachable::new(&e))
+            } else {
+                tracing::warn!(peer = %self.base_url, rpc = uri, error = %e, "RPC send failed");
+                RPCError::Network(NetworkError::new(&e))
+            }
+        })?;
 
         let status = resp.status();
         if status == reqwest::StatusCode::MISDIRECTED_REQUEST {
@@ -158,13 +167,34 @@ impl NetworkConnection {
     }
 }
 
+/// An already-encoded request body. Encoding happens before `send_rpc` so that one generic
+/// function serves both encodings.
+enum RequestBody {
+    Json(Vec<u8>),
+    Framed(Vec<u8>),
+}
+
+/// Encoding our own request types cannot fail in practice. If it ever did, the peer was never
+/// contacted, and the call is reported as `RPCError::Network`, which openraft retries at once,
+/// without backoff (see `send_rpc`).
+fn encode_failed<E: std::error::Error + 'static, Err: std::error::Error>(
+    uri: &str,
+    e: E,
+) -> RPCError<NodeId, Node, RaftError<NodeId, Err>> {
+    tracing::error!(rpc = uri, error = %e, "failed to encode peer request");
+    RPCError::Network(NetworkError::new(&e))
+}
+
 impl RaftNetwork<TypeConfig> for NetworkConnection {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId>>> {
-        self.send_rpc("append", rpc).await.map_err(|e| *e)
+        let body = frame::encode_append(rpc).map_err(|e| encode_failed("append", e))?;
+        self.send_rpc("append", RequestBody::Framed(body))
+            .await
+            .map_err(|e| *e)
     }
 
     async fn install_snapshot(
@@ -175,7 +205,10 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         InstallSnapshotResponse<NodeId>,
         RPCError<NodeId, Node, RaftError<NodeId, openraft::error::InstallSnapshotError>>,
     > {
-        self.send_rpc("snapshot", rpc).await.map_err(|e| *e)
+        let body = frame::encode_snapshot(rpc).map_err(|e| encode_failed("snapshot", e))?;
+        self.send_rpc("snapshot", RequestBody::Framed(body))
+            .await
+            .map_err(|e| *e)
     }
 
     async fn vote(
@@ -183,6 +216,9 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
         rpc: VoteRequest<NodeId>,
         _option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId>>> {
-        self.send_rpc("vote", rpc).await.map_err(|e| *e)
+        let body = serde_json::to_vec(&rpc).map_err(|e| encode_failed("vote", e))?;
+        self.send_rpc("vote", RequestBody::Json(body))
+            .await
+            .map_err(|e| *e)
     }
 }

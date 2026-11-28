@@ -997,7 +997,7 @@ Deferred, tracked separately:
   boundary. If a bundle could span batches, the approach collapses into
   one-transaction-per-fragment with manual compensation. The nearest
   thing that stresses this —
-  `issue-01a093bf-...-large-entry-replication-instability.md` — does
+  `resolved-01a093bf-...-large-entry-replication-instability.md` — does
   not: a very large entry is still one indivisible entry, stressing
   replication and memory rather than apply granularity.
 - Q: If turso lacks `ROLLBACK TO`, is the fallback "demux, collect pure

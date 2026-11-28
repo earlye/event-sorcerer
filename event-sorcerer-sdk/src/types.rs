@@ -71,9 +71,15 @@ impl Default for Node {
 /// The message is self-contained: outer headers (`es-atomic`, the leader's `es-ingested-at`
 /// stamp) live *inside* these bytes, not alongside them, so nothing is lost on the way to a
 /// follower.
+///
+/// `Bytes` rather than `Vec<u8>` so that the entry a follower hands to openraft can share the
+/// peer request's body instead of copying out of it (`crate::network::frame`). Writing it to the
+/// raft log still copies it once. Neither the peer RPC nor the raft log
+/// passes this through serde; the derive exists because openraft requires its app data to be
+/// serde-capable.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppRequest {
-    pub message: Vec<u8>,
+    pub message: bytes::Bytes,
 }
 
 /// What became of each event in one bundle.

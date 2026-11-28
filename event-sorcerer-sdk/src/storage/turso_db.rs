@@ -94,6 +94,11 @@ const CORE_PREFIX: &str = "es_";
 /// checked against the freshness rule before the init commits, so a drift between the two fails
 /// the first open, not the first restart.
 ///
+/// `layout_probes` are statements that must prepare on an existing db, such as a `SELECT` of every
+/// column the code reads. The freshness rule checks only table names, so a probe is what catches
+/// a db whose tables have an older layout. This build does not migrate one; the error tells the
+/// operator to delete the db instead.
+///
 /// `on_open` runs inside the same transaction, after any init, so a row it writes on
 /// [`Freshness::Created`] commits with the schema or not at all. An error from it rolls the
 /// transaction back and is returned.
@@ -101,6 +106,7 @@ pub fn open(
     storage: &Storage,
     tables: &[&str],
     init_sql: &str,
+    layout_probes: &[&str],
     on_open: impl FnOnce(&Conn, Freshness) -> anyhow::Result<()>,
 ) -> anyhow::Result<(GroupDb, Freshness)> {
     let context = || format!("opening group db {:?}", storage.name);
@@ -117,6 +123,19 @@ pub fn open(
         let _ = tx.rollback();
         return Err(refusal(storage, &found, tables));
     };
+    if freshness == Freshness::Opened {
+        for probe in layout_probes {
+            let probed = tx.prepare(Sql::new(*probe)?).map(drop);
+            if let Err(e) = probed {
+                let _ = tx.rollback();
+                anyhow::bail!(
+                    "{:?} holds the core tables in an older layout ({e}); this build does not \
+                     migrate it, so delete the db (and its -wal) to start this member fresh",
+                    storage.name
+                );
+            }
+        }
+    }
     if freshness == Freshness::Created {
         tx.execute(Sql::new(init_sql)?).with_context(context)?;
         let created = user_tables(&tx).with_context(context)?;
@@ -856,6 +875,7 @@ mod tests {
             &scratch_storage(),
             &["t"],
             "CREATE TABLE t (k INTEGER PRIMARY KEY)",
+            &[],
             |_, _| Ok(()),
         )
         .expect("open");
@@ -948,11 +968,13 @@ mod tests {
         ] {
             let storage = scratch_storage();
             assert!(
-                open(&storage, tables, init_sql, |_, _| Ok(())).is_err(),
+                open(&storage, tables, init_sql, &[], |_, _| Ok(())).is_err(),
                 "the init does not match the core list"
             );
-            let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", |_, _| Ok(()))
-                .expect("the refused init was rolled back");
+            let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[], |_, _| {
+                Ok(())
+            })
+            .expect("the refused init was rolled back");
             assert_eq!(freshness, Freshness::Created);
         }
     }
@@ -966,6 +988,7 @@ mod tests {
             &storage,
             &["es_a"],
             "CREATE TABLE es_a (x)",
+            &[],
             |_, freshness| {
                 assert_eq!(freshness, Freshness::Created);
                 anyhow::bail!("on_open refused")
@@ -975,8 +998,10 @@ mod tests {
         .expect("the on_open error is returned");
         assert!(err.to_string().contains("on_open refused"), "{err}");
 
-        let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", |_, _| Ok(()))
-            .expect("the init was rolled back");
+        let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[], |_, _| {
+            Ok(())
+        })
+        .expect("the init was rolled back");
         assert_eq!(freshness, Freshness::Created);
     }
 
@@ -1036,7 +1061,7 @@ mod tests {
         let storage = platform_storage(dir.path());
         prepopulate(
             &storage,
-            "CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, entry_json BLOB NOT NULL)",
+            "CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, meta_json BLOB NOT NULL, payload BLOB)",
         );
 
         open_group(&storage).expect_err("a partial schema must not open");
@@ -1153,6 +1178,7 @@ mod tests {
             &scratch_storage(),
             &["t"],
             "CREATE TABLE t (k INTEGER PRIMARY KEY)",
+            &[],
             |_, _| Ok(()),
         )
         .expect("open");
@@ -1322,6 +1348,7 @@ mod tests {
             "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
              CREATE TABLE child (parent_id INTEGER \
                  REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);",
+            &[],
             |_, _| Ok(()),
         )
         .expect("open");

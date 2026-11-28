@@ -19,7 +19,7 @@ Nobody has measured the cost yet.
 Fixing it changes the stored log format, so the fix needs a migration
 or compatibility plan for existing logs.
 
-Related: `issues/issue-01a093bf-263c-7b0a-9325-2aa60748ced1-large-entry-replication-instability.md`
+Related: `issues/resolved/resolved-01a093bf-263c-7b0a-9325-2aa60748ced1-large-entry-replication-instability.md`
 (peer RPC is JSON; large entries destabilize replication). The two
 issues overlap on the replication wire format.
 

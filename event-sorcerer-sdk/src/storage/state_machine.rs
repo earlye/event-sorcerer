@@ -406,7 +406,9 @@ mod tests {
     fn entry(index: u64, message: Vec<u8>) -> Entry<TypeConfig> {
         Entry {
             log_id: LogId::new(CommittedLeaderId::new(1, NodeId::nil()), index),
-            payload: EntryPayload::Normal(AppRequest { message }),
+            payload: EntryPayload::Normal(AppRequest {
+                message: message.into(),
+            }),
         }
     }
 

@@ -826,6 +826,7 @@ mod tests {
             &crate::storage::turso_db::scratch_storage(),
             TABLES,
             INIT_SQL,
+            &[],
             |_, _| Ok(()),
         )
         .expect("open");

@@ -606,6 +606,7 @@ mod tests {
             &scratch_storage(),
             event_store::TABLES,
             event_store::INIT_SQL,
+            &[],
             |_, _| Ok(()),
         )
         .expect("open");
