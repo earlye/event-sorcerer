@@ -76,9 +76,11 @@ What the error paths do today, recorded by the tests and not changed:
 
 - Every refusal from openraft is a 500, including client errors: an id
   that is not a learner, an empty set, and a request sent to a
-  follower. Apart from axum's own rejections of a malformed body, only
-  a bad `base_url` on `add-learner` gets a 400. `init` already maps
-  its client error to 400. Tracked in
+  follower. Only a `base_url` on `add-learner` that is not http(s), or
+  that carries a query or fragment, gets a 400 from the handler.
+  axum's `Json` extractor refuses a body that it cannot parse (400) or
+  deserialize (422) before any handler runs. `init` already maps its
+  client error to 400. Tracked in
   `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 - `add-learner` answers 200 at once for a URL where nothing listens,
   and for a URL whose node has a different id. It records the learner

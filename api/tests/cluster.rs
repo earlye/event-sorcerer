@@ -58,7 +58,8 @@ impl TestNode {
     /// heartbeats/AppendEntries to peers over its *outbound* client — the previous version of
     /// this test only aborted the HTTP *server* task, which left the "dead" leader still able
     /// to dial out and keep acting like a leader, so no election ever triggered) and aborts its
-    /// HTTP server task (so peers can't reach it either).
+    /// HTTP server task and signals a graceful shutdown (so peers can't reach it either; see
+    /// below for why both are needed).
     ///
     /// Aborting the server task alone stops new connections but not the ones already open:
     /// `axum::serve` runs each connection in its own task. Peers pool their connections, so they
@@ -1816,7 +1817,8 @@ async fn post_admin(
 
 /// The member sets that `addr` reports through `/cluster/metrics`, read the way an operator has
 /// to read them before posting to `/cluster/change-membership`: one set while the membership is
-/// uniform, two while a change is in its joint phase.
+/// uniform, two while a change is in its joint phase. The path into the JSON is openraft 0.9's
+/// serde layout of `RaftMetrics`, which operators depend on too.
 async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> {
     let metrics: serde_json::Value = reqwest::get(format!("http://{addr}/cluster/metrics"))
         .await
@@ -1910,8 +1912,8 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     // Step 1: drop the dead id. The route takes the whole new set, so read the current one first.
     let current = uniform_config_over_http(&leader.addr).await;
     assert!(current.contains(&old_id), "{current:?}");
-    let without_old: std::collections::BTreeSet<Uuid> =
-        current.into_iter().filter(|id| *id != old_id).collect();
+    let mut without_old = current;
+    without_old.remove(&old_id);
     let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &without_old).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     wait_for_voters(leader, &without_old).await;
@@ -1939,18 +1941,14 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-    let membership = leader.node.metrics().membership_config;
+    let learner_ids = learners(leader);
     assert!(
-        membership
-            .membership()
-            .learner_ids()
-            .any(|id| id == fresh.id),
-        "add-learner must record the new id as a learner: {membership:?}"
+        learner_ids.contains(&fresh.id),
+        "add-learner must record the new id as a learner: {learner_ids:?}"
     );
 
-    let current = uniform_config_over_http(&leader.addr).await;
-    let with_fresh: std::collections::BTreeSet<Uuid> =
-        current.into_iter().chain([fresh.id]).collect();
+    let mut with_fresh = uniform_config_over_http(&leader.addr).await;
+    with_fresh.insert(fresh.id);
     let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &with_fresh).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     wait_for_voters(leader, &with_fresh).await;
@@ -2022,8 +2020,8 @@ async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set(
     let before = voters(leader);
 
     let stranger = Uuid::now_v7();
-    let with_stranger: std::collections::BTreeSet<Uuid> =
-        before.iter().copied().chain([stranger]).collect();
+    let mut with_stranger = before.clone();
+    with_stranger.insert(stranger);
     let (status, body) =
         post_admin(&leader.addr, "/cluster/change-membership", &with_stranger).await;
     assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -2096,7 +2094,12 @@ async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
 /// `issue-01a220e2-b397-7f38-a94e-5d92d289aeb0-add-learner-accepts-unchecked-learner.md`.
 /// Invert its assertions when that issue is fixed.
 ///
-/// A malformed `base_url` is the one case that the handler itself refuses, with a 400.
+/// A `base_url` that is not http(s), or that carries a query or fragment, is the one case that
+/// the handler itself refuses, with a 400. A `base_url` that does not parse never reaches the
+/// handler: axum's `Json` extractor refuses it with a 422.
+///
+/// That `other` then refuses RAFT requests for `mismatched` with 421 is covered by
+/// `a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id`.
 #[tokio::test]
 async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2108,7 +2111,7 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     let (status, body) = post_admin(
         &leader.addr,
         "/cluster/add-learner",
-        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "ftp://127.0.0.1:19177/raft" }),
+        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "ftp://127.0.0.1:19179/raft" }),
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
@@ -2148,18 +2151,10 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
 
     assert_eq!(learners(leader), [nobody, mismatched].into_iter().collect());
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        other.node.metrics().last_log_index,
-        None,
-        "the other node took entries"
-    );
-    assert_eq!(voters(&other), std::collections::BTreeSet::new());
-
-    // Promoting the unreachable learner also succeeds: the joint and the new configuration each
-    // reach a majority without it. The group now has a voter that will never answer.
-    let with_nobody: std::collections::BTreeSet<Uuid> =
-        voters(leader).into_iter().chain([nobody]).collect();
+    // Promoting the unreachable learner also succeeds: the joint configuration and the new one
+    // each reach a majority without it. The group now has a voter that will never answer.
+    let mut with_nobody = voters(leader);
+    with_nobody.insert(nobody);
     let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &with_nobody).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     wait_for_voters(leader, &with_nobody).await;

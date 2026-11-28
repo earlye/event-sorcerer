@@ -19,8 +19,8 @@ client cannot tell "fix your request" or "ask the leader" apart from
 "the server broke" without parsing the text.
 
 `/cluster/init` already maps its client error to 400, and
-`add-learner` returns 400 for a malformed `base_url`, so the pattern
-exists.
+`add-learner` returns 400 for a `base_url` that is not http(s) or
+that carries a query or fragment, so the pattern exists.
 
 The tests `change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set`
 and `membership_routes_at_a_follower_fail_and_name_the_leader` in

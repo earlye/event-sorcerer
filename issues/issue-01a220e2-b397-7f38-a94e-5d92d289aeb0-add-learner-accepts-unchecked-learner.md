@@ -16,7 +16,7 @@ learner can never catch up:
 
 The route records the learner either way, and
 `/cluster/change-membership` will then promote it. In a three-voter
-group, the joint and the new configuration each reach a majority
+group, the joint configuration and the new one each reach a majority
 without the new member, so the promotion succeeds and leaves the group
 with a voter that never answers. That lowers the group's fault
 tolerance without any error.
