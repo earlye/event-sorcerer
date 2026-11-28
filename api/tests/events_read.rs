@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
-use event_sorcerer_sdk::EventSorcererNode;
+use event_sorcerer_sdk::types::Node;
+use event_sorcerer_sdk::{EventSorcererNode, NodeConfig};
 use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -38,9 +39,13 @@ async fn serve_with(
     .expect("url");
     let storage = api::platform_storage(storage_root).expect("storage");
     let node = Arc::new(
-        EventSorcererNode::new(Uuid::now_v7(), base_url, storage)
-            .await
-            .expect("open node"),
+        EventSorcererNode::new(NodeConfig {
+            instance_id: Uuid::now_v7(),
+            base_url: Node::new(base_url).expect("valid RAFT URL"),
+            storage,
+        })
+        .await
+        .expect("open node"),
     );
     let app = app_for(node.clone());
     let server = tokio::spawn(async move {

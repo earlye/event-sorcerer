@@ -6,6 +6,10 @@
 //! `reqwest::Client` is built once and shared/cloned across every peer connection, instead of
 //! constructing a new `Client` per RPC (which the reference example does, defeating HTTP
 //! keep-alive). Repeated heartbeats to the same peer reuse the same pooled connection.
+//!
+//! Every request names the member id that openraft addressed it to, in the
+//! [`ES_TARGET_MEMBER`] header, and a peer that is not that member answers 421. See
+//! `crate::routes` for why.
 
 use openraft::error::NetworkError;
 use openraft::error::RPCError;
@@ -23,6 +27,7 @@ use openraft::raft::VoteResponse;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+use crate::routes::ES_TARGET_MEMBER;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
@@ -90,6 +95,7 @@ impl NetworkConnection {
         let resp = self
             .client
             .post(&url)
+            .header(ES_TARGET_MEMBER, self.target.to_string())
             .json(&req)
             .send()
             .await
@@ -108,6 +114,22 @@ impl NetworkConnection {
             })?;
 
         let status = resp.status();
+        if status == reqwest::StatusCode::MISDIRECTED_REQUEST {
+            // The node at this URL is not `target`: most likely its storage was wiped and it came
+            // back with a new id. It stays that way until an operator changes the membership, so
+            // this is `Unreachable`, which openraft backs off on, and never a response it counts.
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
+            tracing::warn!(peer = %self.base_url, target = %self.target, rpc = uri, %body, "peer is not the member this request is addressed to");
+            return Err(Box::new(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other(format!(
+                    "peer {} is not member {} ({uri}): {body}",
+                    self.base_url, self.target
+                )),
+            ))));
+        }
         if !status.is_success() {
             let body = resp
                 .text()

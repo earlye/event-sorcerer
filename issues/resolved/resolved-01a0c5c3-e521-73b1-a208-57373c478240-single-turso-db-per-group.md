@@ -33,7 +33,7 @@ So the code cites the doc while inverting it, and the comment is stale
 on its own terms.
 
 Surfaced 2026-09-21 while grilling
-`issues/issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`,
+`issues/resolved/resolved-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`,
 where the two-file layout forces the freshness rule for instance
 identity to be a conjunction across two independently-wipeable stores.
 
@@ -539,7 +539,7 @@ are both gitignored (`.gitignore:3-4@9bb6cdb`). There is no installed base.
 
 ## Blocking
 
-- `issues/issue-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
+- `issues/resolved/resolved-01a0c184-a00c-7062-93db-8def39fee6aa-retire-instance-flag.md`
   — that issue must define when a group's storage is "fresh" to decide
   whether to mint a new identity. With two independently-wipeable
   stores the rule was a conjunction across both, rejected in its

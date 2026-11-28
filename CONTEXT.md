@@ -14,6 +14,7 @@ one, or many groups. An instance has no single identity of its own: it holds one
 _Avoid_: deployment, node (when what's meant is the whole installation, not
 a group member); instance id (there is no such thing — identity is per-group)
 
+<a name="member-identity"></a>
 **Member identity**:
 The UUID by which one instance is known inside one group — openraft's NodeId
 for that group. It is *supplied to* the SDK by the hosting application, never
