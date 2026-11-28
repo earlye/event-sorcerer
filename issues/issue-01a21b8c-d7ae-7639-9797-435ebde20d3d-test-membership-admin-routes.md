@@ -51,3 +51,46 @@ whether the route wants a delta form.
   `metrics` handlers.
 - `api/tests/cluster.rs` — `spawn_node`, `spawn_node_as` (respawns on
   existing storage), `kill`.
+
+## Outcome
+
+Tests added in `api/tests/cluster.rs`:
+
+- `a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes`
+  runs the whole ADR 0007 recovery over HTTP and checks that the new
+  member serves every event and counts toward the quorum.
+- `change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set`
+- `membership_routes_at_a_follower_fail_and_name_the_leader`
+- `add_learner_accepts_a_learner_that_cannot_be_reached`
+- `change_membership_can_remove_the_leader_itself`
+
+**Delta form: yes, tracked separately** in
+`issue-01a220de-1fb1-736e-ac4d-84d1932bb61a-change-membership-delta-form.md`.
+The absolute set works for a script; the test reads it in a few lines.
+It is unsafe by hand: a set that leaves out a live voter by mistake
+removes it, and a change between the read and the post is silently
+undone. openraft already accepts `RemoveVoters` and `AddVoterIds`, so
+a delta form is cheap.
+
+What the error paths do today, recorded by the tests and not changed:
+
+- Every refusal is a 500, including client errors: an id that is not a
+  learner, an empty set, and a request sent to a follower. Only a bad
+  `base_url` on `add-learner` gets a 400. `init` already maps its
+  client error to 400.
+- `add-learner` answers 200 at once for a URL where nothing listens,
+  and for a URL whose node has a different id. It records the learner
+  either way, and `change-membership` will then promote it to a voter
+  that never answers. The handler asks openraft to block until the
+  learner is up to date, but openraft counts a learner as up to date
+  within `replication_lag_threshold` entries (5000 by default), so on
+  a short log the call returns before anything has been replicated.
+- `change-membership` accepts a set without the leader. The leader
+  steps down to a learner outside the group, and the rest elect a new
+  leader.
+
+Test harness fix: `TestNode::kill` aborted the server task, but
+`axum::serve` runs each accepted connection in its own task, so peers'
+pooled connections kept reaching the killed node's router. A node
+restarted on the same port never received replication. `kill` now also
+starts a graceful shutdown, which closes those connections.

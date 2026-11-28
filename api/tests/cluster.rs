@@ -48,6 +48,9 @@ struct TestNode {
     base_url: url::Url,
     node: Arc<EventSorcererNode>,
     server: tokio::task::JoinHandle<()>,
+    /// Starts the server's graceful shutdown, which closes the connections it has already
+    /// accepted. See `kill`.
+    stop: Arc<tokio::sync::Notify>,
 }
 
 impl TestNode {
@@ -56,10 +59,32 @@ impl TestNode {
     /// this test only aborted the HTTP *server* task, which left the "dead" leader still able
     /// to dial out and keep acting like a leader, so no election ever triggered) and aborts its
     /// HTTP server task (so peers can't reach it either).
+    ///
+    /// Aborting the server task alone stops new connections but not the ones already open:
+    /// `axum::serve` runs each connection in its own task. Peers pool their connections, so they
+    /// would keep reaching this node's old router, even after a new node starts on the same port.
+    /// A killed process closes its sockets, so `kill` also signals a graceful shutdown, which
+    /// closes those connections.
     async fn kill(&self) {
         let _ = self.node.shutdown().await;
+        self.stop.notify_one();
         self.server.abort();
     }
+}
+
+/// Serves `app` on `listener` until the returned `Notify` is signalled.
+fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+) -> (tokio::task::JoinHandle<()>, Arc<tokio::sync::Notify>) {
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let signal = stop.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { signal.notified().await })
+            .await;
+    });
+    (server, stop)
 }
 
 fn storage(root: &Path) -> Storage {
@@ -93,9 +118,7 @@ async fn spawn_node_as(
     );
     let app = api::routes::router(node.clone(), raft_prefix, None);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let (server, stop) = serve(listener, app);
     // Give the listener a moment to actually start accepting before any peer dials it.
     tokio::time::sleep(Duration::from_millis(50)).await;
     Ok(TestNode {
@@ -104,6 +127,7 @@ async fn spawn_node_as(
         base_url,
         node,
         server,
+        stop,
     })
 }
 
@@ -1045,9 +1069,7 @@ async fn spawn_single_member(
     );
     let app = api::routes::router(node.clone(), api::routes::DEFAULT_RAFT_PREFIX, None);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let (server, stop) = serve(listener, app);
     tokio::time::sleep(Duration::from_millis(50)).await;
     node.bootstrap(std::collections::BTreeMap::from([node.self_as_member()]))
         .await
@@ -1068,6 +1090,7 @@ async fn spawn_single_member(
         base_url,
         node,
         server,
+        stop,
     }
 }
 
@@ -1741,4 +1764,400 @@ async fn purges_run_in_request_order_and_a_pass_is_bounded() {
             evict::EvictTallyBody::new(&lower_id, 2),
         ]
     );
+}
+
+/// Bootstraps `nodes` as one group and returns its leader once every node names the same one.
+async fn bootstrap_group<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
+    nodes[0]
+        .node
+        .bootstrap(nodes.iter().map(|n| n.node.self_as_member()).collect())
+        .await
+        .expect("bootstrap");
+    agreed_leader(nodes).await
+}
+
+/// Waits until every node in `nodes` names the same leader, and that leader is one of them.
+async fn agreed_leader<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let leader = nodes[0].node.metrics().current_leader;
+            if let Some(found) = leader.and_then(|id| nodes.iter().find(|n| n.id == id)) {
+                if nodes
+                    .iter()
+                    .all(|n| n.node.metrics().current_leader == leader)
+                {
+                    break *found;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the nodes never agreed on a leader among themselves")
+}
+
+/// POSTs a JSON body to one of `addr`'s admin routes and returns the status and response text.
+async fn post_admin(
+    addr: &str,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> (reqwest::StatusCode, String) {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}{path}"))
+        .json(body)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {path}: {e}"));
+    let status = resp.status();
+    (status, resp.text().await.expect("response text"))
+}
+
+/// The member sets that `addr` reports through `/cluster/metrics`, read the way an operator has
+/// to read them before posting to `/cluster/change-membership`: one set while the membership is
+/// uniform, two while a change is in its joint phase.
+async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> {
+    let metrics: serde_json::Value = reqwest::get(format!("http://{addr}/cluster/metrics"))
+        .await
+        .expect("http metrics")
+        .json()
+        .await
+        .expect("decode metrics");
+    serde_json::from_value(metrics["membership_config"]["membership"]["configs"].clone())
+        .expect("membership configs in /cluster/metrics")
+}
+
+/// Waits until `node` reports exactly `expected` as its one, uniform voter set.
+async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<Uuid>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if configs_over_http(&node.addr).await == vec![expected.clone()] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} never reported voters {expected:?}", node.id));
+}
+
+/// The recovery that ADR 0007 prescribes for a member whose storage was wiped
+/// (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`), driven the
+/// way an operator drives it: only through the admin HTTP routes, reading the member set from
+/// `/cluster/metrics` and posting back an absolute set each time.
+///
+/// 1. `change-membership` with the current set minus the dead id.
+/// 2. Restart the node on its wiped storage, at the same URL. It mints a new id.
+/// 3. `add-learner` with the new id, then `change-membership` with the set plus the new id.
+///
+/// The recovered member must hold the events written before the wipe and while it was out, must
+/// serve them over `/client/read`, and must count toward the quorum.
+#[tokio::test]
+async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ports = [19161, 19162, 19163];
+    let roots = ports.map(|port| dir.path().join(port.to_string()));
+    let mut nodes = Vec::new();
+    for (port, root) in ports.iter().zip(&roots) {
+        nodes.push(spawn_node(*port, root, "/raft").await);
+    }
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+
+    // Wipe a follower, so that the leader stays put and the admin requests have a stable target.
+    let victim_idx = nodes
+        .iter()
+        .position(|n| n.id != leader_id)
+        .expect("a follower");
+    let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
+    leader
+        .node
+        .submit_bundle(one_event(b"before the wipe"))
+        .await
+        .expect("submit before the wipe");
+
+    let victim = nodes.remove(victim_idx);
+    let old_id = victim.id;
+    victim.kill().await;
+    let _ = victim.server.await;
+    drop(victim.node);
+    std::fs::remove_dir_all(&roots[victim_idx]).expect("wipe the follower's storage");
+
+    let survivors: Vec<&TestNode> = nodes.iter().collect();
+    let leader = agreed_leader(&survivors).await;
+
+    // Step 1: drop the dead id. The route takes the whole new set, so read the current one first.
+    let [current]: [_; 1] = configs_over_http(&leader.addr)
+        .await
+        .try_into()
+        .expect("a uniform membership");
+    assert!(current.contains(&old_id), "{current:?}");
+    let without_old: std::collections::BTreeSet<Uuid> =
+        current.into_iter().filter(|id| *id != old_id).collect();
+    let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &without_old).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    wait_for_voters(leader, &without_old).await;
+
+    leader
+        .node
+        .submit_bundle(one_event(b"while it was out"))
+        .await
+        .expect("submit while the member is out");
+
+    // Step 2: the node restarts on its wiped storage at the same URL, and mints a new id.
+    let fresh = spawn_node(ports[victim_idx], &roots[victim_idx], "/raft").await;
+    assert_ne!(fresh.id, old_id, "a wiped member gets a new id");
+
+    // Step 3: add the new id as a learner, then promote it with another absolute set.
+    let (status, body) = post_admin(
+        &leader.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": fresh.id, "base_url": fresh.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let membership = leader.node.metrics().membership_config;
+    assert!(
+        membership
+            .membership()
+            .learner_ids()
+            .any(|id| id == fresh.id),
+        "add-learner must record the new id as a learner: {membership:?}"
+    );
+
+    let [current]: [_; 1] = configs_over_http(&leader.addr)
+        .await
+        .try_into()
+        .expect("a uniform membership");
+    let with_fresh: std::collections::BTreeSet<Uuid> =
+        current.into_iter().chain([fresh.id]).collect();
+    let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &with_fresh).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    wait_for_voters(leader, &with_fresh).await;
+    wait_for_voters(&fresh, &with_fresh).await;
+    assert_eq!(fresh.node.metrics().current_leader, Some(leader.id));
+
+    leader
+        .node
+        .submit_bundle(one_event(b"after the promotion"))
+        .await
+        .expect("submit after the promotion");
+
+    // The recovered member serves every event over HTTP, including the ones written before it
+    // existed.
+    let expected: Vec<&[u8]> = vec![
+        b"before the wipe",
+        b"while it was out",
+        b"after the promotion",
+    ];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let served: Vec<StoredEvent> =
+                reqwest::get(format!("http://{}/client/read", fresh.addr))
+                    .await
+                    .expect("http read")
+                    .json()
+                    .await
+                    .expect("decode read response");
+            if served.iter().map(|e| e.body.as_slice()).collect::<Vec<_>>() == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the recovered member never served every event");
+
+    // It is a voter in fact, not only on paper: with the other follower gone, the leader can
+    // reach a quorum of three only through it.
+    let other_follower = nodes
+        .iter()
+        .find(|n| n.id != leader.id)
+        .expect("the other follower");
+    other_follower.kill().await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        leader
+            .node
+            .submit_bundle(one_event(b"quorum through the new member")),
+    )
+    .await
+    .expect("a write that needs the recovered member's vote did not commit in time")
+    .expect("submit with the recovered member as the second voter");
+}
+
+/// `change-membership` refuses a member set that openraft cannot apply, and changes nothing. Both
+/// refusals are client errors, but `respond` reports every failure as a 500.
+#[tokio::test]
+async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19171, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19172, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19173, &dir.path().join("c"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let before = voters(leader);
+
+    let stranger = Uuid::now_v7();
+    let with_stranger: std::collections::BTreeSet<Uuid> =
+        before.iter().copied().chain([stranger]).collect();
+    let (status, body) =
+        post_admin(&leader.addr, "/cluster/change-membership", &with_stranger).await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body.contains(&stranger.to_string()) && body.contains("add it as learner"),
+        "{body}"
+    );
+
+    let (status, body) = post_admin(
+        &leader.addr,
+        "/cluster/change-membership",
+        &std::collections::BTreeSet::<Uuid>::new(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("can not be empty"), "{body}");
+
+    assert_eq!(configs_over_http(&leader.addr).await, vec![before]);
+}
+
+/// Only the leader can change the membership. A follower refuses both routes with a 500 whose
+/// text names the leader, so an operator has to find the leader first.
+#[tokio::test]
+async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19191, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19192, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19193, &dir.path().join("c"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let follower = [&a, &b, &c]
+        .into_iter()
+        .find(|n| n.id != leader.id)
+        .expect("a follower");
+    let before = voters(leader);
+
+    let (status, body) = post_admin(&follower.addr, "/cluster/change-membership", &before).await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body.contains("forward") && body.contains(&leader.id.to_string()),
+        "{body}"
+    );
+
+    let (status, body) = post_admin(
+        &follower.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "http://127.0.0.1:19194/raft" }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body.contains("forward") && body.contains(&leader.id.to_string()),
+        "{body}"
+    );
+
+    assert_eq!(voters(leader), before);
+}
+
+/// `add-learner` does not check that a learner can be reached, or that the node at its URL is
+/// the id it was given. It answers 200 at once in both cases and records the learner, and the
+/// learner can then be promoted to a voter.
+///
+/// The handler asks openraft to block until the learner is up to date, but openraft counts a
+/// learner as up to date once it is within `replication_lag_threshold` entries of the leader
+/// (5000 by default). A young group's whole log is shorter than that, so the call returns as soon
+/// as the leader starts replicating to the learner, whether or not anything arrives.
+///
+/// This records the behaviour as it is today; it is not a statement that it is right.
+#[tokio::test]
+async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19174, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19175, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19176, &dir.path().join("c"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+
+    // Nothing listens at this URL.
+    let nobody = Uuid::now_v7();
+    let (status, body) = post_admin(
+        &leader.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": nobody, "base_url": "http://127.0.0.1:19177/raft" }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    // A live node listens at this URL, but under a different id, so it refuses every RAFT
+    // request for `mismatched` with 421.
+    let other = spawn_node(19178, &dir.path().join("other"), "/raft").await;
+    let mismatched = Uuid::now_v7();
+    let (status, body) = post_admin(
+        &leader.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": mismatched, "base_url": other.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    let membership = leader.node.metrics().membership_config;
+    let learners: std::collections::BTreeSet<Uuid> =
+        membership.membership().learner_ids().collect();
+    assert_eq!(learners, [nobody, mismatched].into_iter().collect());
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let metrics = other.node.metrics();
+    assert_eq!(metrics.last_log_index, None, "the other node took entries");
+    assert_eq!(voters(&other), std::collections::BTreeSet::new());
+
+    // Promoting the unreachable learner also succeeds: the joint and the new configuration each
+    // reach a majority without it. The group now has a voter that will never answer.
+    let with_nobody: std::collections::BTreeSet<Uuid> =
+        voters(leader).into_iter().chain([nobody]).collect();
+    let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &with_nobody).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    wait_for_voters(leader, &with_nobody).await;
+}
+
+/// A member set without the current leader is accepted. The leader commits the change, steps
+/// down, and is left outside the group as a learner with no leader. The remaining members elect
+/// a leader between themselves and keep committing.
+#[tokio::test]
+async fn change_membership_can_remove_the_leader_itself() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19181, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19182, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19183, &dir.path().join("c"), "/raft").await;
+    let old_leader = bootstrap_group(&[&a, &b, &c]).await;
+    let rest: Vec<&TestNode> = [&a, &b, &c]
+        .into_iter()
+        .filter(|n| n.id != old_leader.id)
+        .collect();
+    let without_leader: std::collections::BTreeSet<Uuid> = rest.iter().map(|n| n.id).collect();
+
+    let (status, body) = post_admin(
+        &old_leader.addr,
+        "/cluster/change-membership",
+        &without_leader,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    let new_leader = agreed_leader(&rest).await;
+    for n in &rest {
+        wait_for_voters(n, &without_leader).await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let metrics = old_leader.node.metrics();
+            if metrics.state == openraft::ServerState::Learner && metrics.current_leader.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the removed leader never stepped down");
+
+    new_leader
+        .node
+        .submit_bundle(one_event(b"after the leader left"))
+        .await
+        .expect("the remaining two members commit");
 }
