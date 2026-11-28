@@ -1,4 +1,4 @@
-# Give `/cluster/change-membership` a remove/add-delta form
+# Let `/cluster/change-membership` take ids to add or remove
 
 ## Context
 
@@ -26,7 +26,7 @@ changes the membership twice, and each time the operator must:
 The test does this in a few lines of `serde_json`, so it is workable
 for a script. It is error-prone by hand, for two reasons:
 
-- **A typo removes a member.** The route accepts any set whose ids are
+- **Leaving an id out removes that member.** The route accepts any set whose ids are
   current voters or learners. A set that leaves out a live voter by
   mistake removes that voter, and a set that leaves out the leader is
   also accepted (`change_membership_can_remove_the_leader_itself`).

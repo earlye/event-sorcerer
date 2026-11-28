@@ -63,7 +63,8 @@ impl TestNode {
     /// `axum::serve` runs each connection in its own task, and peers pool their connections, so
     /// aborting the server task alone would leave them reaching this node's old router, even
     /// after a new node starts on the same port. A killed process closes its sockets, so `kill`
-    /// first signals a graceful shutdown, which closes those connections. axum waits for that
+    /// first signals a graceful shutdown, which closes idle connections at once and the rest as
+    /// soon as their current request finishes. axum waits for that
     /// signal in a task of its own, so aborting the server task straight afterwards does not
     /// cancel it. The abort makes the server task end at once instead of waiting for the
     /// connections to drain.
@@ -2119,6 +2120,10 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
             "http://127.0.0.1:19179/raft?x=1",
             reqwest::StatusCode::BAD_REQUEST,
         ),
+        (
+            "http://127.0.0.1:19179/raft#x",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
         ("not a url", reqwest::StatusCode::UNPROCESSABLE_ENTITY),
     ] {
         let (status, body) = post_admin(
@@ -2131,8 +2136,8 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     }
     assert_eq!(learners(leader), std::collections::BTreeSet::new());
 
-    // Nothing listens at this URL. A short timeout records that the route does not wait for the
-    // learner.
+    // Nothing listens at this URL. The timeout fails the test if the route starts waiting for
+    // the learner.
     let at_once = Duration::from_secs(5);
     let nobody = Uuid::now_v7();
     let (status, body) = tokio::time::timeout(

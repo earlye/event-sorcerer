@@ -102,4 +102,5 @@ Test harness fix: `TestNode::kill` aborted the server task, but
 `axum::serve` runs each accepted connection in its own task, so peers'
 pooled connections kept reaching the killed node's router. A node
 restarted on the same port never received replication. `kill` now also
-starts a graceful shutdown, which closes those connections.
+starts a graceful shutdown, which closes idle connections at once and
+the rest as soon as their current request finishes.
