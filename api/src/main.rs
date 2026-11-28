@@ -7,6 +7,7 @@ use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 use event_sorcerer_sdk::ttl::TtlManager;
 use event_sorcerer_sdk::EventSorcererNode;
+use event_sorcerer_sdk::NodeConfig;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -25,27 +26,24 @@ async fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     args.validate()?;
 
-    // This instance's own advertised RAFT peer-RPC URL — the bind address plus wherever
-    // `routes::router` below actually mounts `event_sorcerer_sdk::raft_router` (see
-    // `routes::DEFAULT_RAFT_PREFIX`), since that's what peers will dial directly.
-    let self_base_url = url::Url::parse(&format!(
-        "http://{}{}",
-        args.http_addr,
-        routes::DEFAULT_RAFT_PREFIX
-    ))?;
-
     // `{storage_root}/group.db` for the one group this binary runs. Becomes
     // `{base}/{group-id}/group.db` when multi-group lands; see
     // `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
     let storage = api::platform_storage(&args.storage_root)?;
+    let instance_id = api::member_id(&storage)?;
+    tracing::info!(%instance_id, "starting with member id");
     let node = Arc::new(
-        EventSorcererNode::new(args.instance, self_base_url.clone(), storage)
-            .await?
-            .with_limits(SubmissionLimits {
-                max_encoded_bytes: args.max_bundle_bytes,
-                max_parts: args.max_bundle_parts,
-            })
-            .with_governing_ttl(args.governing_ttl_millis),
+        EventSorcererNode::new(NodeConfig {
+            instance_id,
+            base_url: args.self_node()?,
+            storage,
+        })
+        .await?
+        .with_limits(SubmissionLimits {
+            max_encoded_bytes: args.max_bundle_bytes,
+            max_parts: args.max_bundle_parts,
+        })
+        .with_governing_ttl(args.governing_ttl_millis),
     );
 
     // Routine TTL eviction is log-anchored, so something has to propose the entries that carry
@@ -60,18 +58,17 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("ttl eviction disabled; events will outlive their retention");
     }
 
-    if args.bootstrap_leader {
-        api::spawn_bootstrap(
-            node.clone(),
-            args.instance,
-            self_base_url,
-            args.rafts.clone(),
-        );
-    }
+    let bootstrap_task = args
+        .bootstrap_leader
+        .then(|| api::spawn_bootstrap(node.clone(), args.rafts.clone()));
 
     let app = routes::router(node, routes::DEFAULT_RAFT_PREFIX, args.max_bundle_bytes);
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
-    axum::serve(listener, app).await?;
-    Ok(())
+    let serve = async {
+        axum::serve(listener, app)
+            .await
+            .map_err(anyhow::Error::from)
+    };
+    api::serve_while_bootstrapping(serve, bootstrap_task).await
 }
