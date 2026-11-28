@@ -57,15 +57,16 @@ impl TestNode {
     /// Simulates a process kill: shuts down this node's own Raft core (so it stops sending
     /// heartbeats/AppendEntries to peers over its *outbound* client — the previous version of
     /// this test only aborted the HTTP *server* task, which left the "dead" leader still able
-    /// to dial out and keep acting like a leader, so no election ever triggered) and aborts its
-    /// HTTP server task and signals a graceful shutdown (so peers can't reach it either; see
-    /// below for why both are needed).
+    /// to dial out and keep acting like a leader, so no election ever triggered) and stops its
+    /// HTTP server, so that peers can't reach it either.
     ///
-    /// Aborting the server task alone stops new connections but not the ones already open:
-    /// `axum::serve` runs each connection in its own task. Peers pool their connections, so they
-    /// would keep reaching this node's old router, even after a new node starts on the same port.
-    /// A killed process closes its sockets, so `kill` also signals a graceful shutdown, which
-    /// closes those connections.
+    /// `axum::serve` runs each connection in its own task, and peers pool their connections, so
+    /// aborting the server task alone would leave them reaching this node's old router, even
+    /// after a new node starts on the same port. A killed process closes its sockets, so `kill`
+    /// first signals a graceful shutdown, which closes those connections. axum waits for that
+    /// signal in a task of its own, so aborting the server task straight afterwards does not
+    /// cancel it. The abort makes the server task end at once instead of waiting for the
+    /// connections to drain.
     async fn kill(&self) {
         let _ = self.node.shutdown().await;
         self.stop.notify_one();
@@ -1817,8 +1818,8 @@ async fn post_admin(
 
 /// The member sets that `addr` reports through `/cluster/metrics`, read the way an operator has
 /// to read them before posting to `/cluster/change-membership`: one set while the membership is
-/// uniform, two while a change is in its joint phase. The path into the JSON is openraft 0.9's
-/// serde layout of `RaftMetrics`, which operators depend on too.
+/// uniform, two while a change is in its joint phase. The JSON path follows openraft 0.9's serde
+/// layout of `RaftMetrics`.
 async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> {
     let metrics: serde_json::Value = reqwest::get(format!("http://{addr}/cluster/metrics"))
         .await
@@ -1864,9 +1865,9 @@ async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<
 }
 
 /// The recovery that ADR 0007 prescribes for a member whose storage was wiped
-/// (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`), driven the
-/// way an operator drives it: only through the admin HTTP routes, reading the member set from
-/// `/cluster/metrics` and posting back an absolute set each time.
+/// (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`), with every
+/// membership change made the way an operator makes it: through the admin HTTP routes, reading
+/// the member set from `/cluster/metrics` and posting back an absolute set each time.
 ///
 /// 1. `change-membership` with the current set minus the dead id.
 /// 2. Restart the node on its wiped storage, at the same URL. It mints a new id.
@@ -1929,9 +1930,13 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
         .await
         .expect("submit while the member is out");
 
-    // Step 2: the node restarts on its wiped storage at the same URL, and mints a new id.
-    let fresh = spawn_node(ports[victim_idx], &roots[victim_idx], "/raft").await;
-    assert_ne!(fresh.id, old_id, "a wiped member gets a new id");
+    // Step 2: the node restarts on its wiped storage at the same URL. The reference server's
+    // identity policy mints a new id, because the storage records none.
+    let fresh_id = api::member_id(&storage(&roots[victim_idx])).expect("mint");
+    assert_ne!(fresh_id, old_id, "a wiped member gets a new id");
+    let fresh = spawn_node_as(fresh_id, ports[victim_idx], &roots[victim_idx], "/raft")
+        .await
+        .expect("restart the wiped member");
 
     // Step 3: add the new id as a learner, then promote it with another absolute set.
     let (status, body) = post_admin(
@@ -2097,9 +2102,6 @@ async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
 /// A `base_url` that is not http(s), or that carries a query or fragment, is the one case that
 /// the handler itself refuses, with a 400. A `base_url` that does not parse never reaches the
 /// handler: axum's `Json` extractor refuses it with a 422.
-///
-/// That `other` then refuses RAFT requests for `mismatched` with 421 is covered by
-/// `a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id`.
 #[tokio::test]
 async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2108,13 +2110,25 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     let c = spawn_node(19176, &dir.path().join("c"), "/raft").await;
     let leader = bootstrap_group(&[&a, &b, &c]).await;
 
-    let (status, body) = post_admin(
-        &leader.addr,
-        "/cluster/add-learner",
-        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "ftp://127.0.0.1:19179/raft" }),
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    for (base_url, expected) in [
+        (
+            "ftp://127.0.0.1:19179/raft",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        (
+            "http://127.0.0.1:19179/raft?x=1",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        ("not a url", reqwest::StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, body) = post_admin(
+            &leader.addr,
+            "/cluster/add-learner",
+            &serde_json::json!({ "id": Uuid::now_v7(), "base_url": base_url }),
+        )
+        .await;
+        assert_eq!(status, expected, "{base_url}: {body}");
+    }
     assert_eq!(learners(leader), std::collections::BTreeSet::new());
 
     // Nothing listens at this URL. A short timeout records that the route does not wait for the
@@ -2134,7 +2148,8 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
 
     // A live node listens at this URL, but under a different id, so it refuses every RAFT
-    // request for `mismatched` with 421.
+    // request for `mismatched` with 421 (covered by
+    // `a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id`).
     let other = spawn_node(19178, &dir.path().join("other"), "/raft").await;
     let mismatched = Uuid::now_v7();
     let (status, body) = tokio::time::timeout(

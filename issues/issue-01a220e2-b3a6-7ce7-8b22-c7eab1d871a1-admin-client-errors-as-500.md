@@ -18,7 +18,8 @@ A monitor or load balancer reads these as server failures, and a
 client cannot tell "fix your request" or "ask the leader" apart from
 "the server broke" without parsing the text.
 
-`/cluster/init` already maps its client error to 400, and
+`/cluster/init` already maps its client errors (an invalid `base_url`,
+and a member set that leaves out this node) to 400, and
 `add-learner` returns 400 for a `base_url` that is not http(s) or
 that carries a query or fragment, so the pattern exists.
 
@@ -29,8 +30,11 @@ and `membership_routes_at_a_follower_fail_and_name_the_leader` in
 ## Scope
 
 - Map openraft's client-caused errors on the membership routes to 4xx:
-  for example 400 or 422 for an invalid member set, and 421 or 307
-  with the leader's address for a request sent to a follower.
+  for example 400 or 422 for an invalid member set, and 307 or 503
+  with the leader's address for a request sent to a follower. Avoid
+  421: the RAFT router already answers 421 when a request names a
+  different member (`event-sorcerer-sdk/src/routes.rs`), and the RAFT
+  client maps 421 to `Unreachable`.
 - Decide whether `respond` should do this mapping for every route, or
   whether each handler maps its own errors as `init` does.
 - Update the two tests above.

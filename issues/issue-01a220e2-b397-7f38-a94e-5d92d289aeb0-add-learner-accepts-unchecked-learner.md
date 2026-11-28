@@ -27,7 +27,7 @@ learner as up to date once it is within `replication_lag_threshold`
 entries of the leader (5000 by default, and this project does not
 override it). A young group's whole log is shorter than that, so the
 call returns as soon as the leader's replication metrics list the
-learner, before anything has been replicated.
+learner, whether or not anything has been replicated.
 
 ## Scope
 

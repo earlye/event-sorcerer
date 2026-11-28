@@ -79,8 +79,9 @@ What the error paths do today, recorded by the tests and not changed:
   follower. Only a `base_url` on `add-learner` that is not http(s), or
   that carries a query or fragment, gets a 400 from the handler.
   axum's `Json` extractor refuses a body that it cannot parse (400) or
-  deserialize (422) before any handler runs. `init` already maps its
-  client error to 400. Tracked in
+  deserialize (422) before the handler body runs. `init` already maps
+  its client errors (an invalid `base_url`, and a member set that
+  leaves out this node) to 400. Tracked in
   `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 - `add-learner` answers 200 at once for a URL where nothing listens,
   and for a URL whose node has a different id. It records the learner
@@ -88,7 +89,8 @@ What the error paths do today, recorded by the tests and not changed:
   that never answers. The handler asks openraft to block until the
   learner is up to date, but openraft counts a learner as up to date
   within `replication_lag_threshold` entries (5000 by default), so on
-  a short log the call returns before anything has been replicated.
+  a short log the call returns whether or not anything has been
+  replicated.
   Tracked in
   `issue-01a220e2-b397-7f38-a94e-5d92d289aeb0-add-learner-accepts-unchecked-learner.md`.
 - `change-membership` accepts a set without the leader. The leader
