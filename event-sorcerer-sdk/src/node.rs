@@ -29,6 +29,7 @@ use crate::bundle::Bundle;
 use crate::network::NetworkFactory;
 use crate::storage;
 use crate::storage::event_store::EventRange;
+use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Probe;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
@@ -262,6 +263,16 @@ impl EventSorcererNode {
     /// remove? Advisory — it decides only whether to propose a chunk.
     pub async fn probe(&self, table: &str, cutoff: i64) -> anyhow::Result<Probe> {
         self.state_machine.probe(table, cutoff).await
+    }
+
+    /// Every ongoing chain purge this member has recorded, in request order.
+    pub async fn ongoing_purges(&self) -> anyhow::Result<Vec<OngoingPurge>> {
+        self.state_machine.read_purges().await
+    }
+
+    /// The purge loop's read: the oldest ongoing purge, if any. Advisory, like [`Self::probe`].
+    pub async fn first_purge(&self) -> anyhow::Result<Option<OngoingPurge>> {
+        self.state_machine.first_purge().await
     }
 
     /// Initializes a pristine cluster with the given member set (which may be just this node,

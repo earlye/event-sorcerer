@@ -17,6 +17,8 @@ use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::evict;
+use event_sorcerer_sdk::evict::PurgeManager;
 use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::storage::StoredEvent;
@@ -1388,7 +1390,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let id = Uuid::now_v7();
-    let addr = "127.0.0.1:19708".to_string();
+    let addr = "127.0.0.1:19710".to_string();
     let base_url = url::Url::parse(&format!(
         "http://{addr}{}",
         api::routes::DEFAULT_RAFT_PREFIX
@@ -1463,16 +1465,21 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
 }
 
 /// A peer body that cannot be decoded, such as the JSON that the peer RPC used to send, is
-/// answered with a 400 that names the RPC, and never reaches openraft.
+/// answered with a 400 that names the RPC, and never reaches openraft. The request names this
+/// member, so that the target check passes and the body is what is refused.
 #[tokio::test]
 async fn a_peer_request_that_cannot_be_decoded_gets_a_400() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let member = spawn_single_member(19709, &dir.path().join("a"), None).await;
+    let member = spawn_single_member(19711, &dir.path().join("a"), None).await;
     let last_log_before = member.node.metrics().last_log_index;
 
     for rpc in ["append", "snapshot"] {
         let resp = reqwest::Client::new()
             .post(format!("{}/{rpc}", member.base_url))
+            .header(
+                event_sorcerer_sdk::routes::ES_TARGET_MEMBER,
+                member.node.id.to_string(),
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(r#"{"vote":{},"entries":[]}"#)
             .send()
@@ -1484,4 +1491,254 @@ async fn a_peer_request_that_cannot_be_decoded_gets_a_400() {
     }
     assert_eq!(member.node.metrics().last_log_index, last_log_before);
     member.kill().await;
+}
+
+/// A part with an `es-links` header naming one target.
+fn linked_event(id: Uuid, body: &[u8], key: &str, target: Uuid) -> Part<'static> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_ID, id.to_string());
+    headers.push(bundle::ES_TOPIC, "cluster-test");
+    headers.push(bundle::ES_LINKS, format!(r#"{{"{key}":"{target}"}}"#));
+    Part::new(headers, body.to_vec())
+}
+
+/// A chain purge, end to end across three members.
+///
+/// The request records its purge on every member in the request's own `apply()`. The leader's
+/// purge loop then proposes chunks until one leaves the chain empty, and every member, the
+/// followers included, ends with the same store: the chain gone, the distractor kept, the
+/// request, progress and completion events identical, and no ongoing purge left.
+#[tokio::test]
+async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = vec![
+        spawn_node(19811, &dir.path().join("a"), "/raft").await,
+        spawn_node(19812, &dir.path().join("b"), "/raft").await,
+        spawn_node(19813, &dir.path().join("c"), "/raft").await,
+    ];
+    let members = nodes
+        .iter()
+        .map(|n| n.node.self_as_member())
+        .collect::<std::collections::BTreeMap<_, _>>();
+    nodes[0].node.bootstrap(members).await.expect("bootstrap");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if nodes[0].node.metrics().current_leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no leader elected within timeout");
+    let leader_id = nodes[0].node.metrics().current_leader.expect("leader");
+    let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
+
+    // R <- A <- B under `physical`, and X linking to A under `logical` only. R's self-link is
+    // under a key the purge does not follow.
+    let (r, a, b, x) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    leader
+        .node
+        .submit_bundle(Bundle::single(linked_event(r, b"R", "unrelated", r)))
+        .await
+        .expect("submit root");
+    leader
+        .node
+        .submit_bundle(Bundle::single(linked_event(a, b"A", "physical", r)))
+        .await
+        .expect("submit A");
+    leader
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                linked_event(b, b"B", "physical", a),
+                linked_event(x, b"X", "logical", a),
+            ],
+        ))
+        .await
+        .expect("submit B and X");
+
+    let request = Uuid::now_v7().to_string();
+    let response = leader
+        .node
+        .submit_bundle(evict::request_bundle(
+            request.clone(),
+            &evict::EvictRequestBody::new(r.to_string(), "physical"),
+        ))
+        .await
+        .expect("submit the request");
+    assert_eq!(response.parts[0].outcome, Outcome::Applied);
+
+    // Every member records the purge from the request's own entry, before any chunk exists.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut recorded = 0;
+            for n in &nodes {
+                recorded += n.node.ongoing_purges().await.expect("purges").len();
+            }
+            if recorded == nodes.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the purge was not recorded on every member");
+
+    let proposed = PurgeManager::new(leader.node.clone())
+        .with_max_events(2)
+        .run_once()
+        .await
+        .expect("purge pass");
+    assert_eq!(
+        proposed, 2,
+        "B and A in one chunk, then R and completion in the next"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let applied = read_all(&nodes).await;
+            let mut quiet = true;
+            for n in &nodes {
+                quiet &= n.node.ongoing_purges().await.expect("purges").is_empty();
+            }
+            if quiet && applied.iter().all(|events| events == &applied[0]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the purge did not converge across all 3 nodes");
+
+    let converged = read_all(&nodes).await;
+    let summary: Vec<(String, Vec<u8>)> = converged[0]
+        .iter()
+        .map(|e| (e.event_kind.clone(), e.body.clone()))
+        .collect();
+    let tally = |deleted: u64| evict::EvictTallyBody::new(&request, deleted).encode();
+    assert_eq!(
+        summary,
+        vec![
+            ("test.happened".to_string(), b"X".to_vec()),
+            (
+                evict::EVENTS_EVICT_IMMEDIATELY.to_string(),
+                evict::EvictRequestBody::new(r.to_string(), "physical").encode()
+            ),
+            (evict::EVENTS_EVICT_PROGRESS.to_string(), tally(2)),
+            (evict::EVENTS_EVICT_PROGRESS.to_string(), tally(1)),
+            (evict::EVENTS_EVICT_COMPLETED.to_string(), tally(3)),
+        ]
+    );
+
+    // Nothing left to do: an idle pass proposes nothing.
+    let idle = PurgeManager::new(leader.node.clone())
+        .run_once()
+        .await
+        .expect("idle purge pass");
+    assert_eq!(idle, 0);
+}
+
+/// Purges run one at a time in request order, and a pass stops at its per-pass bound.
+///
+/// The request ids are chosen so that id order is the reverse of log order: a loop that picked
+/// purges by request id, rather than by the request's position, would start on the wrong chain.
+#[tokio::test]
+async fn purges_run_in_request_order_and_a_pass_is_bounded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19708, &dir.path().join("a"), None).await;
+
+    // Two chains under `physical`: R1 <- A1 and R2 <- A2.
+    let (r1, a1, r2, a2) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    for (event, body, target) in [
+        (r1, b"R1", None),
+        (a1, b"A1", Some(r1)),
+        (r2, b"R2", None),
+        (a2, b"A2", Some(r2)),
+    ] {
+        let part = match target {
+            Some(target) => linked_event(event, body, "physical", target),
+            None => linked_event(event, body, "unrelated", event),
+        };
+        node.node
+            .submit_bundle(Bundle::single(part))
+            .await
+            .expect("submit chain member");
+    }
+
+    let (lower_id, higher_id) = (Uuid::now_v7().to_string(), Uuid::now_v7().to_string());
+    for (request, root) in [(&higher_id, r1), (&lower_id, r2)] {
+        node.node
+            .submit_bundle(evict::request_bundle(
+                request.clone(),
+                &evict::EvictRequestBody::new(root.to_string(), "physical"),
+            ))
+            .await
+            .expect("submit the request");
+    }
+    let bodies = || async {
+        node.node
+            .read_events()
+            .await
+            .expect("read")
+            .into_iter()
+            .filter(|e| e.event_kind == "test.happened")
+            .map(|e| String::from_utf8(e.body).expect("utf8"))
+            .collect::<Vec<_>>()
+    };
+    let one_at_a_time = || {
+        PurgeManager::new(node.node.clone())
+            .with_max_events(1)
+            .with_max_chunks_per_pass(1)
+    };
+
+    assert_eq!(one_at_a_time().run_once().await.expect("first pass"), 1);
+    assert_eq!(
+        bodies().await,
+        vec!["R1", "R2", "A2"],
+        "the older request's chain goes first, newest member first"
+    );
+
+    assert_eq!(one_at_a_time().run_once().await.expect("second pass"), 1);
+    assert_eq!(bodies().await, vec!["R2", "A2"]);
+    let remaining = node.node.ongoing_purges().await.expect("purges");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].request_id, lower_id);
+
+    let proposed = PurgeManager::new(node.node.clone())
+        .with_max_events(1)
+        .run_once()
+        .await
+        .expect("third pass");
+    assert_eq!(proposed, 2, "an unbounded pass finishes the second purge");
+    assert!(bodies().await.is_empty());
+
+    let completions: Vec<evict::EvictTallyBody> = node
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .filter(|e| e.event_kind == evict::EVENTS_EVICT_COMPLETED)
+        .map(|e| evict::EvictTallyBody::decode(&e.body).expect("a tally body"))
+        .collect();
+    assert_eq!(
+        completions,
+        vec![
+            evict::EvictTallyBody::new(&higher_id, 2),
+            evict::EvictTallyBody::new(&lower_id, 2),
+        ]
+    );
 }

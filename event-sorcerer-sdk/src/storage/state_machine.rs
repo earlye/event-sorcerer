@@ -1,5 +1,5 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_events` and `es_link_edges` tables of the group db (`turso_db`).
+//! `es_events`, `es_link_edges` and `es_evict_purges` tables of the group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
@@ -23,6 +23,7 @@ use serde::Serialize;
 use crate::storage::demux;
 use crate::storage::event_store;
 use crate::storage::event_store::EventRange;
+use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
 use crate::storage::turso_db::Conn;
@@ -42,6 +43,7 @@ pub const TABLES: &[&str] = &[
     "es_raft_state_machine_meta",
     event_store::EVENTS_TABLE,
     event_store::LINK_EDGES_TABLE,
+    event_store::PURGES_TABLE,
 ];
 
 const SM_META_SQL: &str = "\
@@ -62,12 +64,22 @@ const META_CURRENT_SNAPSHOT: &str = "current_snapshot";
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 struct StoredSnapshot {
     meta: Option<SnapshotMeta<NodeId, Node>>,
-    /// JSON-encoded `Vec<StoredEvent>` — the whole event store at snapshot time.
-    ///
-    /// The event store, not the entries it was demuxed from. A checkpoint carrying raw bundles
-    /// would make an installing member re-run `apply()` over all of them, which is precisely
-    /// the work a checkpoint exists to avoid.
+    /// A JSON-encoded [`Checkpoint`].
     data: Vec<u8>,
+}
+
+/// What a checkpoint carries: the whole replicated state at snapshot time.
+///
+/// The event store, not the entries it was demuxed from. A checkpoint carrying raw bundles
+/// would make an installing member re-run `apply()` over all of them, which is precisely
+/// the work a checkpoint exists to avoid. `es_link_edges` is not carried, since `replace_all`
+/// rebuilds it from the events. The ongoing purges are carried, because nothing else records
+/// them: a member that installed a checkpoint taken mid-purge and lost the row would hold a
+/// different `es_evict_purges` from the others, and would never finish that purge as leader.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+struct Checkpoint {
+    events: Vec<StoredEvent>,
+    purges: Vec<OngoingPurge>,
 }
 
 /// Same ownership shape as `LogStore` (a `Handle`, `Clone`, traits implemented directly on the
@@ -114,6 +126,18 @@ impl StateMachineStore {
     pub async fn probe(&self, table: &str, cutoff: i64) -> anyhow::Result<Probe> {
         let conn = self.db.read().await?;
         event_store::probe(&conn, table, cutoff).map_err(anyhow::Error::from)
+    }
+
+    /// Every ongoing chain purge, in request order.
+    pub async fn read_purges(&self) -> anyhow::Result<Vec<OngoingPurge>> {
+        let conn = self.db.read().await?;
+        event_store::read_purges(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// The oldest ongoing chain purge: the purge loop's read, advisory like [`Self::probe`].
+    pub async fn first_purge(&self) -> anyhow::Result<Option<OngoingPurge>> {
+        let conn = self.db.read().await?;
+        event_store::first_purge(&conn).map_err(anyhow::Error::from)
     }
 }
 
@@ -189,8 +213,11 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
                 .map_err(unbox)?
                 .unwrap_or_default();
 
-        let events = event_store::read_all(&tx).map_err(to_io)?;
-        let data = serde_json::to_vec(&events).map_err(to_io)?;
+        let checkpoint = Checkpoint {
+            events: event_store::read_all(&tx).map_err(to_io)?,
+            purges: event_store::read_purges(&tx).map_err(to_io)?,
+        };
+        let data = serde_json::to_vec(&checkpoint).map_err(to_io)?;
 
         let snapshot_id = match &last_applied_log {
             Some(id) => format!("{}-{}", id.leader_id, id.index),
@@ -262,10 +289,11 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         snapshot: Box<<TypeConfig as RaftTypeConfig>::SnapshotData>,
     ) -> Result<(), StorageError<NodeId>> {
         let data = snapshot.into_inner();
-        let events: Vec<StoredEvent> = serde_json::from_slice(&data).map_err(to_io)?;
+        let checkpoint: Checkpoint = serde_json::from_slice(&data).map_err(to_io)?;
 
         let tx = self.db.begin().await.map_err(to_io)?;
-        event_store::replace_all(&tx, events).map_err(to_io)?;
+        event_store::replace_all(&tx, checkpoint.events).map_err(to_io)?;
+        event_store::replace_purges(&tx, &checkpoint.purges).map_err(to_io)?;
         if let Some(log_id) = &meta.last_log_id {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
@@ -423,9 +451,10 @@ mod tests {
         // The checkpoint is the store, not the bundles. A member installing raw bundles would
         // have to re-run `apply()` over all of them at install time — the work a checkpoint
         // exists to avoid — so this is the property, not an implementation detail.
-        let carried: Vec<StoredEvent> =
+        let carried: Checkpoint =
             serde_json::from_slice(&bytes).expect("a checkpoint deserializes as the event store");
-        assert_eq!(carried, expected);
+        assert_eq!(carried.events, expected);
+        assert_eq!(carried.purges, vec![]);
 
         let mut target = open(&scratch_storage());
         target
@@ -547,6 +576,57 @@ mod tests {
             .expect("install snapshot");
 
         assert_eq!(edges(&target).await, expected);
+    }
+
+    fn evict_request(n: u8, root: u8) -> Part<'static> {
+        crate::evict::request_bundle(
+            uuid::Uuid::from_bytes([n; 16]).to_string(),
+            &crate::evict::EvictRequestBody::new(
+                uuid::Uuid::from_bytes([root; 16]).to_string(),
+                "physical",
+            ),
+        )
+        .parts
+        .remove(0)
+    }
+
+    /// A checkpoint taken mid-purge must carry the ongoing-purges row, or the member that installs
+    /// it holds the request without the row: it would never finish that purge as leader, and its
+    /// `es_evict_purges` would differ from every other member's.
+    #[tokio::test]
+    async fn an_ongoing_purge_survives_a_checkpoint_install() {
+        let mut source = open(&scratch_storage());
+        let responses = source
+            .apply([
+                entry(1, leader_stamped(vec![event(1, "root")])),
+                entry(2, leader_stamped(vec![evict_request(2, 1)])),
+            ])
+            .await
+            .expect("apply");
+        assert_eq!(responses[1].parts[0].outcome, Outcome::Applied);
+        let expected = source.read_purges().await.expect("read purges");
+        assert_eq!(expected.len(), 1);
+        assert_eq!((expected[0].log_index, expected[0].part), (2, 0));
+
+        let snapshot = source.build_snapshot().await.expect("build snapshot");
+        let bytes = snapshot.snapshot.into_inner();
+
+        // The target starts with a stale purge of its own, which the install must replace.
+        let mut target = open(&scratch_storage());
+        target
+            .apply([entry(1, leader_stamped(vec![evict_request(9, 8)]))])
+            .await
+            .expect("apply target");
+        target
+            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
+            .await
+            .expect("install snapshot");
+
+        assert_eq!(target.read_purges().await.expect("read purges"), expected);
+        assert_eq!(
+            target.read_events().await.expect("read target"),
+            source.read_events().await.expect("read source")
+        );
     }
 
     /// Reopening an existing store finds its schema, its rows and the last applied log id.

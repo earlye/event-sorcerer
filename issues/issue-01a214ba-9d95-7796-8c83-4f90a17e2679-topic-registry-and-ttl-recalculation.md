@@ -102,7 +102,7 @@ when its last event is evicted.
 - `issues/resolved/resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
   and `docs/adr/0005-log-driven-ttl-eviction.md` — why a cutoff, and so
   any `delete_after` change, must come from the log.
-- `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
+- `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
   — the causal-chain-scoped sibling of topic-scoped recalculation.
 - `issues/issue-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
   — topics and projection types as one concept.

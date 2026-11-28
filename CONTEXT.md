@@ -201,6 +201,34 @@ applied, on consensus's own cadence, while eviction discards *events*
 whose retention has run out, on the group's. Neither is allowed to force
 the other's hand.
 
+**Chain purge**:
+The early eviction of one causal chain, requested by an
+`events.evict_immediately` event: a named root event plus every event
+that links to a chain member under one named link key, transitively.
+It is for a leak scoped to one chain rather than a whole topic. The
+request is itself stored, in the reserved topic `es.evict`, and is the
+lasting record of the purge. The chain is deleted in bounded chunks,
+newest first, so the root goes last; each chunk that deletes something
+records a progress count, and the chunk that leaves the chain empty
+records the total as the purge's completion. A purge starts from its
+root and walks only toward events that link to it, so it reaches
+nothing once the root is gone: when a root expires by TTL its edges go
+with it, and descendants with longer retention can no longer be
+reached from it. A purge of such a chain must start from a root that is
+still stored. "Evicted" here means gone from query results and harder
+to recover, not physically erased: copies survive in the stored
+checkpoint, in RAFT log entries not yet compacted, and in free pages of
+the database file, and the engine has no `secure_delete`.
+_Avoid_: "secure delete", "erasure" — the purge guarantees neither.
+
+**Ongoing purge**:
+A **Chain purge** whose request has been applied and whose chain has
+not yet been emptied. It is replicated state, recorded in the same
+`apply()` as its request, so no member holds the request without it.
+The group leader works through ongoing purges one at a time, in request
+order, by proposing chunks; it keeps no record of its own, so a new
+leader resumes from the replicated list.
+
 **Ack / Nack**:
 The two outcomes a subscriber reports for a delivered event — ack
 means "handled," nack means "not handled, redeliver it." Either

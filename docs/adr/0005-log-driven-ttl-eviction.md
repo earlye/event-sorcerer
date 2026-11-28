@@ -39,7 +39,7 @@ exactly the same *state* ... whatever the wall-clock time or however
 far behind the member was" — and `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming` notes it is "not a
 one-off pattern" and is "worth naming as a convention rather than
 inventing twice."
-`issue-019f80ab-...-events-evict-immediately.md#gc-requested` already
+`resolved-019f80ab-...-events-evict-immediately.md#gc-requested` already
 proposes the event itself, `events.gc_requested`, but frames it as a
 way to bypass throttling rather than as the mechanism. Carrying a
 cutoff and making it authoritative is the change.
@@ -86,7 +86,7 @@ cutoff and making it authoritative is the change.
   leader there are no eviction events, so data outlives its TTL for
   the duration of an election or outage. Given that the motivating
   scenario for prompt eviction is secrets discovered in a topic
-  (`issue-019f80ab-...-events-evict-immediately.md`), this is
+  (`resolved-019f80ab-...-events-evict-immediately.md`), this is
   compliance-relevant rather than merely operational. A bounded window
   is defensible; it is recorded here so it is a known property rather
   than a discovered one.

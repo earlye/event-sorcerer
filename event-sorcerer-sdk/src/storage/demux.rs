@@ -26,8 +26,9 @@
 
 use turso_core::LimboError;
 
-use crate::bundle::{self, validate, Bundle, Part};
-use crate::storage::event_store::{self, StoredEvent};
+use crate::bundle::{self, validate, Bundle, Headers, Part};
+use crate::evict;
+use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
 use crate::storage::turso_db::{Conn, Tx};
 use crate::ttl;
 use crate::types::{Outcome, PartOutcome};
@@ -80,16 +81,20 @@ pub fn apply_bundle(
     let savepoint = tx.savepoint()?;
 
     let atomic = bundle.is_atomic();
-    let mut outcomes = Vec::with_capacity(bundle.parts.len());
+    let parts = bundle.parts.len();
+    let mut outcomes = Vec::with_capacity(parts);
     let mut first_rejection = None;
     for (index, part) in bundle.parts.into_iter().enumerate() {
         let outcome = apply_part(
             &savepoint,
-            log_index,
+            Entry {
+                log_index,
+                parts,
+                ingested_at,
+                governing_ttl,
+            },
             index,
             part,
-            ingested_at,
-            governing_ttl,
         )?;
         if let Outcome::Rejected(reason) = &outcome {
             first_rejection.get_or_insert((index, reason.clone()));
@@ -116,17 +121,33 @@ pub fn apply_bundle(
     }
 }
 
+/// What every part of one entry shares: its log index, its part count, and the leader's stamps.
+#[derive(Clone, Copy)]
+struct Entry {
+    log_index: u64,
+    parts: usize,
+    ingested_at: i64,
+    governing_ttl: Option<i64>,
+}
+
 /// One part's verdict, and its effect.
 fn apply_part(
     conn: &Conn,
-    log_index: u64,
+    entry: Entry,
     index: usize,
     part: Part<'_>,
-    ingested_at: i64,
-    governing_ttl: Option<i64>,
 ) -> Result<Outcome, LimboError> {
     // Present and non-empty: `structural_checks` already required it.
     let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
+
+    // A chain purge request is stored like any event, and records its ongoing purge in the same
+    // `apply()` (Atomic tier). A chunk is applied and discarded like a TTL chunk.
+    if kind == evict::EVENTS_EVICT_IMMEDIATELY {
+        return apply_evict_request(conn, entry, index, part);
+    }
+    if kind == evict::EVENTS_EVICT_CHUNK {
+        return run_evict_chunk(conn, entry, index, &part);
+    }
 
     // A TTL chunk is an ordinary event whose handler fires a local action rather
     // than storing a row — the log-anchored convention
@@ -138,7 +159,7 @@ fn apply_part(
             conn,
             &part,
             event_store::EVENTS_TABLE.to_string(),
-            ingested_at,
+            entry.ingested_at,
         );
     }
     if kind == ttl::PROJECTION_ENTRY_TTL_CHUNK {
@@ -153,10 +174,10 @@ fn apply_part(
             )));
         };
         let table = ttl::projection_table(projection_type);
-        return run_chunk(conn, &part, table, ingested_at);
+        return run_chunk(conn, &part, table, entry.ingested_at);
     }
 
-    store_event(conn, log_index, index, part, ingested_at, governing_ttl)
+    store_event(conn, entry, index, part)
 }
 
 /// Land one part in the event store.
@@ -167,12 +188,16 @@ fn apply_part(
 /// (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
 fn store_event(
     conn: &Conn,
-    log_index: u64,
+    entry: Entry,
     index: usize,
     part: Part<'_>,
-    ingested_at: i64,
-    governing_ttl: Option<i64>,
 ) -> Result<Outcome, LimboError> {
+    let Entry {
+        log_index,
+        ingested_at,
+        governing_ttl,
+        ..
+    } = entry;
     let event_kind = part
         .headers
         .get(bundle::ES_EVENT_KIND)
@@ -286,6 +311,233 @@ fn run_chunk(conn: &Conn, part: &Part, table: String, cutoff: i64) -> Result<Out
             Err(e) => Outcome::Rejected(e.to_string()),
         },
     )
+}
+
+/// Store an `events.evict_immediately` request and record its ongoing purge.
+///
+/// The row goes in only when the request itself lands. A duplicate request adds no second purge,
+/// and an atomic rollback of the request's bundle takes the row with it, since both are written
+/// inside the bundle's savepoint.
+///
+/// Two rejections beyond `store_event`'s own. `es-links` on the request: a link to the root under
+/// the purged key would make the request a member of the chain it purges, and under any other key
+/// the edge would be removed by the cascade when the root is deleted. So the target travels only
+/// in the body. A request whose root is its own id: the purge would delete the request
+/// it is recording progress against. A root that is not stored is *not* a rejection; that purge
+/// completes with `deleted: 0`.
+fn apply_evict_request(
+    conn: &Conn,
+    entry: Entry,
+    index: usize,
+    part: Part<'_>,
+) -> Result<Outcome, LimboError> {
+    if part.headers.contains(bundle::ES_LINKS) {
+        return Ok(Outcome::Rejected(format!(
+            "{} must not carry {}: the chain to purge is named in the body",
+            evict::EVENTS_EVICT_IMMEDIATELY,
+            bundle::ES_LINKS
+        )));
+    }
+    let body = match evict::EvictRequestBody::decode(&part.body) {
+        Ok(body) => body,
+        Err(e) => return Ok(Outcome::Rejected(e)),
+    };
+    let request_id = part
+        .headers
+        .get(bundle::ES_ID)
+        .unwrap_or_default()
+        .to_string();
+    if body.start_of_chain == request_id {
+        return Ok(Outcome::Rejected(format!(
+            "{} may not name itself as start_of_chain",
+            evict::EVENTS_EVICT_IMMEDIATELY
+        )));
+    }
+
+    let outcome = store_event(conn, entry, index, part)?;
+    if outcome == Outcome::Applied {
+        event_store::insert_purge(
+            conn,
+            &OngoingPurge {
+                log_index: entry.log_index,
+                part: index as u32,
+                request_id,
+                start_of_chain: body.start_of_chain,
+                link_key: body.events_caused_via_link,
+            },
+        )?;
+    }
+    Ok(outcome)
+}
+
+/// Run one chunk of an ongoing chain purge.
+///
+/// Deletes the newest `max_events` stored members of the chain, then:
+///
+/// - if it deleted any, stores `events.evict_progress { request, deleted }`;
+/// - if the chain is now empty, removes the purge's row and stores
+///   `events.evict_completed { request, deleted }`, where `deleted` sums the progress events
+///   linked to the request.
+///
+/// `deleted` is `min(before, max_events)`, where `before` is the chain count read with the
+/// companion query, rather than an engine's rows-changed statistic. The delete removes exactly
+/// that many members (`turso-conformance/tests/claim_recursive_cte_chain_delete.rs`), so the
+/// chain is empty after the chunk when `deleted == before`, and the chunk that takes the last
+/// member also completes the purge.
+///
+/// A chunk whose request has no ongoing purge is `Applied` and changes nothing. That is the
+/// ordinary fate of a chunk proposed from a stale read, for example by a new leader that had not
+/// yet applied the chunk that completed the purge. It is not a rejection, because the purge loop
+/// treats rejections as failures and this case is routine.
+fn run_evict_chunk(
+    conn: &Conn,
+    entry: Entry,
+    index: usize,
+    part: &Part,
+) -> Result<Outcome, LimboError> {
+    let body = match evict::EvictChunkBody::decode(&part.body) {
+        Ok(body) => body,
+        Err(e) => return Ok(Outcome::Rejected(e)),
+    };
+    // Computed before anything is deleted, so an entry too large to address its tallies is
+    // rejected whole rather than half-applied.
+    let Some((progress_part, completed_part)) = tally_parts(entry.parts, index) else {
+        return Ok(Outcome::Rejected(
+            "too many parts to give this chunk's tallies a position".to_string(),
+        ));
+    };
+    let Some(purge) = event_store::purge_for_request(conn, &body.request)? else {
+        return Ok(Outcome::Applied);
+    };
+    if purge.start_of_chain != body.start_of_chain || purge.link_key != body.events_caused_via_link
+    {
+        return Ok(Outcome::Rejected(format!(
+            "chunk names chain ({:?}, {:?}) but request {} purges ({:?}, {:?})",
+            body.start_of_chain,
+            body.events_caused_via_link,
+            purge.request_id,
+            purge.start_of_chain,
+            purge.link_key
+        )));
+    }
+
+    let root = &purge.start_of_chain;
+    let key = &purge.link_key;
+    let before = event_store::chain_count(conn, root, key)?;
+    event_store::chain_chunk(conn, root, key, body.max_events)?;
+    let deleted = before.min(body.max_events);
+    debug_assert_eq!(
+        event_store::chain_count(conn, root, key)?,
+        before - deleted,
+        "a chunk must delete exactly min(before, max_events) members"
+    );
+
+    if deleted > 0 {
+        store_tally(
+            conn,
+            entry,
+            progress_part,
+            evict::EVENTS_EVICT_PROGRESS,
+            &purge.request_id,
+            deleted,
+        )?;
+    }
+    if deleted == before {
+        let total = recorded_total(conn, &purge.request_id)?;
+        event_store::delete_purge(conn, purge.log_index, purge.part)?;
+        store_tally(
+            conn,
+            entry,
+            completed_part,
+            evict::EVENTS_EVICT_COMPLETED,
+            &purge.request_id,
+            total,
+        )?;
+    }
+    Ok(Outcome::Applied)
+}
+
+/// The part numbers for the progress and completion events of the chunk at `index`. They come
+/// after the bundle's own parts, two per chunk, so they are unique within the entry and depend only
+/// on the entry. Returns `None` if either does not fit a `u32`.
+fn tally_parts(parts: usize, index: usize) -> Option<(u32, u32)> {
+    let progress = parts.checked_add(index.checked_mul(2)?)?;
+    Some((
+        progress.try_into().ok()?,
+        progress.checked_add(1)?.try_into().ok()?,
+    ))
+}
+
+/// Store a progress or completion event, written by `apply()` itself.
+///
+/// It goes through `store_event` like a client's event, so its retention comes from the entry's
+/// own stamps exactly as a client event's would: `ingested_at` is the chunk entry's, and with no
+/// `es-ttl` of its own its `delete_after` is the governing ceiling's. Its id is a function of its
+/// position. If a client already published an event with that id, the tally is dropped as a
+/// duplicate, the same on every member, and each member logs a warning.
+fn store_tally(
+    conn: &Conn,
+    entry: Entry,
+    position: u32,
+    event_kind: &'static str,
+    request: &str,
+    deleted: u64,
+) -> Result<(), LimboError> {
+    let id = evict::synthesized_id(entry.log_index, position);
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, event_kind);
+    headers.push(bundle::ES_ID, id.clone());
+    headers.push(bundle::ES_TOPIC, evict::EVICT_TOPIC);
+    headers.push(
+        bundle::ES_LINKS,
+        serde_json::json!({ evict::TALLY_LINK: request }).to_string(),
+    );
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    let body = evict::EvictTallyBody::new(request, deleted).encode();
+    let outcome = store_event(conn, entry, position as usize, Part::new(headers, body))?;
+    if outcome != Outcome::Applied {
+        tracing::warn!(
+            request,
+            id,
+            event_kind,
+            ?outcome,
+            "evict tally was not stored"
+        );
+    }
+    Ok(())
+}
+
+/// The sum of `deleted` over the progress events linked to `request`.
+///
+/// Read through the link edges, so it counts only progress events whose edge to the request still
+/// exists. If the request itself has been evicted, the cascade has removed the edges from every
+/// progress event to it, earlier ones included, and later progress events land without one, so
+/// the total counts none of them.
+fn recorded_total(conn: &Conn, request: &str) -> Result<u64, LimboError> {
+    let mut total = 0u64;
+    for (_, event) in event_store::links_to(conn, request, Some(evict::TALLY_LINK))? {
+        if event.event_kind != evict::EVENTS_EVICT_PROGRESS {
+            continue;
+        }
+        match evict::EvictTallyBody::decode(&event.body) {
+            Ok(tally) if tally.request == request => {
+                total = total.saturating_add(tally.deleted);
+            }
+            Ok(tally) => tracing::warn!(
+                request,
+                event_id = %event.id,
+                names = %tally.request,
+                "progress event names another request; left out of the completion total"
+            ),
+            Err(e) => tracing::warn!(
+                request,
+                event_id = %event.id,
+                error = %e,
+                "progress event body does not decode; left out of the completion total"
+            ),
+        }
+    }
+    Ok(total)
 }
 
 /// A bundle-wide rejection, reported once per part so the caller can still
@@ -1296,6 +1548,557 @@ mod tests {
             probe(&db, event_store::EVENTS_TABLE, i64::MAX),
             event_store::Probe::Quiet
         );
+    }
+
+    fn evict_request_part(request: &str, root: &str, key: &str) -> Part<'static> {
+        evict::request_bundle(request, &evict::EvictRequestBody::new(root, key))
+            .parts
+            .remove(0)
+    }
+
+    fn evict_request(request: &str, root: &str, key: &str) -> Vec<u8> {
+        stamped(Bundle::single(evict_request_part(request, root, key)), None)
+    }
+
+    fn evict_chunk(
+        db: &Handle,
+        log_index: u64,
+        request: &str,
+        root: &str,
+        key: &str,
+        max_events: u64,
+    ) -> Vec<Outcome> {
+        let body = evict::EvictChunkBody {
+            request: request.to_string(),
+            start_of_chain: root.to_string(),
+            events_caused_via_link: key.to_string(),
+            max_events,
+        };
+        verdicts(&apply(
+            db,
+            log_index,
+            &stamped(evict::chunk_bundle(&body), None),
+        ))
+    }
+
+    fn purges(db: &Handle) -> Vec<OngoingPurge> {
+        event_store::read_purges(&db.blocking_read().expect("read guard")).expect("read purges")
+    }
+
+    /// Bodies of the stored events outside `es.evict`, in position order.
+    fn surviving(db: &Handle) -> Vec<String> {
+        stored(db)
+            .into_iter()
+            .filter(|e| e.topic != evict::EVICT_TOPIC)
+            .map(|e| String::from_utf8(e.body).expect("utf8"))
+            .collect()
+    }
+
+    /// `(event_kind, (log_index, part), tally)` for each stored `es.evict` event other than the
+    /// request itself.
+    fn tallies(db: &Handle) -> Vec<(String, (u64, u32), evict::EvictTallyBody)> {
+        stored(db)
+            .into_iter()
+            .filter(|e| {
+                e.topic == evict::EVICT_TOPIC && e.event_kind != evict::EVENTS_EVICT_IMMEDIATELY
+            })
+            .map(|e| {
+                (
+                    e.event_kind,
+                    (e.log_index, e.part),
+                    evict::EvictTallyBody::decode(&e.body).expect("a tally body"),
+                )
+            })
+            .collect()
+    }
+
+    /// The chain under `physical` from R is R, A, B, C, D. The distractors: Z, which the root
+    /// links *to*; X, which links into the chain under `logical` only; and U, U1, an unrelated
+    /// `physical` chain.
+    fn chain_fixture(db: &Handle) {
+        let r = id(2);
+        let a = id(3);
+        let c = id(5);
+        let u = id(8);
+        apply(
+            db,
+            1,
+            &stamped(Bundle::single(event(&id(1), "alpha", "Z")), None),
+        );
+        apply(
+            db,
+            2,
+            &stamped(
+                Bundle::single(with_link(event(&r, "alpha", "R"), "physical", &id(1))),
+                None,
+            ),
+        );
+        apply(
+            db,
+            3,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![
+                        with_link(event(&a, "alpha", "A"), "physical", &r),
+                        with_link(event(&id(4), "beta", "B"), "physical", &r),
+                    ],
+                ),
+                None,
+            ),
+        );
+        apply(
+            db,
+            4,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![
+                        with_link(event(&c, "alpha", "C"), "physical", &a),
+                        with_link(event(&id(6), "alpha", "X"), "logical", &a),
+                    ],
+                ),
+                None,
+            ),
+        );
+        apply(
+            db,
+            5,
+            &stamped(
+                Bundle::single(with_link(event(&id(7), "alpha", "D"), "physical", &c)),
+                None,
+            ),
+        );
+        apply(
+            db,
+            6,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![
+                        event(&u, "alpha", "U"),
+                        with_link(event(&id(9), "alpha", "U1"), "physical", &u),
+                    ],
+                ),
+                None,
+            ),
+        );
+    }
+
+    #[test]
+    fn a_chain_purge_deletes_newest_first_and_the_root_last() {
+        let db = store();
+        chain_fixture(&db);
+        let request = id(50);
+        let root = id(2);
+
+        assert_eq!(
+            verdicts(&apply(&db, 7, &evict_request(&request, &root, "physical"))),
+            vec![Outcome::Applied]
+        );
+        // The request is stored, and its purge recorded at the request's own position.
+        assert_eq!(
+            purges(&db),
+            vec![OngoingPurge {
+                log_index: 7,
+                part: 0,
+                request_id: request.clone(),
+                start_of_chain: root.clone(),
+                link_key: "physical".to_string(),
+            }]
+        );
+        assert!(stored(&db).iter().any(|e| e.id == request));
+
+        // Newest first by (log_index, part): D at 5, C at 4, then B and A, which share index 3
+        // and are told apart by part. The root goes last.
+        let all = ["Z", "R", "A", "B", "C", "X", "D", "U", "U1"];
+        let without = |gone: &[&str]| -> Vec<String> {
+            all.iter()
+                .filter(|b| !gone.contains(b))
+                .map(|b| b.to_string())
+                .collect()
+        };
+        assert_eq!(
+            evict_chunk(&db, 8, &request, &root, "physical", 2),
+            vec![Outcome::Applied]
+        );
+        assert_eq!(surviving(&db), without(&["D", "C"]));
+        assert_eq!(purges(&db).len(), 1, "three members remain");
+
+        assert_eq!(
+            evict_chunk(&db, 9, &request, &root, "physical", 2),
+            vec![Outcome::Applied]
+        );
+        assert_eq!(surviving(&db), without(&["D", "C", "B", "A"]));
+        assert_eq!(purges(&db).len(), 1, "the root remains");
+
+        assert_eq!(
+            evict_chunk(&db, 10, &request, &root, "physical", 2),
+            vec![Outcome::Applied]
+        );
+        // Z (linked *to* by the root), X (linked in under `logical` only) and the unrelated chain
+        // all survive.
+        assert_eq!(surviving(&db), vec!["Z", "X", "U", "U1"]);
+        assert_eq!(
+            purges(&db),
+            vec![],
+            "the chunk that empties the chain ends the purge"
+        );
+        // Only edges with both ends stored remain: U1 -> U, and the four tallies -> the request.
+        assert_eq!(edge_count(&db), 5);
+        assert_eq!(
+            linked_from(&db, &id(8), None),
+            vec![("physical".to_string(), "U1".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_chain_purge_records_progress_and_a_completed_total() {
+        let db = store();
+        chain_fixture(&db);
+        let request = id(50);
+        let root = id(2);
+        apply(&db, 7, &evict_request(&request, &root, "physical"));
+
+        for log_index in 8..=10 {
+            evict_chunk(&db, log_index, &request, &root, "physical", 2);
+        }
+
+        // Each tally sits after the chunk bundle's one part, at part 1 for progress and 2 for
+        // completion, and links to the request under `logical`.
+        assert_eq!(
+            tallies(&db),
+            vec![
+                (
+                    evict::EVENTS_EVICT_PROGRESS.to_string(),
+                    (8, 1),
+                    evict::EvictTallyBody::new(&request, 2)
+                ),
+                (
+                    evict::EVENTS_EVICT_PROGRESS.to_string(),
+                    (9, 1),
+                    evict::EvictTallyBody::new(&request, 2)
+                ),
+                (
+                    evict::EVENTS_EVICT_PROGRESS.to_string(),
+                    (10, 1),
+                    evict::EvictTallyBody::new(&request, 1)
+                ),
+                (
+                    evict::EVENTS_EVICT_COMPLETED.to_string(),
+                    (10, 2),
+                    evict::EvictTallyBody::new(&request, 5)
+                ),
+            ]
+        );
+        let linked = linked_from(&db, &request, Some(evict::TALLY_LINK));
+        assert_eq!(linked.len(), 4);
+
+        // Ids, retention and ingestion come only from the chunk entry.
+        for event in stored(&db).iter().filter(|e| e.log_index >= 8) {
+            assert_eq!(event.id, evict::synthesized_id(event.log_index, event.part));
+            assert_eq!(event.ingested_at, INGESTED_AT);
+            assert_eq!(event.delete_after, None);
+        }
+    }
+
+    /// `es_evict_purges` has no foreign key to `es_events` on purpose: the request's own retention
+    /// can run out mid-purge, and the purge must still finish. The completion's total then counts
+    /// none of the progress, because the cascade took every progress edge with the request
+    /// (`docs/adr/0008-chain-purge.md`, Consequences).
+    #[test]
+    fn a_purge_outlives_its_request() {
+        let db = store();
+        chain_fixture(&db);
+        let request = id(50);
+        let root = id(2);
+        apply(
+            &db,
+            7,
+            &stamped(
+                Bundle::single(with_ttl(
+                    evict_request_part(&request, &root, "physical"),
+                    1_000,
+                )),
+                None,
+            ),
+        );
+        evict_chunk(&db, 8, &request, &root, "physical", 2);
+
+        let mut ttl_chunk = crate::ttl::chunk_bundle(
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        ttl_chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, (INGESTED_AT + 1_500).to_string());
+        apply(&db, 9, &bundle::encode(&ttl_chunk));
+        assert!(
+            !stored(&db).iter().any(|e| e.id == request),
+            "the request has expired"
+        );
+        assert_eq!(purges(&db).len(), 1, "its purge has not");
+
+        evict_chunk(&db, 10, &request, &root, "physical", 2);
+        evict_chunk(&db, 11, &request, &root, "physical", 2);
+
+        assert_eq!(surviving(&db), vec!["Z", "X", "U", "U1"]);
+        assert_eq!(purges(&db), vec![]);
+        assert_eq!(
+            tallies(&db).last(),
+            Some(&(
+                evict::EVENTS_EVICT_COMPLETED.to_string(),
+                (11, 2),
+                evict::EvictTallyBody::new(&request, 0)
+            )),
+            "with the request gone, no progress edge is left to count"
+        );
+    }
+
+    #[test]
+    fn a_tally_takes_the_governing_ttl_of_its_chunk_entry() {
+        let db = store();
+        let request = id(50);
+        apply(&db, 1, &evict_request(&request, &id(1), "physical"));
+        let body = evict::EvictChunkBody {
+            request: request.clone(),
+            start_of_chain: id(1),
+            events_caused_via_link: "physical".to_string(),
+            max_events: 10,
+        };
+        apply(&db, 2, &stamped(evict::chunk_bundle(&body), Some(60_000)));
+
+        let completed = stored(&db)
+            .into_iter()
+            .find(|e| e.event_kind == evict::EVENTS_EVICT_COMPLETED)
+            .expect("a completion");
+        assert_eq!(completed.delete_after, Some(INGESTED_AT + 60_000));
+    }
+
+    #[test]
+    fn a_purge_whose_root_is_missing_completes_with_zero() {
+        let db = store();
+        apply(
+            &db,
+            1,
+            &stamped(Bundle::single(event(&id(1), "alpha", "bystander")), None),
+        );
+        let request = id(50);
+        let missing = id(99);
+
+        // Accepted: every request gets the same lifecycle.
+        assert_eq!(
+            verdicts(&apply(
+                &db,
+                2,
+                &evict_request(&request, &missing, "physical")
+            )),
+            vec![Outcome::Applied]
+        );
+        assert_eq!(purges(&db).len(), 1);
+
+        assert_eq!(
+            evict_chunk(&db, 3, &request, &missing, "physical", 10),
+            vec![Outcome::Applied]
+        );
+
+        assert_eq!(
+            tallies(&db),
+            vec![(
+                evict::EVENTS_EVICT_COMPLETED.to_string(),
+                (3, 2),
+                evict::EvictTallyBody::new(&request, 0)
+            )],
+            "no progress event, and a completion of zero"
+        );
+        assert_eq!(purges(&db), vec![]);
+        assert_eq!(surviving(&db), vec!["bystander"]);
+    }
+
+    #[test]
+    fn a_self_link_in_the_chain_terminates_the_walk() {
+        let db = store();
+        let root = id(1);
+        apply(
+            &db,
+            1,
+            &stamped(
+                Bundle::single(with_link(event(&root, "alpha", "R"), "physical", &root)),
+                None,
+            ),
+        );
+        apply(
+            &db,
+            2,
+            &stamped(
+                Bundle::single(with_link(event(&id(2), "alpha", "A"), "physical", &root)),
+                None,
+            ),
+        );
+        let request = id(50);
+        apply(&db, 3, &evict_request(&request, &root, "physical"));
+
+        evict_chunk(&db, 4, &request, &root, "physical", 10);
+
+        assert_eq!(surviving(&db), Vec::<String>::new());
+        assert_eq!(
+            tallies(&db),
+            vec![
+                (
+                    evict::EVENTS_EVICT_PROGRESS.to_string(),
+                    (4, 1),
+                    evict::EvictTallyBody::new(&request, 2)
+                ),
+                (
+                    evict::EVENTS_EVICT_COMPLETED.to_string(),
+                    (4, 2),
+                    evict::EvictTallyBody::new(&request, 2)
+                ),
+            ]
+        );
+    }
+
+    /// A duplicate proposal after a leader change: the chain is already empty and the row gone.
+    #[test]
+    fn a_chunk_for_a_finished_purge_is_a_harmless_no_op() {
+        let db = store();
+        chain_fixture(&db);
+        let request = id(50);
+        let root = id(2);
+        apply(&db, 7, &evict_request(&request, &root, "physical"));
+        evict_chunk(&db, 8, &request, &root, "physical", 100);
+        assert_eq!(purges(&db), vec![]);
+        let before = stored(&db);
+
+        assert_eq!(
+            evict_chunk(&db, 9, &request, &root, "physical", 100),
+            vec![Outcome::Applied]
+        );
+
+        assert_eq!(stored(&db), before, "no deletion and no second completion");
+    }
+
+    #[test]
+    fn a_chunk_naming_a_different_chain_than_its_purge_is_rejected() {
+        let db = store();
+        chain_fixture(&db);
+        let request = id(50);
+        apply(&db, 7, &evict_request(&request, &id(2), "physical"));
+        let before = stored(&db);
+
+        // Same request, different root: it would delete U and U1.
+        let Outcome::Rejected(reason) = &evict_chunk(&db, 8, &request, &id(8), "physical", 10)[0]
+        else {
+            panic!("expected a rejection");
+        };
+        assert!(reason.contains(&request), "{reason}");
+        assert_eq!(stored(&db), before);
+        assert_eq!(purges(&db).len(), 1);
+    }
+
+    #[test]
+    fn a_chunk_is_not_stored() {
+        let db = store();
+        let request = id(50);
+        apply(&db, 1, &evict_request(&request, &id(9), "physical"));
+
+        evict_chunk(&db, 2, &request, &id(9), "physical", 10);
+
+        assert!(stored(&db)
+            .iter()
+            .all(|e| e.event_kind != evict::EVENTS_EVICT_CHUNK));
+    }
+
+    #[test]
+    fn a_request_carrying_links_is_rejected_and_records_no_purge() {
+        let db = store();
+        apply(
+            &db,
+            1,
+            &stamped(Bundle::single(event(&id(1), "alpha", "root")), None),
+        );
+        let part = with_link(
+            evict_request_part(&id(50), &id(1), "physical"),
+            "physical",
+            &id(1),
+        );
+
+        let result = apply(&db, 2, &stamped(Bundle::single(part), None));
+
+        let Outcome::Rejected(reason) = &result[0].outcome else {
+            panic!("expected a rejection, got {:?}", result[0]);
+        };
+        assert!(reason.contains(bundle::ES_LINKS), "{reason}");
+        assert_eq!(stored(&db).len(), 1);
+        assert_eq!(purges(&db), vec![]);
+    }
+
+    #[test]
+    fn a_request_with_a_malformed_body_is_rejected() {
+        let db = store();
+        let mut part = evict_request_part(&id(50), &id(1), "physical");
+        part.body = br#"{"start_of_chain":"only half"}"#.to_vec().into();
+
+        let result = apply(&db, 1, &stamped(Bundle::single(part), None));
+
+        let Outcome::Rejected(reason) = &result[0].outcome else {
+            panic!("expected a rejection, got {:?}", result[0]);
+        };
+        assert!(reason.contains("malformed"), "{reason}");
+        assert!(stored(&db).is_empty());
+        assert_eq!(purges(&db), vec![]);
+    }
+
+    #[test]
+    fn a_request_naming_itself_as_its_root_is_rejected() {
+        let db = store();
+
+        let result = apply(&db, 1, &evict_request(&id(50), &id(50), "physical"));
+
+        assert!(matches!(result[0].outcome, Outcome::Rejected(_)));
+        assert!(stored(&db).is_empty());
+        assert_eq!(purges(&db), vec![]);
+    }
+
+    #[test]
+    fn a_duplicate_request_records_no_second_purge() {
+        let db = store();
+        apply(&db, 1, &evict_request(&id(50), &id(1), "physical"));
+
+        let result = apply(&db, 2, &evict_request(&id(50), &id(1), "physical"));
+
+        assert_eq!(verdicts(&result), vec![Outcome::Duplicate]);
+        assert_eq!(purges(&db).len(), 1);
+    }
+
+    #[test]
+    fn an_atomic_rollback_takes_the_purge_row_with_the_request() {
+        let db = store();
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    evict_request_part(&id(50), &id(1), "physical"),
+                    rejectable_part(),
+                ],
+            ),
+            None,
+        );
+
+        apply(&db, 1, &message);
+
+        assert!(stored(&db).is_empty());
+        assert_eq!(purges(&db), vec![]);
+    }
+
+    #[test]
+    fn tally_positions_follow_the_bundles_own_parts() {
+        assert_eq!(tally_parts(1, 0), Some((1, 2)));
+        // A chunk at part 1 of a three-part bundle: after parts 0..=2 and after part 0's slots.
+        assert_eq!(tally_parts(3, 1), Some((5, 6)));
+        assert_eq!(tally_parts(u32::MAX as usize, 1), None);
+        // The progress slot fits but the completion slot does not.
+        assert_eq!(tally_parts(u32::MAX as usize, 0), None);
     }
 
     /// The schema really does create its indexes.

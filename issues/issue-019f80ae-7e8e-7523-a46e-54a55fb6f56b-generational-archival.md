@@ -95,6 +95,6 @@ completion signal. Not resolved here.
   `delete_after = NULL`, the never-evict mechanism this builds on.
 - `vision.md` (Windowed event sourcing section) — the
   no-tiered-storage-escape-hatch stance this must not violate.
-- `issues/issue-019f80ab-...-events-evict-immediately.md` — related
+- `issues/resolved/resolved-019f80ab-...-events-evict-immediately.md` — related
   but opposite-direction concern: getting rid of data faster, not
   keeping it longer.

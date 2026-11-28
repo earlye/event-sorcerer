@@ -341,7 +341,7 @@ can't rescue it, since bundles are inherently cross-topic.
   — the MVCC-conflict-detection verification this expansion depends on.
 - `issues/issue-019f6bef-...-event-point-lookup-api.md` — the read
   side that uses this store to resolve bare-id lookups.
-- `issues/issue-019f80ab-...-events-evict-immediately.md` — a more
+- `issues/resolved/resolved-019f80ab-...-events-evict-immediately.md` — a more
   surgical, causal-chain-scoped sibling to the topic-scoped
   `recalculateExisting`/GC mechanism designed here.
 - `issues/issue-01a214ba-...-topic-registry-and-ttl-recalculation.md`

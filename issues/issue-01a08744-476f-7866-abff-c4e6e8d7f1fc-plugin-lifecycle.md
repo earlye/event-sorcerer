@@ -254,7 +254,7 @@ Owned jointly with `event-bundle-mechanism`, which owns the bundle half.
 - `issues/issue-019f6762-...-minimal-admin-scoped-authz.md` — where
   plugin-lifecycle publish authority (the root of trust above) must be
   scoped.
-- `issues/issue-019f80ab-...-events-evict-immediately.md` —
+- `issues/resolved/resolved-019f80ab-...-events-evict-immediately.md` —
   `events.gc_requested`, the sibling instance of promoting a local
   maintenance operation into a replicated event.
 - `issues/issue-019f80ae-...-generational-archival.md` — the
