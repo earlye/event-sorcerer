@@ -2,6 +2,7 @@
 name = "event-sorcerer-sdk"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
