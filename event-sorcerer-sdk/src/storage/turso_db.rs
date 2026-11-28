@@ -98,32 +98,19 @@ const CORE_PREFIX: &str = "es_";
 /// column the code reads. The freshness rule checks only table names, so a probe is what catches
 /// a db whose tables have an older layout. This build does not migrate one; the error tells the
 /// operator to delete the db instead.
+///
+/// `on_open` runs inside the same transaction, after any init, so a row it writes on
+/// [`Freshness::Created`] commits with the schema or not at all. An error from it rolls the
+/// transaction back and is returned.
 pub fn open(
     storage: &Storage,
     tables: &[&str],
     init_sql: &str,
     layout_probes: &[&str],
+    on_open: impl FnOnce(&Conn, Freshness) -> anyhow::Result<()>,
 ) -> anyhow::Result<(GroupDb, Freshness)> {
-    let opts = turso_core::DatabaseOpts::new().with_orphan_wal_policy(
-        turso_core::OrphanWalPolicy::Discard {
-            empty: turso_core::EmptyDb::ZeroBytes,
-            read_only: turso_core::ReadOnlyOrphanWal::Ignore,
-        },
-    );
     let context = || format!("opening group db {:?}", storage.name);
-    let db = turso_core::Database::open(
-        storage.io.clone(),
-        &storage.name,
-        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)).db_opts(opts),
-    )
-    .with_context(context)?;
-    let conn = db.connect().with_context(context)?;
-    // Per connection, off by default, and a no-op inside a transaction, so it runs here, before
-    // the init transaction and on every open. `es_link_edges` relies on its cascades.
-    conn.execute("PRAGMA foreign_keys = ON")
-        .with_context(context)?;
-    let db = GroupDb::new(Box::new(conn));
-
+    let db = connect(storage)?;
     let guard = db
         .conn
         .clone()
@@ -134,11 +121,7 @@ pub fn open(
     let Some(freshness) = classify_schema(&found, tables) else {
         // A rollback failure is logged and poisons; the refusal is the error to return.
         let _ = tx.rollback();
-        anyhow::bail!(
-            "{:?} holds tables {found:?}: not empty, and not all of {tables:?} with no other \
-             {CORE_PREFIX}* table; refusing to treat it as this group's db",
-            storage.name
-        );
+        return Err(refusal(storage, &found, tables));
     };
     if freshness == Freshness::Opened {
         for probe in layout_probes {
@@ -165,8 +148,69 @@ pub fn open(
             );
         }
     }
+    if let Err(e) = on_open(&tx, freshness) {
+        let _ = tx.rollback();
+        return Err(e);
+    }
     tx.commit().with_context(context)?;
     Ok((db, freshness))
+}
+
+/// Reads from the db named by `storage` without creating its schema: `None` if it holds no
+/// tables at all, `read`'s result if it holds the core `tables`, and the same refusal as
+/// [`open`] for anything else.
+///
+/// turso may still create an empty file at `name`; freshness is schema presence, so that file
+/// is fresh to a later [`open`].
+pub fn peek<T>(
+    storage: &Storage,
+    tables: &[&str],
+    read: impl FnOnce(&Conn) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let context = || format!("reading group db {:?}", storage.name);
+    let db = connect(storage)?;
+    let guard = db
+        .conn
+        .clone()
+        .try_lock_owned()
+        .expect("nothing else can hold a db that has just been opened");
+    let conn = Read::new(guard, &db.poison).with_context(context)?;
+    let found = user_tables(&conn).with_context(context)?;
+    match classify_schema(&found, tables) {
+        None => Err(refusal(storage, &found, tables)),
+        Some(Freshness::Created) => Ok(None),
+        Some(Freshness::Opened) => read(&conn).map(Some),
+    }
+}
+
+fn connect(storage: &Storage) -> anyhow::Result<GroupDb> {
+    let opts = turso_core::DatabaseOpts::new().with_orphan_wal_policy(
+        turso_core::OrphanWalPolicy::Discard {
+            empty: turso_core::EmptyDb::ZeroBytes,
+            read_only: turso_core::ReadOnlyOrphanWal::Ignore,
+        },
+    );
+    let context = || format!("opening group db {:?}", storage.name);
+    let db = turso_core::Database::open(
+        storage.io.clone(),
+        &storage.name,
+        turso_core::OpenOptions::new(Arc::new(turso_core::SqliteDialect)).db_opts(opts),
+    )
+    .with_context(context)?;
+    let conn = db.connect().with_context(context)?;
+    // Per connection, off by default, and a no-op inside a transaction, so it runs here, before
+    // the init transaction and on every open. `es_link_edges` relies on its cascades.
+    conn.execute("PRAGMA foreign_keys = ON")
+        .with_context(context)?;
+    Ok(GroupDb::new(Box::new(conn)))
+}
+
+fn refusal(storage: &Storage, found: &BTreeSet<String>, tables: &[&str]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{:?} holds tables {found:?}: not empty, and not all of {tables:?} with no other \
+         {CORE_PREFIX}* table; refusing to treat it as this group's db",
+        storage.name
+    )
 }
 
 /// The freshness rule: what schema `open` accepts, and as what. `None` refuses the db.
@@ -832,6 +876,7 @@ mod tests {
             &["t"],
             "CREATE TABLE t (k INTEGER PRIMARY KEY)",
             &[],
+            |_, _| Ok(()),
         )
         .expect("open");
         assert_eq!(freshness, Freshness::Created);
@@ -884,7 +929,7 @@ mod tests {
     }
 
     fn open_group(storage: &Storage) -> anyhow::Result<Freshness> {
-        crate::storage::open(storage).map(|(_, _, freshness)| freshness)
+        crate::storage::open(storage, uuid::Uuid::nil()).map(|(_, _, freshness)| freshness)
     }
 
     #[test]
@@ -923,13 +968,41 @@ mod tests {
         ] {
             let storage = scratch_storage();
             assert!(
-                open(&storage, tables, init_sql, &[]).is_err(),
+                open(&storage, tables, init_sql, &[], |_, _| Ok(())).is_err(),
                 "the init does not match the core list"
             );
-            let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[])
-                .expect("the refused init was rolled back");
+            let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[], |_, _| {
+                Ok(())
+            })
+            .expect("the refused init was rolled back");
             assert_eq!(freshness, Freshness::Created);
         }
+    }
+
+    /// An `on_open` failure on a fresh db rolls the schema back with it, so a row `on_open`
+    /// writes can never be missing from a schema that committed.
+    #[test]
+    fn an_on_open_failure_rolls_back_the_init() {
+        let storage = scratch_storage();
+        let err = open(
+            &storage,
+            &["es_a"],
+            "CREATE TABLE es_a (x)",
+            &[],
+            |_, freshness| {
+                assert_eq!(freshness, Freshness::Created);
+                anyhow::bail!("on_open refused")
+            },
+        )
+        .err()
+        .expect("the on_open error is returned");
+        assert!(err.to_string().contains("on_open refused"), "{err}");
+
+        let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[], |_, _| {
+            Ok(())
+        })
+        .expect("the init was rolled back");
+        assert_eq!(freshness, Freshness::Created);
     }
 
     /// turso creates the file on open, so a file that exists but holds nothing — a crash between
@@ -1106,6 +1179,7 @@ mod tests {
             &["t"],
             "CREATE TABLE t (k INTEGER PRIMARY KEY)",
             &[],
+            |_, _| Ok(()),
         )
         .expect("open");
         let (first, second) = (db.handle("test"), db.handle("test"));
@@ -1275,6 +1349,7 @@ mod tests {
              CREATE TABLE child (parent_id INTEGER \
                  REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);",
             &[],
+            |_, _| Ok(()),
         )
         .expect("open");
         let db = db.handle("test");

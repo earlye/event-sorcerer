@@ -17,6 +17,7 @@ use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::ttl::TtlChunkBody;
@@ -25,6 +26,7 @@ use event_sorcerer_sdk::ttl::PROJECTION_ENTRY_TTL_CHUNK;
 use event_sorcerer_sdk::types::Node as EsNode;
 use event_sorcerer_sdk::types::Outcome;
 use event_sorcerer_sdk::EventSorcererNode;
+use event_sorcerer_sdk::NodeConfig;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use uuid::Uuid;
@@ -66,13 +68,26 @@ fn storage(root: &Path) -> Storage {
 /// `event_sorcerer_sdk::raft_router` isn't hardcoded to any one prefix — including differing across
 /// peers in the same cluster (see the issue's Grill Log on non-homogeneous prefixes).
 async fn spawn_node(port: u16, storage_root: &Path, raft_prefix: &str) -> TestNode {
-    let id = Uuid::now_v7();
+    spawn_node_as(Uuid::now_v7(), port, storage_root, raft_prefix)
+        .await
+        .expect("open node")
+}
+
+async fn spawn_node_as(
+    id: Uuid,
+    port: u16,
+    storage_root: &Path,
+    raft_prefix: &str,
+) -> anyhow::Result<TestNode> {
     let addr = format!("127.0.0.1:{port}");
     let base_url = url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("valid URL");
     let node = Arc::new(
-        EventSorcererNode::new(id, base_url.clone(), storage(storage_root))
-            .await
-            .expect("open node"),
+        EventSorcererNode::new(NodeConfig {
+            instance_id: id,
+            base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
+            storage: storage(storage_root),
+        })
+        .await?,
     );
     let app = api::routes::router(node.clone(), raft_prefix, None);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
@@ -81,13 +96,13 @@ async fn spawn_node(port: u16, storage_root: &Path, raft_prefix: &str) -> TestNo
     });
     // Give the listener a moment to actually start accepting before any peer dials it.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    TestNode {
+    Ok(TestNode {
         id,
         addr,
         base_url,
         node,
         server,
-    }
+    })
 }
 
 #[tokio::test]
@@ -457,33 +472,31 @@ async fn single_member_mode_commits_immediately() {
 }
 
 #[tokio::test]
-async fn spawn_bootstrap_drives_a_real_cluster_to_a_leader() {
+async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
     // Exercises `api::spawn_bootstrap` and `cli::PeerSpec` directly — the actual production
     // `main.rs`/`--rafts`/`--bootstrap-leader` join path — rather than the in-process
     // `node.bootstrap(members)` shortcut every other test in this file uses. Only node `a` is
     // the bootstrap leader, matching real usage where exactly one instance sets
-    // `--bootstrap-leader`.
+    // `--bootstrap-leader`. It is given only URLs, so the member set it initializes with can
+    // only have come from the ids `b` and `c` report through `/cluster/metrics`.
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19501, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19502, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19503, &dir.path().join("c"), "/internal/raft").await;
 
-    api::spawn_bootstrap(
+    let bootstrap = api::spawn_bootstrap(
         a.node.clone(),
-        a.id,
-        a.base_url.clone(),
-        vec![api::cli::PeerSpec {
-            id: b.id,
-            base_url: b.base_url.clone(),
-        }],
+        peer_specs(&[b.base_url.to_string(), c.base_url.to_string()]),
     );
 
+    let nodes = [&a, &b, &c];
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let (a_leader, b_leader) = (
-                a.node.metrics().current_leader,
-                b.node.metrics().current_leader,
-            );
-            if a_leader.is_some() && a_leader == b_leader {
+            let leaders: Vec<_> = nodes
+                .iter()
+                .map(|n| n.node.metrics().current_leader)
+                .collect();
+            if leaders[0].is_some() && leaders.iter().all(|l| l == &leaders[0]) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -491,6 +504,316 @@ async fn spawn_bootstrap_drives_a_real_cluster_to_a_leader() {
     })
     .await
     .expect("cluster driven by spawn_bootstrap never elected a leader");
+    bootstrap
+        .await
+        .expect("bootstrap task")
+        .expect("bootstrap succeeds");
+
+    assert_eq!(voters(&a), nodes.iter().map(|n| n.id).collect());
+}
+
+/// The voter ids in `node`'s current membership.
+fn voters(node: &TestNode) -> std::collections::BTreeSet<Uuid> {
+    node.node
+        .metrics()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect()
+}
+
+/// The reference server's boot path, run the way `main` runs it: `api::member_id` peeks the
+/// storage and mints an id when it is fresh, then the node opens with that id. On restart the
+/// same call returns the recorded id. Opening the storage under any other id is refused, so a
+/// node cannot reuse a log and vote that were recorded under a different id.
+#[tokio::test]
+async fn a_restarted_node_keeps_the_id_its_storage_records() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("a");
+    assert_eq!(
+        recorded_instance_id(&storage(&root)).expect("peek fresh"),
+        None
+    );
+    let id = api::member_id(&storage(&root)).expect("mint");
+    let other_fresh = api::member_id(&storage(&dir.path().join("other"))).expect("mint");
+    assert_ne!(id, other_fresh, "each fresh storage gets its own id");
+    assert!(
+        !id.is_nil() && !other_fresh.is_nil(),
+        "a minted id is not nil"
+    );
+    let first = spawn_node_as(id, 19801, &root, "/raft")
+        .await
+        .expect("first boot opens the storage it just peeked");
+    first
+        .node
+        .bootstrap(std::collections::BTreeMap::from([first
+            .node
+            .self_as_member()]))
+        .await
+        .expect("bootstrap");
+    first.kill().await;
+    let _ = first.server.await;
+    drop(first.node);
+
+    let recorded = api::member_id(&storage(&root)).expect("peek");
+    assert_eq!(recorded, id);
+
+    let other = Uuid::now_v7();
+    let err = format!(
+        "{:#}",
+        spawn_node_as(other, 19801, &root, "/raft")
+            .await
+            .err()
+            .expect("a different id must be refused")
+    );
+    assert!(
+        err.contains(&id.to_string()) && err.contains(&other.to_string()),
+        "{err}"
+    );
+
+    let again = spawn_node_as(recorded, 19801, &root, "/raft")
+        .await
+        .expect("reopen with the recorded id");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if again.node.metrics().current_leader == Some(id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restarted member never led its group again under its old id");
+    let metrics: serde_json::Value = reqwest::get(format!("http://{}/cluster/metrics", again.addr))
+        .await
+        .expect("http metrics")
+        .json()
+        .await
+        .expect("decode metrics");
+    assert_eq!(metrics["id"], id.to_string());
+}
+
+/// A member whose storage is wiped comes back at the same URL with a new id, while its old id is
+/// still in the membership. Its peers keep sending RAFT requests for the old id to that URL. The
+/// node must refuse them, rather than answer for a member whose vote and log it does not have,
+/// and the remaining two members must keep the group writable.
+#[tokio::test]
+async fn a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let c_root = dir.path().join("c");
+    let a = spawn_node(19151, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19152, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19153, &c_root, "/raft").await;
+    a.node
+        .bootstrap(std::collections::BTreeMap::from([
+            a.node.self_as_member(),
+            b.node.self_as_member(),
+            c.node.self_as_member(),
+        ]))
+        .await
+        .expect("bootstrap");
+    let old_c = c.id;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if c.node.metrics().current_leader.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("c never saw a leader");
+    c.kill().await;
+    let _ = c.server.await;
+    drop(c.node);
+    std::fs::remove_dir_all(&c_root).expect("wipe c's storage");
+
+    let leader = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let leader = a.node.metrics().current_leader;
+            if let Some(id) = leader.filter(|id| *id != old_c) {
+                if b.node.metrics().current_leader == Some(id) {
+                    break if id == a.id { &a } else { &b };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a and b never agreed on a leader without c");
+
+    let wiped = spawn_node(19153, &c_root, "/raft").await;
+    assert_ne!(wiped.id, old_c, "a wiped member gets a new id");
+    assert!(
+        voters(leader).contains(&old_c),
+        "the old id is still a voter"
+    );
+
+    // A vote request addressed to the old id, at a term well past the group's.
+    let term = leader.node.metrics().current_term + 10;
+    let resp = reqwest::Client::new()
+        .post(wiped.base_url.join("raft/vote").expect("vote URL"))
+        .header(
+            event_sorcerer_sdk::routes::ES_TARGET_MEMBER,
+            old_c.to_string(),
+        )
+        .json(&openraft::raft::VoteRequest {
+            vote: openraft::Vote::new(term, a.id),
+            last_log_id: None,
+        })
+        .send()
+        .await
+        .expect("send vote");
+    assert_eq!(resp.status(), reqwest::StatusCode::MISDIRECTED_REQUEST);
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains(&old_c.to_string()) && body.contains(&wiped.id.to_string()),
+        "{body}"
+    );
+
+    // Give the leader's replication to the old id several heartbeats to reach the wiped node. It
+    // must refuse all of them, so it learns no membership, no leader and no log.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let metrics = wiped.node.metrics();
+    assert_eq!(metrics.vote.leader_id().term, 0, "the wiped node voted");
+    assert_eq!(metrics.current_leader, None);
+    assert_eq!(metrics.last_log_index, None);
+    assert_eq!(voters(&wiped), std::collections::BTreeSet::new());
+
+    leader
+        .node
+        .submit_bundle(one_event(b"two of three voters"))
+        .await
+        .expect("the remaining two members still commit");
+}
+
+/// `Cli::validate` compares URLs exactly, so a trailing `/` gets past it, for two entries that
+/// reach one peer or for an entry that reaches this instance itself. Bootstrap must then fail,
+/// naming the entry, before it initializes anything, rather than form a cluster with fewer
+/// members than `--rafts` lists or leave the node up with no cluster.
+#[tokio::test]
+async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19901, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19902, &dir.path().join("b"), "/raft").await;
+
+    let err = bootstrap_error(&a, &[b.base_url.to_string(), format!("{}/", b.base_url)]).await;
+    assert!(err.to_string().contains("reach the same member"), "{err}");
+
+    let err = bootstrap_error(&a, &[format!("{}/", a.base_url)]).await;
+    assert!(err.to_string().contains("is this instance"), "{err}");
+
+    assert_uninitialized(&a);
+}
+
+/// No membership was written: bootstrap failed before calling `initialize()`.
+fn assert_uninitialized(node: &TestNode) {
+    assert!(
+        voters(node).is_empty(),
+        "bootstrap must fail before initializing"
+    );
+}
+
+/// Bootstrap keeps waiting for a peer that is not up yet, as it must when every node of a
+/// cluster starts at once, and finishes once the peer appears.
+#[tokio::test]
+async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19905, &dir.path().join("a"), "/raft").await;
+    let bootstrap =
+        api::spawn_bootstrap(a.node.clone(), peer_specs(&["http://127.0.0.1:19906/raft"]));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap must keep retrying an unreachable peer"
+    );
+
+    let b = spawn_node(19906, &dir.path().join("b"), "/raft").await;
+    tokio::time::timeout(Duration::from_secs(10), bootstrap)
+        .await
+        .expect("bootstrap finished once the peer was up")
+        .expect("bootstrap task")
+        .expect("bootstrap succeeds");
+    assert_eq!(voters(&a), [a.id, b.id].into_iter().collect());
+}
+
+/// A peer that answers `/cluster/metrics` without an `id` is not an event-sorcerer api, and
+/// waiting will not change that, so bootstrap fails at once and names the entry.
+#[tokio::test]
+async fn spawn_bootstrap_fails_when_a_peer_reports_no_member_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19903, &dir.path().join("a"), "/raft").await;
+    let stranger = axum::Router::new().route(
+        "/cluster/metrics",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({ "current_leader": null })) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:19904")
+        .await
+        .expect("bind");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, stranger).await;
+    });
+
+    let entry = "http://127.0.0.1:19904/raft";
+    let err = bootstrap_error(&a, &[entry]).await.to_string();
+    assert!(err.contains("no member `id`"), "{err}");
+    assert!(err.contains(entry), "{err}");
+    assert_uninitialized(&a);
+}
+
+/// `--rafts` entries, parsed the way the CLI parses them.
+fn peer_specs(urls: &[impl AsRef<str>]) -> Vec<api::cli::PeerSpec> {
+    urls.iter()
+        .map(|url| url.as_ref().parse().expect("valid --rafts entry"))
+        .collect()
+}
+
+/// Runs bootstrap from `node` against `urls` and returns the error it must end with.
+async fn bootstrap_error(node: &TestNode, urls: &[impl AsRef<str>]) -> anyhow::Error {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(node.node.clone(), peer_specs(urls)),
+    )
+    .await
+    .expect("bootstrap gave up in time")
+    .expect("bootstrap task")
+    .expect_err("bootstrap must fail")
+}
+
+/// `main` must exit when bootstrap fails, and keep serving when it succeeds.
+#[tokio::test]
+async fn serve_while_bootstrapping_ends_on_a_bootstrap_failure_only() {
+    let failed = tokio::spawn(async { anyhow::bail!("bootstrap refused") });
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        api::serve_while_bootstrapping(std::future::pending(), Some(failed)),
+    )
+    .await
+    .expect("a failed bootstrap ends serving")
+    .expect_err("and the error is returned");
+    assert!(err.to_string().contains("bootstrap refused"), "{err}");
+
+    let succeeded = tokio::spawn(async { Ok(()) });
+    let still_serving = tokio::time::timeout(
+        Duration::from_millis(300),
+        api::serve_while_bootstrapping(std::future::pending(), Some(succeeded)),
+    )
+    .await;
+    assert!(
+        still_serving.is_err(),
+        "a successful bootstrap must leave the server running"
+    );
+
+    let panicked = tokio::spawn(async { panic!("bootstrap panicked on purpose") });
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        api::serve_while_bootstrapping(std::future::pending(), Some(panicked)),
+    )
+    .await
+    .expect("a panicked bootstrap ends serving")
+    .expect_err("and is reported");
+    assert!(format!("{err:#}").contains("panicked"), "{err:#}");
 }
 
 #[tokio::test]
@@ -709,10 +1032,14 @@ async fn spawn_single_member(
     ))
     .expect("url");
     let node = Arc::new(
-        EventSorcererNode::new(id, base_url.clone(), storage(storage_root))
-            .await
-            .expect("open node")
-            .with_governing_ttl(governing_ttl),
+        EventSorcererNode::new(NodeConfig {
+            instance_id: id,
+            base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
+            storage: storage(storage_root),
+        })
+        .await
+        .expect("open node")
+        .with_governing_ttl(governing_ttl),
     );
     let app = api::routes::router(node.clone(), api::routes::DEFAULT_RAFT_PREFIX, None);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
@@ -1051,8 +1378,6 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
 
     let limit = api::cli::Cli::try_parse_from([
         "api",
-        "--instance",
-        "019f5ee7-e086-7042-9404-484c9cb14449",
         "--storage-root",
         "/unused",
         "--http-addr",
@@ -1070,13 +1395,17 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
     ))
     .expect("url");
     let node = Arc::new(
-        EventSorcererNode::new(id, base_url, storage(&dir.path().join("a")))
-            .await
-            .expect("open node")
-            .with_limits(SubmissionLimits {
-                max_encoded_bytes: Some(limit),
-                max_parts: None,
-            }),
+        EventSorcererNode::new(NodeConfig {
+            instance_id: id,
+            base_url: EsNode::new(base_url).expect("valid RAFT URL"),
+            storage: storage(&dir.path().join("a")),
+        })
+        .await
+        .expect("open node")
+        .with_limits(SubmissionLimits {
+            max_encoded_bytes: Some(limit),
+            max_parts: None,
+        }),
     );
     let app = api::routes::router(node.clone(), api::routes::DEFAULT_RAFT_PREFIX, Some(limit));
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");

@@ -10,6 +10,10 @@
 //! `append` and `snapshot` send a framed binary body ([`frame`]); `vote` carries no payload
 //! and stays JSON. Every successful response is JSON: responses are small and carry no payload.
 //! An error status carries a plain-text reason.
+//!
+//! Every request, framed or JSON, names the member id that openraft addressed it to, in the
+//! [`ES_TARGET_MEMBER`] header, and a peer that is not that member answers 421. See
+//! `crate::routes` for why.
 
 pub mod frame;
 
@@ -28,6 +32,7 @@ use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
 use serde::de::DeserializeOwned;
 
+use crate::routes::ES_TARGET_MEMBER;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
@@ -91,7 +96,10 @@ impl NetworkConnection {
         // necessarily the same prefix as any other peer.
         let url = format!("{}/{}", self.base_url.as_str().trim_end_matches('/'), uri);
 
-        let request = self.client.post(&url);
+        let request = self
+            .client
+            .post(&url)
+            .header(ES_TARGET_MEMBER, self.target.to_string());
         let request = match body {
             RequestBody::Json(json) => request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -115,6 +123,22 @@ impl NetworkConnection {
         })?;
 
         let status = resp.status();
+        if status == reqwest::StatusCode::MISDIRECTED_REQUEST {
+            // The node at this URL is not `target`: most likely its storage was wiped and it came
+            // back with a new id. It stays that way until an operator changes the membership, so
+            // this is `Unreachable`, which openraft backs off on, and never a response it counts.
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
+            tracing::warn!(peer = %self.base_url, target = %self.target, rpc = uri, %body, "peer is not the member this request is addressed to");
+            return Err(Box::new(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other(format!(
+                    "peer {} is not member {} ({uri}): {body}",
+                    self.base_url, self.target
+                )),
+            ))));
+        }
         if !status.is_success() {
             let body = resp
                 .text()

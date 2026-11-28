@@ -636,6 +636,7 @@ mod tests {
             TABLES,
             INIT_SQL,
             &[],
+            |_, _| Ok(()),
         )
         .expect("open");
         let db = db.handle("test");

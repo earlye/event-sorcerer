@@ -51,7 +51,7 @@ The two remaining copies are the ones this issue is about.
 > link count (`st_nlink` as refcount), enumeration for snapshots, and
 > fsync — kept in the same per-group struct because db and bundle files
 > must agree after a crash and snapshot together. It is not a turso-`IO`
-> adapter over one `fs`: `issue-01a0c184-...-retire-instance-flag.md#take-turso-io-itself` rejected wrapping `turso_core::IO`
+> adapter over one `fs`: `resolved-01a0c184-...-retire-instance-flag.md#take-turso-io-itself` rejected wrapping `turso_core::IO`
 > (completion-based `File` makes the adapter costly). Its backend set
 > is narrower than `io`'s (object stores lack atomic rename and
 > hardlinks), and this proposal's one-filesystem constraint (hardlinks

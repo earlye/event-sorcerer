@@ -1,9 +1,12 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use anyhow::Context as _;
 use clap::Parser;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
-use uuid::Uuid;
+use event_sorcerer_sdk::types::Node;
+
+use crate::routes;
 
 /// The default for `--max-bundle-bytes`: 64 MiB, a quarter of the largest bundle measured to
 /// replicate.
@@ -19,14 +22,10 @@ use uuid::Uuid;
 /// default; that ceiling has not been measured.
 pub const DEFAULT_MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Matches `vision.md`'s `instance={uuidv7} rafts={peer},{peer},{peer}` CLI shape.
+/// Matches `vision.md`'s `rafts={peer},{peer},{peer}` CLI shape. `main` reads this member's id
+/// from its storage, or mints one when the storage is fresh.
 #[derive(Parser, Debug)]
 pub struct Cli {
-    /// This instance's own identity — also the openraft NodeId, per the issue's resolution
-    /// that the two are the same UUID, not separate identifiers.
-    #[arg(long)]
-    pub instance: Uuid,
-
     /// Caller-supplied storage root — never discovered internally, per `vision.md`'s Data
     /// storage model section.
     #[arg(long)]
@@ -36,9 +35,11 @@ pub struct Cli {
     #[arg(long)]
     pub http_addr: String,
 
-    /// Peer list as `id@raft-base-url`, comma-separated. Empty means single-member mode.
-    /// `raft-base-url` is that peer's own full RAFT peer-RPC URL (whatever prefix that peer's
-    /// operator mounted it at — not necessarily the same prefix as this instance's own).
+    /// Peer list as `raft-base-url`s, comma-separated. Empty means single-member mode. Each is
+    /// that peer's own full RAFT peer-RPC URL (whatever prefix that peer's operator mounted it
+    /// at — not necessarily the same prefix as this instance's own). Bootstrap reads each
+    /// peer's id from that peer's `/cluster/metrics`. Only a node with `--bootstrap-leader` runs
+    /// bootstrap; other nodes check this list with [`Cli::validate`] and then ignore it.
     #[arg(long, value_delimiter = ',')]
     pub rafts: Vec<PeerSpec>,
 
@@ -125,47 +126,57 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// This instance's own advertised RAFT peer-RPC URL — the bind address plus wherever
+    /// `routes::router` mounts `event_sorcerer_sdk::raft_router` (see
+    /// [`routes::DEFAULT_RAFT_PREFIX`]), since that's what peers will dial directly.
+    pub fn self_node(&self) -> anyhow::Result<Node> {
+        let invalid = || format!("invalid --http-addr `{}`", self.http_addr);
+        let url = url::Url::parse(&format!(
+            "http://{}{}",
+            self.http_addr,
+            routes::DEFAULT_RAFT_PREFIX
+        ))
+        .with_context(invalid)?;
+        Node::new(url).map_err(|e| anyhow::anyhow!("{}: {e}", invalid()))
+    }
+
     /// Cross-field validation `clap` can't express on its own: no two `--rafts` entries may
-    /// share an id, and no peer id may equal `--instance` — either would silently collide as
-    /// duplicate keys in the `BTreeMap<NodeId, Node>` built for cluster bootstrap, dropping a
-    /// member the operator intended to include with no error anywhere.
+    /// share a URL, and no peer URL may equal this instance's own. Either would make bootstrap
+    /// discover the same id twice and fail. This check compares URLs exactly, so it catches the
+    /// mistake at startup with a message that names the entry. On the bootstrap leader,
+    /// bootstrap catches the spellings it misses (`localhost` for `127.0.0.1`, say) once it reads
+    /// the peers' ids.
     pub fn validate(&self) -> anyhow::Result<()> {
+        let self_node = self.self_node()?;
         let mut seen = std::collections::HashSet::new();
-        seen.insert(self.instance);
         for peer in &self.rafts {
-            if !seen.insert(peer.id) {
-                anyhow::bail!(
-                    "duplicate peer id in --rafts (or a peer id matching --instance): {}",
-                    peer.id
-                );
+            let url = peer.node.base_url();
+            if url == self_node.base_url() {
+                anyhow::bail!("--rafts lists this instance's own URL: {url}");
+            }
+            if !seen.insert(url) {
+                anyhow::bail!("duplicate peer URL in --rafts: {url}");
             }
         }
         Ok(())
     }
 }
 
+/// One `--rafts` entry: a peer's validated RAFT base URL.
 #[derive(Clone, Debug)]
 pub struct PeerSpec {
-    pub id: Uuid,
-    pub base_url: url::Url,
+    pub node: Node,
 }
 
 impl FromStr for PeerSpec {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (id, base_url) = s
-            .split_once('@')
-            .ok_or_else(|| anyhow::anyhow!("expected `id@raft-base-url`, got `{s}`"))?;
-        let base_url = url::Url::parse(base_url).map_err(|e| {
-            anyhow::anyhow!("expected `id@raft-base-url` (a full URL), got `{s}`: {e}")
-        })?;
-        let node = event_sorcerer_sdk::types::Node::new(base_url)
+        let base_url = url::Url::parse(s)
+            .map_err(|e| anyhow::anyhow!("expected a full RAFT base URL, got `{s}`: {e}"))?;
+        let node = Node::new(base_url)
             .map_err(|e| anyhow::anyhow!("invalid `--rafts` entry `{s}`: {e}"))?;
-        Ok(Self {
-            id: Uuid::parse_str(id)?,
-            base_url: node.into_base_url(),
-        })
+        Ok(Self { node })
     }
 }
 
@@ -181,8 +192,6 @@ mod tests {
     fn base() -> Vec<&'static str> {
         vec![
             "api",
-            "--instance",
-            "019f5ee7-e086-7042-9404-484c9cb14449",
             "--storage-root",
             "/tmp/es-cli-test",
             "--http-addr",
@@ -242,55 +251,90 @@ mod tests {
     }
 
     #[test]
-    fn parses_valid_id_at_url() {
-        let spec =
-            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft")
-                .unwrap();
-        assert_eq!(spec.id.to_string(), "019f5ee7-e086-7042-9404-484c9cb14449");
-        assert_eq!(spec.base_url.as_str(), "http://127.0.0.1:9001/raft");
+    fn rafts_is_a_list_of_urls() {
+        let mut args = base();
+        args.extend([
+            "--rafts",
+            "http://127.0.0.1:9002/raft,http://127.0.0.1:9003/internal/raft",
+        ]);
+
+        let cli = Cli::try_parse_from(args).expect("URL-only peers parse");
+        cli.validate()
+            .expect("distinct peers, none of them this instance");
+
+        let urls: Vec<&str> = cli
+            .rafts
+            .iter()
+            .map(|p| p.node.base_url().as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "http://127.0.0.1:9002/raft",
+                "http://127.0.0.1:9003/internal/raft"
+            ]
+        );
     }
 
     #[test]
-    fn rejects_missing_at_separator() {
-        let err =
-            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449-http://127.0.0.1:9001/raft")
-                .unwrap_err();
-        assert!(err.to_string().contains("id@raft-base-url"));
+    fn a_peer_listed_twice_is_refused() {
+        let mut args = base();
+        args.extend([
+            "--rafts",
+            "http://127.0.0.1:9002/raft,http://127.0.0.1:9002/raft",
+        ]);
+
+        let err = Cli::try_parse_from(args)
+            .expect("parses")
+            .validate()
+            .expect_err("should be refused");
+
+        assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+
+    /// `base()` binds `127.0.0.1:9001`, so this is the URL this instance advertises.
+    #[test]
+    fn this_instances_own_url_as_a_peer_is_refused() {
+        let mut args = base();
+        args.extend(["--rafts", "http://127.0.0.1:9001/raft"]);
+
+        let err = Cli::try_parse_from(args)
+            .expect("parses")
+            .validate()
+            .expect_err("should be refused");
+
+        assert!(err.to_string().contains("own URL"), "{err}");
     }
 
     #[test]
-    fn rejects_invalid_uuid() {
-        assert!(PeerSpec::from_str("not-a-uuid@http://127.0.0.1:9001/raft").is_err());
+    fn rejects_an_id_at_url_entry() {
+        let entry = "019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft";
+        let err = PeerSpec::from_str(entry).unwrap_err().to_string();
+        assert!(err.contains("a full RAFT base URL"), "{err}");
+        assert!(err.contains(entry), "{err}");
     }
 
     #[test]
     fn rejects_addr_without_scheme() {
-        let err =
-            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@127.0.0.1:9001").unwrap_err();
-        assert!(err.to_string().contains("a full URL"));
+        let err = PeerSpec::from_str("127.0.0.1:9001").unwrap_err();
+        assert!(err.to_string().contains("a full RAFT base URL"), "{err}");
     }
 
     #[test]
     fn rejects_non_http_scheme() {
-        let err = PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@ftp://127.0.0.1:9001")
-            .unwrap_err();
+        let err = PeerSpec::from_str("ftp://127.0.0.1:9001").unwrap_err();
         assert!(err.to_string().contains("http(s)"));
     }
 
     #[test]
     fn rejects_url_with_query() {
-        let err = PeerSpec::from_str(
-            "019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft?x=1",
-        )
-        .unwrap_err();
+        let err = PeerSpec::from_str("http://127.0.0.1:9001/raft?x=1").unwrap_err();
         assert!(err.to_string().contains("query"));
     }
 
     #[test]
     fn rejects_url_with_fragment() {
-        let err =
-            PeerSpec::from_str("019f5ee7-e086-7042-9404-484c9cb14449@http://127.0.0.1:9001/raft#x")
-                .unwrap_err();
+        let err = PeerSpec::from_str("http://127.0.0.1:9001/raft#x").unwrap_err();
         assert!(err.to_string().contains("fragment"));
     }
 }
