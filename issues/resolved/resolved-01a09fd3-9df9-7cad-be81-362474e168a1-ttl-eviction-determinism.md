@@ -102,7 +102,7 @@ pre-commit and carried inside the log entry**, never `now()` read in
 `apply()` — or members compute different `delete_after` values and
 diverge." That makes the *value* replicated. It says nothing about the
 *moment of deletion*, which is the remaining half.
-`issue-019f80ab-...-events-evict-immediately.md#atomic-tier-argument` argues its
+`resolved-019f80ab-...-events-evict-immediately.md#atomic-tier-argument` argues its
 surgical eviction is a legitimate Atomic-tier computation precisely
 because it has "no ambient nondeterminism (no wall-clock dependency if
 deleting directly rather than setting `delete_after`)". The
@@ -142,7 +142,7 @@ This deletes from the **event store only**. The RAFT log is untouched:
 log entries are discarded wholesale by compaction on RAFT's own
 cadence, and the decoupling of compaction from TTL is preserved intact.
 
-`issue-019f80ab-...-events-evict-immediately.md#gc-requested` already
+`resolved-019f80ab-...-events-evict-immediately.md#gc-requested` already
 proposes an event in this shape — `es-event-kind:
 events.gc_requested`, "an explicit, on-demand 'run the eviction loop
 now, bypassing the normal nicety-duration throttling' trigger" — but
@@ -423,7 +423,7 @@ Two operative rules fall out:
   for the duration of an election or an outage. This is
   compliance-relevant rather than merely operational, given the
   secrets-in-a-topic scenario motivating
-  `issue-019f80ab-...-events-evict-immediately.md`. A bounded window
+  `resolved-019f80ab-...-events-evict-immediately.md`. A bounded window
   is defensible; it needs stating rather than discovering.
 - **Eviction work moves onto `apply()`'s critical path.** The
   chunking and pacing design at
@@ -479,7 +479,7 @@ is deferred rather than answered:**
   no longer exists as a concept. Its surgical
   `events.evict_immediately` half is unaffected — it deletes directly
   rather than setting `delete_after`, which is why its own Atomic-tier
-  argument (`issue-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`) held all along.
+  argument (`resolved-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`) held all along.
 - **What chunk size is actually right?** Currently reasoned about but
   not measured, and it is the knob trading stall length against log
   traffic. Wants a benchmark, in the same category as
@@ -504,10 +504,10 @@ is deferred rather than answered:**
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
   — `delete_after`, the governing TTL, and the `ingestion_time`
   determinism fix (`resolved-019f6bef-...-global-per-group-event-store.md#ingestion-time-is-leader-assigned`) that is this issue's precedent.
-- `issues/issue-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
-  — `events.gc_requested` (`issue-019f80ab-...-events-evict-immediately.md#gc-requested`) and the Atomic-tier
+- `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
+  — `events.gc_requested` (`resolved-019f80ab-...-events-evict-immediately.md#gc-requested`) and the Atomic-tier
   argument whose contrapositive is this issue
-  (`issue-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`).
+  (`resolved-019f80ab-...-events-evict-immediately.md#atomic-tier-argument`).
 - `issues/issue-01a08744-476f-7866-abff-c4e6e8d7f1fc-plugin-lifecycle.md`
   — the ordinary-event-fires-a-local-trigger convention
   (`issue-01a08744-...-plugin-lifecycle.md#log-anchored-trigger`, `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming`).
@@ -630,7 +630,7 @@ is deferred rather than answered:**
   backwards across many rows and manufactures a backlog instantly.
 - Q: What is the event called, and what becomes of `gc_requested`? —
   A: `events.ttl_chunk { cutoff, max_events }`. Not
-  `events.gc_requested` (`issue-019f80ab-...#gc-requested`): "requested"
+  `events.gc_requested` (`resolved-019f80ab-...#gc-requested`): "requested"
   connotes the advisory framing ADR 0005 replaced with "the carried
   cutoff is authoritative." **`gc_requested` disappears as a concept**
   — it existed to bypass the nicety-duration throttle, and with the

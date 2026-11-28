@@ -67,7 +67,7 @@ independent sibling issues (may get consolidated later):
   no longer blocked, reverse-links design resolved)
 - `issue-019f8008-...-admin-ui-generic-projection-view.md` (new — the
   generic well-known-projection view: health/topics/projections)
-- `issue-019f80ab-...-events-evict-immediately.md` (new — deferred
+- `resolved-019f80ab-...-events-evict-immediately.md` (new — deferred
   placeholder, surfaced while grilling global-per-group-event-store's
   retroactive-TTL/compliance-eviction design)
 - `issue-019f80ae-...-generational-archival.md` (new — deferred

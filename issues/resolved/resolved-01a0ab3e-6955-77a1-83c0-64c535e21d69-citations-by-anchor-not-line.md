@@ -198,7 +198,7 @@ exist today:
 - `vision.md`: `projection-writes-are-events`,
   `conditional-ordering-guard`, `two-ttls`, `placement-tiers`,
   `group-bootstrap-metadata-projections`;
-- `issue-019f80ab-...-events-evict-immediately.md`:
+- `resolved-019f80ab-...-events-evict-immediately.md`:
   `atomic-tier-argument`, `gc-requested`;
 - `issue-019f80ae-...-generational-archival.md`: `the-proposal`,
   `grace-period`.
