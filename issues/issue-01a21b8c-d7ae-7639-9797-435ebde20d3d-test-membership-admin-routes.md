@@ -74,10 +74,12 @@ a delta form is cheap.
 
 What the error paths do today, recorded by the tests and not changed:
 
-- Every refusal is a 500, including client errors: an id that is not a
-  learner, an empty set, and a request sent to a follower. Only a bad
-  `base_url` on `add-learner` gets a 400. `init` already maps its
-  client error to 400.
+- Every refusal from openraft is a 500, including client errors: an id
+  that is not a learner, an empty set, and a request sent to a
+  follower. Apart from axum's own rejections of a malformed body, only
+  a bad `base_url` on `add-learner` gets a 400. `init` already maps
+  its client error to 400. Tracked in
+  `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 - `add-learner` answers 200 at once for a URL where nothing listens,
   and for a URL whose node has a different id. It records the learner
   either way, and `change-membership` will then promote it to a voter
@@ -85,9 +87,12 @@ What the error paths do today, recorded by the tests and not changed:
   learner is up to date, but openraft counts a learner as up to date
   within `replication_lag_threshold` entries (5000 by default), so on
   a short log the call returns before anything has been replicated.
+  Tracked in
+  `issue-01a220e2-b397-7f38-a94e-5d92d289aeb0-add-learner-accepts-unchecked-learner.md`.
 - `change-membership` accepts a set without the leader. The leader
-  steps down to a learner outside the group, and the rest elect a new
-  leader.
+  steps down and is removed from the membership entirely: it reports
+  `ServerState::Learner`, but it is not a learner member. The rest
+  elect a new leader.
 
 Test harness fix: `TestNode::kill` aborted the server task, but
 `axum::serve` runs each accepted connection in its own task, so peers'

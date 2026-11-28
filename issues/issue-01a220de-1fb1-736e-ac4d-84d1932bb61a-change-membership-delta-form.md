@@ -3,10 +3,10 @@
 ## Context
 
 Split out of
-`issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`
-on 2026-11-28, after writing the end-to-end recovery test
+`issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
+The recovery test
 `a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes`
-in `api/tests/cluster.rs`.
+in `api/tests/cluster.rs` shows the current form in use.
 
 `/cluster/change-membership` takes the complete new voter set
 (`BTreeSet<Uuid>`). The recovery that ADR 0007 prescribes for a wiped

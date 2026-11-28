@@ -80,9 +80,10 @@ fn serve(
     let stop = Arc::new(tokio::sync::Notify::new());
     let signal = stop.clone();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
+        axum::serve(listener, app)
             .with_graceful_shutdown(async move { signal.notified().await })
-            .await;
+            .await
+            .expect("test server failed");
     });
     (server, stop)
 }
@@ -1827,6 +1828,25 @@ async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> 
         .expect("membership configs in /cluster/metrics")
 }
 
+/// The one voter set that `addr` reports through `/cluster/metrics`, which must be uniform.
+async fn uniform_config_over_http(addr: &str) -> std::collections::BTreeSet<Uuid> {
+    let [config]: [_; 1] = configs_over_http(addr)
+        .await
+        .try_into()
+        .expect("a uniform membership");
+    config
+}
+
+/// The learner ids in `node`'s current membership.
+fn learners(node: &TestNode) -> std::collections::BTreeSet<Uuid> {
+    node.node
+        .metrics()
+        .membership_config
+        .membership()
+        .learner_ids()
+        .collect()
+}
+
 /// Waits until `node` reports exactly `expected` as its one, uniform voter set.
 async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<Uuid>) {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1878,7 +1898,9 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     let victim = nodes.remove(victim_idx);
     let old_id = victim.id;
     victim.kill().await;
-    let _ = victim.server.await;
+    if let Err(e) = victim.server.await {
+        assert!(e.is_cancelled(), "the server task failed: {e}");
+    }
     drop(victim.node);
     std::fs::remove_dir_all(&roots[victim_idx]).expect("wipe the follower's storage");
 
@@ -1886,16 +1908,18 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     let leader = agreed_leader(&survivors).await;
 
     // Step 1: drop the dead id. The route takes the whole new set, so read the current one first.
-    let [current]: [_; 1] = configs_over_http(&leader.addr)
-        .await
-        .try_into()
-        .expect("a uniform membership");
+    let current = uniform_config_over_http(&leader.addr).await;
     assert!(current.contains(&old_id), "{current:?}");
     let without_old: std::collections::BTreeSet<Uuid> =
         current.into_iter().filter(|id| *id != old_id).collect();
     let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &without_old).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     wait_for_voters(leader, &without_old).await;
+    assert_eq!(
+        learners(leader),
+        std::collections::BTreeSet::new(),
+        "the removed id must not stay on as a learner"
+    );
 
     leader
         .node
@@ -1924,10 +1948,7 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
         "add-learner must record the new id as a learner: {membership:?}"
     );
 
-    let [current]: [_; 1] = configs_over_http(&leader.addr)
-        .await
-        .try_into()
-        .expect("a uniform membership");
+    let current = uniform_config_over_http(&leader.addr).await;
     let with_fresh: std::collections::BTreeSet<Uuid> =
         current.into_iter().chain([fresh.id]).collect();
     let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &with_fresh).await;
@@ -1967,8 +1988,8 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     .await
     .expect("the recovered member never served every event");
 
-    // It is a voter in fact, not only on paper: with the other follower gone, the leader can
-    // reach a quorum of three only through it.
+    // The recovered member counts toward the quorum: with the other follower gone, the leader
+    // can reach a majority of the three voters only through it.
     let other_follower = nodes
         .iter()
         .find(|n| n.id != leader.id)
@@ -1986,7 +2007,11 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
 }
 
 /// `change-membership` refuses a member set that openraft cannot apply, and changes nothing. Both
-/// refusals are client errors, but `respond` reports every failure as a 500.
+/// refusals are client errors, but `respond` reports every failure as a 500 (see
+/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`).
+///
+/// The texts matched here and in the follower test come from openraft 0.9's error messages, so
+/// an openraft upgrade that rewords them fails these assertions without a change in behaviour.
 #[tokio::test]
 async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2020,7 +2045,8 @@ async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set(
 }
 
 /// Only the leader can change the membership. A follower refuses both routes with a 500 whose
-/// text names the leader, so an operator has to find the leader first.
+/// text names the leader, so an operator has to find the leader first. The 500 is tracked in
+/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 #[tokio::test]
 async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2054,6 +2080,7 @@ async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
     );
 
     assert_eq!(voters(leader), before);
+    assert_eq!(learners(leader), std::collections::BTreeSet::new());
 }
 
 /// `add-learner` does not check that a learner can be reached, or that the node at its URL is
@@ -2065,7 +2092,11 @@ async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
 /// (5000 by default). A young group's whole log is shorter than that, so the call returns as soon
 /// as the leader starts replicating to the learner, whether or not anything arrives.
 ///
-/// This records the behaviour as it is today; it is not a statement that it is right.
+/// This test pins the current behaviour, which is tracked as a bug in
+/// `issue-01a220e2-b397-7f38-a94e-5d92d289aeb0-add-learner-accepts-unchecked-learner.md`.
+/// Invert its assertions when that issue is fixed.
+///
+/// A malformed `base_url` is the one case that the handler itself refuses, with a 400.
 #[tokio::test]
 async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2074,36 +2105,55 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     let c = spawn_node(19176, &dir.path().join("c"), "/raft").await;
     let leader = bootstrap_group(&[&a, &b, &c]).await;
 
-    // Nothing listens at this URL.
-    let nobody = Uuid::now_v7();
     let (status, body) = post_admin(
         &leader.addr,
         "/cluster/add-learner",
-        &serde_json::json!({ "id": nobody, "base_url": "http://127.0.0.1:19177/raft" }),
+        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "ftp://127.0.0.1:19177/raft" }),
     )
     .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(learners(leader), std::collections::BTreeSet::new());
+
+    // Nothing listens at this URL. A short timeout records that the route does not wait for the
+    // learner.
+    let at_once = Duration::from_secs(5);
+    let nobody = Uuid::now_v7();
+    let (status, body) = tokio::time::timeout(
+        at_once,
+        post_admin(
+            &leader.addr,
+            "/cluster/add-learner",
+            &serde_json::json!({ "id": nobody, "base_url": "http://127.0.0.1:19177/raft" }),
+        ),
+    )
+    .await
+    .expect("add-learner now waits for an unreachable learner");
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
 
     // A live node listens at this URL, but under a different id, so it refuses every RAFT
     // request for `mismatched` with 421.
     let other = spawn_node(19178, &dir.path().join("other"), "/raft").await;
     let mismatched = Uuid::now_v7();
-    let (status, body) = post_admin(
-        &leader.addr,
-        "/cluster/add-learner",
-        &serde_json::json!({ "id": mismatched, "base_url": other.base_url }),
+    let (status, body) = tokio::time::timeout(
+        at_once,
+        post_admin(
+            &leader.addr,
+            "/cluster/add-learner",
+            &serde_json::json!({ "id": mismatched, "base_url": other.base_url }),
+        ),
     )
-    .await;
+    .await
+    .expect("add-learner now waits for a learner whose node has a different id");
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
 
-    let membership = leader.node.metrics().membership_config;
-    let learners: std::collections::BTreeSet<Uuid> =
-        membership.membership().learner_ids().collect();
-    assert_eq!(learners, [nobody, mismatched].into_iter().collect());
+    assert_eq!(learners(leader), [nobody, mismatched].into_iter().collect());
 
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let metrics = other.node.metrics();
-    assert_eq!(metrics.last_log_index, None, "the other node took entries");
+    assert_eq!(
+        other.node.metrics().last_log_index,
+        None,
+        "the other node took entries"
+    );
     assert_eq!(voters(&other), std::collections::BTreeSet::new());
 
     // Promoting the unreachable learner also succeeds: the joint and the new configuration each
@@ -2116,8 +2166,10 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
 }
 
 /// A member set without the current leader is accepted. The leader commits the change, steps
-/// down, and is left outside the group as a learner with no leader. The remaining members elect
-/// a leader between themselves and keep committing.
+/// down, and is removed from the membership: the route passes `retain = false`, so it is not kept
+/// as a learner. It reports `ServerState::Learner`, which openraft uses for any node that is not a
+/// voter, and it has no leader. The remaining members elect a leader between themselves and keep
+/// committing.
 #[tokio::test]
 async fn change_membership_can_remove_the_leader_itself() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2143,6 +2195,7 @@ async fn change_membership_can_remove_the_leader_itself() {
     for n in &rest {
         wait_for_voters(n, &without_leader).await;
     }
+    assert_eq!(learners(new_leader), std::collections::BTreeSet::new());
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let metrics = old_leader.node.metrics();
