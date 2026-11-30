@@ -11,7 +11,7 @@ use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::types::Node;
-use event_sorcerer_sdk::{EventSorcererNode, NodeConfig};
+use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -43,6 +43,7 @@ async fn serve_with(storage_root: &Path, app_for: impl FnOnce(Groups) -> axum::R
             instance_id: Uuid::now_v7(),
             base_url: Node::new(base_url).expect("valid RAFT URL"),
             storage,
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await
         .expect("open node"),

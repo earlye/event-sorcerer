@@ -143,6 +143,7 @@ mod tests {
     use crate::storage::scratch_storage;
     use crate::types::Node;
     use crate::NodeConfig;
+    use crate::RaftTimeouts;
 
     /// A fresh, uninitialized node serving `raft_router` at the root of a local port.
     async fn serve_node() -> (Arc<EventSorcererNode>, url::Url) {
@@ -160,6 +161,7 @@ mod tests {
                 instance_id: NodeId::now_v7(),
                 base_url: Node::new(base_url.clone()).expect("valid RAFT URL"),
                 storage: scratch_storage(),
+                raft_timeouts: RaftTimeouts::default(),
             })
             .await
             .expect("open node"),

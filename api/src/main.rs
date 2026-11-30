@@ -26,6 +26,8 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Cli::parse();
     args.validate()?;
+    // Gate 1 and the transport's body ceiling use this one value.
+    let max_bundle_bytes = args.max_bundle_bytes();
 
     // One node per group, each with its own storage, its own member id and its own eviction
     // loops. The limits and loop settings are the same for every group.
@@ -40,10 +42,11 @@ async fn main() -> anyhow::Result<()> {
                 instance_id,
                 base_url: args.self_node(group.id)?,
                 storage,
+                raft_timeouts: args.raft_timeouts(),
             })
             .await?
             .with_limits(SubmissionLimits {
-                max_encoded_bytes: Some(args.max_bundle_bytes),
+                max_encoded_bytes: Some(max_bundle_bytes),
                 max_parts: args.max_bundle_parts,
             }),
         );
@@ -104,11 +107,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let app = routes::router(
-        groups,
-        routes::DEFAULT_RAFT_PREFIX,
-        Some(args.max_bundle_bytes),
-    );
+    let app = routes::router(groups, routes::DEFAULT_RAFT_PREFIX, Some(max_bundle_bytes));
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
     axum::serve(listener, app).await?;
