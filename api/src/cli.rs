@@ -140,6 +140,19 @@ pub struct Cli {
         value_parser = clap::value_parser!(u64).range(1..=event_sorcerer_sdk::ttl::MAX_MAX_EVENTS),
     )]
     pub evict_chunk_events: u64,
+
+    /// Event kinds that `/client/write` accepts, as comma-separated glob patterns (`*` and `?`).
+    /// A bundle with any part whose `es-event-kind` matches none of them is refused with a 400,
+    /// and nothing is proposed.
+    ///
+    /// The default, `*`, accepts every kind, including the kinds that only the cluster itself
+    /// should produce (`events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
+    /// `events.evict_progress`, `events.evict_completed`). A deployment that takes writes from
+    /// untrusted clients should list the kinds those clients may publish. The TTL and purge
+    /// loops do not go through this route, so narrowing the list does not affect them. See
+    /// `docs/adr/0009-publish-checks-are-optional-middleware.md`.
+    #[arg(long, value_delimiter = ',', default_value = routes::ALLOW_ALL)]
+    pub allowed_event_kinds: Vec<String>,
 }
 
 impl Cli {
@@ -235,6 +248,17 @@ mod tests {
             cli.evict_chunk_events,
             event_sorcerer_sdk::ttl::DEFAULT_MAX_EVENTS
         );
+        assert_eq!(cli.allowed_event_kinds, ["*"]);
+    }
+
+    #[test]
+    fn allowed_event_kinds_is_a_list_of_patterns() {
+        let mut args = base();
+        args.extend(["--allowed-event-kinds", "order.*,user.logged_in"]);
+
+        let cli = Cli::try_parse_from(args).expect("parses");
+
+        assert_eq!(cli.allowed_event_kinds, ["order.*", "user.logged_in"]);
     }
 
     /// The bound exists so an operator hears about a bad ceiling before any traffic, rather

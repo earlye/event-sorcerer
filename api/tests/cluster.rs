@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::routes::EventKindAllowList;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
@@ -91,7 +92,7 @@ async fn spawn_node_as(
         })
         .await?,
     );
-    let app = api::routes::router(node.clone(), raft_prefix, None);
+    let app = api::routes::router(node.clone(), raft_prefix, None, None);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1026,6 +1027,16 @@ async fn spawn_single_member(
     storage_root: &Path,
     governing_ttl: Option<u64>,
 ) -> TestNode {
+    spawn_single_member_with(port, storage_root, governing_ttl, None).await
+}
+
+/// [`spawn_single_member`], with an event-kind allow-list in front of `/client/write`.
+async fn spawn_single_member_with(
+    port: u16,
+    storage_root: &Path,
+    governing_ttl: Option<u64>,
+    event_kinds: Option<EventKindAllowList>,
+) -> TestNode {
     let id = Uuid::now_v7();
     let addr = format!("127.0.0.1:{port}");
     let base_url = url::Url::parse(&format!(
@@ -1043,7 +1054,12 @@ async fn spawn_single_member(
         .expect("open node")
         .with_governing_ttl(governing_ttl),
     );
-    let app = api::routes::router(node.clone(), api::routes::DEFAULT_RAFT_PREFIX, None);
+    let app = api::routes::router(
+        node.clone(),
+        api::routes::DEFAULT_RAFT_PREFIX,
+        None,
+        event_kinds,
+    );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1409,7 +1425,12 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
             max_parts: None,
         }),
     );
-    let app = api::routes::router(node.clone(), api::routes::DEFAULT_RAFT_PREFIX, Some(limit));
+    let app = api::routes::router(
+        node.clone(),
+        api::routes::DEFAULT_RAFT_PREFIX,
+        Some(limit),
+        None,
+    );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1740,5 +1761,213 @@ async fn purges_run_in_request_order_and_a_pass_is_bounded() {
             evict::EvictTallyBody::new(&higher_id, 2),
             evict::EvictTallyBody::new(&lower_id, 2),
         ]
+    );
+}
+
+/// Posts one event to `/client/write`, with its `es-*` headers on the request.
+async fn post_event(
+    addr: &str,
+    kind: &str,
+    topic: &str,
+    body: Vec<u8>,
+    extra: &[(&str, &str)],
+) -> reqwest::Response {
+    let mut request = reqwest::Client::new()
+        .post(format!("http://{addr}/client/write"))
+        .header(bundle::ES_EVENT_KIND, kind)
+        .header(bundle::ES_ID, Uuid::now_v7().to_string())
+        .header(bundle::ES_TOPIC, topic);
+    for (name, value) in extra {
+        request = request.header(*name, *value);
+    }
+    request.body(body).send().await.expect("http write")
+}
+
+/// A narrowed allow-list refuses a bundle with a kind it does not match, whole, before anything
+/// is proposed: a single event, and a multipart bundle where only one part is disallowed.
+#[tokio::test]
+async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member_with(
+        19721,
+        &dir.path().join("a"),
+        None,
+        Some(EventKindAllowList::new(["order.*"])),
+    )
+    .await;
+
+    let allowed = post_event(&node.addr, "order.placed", "orders", b"x".to_vec(), &[]).await;
+    assert_eq!(allowed.status(), 200);
+    let last_log_before = node.node.metrics().last_log_index;
+
+    let refused = post_event(
+        &node.addr,
+        evict::EVENTS_EVICT_PROGRESS,
+        evict::EVICT_TOPIC,
+        b"{}".to_vec(),
+        &[],
+    )
+    .await;
+    assert_eq!(refused.status(), 400);
+    let text = refused.text().await.expect("body");
+    assert!(
+        text.contains(r#"event kind "events.evict_progress" is not allowed"#),
+        "{text}"
+    );
+
+    let body = format!(
+        "--{b}\r\n{kind}: order.placed\r\n{id}: {id0}\r\n{topic}: orders\r\n\r\nfirst\r\n\
+--{b}\r\n{kind}: user.signed_up\r\n{id}: {id1}\r\n{topic}: users\r\n\r\nsecond\r\n--{b}--\r\n",
+        b = "BOUNDARY",
+        kind = bundle::ES_EVENT_KIND,
+        id = bundle::ES_ID,
+        topic = bundle::ES_TOPIC,
+        id0 = Uuid::now_v7(),
+        id1 = Uuid::now_v7(),
+    );
+    let refused = reqwest::Client::new()
+        .post(format!("http://{}/client/write", node.addr))
+        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
+        .body(body)
+        .send()
+        .await
+        .expect("http write");
+    assert_eq!(refused.status(), 400);
+    let text = refused.text().await.expect("body");
+    assert!(
+        text.contains(r#"part 1: event kind "user.signed_up" is not allowed"#),
+        "{text}"
+    );
+
+    assert_eq!(
+        node.node.metrics().last_log_index,
+        last_log_before,
+        "a refused bundle must not reach the log"
+    );
+    let rows = node.node.read_events().await.expect("read");
+    assert_eq!(rows.len(), 1, "only the allowed event may be stored");
+    assert_eq!(rows[0].event_kind, "order.placed");
+}
+
+/// The default list, `*`, lets through an ordinary kind and a kind on a reserved `es.*` topic.
+#[tokio::test]
+async fn the_default_kind_allow_list_allows_everything() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member_with(
+        19722,
+        &dir.path().join("a"),
+        None,
+        Some(EventKindAllowList::default()),
+    )
+    .await;
+
+    let ordinary = post_event(&node.addr, "order.placed", "orders", b"x".to_vec(), &[]).await;
+    assert_eq!(ordinary.status(), 200);
+
+    let request = evict::EvictRequestBody::new(Uuid::now_v7().to_string(), "physical");
+    let reserved = post_event(
+        &node.addr,
+        evict::EVENTS_EVICT_IMMEDIATELY,
+        evict::EVICT_TOPIC,
+        request.encode(),
+        &[("content-type", "application/json")],
+    )
+    .await;
+    assert_eq!(reserved.status(), 200);
+
+    let kinds: Vec<String> = node
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|e| e.event_kind)
+        .collect();
+    assert_eq!(kinds, ["order.placed", evict::EVENTS_EVICT_IMMEDIATELY]);
+}
+
+/// The TTL and purge loops propose their internal kinds through `submit_bundle`, not through
+/// `/client/write`, so a list that refuses those kinds from clients leaves both loops working.
+#[tokio::test]
+async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member_with(
+        19723,
+        &dir.path().join("a"),
+        None,
+        Some(EventKindAllowList::new([
+            "test.*",
+            evict::EVENTS_EVICT_IMMEDIATELY,
+        ])),
+    )
+    .await;
+
+    let refused = post_event(
+        &node.addr,
+        event_sorcerer_sdk::ttl::EVENTS_TTL_CHUNK,
+        event_sorcerer_sdk::ttl::TTL_TOPIC,
+        b"{}".to_vec(),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        refused.status(),
+        400,
+        "the layer must be in front of the route"
+    );
+
+    let expiring = post_event(
+        &node.addr,
+        "test.happened",
+        "ttl-test",
+        b"x".to_vec(),
+        &[(bundle::ES_TTL, "1")],
+    )
+    .await;
+    assert_eq!(expiring.status(), 200);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let proposed = TtlManager::new(node.node.clone())
+        .run_once()
+        .await
+        .expect("ttl pass");
+    assert_eq!(proposed, 1);
+    assert!(node.node.read_events().await.expect("read").is_empty());
+
+    let root = Uuid::now_v7();
+    node.node
+        .submit_bundle(Bundle::single(linked_event(root, b"R", "unrelated", root)))
+        .await
+        .expect("submit root");
+    let request = evict::EvictRequestBody::new(root.to_string(), "physical");
+    let requested = post_event(
+        &node.addr,
+        evict::EVENTS_EVICT_IMMEDIATELY,
+        evict::EVICT_TOPIC,
+        request.encode(),
+        &[("content-type", "application/json")],
+    )
+    .await;
+    assert_eq!(requested.status(), 200);
+
+    PurgeManager::new(node.node.clone())
+        .run_once()
+        .await
+        .expect("purge pass");
+    let kinds: Vec<String> = node
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .map(|e| e.event_kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            evict::EVENTS_EVICT_IMMEDIATELY,
+            evict::EVENTS_EVICT_PROGRESS,
+            evict::EVENTS_EVICT_COMPLETED,
+        ],
+        "the root is purged, and the loop records its progress and completion"
     );
 }

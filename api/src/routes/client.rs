@@ -18,6 +18,7 @@ use axum::routing::post;
 use axum::Json;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::validate::RejectionReport;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::types::AppResponse;
@@ -30,17 +31,38 @@ use openraft::error::RaftError;
 use serde::Serialize;
 
 use super::respond;
+use super::EventKindAllowList;
 
 /// The body limit is attached to the write route alone, not to the whole router: `/client/read`
 /// takes no body, and a router-wide layer would either miss later-added routes or strip the
 /// default guard from routes that have nothing to do with bundles (see `routes::router`).
-pub fn router(max_bundle_bytes: Option<usize>) -> Router<Arc<EventSorcererNode>> {
+///
+/// With no `event_kinds` the write route is the plain handler, so leaving the allow-list out
+/// adds nothing to the write path.
+pub fn router(
+    max_bundle_bytes: Option<usize>,
+    event_kinds: Option<EventKindAllowList>,
+) -> Router<Arc<EventSorcererNode>> {
     let limit = match max_bundle_bytes {
         Some(max) => DefaultBodyLimit::max(max),
         None => DefaultBodyLimit::disable(),
     };
+    let write_route = match event_kinds {
+        None => post(write),
+        Some(kinds) => {
+            let kinds = Arc::new(kinds);
+            post(
+                move |State(node): State<Arc<EventSorcererNode>>,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    let kinds = Arc::clone(&kinds);
+                    async move { write_allowed(node, &kinds, headers, body).await }
+                },
+            )
+        }
+    };
     Router::new()
-        .route("/client/write", post(write).layer(limit))
+        .route("/client/write", write_route.layer(limit))
         .route("/client/read", get(read))
 }
 
@@ -127,35 +149,58 @@ async fn write(
     let message = message_from_request(&headers, &body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bundle rejected: {e}")))?;
 
-    match node.submit(message).await {
-        Ok(r) => Ok(Json(r.into())),
-        Err(e) => {
-            // A write landing on a non-leader is routine, expected traffic in a healthy
-            // multi-node cluster — not a server fault. Map it to 503 (retry elsewhere) rather
-            // than the general 500 `respond()` uses, so HTTP-status-based monitoring doesn't
-            // see ordinary follower traffic as a failure, and so callers get a status they can
-            // sensibly retry on.
-            if let Some(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) =
-                e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()
-            {
-                tracing::info!(leader = ?fwd.leader_id, "client/write: not the leader");
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("not the leader; forward to: {:?}", fwd.leader_node),
-                ));
-            }
-            // A Gate 1 rejection is the caller's bug, not the server's: 400, with the aggregated
-            // report naming every problem rather than only the first.
-            if e.downcast_ref::<event_sorcerer_sdk::bundle::validate::RejectionReport>()
-                .is_some()
-            {
-                tracing::info!(error = %e, "client/write: rejected at gate 1");
-                return Err((StatusCode::BAD_REQUEST, e.to_string()));
-            }
-            tracing::warn!(operation = "client/write", error = %e, "request failed");
-            Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-        }
+    node.submit(message)
+        .await
+        .map(|r| Json(r.into()))
+        .map_err(submit_error)
+}
+
+/// [`write`] with the event-kind allow-list in front of it. The bundle is decoded once, checked,
+/// and handed to `submit_bundle`, so the check costs no second decode.
+async fn write_allowed(
+    node: Arc<EventSorcererNode>,
+    kinds: &EventKindAllowList,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<WriteResponseBody>, (StatusCode, String)> {
+    let message = message_from_request(&headers, &body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("bundle rejected: {e}")))?;
+
+    let bundle = node
+        .decode_submission(&message)
+        .map_err(|e| submit_error(e.into()))?;
+    if let Err(report) = kinds.check(&bundle) {
+        tracing::info!(error = %report, "client/write: event kind not allowed");
+        return Err((StatusCode::BAD_REQUEST, report.to_string()));
     }
+    node.submit_bundle(bundle)
+        .await
+        .map(|r| Json(r.into()))
+        .map_err(submit_error)
+}
+
+fn submit_error(e: anyhow::Error) -> (StatusCode, String) {
+    // A write landing on a non-leader is routine, expected traffic in a healthy multi-node
+    // cluster — not a server fault. Map it to 503 (retry elsewhere) rather than the general 500
+    // `respond()` uses, so HTTP-status-based monitoring doesn't see ordinary follower traffic as
+    // a failure, and so callers get a status they can sensibly retry on.
+    if let Some(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) =
+        e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()
+    {
+        tracing::info!(leader = ?fwd.leader_id, "client/write: not the leader");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("not the leader; forward to: {:?}", fwd.leader_node),
+        );
+    }
+    // A Gate 1 rejection is the caller's bug, not the server's: 400, with the aggregated report
+    // naming every problem rather than only the first.
+    if e.downcast_ref::<RejectionReport>().is_some() {
+        tracing::info!(error = %e, "client/write: rejected at gate 1");
+        return (StatusCode::BAD_REQUEST, e.to_string());
+    }
+    tracing::warn!(operation = "client/write", error = %e, "request failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
 async fn read(

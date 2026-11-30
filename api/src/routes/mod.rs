@@ -1,6 +1,10 @@
 mod admin;
 mod client;
+mod event_kinds;
 mod events;
+
+pub use event_kinds::EventKindAllowList;
+pub use event_kinds::ALLOW_ALL;
 
 use std::sync::Arc;
 
@@ -41,14 +45,20 @@ pub const DEFAULT_RAFT_PREFIX: &str = "/raft";
 ///
 /// Layer placement is load-bearing, not stylistic. `Router::layer` applies only to routes already
 /// added, so a layer added before `.nest(...)` silently misses every nested route.
+///
+/// `event_kinds`, when present, refuses a `/client/write` bundle with a 400 if any part's
+/// `es-event-kind` matches none of its patterns. `None` leaves the check out entirely, for a
+/// deployment where nothing untrusted reaches the write path
+/// (`docs/adr/0009-publish-checks-are-optional-middleware.md`).
 pub fn router(
     node: Arc<EventSorcererNode>,
     raft_prefix: &str,
     max_bundle_bytes: Option<usize>,
+    event_kinds: Option<EventKindAllowList>,
 ) -> Router {
     Router::new()
         .merge(admin::router())
-        .merge(client::router(max_bundle_bytes))
+        .merge(client::router(max_bundle_bytes, event_kinds))
         .merge(events::router())
         .with_state(node.clone())
         .nest(

@@ -70,7 +70,7 @@ async fn serve_with(
 
 async fn serve(storage_root: &Path) -> Server {
     serve_with(storage_root, |node| {
-        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None)
+        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None, None)
     })
     .await
 }
@@ -449,7 +449,7 @@ async fn a_malformed_bound_is_a_400() {
 async fn the_read_routes_coexist_with_the_subscribe_route() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve_with(dir.path(), |node| {
-        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None).route(
+        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None, None).route(
             "/events/v1/:group/subscribe/:topic",
             axum::routing::get(|| async { "subscribe stub" }),
         )

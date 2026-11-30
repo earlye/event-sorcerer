@@ -154,11 +154,24 @@ impl EventSorcererNode {
     }
 
     /// Publishes a bundle supplied as an encoded MIME message — the raw `POST` body, or a
-    /// WebSocket frame's payload. Decodes it and delegates to [`Self::submit_bundle`].
+    /// WebSocket frame's payload. Decodes it with [`Self::decode_submission`] and delegates to
+    /// [`Self::submit_bundle`].
     ///
     /// Failures are real [`RejectionReport`]s, not look-alike strings, so a transport can
     /// classify them by downcast and answer 400 rather than 500.
+    ///
+    /// Like [`Self::submit_bundle`], this does not refuse cluster-internal event kinds; see
+    /// there.
     pub async fn submit(&self, message: Vec<u8>) -> anyhow::Result<AppResponse> {
+        let bundle = self.decode_submission(&message)?;
+        self.submit_bundle(bundle).await
+    }
+
+    /// Applies this node's byte and part limits to an encoded MIME message, then decodes it.
+    ///
+    /// This is the first half of [`Self::submit`], for a caller that needs to inspect the
+    /// decoded bundle before handing it to [`Self::submit_bundle`] without decoding twice.
+    pub fn decode_submission<'a>(&self, message: &'a [u8]) -> Result<Bundle<'a>, RejectionReport> {
         // Both limits are checked before `decode` allocates anything, because both bound work
         // `decode` would otherwise already have done.
         //
@@ -169,24 +182,22 @@ impl EventSorcererNode {
         // expensive to materialize, so checking it only after `decode` would let a 100-part
         // limit be reached by way of millions of already-allocated parts.
         if let Some(rejection) = check_encoded_size(message.len(), &self.limits) {
-            return Err(RejectionReport::single(rejection).into());
+            return Err(RejectionReport::single(rejection));
         }
         if let Some(max) = self.limits.max_parts {
-            let parts = bundle::count_parts(&message).map_err(|e| {
+            let parts = bundle::count_parts(message).map_err(|e| {
                 RejectionReport::single(Rejection::submission(format!("malformed bundle: {e}")))
             })?;
             if parts > max {
                 return Err(RejectionReport::single(Rejection::submission(format!(
                     "bundle has {parts} parts, over the {max}-part limit"
-                )))
-                .into());
+                ))));
             }
         }
 
-        let bundle = bundle::decode(&message).map_err(|e| {
+        bundle::decode(message).map_err(|e| {
             RejectionReport::single(Rejection::submission(format!("malformed bundle: {e}")))
-        })?;
-        self.submit_bundle(bundle).await
+        })
     }
 
     /// Runs Gate 1, stamps the bundle, and proposes it as one RAFT log entry.
@@ -208,6 +219,15 @@ impl EventSorcererNode {
     /// that sound is `decode(encode(b)).parts == b.parts`, with outer headers preserved except
     /// for `Content-Type`, which [`bundle::encode`] owns — see its docs, and the codec's
     /// round-trip tests.
+    ///
+    /// Neither this nor [`Self::submit`] refuses cluster-internal event kinds:
+    /// `events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
+    /// `events.evict_progress` and `events.evict_completed`. Only the cluster itself should
+    /// produce these, and a bundle carrying one is applied like any other, so it can evict data
+    /// early or fake a purge's record. A caller that passes untrusted input must filter them
+    /// out first, for example with the `api` crate's event-kind allow-list layer. See
+    /// `docs/adr/0009-publish-checks-are-optional-middleware.md`. `events.evict_immediately` is
+    /// a client-facing kind; gating it by role is left to the future RBAC layer.
     pub async fn submit_bundle(&self, mut bundle: Bundle<'_>) -> anyhow::Result<AppResponse> {
         let validators: Vec<&dyn BundleValidator> =
             self.validators.iter().map(AsRef::as_ref).collect();

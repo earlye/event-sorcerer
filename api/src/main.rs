@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         node,
         routes::DEFAULT_RAFT_PREFIX,
         Some(args.max_bundle_bytes),
+        Some(routes::EventKindAllowList::new(&args.allowed_event_kinds)),
     );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);

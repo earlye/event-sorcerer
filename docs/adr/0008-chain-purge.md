@@ -107,6 +107,9 @@ the purge would delete the record that it reports against.
   can request a purge, or publish a fake progress event that a
   completion total would count. Gating the reserved kinds as a group is
   a follow-up; `events.ttl_chunk` has the same gap today.
+  Later note: `api` now has an opt-in event-kind allow-list layer on
+  `POST /client/write` (ADR 0009) that can refuse these kinds, but the
+  reference `api` allows every kind by default.
 - **The checkpoint format changed** from a bare list of events to
   events plus ongoing purges, and the group db gained a core table. A
   db created before this change has an incomplete set of core tables,
