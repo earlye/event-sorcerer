@@ -84,3 +84,12 @@ Open questions:
   replaced by `promote-learners` then `remove-voters`, which never
   lowers the voter count in between. Rewrite the recovery runbook in
   `dev-cluster/tmprocs.yml` to use the new routes.
+
+### 2026-11-30
+
+- Q: Should `remove-voters` refuse to remove the current leader? — A:
+  No, allow it as today. openraft hands over leadership, and refusing
+  would leave no way to remove a leader, since there is no route that
+  moves leadership. With a delta, the leader's id has to be named on
+  purpose, so the accidental removal that the absolute form allowed
+  goes away.
