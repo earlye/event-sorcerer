@@ -77,3 +77,10 @@ Open questions:
   current membership, which removes the read-then-write (TOCTOU) race
   of the absolute form; the user wants that race gone. "Voter" is
   recorded in `CONTEXT.md` as a synonym of Voting member.
+- Q: Keep or retire the absolute form (`/cluster/change-membership`)?
+  — A: Retire it, in this PR. It has no callers outside the tests, and
+  it is the only form with the read-then-write race. Each of its 7 test
+  call sites maps onto a delta route. A one-call swap of voters is
+  replaced by `promote-learners` then `remove-voters`, which never
+  lowers the voter count in between. Rewrite the recovery runbook in
+  `dev-cluster/tmprocs.yml` to use the new routes.
