@@ -45,26 +45,45 @@ not in RAFT.
 
 ## Scope
 
-- Accept "remove these ids" and "add these learner ids as voters" on
-  `/cluster/change-membership`, or on new routes, alongside the
-  absolute set. The request shape is open: a tagged body such as
-  `{"remove": [...]}` / `{"add": [...]}`, or separate routes.
-- Keep the absolute form, or decide to retire it, and say which.
-- Update the recovery test to use the delta form, so it no longer
-  reads `/cluster/metrics` to build the set.
+Decided in the grill (see the log below):
 
-Open questions:
-
-- Should removing the current leader through the delta form be
-  refused, or allowed as it is today?
-- Should removing an id that is not a voter be an error or a no-op?
+- Add `POST /cluster/remove-voters` and `POST /cluster/promote-learners`.
+  Each takes a bare JSON array of ids. They pass
+  `ChangeMembers::RemoveVoters` and `ChangeMembers::AddVoterIds` to
+  `Raft::change_membership` with `retain=false`, as today.
+- Retire `POST /cluster/change-membership` and the SDK's absolute-set
+  `change_membership` in the same change.
+- Both routes are idempotent. An id that is already in the target
+  state (not a voter, for `remove-voters`; already a voter, for
+  `promote-learners`) is a no-op, so a retry after a lost ack gets a
+  200 rather than an error.
+- On success, both routes respond with the resulting voter set, taken
+  from the membership in openraft's `ClientWriteResponse`. That is how
+  an operator sees a typo: after `remove-voters [typo]`, the member
+  they meant to remove is still listed.
+- An empty array is a 400.
+- `promote-learners` with an id that is neither a learner nor a voter
+  stays an error (openraft's `LearnerNotFound`). Removing every voter
+  stays openraft's `EmptyMembership` error. Removing the leader is
+  allowed. openraft errors keep today's 500 mapping; the
+  admin-client-errors-as-500 issue owns status codes for those.
+- Move every test that posts to `change-membership` onto the delta
+  routes. The recovery test must no longer read `/cluster/metrics` to
+  build a set. Add tests for the idempotent retry of each route, the
+  typo case (the response still lists the intended id), and the empty
+  array.
+- Rewrite the recovery runbook in `dev-cluster/tmprocs.yml` to use the
+  new routes.
 
 ## Relevant files
 
 - `api/src/routes/admin.rs` — `change_membership`.
 - `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::change_membership`.
-- `api/tests/cluster.rs` —
-  `a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes`.
+- `api/tests/cluster.rs` — 7 call sites in 5 tests, including
+  `a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes`
+  and `change_membership_can_remove_the_leader_itself`.
+- `dev-cluster/tmprocs.yml` — the recovery runbook.
+- `CONTEXT.md` — Voting member / voter.
 
 ## Grill Log
 
@@ -93,3 +112,13 @@ Open questions:
   moves leadership. With a delta, the leader's id has to be named on
   purpose, so the accidental removal that the absolute form allowed
   goes away.
+- Q: What happens when an id doesn't fit the route (not a voter, already
+  a voter, not a learner, empty array)? — A: First recommendation was a
+  400 for all of them. The user pointed out that this breaks
+  idempotency: a retry after a lost ack would get a 400 for a change
+  that succeeded. For `remove-voters`, a removed voter (with
+  `retain=false`) looks the same as a typo'd id, so the route can't
+  tell them apart. Settled: both routes are idempotent no-ops for ids
+  already in the target state, and they respond with the resulting
+  voter set so that a typo is visible. Promoting an id that is neither
+  a learner nor a voter stays an error, and an empty array is a 400.
