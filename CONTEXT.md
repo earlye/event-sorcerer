@@ -73,10 +73,11 @@ on a submission that never lands, and it is on its way out.
 The one topic that trivially exists the moment its group does, because
 its name is the group's own id rather than a well-known string. This
 is where control-plane events publish — `group.created`,
-`group.configured`, `topic.created`, `topic.renamed` and their
-projection-type equivalents — which is what closes the chicken-and-egg
-problem of creating a group's very first topic. Being derivable from
-the group id is the whole reason it gets this status: a topic named by
+`group.configured`, `topic.created` and `topic.renamed` — which is
+what closes the chicken-and-egg problem of creating a group's very
+first topic. A projection type has no control-plane events of its own:
+it is a topic, registered by `topic.created` with `asProjection: true`.
+Being derivable from the group id is the whole reason it gets this status: a topic named by
 a fixed string would itself need a `topic.created` to be discoverable.
 _Avoid_: "group-config topic" — group configuration is carried by
 `group.configured` events *in* the group-topic and read back from the
@@ -91,12 +92,28 @@ multiple instances and multiple groups.
 _Avoid_: nothing — this is the correct, retained sense of the word.
 
 **Projection**:
-The derived, current state of an entity, computed by an external projector
-from events and readable back — both the write side (`PUT
-/projections/v1/{group}/{type}/{id}`) and the read side (`GET
-/projections/v1/{group}/{type}[/{id}]`) are the same concept, addressed two
-ways.
-_Avoid_: snapshot (retired — see Flagged ambiguities)
+The derived, current state of an entity, computed by a projector from
+events and readable back. A projection type is a **Topic** registered
+with `asProjection: true`, so writing and reading a projection are the
+same concept addressed two ways: a projector writes it by publishing a
+`projection-entry.upserted` or `projection-entry.deleted` event into
+that topic, like any other event, and a client reads it — or subscribes
+to it — as that topic's entries. A write replaces the entity's current
+state rather than adding to a history. It goes through consensus unless
+its projection type opts out.
+_Avoid_: snapshot (retired — see Flagged ambiguities); "projection
+type" as something separate from a topic
+
+**Left-view**:
+What a subscriber to a projection type is told when an entity it was
+watching stops matching that subscription's filter: the entity still
+exists, but it is no longer in the subscriber's view. It is delivered
+to that one subscriber only, and is never an event in the log. A
+subscriber is not told when an entity starts matching; it simply
+receives the entity's current state as an upsert.
+_Avoid_: "deleted" (the entity was not deleted); "hidden" (reads as
+redaction or an authorization denial — a filter is never a security
+boundary)
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's
@@ -363,7 +380,7 @@ replaced by **Group** or **Instance** depending on which was actually
 meant in context.
 
 **"Snapshot" was overloaded across two *unrelated* concepts.** The
-projected-entity read/write concept (`GET`/`PUT` on a projection) and
+projected-entity read/write concept (reading and writing a projection) and
 RAFT's own internal log-compaction artifact happened to share a name,
 despite having nothing to do with each other — one is a public API
 resource, the other is a consensus-protocol implementation detail. There

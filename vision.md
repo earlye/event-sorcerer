@@ -233,7 +233,8 @@ a downstream — so those entries are purely informational labels.
 
 <a name="external-projector-model"></a>
 External projector processes subscribe to the event stream (HTTP/WS)
-and `PUT` derived entity state back into the service. The service
+and publish derived entity state back into the service as ordinary
+`projection-entry.upserted` events (below). The service
 itself does not run projection logic — it hosts the log, the
 subscription fan-out, and the resulting projection store. This keeps
 projection logic (which is where business complexity lives) fully
@@ -246,11 +247,13 @@ projection types that specifically want them.
 
 **Prefer many small, independently-composable projection types over
 few large ones — this is a read-complexity-vs-write-complexity trade,
-and read complexity wins.** A client that wants to stay live subscribes
-to source events and runs its own local projector (Client model), not
-to a projection directly — so a monolithic entity fed by every event
-type forces every consumer to filter a shared firehose client-side just
-to find the slice it cares about. Fine-grained decomposition (e.g. a
+and read complexity wins.** A client that wants to stay live either
+subscribes to source events and runs its own local projector, or
+subscribes to a projection type directly and receives its current rows
+and then each upsert (Client model) — and either way a monolithic
+entity fed by every event type forces every consumer to filter a
+shared firehose just to find the slice it cares about. Fine-grained
+decomposition (e.g. a
 game's universe state as many independently-projected per-entity types,
 not one universe-wide document) lets a client subscribe to only what it
 needs, and lets the server fan out only that slice — the same reasoning
@@ -286,8 +289,13 @@ longer a separate `PUT` endpoint. (Named `projection-entry.upserted`,
 not the shorter `projection`, specifically to avoid colliding with
 `{entity}.created`-style events *about* projection types generally.)
 The only real difference is what `apply()`'s demux step does with a
-committed entry: append it into `{topic}_events` (subject to TTL), or
-upsert it (replace-by-`es-id`) into `{type}_projections`. Explicit
+committed entry: append it into the group's shared event store,
+`es_events` (subject to event-window TTL;
+`docs/adr/0004-one-shared-event-store-table-per-group.md`), or upsert
+it (replace-by-`es-id`) into `{type}_projections` — and *only* there:
+an applied `projection-entry.upserted` never also writes an `es_events`
+row, so there is no durable upsert history beyond the RAFT log, which
+keeps it until compaction. Explicit
 deletion follows the same shape: a distinct reserved kind,
 `es-event-kind: projection-entry.deleted`, reusing `es-topic`/`es-id`,
 no body needed. <a name="conditional-ordering-guard"></a>
@@ -299,14 +307,16 @@ out-of-order write can't clobber a newer one in either direction —
 this is complementary to TTL, not a replacement for it: TTL is ambient
 expiry for state nobody's touched in a while, explicit delete is for
 an entity's lifecycle ending before that window would ever close.
-Whether an External-tier
-write should default to going through full RAFT consensus (generally
-preferable — durable, replicated) with a tunable escape hatch for
-when latency matters more than that durability, and whether that
-escape hatch is a new axis or an extreme point on an existing
-Durability tiers axis, is one of several open consequences of this
-unification not yet fully checked through — see the tracked issue for
-this.
+
+<a name="projection-writes-default-to-consensus"></a>
+**Projection writes go through RAFT consensus by default**, External
+tier included — durable and replicated like any other event. Skipping
+consensus is a per-projection-type opt-out (`consensus: required |
+bypass`, default `required`) for when latency matters more than that
+durability, and it is a fourth Durability tiers axis rather than an
+extreme point on an existing one (Durability tiers, per topic). This
+was one of several open consequences of the unification; they are
+settled in `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
 <a name="two-ttls"></a>
 
@@ -348,7 +358,7 @@ persistence, periodic RDB snapshot, `appendfsync always/everysec/no`)
 are both existing, widely-used examples of exactly this tradeoff
 already made in production systems this vision otherwise replaces.
 
-This decomposes into at least three largely independent axes, not one:
+This decomposes into at least four largely independent axes, not one:
 
 1. **Does a write need `fsync`'d durability before being considered
    committed, or is in-memory (or OS-page-cache-only) sufficient?**
@@ -386,6 +396,16 @@ This decomposes into at least three largely independent axes, not one:
    tolerate ever notifying a subscriber about a write that gets undone.
    Same per-topic granularity as the other two axes, not a global
    setting.
+4. **Does a projection write go through RAFT consensus at all?**
+   (`consensus: required | bypass`, per projection type, default
+   `required`.) The first three axes all assume consensus happens and
+   tune *how*; this one skips it, which is why it is its own axis rather
+   than an extreme point on one of them. A bypassed write is the one
+   stated exception to "all projection state is apply-visible"; the
+   conditional-ordering guard (Projections) still orders it, and
+   row-granular MVCC means concurrent bypassed writes to different
+   entities do not contend. Declared, not built
+   (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
 
 These are orthogonal, so the interesting middle points matter as much
 as the two extremes — quorum-acknowledged but not `fsync`'d (durable
@@ -470,9 +490,10 @@ check.
 The strongest motivating case connects directly to Durability tiers,
 above: a topic tuned for near-zero write-to-readable latency doesn't
 actually deliver that end-to-end if the thing clients read (`GET
-/projections`) is a projection that still waits on an external
-projector's full network round trip (subscribe delivery, compute,
-`PUT` back). For that tier to mean anything to a client reading
+/topics/v1/...` on a projection type) is a projection that still waits
+on an external projector's full network round trip (subscribe
+delivery, compute, publishing the upsert back). For that tier to mean
+anything to a client reading
 projected state, projection updates need to happen without that hop —
 which is what an in-process projector gives you.
 
@@ -481,8 +502,9 @@ default.** The baseline from Projections is unchanged: an ordinary
 external, networked projector — any process, anywhere, including a
 plain client (Client model's "Push + local projection" is exactly this
 — a client subscribing and projecting, no different in kind from a
-dedicated backend projector service) — subscribing and `PUT`-ing back
-over HTTP/WS. That remains the right default for most projection
+dedicated backend projector service) — subscribing and publishing
+`projection-entry.upserted` events back over HTTP/WS. That remains the
+right default for most projection
 types, and needs none of what follows. Everything below is for the
 minority of projection types that specifically want to skip the
 network hop or need stronger-than-eventual consistency; every
@@ -556,16 +578,20 @@ mapping:
   consistency for a specific projection" achievable without paying
   full cross-replica determinism discipline for *every* in-consensus
   projection.
-- **External** — outside consensus entirely. Conceptually the same
-  relationship an external projector already has to the log (consuming
-  an already-committed, already-ordered event, computing a
+- **External** — the projector runs outside consensus. Conceptually the
+  same relationship an external projector already has to the log
+  (consuming an already-committed, already-ordered event, computing a
   projection), just colocated in-process for latency instead of
   running as a separate networked process. No determinism requirement,
   no leader commit-path cost — at the price of the same per-replica
   eventual-consistency the system already tolerates for ordinary
   external projectors. The right default for most projection types;
   Atomic and Durable-Relayed exist for the ones that specifically need
-  more.
+  more. Only the projector's *computation* is outside consensus: the
+  write it produces is an ordinary `projection-entry.upserted` event
+  and goes through consensus by default, like any external projector's.
+  Only a projection type that opts out (`consensus: bypass`, the fourth
+  Durability tiers axis) skips consensus for the write itself.
 
 Only Atomic and Durable-Relayed need new core mechanism — a way for a
 leader (or every replica, for Atomic) to invoke a projector and have
@@ -1179,7 +1205,7 @@ deployment nuance:
 
 1. **`event-sorcerer-sdk`** — the actual engine: RAFT, storage,
    windowing/TTL, ordering, causal tracing, and the
-   publish/subscribe/PUT/GET operations, exposed as a direct in-process
+   publish/subscribe/read operations, exposed as a direct in-process
    Rust API — function calls, plus callbacks for anything push-shaped
    (a new event arriving on a subscribed topic). No networking, no
    wire serialization for its own API surface (it still serializes for
@@ -1189,8 +1215,9 @@ deployment nuance:
    wasteful and friction-prone on iOS specifically.
 2. **`api`** — a thin HTTP/WS shell around `event-sorcerer-sdk`, translating
    the wire protocol (`POST /events/v1/{group}`, `GET`/WS
-   `/events/v1/{group}/subscribe`, `PUT /projections/v1/...`, `GET
-   /projections/v1/...`) into direct calls against it. This is "the
+   `/topics/v1/{group}/{topic}/subscribe`, `GET
+   /topics/v1/{group}/{topic}[/entry/{id}]`) into direct calls against
+   it. This is "the
    event-sorcerer binary" as described
    everywhere else in this doc — for k8s/docker-compose/laptop-as-
    daemon deployments, `api` links `event-sorcerer-sdk` into *one*
@@ -1435,15 +1462,28 @@ projection routes below were specified with.
   topic hosted by `{group}`. Caller supplies event kind, topic (always
   required — see Carrying causal-tracing metadata over the wire),
   payload, and identity (for idempotency); the service assigns the
-  RAFT-log-ordered sequence.
-- **`GET /events/v1/{group}/subscribe/{topic}`** (upgraded to
+  RAFT-log-ordered sequence. This is also how a projection is written
+  (`projection-entry.upserted` / `.deleted`, Core model > Projections).
+
+<a name="write-events-read-topics"></a>
+**You write events and read topics.** Writes are scoped to the group,
+because one bundle can span topics; every read is scoped to one topic,
+under `/topics/v1`, whether that topic is an ordinary event stream or
+a projection type (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
+A topic's sub-resources (`entry/{id}`, `subscribe`) have fixed names
+after the topic segment, so they never compete with a topic name or an
+id.
+
+- **`GET /topics/v1/{group}/{topic}/subscribe`** (upgraded to
   WebSocket) — subscribe to one topic's event stream, cursor-based and
   filterable (see Subscribing: WebSocket, cursors, and filtering,
   below). The same connection carries ack/nack and follow-on events
   back to the server (Event handlers), and can equally be used to
   publish independently of any subscription, since a bundle publish is
-  the identical wire shape regardless of transport.
-- **`GET`/`HEAD /events/v1/{group}/{topic}/{id}`** — point-lookup one
+  the identical wire shape regardless of transport. On a projection
+  type, it streams the current rows and then each upsert or delete
+  (Subscribing, below).
+- **`GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}`** — point-lookup one
   event by id, plain HTTP (no WebSocket upgrade), for a client that
   just wants a single fetch — walking `es-links` one hop at a time,
   say — rather than a subscription. `GET` returns the full envelope
@@ -1453,7 +1493,7 @@ projection routes below were specified with.
   event-stream viewer rendering summary cards before lazily fetching
   bodies on demand). `404` if the event doesn't exist, whether never
   published or already TTL-evicted.
-- **`GET`/`HEAD /events/v1/{group}/{topic}`** (no `{id}`) — the same
+- **`GET`/`HEAD /topics/v1/{group}/{topic}`** (no `{id}`) — the same
   point-lookup route without an id, for a bounded *range* instead of
   one event: `?since=`/`?until=`/`?length=`, reusing subscribe's
   bounding vocabulary. Returns a `multipart/mixed` bundle (one part
@@ -1470,10 +1510,12 @@ projection routes below were specified with.
 - **`PUT /projections/v1/{group}/{type}/{id}`** — ~~external projectors
   write derived entity state~~ **removed: projection writes are now
   ordinary `POST /events/v1/{group}` traffic** (`es-event-kind:
-  projection`/`projection-delete`, Core model > Projections) — no
-  separate route exists.
-- c2ed - **`GET /projections/v1/{group}/{type}[/{id}]`** — read
-  projected entities. With `{id}`: one entity — no selector means the
+  projection-entry.upserted`/`projection-entry.deleted`, Core model >
+  Projections) — no separate route exists.
+- c2ed - **`GET /topics/v1/{group}/{topic}[/entry/{id}]`** on a
+  projection type (formerly `GET /projections/v1/{group}/{type}[/{id}]`;
+  `/projections/v1` is dropped) — read projected entities. With
+  `/entry/{id}`: one entity — no selector means the
   full denormalized entity, a selector (header or query param, see
   below) means a sparse fieldset instead. Without `{id}`: a
   *collection* of that type, filtered by a `?query=` selector, with
@@ -1726,7 +1768,7 @@ the transport — an asymmetry against `POST`'s raw-bytes body that
 WebSocket's binary frames avoid entirely.
 
 **One subscribe connection is scoped to one topic**, not a whole
-group: `GET /events/v1/{group}/subscribe/{topic}` (upgraded to
+group: `GET /topics/v1/{group}/{topic}/subscribe` (upgraded to
 WebSocket). A client wanting several topics opens several connections
 — consistent with a topic already being the physically addressable,
 independently-queryable unit everywhere else in this design (Data
@@ -1755,10 +1797,43 @@ given, whichever is reached first ends the stream.
 **Filtering reuses the Projections API's selection-set syntax
 (`c745`), not a new grammar**: `?query=events(where: {event-kind:
 "foo"})`, the same GraphQL-selection-set-derived mechanism already
-used for collection filtering on `GET /projections/v1/{group}/{type}`.
-One filter-expression implementation serves both read paths; the exact
-grammar is specified wherever that mechanism is designed in full, not
-duplicated here.
+used for collection filtering on `GET /topics/v1/{group}/{topic}` for
+a projection type. One filter-expression implementation serves both
+read paths; the exact grammar is specified wherever that mechanism is
+designed in full, not duplicated here.
+
+<a name="projection-type-subscription"></a>
+**Subscribing to a projection type delivers current state, not
+history.** A projection type is a topic, so the same route subscribes
+to it, but what flows differs. An applied `projection-entry.upserted`
+replaces a row in `{type}_projections` and leaves no `es_events` row
+(Core model > Projections), so there is no upsert history to page
+through with `?since=`. The subscriber first receives the type's
+current rows, then `projection-entry.upserted` and
+`projection-entry.deleted` from the live apply tail. A subscriber that
+falls behind receives the current rows again, not every intermediate
+upsert.
+
+<a name="left-view"></a>
+**`?query=` on a projection subscription is compared before and after
+each write.** It applies to the initial rows and to the live stream.
+For each write, the server checks the stored row before the write and
+the new row after it against the filter:
+
+- the new row matches — the server sends `projection-entry.upserted`,
+  whether or not the old row matched (there is no `.entered-view`);
+- the old row matched and the new row does not — the server sends
+  `projection-entry.left-view`;
+- neither matches — the server sends nothing.
+
+`projection-entry.left-view` is a **delivery-only** kind: the server
+creates it for each subscriber it applies to, it is never written to
+the log, and `apply()` never sees it. It is not a synthetic `.deleted`,
+because the entity still exists, and it is not called `.hidden`,
+because that reads as redaction or an authorization denial. Filtering
+is never a security boundary: which rows an identity may see at all is
+row-level read authorization, which runs before filtering
+(`issue-01a22ae3-...-row-level-projection-read-authz.md`).
 
 **Wire shape per delivered event: two WebSocket frames, not a JSON
 envelope.** A text frame carrying the event's metadata as JSON
@@ -1830,7 +1905,7 @@ durable and ordered regardless.
 **Demuxing a bundle is governed by two independent, orthogonal knobs —
 not one combined policy** (matching this vision's existing practice of
 decomposing tradeoffs into orthogonal axes rather than one conflated
-choice, e.g. Durability tiers' three axes):
+choice, e.g. Durability tiers' four axes):
 
 <a name="bundle-atomicity-atomic-or-lenient"></a>
 - **Atomicity: `atomic` or `lenient` (default).** `lenient` demuxes
@@ -1854,7 +1929,8 @@ choice, e.g. Durability tiers' three axes):
 
 ## Client model
 
-Two ways to consume projected state, and both should stay supported:
+Three ways to consume projected state, and all three should stay
+supported:
 
 - **Pull**: `GET` a projection directly when a client just needs
   current state and doesn't care about staying live.
@@ -1862,6 +1938,13 @@ Two ways to consume projected state, and both should stay supported:
   subscribe over WebSocket and run the same kind of projector logic
   locally to stay continuously up to date — the same subscription
   mechanism external projectors use, just consumed client-side.
+- **Projection subscription**: subscribe to the projection type
+  itself and receive its current rows, then each upsert, delete or
+  `left-view` as the server applies writes (Subscribing, above). The
+  client runs no projector. Push + local projection stays the choice
+  when a client needs the source events or the projector logic itself
+  — working offline, optimistic updates, or a projection the server
+  does not keep.
 
 ## Event handlers: ack, nack, and atomic follow-on events
 
@@ -1939,7 +2022,7 @@ concern, not a security one.
 **Identity classes.** The API surface and the `rafts=`/`remote=` model
 produce several distinct kinds of caller, each needing to be
 identified differently: human/application clients (publish, subscribe,
-read projections); external projectors (`PUT`-ing projection state — a
+read projections); external projectors (publishing projection writes — a
 malicious or buggy one corrupts derived state everyone else reads as
 truth); peer instances within a RAFT group (`rafts=` — an unauthorized
 joiner is an availability/quorum risk, not just a data risk); and
@@ -1960,7 +2043,8 @@ not finer:
 - **Subscribe**: identity X may subscribe to topic Y — checked again
   for pushed foreign-replica writes into a mirror topic, not just
   pulls (`e961`).
-- **Projection write**: identity X may `PUT` projection type P. The
+- **Projection write**: identity X may publish
+  `projection-entry.upserted` / `.deleted` into projection type P. The
   same single-authoritative-writer invariant topics already have, one
   layer up — a small, defined set of authorized identities per
   projection type (not necessarily one physical process; horizontally
@@ -2044,8 +2128,8 @@ boundary, not just a filter on the happy path:
   projection reads.~~ **Resolved: one shared security layer, not two
   implementations.** A single field-mask component — takes a payload
   plus a caller's JWT claims, returns the redacted payload — sits in
-  front of both the `GET /projections` path and the `/events/subscribe`
-  path and applies the identical rules to both. Two independent
+  front of both the projection read path (`GET /topics/v1/...`) and
+  the subscribe path and applies the identical rules to both. Two independent
   redaction implementations would drift, which is exactly the kind of
   inconsistency that turns into a bypass; one shared enforcement point
   can't drift from itself.
@@ -2571,9 +2655,10 @@ replication automatically tenant-safe").
 - 6924 - **Projection TTL semantics.** Absolute expiry vs. sliding/refresh-on-
   read/write changes behavior a lot (e.g., "hot" entities never
   expiring vs. deterministic cleanup). ~~Not yet decided.~~
-  **Partially resolved: refresh-on-read is ruled out.** `GET
-  /projections/v1/...` is served by any member independently, outside
-  consensus, so a read that refreshes `delete_after` would mutate
+  **Partially resolved: refresh-on-read is ruled out.** A `GET
+  /topics/v1/...` of a projection is served by any member
+  independently, outside consensus, so a read that refreshes
+  `delete_after` would mutate
   replicated state from unreplicated, member-local traffic — each
   member's copy drifting by which reads it happened to serve. That is
   strictly worse than the wall-clock eviction defect

@@ -15,7 +15,7 @@ That makes it **authz, not filtering**. vision.md df4b says that
 filtering runs after the security layer, over the redacted view, so a
 `?query=` filter only narrows what the client asks for. It is never a
 boundary. vision.md designs **field**-level read masks, which are
-carried in the JWT (around vision.md:2018-2030). Nothing yet designs
+carried in the JWT (vision.md:2018-2030@a0eaed9). Nothing yet designs
 **row**-level (per-entity) read authz for projection reads or
 projection subscriptions.
 
@@ -28,7 +28,7 @@ which is on its own branch at the time of writing.
 
 Questions to settle:
 
-- How a row-level decision applies to `GET /projections/v1/...` reads,
+- How a row-level decision applies to `GET /topics/v1/...` reads,
   collection reads, and projection subscriptions (snapshot plus live
   `upserted` / `deleted` / `left-view`).
 - When a row's authz changes (the patient transfers clinics), whether

@@ -18,7 +18,7 @@ active mode:
 - **`linear` mode** — children are just the next/previous events in
   the topic's own chronological order. Uses the already-designed
   bounded range-read route directly
-  (`GET /events/v1/{group}/{topic}?since=&length=`,
+  (`GET /topics/v1/{group}/{topic}?since=&length=`,
   `resolved/resolved-019f6bef-...-event-point-lookup-api.md`) — no new capability
   needed for this mode.
 - **`links[{key}]` mode** — children are events whose `es-links[key]`
@@ -29,6 +29,13 @@ active mode:
   returned part carries an `es-link-key` header), both resolved in
   `issue-019f6bef-...-global-per-group-event-store.md`. No longer
   blocked.
+
+> **Updated 2026-11-29:** read routes moved from `/events/v1` to
+> `/topics/v1/{group}/{topic}[/entry/{id}]`
+> (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
+> The reverse-link routes above are not built yet and keep their
+> `/events/v1` spelling in `issue-019f6760-...-events-api.md`; whoever
+> builds them should place them under `/topics/v1` to match.
 
 ## Blocked on
 

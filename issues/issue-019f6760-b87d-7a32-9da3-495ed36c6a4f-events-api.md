@@ -84,6 +84,17 @@ on 2026-11-25:
 - `GET /events/v1/{group}/{topic}/{id}/links` — the events that link to
   `{id}` under any key.
 
+> **Updated 2026-11-29:** `/events/v1` now holds only the write route,
+> `POST /events/v1/{group}`. Reads moved to `/topics/v1`: point lookup
+> is `GET /topics/v1/{group}/{topic}/entry/{id}`, range reads are
+> `GET /topics/v1/{group}/{topic}`, and subscribe is
+> `GET /topics/v1/{group}/{topic}/subscribe`
+> (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`). The
+> two reverse-link routes above are reads of one entry, so they belong
+> under `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`; that
+> spelling follows from the ADR but was not itself grilled. The Grill
+> Log below keeps the older `/events/v1/.../subscribe/{topic}` form.
+
 Both return a `multipart/mixed` bundle of the matching source events.
 Every part carries an `es-link-key` header naming the key it matched
 under, on both routes (redundant on the single-key route, but it lets

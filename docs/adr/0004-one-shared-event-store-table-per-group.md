@@ -72,6 +72,11 @@ index (`topic_id`, `log_index`) on that table.
   skipping consensus entirely. They write `{type-id}_projections`, which remain
   separate per projection type — so if MVCC granularity matters anywhere for
   latency, it is there, not in the event store.
+  **Updated 2026-11-29:** projection writes no longer skip consensus by
+  default. They go through consensus like any event, and skipping it is a
+  per-projection-type opt-out (`consensus: bypass`); see
+  `docs/adr/0010-topics-and-projection-types-are-one-concept.md`. The point
+  above still holds for the projection types that opt out.
 - This ADR contradicts a documented earlier conclusion in
   `per-group-storage-layout`, which is why it is recorded here rather than only
   as an issue edit: a reader finding that issue's per-topic reasoning needs to
