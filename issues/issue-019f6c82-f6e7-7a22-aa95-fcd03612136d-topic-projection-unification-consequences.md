@@ -131,3 +131,24 @@ now so nothing breaks silently, not resolved.
   never a boundary. Row-level projection read authz goes with RBAC as
   optional middleware, tracked in
   `issue-01a22ae3-...-row-level-projection-read-authz.md`.
+- Q (#4): Do the read APIs stay split or merge? — A: They merge, under a
+  new `/topics/v1` prefix, because "topic" is the umbrella term: reads
+  are `GET /topics/v1/:group/:topic` (collection, `?query=` filter) and
+  `GET /topics/v1/:group/:topic/entry/:id`, and subscribing is
+  `GET /topics/v1/:group/:topic/subscribe`. Writes stay
+  `POST /events/v1/{group}`, because a write is scoped to the group (a
+  bundle can span topics); you write events and read topics.
+  `/projections/v1` is dropped. The `/entry/` segment gives a topic's
+  sub-resources fixed names that never compete with an id (today
+  `/events/v1/{group}/subscribe/{topic}` has the same shape as
+  `/{topic}/{id}`), and it matches the `projection-entry.*` kind names.
+  Topic metadata needs no special route: the `topics` registry is
+  itself a projection topic. The bare `/:id` form was rejected for the
+  ambiguity. The existing `/events/v1/:group/:topic[/:id]` read routes
+  are renamed in this fix.
+- Q (#5): Does the two-TTL split still hold? — A: Yes, closed as is.
+  ADR 0005 and the code keep event-window TTL and projection TTL
+  independent.
+- Q (#6): Is "topic" still the umbrella term? — A: Yes, closed as is. A
+  projection type is a topic registered with
+  `topic.created { asProjection: true }`; no new general term.
