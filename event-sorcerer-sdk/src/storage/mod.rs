@@ -15,6 +15,7 @@ pub(crate) use turso_db::scratch_storage;
 
 use openraft::StorageError;
 
+use crate::types::GroupId;
 use crate::types::NodeId;
 use turso_db::Conn;
 
@@ -35,12 +36,13 @@ fn core_tables() -> Vec<&'static str> {
         .collect()
 }
 
-/// Opens a group's one db and hands each RAFT store its own handle onto it.
+/// Opens `group`'s one db and hands each RAFT store its own handle onto it.
 ///
 /// `instance_id` is checked against the identity the db records. A fresh db records it, in the
 /// transaction that creates the schema; an existing db must already record exactly it.
 pub fn open(
     storage: &Storage,
+    group: GroupId,
     instance_id: NodeId,
 ) -> anyhow::Result<(LogStore, StateMachineStore, Freshness)> {
     let init_sql = format!("{}{}", log::INIT_SQL, state_machine::init_sql());
@@ -53,7 +55,7 @@ pub fn open(
     )?;
     Ok((
         LogStore::new(db.handle("log")),
-        StateMachineStore::new(db.handle("state machine")),
+        StateMachineStore::new(db.handle("state machine"), group),
         freshness,
     ))
 }
@@ -109,7 +111,7 @@ mod tests {
     use crate::storage::turso_db::scratch_storage;
 
     fn freshness(storage: &Storage, id: NodeId) -> anyhow::Result<Freshness> {
-        open(storage, id).map(|(_, _, freshness)| freshness)
+        open(storage, GroupId::nil(), id).map(|(_, _, freshness)| freshness)
     }
 
     /// Runs `sql` on `storage` through plain turso, bypassing the group db's checks.
