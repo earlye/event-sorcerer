@@ -117,7 +117,11 @@ log replication).
 A member that counts toward a group's quorum and can participate in
 leader election. What `rafts=` joins an instance to today. Adding or
 removing one goes through RAFT's joint-consensus membership-change
-protocol, since it's safety-critical to quorum math.
+protocol, since it's safety-critical to quorum math. The admin routes
+change voting membership by delta: `remove-voters` drops ids, and
+`promote-learners` turns learners into voting members.
+_Also_: voter (the term that openraft, the metrics JSON and the admin
+route names use; same meaning)
 
 **Learner**:
 A member that replicates a group's log and checkpoints but does not vote

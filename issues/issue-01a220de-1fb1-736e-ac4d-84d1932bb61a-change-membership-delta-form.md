@@ -65,3 +65,15 @@ Open questions:
 - `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::change_membership`.
 - `api/tests/cluster.rs` —
   `a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes`.
+
+## Grill Log
+
+### 2026-11-29
+
+- Q: Request shape — tagged body on `change-membership`, or separate
+  routes? — A: Separate routes, `POST /cluster/remove-voters` and
+  `POST /cluster/promote-learners`, each taking a bare JSON array of
+  ids. openraft computes the deltas inside the core against the
+  current membership, which removes the read-then-write (TOCTOU) race
+  of the absolute form; the user wants that race gone. "Voter" is
+  recorded in `CONTEXT.md` as a synonym of Voting member.
