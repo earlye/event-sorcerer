@@ -31,3 +31,18 @@ Open questions:
 - `event-sorcerer-sdk/src/node.rs` — the hardcoded `Config`.
 - `api/src/cli.rs` — where operator flags live, including
   `--max-bundle-bytes`.
+
+## Grill Log
+
+### 2026-11-29
+
+- Q: Which settings should be exposed? — A: All three (`heartbeat_interval`,
+  `election_timeout_min`, `election_timeout_max`), with a check that
+  `heartbeat < election_min < election_max`. The user would rather log a
+  warning than fail startup when the check fails (still open: openraft's own
+  `Config::validate()` refuses the two ordering violations, so a warning alone
+  is not enough).
+- Q: Should `--max-bundle-bytes`'s default follow `heartbeat_interval`? — A: Yes.
+- Q: Do all members of a group need the same values? — A: The settings should
+  be cluster-wide: setting them writes an event on a cluster-wide topic, and
+  once it is agreed every member adopts the new values (mechanics still open).
