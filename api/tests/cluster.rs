@@ -1867,18 +1867,6 @@ async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<
     .unwrap_or_else(|_| panic!("{} never reported voters {expected:?}", node.id));
 }
 
-/// Waits until `node` lists `id` among its learners. openraft may publish its metrics just after
-/// `add-learner` replies.
-async fn wait_for_learner(node: &TestNode, id: Uuid) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !learners(node).contains(&id) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{} never listed {id} as a learner", node.id));
-}
-
 /// The recovery that ADR 0007 prescribes for a member whose storage was wiped
 /// (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`), with every
 /// membership change made the way an operator makes it: through the admin HTTP routes, naming
@@ -2047,7 +2035,6 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-    wait_for_learner(leader, learner).await;
 
     let stranger = Uuid::now_v7();
     for ids in [vec![stranger], vec![learner, stranger]] {

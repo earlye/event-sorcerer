@@ -314,8 +314,8 @@ impl EventSorcererNode {
     ///
     /// openraft refuses a request (including a retry) that arrives while an earlier membership
     /// change is still being committed; retry until it succeeds. If an earlier change was
-    /// interrupted, the metrics show two configs, and a retry completes the change. If the
-    /// removed id was the leader's own, send the retry to the new leader.
+    /// interrupted, the metrics show two configs. Send the retry to the current leader (a
+    /// non-leader's error names it), and the retry completes the change.
     ///
     /// openraft refuses to remove every voter. Removing the leader is allowed: it commits the
     /// change and steps down.
@@ -329,7 +329,8 @@ impl EventSorcererNode {
     ///
     /// openraft refuses a request (including a retry) that arrives while an earlier membership
     /// change is still being committed; retry until it succeeds. If an earlier change was
-    /// interrupted, the metrics show two configs, and a retry completes the change.
+    /// interrupted, the metrics show two configs. Send the retry to the current leader (a
+    /// non-leader's error names it), and the retry completes the change.
     pub async fn promote_learners(
         &self,
         ids: BTreeSet<NodeId>,
