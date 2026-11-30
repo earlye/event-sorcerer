@@ -82,17 +82,22 @@ async fn main() -> anyhow::Result<()> {
     // Each group's bootstrap is independent: one that cannot reach its peers, or that refuses its
     // group, leaves the others running, so a failure is logged rather than ending the process.
     for (node, peers) in nodes {
-        let Some(bundle) = args.bootstrap_for(node.group_id) else {
+        let Some(entry) = args.bootstrap_for(node.group_id) else {
             continue;
         };
         let group = node.group_id;
-        let task = api::spawn_bootstrap(groups.clone(), node, peers, bundle);
+        let task = api::spawn_bootstrap(groups.clone(), node, peers, entry.bundle.clone());
         tokio::spawn(async move {
             match task.await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::error!(%group, error = format!("{e:#}"), "group bootstrap failed")
-                }
+                // Unless bootstrap refused the group, its routes stay up. A group that was never
+                // created answers on them as if it had no leader yet, so the log says so.
+                Ok(Err(e)) => tracing::error!(
+                    %group,
+                    error = format!("{e:#}"),
+                    "group bootstrap failed; unless the group was refused, its routes stay up, \
+                     and if it was not created, /cluster/{group}/init can still create it"
+                ),
                 Err(e) => tracing::error!(%group, error = %e, "group bootstrap task panicked"),
             }
         });

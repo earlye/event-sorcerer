@@ -62,8 +62,10 @@ pub struct Cli {
     ///
     /// The group is created once every one of its peers is reachable and none of them reports
     /// the group already initialized. Exactly one node in a fresh group should set this (or the
-    /// sole node, in single-member mode). Once the group exists the entry does nothing, so it
-    /// can stay in a deployment's configuration.
+    /// sole node, in single-member mode). Once this node holds state for the group the entry
+    /// does nothing, so it can stay in a deployment's configuration. The exception is a member
+    /// whose storage was lost while its peers still run the group: with the entry, it refuses
+    /// the group rather than create it again. Remove the entry before rejoining that member.
     ///
     /// The bundle file is a `multipart/x-es-bundle` document, the group's bootstrap bundle
     /// (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`). It is read only when
@@ -166,13 +168,9 @@ impl Cli {
         Node::new(url).map_err(|e| anyhow::anyhow!("{}: {e}", invalid()))
     }
 
-    /// The bundle path `--bootstrap-group` gives for `group`: `None` when this node does not
-    /// create the group, `Some(None)` when it does so with no bundle.
-    pub fn bootstrap_for(&self, group: GroupId) -> Option<Option<PathBuf>> {
-        self.bootstrap_groups
-            .iter()
-            .find(|entry| entry.id == group)
-            .map(|entry| entry.bundle.clone())
+    /// The `--bootstrap-group` entry for `group`, if this node creates it.
+    pub fn bootstrap_for(&self, group: GroupId) -> Option<&BootstrapGroup> {
+        self.bootstrap_groups.iter().find(|entry| entry.id == group)
     }
 
     /// Cross-field validation `clap` can't express on its own.
@@ -353,9 +351,10 @@ mod tests {
         assert!(err.to_string().contains("--group"), "{err}");
     }
 
-    /// The governing TTL ceiling comes only from replicated group configuration now.
+    /// There is no `--governing-ttl-millis` flag: the ceiling is the `governing-ttl-millis` group
+    /// configuration key.
     #[test]
-    fn the_governing_ttl_flag_is_gone() {
+    fn governing_ttl_millis_is_not_a_flag() {
         let mut args = base();
         args.extend(["--governing-ttl-millis", "60000"]);
 
@@ -550,15 +549,13 @@ mod tests {
         let cli = Cli::try_parse_from(args).expect("parses");
         cli.validate().expect("both groups are listed");
 
-        assert_eq!(
-            cli.bootstrap_for(G1.parse().unwrap()),
-            Some(Some(PathBuf::from("/etc/es/g1.bundle")))
-        );
-        assert_eq!(cli.bootstrap_for(G2.parse().unwrap()), Some(None));
-        assert_eq!(
-            cli.bootstrap_for("019f6760-0000-7000-8000-000000000003".parse().unwrap()),
-            None
-        );
+        let bundle = |group: &str| {
+            cli.bootstrap_for(group.parse().unwrap())
+                .map(|entry| entry.bundle.clone())
+        };
+        assert_eq!(bundle(G1), Some(Some(PathBuf::from("/etc/es/g1.bundle"))));
+        assert_eq!(bundle(G2), Some(None));
+        assert_eq!(bundle("019f6760-0000-7000-8000-000000000003"), None);
     }
 
     #[test]

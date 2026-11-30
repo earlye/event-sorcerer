@@ -41,13 +41,14 @@ pub fn raft_mount(raft_prefix: &str, group: GroupId) -> String {
 /// Every route below names its group, and answers 404 for a group this instance does not run.
 /// A group that bootstrap refused (see `crate::spawn_bootstrap`) stays in the table so that its
 /// routes can say why, with a 503, rather than answering as if the group were unknown.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Groups(Arc<RwLock<BTreeMap<GroupId, GroupState>>>);
 
-#[derive(Clone)]
-enum GroupState {
-    Serving(Arc<EventSorcererNode>),
-    Refused(String),
+/// A group's node, and the reason it is refused, if it is. The node is kept either way, because
+/// it keeps running, and [`router`] mounts every group's RAFT routes whatever its state.
+struct GroupState {
+    node: Arc<EventSorcererNode>,
+    refused: Option<String>,
 }
 
 impl Groups {
@@ -55,16 +56,26 @@ impl Groups {
     pub fn new(nodes: impl IntoIterator<Item = Arc<EventSorcererNode>>) -> Self {
         let table = nodes
             .into_iter()
-            .map(|node| (node.group_id, GroupState::Serving(node)))
+            .map(|node| {
+                let group = node.group_id;
+                (
+                    group,
+                    GroupState {
+                        node,
+                        refused: None,
+                    },
+                )
+            })
             .collect();
         Self(Arc::new(RwLock::new(table)))
     }
 
-    /// Stop serving `group`, for `reason`. Its node keeps running, but no request reaches it.
+    /// Stop serving `group`, for `reason`. Its node keeps running, but no request reaches it,
+    /// on its RAFT routes or any other, until the process restarts.
     pub fn refuse(&self, group: GroupId, reason: impl Into<String>) {
         let mut table = self.0.write().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = table.get_mut(&group) {
-            *state = GroupState::Refused(reason.into());
+            state.refused = Some(reason.into());
         }
     }
 
@@ -72,32 +83,26 @@ impl Groups {
     pub fn node(&self, group: GroupId) -> Result<Arc<EventSorcererNode>, (StatusCode, String)> {
         let table = self.0.read().unwrap_or_else(|e| e.into_inner());
         match table.get(&group) {
-            Some(GroupState::Serving(node)) => Ok(node.clone()),
-            Some(GroupState::Refused(reason)) => Err((
+            Some(GroupState {
+                refused: Some(reason),
+                ..
+            }) => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("group {group} is refused on this instance: {reason}"),
             )),
-            None => Err(not_found(&group.to_string())),
+            Some(GroupState { node, .. }) => Ok(node.clone()),
+            None => Err((
+                StatusCode::NOT_FOUND,
+                format!("this instance does not run group {group}"),
+            )),
         }
     }
 
+    /// Every group's node, refused or not.
     fn nodes(&self) -> Vec<Arc<EventSorcererNode>> {
         let table = self.0.read().unwrap_or_else(|e| e.into_inner());
-        table
-            .values()
-            .filter_map(|state| match state {
-                GroupState::Serving(node) => Some(node.clone()),
-                GroupState::Refused(_) => None,
-            })
-            .collect()
+        table.values().map(|state| state.node.clone()).collect()
     }
-}
-
-fn not_found(group: &str) -> (StatusCode, String) {
-    (
-        StatusCode::NOT_FOUND,
-        format!("this instance does not run group {group:?}"),
-    )
 }
 
 /// The node for the request's `{group}` path segment.
@@ -114,8 +119,20 @@ impl FromRequestParts<Groups> for GroupNode {
         let raw = params
             .iter()
             .find_map(|(name, value)| (name == "group").then_some(value))
-            .unwrap_or_default();
-        let group: GroupId = raw.parse().map_err(|_| not_found(raw).into_response())?;
+            .ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "this route has no {group} path parameter",
+                )
+                    .into_response()
+            })?;
+        let group: GroupId = raw.parse().map_err(|e| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("this instance does not run group {raw:?}, which is not a uuid: {e}"),
+            )
+                .into_response()
+        })?;
         groups
             .node(group)
             .map(GroupNode)
@@ -151,7 +168,8 @@ impl FromRequestParts<Groups> for GroupNode {
 /// layers go on that group's own `raft_router` before it is nested, which covers all of its
 /// routes and nothing else.
 ///
-/// Only groups in `groups` when this is called get RAFT routes.
+/// Only groups in `groups` when this is called get RAFT routes. A refused group keeps its mount,
+/// and its RAFT routes answer 503 with the reason.
 pub fn router(groups: Groups, raft_prefix: &str, max_bundle_bytes: Option<usize>) -> Router {
     let mut app = Router::new()
         .merge(admin::router())

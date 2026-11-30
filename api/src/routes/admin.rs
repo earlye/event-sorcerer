@@ -55,9 +55,14 @@ struct InitResponse {
 ///   per openraft's own `initialize()` semantics (see `EventSorcererNode::bootstrap`'s doc
 ///   comment).
 ///
-/// The bundle is decoded and checked before anything is initialized, so a bad file cannot create
-/// a group with no recorded name or configuration. It is submitted only when this call actually
-/// created the group; on a group that already exists the call does nothing.
+/// The bundle is decoded and checked before anything is initialized, so a file that fails to
+/// decode or names another group creates nothing. It is submitted only when this call actually
+/// created the group, and each part's outcome is in the response.
+///
+/// When this node already holds state for the group, the call does nothing. Unlike
+/// `crate::spawn_bootstrap`, it does not ask the group's other members first, so calling it on
+/// a member whose storage was wiped creates a second group with the same id
+/// (`docs/adr/0007-group-creation-requires-peer-agreement.md`).
 async fn init(
     GroupNode(node): GroupNode,
     headers: HeaderMap,
@@ -129,11 +134,7 @@ async fn init(
                     let (status, reason) = submission_error("cluster/init", e);
                     (
                         status,
-                        format!(
-                            "group {} was created, but its bootstrap bundle was not submitted; \
-                             submit it to /client/{}/write: {reason}",
-                            node.group_id, node.group_id
-                        ),
+                        format!("{}: {reason}", crate::bundle_not_submitted(node.group_id)),
                     )
                 })?;
             Some(response.into())

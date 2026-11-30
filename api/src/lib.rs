@@ -108,6 +108,14 @@ pub async fn submit_bootstrap_bundle(
     node.submit_bundle(bundle).await
 }
 
+/// What to tell an operator when a group was created but [`submit_bootstrap_bundle`] failed.
+pub(crate) fn bundle_not_submitted(group: GroupId) -> String {
+    format!(
+        "group {group} was created, but its bootstrap bundle was not submitted; submit it to \
+         /client/{group}/write"
+    )
+}
+
 /// The fields of a peer's `/cluster/{group}/metrics` body that bootstrap reads, from openraft's
 /// `RaftMetrics`: that peer's own member id, and the two facts that say whether it holds any
 /// state for the group.
@@ -143,15 +151,17 @@ impl PeerMetrics {
 ///
 /// A node that already holds state for the group does nothing and does not wait for its peers:
 /// that is an ordinary restart. A node that holds no state while a peer reports the group
-/// initialized has lost its storage, or never had it. Creating the group there would fork it,
-/// and starting empty to catch up would let a wiped vote be cast twice in one term, so the task
-/// marks the group refused in `groups`, which stops every route for it, and ends with an error.
-/// The node's other groups are unaffected.
+/// initialized has lost its storage, or never had it. Creating the group there would fork it.
+/// The node also came back under a new member id (see [`member_id`]) that is not in the group's
+/// membership, so it receives nothing until an operator adds it. The task therefore marks the
+/// group refused in `groups`, which stops every route for it, and ends with an error. The node's
+/// other groups are unaffected.
 ///
 /// The bundle file is read and checked (see [`bootstrap_bundle`]) only once the group is about to
-/// be created, so a restart does not need the file, and a bad file stops creation rather than
-/// leaving a group with no recorded name or configuration. It is submitted only when
-/// `initialize()` actually created the group.
+/// be created, so a restart does not need the file, and a file that fails to decode or names
+/// another group stops creation. It is submitted only when `initialize()` actually created the
+/// group. A part that is rejected when the bundle is applied is reported as an error, because
+/// the group then exists without the name or configuration the bundle meant to record.
 ///
 /// The task also ends with an error when a peer's metrics lack the fields above, when an entry
 /// reaches this instance itself or two entries reach the same member, or when `initialize()` or
@@ -239,10 +249,10 @@ pub fn spawn_bootstrap(
         if !initialized.is_empty() {
             let reason = format!(
                 "this node holds no state for group {group}, but {} already report it \
-                 initialized. Creating it here would fork the group, and joining it with \
-                 empty storage is unsafe. Remove this member's old id with \
-                 /cluster/{group}/change-membership, then add this node with \
-                 /cluster/{group}/add-learner under its new id {self_id}",
+                 initialized, so creating it here would fork the group. To rejoin this node: \
+                 restart it without --bootstrap-group {group}; then, on the group's leader, \
+                 remove this member's old id with /cluster/{group}/change-membership and add \
+                 this node with /cluster/{group}/add-learner under its new id {self_id}",
                 initialized.join(", ")
             );
             tracing::error!(%group, %reason, "refusing to serve group");
@@ -278,19 +288,48 @@ pub fn spawn_bootstrap(
         if let Some(bootstrap) = bootstrap {
             let response = submit_bootstrap_bundle(&node, bootstrap)
                 .await
-                .with_context(|| {
-                    format!(
-                        "group {group} was created, but its bootstrap bundle was not submitted; \
-                         submit it to /client/{group}/write"
-                    )
-                })?;
-            for part in &response.parts {
-                if let Outcome::Rejected(reason) = &part.outcome {
-                    tracing::warn!(%group, part = part.part, %reason, "bootstrap bundle part rejected");
-                }
-            }
+                .with_context(|| bundle_not_submitted(group))?;
+            let rejected: Vec<String> = response
+                .parts
+                .iter()
+                .filter_map(|part| match &part.outcome {
+                    Outcome::Rejected(reason) => Some(format!("part {}: {reason}", part.part)),
+                    _ => None,
+                })
+                .collect();
+            anyhow::ensure!(
+                rejected.is_empty(),
+                "group {group} was created, but its bootstrap bundle was rejected ({}); fix it \
+                 and submit it to /client/{group}/write",
+                rejected.join("; ")
+            );
             tracing::info!(%group, index = response.index, "bootstrap bundle submitted");
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer_metrics(last_log_index: Option<u64>, vote: openraft::Vote<NodeId>) -> PeerMetrics {
+        serde_json::from_value(serde_json::json!({
+            "id": NodeId::now_v7(),
+            "last_log_index": last_log_index,
+            "vote": vote,
+        }))
+        .expect("decodes")
+    }
+
+    /// Either fact alone counts: a peer that has voted but holds no log entry has still taken
+    /// part in the group, and its own `initialize()` would refuse.
+    #[test]
+    fn a_peer_with_a_log_entry_or_a_vote_reports_the_group_initialized() {
+        let voted = openraft::Vote::new(1, NodeId::now_v7());
+
+        assert!(!peer_metrics(None, openraft::Vote::default()).reports_initialized());
+        assert!(peer_metrics(Some(0), openraft::Vote::default()).reports_initialized());
+        assert!(peer_metrics(None, voted).reports_initialized());
+    }
 }

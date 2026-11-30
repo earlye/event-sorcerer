@@ -568,6 +568,28 @@ async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
         .expect("bootstrap succeeds");
 
     assert_eq!(voters(&a), nodes.iter().map(|n| n.id).collect());
+
+    // A restart of the creating node, with `--bootstrap-group` still set, runs bootstrap again.
+    // It must see its own state and stop there: not wait for a peer that is down, and not refuse
+    // its own group because the peers report it initialized.
+    c.kill().await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        api::spawn_bootstrap(
+            a.groups.clone(),
+            a.node.clone(),
+            peers(&[b.raft_base.to_string(), c.raft_base.to_string()]),
+            None,
+        ),
+    )
+    .await
+    .expect("a restart does not wait for its peers")
+    .expect("bootstrap task")
+    .expect("a restart succeeds");
+    assert!(
+        a.groups.node(GROUP).is_ok(),
+        "a restart does not refuse its own group"
+    );
 }
 
 /// The voter ids in `node`'s current membership.
@@ -2582,6 +2604,147 @@ async fn two_groups_on_one_server_are_routed_independently() {
         .await
         .expect("http vote");
     assert_eq!(vote.status(), 404);
+}
+
+/// One server running a node for each of `groups`, all under `raft_prefix`.
+struct MultiGroupServer {
+    raft_base: url::Url,
+    nodes: Vec<Arc<EventSorcererNode>>,
+    groups: Groups,
+    _server: tokio::task::JoinHandle<()>,
+    _stop: Arc<tokio::sync::Notify>,
+}
+
+async fn spawn_multi_group_server(
+    port: u16,
+    storage_root: &Path,
+    raft_prefix: &str,
+    groups: &[Uuid],
+) -> MultiGroupServer {
+    let addr = format!("127.0.0.1:{port}");
+    let mut nodes = Vec::new();
+    for &group in groups {
+        let base_url = url::Url::parse(&format!(
+            "http://{addr}{}",
+            api::routes::raft_mount(raft_prefix, group)
+        ))
+        .expect("url");
+        nodes.push(Arc::new(
+            EventSorcererNode::new(NodeConfig {
+                group_id: group,
+                instance_id: Uuid::now_v7(),
+                base_url: EsNode::new(base_url).expect("valid RAFT URL"),
+                storage: api::platform_storage(storage_root, group).expect("storage"),
+            })
+            .await
+            .expect("open node"),
+        ));
+    }
+    let table = Groups::new(nodes.clone());
+    let app = api::routes::router(table.clone(), raft_prefix, None);
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let (server, stop) = serve(listener, app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    MultiGroupServer {
+        raft_base: url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("url"),
+        nodes,
+        groups: table,
+        _server: server,
+        _stop: stop,
+    }
+}
+
+/// Two servers that both run two groups: each group replicates over its own RAFT mount, between
+/// that group's own nodes. One server creates both groups from `--group`-style peer entries, and
+/// the bootstrap bundle it submits for the first group reaches the other member too.
+#[tokio::test]
+async fn two_groups_replicate_independently_between_two_servers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+    let a = spawn_multi_group_server(19957, &dir.path().join("a"), "/raft", &[one, two]).await;
+    let b =
+        spawn_multi_group_server(19958, &dir.path().join("b"), "/internal/raft", &[one, two]).await;
+    let path = dir.path().join("bootstrap.bundle");
+    std::fs::write(&path, bootstrap_document(one, &one.to_string(), "orders"))
+        .expect("write bundle");
+
+    for (index, group) in [one, two].into_iter().enumerate() {
+        let spec = GroupSpec::from_str(&format!("{group}:{}", b.raft_base)).expect("group spec");
+        let bundle = (group == one).then(|| path.clone());
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            api::spawn_bootstrap(a.groups.clone(), a.nodes[index].clone(), spec.peers, bundle),
+        )
+        .await
+        .expect("bootstrap finished")
+        .expect("bootstrap task")
+        .expect("bootstrap succeeds");
+    }
+
+    for index in 0..2 {
+        let pair = [&a.nodes[index], &b.nodes[index]];
+        let leader = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let leaders: Vec<_> = pair.iter().map(|n| n.metrics().current_leader).collect();
+                if leaders[0].is_some() && leaders[0] == leaders[1] {
+                    break leaders[0].expect("a leader");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both members agree on a leader");
+        let voters: std::collections::BTreeSet<Uuid> = pair[0]
+            .metrics()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        assert_eq!(voters, pair.iter().map(|n| n.id).collect());
+
+        let leader = pair
+            .iter()
+            .find(|n| n.id == leader)
+            .expect("the leader is a member");
+        let response = leader
+            .submit_bundle(one_event(leader.group_id.as_bytes()))
+            .await
+            .expect("write");
+        assert_eq!(response.parts[0].outcome, Outcome::Applied);
+    }
+
+    // The first group holds its bootstrap bundle's two events and the write; the second holds
+    // only its write. Each event carries its own group's id as its body.
+    for (index, (group, expected)) in [(one, 3), (two, 1)].into_iter().enumerate() {
+        let follower = &b.nodes[index];
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = follower.read_events().await.expect("read");
+                if events.len() >= expected {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the write replicates");
+        assert_eq!(events.len(), expected, "group {group}");
+        assert_eq!(
+            events.last().expect("an event").body,
+            group.as_bytes(),
+            "group {group} holds only its own write"
+        );
+    }
+    assert_eq!(
+        b.nodes[0]
+            .group_config()
+            .await
+            .expect("config")
+            .get(group_config::NAME_KEY)
+            .map(String::as_str),
+        Some("orders"),
+        "the bootstrap bundle's configuration replicates"
+    );
 }
 
 /// A node with no state for a group that a peer already runs has lost its storage. Bootstrap must
