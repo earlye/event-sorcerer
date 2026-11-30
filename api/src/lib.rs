@@ -11,6 +11,8 @@ use anyhow::Context as _;
 
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Bundle;
+use event_sorcerer_sdk::group_config;
+use event_sorcerer_sdk::group_config::GROUP_CONFIGURED;
 use event_sorcerer_sdk::group_config::GROUP_CREATED;
 use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
@@ -55,21 +57,30 @@ pub fn member_id(storage: &Storage) -> anyhow::Result<NodeId> {
     Ok(recorded_instance_id(storage)?.unwrap_or_else(NodeId::now_v7))
 }
 
-/// Decodes a group's bootstrap bundle, a complete `multipart/x-es-bundle` document, and makes
-/// the one content check the server makes on it: every `group.created` part must carry the
-/// group's own id as its `es-id`.
+/// Decodes a group's bootstrap bundle, a complete `multipart/x-es-bundle` document, and checks
+/// its content before the group is created:
 ///
-/// That catches a bootstrap file copied between deployments without its id edited, which would
-/// otherwise write a permanently wrong claim into a fresh log that no later gate detects. `es-id`
-/// is the sole carrier of the group id, so the check is a string compare against the id's
-/// canonical form and needs no body codec
-/// (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`).
+/// - every `group.created` part must carry the group's own id as its `es-id`. That catches a
+///   bootstrap file copied between deployments without its id edited, which would otherwise
+///   write a permanently wrong claim into a fresh log that no later gate detects. `es-id` is the
+///   sole carrier of the group id, so the check is a string compare against the id's canonical
+///   form and needs no body codec
+///   (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`);
+/// - every `group.configured` part must pass the SDK's own Gate 2 check
+///   (`group_config::check_configured`). Otherwise Gate 2 would reject it only after the group
+///   was created, leaving the group without the configuration the file meant to record.
 pub fn bootstrap_bundle(message: &[u8], group: GroupId) -> anyhow::Result<Bundle<'_>> {
     let bundle =
         bundle::decode(message).map_err(|e| anyhow::anyhow!("malformed bootstrap bundle: {e}"))?;
     let expected = group.to_string();
     for (index, part) in bundle.parts.iter().enumerate() {
-        if part.headers.get(bundle::ES_EVENT_KIND) != Some(GROUP_CREATED) {
+        let kind = part.headers.get(bundle::ES_EVENT_KIND);
+        if kind == Some(GROUP_CONFIGURED) {
+            group_config::check_configured(group, part)
+                .map_err(|e| anyhow::anyhow!("bootstrap bundle part {index}: {e}"))?;
+            continue;
+        }
+        if kind != Some(GROUP_CREATED) {
             continue;
         }
         let id = part.headers.get(bundle::ES_ID);
@@ -158,10 +169,10 @@ impl PeerMetrics {
 /// other groups are unaffected.
 ///
 /// The bundle file is read and checked (see [`bootstrap_bundle`]) only once the group is about to
-/// be created, so a restart does not need the file, and a file that fails to decode or names
-/// another group stops creation. It is submitted only when `initialize()` actually created the
-/// group. A part that is rejected when the bundle is applied is reported as an error, because
-/// the group then exists without the name or configuration the bundle meant to record.
+/// be created, so a restart does not need the file, and a file that fails those checks stops
+/// creation. It is submitted only when `initialize()` actually created the group. A part that is
+/// still rejected when the bundle is applied is reported as an error, because the group then
+/// exists without some or all of what the bundle meant to record.
 ///
 /// The task also ends with an error when a peer's metrics lack the fields above, when an entry
 /// reaches this instance itself or two entries reach the same member, or when `initialize()` or
@@ -251,9 +262,12 @@ pub fn spawn_bootstrap(
                 "this node holds no state for group {group}, but {} already report it \
                  initialized, so creating it here would fork the group. To rejoin this node: \
                  restart it without --bootstrap-group {group}; then, on the group's leader, \
-                 remove this member's old id with /cluster/{group}/change-membership and add \
-                 this node with /cluster/{group}/add-learner under its new id {self_id}",
-                initialized.join(", ")
+                 remove this member's old id with /cluster/{group}/change-membership, add \
+                 this node with /cluster/{group}/add-learner under its new id {self_id} and \
+                 its RAFT URL for this group, {self_url}, then make it a voter with \
+                 /cluster/{group}/change-membership",
+                initialized.join(", "),
+                self_url = node.self_as_member().1.base_url(),
             );
             tracing::error!(%group, %reason, "refusing to serve group");
             groups.refuse(group, reason.clone());

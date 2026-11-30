@@ -90,13 +90,14 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             match task.await {
                 Ok(Ok(())) => {}
-                // Unless bootstrap refused the group, its routes stay up. A group that was never
-                // created answers on them as if it had no leader yet, so the log says so.
+                // Unless bootstrap refused the group, its routes stay up, and a group that was
+                // never created answers on them as if it had no leader yet. Restarting re-runs
+                // the peer check; `/cluster/{group}/init` would not, so it is not suggested.
                 Ok(Err(e)) => tracing::error!(
                     %group,
                     error = format!("{e:#}"),
-                    "group bootstrap failed; unless the group was refused, its routes stay up, \
-                     and if it was not created, /cluster/{group}/init can still create it"
+                    "group bootstrap failed; its routes stay up unless it was refused. Fix the \
+                     cause and restart this node to try again"
                 ),
                 Err(e) => tracing::error!(%group, error = %e, "group bootstrap task panicked"),
             }

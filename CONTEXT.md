@@ -57,14 +57,13 @@ by being published to. **As registry metadata** it is a row in the
 `topics` projection that `topic.created` populates, carrying name,
 RBAC and projection config. The first needs no bootstrap; the second
 does, and self-registers in the group-bootstrap bundle like any other
-projection-backed topic. A third case is not a sense of the topic
-existing at all: an `es-topic` value that is only a label on a control
-submission and is never stored. A TTL chunk is today's only instance:
-it is published to the group-topic, but it is applied and discarded
-before it reaches the event store, so its `es-topic` labels a
-submission and nothing else. Using the group-topic rather than a fixed
-string (the retired `"es.ttl"`) means that retaining chunks later as
-eviction records needs no migration.
+projection-backed topic. A third case is a control submission that
+names a real topic but is never stored in it. A TTL chunk is today's
+only instance: its `es-topic` is the group-topic, a real stream, but
+the chunk is applied and discarded before it reaches the event store.
+Using the group-topic rather than a fixed string (the retired
+`"es.ttl"`) means that retaining chunks later as eviction records
+needs no migration.
 _Avoid_: treating the absence of a registry row as meaning the topic
 does not exist — events in it are still stored and addressable.
 _Avoid_: `"es.ttl"` — the fixed-string label TTL chunks used to carry,

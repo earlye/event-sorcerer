@@ -57,9 +57,8 @@ impl Groups {
         let table = nodes
             .into_iter()
             .map(|node| {
-                let group = node.group_id;
                 (
-                    group,
+                    node.group_id,
                     GroupState {
                         node,
                         refused: None,
@@ -82,19 +81,18 @@ impl Groups {
     /// The node serving `group`, or the response that says why there is none.
     pub fn node(&self, group: GroupId) -> Result<Arc<EventSorcererNode>, (StatusCode, String)> {
         let table = self.0.read().unwrap_or_else(|e| e.into_inner());
-        match table.get(&group) {
-            Some(GroupState {
-                refused: Some(reason),
-                ..
-            }) => Err((
+        let state = table.get(&group).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("this instance does not run group {group}"),
+            )
+        })?;
+        match &state.refused {
+            Some(reason) => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("group {group} is refused on this instance: {reason}"),
             )),
-            Some(GroupState { node, .. }) => Ok(node.clone()),
-            None => Err((
-                StatusCode::NOT_FOUND,
-                format!("this instance does not run group {group}"),
-            )),
+            None => Ok(state.node.clone()),
         }
     }
 

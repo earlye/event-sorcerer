@@ -2492,6 +2492,112 @@ async fn spawn_bootstrap_refuses_a_bundle_file_for_another_group() {
     assert_uninitialized(&node);
 }
 
+/// A bundle file whose `group.configured` part Gate 2 would reject stops bootstrap before it
+/// creates the group, rather than creating a group whose bundle is then rejected as a whole.
+#[tokio::test]
+async fn spawn_bootstrap_refuses_a_bundle_file_that_gate_2_would_reject() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19959, &dir.path().join("a"), "/raft").await;
+    let mut created = Headers::new();
+    created.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    created.push(bundle::ES_ID, GROUP.to_string());
+    created.push(bundle::ES_TOPIC, GROUP.to_string());
+    let mut ttl = Headers::new();
+    ttl.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    ttl.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    ttl.push(bundle::ES_TOPIC, GROUP.to_string());
+    let path = dir.path().join("bootstrap.bundle");
+    std::fs::write(
+        &path,
+        bundle::encode(&Bundle::new(
+            Headers::new(),
+            vec![
+                Part::new(created, b"{}".to_vec()),
+                Part::new(
+                    ttl,
+                    group_config::GroupConfiguredBody::new(
+                        group_config::GOVERNING_TTL_KEY,
+                        "an hour",
+                    )
+                    .encode(),
+                ),
+            ],
+        )),
+    )
+    .expect("write bundle");
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(
+            node.groups.clone(),
+            node.node.clone(),
+            Vec::new(),
+            Some(path),
+        ),
+    )
+    .await
+    .expect("bootstrap finished")
+    .expect("bootstrap task")
+    .expect_err("bootstrap must refuse the bundle");
+
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("part 1") && err.contains(group_config::GOVERNING_TTL_KEY),
+        "{err}"
+    );
+    assert_uninitialized(&node);
+}
+
+/// A group refused before the router is built still gets its RAFT mount, so a peer is told why
+/// with a 503 rather than getting a 404.
+#[tokio::test]
+async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_routes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let addr = "127.0.0.1:19960";
+    let base_url = url::Url::parse(&format!(
+        "http://{addr}{}",
+        api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, GROUP)
+    ))
+    .expect("url");
+    let node = Arc::new(
+        EventSorcererNode::new(NodeConfig {
+            group_id: GROUP,
+            instance_id: Uuid::now_v7(),
+            base_url: EsNode::new(base_url).expect("valid RAFT URL"),
+            storage: storage(dir.path()),
+        })
+        .await
+        .expect("open node"),
+    );
+    let groups = Groups::new([node.clone()]);
+    groups.refuse(GROUP, "refused for this test");
+    let app = api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None);
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    let (_server, _stop) = serve(listener, app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let vote = reqwest::Client::new()
+        .post(format!("http://{addr}/raft/{GROUP}/vote"))
+        .header(
+            event_sorcerer_sdk::routes::ES_TARGET_MEMBER,
+            node.id.to_string(),
+        )
+        .json(&openraft::raft::VoteRequest {
+            vote: openraft::Vote::new(1, Uuid::now_v7()),
+            last_log_id: None,
+        })
+        .send()
+        .await
+        .expect("http vote");
+
+    assert_eq!(vote.status(), 503);
+    assert!(vote
+        .text()
+        .await
+        .expect("body")
+        .contains("refused for this test"));
+}
+
 /// One instance, one server, two independent groups: each group's routes reach its own node, an
 /// event written to one is not in the other, and a group the instance does not run is a 404.
 #[tokio::test]
@@ -2797,10 +2903,14 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
     .expect("bootstrap finished")
     .expect("bootstrap task")
     .expect_err("bootstrap must refuse the group");
-    assert!(
-        refused.to_string().contains("already report it"),
-        "{refused}"
-    );
+    let refused = refused.to_string();
+    for remedy in [
+        "already report it".to_string(),
+        format!("without --bootstrap-group {GROUP}"),
+        format!("new id {}", nodes[0].id),
+    ] {
+        assert!(refused.contains(&remedy), "{remedy:?} in {refused}");
+    }
     assert!(!nodes[0].is_initialized().await.expect("is_initialized"));
 
     tokio::time::timeout(

@@ -12,6 +12,7 @@ use axum::Router;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
+use event_sorcerer_sdk::types::Outcome;
 use event_sorcerer_sdk::Bootstrapped;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
@@ -137,6 +138,16 @@ async fn init(
                         format!("{}: {reason}", crate::bundle_not_submitted(node.group_id)),
                     )
                 })?;
+            for part in &response.parts {
+                if let Outcome::Rejected(reason) = &part.outcome {
+                    tracing::warn!(
+                        group = %node.group_id,
+                        part = part.part,
+                        %reason,
+                        "cluster/init: the group was created, but a bootstrap bundle part was rejected"
+                    );
+                }
+            }
             Some(response.into())
         }
     };
