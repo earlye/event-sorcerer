@@ -12,6 +12,14 @@ multiplexed WebSocket connection per client instead, avoiding the browser per-or
 limit that would otherwise cap how many concurrent SSE/long-poll streams (e.g. one per topic or
 group) a single browser client could hold open.
 
+> **Updated 2026-11-29:** the subscribe route is now
+> `GET /topics/v1/{group}/{topic}/subscribe`, and reads are
+> `GET /topics/v1/{group}/{topic}[/entry/{id}]`; publish stays
+> `POST /events/v1/{group}`. Projection writes are ordinary events on
+> that publish route, and a client can also subscribe to a projection
+> type directly. See
+> `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+
 ## Relevant files
 
 - `vision.md` — "API surface" section: current `POST /events/v1/{group}` and `GET`/WebSocket

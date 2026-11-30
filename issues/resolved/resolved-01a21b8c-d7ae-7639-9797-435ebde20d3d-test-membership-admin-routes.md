@@ -65,7 +65,7 @@ Tests added in `api/tests/cluster.rs`:
 - `change_membership_can_remove_the_leader_itself`
 
 **Delta form: yes, tracked separately** in
-`issue-01a220de-1fb1-736e-ac4d-84d1932bb61a-change-membership-delta-form.md`.
+`issues/resolved/resolved-01a220de-1fb1-736e-ac4d-84d1932bb61a-change-membership-delta-form.md`.
 The absolute set works for a script; the test reads it in a few lines.
 It is unsafe by hand: a set that leaves out a live voter by mistake
 removes it, and a change between the read and the post is silently
@@ -82,7 +82,7 @@ What the error paths do today, recorded by the tests and not changed:
   deserialize (422) before the handler body runs. `init` already maps
   its client errors (an invalid `base_url`, and a member set that
   leaves out this node) to 400. Tracked in
-  `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
+  `issues/resolved/resolved-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 - `add-learner` answers 200 at once for a URL where nothing listens,
   and for a URL whose node has a different id. It records the learner
   either way, and `change-membership` will then promote it to a voter

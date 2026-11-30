@@ -35,7 +35,7 @@ learner, whether or not anything has been replicated.
   the learner answers at all, that it answers under the given id, that
   it has caught up, or some combination.
 - Decide what status a refusal gets. See
-  `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
+  `issues/resolved/resolved-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 - Invert the assertions of `add_learner_accepts_a_learner_that_cannot_be_reached`
   to match.
 

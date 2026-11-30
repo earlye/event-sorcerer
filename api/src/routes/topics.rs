@@ -1,11 +1,15 @@
-//! Plain-HTTP event reads: one event by id, or a bounded page of one topic.
+//! Plain-HTTP topic reads: one event by id, or a bounded page of one topic.
 //!
-//! - `GET`/`HEAD /events/v1/{group}/{topic}/{id}` returns one event as its envelope: the stored
+//! Reads live under `/topics/v1`, while writes stay group-scoped (`POST /events/v1/{group}`;
+//! until that route exists, `/client/{group}/write` serves writes), because one bundle can span
+//! topics. See `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+//!
+//! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the stored
 //!   part's `es-*` headers (and its own `Content-Type`, if it had one) as response headers, and
 //!   its raw payload as the body. 404 when the topic does not hold that id, whether it was never
 //!   published or has been evicted. An event past its `delete_after` is still returned until a
 //!   TTL chunk removes it.
-//! - `GET`/`HEAD /events/v1/{group}/{topic}` returns the events in a range as a `multipart/mixed`
+//! - `GET`/`HEAD /topics/v1/{group}/{topic}` returns the events in a range as a `multipart/mixed`
 //!   bundle, one part per event, bounded by the `?since=`, `?until=` and `?length=` query
 //!   parameters. Any other query parameter is a 400, so that a misspelled bound is not read as
 //!   no bound.
@@ -16,8 +20,9 @@
 //! those are left out: on a point lookup they would become HTTP response headers, where a
 //! publisher could set `content-length`, `set-cookie` and the like on this server's responses.
 //!
-//! These are one-shot reads, not a replacement for the planned WebSocket subscribe route, which
-//! will stream history and then live events over one connection.
+//! These are one-shot reads, not a replacement for the planned WebSocket subscribe route,
+//! `GET /topics/v1/{group}/{topic}/subscribe`, which will stream history and then live events
+//! over one connection.
 //!
 //! `HEAD` is axum's: a `get` route also answers `HEAD` with the same headers and the body
 //! removed. vision.md#api-surface-routes describes a range `HEAD` as returning headers-only
@@ -27,22 +32,15 @@
 //! Both read this member's own store. A follower that is behind its leader can answer 404 for an
 //! event the leader already has.
 //!
-//! `{group}` is accepted and not checked. This binary runs exactly one group and has no group id
-//! to compare against yet; see
-//! `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
+//! `{group}` picks the group's own node, and an id this instance does not run is a 404.
 //!
-//! A topic named `subscribe` needs no special handling here. axum's router prefers a literal
-//! segment over a parameter at the same position, so once `/events/v1/{group}/subscribe/{topic}`
-//! exists it takes `.../subscribe/{x}`, and the range route still serves `.../subscribe` itself.
-//! The point lookup for an event in a topic named `subscribe` is the one address that the
-//! subscribe route will shadow.
-
-use std::sync::Arc;
+//! A topic's sub-resources (`entry/{id}`, `subscribe`) have fixed names that come after the topic
+//! segment, so no topic name or event id can take their address: a topic named `subscribe` or
+//! `entry` is read like any other.
 
 use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::Query;
-use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::HeaderName;
 use axum::http::HeaderValue;
@@ -56,32 +54,34 @@ use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::EventRange;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::StoredEvent;
-use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
+
+use super::GroupNode;
+use super::Groups;
 
 type Rejection = (StatusCode, String);
 
-pub fn router() -> Router<Arc<EventSorcererNode>> {
+pub fn router() -> Router<Groups> {
     Router::new()
-        .route("/events/v1/:group/:topic", get(read_range))
-        .route("/events/v1/:group/:topic/:id", get(read_one))
+        .route("/topics/v1/:group/:topic", get(read_range))
+        .route("/topics/v1/:group/:topic/entry/:id", get(read_one))
 }
 
 async fn read_one(
-    State(node): State<Arc<EventSorcererNode>>,
+    GroupNode(node): GroupNode,
     Path((_group, topic, id)): Path<(String, String, String)>,
 ) -> Result<Response, Rejection> {
     let event = node
         .read_event(&topic, &id)
         .await
-        .map_err(|e| internal("events/read_one", &topic, e))?
+        .map_err(|e| internal("topics/read_one", &topic, e))?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
                 format!("no event {id:?} in topic {topic:?}"),
             )
         })?;
-    envelope_response(event).map_err(|e| internal("events/read_one", &topic, e))
+    envelope_response(event).map_err(|e| internal("topics/read_one", &topic, e))
 }
 
 /// One event as an HTTP response: its envelope headers as response headers, its payload as the
@@ -124,7 +124,7 @@ struct RangeQuery {
 }
 
 async fn read_range(
-    State(node): State<Arc<EventSorcererNode>>,
+    GroupNode(node): GroupNode,
     Path((_group, topic)): Path<(String, String)>,
     Query(query): Query<RangeQuery>,
 ) -> Result<Response, Rejection> {
@@ -132,8 +132,8 @@ async fn read_range(
     let events = node
         .read_range(&topic, &range)
         .await
-        .map_err(|e| internal("events/read_range", &topic, e))?;
-    mixed_response(&events).map_err(|e| internal("events/read_range", &topic, e))
+        .map_err(|e| internal("topics/read_range", &topic, e))?;
+    mixed_response(&events).map_err(|e| internal("topics/read_range", &topic, e))
 }
 
 /// Several events as one `multipart/mixed` response, one part per event.

@@ -3,7 +3,7 @@
 ## Context
 
 Surfaced while grilling
-`issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
+`issues/resolved/resolved-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
 on 2026-09-21, chasing a split-brain hazard in group bootstrap.
 
 `--instance` is a CLI flag (`api/src/cli.rs Cli::instance :13-14@bf07b3a`, documented as "also
@@ -287,9 +287,9 @@ endpoint as a liveness ping.
 
 ## Blocking
 
-- `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
+- `issues/resolved/resolved-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`
   settles a `--group` peer grammar that this issue changes. That issue
-  has already recorded the sequencing in this one's favour (`issue-019f6760-...-multi-group-instantiation-routing.md#do-retire-instance-flag-first`):
+  has already recorded the sequencing in this one's favour (`resolved-019f6760-...-multi-group-instantiation-routing.md#do-retire-instance-flag-first`):
   "Do `retire-instance-flag` first. It replaces operator-declared peer
   ids with generated, storage-persisted instance ids, which deletes the
   peer-id half of the `--group` grammar below."

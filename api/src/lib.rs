@@ -3,24 +3,38 @@ pub mod routes;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 
+use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::Bundle;
+use event_sorcerer_sdk::group_config;
+use event_sorcerer_sdk::group_config::GROUP_CONFIGURED;
+use event_sorcerer_sdk::group_config::GROUP_CREATED;
 use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::turso_core;
+use event_sorcerer_sdk::types::AppResponse;
+use event_sorcerer_sdk::types::GroupId;
+use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
+use event_sorcerer_sdk::types::Outcome;
+use event_sorcerer_sdk::Bootstrapped;
 use event_sorcerer_sdk::EventSorcererNode;
 
-/// The reference server's layout: `PlatformIO` at `{root}/group.db`, creating `root` if it is
-/// missing. The SDK makes no directories and names no files, so this is where both happen.
-/// Reused by both the `api` binary and the cluster integration tests.
-pub fn platform_storage(root: &Path) -> anyhow::Result<Storage> {
-    std::fs::create_dir_all(root)
-        .with_context(|| format!("creating storage directory {}", root.display()))?;
-    let name = root
+use crate::routes::Groups;
+
+/// The reference server's layout: `PlatformIO` at `{root}/{group}/group.db`, creating the
+/// directory if it is missing. The SDK makes no directories and names no files, so this is where
+/// both happen. Reused by both the `api` binary and the cluster integration tests.
+pub fn platform_storage(root: &Path, group: GroupId) -> anyhow::Result<Storage> {
+    let dir = root.join(group.to_string());
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating storage directory {}", dir.display()))?;
+    let name = dir
         .join("group.db")
         .into_os_string()
         .into_string()
@@ -43,69 +57,167 @@ pub fn member_id(storage: &Storage) -> anyhow::Result<NodeId> {
     Ok(recorded_instance_id(storage)?.unwrap_or_else(NodeId::now_v7))
 }
 
-/// Runs `serve` until it ends, and returns early with an error if `bootstrap` (when there is
-/// one) fails. A successful bootstrap leaves `serve` running. A node that cannot form its
-/// cluster should not stay up looking healthy.
-pub async fn serve_while_bootstrapping(
-    serve: impl std::future::Future<Output = anyhow::Result<()>>,
-    bootstrap: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
-) -> anyhow::Result<()> {
-    let bootstrap = async {
-        match bootstrap {
-            Some(handle) => handle.await.context("cluster bootstrap task panicked")?,
-            None => Ok(()),
+/// Decodes a group's bootstrap bundle, a complete `multipart/x-es-bundle` document, and checks
+/// its content before the group is created:
+///
+/// - every `group.created` part must carry the group's own id as its `es-id`. That catches a
+///   bootstrap file copied between deployments without its id edited, which would otherwise
+///   write a permanently wrong claim into a fresh log that no later gate detects. `es-id` is the
+///   sole carrier of the group id, so the check is a string compare against the id's canonical
+///   form and needs no body codec
+///   (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`);
+/// - every `group.configured` part must pass the SDK's own Gate 2 check
+///   (`group_config::check_configured`). Otherwise Gate 2 would reject it only after the group
+///   was created, leaving the group without the configuration the file meant to record.
+pub fn bootstrap_bundle(message: &[u8], group: GroupId) -> anyhow::Result<Bundle<'_>> {
+    let bundle =
+        bundle::decode(message).map_err(|e| anyhow::anyhow!("malformed bootstrap bundle: {e}"))?;
+    let expected = group.to_string();
+    for (index, part) in bundle.parts.iter().enumerate() {
+        match part.headers.get(bundle::ES_EVENT_KIND) {
+            Some(GROUP_CONFIGURED) => {
+                group_config::check_configured(group, part)
+                    .map_err(|e| anyhow::anyhow!("bootstrap bundle part {index}: {e}"))?;
+            }
+            Some(GROUP_CREATED) => {
+                let id = part.headers.get(bundle::ES_ID);
+                anyhow::ensure!(
+                    id == Some(expected.as_str()),
+                    "bootstrap bundle part {index} is {GROUP_CREATED} with {} {id:?}, but the \
+                     group being created is {expected}; was the bundle copied from another \
+                     deployment?",
+                    bundle::ES_ID
+                );
+            }
+            _ => {}
         }
-    };
-    tokio::try_join!(serve, bootstrap)?;
-    Ok(())
+    }
+    Ok(bundle)
 }
 
-/// The one field of a peer's `/cluster/metrics` body that bootstrap reads: openraft's
-/// `RaftMetrics::id`, that peer's own member identity.
+/// How long a newly created group may take to elect its first leader before its bootstrap bundle
+/// is given up on.
+const LEADER_WAIT: Duration = Duration::from_secs(30);
+
+/// Submits a newly created group's bootstrap bundle, once the group has a leader.
+///
+/// The node that called `initialize()` starts the first election at once, and almost always wins
+/// it, since it is the only member with a log entry. Until then a submission would be refused as
+/// not-the-leader. If another member wins, the submission is refused anyway and the error says
+/// so; the bundle can then be submitted through that member's write route.
+pub async fn submit_bootstrap_bundle(
+    node: &EventSorcererNode,
+    bundle: Bundle<'_>,
+) -> anyhow::Result<AppResponse> {
+    node.raft
+        .wait(Some(LEADER_WAIT))
+        .metrics(
+            |m| m.current_leader.is_some(),
+            "the new group elects a leader",
+        )
+        .await
+        .context("waiting for the new group to elect a leader")?;
+    node.submit_bundle(bundle).await
+}
+
+/// What to tell an operator when a group was created but [`submit_bootstrap_bundle`] failed.
+pub(crate) fn bundle_not_submitted(group: GroupId) -> String {
+    format!(
+        "group {group} was created, but its bootstrap bundle was not submitted; submit it to \
+         /client/{group}/write"
+    )
+}
+
+/// The fields of a peer's `/cluster/{group}/metrics` body that bootstrap reads, from openraft's
+/// `RaftMetrics`: that peer's own member id, and the two facts that say whether it holds any
+/// state for the group.
 #[derive(serde::Deserialize)]
 struct PeerMetrics {
     id: NodeId,
+    last_log_index: Option<u64>,
+    vote: openraft::Vote<NodeId>,
 }
 
-/// Makes `just run` self-sufficient: waits for every peer to become reachable, reads each
-/// peer's id from its `/cluster/metrics`, then initializes the cluster with the full member set
-/// in one `initialize()` call — no manual `/cluster/init` step needed. In single-member mode
-/// (`peers` empty) this bootstraps immediately. Reused by both the `api` binary and the
-/// cluster integration tests.
+impl PeerMetrics {
+    /// Does the peer report the group as already initialized? True when it holds a log entry
+    /// (`initialize()` writes the membership entry at index 0, and replication writes the rest)
+    /// or has cast a vote. These are the two facts openraft's own `Raft::is_initialized` reads,
+    /// so a peer counts as initialized exactly when its own `initialize()` would refuse.
+    /// `current_leader` is not used: a running group has none during an election.
+    fn reports_initialized(&self) -> bool {
+        self.last_log_index.is_some() || self.vote != openraft::Vote::default()
+    }
+}
+
+/// Makes `just run` self-sufficient for one `--bootstrap-group`: creates `node`'s group with
+/// this node and every peer in `peers` as members, in one `initialize()` call, then submits the
+/// group's bootstrap bundle from `bundle`. In single-member mode (`peers` empty) this creates
+/// the group immediately. Reused by both the `api` binary and the cluster integration tests.
 ///
-/// The task ends with an error when a peer's metrics carry no `id`, when an entry reaches this
-/// instance itself or two entries reach the same member, or when `initialize()` fails. `main`
-/// exits on that error (see [`serve_while_bootstrapping`]), so a misconfigured `--rafts` stops
-/// the process instead of leaving it serving with no cluster.
+/// The group is created only when both hold
+/// (`docs/adr/0007-group-creation-requires-peer-agreement.md`):
+///
+/// - every peer answers its `/cluster/{group}/metrics`. The task waits for that as long as it
+///   takes, with an escalating log, rather than give up on a slow peer;
+/// - no peer reports the group as already initialized (see `PeerMetrics::reports_initialized`).
+///
+/// A node that already holds state for the group does nothing and does not wait for its peers:
+/// that is an ordinary restart. A node that holds no state while a peer reports the group
+/// initialized has lost its storage, or never had it. Creating the group there would fork it.
+/// The node also came back under a new member id (see [`member_id`]) that is not in the group's
+/// membership, so it receives nothing until an operator adds it. The task therefore marks the
+/// group refused in `groups`, which stops every route for it, and ends with an error. The node's
+/// other groups are unaffected.
+///
+/// The bundle file is read and checked (see [`bootstrap_bundle`]) only once the group is about to
+/// be created, so a restart does not need the file, and a file that fails those checks stops
+/// creation. It is submitted only when `initialize()` actually created the group. A part that is
+/// still rejected when the bundle is applied is reported as an error, because the group then
+/// exists without some or all of what the bundle meant to record.
+///
+/// The task also ends with an error when a peer's metrics lack the fields above, when an entry
+/// reaches this instance itself or two entries reach the same member, or when `initialize()` or
+/// the submission fails. Each group's task is independent, so `main` logs the error and keeps
+/// serving.
 pub fn spawn_bootstrap(
+    groups: Groups,
     node: Arc<EventSorcererNode>,
-    peers: Vec<cli::PeerSpec>,
+    peers: Vec<Node>,
+    bundle: Option<PathBuf>,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
+        let group = node.group_id;
+        if node.is_initialized().await? {
+            tracing::info!(%group, "this node already holds state for the group; nothing to bootstrap");
+            return Ok(());
+        }
+
         let (self_id, self_node) = node.self_as_member();
+        let self_url = self_node.base_url().clone();
         let mut members = BTreeMap::from([(self_id, self_node)]);
+        let mut initialized = Vec::new();
         let client = reqwest::Client::new();
         for peer in &peers {
-            let peer_url = peer.node.base_url();
-            let mut attempts: u32 = 0;
-            // `/cluster/metrics` is an `api`-level admin route, mounted unprefixed alongside
-            // the peer's RAFT routes on the same shared router (per this milestone's scope) —
-            // same scheme/host/port as the peer's RAFT base URL, different path.
+            let peer_url = peer.base_url();
+            // The admin routes share the peer's scheme, host and port, at their own path.
             let mut metrics_url = peer_url.clone();
-            metrics_url.set_path("/cluster/metrics");
-            let id = loop {
+            metrics_url.set_path(&format!("/cluster/{group}/metrics"));
+            let mut attempts: u32 = 0;
+            let metrics = loop {
                 // reqwest reports a failed body read and a failed JSON decode as the same error
                 // kind (`reqwest@0.12.28:src/async_impl/response.rs:272,296`), so the body is
                 // read and decoded separately: the first is retried, the second is not.
                 let failure = match client.get(metrics_url.clone()).send().await {
                     Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                         Ok(body) => match serde_json::from_slice::<PeerMetrics>(&body) {
-                            Ok(metrics) => break metrics.id,
-                            // The body arrived but has no member `id`: not an event-sorcerer
-                            // api, or an incompatible one. Waiting will not change that.
+                            Ok(metrics) => break metrics,
+                            // The body arrived but lacks the fields bootstrap reads: not an
+                            // event-sorcerer api, or an incompatible one. Waiting will not
+                            // change that.
                             Err(e) => anyhow::bail!(
-                                "{metrics_url} answered, but its body has no member `id` field \
-                                 (is `{peer_url}` an event-sorcerer api?): {e}"
+                                "{metrics_url} answered, but its body has no member `id`, \
+                                 `last_log_index` or `vote` (is `{peer_url}` an event-sorcerer \
+                                 api?): {e}"
                             ),
                         },
                         Err(e) => format!("reading the metrics body failed: {e}"),
@@ -113,46 +225,132 @@ pub fn spawn_bootstrap(
                     Ok(resp) => format!("metrics answered {}", resp.status()),
                     Err(e) => format!("unreachable: {e}"),
                 };
-                tracing::debug!(peer = %peer_url, %failure, attempts, "peer not ready, retrying");
+                tracing::debug!(%group, peer = %peer_url, %failure, attempts, "peer not ready, retrying");
                 attempts += 1;
                 // Not a retry cap — bootstrap should keep waiting as long as it takes for a
                 // slow peer to come up — just an escalating log level so a genuinely stuck
-                // bootstrap (misconfigured `--rafts` address, peer that never starts) is
+                // bootstrap (misconfigured `--group` address, peer that never starts) is
                 // visible to an operator instead of retrying silently forever.
                 if attempts.is_multiple_of(25) {
-                    tracing::warn!(peer = %peer_url, attempts, last_failure = %failure, "still waiting for peer");
+                    tracing::warn!(%group, peer = %peer_url, attempts, last_failure = %failure, "still waiting for peer");
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             };
+            let id = metrics.id;
             // `Cli::validate` compares URLs exactly, so two spellings of one address
             // (`localhost` and `127.0.0.1`, or a trailing `/`) get this far. Both report the same
             // id, and inserting the second would silently replace the first, leaving fewer
-            // members than `--rafts` lists.
+            // members than `--group` lists.
             anyhow::ensure!(
                 id != self_id,
-                "--rafts entry {peer_url} is this instance: it reports this instance's own id \
-                 {id}; remove it"
+                "--group {group} entry {peer_url} is this instance: it reports this instance's \
+                 own id {id}; remove it"
             );
-            if let Some(earlier) = members.insert(id, peer.node.clone()) {
+            if let Some(earlier) = members.insert(id, peer.clone()) {
                 anyhow::bail!(
-                    "--rafts entries {} and {peer_url} reach the same member {id}; list each \
-                     member once",
+                    "--group {group} entries {} and {peer_url} reach the same member {id}; list \
+                     each member once",
                     earlier.base_url()
                 );
             }
-            tracing::info!(peer = %peer_url, %id, "discovered peer");
+            if metrics.reports_initialized() {
+                initialized.push(peer_url.to_string());
+            }
+            tracing::info!(%group, peer = %peer_url, %id, "discovered peer");
         }
 
+        if !initialized.is_empty() {
+            let reason = format!(
+                "this node holds no state for group {group}, but {} already report it \
+                 initialized, so creating it here would fork the group. To rejoin this node: \
+                 restart it without --bootstrap-group {group}; then, on the group's leader, \
+                 remove this member's old id with /cluster/{group}/remove-voters, add \
+                 this node with /cluster/{group}/add-learner under its new id {self_id} and \
+                 its RAFT URL for this group, {self_url}, then make it a voter with \
+                 /cluster/{group}/promote-learners",
+                initialized.join(", "),
+            );
+            tracing::error!(%group, %reason, "refusing to serve group");
+            groups.refuse(group, reason.clone());
+            anyhow::bail!(reason);
+        }
+
+        // The bundle borrows the bytes it decodes from, so the read and the check cannot share
+        // one context; each gives the same remedy.
+        let document = match &bundle {
+            Some(path) => Some(tokio::fs::read(path).await.with_context(|| {
+                format!(
+                    "group {group} was not created: reading bootstrap bundle {} failed; fix the \
+                     path and restart this node",
+                    path.display()
+                )
+            })?),
+            None => None,
+        };
+        let bootstrap = document
+            .as_deref()
+            .map(|document| bootstrap_bundle(document, group))
+            .transpose()
+            .with_context(|| {
+                format!("group {group} was not created; fix the bundle and restart this node")
+            })?;
+
         let members_len = members.len();
-        node.bootstrap(members)
+        let created = node
+            .bootstrap(members)
             .await
-            .context("cluster bootstrap failed")?;
-        // `bootstrap` also returns `Ok` when the group was already initialized, as it is when a
-        // bootstrap leader restarts, so this does not mean a new cluster was formed.
-        tracing::info!(
-            members = members_len,
-            "cluster bootstrap done (initialized, or already initialized)"
-        );
+            .with_context(|| format!("bootstrap of group {group} failed"))?;
+        if created == Bootstrapped::AlreadyInitialized {
+            tracing::info!(%group, "group was initialized meanwhile; nothing to bootstrap");
+            return Ok(());
+        }
+        tracing::info!(%group, members = members_len, "group created");
+
+        if let Some(bootstrap) = bootstrap {
+            let response = submit_bootstrap_bundle(&node, bootstrap)
+                .await
+                .with_context(|| bundle_not_submitted(group))?;
+            let rejected: Vec<String> = response
+                .parts
+                .iter()
+                .filter_map(|part| match &part.outcome {
+                    Outcome::Rejected(reason) => Some(format!("part {}: {reason}", part.part)),
+                    _ => None,
+                })
+                .collect();
+            anyhow::ensure!(
+                rejected.is_empty(),
+                "group {group} was created, but its bootstrap bundle was rejected ({}); fix it \
+                 and submit it to /client/{group}/write",
+                rejected.join("; ")
+            );
+            tracing::info!(%group, index = response.index, "bootstrap bundle submitted");
+        }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer_metrics(last_log_index: Option<u64>, vote: openraft::Vote<NodeId>) -> PeerMetrics {
+        serde_json::from_value(serde_json::json!({
+            "id": NodeId::now_v7(),
+            "last_log_index": last_log_index,
+            "vote": vote,
+        }))
+        .expect("decodes")
+    }
+
+    /// Either fact alone counts: a peer that has voted but holds no log entry has still taken
+    /// part in the group, and its own `initialize()` would refuse.
+    #[test]
+    fn a_peer_with_a_log_entry_or_a_vote_reports_the_group_initialized() {
+        let voted = openraft::Vote::new(1, NodeId::now_v7());
+
+        assert!(!peer_metrics(None, openraft::Vote::default()).reports_initialized());
+        assert!(peer_metrics(Some(0), openraft::Vote::default()).reports_initialized());
+        assert!(peer_metrics(None, voted).reports_initialized());
+    }
 }
