@@ -131,7 +131,8 @@ implementation, not further grilling.
   demux behavior: append (topics, TTL'd) vs. upsert-by-`es-id`
   (projections). Recorded in `vision.md`'s Projections section. This is
   a big enough insight that its full consequences aren't checked yet —
-  tracked separately, deliberately unresolved, in
+  tracked separately, deliberately unresolved at the time (resolved
+  2026-11-29; see `docs/adr/0010-topics-and-projection-types-are-one-concept.md`), in
   `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`
   (does "skip RAFT consensus" become a tunable knob or fold into an
   existing Durability-tiers axis; does `event_topic_index` need to
