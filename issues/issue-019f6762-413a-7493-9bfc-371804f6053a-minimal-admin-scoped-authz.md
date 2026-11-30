@@ -62,9 +62,9 @@ implementation, not further grilling.
   `SecurityContext` to each request and does the gatekeeping; the SDK
   itself does not check roles. A consumer that wants the cluster wide
   open (game state, for example) leaves the authn/authz layer out.
-  This may differ from `vision.md#authn-authz-design`, where the SDK
-  defines `SecurityContext` and an injected token resolver. Reconcile
-  the two before implementing.
+  This fits `vision.md#authn-authz-design`: the SDK can still define
+  the `SecurityContext` type, while the wrapper layer is what accepts
+  and enforces it.
 
 ## Grill Log
 
