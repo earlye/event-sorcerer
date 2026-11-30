@@ -2,8 +2,7 @@
 //!
 //! Reads live under `/topics/v1`, while writes stay group-scoped (`POST /events/v1/{group}`;
 //! until that route exists, `/client/write` serves writes), because one bundle can span topics.
-//! See
-//! `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+//! See `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 //!
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the stored
 //!   part's `es-*` headers (and its own `Content-Type`, if it had one) as response headers, and

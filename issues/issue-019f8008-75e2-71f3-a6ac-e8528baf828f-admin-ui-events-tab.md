@@ -33,9 +33,10 @@ active mode:
 > **Updated 2026-11-29:** read routes moved from `/events/v1` to
 > `/topics/v1/{group}/{topic}[/entry/{id}]`
 > (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
-> The reverse-link routes above are not built yet and keep their
-> `/events/v1` spelling in `issue-019f6760-...-events-api.md`; whoever
-> builds them should place them under `/topics/v1` to match.
+> The reverse-link routes above are not built yet; per the update note
+> in `issue-019f6760-...-events-api.md` they belong at
+> `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]` (derived from
+> the ADR, not separately grilled).
 
 ## Blocked on
 

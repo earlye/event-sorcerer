@@ -17,7 +17,9 @@ have.
 This was first captured as a **not-fully-thought-through** insight.
 Since then, other issues have renamed the write kind to
 `projection-entry.upserted` / `.deleted`, and a projection type is
-registered with `topic.created { asProjection: true }`.
+registered with `topic.created { asProjection: true }`, and
+ordinary-topic events go to the group's shared `es_events` table
+(ADR 0004), not `{topic}_events`.
 
 ## Decisions (grill of 2026-11-29)
 

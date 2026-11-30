@@ -310,7 +310,7 @@ async fn a_point_lookup_misses_with_404() {
     assert_eq!(head.status(), StatusCode::NOT_FOUND);
 }
 
-/// The reads moved from `/events/v1` to `/topics/v1`; the old paths no longer answer.
+/// Topic reads are served only under `/topics/v1`; `/events/v1/{group}/{topic}[/{id}]` is a 404.
 #[tokio::test]
 async fn the_old_events_read_paths_are_gone() {
     let dir = tempfile::tempdir().expect("tempdir");

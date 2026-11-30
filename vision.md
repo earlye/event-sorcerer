@@ -406,13 +406,12 @@ This decomposes into at least four largely independent axes, not one:
    entities do not contend. Nothing implements this axis yet
    (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
 
-Axes 1-3 are orthogonal to each other; axis 4 sits above them, because
+Axes 1-3 are orthogonal, so the interesting middle points matter as
+much as the two extremes — quorum-acknowledged but not `fsync`'d
+(durable against single-node failure, not against power loss) is a
+reasonable default for plenty of non-financial data, not just a
+stepping stone between "fast" and "safe." Axis 4 sits above them:
 choosing `bypass` makes axes 2 and 3 moot for that projection type.
-Because axes 1-3 are orthogonal, the interesting middle points matter
-as much as the two extremes — quorum-acknowledged but not `fsync`'d (durable
-against single-node failure, not against power loss) is a reasonable
-default for plenty of non-financial data, not just a stepping stone
-between "fast" and "safe."
 
 None of this reopens ordering: a topic's RAFT log still has a strict,
 gap-free order (Deterministic ordering) regardless of durability
@@ -1499,8 +1498,9 @@ id.
   bodies on demand). `404` if the event doesn't exist, whether never
   published or already TTL-evicted.
 - **`GET`/`HEAD /topics/v1/{group}/{topic}`** (no `/entry/{id}`) — the
-  topic's own path, for a bounded *range* instead of one event: `?since=`/`?until=`/`?length=`, reusing subscribe's
-  bounding vocabulary. Returns a `multipart/mixed` bundle (one part
+  topic's own path, for a bounded *range* instead of one event:
+  `?since=`/`?until=`/`?length=`, reusing subscribe's bounding
+  vocabulary. Returns a `multipart/mixed` bundle (one part
   per event in range — full envelope for `GET`, headers-only for
   `HEAD`), composing three already-established mechanisms (bounding
   params, `multipart/mixed`, the `GET`/`HEAD` distinction) rather than
@@ -1519,11 +1519,11 @@ id.
 - c2ed - **`GET /topics/v1/{group}/{topic}[/entry/{id}]`** on a
   projection type (formerly `GET /projections/v1/{group}/{type}[/{id}]`;
   `/projections/v1` is dropped) — read projected entities. With
-  `/entry/{id}`: one entity — no selector means the
-  full denormalized entity, a selector (header or query param, see
-  below) means a sparse fieldset instead. Without `{id}`: a
-  *collection* of that type, filtered by a `?query=` selector, with
-  the same field-selection mechanism applying per entity returned.
+  `/entry/{id}`: one entity — no selector means the full denormalized
+  entity, a selector (header or query param, see below) means a sparse
+  fieldset instead. Without `/entry/{id}`: a *collection* of that
+  type, filtered by a `?query=` selector, with the same
+  field-selection mechanism applying per entity returned.
 
 Both reads support optional response shaping: a client can request a
 subset of fields instead of the whole entity, selectable via either an
