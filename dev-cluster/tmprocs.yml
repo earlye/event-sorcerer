@@ -22,8 +22,10 @@
 #      response lists the voters after the change.
 #
 # Both routes are safe to retry: an id that is already removed, or already a voter, is skipped.
-# A retry that arrives while the earlier change is still being committed gets a 500; retry again
-# once that change is done.
+# A request (including a retry) that arrives while an earlier membership change is still being
+# committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
+# `/cluster/metrics` shows two configs, and a retry completes the change. If the removed id was
+# the leader's own, send the retry to the new leader.
 #
 # tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
 # is why this lives in its own subdirectory rather than the repo root alongside dev-single/.

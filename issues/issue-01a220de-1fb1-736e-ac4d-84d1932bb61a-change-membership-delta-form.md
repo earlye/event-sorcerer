@@ -82,7 +82,8 @@ Decided in the grill (see the log below):
 - `api/tests/cluster.rs` — every test that posted to
   `change-membership`, including
   `a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes`
-  and `change_membership_can_remove_the_leader_itself`.
+  and `change_membership_can_remove_the_leader_itself` (now
+  `remove_voters_can_remove_the_leader_itself`).
 - `dev-cluster/tmprocs.yml` — the recovery runbook.
 - `CONTEXT.md` — Voting member / voter.
 

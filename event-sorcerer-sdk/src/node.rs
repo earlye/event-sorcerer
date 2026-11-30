@@ -309,9 +309,13 @@ impl EventSorcererNode {
     }
 
     /// Removes `ids` from the voters. A removed voter does not stay on as a learner. An id that
-    /// is not a voter is skipped, so a retry after a lost reply succeeds again, unless the earlier
-    /// change is still being committed: then openraft refuses the retry. Returns the voter
+    /// is not a voter is skipped, so a retry after a lost reply succeeds again. Returns the voter
     /// set after the change, so a voter whose id the caller mistyped is still listed.
+    ///
+    /// openraft refuses a request (including a retry) that arrives while an earlier membership
+    /// change is still being committed; retry until it succeeds. If an earlier change was
+    /// interrupted, the metrics show two configs, and a retry completes the change. If the
+    /// removed id was the leader's own, send the retry to the new leader.
     ///
     /// openraft refuses to remove every voter. Removing the leader is allowed: it commits the
     /// change and steps down.
@@ -320,9 +324,12 @@ impl EventSorcererNode {
     }
 
     /// Promotes the learners `ids` to voters. An id that is already a voter is skipped, so a
-    /// retry after a lost reply succeeds again, unless the earlier change is still being
-    /// committed: then openraft refuses the retry. An id that is neither a learner nor a voter is
+    /// retry after a lost reply succeeds again. An id that is neither a learner nor a voter is
     /// refused by openraft. Returns the voter set after the change.
+    ///
+    /// openraft refuses a request (including a retry) that arrives while an earlier membership
+    /// change is still being committed; retry until it succeeds. If an earlier change was
+    /// interrupted, the metrics show two configs, and a retry completes the change.
     pub async fn promote_learners(
         &self,
         ids: BTreeSet<NodeId>,

@@ -79,10 +79,14 @@ async fn add_learner(
 }
 
 /// Takes a JSON array of voter ids to remove, and responds with the voter set after the change.
-/// An id that is not a voter is skipped, so a retry after a lost reply gets a 200 again. A retry
-/// that arrives while the earlier change is still being committed gets a 500; retry again once
-/// that change is done. A mistyped id also gets a 200, and the response still lists the voter
-/// that was meant. An empty array is a 400.
+/// An id that is not a voter is skipped, so a retry after a lost reply gets a 200 again. A
+/// mistyped id also gets a 200, and the response still lists the voter that was meant. An empty
+/// array is a 400.
+///
+/// A request (including a retry) that arrives while an earlier membership change is still being
+/// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
+/// `/cluster/metrics` shows two configs, and a retry completes the change. If the removed id was
+/// the leader's own, send the retry to the new leader.
 async fn remove_voters(
     State(node): State<Arc<EventSorcererNode>>,
     Json(ids): Json<BTreeSet<Uuid>>,
@@ -95,9 +99,12 @@ async fn remove_voters(
 
 /// Takes a JSON array of learner ids to promote, and responds with the voter set after the
 /// change. An id that is already a voter is skipped, so a retry after a lost reply gets a 200
-/// again. A retry that arrives while the earlier change is still being committed gets a 500;
-/// retry again once that change is done. An id that is neither a learner nor a voter fails the
-/// whole request. An empty array is a 400.
+/// again. An id that is neither a learner nor a voter fails the whole request. An empty array is
+/// a 400.
+///
+/// A request (including a retry) that arrives while an earlier membership change is still being
+/// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
+/// `/cluster/metrics` shows two configs, and a retry completes the change.
 async fn promote_learners(
     State(node): State<Arc<EventSorcererNode>>,
     Json(ids): Json<BTreeSet<Uuid>>,
@@ -110,7 +117,12 @@ async fn promote_learners(
 
 fn log_voter_change(op: &str, requested: &BTreeSet<Uuid>, result: &anyhow::Result<BTreeSet<Uuid>>) {
     if let Ok(voters) = result {
-        tracing::info!(operation = op, ?requested, ?voters, "voters changed");
+        tracing::info!(
+            operation = op,
+            ?requested,
+            ?voters,
+            "voter change committed"
+        );
     }
 }
 

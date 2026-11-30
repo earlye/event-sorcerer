@@ -1867,6 +1867,18 @@ async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<
     .unwrap_or_else(|_| panic!("{} never reported voters {expected:?}", node.id));
 }
 
+/// Waits until `node` lists `id` among its learners. openraft may publish its metrics just after
+/// `add-learner` replies.
+async fn wait_for_learner(node: &TestNode, id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !learners(node).contains(&id) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} never listed {id} as a learner", node.id));
+}
+
 /// The recovery that ADR 0007 prescribes for a member whose storage was wiped
 /// (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`), with every
 /// membership change made the way an operator makes it: through the admin HTTP routes, naming
@@ -2035,6 +2047,7 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    wait_for_learner(leader, learner).await;
 
     let stranger = Uuid::now_v7();
     for ids in [vec![stranger], vec![learner, stranger]] {
@@ -2064,12 +2077,16 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
 /// Both voter routes skip an id that is already in the state they ask for, so a retry after a
 /// lost reply gets a 200 and the same voter set. `remove-voters` with an id that was never a
 /// member, such as a typo, also gets a 200, and the response still lists every voter.
+///
+/// Promotion is tested on a fresh node `d`, before any voter is removed. A removed node that is
+/// still running can depose the leader when it is re-added, so the test never re-adds one.
 #[tokio::test]
 async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19184, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19185, &dir.path().join("b"), "/raft").await;
     let c = spawn_node(19186, &dir.path().join("c"), "/raft").await;
+    let d = spawn_node(19187, &dir.path().join("d"), "/raft").await;
     let leader = bootstrap_group(&[&a, &b, &c]).await;
     let all = voters(leader);
 
@@ -2080,11 +2097,26 @@ async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
         "a mistyped id must leave every voter listed"
     );
 
+    let (status, body) = post_admin(
+        &leader.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": d.id, "base_url": d.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let mut with_d = all.clone();
+    with_d.insert(d.id);
+    for attempt in 1..=2 {
+        let after = post_voter_change(&leader.addr, "/cluster/promote-learners", &[d.id]).await;
+        assert_eq!(after, with_d, "promote-learners attempt {attempt}");
+    }
+    wait_for_voters(leader, &with_d).await;
+
     let follower = [&a, &b, &c]
         .into_iter()
         .find(|n| n.id != leader.id)
         .expect("a follower");
-    let mut without_follower = all.clone();
+    let mut without_follower = with_d.clone();
     without_follower.remove(&follower.id);
     // The first attempt also names the typo, which is skipped while the real voter is removed.
     for (attempt, ids) in [vec![follower.id, typo], vec![follower.id]]
@@ -2100,26 +2132,11 @@ async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
         );
     }
     wait_for_voters(leader, &without_follower).await;
-
-    let (status, body) = post_admin(
-        &leader.addr,
-        "/cluster/add-learner",
-        &serde_json::json!({ "id": follower.id, "base_url": follower.base_url }),
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-    for attempt in 1..=2 {
-        let after =
-            post_voter_change(&leader.addr, "/cluster/promote-learners", &[follower.id]).await;
-        assert_eq!(after, all, "promote-learners attempt {attempt}");
-    }
-    wait_for_voters(leader, &all).await;
 }
 
-/// Only the leader can change the membership. A follower refuses every membership route with a
-/// 500 whose text names the leader, so an operator has to find the leader first. The 500 is
-/// tracked in
-/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
+/// Only the leader can change the membership. A follower refuses `add-learner`, `remove-voters`
+/// and `promote-learners` with a 500 whose text names the leader. `respond` reports this as a 500
+/// until client errors get their own status codes.
 #[tokio::test]
 async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
     let dir = tempfile::tempdir().expect("tempdir");

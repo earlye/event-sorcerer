@@ -50,10 +50,10 @@ currently throws away.
   different node wearing the same identity.
 - **Refuse the group and require operator action** — chosen. The
   remedy needs no new code: `remove-voters` to drop the old id,
-  then `add-learner` and `promote-learners` with a fresh identity
-  (originally `change-membership`; since replaced by `remove-voters`
-  and `promote-learners`), which is the same path any new replica
-  takes.
+  then `add-learner` and `promote-learners` with a fresh identity,
+  which is the same path any new replica takes. (When this was
+  decided, the route was `change-membership`, which `remove-voters`
+  and `promote-learners` have since replaced.)
 
 ## Consequences
 
