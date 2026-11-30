@@ -160,8 +160,8 @@ impl EventSorcererNode {
     /// Failures are real [`RejectionReport`]s, not look-alike strings, so a transport can
     /// classify them by downcast and answer 400 rather than 500.
     ///
-    /// Like [`Self::submit_bundle`], this does not refuse cluster-internal event kinds; see
-    /// there.
+    /// Like [`Self::submit_bundle`], this does not refuse cluster-internal event kinds; its docs
+    /// list them.
     pub async fn submit(&self, message: Vec<u8>) -> anyhow::Result<AppResponse> {
         let bundle = self.decode_submission(&message)?;
         self.submit_bundle(bundle).await
@@ -223,11 +223,12 @@ impl EventSorcererNode {
     /// Neither this nor [`Self::submit`] refuses cluster-internal event kinds:
     /// `events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
     /// `events.evict_progress` and `events.evict_completed`. Only the cluster itself should
-    /// produce these, and a bundle carrying one is applied like any other, so it can evict data
-    /// early or fake a purge's record. A caller that passes untrusted input must filter them
-    /// out first, for example with the `api` crate's event-kind allow-list layer. See
-    /// `docs/adr/0009-publish-checks-are-optional-middleware.md`. `events.evict_immediately` is
-    /// a client-facing kind; gating it by role is left to the future RBAC layer.
+    /// produce these. A bundle carrying one from a client has the same effect as one the cluster
+    /// proposed, so it can evict data early or fake a purge's record. A caller that passes
+    /// untrusted input must filter them out first, for example with the `api` crate's
+    /// event-kind allow-list layer. See `docs/adr/0009-publish-checks-are-optional-middleware.md`.
+    /// `events.evict_immediately` is not on this list: clients may publish it, and the SDK does
+    /// not check roles.
     pub async fn submit_bundle(&self, mut bundle: Bundle<'_>) -> anyhow::Result<AppResponse> {
         let validators: Vec<&dyn BundleValidator> =
             self.validators.iter().map(AsRef::as_ref).collect();

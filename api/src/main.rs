@@ -77,11 +77,20 @@ async fn main() -> anyhow::Result<()> {
         .bootstrap_leader
         .then(|| api::spawn_bootstrap(node.clone(), args.rafts.clone()));
 
+    let event_kinds = args.event_kind_allow_list();
+    if event_kinds.is_some() {
+        tracing::info!(allowed_event_kinds = ?args.allowed_event_kinds, "client/write: event-kind allow-list installed");
+    } else {
+        tracing::warn!(
+            "client/write accepts every event kind, including the cluster-internal ones; narrow \
+             --allowed-event-kinds if untrusted clients can write"
+        );
+    }
     let app = routes::router(
         node,
         routes::DEFAULT_RAFT_PREFIX,
         Some(args.max_bundle_bytes),
-        Some(routes::EventKindAllowList::new(&args.allowed_event_kinds)),
+        event_kinds,
     );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);

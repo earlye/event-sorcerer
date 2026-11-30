@@ -49,7 +49,8 @@ pub const DEFAULT_RAFT_PREFIX: &str = "/raft";
 /// `event_kinds`, when present, refuses a `/client/write` bundle with a 400 if any part's
 /// `es-event-kind` matches none of its patterns. `None` leaves the check out entirely, for a
 /// deployment where nothing untrusted reaches the write path
-/// (`docs/adr/0009-publish-checks-are-optional-middleware.md`).
+/// (`docs/adr/0009-publish-checks-are-optional-middleware.md`). The `api` binary passes `None`
+/// when `--allowed-event-kinds` contains `*`, which is its default.
 pub fn router(
     node: Arc<EventSorcererNode>,
     raft_prefix: &str,

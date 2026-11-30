@@ -1839,6 +1839,18 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
         "{text}"
     );
 
+    // A body that does not decode is still a 400 with the list installed, not a 500.
+    let malformed = reqwest::Client::new()
+        .post(format!("http://{}/client/write", node.addr))
+        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
+        .body("no boundary here")
+        .send()
+        .await
+        .expect("http write");
+    assert_eq!(malformed.status(), 400);
+    let text = malformed.text().await.expect("body");
+    assert!(text.contains("malformed bundle"), "{text}");
+
     assert_eq!(
         node.node.metrics().last_log_index,
         last_log_before,
@@ -1849,7 +1861,8 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
     assert_eq!(rows[0].event_kind, "order.placed");
 }
 
-/// The default list, `*`, lets through an ordinary kind and a kind on a reserved `es.*` topic.
+/// A list holding only `*` lets through an ordinary kind and `events.evict_immediately`, a
+/// client-facing kind on the reserved `es.evict` topic.
 #[tokio::test]
 async fn the_default_kind_allow_list_allows_everything() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1857,7 +1870,7 @@ async fn the_default_kind_allow_list_allows_everything() {
         19722,
         &dir.path().join("a"),
         None,
-        Some(EventKindAllowList::default()),
+        Some(EventKindAllowList::allow_all()),
     )
     .await;
 
@@ -1875,15 +1888,21 @@ async fn the_default_kind_allow_list_allows_everything() {
     .await;
     assert_eq!(reserved.status(), 200);
 
-    let kinds: Vec<String> = node
-        .node
+    assert_eq!(
+        stored_kinds(&node).await,
+        ["order.placed", evict::EVENTS_EVICT_IMMEDIATELY]
+    );
+}
+
+/// The `es-event-kind` of every stored event, in store order.
+async fn stored_kinds(node: &TestNode) -> Vec<String> {
+    node.node
         .read_events()
         .await
         .expect("read")
         .into_iter()
         .map(|e| e.event_kind)
-        .collect();
-    assert_eq!(kinds, ["order.placed", evict::EVENTS_EVICT_IMMEDIATELY]);
+        .collect()
 }
 
 /// The TTL and purge loops propose their internal kinds through `submit_bundle`, not through
@@ -1913,7 +1932,12 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     assert_eq!(
         refused.status(),
         400,
-        "the layer must be in front of the route"
+        "the allow-list should refuse events.ttl_chunk from a client"
+    );
+    let text = refused.text().await.expect("body");
+    assert!(
+        text.contains(r#"event kind "events.ttl_chunk" is not allowed"#),
+        "{text}"
     );
 
     let expiring = post_event(
@@ -1953,16 +1977,8 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
         .run_once()
         .await
         .expect("purge pass");
-    let kinds: Vec<String> = node
-        .node
-        .read_events()
-        .await
-        .expect("read")
-        .into_iter()
-        .map(|e| e.event_kind)
-        .collect();
     assert_eq!(
-        kinds,
+        stored_kinds(&node).await,
         [
             evict::EVENTS_EVICT_IMMEDIATELY,
             evict::EVENTS_EVICT_PROGRESS,

@@ -11,7 +11,7 @@ use event_sorcerer_sdk::bundle::validate::RejectionReport;
 use event_sorcerer_sdk::bundle::Bundle;
 use wildmatch::WildMatch;
 
-/// The pattern that allows every kind. It is the reference `api`'s default list.
+/// The pattern that allows every kind. The reference `api`'s default list is this one pattern.
 pub const ALLOW_ALL: &str = "*";
 
 /// Glob patterns (`*` and `?`, as [`WildMatch`] reads them) for the event kinds that a client may
@@ -31,12 +31,17 @@ impl EventKindAllowList {
         }
     }
 
+    /// A list holding only [`ALLOW_ALL`]. It refuses nothing.
+    pub fn allow_all() -> Self {
+        Self::new([ALLOW_ALL])
+    }
+
     pub fn allows(&self, kind: &str) -> bool {
         self.patterns.iter().any(|p| p.matches(kind))
     }
 
-    /// Names every part whose kind is not allowed. A part with no kind at all is left for Gate 1,
-    /// which reports it as missing.
+    /// Names every part whose kind is not allowed. A part with no kind is skipped here; Gate 1
+    /// reports it, but only if this check passes.
     pub fn check(&self, bundle: &Bundle<'_>) -> Result<(), RejectionReport> {
         let refused: Vec<Rejection> = bundle
             .parts
@@ -56,12 +61,6 @@ impl EventKindAllowList {
     }
 }
 
-impl Default for EventKindAllowList {
-    fn default() -> Self {
-        Self::new([ALLOW_ALL])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use event_sorcerer_sdk::bundle;
@@ -78,8 +77,8 @@ mod tests {
     }
 
     #[test]
-    fn the_default_allows_every_kind() {
-        let list = EventKindAllowList::default();
+    fn allow_all_allows_every_kind() {
+        let list = EventKindAllowList::allow_all();
         for kind in ["order.placed", "events.evict_progress", "events.ttl_chunk"] {
             assert!(list.allows(kind), "{kind}");
         }

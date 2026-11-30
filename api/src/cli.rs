@@ -151,11 +151,39 @@ pub struct Cli {
     /// untrusted clients should list the kinds those clients may publish. The TTL and purge
     /// loops do not go through this route, so narrowing the list does not affect them. See
     /// `docs/adr/0009-publish-checks-are-optional-middleware.md`.
-    #[arg(long, value_delimiter = ',', default_value = routes::ALLOW_ALL)]
+    ///
+    /// Spaces around each pattern are trimmed, and an empty pattern is refused at startup. A list
+    /// that contains `*` installs no check at all, because it would match every kind anyway.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = routes::ALLOW_ALL,
+        value_parser = parse_kind_pattern,
+    )]
     pub allowed_event_kinds: Vec<String>,
 }
 
+/// One `--allowed-event-kinds` entry, trimmed. An empty entry (`""`, or a stray comma) would
+/// match no real kind and silently refuse writes, so it is an error instead.
+fn parse_kind_pattern(s: &str) -> Result<String, String> {
+    let pattern = s.trim();
+    if pattern.is_empty() {
+        return Err("an event-kind pattern must not be empty".to_string());
+    }
+    Ok(pattern.to_string())
+}
+
 impl Cli {
+    /// The allow-list for `/client/write`, or `None` when `--allowed-event-kinds` contains `*`,
+    /// so that the default skips the per-part check rather than running one that always passes.
+    pub fn event_kind_allow_list(&self) -> Option<routes::EventKindAllowList> {
+        (!self
+            .allowed_event_kinds
+            .iter()
+            .any(|p| p == routes::ALLOW_ALL))
+        .then(|| routes::EventKindAllowList::new(&self.allowed_event_kinds))
+    }
+
     /// This instance's own advertised RAFT peer-RPC URL — the bind address plus wherever
     /// `routes::router` mounts `event_sorcerer_sdk::raft_router` (see
     /// [`routes::DEFAULT_RAFT_PREFIX`]), since that's what peers will dial directly.
@@ -259,6 +287,41 @@ mod tests {
         let cli = Cli::try_parse_from(args).expect("parses");
 
         assert_eq!(cli.allowed_event_kinds, ["order.*", "user.logged_in"]);
+        let list = cli.event_kind_allow_list().expect("a narrowed list");
+        assert!(list.allows("user.logged_in"));
+        assert!(!list.allows("events.evict_chunk"));
+    }
+
+    #[test]
+    fn allowed_event_kinds_are_trimmed() {
+        let mut args = base();
+        args.extend(["--allowed-event-kinds", "order.*, user.logged_in"]);
+
+        let cli = Cli::try_parse_from(args).expect("parses");
+
+        assert_eq!(cli.allowed_event_kinds, ["order.*", "user.logged_in"]);
+    }
+
+    #[test]
+    fn an_empty_event_kind_pattern_is_refused() {
+        for value in ["", "order.*,", "order.*, ,user.x"] {
+            let mut args = base();
+            args.extend(["--allowed-event-kinds", value]);
+            assert!(Cli::try_parse_from(args).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_containing_the_wildcard_installs_no_check() {
+        assert!(Cli::try_parse_from(base())
+            .expect("parses")
+            .event_kind_allow_list()
+            .is_none());
+
+        let mut args = base();
+        args.extend(["--allowed-event-kinds", "order.*,*"]);
+        let cli = Cli::try_parse_from(args).expect("parses");
+        assert!(cli.event_kind_allow_list().is_none());
     }
 
     /// The bound exists so an operator hears about a bad ceiling before any traffic, rather

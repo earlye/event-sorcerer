@@ -30,8 +30,8 @@ layer out should be possible without forking the SDK.
 ## Consequences
 
 - Code that embeds the SDK and calls `submit()` or `submit_bundle()`
-  directly can publish internal kinds. This is a known footgun. The
-  SDK documents it rather than enforcing against it.
+  directly can publish internal kinds. The SDK documents this on both
+  functions instead of refusing those kinds.
 - Authorization (`issue-019f6762-...-minimal-admin-scoped-authz.md`)
   follows the same shape: the SDK may define the `SecurityContext`
   type, but a wrapping layer accepts and enforces it.

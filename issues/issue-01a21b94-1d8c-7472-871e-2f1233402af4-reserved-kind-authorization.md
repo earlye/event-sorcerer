@@ -45,7 +45,7 @@ rather than inventing a second one.
 
 ## Decided scope (grill, 2026-11-29 to 2026-11-30)
 
-The questions above are settled; see the Grill Log and
+Settled in the Grill Log below and in
 `docs/adr/0009-publish-checks-are-optional-middleware.md`.
 
 - The SDK does not refuse any kind. Code that embeds the SDK can
