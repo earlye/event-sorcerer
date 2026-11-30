@@ -123,34 +123,30 @@ fn membership_refusal(route: &str, e: anyhow::Error) -> Response {
                 return (StatusCode::BAD_REQUEST, text).into_response();
             }
             ClientWriteError::ForwardToLeader(forward) => {
-                let location = forward
+                let Some(url) = forward
                     .leader_node
                     .as_ref()
-                    .and_then(|leader| leader_url(operation, leader, route));
-                return match location {
-                    Some(url) => {
-                        tracing::info!(
-                            operation,
-                            location = %url,
-                            error = %text,
-                            "membership change redirected to the leader"
-                        );
-                        (
-                            StatusCode::TEMPORARY_REDIRECT,
-                            [(LOCATION, url.to_string())],
-                            text,
-                        )
-                            .into_response()
-                    }
-                    None => {
-                        tracing::warn!(
-                            operation,
-                            error = %text,
-                            "membership change refused: no leader address is known"
-                        );
-                        (StatusCode::SERVICE_UNAVAILABLE, text).into_response()
-                    }
+                    .and_then(|leader| leader_url(leader, route))
+                else {
+                    tracing::warn!(
+                        operation,
+                        error = %text,
+                        "membership change refused: no leader address is known"
+                    );
+                    return (StatusCode::SERVICE_UNAVAILABLE, text).into_response();
                 };
+                tracing::info!(
+                    operation,
+                    location = %url,
+                    error = %text,
+                    "membership change redirected to the leader"
+                );
+                return (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(LOCATION, url.to_string())],
+                    text,
+                )
+                    .into_response();
             }
             // Falls through to the 500 below.
             ClientWriteError::ChangeMembershipError(ChangeMembershipError::InProgress(_)) => {}
@@ -163,13 +159,13 @@ fn membership_refusal(route: &str, e: anyhow::Error) -> Response {
 /// `route` on `leader`. `route` is an absolute path and `Node::new` admits only http(s) base
 /// URLs, so the join should not fail. If it does, this logs the error and returns `None`, and
 /// the caller answers 503.
-fn leader_url(operation: &str, leader: &Node, route: &str) -> Option<url::Url> {
+fn leader_url(leader: &Node, route: &str) -> Option<url::Url> {
     leader
         .base_url()
         .join(route)
         .map_err(|join_err| {
             tracing::error!(
-                operation,
+                operation = route.trim_start_matches('/'),
                 base_url = %leader.base_url(),
                 error = %join_err,
                 "cannot build the leader's admin URL"
