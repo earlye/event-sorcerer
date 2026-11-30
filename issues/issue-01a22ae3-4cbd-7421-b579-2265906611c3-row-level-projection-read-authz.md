@@ -3,7 +3,7 @@
 ## Context
 
 This came up on 2026-11-29 while grilling
-`issue-019f6c82-...-topic-projection-unification-consequences.md`
+`issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`
 (consequence #3, subscribing to a projection type).
 
 A projection holds every patient in a health
@@ -45,5 +45,5 @@ Questions to settle:
 - `issue-01a21b94-1d8c-7472-871e-2f1233402af4-reserved-kind-authorization.md`
   — RBAC as optional middleware (branch
   `earlye/2f1233402af4/reserved-kind-authorization`).
-- `issues/issue-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
+- `issues/resolved/resolved-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
   — where this came up.

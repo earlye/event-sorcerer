@@ -20,7 +20,7 @@ route for projection writes no longer exists.
 
 That much was recorded in `vision.md` when it surfaced, while grilling
 `issue-019f6761-...-projections-api.md`. It left six consequences open,
-tracked in `issue-019f6c82-...-topic-projection-unification-consequences.md`.
+tracked in `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`.
 This ADR records how they were settled (grill of 2026-11-29).
 
 1. **Projection writes go through consensus by default.** Before the

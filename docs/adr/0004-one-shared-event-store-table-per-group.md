@@ -68,7 +68,7 @@ index (`topic_id`, `log_index`) on that table.
   deletion, with `PRAGMA foreign_keys = ON`.
 - The genuinely concurrent, latency-sensitive writers in the system are
   External-tier projection writes, which
-  `issue-019f6c82-...-topic-projection-unification-consequences.md` records as
+  `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md` records as
   skipping consensus entirely. They write `{type-id}_projections`, which remain
   separate per projection type — so if MVCC granularity matters anywhere for
   latency, it is there, not in the event store.

@@ -132,7 +132,7 @@ implementation, not further grilling.
   (projections). Recorded in `vision.md`'s Projections section. This is
   a big enough insight that its full consequences aren't checked yet —
   tracked separately, deliberately unresolved, in
-  `issue-019f6c82-...-topic-projection-unification-consequences.md`
+  `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`
   (does "skip RAFT consensus" become a tunable knob or fold into an
   existing Durability-tiers axis; does `event_topic_index` need to
   cover projection destinations too; does a projection type become

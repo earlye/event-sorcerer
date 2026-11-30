@@ -208,7 +208,7 @@ rather than a divergence.
   (Observability section — admin-scoped topic/health visibility).
 - `standards.md` (Vendored dependency: Turso; Patching forked
   dependencies via NQAF).
-- `issues/issue-019f6c82-...-topic-projection-unification-consequences.md`
+- `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`
   — open question of whether "skip RAFT consensus entirely" becomes a
   tunable knob or the extreme end of an existing Durability-tiers axis.
   **Settled 2026-11-29:** a per-projection-type opt-out
