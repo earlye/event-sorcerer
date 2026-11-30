@@ -137,9 +137,8 @@ pub struct Cli {
     /// So the heartbeat and the speed of the link between members set the ceiling.
     ///
     /// When this flag is not given, the default follows the heartbeat: 64 MiB at 100 ms, scaled
-    /// by `heartbeat_interval_millis / 100` (128 MiB at 200 ms, for example; see
-    /// [`DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT_MILLIS`]). A value given here wins over
-    /// that scaling. The 64 MiB figure was measured with members talking over loopback; on a
+    /// by `--heartbeat-interval-millis` / 100 (128 MiB at 200 ms, for example). A value given
+    /// here wins over that scaling. The 64 MiB figure was measured with members talking over loopback; on a
     /// real network, set this lower. Only the leader enforces this limit, and it is the leader's
     /// heartbeat that sets the ceiling.
     ///
