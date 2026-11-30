@@ -381,35 +381,19 @@ fn apply_evict_request(
 /// Store a `group.configured` event and set its key in the group configuration.
 ///
 /// The key is set only when the event itself lands, as with [`apply_evict_request`]: a duplicate
-/// changes nothing, and an atomic rollback of the bundle takes the new value with it. Rejected,
-/// so that nothing is stored that the configuration does not reflect:
-///
-/// - an event whose `es-topic` is not the group-topic, the group id in its canonical form;
-/// - a body that is not `{"key": string, "value": string}`;
-/// - a value that [`group_config::check_value`] refuses for its key.
-///
-/// All three read only the entry and the group id, so every member reaches the same verdict.
+/// changes nothing, and an atomic rollback of the bundle takes the new value with it. A part that
+/// [`group_config::check_configured`] refuses is rejected, and nothing is stored, so the event
+/// store never holds a configuration event that the table does not reflect.
 fn apply_group_configured(
     conn: &Conn,
     entry: Entry,
     index: usize,
     part: Part<'_>,
 ) -> Result<Outcome, LimboError> {
-    let group_topic = entry.group.to_string();
-    let topic = part.headers.get(bundle::ES_TOPIC);
-    if topic != Some(group_topic.as_str()) {
-        return Ok(Outcome::Rejected(format!(
-            "{} must be on the group-topic {group_topic}, not {topic:?}",
-            group_config::GROUP_CONFIGURED
-        )));
-    }
-    let body = match group_config::GroupConfiguredBody::decode(&part.body) {
+    let body = match group_config::check_configured(entry.group, &part) {
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    if let Err(e) = group_config::check_value(&body.key, &body.value) {
-        return Ok(Outcome::Rejected(e));
-    }
     let outcome = store_event(conn, entry, index, part)?;
     if outcome == Outcome::Applied {
         event_store::set_config(conn, &body.key, &body.value)?;
@@ -2203,8 +2187,8 @@ mod tests {
         assert_eq!(stored(&db), vec![]);
     }
 
-    /// A ceiling that is not a whole number would otherwise be read as unlimited, the opposite
-    /// of what whoever set it asked for.
+    /// A ceiling that is not a whole number would otherwise be read as unlimited, so events
+    /// would never expire.
     #[test]
     fn a_governing_ttl_that_is_not_a_whole_number_is_rejected_and_sets_nothing() {
         let db = store();
