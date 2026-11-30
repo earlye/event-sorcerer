@@ -85,9 +85,9 @@ async fn add_learner(
 ///
 /// A request (including a retry) that arrives while an earlier membership change is still being
 /// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
-/// `/cluster/metrics` shows two configs. Send the retry to the current leader (a non-leader's 500
-/// names it), and the retry completes the change. The same goes for a retry after the leader
-/// removed its own id: that node is no longer the leader.
+/// `/cluster/metrics` shows two configs, and a retry completes the change. Send every retry to the
+/// current leader, which `current_leader` in `/cluster/metrics` names on any member. A former
+/// leader that removed its own id is no longer the leader and may not know the new one.
 async fn remove_voters(
     State(node): State<Arc<EventSorcererNode>>,
     Json(ids): Json<BTreeSet<Uuid>>,
@@ -105,8 +105,8 @@ async fn remove_voters(
 ///
 /// A request (including a retry) that arrives while an earlier membership change is still being
 /// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
-/// `/cluster/metrics` shows two configs. Send the retry to the current leader (a non-leader's 500
-/// names it), and the retry completes the change.
+/// `/cluster/metrics` shows two configs, and a retry completes the change. Send every retry to the
+/// current leader, which `current_leader` in `/cluster/metrics` names on any member.
 async fn promote_learners(
     State(node): State<Arc<EventSorcererNode>>,
     Json(ids): Json<BTreeSet<Uuid>>,
