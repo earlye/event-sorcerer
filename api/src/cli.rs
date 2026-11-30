@@ -73,9 +73,8 @@ pub struct Cli {
     /// Each member reads its own value; nothing makes the members agree. Until group
     /// configuration is itself replicated state, every member of a group should be given the
     /// same value: startup checks only this member's own values, and a leader whose heartbeat is
-    /// not below a follower's `--election-timeout-min-millis` makes that follower keep calling
-    /// elections. Must be below this member's `--election-timeout-min-millis`, or the node
-    /// refuses to start.
+    /// much longer than a follower's election timeouts makes that follower call elections. Must
+    /// be below this member's `--election-timeout-min-millis`, or the node refuses to start.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
@@ -85,15 +84,18 @@ pub struct Cli {
     )]
     pub heartbeat_interval_millis: u64,
 
-    /// The shortest time, in milliseconds, that a follower waits without hearing from a leader
-    /// before it calls an election. Each election picks a random wait between this and
-    /// `--election-timeout-max-millis`.
+    /// The lower bound of this member's election timeout, in milliseconds. At startup openraft
+    /// picks a random election timeout between this and `--election-timeout-max-millis`, and
+    /// keeps it for the life of the process. A follower that has not heard from a leader for
+    /// that long calls an election; one that knows its leader first waits out a lease of
+    /// `--election-timeout-max-millis` as well.
     ///
     /// Each member reads its own value; nothing makes the members agree. Until group
     /// configuration is itself replicated state, every member of a group should be given the
     /// same value. Must be above `--heartbeat-interval-millis` and below
     /// `--election-timeout-max-millis`, or the node refuses to start. Startup checks only this
-    /// member's own values, so a leader with a longer heartbeat can still cause elections here.
+    /// member's own values, so a leader whose heartbeat is much longer than these timeouts can
+    /// still make this member call elections.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
@@ -103,8 +105,10 @@ pub struct Cli {
     )]
     pub election_timeout_min_millis: u64,
 
-    /// The longest time, in milliseconds, that a follower waits without hearing from a leader
-    /// before it calls an election.
+    /// The upper bound of this member's election timeout, in milliseconds (see
+    /// `--election-timeout-min-millis`). openraft also uses it as the leader lease: a follower
+    /// that knows its leader waits this long, plus its election timeout, before it calls an
+    /// election.
     ///
     /// Each member reads its own value; nothing makes the members agree. Until group
     /// configuration is itself replicated state, every member of a group should be given the
@@ -132,11 +136,12 @@ pub struct Cli {
     /// without a complete request calls an election, so the write fails with a 503 or hangs.
     /// So the heartbeat and the speed of the link between members set the ceiling.
     ///
-    /// When this flag is not given, the default follows the heartbeat: 64 MiB at 100 ms (the
-    /// default heartbeat), scaled by `heartbeat_interval_millis / 100` (128 MiB at 200 ms, for
-    /// example). A value given here wins over that scaling. The 64 MiB figure was measured with
-    /// members talking over loopback; on a real network, set this lower. Like this flag, the
-    /// heartbeat that matters is the leader's.
+    /// When this flag is not given, the default follows the heartbeat: 64 MiB at 100 ms, scaled
+    /// by `heartbeat_interval_millis / 100` (128 MiB at 200 ms, for example; see
+    /// [`DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT_MILLIS`]). A value given here wins over
+    /// that scaling. The 64 MiB figure was measured with members talking over loopback; on a
+    /// real network, set this lower. Only the leader enforces this limit, and it is the leader's
+    /// heartbeat that sets the ceiling.
     ///
     /// Enforced at Gate 1 only, so it needs no agreement between members — a limit consulted at
     /// apply time could have two replicas disagree about an entry that is already committed. The
