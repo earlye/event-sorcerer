@@ -1,8 +1,8 @@
 //! Plain-HTTP topic reads: one event by id, or a bounded page of one topic.
 //!
 //! Reads live under `/topics/v1`, while writes stay group-scoped (`POST /events/v1/{group}`;
-//! until that route exists, `/client/write` serves writes), because one bundle can span topics.
-//! See `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+//! until that route exists, `/client/{group}/write` serves writes), because one bundle can span
+//! topics. See `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 //!
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the stored
 //!   part's `es-*` headers (and its own `Content-Type`, if it had one) as response headers, and
@@ -32,20 +32,15 @@
 //! Both read this member's own store. A follower that is behind its leader can answer 404 for an
 //! event the leader already has.
 //!
-//! `{group}` is accepted and not checked. This binary runs exactly one group and has no group id
-//! to compare against yet; see
-//! `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
+//! `{group}` picks the group's own node, and an id this instance does not run is a 404.
 //!
 //! A topic's sub-resources (`entry/{id}`, `subscribe`) have fixed names that come after the topic
 //! segment, so no topic name or event id can take their address: a topic named `subscribe` or
 //! `entry` is read like any other.
 
-use std::sync::Arc;
-
 use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::Query;
-use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::HeaderName;
 use axum::http::HeaderValue;
@@ -59,19 +54,21 @@ use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::EventRange;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::StoredEvent;
-use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
+
+use super::GroupNode;
+use super::Groups;
 
 type Rejection = (StatusCode, String);
 
-pub fn router() -> Router<Arc<EventSorcererNode>> {
+pub fn router() -> Router<Groups> {
     Router::new()
         .route("/topics/v1/:group/:topic", get(read_range))
         .route("/topics/v1/:group/:topic/entry/:id", get(read_one))
 }
 
 async fn read_one(
-    State(node): State<Arc<EventSorcererNode>>,
+    GroupNode(node): GroupNode,
     Path((_group, topic, id)): Path<(String, String, String)>,
 ) -> Result<Response, Rejection> {
     let event = node
@@ -127,7 +124,7 @@ struct RangeQuery {
 }
 
 async fn read_range(
-    State(node): State<Arc<EventSorcererNode>>,
+    GroupNode(node): GroupNode,
     Path((_group, topic)): Path<(String, String)>,
     Query(query): Query<RangeQuery>,
 ) -> Result<Response, Rejection> {

@@ -7,6 +7,11 @@ use serde::Serialize;
 /// (`CONTEXT.md#member-identity`). Recorded in that group's storage, which refuses any other.
 pub type NodeId = uuid::Uuid;
 
+/// A group's identity. Permanent, and also the name of the group-topic, which carries the
+/// group's `group.created`, `group.configured` and TTL chunk events. Gate 2 enforces this for
+/// `group.configured` only. Chain-purge records still use `evict::EVICT_TOPIC`.
+pub type GroupId = uuid::Uuid;
+
 /// A peer's full RAFT base URL — protocol, host, port, and whatever prefix that peer's own
 /// operator mounted its RAFT routes at (not necessarily the same prefix across peers, since
 /// mounting is entirely `api`'s decision, not the SDK's — see the issue's Grill Log). Replaces

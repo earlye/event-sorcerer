@@ -42,8 +42,9 @@ pub const EVENTS_EVICT_COMPLETED: &str = "events.evict_completed";
 /// The reserved topic that requests, progress and completion events are stored in, and the label
 /// on a chunk.
 ///
-/// Unlike [`crate::ttl::TTL_TOPIC`], this one names a real stream: the request is the lasting
-/// record of a purge once its ongoing-purges row is gone, and the topic's retention governs it.
+/// Unlike the label on a TTL chunk ([`crate::ttl::chunk_bundle`]), this one names a real stream:
+/// the request is the lasting record of a purge once its ongoing-purges row is gone, and the
+/// topic's retention governs it.
 pub const EVICT_TOPIC: &str = "es.evict";
 
 /// The link key a progress or completion event uses to name its request.

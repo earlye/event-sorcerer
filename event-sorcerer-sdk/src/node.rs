@@ -24,8 +24,8 @@ use crate::bundle::validate::BundleValidator;
 use crate::bundle::validate::Rejection;
 use crate::bundle::validate::RejectionReport;
 use crate::bundle::validate::SubmissionLimits;
-use crate::bundle::validate::MAX_TTL_MILLIS;
 use crate::bundle::Bundle;
+use crate::group_config;
 use crate::network::NetworkFactory;
 use crate::storage;
 use crate::storage::event_store::EventRange;
@@ -36,13 +36,21 @@ use crate::storage::Storage;
 use crate::storage::StoredEvent;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
+use crate::types::GroupId;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
 /// What [`EventSorcererNode::new`] takes: one instance's membership in one group. An instance in
 /// several groups runs one node per group.
+///
+/// The group's peers are not here. Which group a node joins, and who else is in it, is the
+/// host's deployment concern; the SDK learns members only through `bootstrap` and the
+/// membership calls.
 pub struct NodeConfig {
+    /// The group this node is a member of. Supplied by the host: operator-configured, or
+    /// generated for a group that only this host will ever run.
+    pub group_id: GroupId,
     /// This member's identity in the group, openraft's NodeId. Supplied by the host, never
     /// minted here; checked against the identity `storage` records (see [`storage::open`]).
     pub instance_id: NodeId,
@@ -52,6 +60,7 @@ pub struct NodeConfig {
 }
 
 pub struct EventSorcererNode {
+    pub group_id: GroupId,
     pub id: NodeId,
     pub base_url: Node,
     pub raft: Raft<TypeConfig>,
@@ -61,14 +70,15 @@ pub struct EventSorcererNode {
     /// Speculative pre-checks run on the leader before anything is proposed. Never
     /// authoritative; Gate 2 re-decides inside `apply()`.
     validators: Vec<Arc<dyn BundleValidator>>,
-    /// The group's governing TTL ceiling in milliseconds, `None` meaning unlimited. Stamped
-    /// into every bundle this node proposes, so that `apply()` clamps against one value on
-    /// every member rather than each consulting its own configuration.
-    ///
-    /// `u64` because it is a duration, not an instant: a negative ceiling would give every event
-    /// in the group a `delete_after` before its own ingestion — born expired, and removed by the
-    /// first chunk — and there is no reason to let that be expressible.
-    governing_ttl: Option<u64>,
+}
+
+/// What [`EventSorcererNode::bootstrap`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bootstrapped {
+    /// `initialize()` ran: this call created the group.
+    Initialized,
+    /// This node already holds state for the group, so nothing was done.
+    AlreadyInitialized,
 }
 
 impl EventSorcererNode {
@@ -79,6 +89,7 @@ impl EventSorcererNode {
     /// naming the db are the host's job.
     pub async fn new(config: NodeConfig) -> anyhow::Result<Self> {
         let NodeConfig {
+            group_id,
             instance_id: id,
             base_url,
             storage,
@@ -98,20 +109,20 @@ impl EventSorcererNode {
 
         // Refuses a db that records a different id, or no id at all, so this member reads back
         // its vote, log and membership under the id it was given.
-        let (log_store, state_machine, freshness) = storage::open(&storage, id)?;
+        let (log_store, state_machine, freshness) = storage::open(&storage, group_id, id)?;
         tracing::info!(name = %storage.name, ?freshness, "opened group storage");
         let network = NetworkFactory::new();
 
         let raft = Raft::new(id, config, network, log_store, state_machine.clone()).await?;
 
         Ok(Self {
+            group_id,
             id,
             base_url,
             raft,
             state_machine,
             limits: SubmissionLimits::default(),
             validators: Vec::new(),
-            governing_ttl: None,
         })
     }
 
@@ -127,29 +138,6 @@ impl EventSorcererNode {
     /// side-effect-free.
     pub fn with_validator(mut self, validator: Arc<dyn BundleValidator>) -> Self {
         self.validators.push(validator);
-        self
-    }
-
-    /// Sets the group's governing TTL ceiling, in milliseconds.
-    ///
-    /// Unlike [`Self::with_limits`], this is *not* a leader-local knob in the same harmless
-    /// sense: it is stamped into the entry rather than consulted at apply time, precisely so
-    /// that members cannot compute different retentions for the same event. The ordinary
-    /// consequence is that the ceiling in force is whichever leader accepted the bundle — the
-    /// same property a rate limit has, and it disappears once group configuration is itself
-    /// replicated state, at which point the leader reads this from there instead.
-    ///
-    /// Unset means unlimited, which is a deliberate group-level decision rather than an
-    /// accident: a governing TTL that could not be unlimited would forbid never-evict events
-    /// outright.
-    /// Clamped to [`MAX_TTL_MILLIS`], for the same reason that constant exists and with the same
-    /// loss of nothing: a ceiling beyond it is indistinguishable from unlimited, which `None`
-    /// already expresses. The clamp is not cosmetic — the ceiling is stamped as a decimal string
-    /// and read back as an `i64` at Gate 2, so a value above `i64::MAX` would parse-fail there
-    /// and reject *every bundle the group accepts*, on every member, permanently, while the node
-    /// started normally and `/client/write` kept answering 200.
-    pub fn with_governing_ttl(mut self, governing_ttl: Option<u64>) -> Self {
-        self.governing_ttl = governing_ttl.map(|ttl| ttl.min(MAX_TTL_MILLIS as u64));
         self
     }
 
@@ -216,7 +204,7 @@ impl EventSorcererNode {
         bundle
             .headers
             .set(bundle::ES_INGESTED_AT, now_millis().to_string());
-        if let Some(governing_ttl) = self.governing_ttl {
+        if let Some(governing_ttl) = self.governing_ttl().await? {
             bundle
                 .headers
                 .set(bundle::ES_GOVERNING_TTL, governing_ttl.to_string());
@@ -236,6 +224,30 @@ impl EventSorcererNode {
             })
             .await?;
         Ok(resp.data)
+    }
+
+    /// The group's governing TTL ceiling in milliseconds, `None` meaning unlimited, read from the
+    /// group configuration this member has applied (`group_config::GOVERNING_TTL_KEY`).
+    ///
+    /// Stamped into every bundle this node proposes rather than consulted at apply time, so that
+    /// `apply()` clamps against one value on every member. The read may be stale, which is
+    /// harmless: whatever the leader stamps is authoritative for that entry.
+    ///
+    /// `u64` because it is a duration, not an instant: a negative ceiling would give every event
+    /// in the group a `delete_after` before its own ingestion, and there is no reason to let that
+    /// be expressible.
+    pub async fn governing_ttl(&self) -> anyhow::Result<Option<u64>> {
+        let value = self
+            .state_machine
+            .config_value(group_config::GOVERNING_TTL_KEY)
+            .await?;
+        Ok(group_config::governing_ttl(value.as_deref()))
+    }
+
+    /// The group configuration this member has applied: every key set by a `group.configured`
+    /// event. A local read, so a lagging follower may not have the latest value.
+    pub async fn group_config(&self) -> anyhow::Result<BTreeMap<String, String>> {
+        self.state_machine.read_config().await
     }
 
     /// Every event this member has stored, in position order.
@@ -281,19 +293,28 @@ impl EventSorcererNode {
     /// nodes" directly — no separate add_learner/change_membership dance is needed for initial
     /// formation; those remain useful later for dynamically growing an already-running cluster.
     ///
-    /// Only `InitializeError::NotAllowed` (this node is already initialized) is swallowed —
-    /// that's the sole case openraft's own docs say is safe to ignore. `NotInMembers` (the
-    /// given member set doesn't include this node's own id) is a real configuration bug and is
-    /// propagated, not silently treated as success.
-    pub async fn bootstrap(&self, members: BTreeMap<NodeId, Node>) -> anyhow::Result<()> {
+    /// `InitializeError::NotAllowed` is reported as [`Bootstrapped::AlreadyInitialized`] rather
+    /// than as an error: that's the sole case openraft's own docs say is safe to ignore. It is
+    /// decided from this node's own persisted vote and log alone, so it says nothing about the
+    /// group's other members; a caller that creates groups must ask them separately. A caller
+    /// that does something only when the group is new, such as submitting its bootstrap bundle,
+    /// does it only on [`Bootstrapped::Initialized`]. `NotInMembers` (the given member set
+    /// doesn't include this node's own id) is a real configuration bug and is propagated.
+    pub async fn bootstrap(&self, members: BTreeMap<NodeId, Node>) -> anyhow::Result<Bootstrapped> {
         match self.raft.initialize(members).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Bootstrapped::Initialized),
             Err(RaftError::APIError(InitializeError::NotAllowed(_))) => {
-                tracing::info!("cluster already initialized, skipping");
-                Ok(())
+                tracing::info!(group = %self.group_id, "group already initialized, skipping");
+                Ok(Bootstrapped::AlreadyInitialized)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Does this node hold any state for its group: a log entry, or a vote it has cast? The same
+    /// test that makes `initialize()` refuse with `NotAllowed`.
+    pub async fn is_initialized(&self) -> anyhow::Result<bool> {
+        Ok(self.raft.is_initialized().await?)
     }
 
     pub fn self_as_member(&self) -> (NodeId, Node) {

@@ -722,6 +722,12 @@ event-sorcerer \
   remote={other-instance-url},{other-instance-url}
 ```
 
+The reference server spells `rafts=` as one `--group
+<group-id>:<peer-url>,<peer-url>` per group (a bare `--group
+<group-id>` is a single-member group), where each peer URL is that
+peer's RAFT base mount and the server appends `/{group-id}`. The node
+that creates a group carries `--bootstrap-group <group-id>`.
+
 No identity is configured. An instance is known inside each group by
 a member id that the group's storage records, and the reference
 server mints a new one when that storage is fresh (`CONTEXT.md#member-identity`).
@@ -803,8 +809,8 @@ topic would (Core model > Projections).
 **Learners are intended to be fully supported, not deferred — but not
 yet designed.** A learner replicates a group's log and checkpoints
 without voting or counting toward quorum (useful for read-scaling, or
-staging a new voter's catch-up before promotion). `rafts=` today has
-no syntax for joining as a learner rather than a voting member; that's
+staging a new voter's catch-up before promotion). `rafts=` (`--group`)
+today has no syntax for joining as a learner rather than a voting member; that's
 an open gap, not a decision against learners. A learner is also
 distinct from a `remote=` consumer below: a learner is a real member
 receiving full log/checkpoint replication as part of the RAFT
@@ -1736,9 +1742,11 @@ is rejected at Gate 1 rather than having it silently overwritten:
   and an eviction chunk reads its cutoff from it for the same reason
   (`docs/adr/0005-log-driven-ttl-eviction.md`).
 - `es-governing-ttl` — the group's governing TTL ceiling in
-  milliseconds, absent meaning unlimited. Stamped rather than read from
-  each member's configuration, because the clamp above happens at apply
-  time and members consulting their own config would compute different
+  milliseconds, absent meaning unlimited. The leader reads it from the
+  `governing-ttl-millis` key of the group configuration (set by a
+  `group.configured` event) and stamps it, rather than each member
+  reading it at apply time, because the clamp above happens at apply
+  time and members consulting their own copy could compute different
   retentions for the same event.
 
 **One concrete pitfall to guard against from day one: header values

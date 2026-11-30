@@ -1,12 +1,13 @@
 //! The plain-HTTP topic reads, `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` and
 //! `GET`/`HEAD /topics/v1/{group}/{topic}`, driven over real HTTP against a single-member group
-//! whose events were published through `/client/write`.
+//! whose events were published through `/client/{group}/write`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::types::Node;
@@ -15,7 +16,7 @@ use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
 use uuid::Uuid;
 
-const GROUP: &str = "g";
+const GROUP: &str = "019f6760-0000-7000-8000-0000000000e1";
 
 struct Server {
     addr: String,
@@ -24,22 +25,21 @@ struct Server {
 }
 
 /// A bootstrapped single-member group serving `app_for(node)`, on a port the OS picks.
-async fn serve_with(
-    storage_root: &Path,
-    app_for: impl FnOnce(Arc<EventSorcererNode>) -> axum::Router,
-) -> Server {
+async fn serve_with(storage_root: &Path, app_for: impl FnOnce(Groups) -> axum::Router) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("local addr").to_string();
+    let group = GROUP.parse().expect("group id");
     let base_url = url::Url::parse(&format!(
         "http://{addr}{}",
-        api::routes::DEFAULT_RAFT_PREFIX
+        api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, group)
     ))
     .expect("url");
-    let storage = api::platform_storage(storage_root).expect("storage");
+    let storage = api::platform_storage(storage_root, group).expect("storage");
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
+            group_id: group,
             instance_id: Uuid::now_v7(),
             base_url: Node::new(base_url).expect("valid RAFT URL"),
             storage,
@@ -47,7 +47,7 @@ async fn serve_with(
         .await
         .expect("open node"),
     );
-    let app = app_for(node.clone());
+    let app = app_for(Groups::new([node.clone()]));
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -69,8 +69,8 @@ async fn serve_with(
 }
 
 async fn serve(storage_root: &Path) -> Server {
-    serve_with(storage_root, |node| {
-        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None)
+    serve_with(storage_root, |groups| {
+        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None)
     })
     .await
 }
@@ -84,7 +84,7 @@ impl Server {
     async fn publish(&self, topic: &str, id: &str, body: &str, extra: &[(&str, &str)]) -> u64 {
         let mut request = self
             .http
-            .post(self.url("/client/write"))
+            .post(self.url(&format!("/client/{GROUP}/write")))
             .header(bundle::ES_EVENT_KIND, "test.happened")
             .header(bundle::ES_ID, id)
             .header(bundle::ES_TOPIC, topic)
@@ -244,7 +244,7 @@ async fn only_envelope_headers_are_returned() {
         .expect("multipart/mixed");
     let response: serde_json::Value = server
         .http
-        .post(server.url("/client/write"))
+        .post(server.url(&format!("/client/{GROUP}/write")))
         .header(
             "content-type",
             format!("{}{boundary}", bundle::ENVELOPE_MEDIA_TYPE),
@@ -327,6 +327,34 @@ async fn the_old_events_read_paths_are_gone() {
             StatusCode::NOT_FOUND,
             "{path}"
         );
+    }
+}
+
+/// A group this instance does not run is a 404 on both read routes, whether or not the segment is
+/// a uuid, and the 404 names the group rather than an event.
+#[tokio::test]
+async fn a_group_this_instance_does_not_run_is_a_404() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "x", &[]).await;
+
+    for group in [Uuid::now_v7().to_string(), "g".to_string()] {
+        for path in [
+            format!("/topics/v1/{group}/orders/entry/{id}"),
+            format!("/topics/v1/{group}/orders"),
+        ] {
+            let response = server.get(&path).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("does not run group"),
+                "{path}"
+            );
+        }
     }
 }
 
@@ -471,8 +499,8 @@ async fn a_malformed_bound_is_a_400() {
 #[tokio::test]
 async fn the_read_routes_coexist_with_the_subscribe_route() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let server = serve_with(dir.path(), |node| {
-        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None).route(
+    let server = serve_with(dir.path(), |groups| {
+        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None).route(
             "/topics/v1/:group/:topic/subscribe",
             axum::routing::get(|| async { "subscribe stub" }),
         )
