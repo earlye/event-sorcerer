@@ -1806,15 +1806,28 @@ async fn post_admin(
     path: &str,
     body: &impl serde::Serialize,
 ) -> (reqwest::StatusCode, String) {
-    let resp = reqwest::Client::new()
+    let resp = post_admin_response(addr, path, body).await;
+    let status = resp.status();
+    (status, resp.text().await.expect("response text"))
+}
+
+/// Posts to an admin route without following redirects, so a test sees a follower's 307 itself
+/// rather than the leader's answer to the repeated request.
+async fn post_admin_response(
+    addr: &str,
+    path: &str,
+    body: &impl serde::Serialize,
+) -> reqwest::Response {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("http client")
         .post(format!("http://{addr}{path}"))
         .json(body)
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .unwrap_or_else(|e| panic!("POST {path}: {e}"));
-    let status = resp.status();
-    (status, resp.text().await.expect("response text"))
+        .unwrap_or_else(|e| panic!("POST {path}: {e}"))
 }
 
 /// The member sets that `addr` reports through `/cluster/metrics`, read the way an operator has
@@ -2010,12 +2023,12 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     .expect("submit with the recovered member as the second voter");
 }
 
-/// `change-membership` refuses a member set that openraft cannot apply, and changes nothing. Both
-/// refusals are client errors, but `respond` reports every failure as a 500 (see
-/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`).
+/// `change-membership` refuses a member set that openraft cannot apply with a 400, and changes
+/// nothing.
 ///
-/// The texts matched here and in the follower test come from openraft 0.9's error messages, so
-/// an openraft upgrade that rewords them fails these assertions without a change in behaviour.
+/// The texts matched here, in the follower test and in the no-leader test come from openraft
+/// 0.9's error messages, so an openraft upgrade that rewords them fails these assertions without
+/// a change in behaviour.
 #[tokio::test]
 async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2030,7 +2043,7 @@ async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set(
     with_stranger.insert(stranger);
     let (status, body) =
         post_admin(&leader.addr, "/cluster/change-membership", &with_stranger).await;
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert!(
         body.contains(&stranger.to_string()) && body.contains("add it as learner"),
         "{body}"
@@ -2042,17 +2055,17 @@ async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set(
         &std::collections::BTreeSet::<Uuid>::new(),
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("can not be empty"), "{body}");
 
     assert_eq!(configs_over_http(&leader.addr).await, vec![before]);
 }
 
-/// Only the leader can change the membership. A follower refuses both routes with a 500 whose
-/// text names the leader, so an operator has to find the leader first. The 500 is tracked in
-/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
+/// Only the leader can change the membership. A follower answers both routes with a 307 whose
+/// `Location` is the same route on the leader and whose text names the leader. It changes
+/// nothing itself.
 #[tokio::test]
-async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
+async fn membership_routes_at_a_follower_redirect_to_the_leader() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19191, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19192, &dir.path().join("b"), "/raft").await;
@@ -2064,27 +2077,64 @@ async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
         .expect("a follower");
     let before = voters(leader);
 
-    let (status, body) = post_admin(&follower.addr, "/cluster/change-membership", &before).await;
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(
-        body.contains("forward") && body.contains(&leader.id.to_string()),
-        "{body}"
-    );
-
-    let (status, body) = post_admin(
-        &follower.addr,
-        "/cluster/add-learner",
-        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "http://127.0.0.1:19194/raft" }),
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(
-        body.contains("forward") && body.contains(&leader.id.to_string()),
-        "{body}"
-    );
+    let requests = [
+        ("/cluster/change-membership", serde_json::json!(before)),
+        (
+            "/cluster/add-learner",
+            serde_json::json!({ "id": Uuid::now_v7(), "base_url": "http://127.0.0.1:19194/raft" }),
+        ),
+    ];
+    for (path, body) in requests {
+        let resp = post_admin_response(&follower.addr, path, &body).await;
+        let status = resp.status();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .map(|l| l.to_str().expect("Location is text").to_owned());
+        let body = resp.text().await.expect("response text");
+        assert_eq!(
+            status,
+            reqwest::StatusCode::TEMPORARY_REDIRECT,
+            "{path}: {body}"
+        );
+        assert_eq!(
+            location,
+            Some(format!("http://{}{path}", leader.addr)),
+            "{path}"
+        );
+        assert!(
+            body.contains("forward") && body.contains(&leader.id.to_string()),
+            "{body}"
+        );
+    }
 
     assert_eq!(voters(leader), before);
     assert_eq!(learners(leader), std::collections::BTreeSet::new());
+}
+
+/// A node that knows no leader cannot say where to send a membership change, so it answers 503
+/// rather than a redirect. A node that has not joined a group is the simplest such node.
+///
+/// Only `add-learner` reaches that case here. openraft checks a `change-membership` member set
+/// before it checks for a leader, and such a node has no learners, so every non-empty set fails
+/// that check first and answers 400.
+#[tokio::test]
+async fn add_learner_without_a_known_leader_is_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lone = spawn_node(19195, &dir.path().join("lone"), "/raft").await;
+
+    let resp = post_admin_response(
+        &lone.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "http://127.0.0.1:19196/raft" }),
+    )
+    .await;
+    let status = resp.status();
+    let has_location = resp.headers().contains_key(reqwest::header::LOCATION);
+    let body = resp.text().await.expect("response text");
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(!has_location, "{body}");
+    assert!(body.contains("forward"), "{body}");
 }
 
 /// `add-learner` does not check that a learner can be reached, or that the node at its URL is
