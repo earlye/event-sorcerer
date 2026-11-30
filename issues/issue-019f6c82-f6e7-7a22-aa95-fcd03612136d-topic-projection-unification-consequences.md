@@ -14,10 +14,52 @@ This collapses `PUT` entirely — a projection write becomes an ordinary
 the same `multipart/mixed` atomic-bundle mechanism events already
 have.
 
-This is a deliberately **not-fully-thought-through** insight — captured
-now so nothing breaks silently, not resolved.
+This was first captured as a **not-fully-thought-through** insight.
+Since then, other issues have renamed the write kind to
+`projection-entry.upserted` / `.deleted`, and a projection type is
+registered with `topic.created { asProjection: true }`.
 
-**Open consequences to check, none decided yet:**
+## Decisions (grill of 2026-11-29)
+
+1. Projection writes go through consensus by default. Skipping
+   consensus is a per-projection-type opt-out
+   (`consensus: required | bypass`), a new fourth Durability axis. It is
+   declared, not built. Bypassed writes are the one exception to "all
+   projection state is apply-visible". A per-write opt-out is tracked in
+   `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
+2. An applied `projection-entry.upserted` writes only to
+   `{type}_projections`, never to `es_events`. There is no durable
+   upsert history.
+3. A client can subscribe to a projection type (a snapshot, then live
+   `upserted` / `deleted`). This is a third client pattern next to Pull
+   and Push+local-projection. `?query=` filters are compared before and
+   after each write; a row that stops matching produces
+   `projection-entry.left-view`, a delivery-only kind that is never
+   logged. Row-level read authz is separate from filtering and is
+   tracked in `issue-01a22ae3-...-row-level-projection-read-authz.md`.
+4. The read routes merge under `/topics/v1`:
+   `GET /topics/v1/:group/:topic[/entry/:id]` and
+   `GET /topics/v1/:group/:topic/subscribe`. Writes stay
+   `POST /events/v1/{group}`. `/projections/v1` is dropped.
+5. The two independent TTLs stand as they are.
+6. "Topic" stays the umbrella term.
+
+## Fix scope
+
+- Write an ADR that records the unification and these decisions.
+- Update vision.md: remove the stale `PUT` text and the
+  `es-event-kind: projection` / `projection-delete` names, and add the
+  consensus default and opt-out, the third client pattern,
+  `left-view`, and the `/topics/v1` routes.
+- Update CONTEXT.md: the **Projection** and **Group-topic** entries, a
+  new **left-view** entry, and the `PUT` mention in Flagged
+  ambiguities.
+- Correct ADR 0004's "skipping consensus entirely" wording.
+- Rename the existing `/events/v1/:group/:topic[/:id]` read routes in
+  `api/src/routes/events.rs` to `/topics/v1/:group/:topic[/entry/:id]`,
+  along with their tests and callers.
+
+**The original open consequences, kept for history:**
 
 1. Does External-tier writes' "skip RAFT consensus entirely" (today's
    `PUT` behavior) become a tunable knob (stated preference: default to
