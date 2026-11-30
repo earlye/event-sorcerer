@@ -79,27 +79,39 @@ async fn add_learner(
 }
 
 /// Takes a JSON array of voter ids to remove, and responds with the voter set after the change.
-/// An id that is not a voter is skipped, so a retry after a lost reply gets a 200 again. That
-/// also means a mistyped id gets a 200, and the response still lists the voter that was meant.
-/// An empty array is a 400.
+/// An id that is not a voter is skipped, so a retry after a lost reply gets a 200 again. A retry
+/// that arrives while the earlier change is still being committed gets a 500; retry again once
+/// that change is done. A mistyped id also gets a 200, and the response still lists the voter
+/// that was meant. An empty array is a 400.
 async fn remove_voters(
     State(node): State<Arc<EventSorcererNode>>,
     Json(ids): Json<BTreeSet<Uuid>>,
 ) -> Result<Json<BTreeSet<Uuid>>, (StatusCode, String)> {
     require_ids(&ids)?;
-    respond("cluster/remove-voters", node.remove_voters(ids).await)
+    let result = node.remove_voters(ids.clone()).await;
+    log_voter_change("cluster/remove-voters", &ids, &result);
+    respond("cluster/remove-voters", result)
 }
 
 /// Takes a JSON array of learner ids to promote, and responds with the voter set after the
 /// change. An id that is already a voter is skipped, so a retry after a lost reply gets a 200
-/// again. An id that is neither a learner nor a voter fails the whole request. An empty array is
-/// a 400.
+/// again. A retry that arrives while the earlier change is still being committed gets a 500;
+/// retry again once that change is done. An id that is neither a learner nor a voter fails the
+/// whole request. An empty array is a 400.
 async fn promote_learners(
     State(node): State<Arc<EventSorcererNode>>,
     Json(ids): Json<BTreeSet<Uuid>>,
 ) -> Result<Json<BTreeSet<Uuid>>, (StatusCode, String)> {
     require_ids(&ids)?;
-    respond("cluster/promote-learners", node.promote_learners(ids).await)
+    let result = node.promote_learners(ids.clone()).await;
+    log_voter_change("cluster/promote-learners", &ids, &result);
+    respond("cluster/promote-learners", result)
+}
+
+fn log_voter_change(op: &str, requested: &BTreeSet<Uuid>, result: &anyhow::Result<BTreeSet<Uuid>>) {
+    if let Ok(voters) = result {
+        tracing::info!(operation = op, ?requested, ?voters, "voters changed");
+    }
 }
 
 fn require_ids(ids: &BTreeSet<Uuid>) -> Result<(), (StatusCode, String)> {

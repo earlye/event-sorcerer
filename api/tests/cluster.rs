@@ -1836,9 +1836,9 @@ async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> 
 async fn post_voter_change(
     addr: &str,
     path: &str,
-    ids: &std::collections::BTreeSet<Uuid>,
+    ids: &[Uuid],
 ) -> std::collections::BTreeSet<Uuid> {
-    let (status, body) = post_admin(addr, path, ids).await;
+    let (status, body) = post_admin(addr, path, &ids).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{path}: {body}");
     serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: decode {body}: {e}"))
 }
@@ -1915,12 +1915,7 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
 
     // Step 1: drop the dead id.
     let without_old: std::collections::BTreeSet<Uuid> = survivors.iter().map(|n| n.id).collect();
-    let voters_after = post_voter_change(
-        &leader.addr,
-        "/cluster/remove-voters",
-        &[old_id].into_iter().collect(),
-    )
-    .await;
+    let voters_after = post_voter_change(&leader.addr, "/cluster/remove-voters", &[old_id]).await;
     assert_eq!(voters_after, without_old);
     wait_for_voters(leader, &without_old).await;
     assert_eq!(
@@ -1959,12 +1954,8 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
 
     let mut with_fresh = without_old;
     with_fresh.insert(fresh.id);
-    let voters_after = post_voter_change(
-        &leader.addr,
-        "/cluster/promote-learners",
-        &[fresh.id].into_iter().collect(),
-    )
-    .await;
+    let voters_after =
+        post_voter_change(&leader.addr, "/cluster/promote-learners", &[fresh.id]).await;
     assert_eq!(voters_after, with_fresh);
     wait_for_voters(leader, &with_fresh).await;
     wait_for_voters(&fresh, &with_fresh).await;
@@ -2020,10 +2011,10 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
 }
 
 /// `promote-learners` refuses an id that is neither a learner nor a voter, and `remove-voters`
-/// refuses to remove every voter. Neither changes anything. Both refusals are client errors, but
-/// `respond` reports every openraft failure as a 500 (see
-/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`). An empty array is
-/// refused by the route itself, with a 400.
+/// refuses to remove every voter. Neither changes anything: a request that names a learner and a
+/// stranger promotes neither. Both refusals are client errors, but `respond` reports every
+/// openraft failure as a 500, so these refusals come back as 500 until client errors get their
+/// own status codes. An empty array is refused by the route itself, with a 400.
 ///
 /// The texts matched here and in the follower test come from openraft 0.9's error messages, so
 /// an openraft upgrade that rewords them fails these assertions without a change in behaviour.
@@ -2036,13 +2027,26 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     let leader = bootstrap_group(&[&a, &b, &c]).await;
     let before = voters(leader);
 
+    let learner = Uuid::now_v7();
+    let (status, body) = post_admin(
+        &leader.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": learner, "base_url": "http://127.0.0.1:19170/raft" }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
     let stranger = Uuid::now_v7();
-    let (status, body) = post_admin(&leader.addr, "/cluster/promote-learners", &[stranger]).await;
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(
-        body.contains(&stranger.to_string()) && body.contains("add it as learner"),
-        "{body}"
-    );
+    for ids in [vec![stranger], vec![learner, stranger]] {
+        let (status, body) = post_admin(&leader.addr, "/cluster/promote-learners", &ids).await;
+        assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(
+            body.contains(&stranger.to_string()) && body.contains("add it as learner"),
+            "{body}"
+        );
+        assert_eq!(voters(leader), before, "{ids:?}");
+        assert_eq!(learners(leader), [learner].into_iter().collect(), "{ids:?}");
+    }
 
     let (status, body) = post_admin(&leader.addr, "/cluster/remove-voters", &before).await;
     assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -2069,8 +2073,8 @@ async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
     let leader = bootstrap_group(&[&a, &b, &c]).await;
     let all = voters(leader);
 
-    let typo: std::collections::BTreeSet<Uuid> = [Uuid::now_v7()].into_iter().collect();
-    let after_typo = post_voter_change(&leader.addr, "/cluster/remove-voters", &typo).await;
+    let typo = Uuid::now_v7();
+    let after_typo = post_voter_change(&leader.addr, "/cluster/remove-voters", &[typo]).await;
     assert_eq!(
         after_typo, all,
         "a mistyped id must leave every voter listed"
@@ -2080,12 +2084,20 @@ async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
         .into_iter()
         .find(|n| n.id != leader.id)
         .expect("a follower");
-    let ids: std::collections::BTreeSet<Uuid> = [follower.id].into_iter().collect();
     let mut without_follower = all.clone();
     without_follower.remove(&follower.id);
-    for attempt in 1..=2 {
-        let after = post_voter_change(&leader.addr, "/cluster/remove-voters", &ids).await;
-        assert_eq!(after, without_follower, "remove-voters attempt {attempt}");
+    // The first attempt also names the typo, which is skipped while the real voter is removed.
+    for (attempt, ids) in [vec![follower.id, typo], vec![follower.id]]
+        .iter()
+        .enumerate()
+    {
+        let after = post_voter_change(&leader.addr, "/cluster/remove-voters", ids).await;
+        assert_eq!(
+            after,
+            without_follower,
+            "remove-voters attempt {}",
+            attempt + 1
+        );
     }
     wait_for_voters(leader, &without_follower).await;
 
@@ -2097,14 +2109,16 @@ async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     for attempt in 1..=2 {
-        let after = post_voter_change(&leader.addr, "/cluster/promote-learners", &ids).await;
+        let after =
+            post_voter_change(&leader.addr, "/cluster/promote-learners", &[follower.id]).await;
         assert_eq!(after, all, "promote-learners attempt {attempt}");
     }
     wait_for_voters(leader, &all).await;
 }
 
-/// Only the leader can change the membership. A follower refuses every membership route with a 500 whose
-/// text names the leader, so an operator has to find the leader first. The 500 is tracked in
+/// Only the leader can change the membership. A follower refuses every membership route with a
+/// 500 whose text names the leader, so an operator has to find the leader first. The 500 is
+/// tracked in
 /// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 #[tokio::test]
 async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
@@ -2241,12 +2255,7 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     // each reach a majority without it. The group now has a voter that will never answer.
     let mut with_nobody = voters(leader);
     with_nobody.insert(nobody);
-    let after = post_voter_change(
-        &leader.addr,
-        "/cluster/promote-learners",
-        &[nobody].into_iter().collect(),
-    )
-    .await;
+    let after = post_voter_change(&leader.addr, "/cluster/promote-learners", &[nobody]).await;
     assert_eq!(after, with_nobody);
     wait_for_voters(leader, &with_nobody).await;
 }
@@ -2269,12 +2278,8 @@ async fn remove_voters_can_remove_the_leader_itself() {
         .collect();
     let without_leader: std::collections::BTreeSet<Uuid> = rest.iter().map(|n| n.id).collect();
 
-    let after = post_voter_change(
-        &old_leader.addr,
-        "/cluster/remove-voters",
-        &[old_leader.id].into_iter().collect(),
-    )
-    .await;
+    let after =
+        post_voter_change(&old_leader.addr, "/cluster/remove-voters", &[old_leader.id]).await;
     assert_eq!(after, without_leader);
 
     let new_leader = agreed_leader(&rest).await;

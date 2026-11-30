@@ -50,16 +50,18 @@ currently throws away.
   different node wearing the same identity.
 - **Refuse the group and require operator action** — chosen. The
   remedy needs no new code: `remove-voters` to drop the old id,
-  then `add-learner` and `promote-learners` with a fresh identity,
-  which is the same path any new replica takes.
+  then `add-learner` and `promote-learners` with a fresh identity
+  (originally `change-membership`; since replaced by `remove-voters`
+  and `promote-learners`), which is the same path any new replica
+  takes.
 
 ## Consequences
 
 - **A deployment with ephemeral storage cannot auto-rejoin.** It needs
   an operator `remove-voters`, `add-learner` and `promote-learners`
-  with a fresh identity after every wipe. This surfaces an existing problem rather
-  than creating one — that deployment is already unsafe today, it just
-  fails silently instead of refusing.
+  with a fresh identity after every wipe. This surfaces an existing
+  problem rather than creating one — that deployment is already unsafe
+  today, it just fails silently instead of refusing.
 - **A single-member group keeps no protection.** It has nobody to ask
   and is its own majority, so a wipe re-initializes it. That is a
   known limit of single-member mode, not an oversight.

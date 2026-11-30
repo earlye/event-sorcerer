@@ -6,13 +6,17 @@ Split out of
 `issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
 
 `respond` in `api/src/routes/mod.rs` maps every failed operation to
-500. On `/cluster/add-learner`, `/cluster/remove-voters` and `/cluster/promote-learners`, that
-includes refusals caused by the request, not by the server:
+500. On `/cluster/add-learner`, `/cluster/remove-voters` and
+`/cluster/promote-learners`, that includes refusals caused by the
+request, not by the server:
 
-- an id in the member set that is not a learner;
-- an empty member set;
+- `promote-learners` with an id that is neither a learner nor a voter;
+- `remove-voters` that would remove every voter;
 - a request sent to a follower, which cannot change the membership and
   names the leader in its error text.
+
+An empty array on `remove-voters` or `promote-learners` already
+returns 400.
 
 A monitor or load balancer reads these as server failures, and a
 client cannot tell "fix your request" or "ask the leader" apart from
@@ -42,5 +46,6 @@ and `membership_routes_at_a_follower_fail_and_name_the_leader` in
 ## Relevant files
 
 - `api/src/routes/mod.rs` — `respond`.
-- `api/src/routes/admin.rs` — `add_learner`, `change_membership`, `init`.
+- `api/src/routes/admin.rs` — `add_learner`, `remove_voters`,
+  `promote_learners`, `init`.
 - `api/tests/cluster.rs` — the two tests named above.

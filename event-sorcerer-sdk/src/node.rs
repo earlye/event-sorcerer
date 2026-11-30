@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use anyhow::Context;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
 use openraft::ChangeMembers;
@@ -279,8 +280,8 @@ impl EventSorcererNode {
     /// Initializes a pristine cluster with the given member set (which may be just this node,
     /// for single-member mode). Per openraft's own docs, `initialize()` "will work for
     /// single-node or multi-node cluster formation" and "should be called with all discovered
-    /// nodes" directly — no separate add_learner/promote_learners dance is needed for initial
-    /// formation; those remain useful later for dynamically growing an already-running cluster.
+    /// nodes" directly, so initial bootstrap does not need separate add_learner and
+    /// promote_learners calls. Those remain useful later for growing an already-running cluster.
     ///
     /// Only `InitializeError::NotAllowed` (this node is already initialized) is swallowed —
     /// that's the sole case openraft's own docs say is safe to ignore. `NotInMembers` (the
@@ -308,7 +309,8 @@ impl EventSorcererNode {
     }
 
     /// Removes `ids` from the voters. A removed voter does not stay on as a learner. An id that
-    /// is not a voter is skipped, so a retry after a lost reply succeeds again. Returns the voter
+    /// is not a voter is skipped, so a retry after a lost reply succeeds again, unless the earlier
+    /// change is still being committed: then openraft refuses the retry. Returns the voter
     /// set after the change, so a voter whose id the caller mistyped is still listed.
     ///
     /// openraft refuses to remove every voter. Removing the leader is allowed: it commits the
@@ -318,7 +320,8 @@ impl EventSorcererNode {
     }
 
     /// Promotes the learners `ids` to voters. An id that is already a voter is skipped, so a
-    /// retry after a lost reply succeeds again. An id that is neither a learner nor a voter is
+    /// retry after a lost reply succeeds again, unless the earlier change is still being
+    /// committed: then openraft refuses the retry. An id that is neither a learner nor a voter is
     /// refused by openraft. Returns the voter set after the change.
     pub async fn promote_learners(
         &self,
@@ -332,9 +335,9 @@ impl EventSorcererNode {
         change: ChangeMembers<NodeId, Node>,
     ) -> anyhow::Result<BTreeSet<NodeId>> {
         let res = self.raft.change_membership(change, false).await?;
-        let membership = res.membership.ok_or_else(|| {
-            anyhow::anyhow!("openraft returned no membership for a membership change")
-        })?;
+        let membership = res
+            .membership
+            .context("openraft returned no membership for a membership change")?;
         Ok(membership.voter_ids().collect())
     }
 

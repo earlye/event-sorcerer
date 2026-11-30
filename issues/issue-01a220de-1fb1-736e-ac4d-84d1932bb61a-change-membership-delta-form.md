@@ -79,7 +79,8 @@ Decided in the grill (see the log below):
 
 - `api/src/routes/admin.rs` — `change_membership`.
 - `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::change_membership`.
-- `api/tests/cluster.rs` — 7 call sites in 5 tests, including
+- `api/tests/cluster.rs` — every test that posted to
+  `change-membership`, including
   `a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes`
   and `change_membership_can_remove_the_leader_itself`.
 - `dev-cluster/tmprocs.yml` — the recovery runbook.
@@ -107,7 +108,8 @@ Decided in the grill (see the log below):
 ### 2026-11-30
 
 - Q: Should `remove-voters` refuse to remove the current leader? — A:
-  No, allow it as today. openraft hands over leadership, and refusing
+  No, allow it as today. openraft steps the leader down after the
+  change commits, and the remaining voters elect a new one. Refusing
   would leave no way to remove a leader, since there is no route that
   moves leadership. With a delta, the leader's id has to be named on
   purpose, so the accidental removal that the absolute form allowed
