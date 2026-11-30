@@ -29,18 +29,12 @@ use openraft::error::RaftError;
 use crate::bundle::{self, Bundle, Headers, Part};
 use crate::node::EventSorcererNode;
 use crate::storage::event_store::{self, Probe};
-use crate::types::{Node, NodeId, Outcome};
+use crate::types::{GroupId, Node, NodeId, Outcome};
 
 /// Evict from the event store.
 pub const EVENTS_TTL_CHUNK: &str = "events.ttl_chunk";
 /// Evict from one projection type's table.
 pub const PROJECTION_ENTRY_TTL_CHUNK: &str = "projection-entry.ttl_chunk";
-
-/// The topic a chunk event is published to.
-///
-/// A chunk needs an `es-topic` because every event does, but it is never stored,
-/// so the topic is a label on the submission rather than a retention bucket.
-pub const TTL_TOPIC: &str = "es.ttl";
 
 /// How many rows one chunk may remove.
 ///
@@ -141,11 +135,16 @@ pub fn projection_table(projection_type: &str) -> String {
 /// It carries no cutoff of its own: the cutoff is the `es-ingested-at` the
 /// leader stamps on this bundle when it accepts it, which is the only reading in
 /// the entry that is leader-stamped by construction.
-pub fn chunk_bundle<'a>(event_kind: &'a str, body: &TtlChunkBody) -> Bundle<'a> {
+///
+/// The chunk is published to the group-topic, whose name is the group's id, where the group's
+/// other control-plane events live. A chunk is not stored today, so the topic is only a label
+/// on the submission; using the group-topic now means that retaining chunks later as eviction
+/// records needs no migration of a fixed-string topic.
+pub fn chunk_bundle<'a>(group: GroupId, event_kind: &'a str, body: &TtlChunkBody) -> Bundle<'a> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, event_kind);
     headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
-    headers.push(bundle::ES_TOPIC, TTL_TOPIC);
+    headers.push(bundle::ES_TOPIC, group.to_string());
     Bundle::single(Part::new(headers, body.encode()))
 }
 
@@ -257,7 +256,7 @@ impl TtlManager {
             };
             let response = self
                 .node
-                .submit_bundle(chunk_bundle(event_kind, &body))
+                .submit_bundle(chunk_bundle(self.node.group_id, event_kind, &body))
                 .await?;
             proposed += 1;
 

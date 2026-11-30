@@ -28,6 +28,7 @@ use turso_core::LimboError;
 
 use crate::bundle::{self, validate, Bundle, Headers, Part};
 use crate::evict;
+use crate::group_config;
 use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
 use crate::storage::turso_db::{Conn, Tx};
 use crate::ttl;
@@ -147,6 +148,9 @@ fn apply_part(
     }
     if kind == evict::EVENTS_EVICT_CHUNK {
         return run_evict_chunk(conn, entry, index, &part);
+    }
+    if kind == group_config::GROUP_CONFIGURED {
+        return apply_group_configured(conn, entry, index, part);
     }
 
     // A TTL chunk is an ordinary event whose handler fires a local action rather
@@ -366,6 +370,29 @@ fn apply_evict_request(
                 link_key: body.events_caused_via_link,
             },
         )?;
+    }
+    Ok(outcome)
+}
+
+/// Store a `group.configured` event and set its key in the group configuration.
+///
+/// The key is set only when the event itself lands, as with [`apply_evict_request`]: a duplicate
+/// changes nothing, and an atomic rollback of the bundle takes the new value with it. A body that
+/// is not `{"key": string, "value": string}` is rejected, so nothing is stored that the
+/// configuration does not reflect.
+fn apply_group_configured(
+    conn: &Conn,
+    entry: Entry,
+    index: usize,
+    part: Part<'_>,
+) -> Result<Outcome, LimboError> {
+    let body = match group_config::GroupConfiguredBody::decode(&part.body) {
+        Ok(body) => body,
+        Err(e) => return Ok(Outcome::Rejected(e)),
+    };
+    let outcome = store_event(conn, entry, index, part)?;
+    if outcome == Outcome::Applied {
+        event_store::set_config(conn, &body.key, &body.value)?;
     }
     Ok(outcome)
 }
@@ -673,6 +700,7 @@ mod tests {
     /// projection type whose table does not exist.
     fn rejectable_part() -> Part<'static> {
         let mut part = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::projection("nonexistent", 10),
         )
@@ -948,6 +976,7 @@ mod tests {
 
         // A chunk whose carried stamp sits between the two expiries.
         let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::EVENTS_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::events(10),
         );
@@ -993,6 +1022,7 @@ mod tests {
         );
 
         let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::EVENTS_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::events(10),
         );
@@ -1015,6 +1045,7 @@ mod tests {
     fn a_chunk_is_not_itself_retained() {
         let db = store();
         let chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::EVENTS_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::events(10),
         );
@@ -1035,6 +1066,7 @@ mod tests {
         apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
 
         let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::EVENTS_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::events(2),
         );
@@ -1084,6 +1116,7 @@ mod tests {
         tx.commit().expect("commit");
 
         let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::projection("widget", 10),
         );
@@ -1225,6 +1258,7 @@ mod tests {
         );
 
         let mut chunk = ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             ttl::PROJECTION_ENTRY_TTL_CHUNK,
             &ttl::TtlChunkBody::projection(r#"es_events"; DROP TABLE es_events--"#, 10),
         );
@@ -1325,7 +1359,11 @@ mod tests {
     }
 
     fn evict_below(db: &Handle, log_index: u64, cutoff: i64) {
-        let mut chunk = ttl::chunk_bundle(ttl::EVENTS_TTL_CHUNK, &ttl::TtlChunkBody::events(10));
+        let mut chunk = ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
+            ttl::EVENTS_TTL_CHUNK,
+            &ttl::TtlChunkBody::events(10),
+        );
         chunk
             .headers
             .set(bundle::ES_INGESTED_AT, cutoff.to_string());
@@ -1826,6 +1864,7 @@ mod tests {
         evict_chunk(&db, 8, &request, &root, "physical", 2);
 
         let mut ttl_chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::EVENTS_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::events(10),
         );
@@ -2069,6 +2108,102 @@ mod tests {
 
         assert_eq!(verdicts(&result), vec![Outcome::Duplicate]);
         assert_eq!(purges(&db).len(), 1);
+    }
+
+    fn configured(id: &str, key: &str, value: &str) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+        headers.push(bundle::ES_ID, id.to_string());
+        headers.push(bundle::ES_TOPIC, crate::types::GroupId::nil().to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(
+            headers,
+            group_config::GroupConfiguredBody::new(key, value).encode(),
+        )
+    }
+
+    fn config(db: &Handle) -> Vec<(String, String)> {
+        event_store::read_config(&db.blocking_read().expect("read guard"))
+            .expect("read config")
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn group_configured_is_stored_and_sets_its_key_and_a_later_one_replaces_it() {
+        let db = store();
+
+        let first = apply(
+            &db,
+            1,
+            &stamped(Bundle::single(configured(&id(1), "name", "orders")), None),
+        );
+        apply(
+            &db,
+            2,
+            &stamped(Bundle::single(configured(&id(2), "name", "billing")), None),
+        );
+
+        assert_eq!(verdicts(&first), vec![Outcome::Applied]);
+        assert_eq!(config(&db), vec![("name".into(), "billing".into())]);
+        assert_eq!(
+            stored(&db)
+                .iter()
+                .map(|e| e.event_kind.as_str())
+                .collect::<Vec<_>>(),
+            vec![group_config::GROUP_CONFIGURED; 2]
+        );
+    }
+
+    #[test]
+    fn a_malformed_group_configured_body_is_rejected_and_sets_nothing() {
+        let db = store();
+        let mut part = configured(&id(1), "name", "orders");
+        part.body = br#"{"key":"name","value":7}"#.to_vec().into();
+
+        let result = apply(&db, 1, &stamped(Bundle::single(part), None));
+
+        assert!(matches!(verdicts(&result)[..], [Outcome::Rejected(_)]));
+        assert_eq!(config(&db), vec![]);
+        assert_eq!(stored(&db), vec![]);
+    }
+
+    #[test]
+    fn a_duplicate_group_configured_does_not_set_its_key_again() {
+        let db = store();
+        apply(
+            &db,
+            1,
+            &stamped(Bundle::single(configured(&id(1), "name", "orders")), None),
+        );
+
+        let result = apply(
+            &db,
+            2,
+            &stamped(Bundle::single(configured(&id(1), "name", "billing")), None),
+        );
+
+        assert_eq!(verdicts(&result), vec![Outcome::Duplicate]);
+        assert_eq!(config(&db), vec![("name".into(), "orders".into())]);
+    }
+
+    #[test]
+    fn an_atomic_rollback_takes_the_config_value_with_it() {
+        let db = store();
+
+        apply(
+            &db,
+            1,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![configured(&id(1), "name", "orders"), rejectable_part()],
+                ),
+                None,
+            ),
+        );
+
+        assert_eq!(config(&db), vec![]);
     }
 
     #[test]

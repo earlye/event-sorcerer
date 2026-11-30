@@ -7,6 +7,10 @@ use serde::Serialize;
 /// (`CONTEXT.md#member-identity`). Recorded in that group's storage, which refuses any other.
 pub type NodeId = uuid::Uuid;
 
+/// A group's identity. Permanent, and also the name of the group-topic, so it lands in the
+/// `topic` column of every control-plane event the group stores.
+pub type GroupId = uuid::Uuid;
+
 /// A peer's full RAFT base URL — protocol, host, port, and whatever prefix that peer's own
 /// operator mounted its RAFT routes at (not necessarily the same prefix across peers, since
 /// mounting is entirely `api`'s decision, not the SDK's — see the issue's Grill Log). Replaces

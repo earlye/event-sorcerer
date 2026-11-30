@@ -156,6 +156,7 @@ mod tests {
         .expect("valid URL");
         let node = Arc::new(
             EventSorcererNode::new(NodeConfig {
+                group_id: crate::types::GroupId::now_v7(),
                 instance_id: NodeId::now_v7(),
                 base_url: Node::new(base_url.clone()).expect("valid RAFT URL"),
                 storage: scratch_storage(),
