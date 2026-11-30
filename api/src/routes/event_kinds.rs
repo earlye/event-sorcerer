@@ -31,11 +31,6 @@ impl EventKindAllowList {
         }
     }
 
-    /// A list holding only [`ALLOW_ALL`]. It refuses nothing.
-    pub fn allow_all() -> Self {
-        Self::new([ALLOW_ALL])
-    }
-
     pub fn allows(&self, kind: &str) -> bool {
         self.patterns.iter().any(|p| p.matches(kind))
     }
@@ -69,6 +64,7 @@ mod tests {
     use event_sorcerer_sdk::bundle::Part;
 
     use super::EventKindAllowList;
+    use super::ALLOW_ALL;
 
     fn part(kind: &str) -> Part<'static> {
         let mut headers = Headers::new();
@@ -78,7 +74,7 @@ mod tests {
 
     #[test]
     fn allow_all_allows_every_kind() {
-        let list = EventKindAllowList::allow_all();
+        let list = EventKindAllowList::new([ALLOW_ALL]);
         for kind in ["order.placed", "events.evict_progress", "events.ttl_chunk"] {
             assert!(list.allows(kind), "{kind}");
         }

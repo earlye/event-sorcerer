@@ -37,7 +37,7 @@ use super::EventKindAllowList;
 /// takes no body, and a router-wide layer would either miss later-added routes or strip the
 /// default guard from routes that have nothing to do with bundles (see `routes::router`).
 ///
-/// With no `event_kinds`, the write route skips the allow-list check and matches no patterns.
+/// With no `event_kinds`, the write route skips the allow-list check and accepts every kind.
 pub fn router(
     max_bundle_bytes: Option<usize>,
     event_kinds: Option<EventKindAllowList>,
@@ -147,9 +147,11 @@ async fn write(
     let bundle = node
         .decode_submission(&message)
         .map_err(|e| submit_error(e.into()))?;
-    if let Some(Err(report)) = event_kinds.map(|kinds| kinds.check(&bundle)) {
-        tracing::info!(error = %report, "client/write: event kind not allowed");
-        return Err((StatusCode::BAD_REQUEST, report.to_string()));
+    if let Some(kinds) = event_kinds {
+        if let Err(report) = kinds.check(&bundle) {
+            tracing::info!(error = %report, "client/write: event kind not allowed");
+            return Err((StatusCode::BAD_REQUEST, report.to_string()));
+        }
     }
     node.submit_bundle(bundle)
         .await
@@ -172,8 +174,7 @@ fn submit_error(e: anyhow::Error) -> (StatusCode, String) {
         );
     }
     // A rejection from the size and part limits, the decoder or Gate 1 is the caller's bug, not
-    // the server's: 400, with the aggregated report naming every problem rather than only the
-    // first.
+    // the server's: 400. A Gate 1 report names every problem rather than only the first.
     if e.downcast_ref::<RejectionReport>().is_some() {
         tracing::info!(error = %e, "client/write: bundle rejected");
         return (StatusCode::BAD_REQUEST, e.to_string());

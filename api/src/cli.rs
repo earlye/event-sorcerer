@@ -177,11 +177,15 @@ impl Cli {
     /// The allow-list for `/client/write`, or `None` when `--allowed-event-kinds` contains `*`,
     /// so that the default skips the per-part check rather than running one that always passes.
     pub fn event_kind_allow_list(&self) -> Option<routes::EventKindAllowList> {
-        (!self
+        if self
             .allowed_event_kinds
             .iter()
-            .any(|p| p == routes::ALLOW_ALL))
-        .then(|| routes::EventKindAllowList::new(&self.allowed_event_kinds))
+            .any(|p| p == routes::ALLOW_ALL)
+        {
+            None
+        } else {
+            Some(routes::EventKindAllowList::new(&self.allowed_event_kinds))
+        }
     }
 
     /// This instance's own advertised RAFT peer-RPC URL — the bind address plus wherever

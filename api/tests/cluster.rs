@@ -1856,21 +1856,53 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
         last_log_before,
         "a refused bundle must not reach the log"
     );
-    let rows = node.node.read_events().await.expect("read");
-    assert_eq!(rows.len(), 1, "only the allowed event may be stored");
-    assert_eq!(rows[0].event_kind, "order.placed");
+    assert_eq!(
+        stored_kinds(&node).await,
+        ["order.placed"],
+        "only the allowed event may be stored"
+    );
+}
+
+/// The allow-list skips a part with no kind and leaves it to Gate 1, which refuses it.
+#[tokio::test]
+async fn a_part_with_no_kind_passes_the_allow_list_and_is_refused_by_gate_1() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member_with(
+        19724,
+        &dir.path().join("a"),
+        None,
+        Some(EventKindAllowList::new(["order.*"])),
+    )
+    .await;
+
+    let refused = reqwest::Client::new()
+        .post(format!("http://{}/client/write", node.addr))
+        .header(bundle::ES_ID, Uuid::now_v7().to_string())
+        .header(bundle::ES_TOPIC, "orders")
+        .body("x")
+        .send()
+        .await
+        .expect("http write");
+    assert_eq!(refused.status(), 400);
+    let text = refused.text().await.expect("body");
+    assert!(
+        text.contains(&format!("missing required {}", bundle::ES_EVENT_KIND)),
+        "{text}"
+    );
+    assert!(stored_kinds(&node).await.is_empty());
 }
 
 /// A list holding only `*` lets through an ordinary kind and `events.evict_immediately`, a
-/// client-facing kind on the reserved `es.evict` topic.
+/// client-facing kind on the reserved `es.evict` topic. The `api` binary installs no list at
+/// all for `*` (see `Cli::event_kind_allow_list`); this covers an embedder that installs one.
 #[tokio::test]
-async fn the_default_kind_allow_list_allows_everything() {
+async fn an_allow_all_kind_list_allows_everything() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member_with(
         19722,
         &dir.path().join("a"),
         None,
-        Some(EventKindAllowList::allow_all()),
+        Some(EventKindAllowList::new([api::routes::ALLOW_ALL])),
     )
     .await;
 
