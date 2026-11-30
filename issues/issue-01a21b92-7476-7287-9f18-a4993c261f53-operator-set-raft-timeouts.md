@@ -21,10 +21,11 @@ bundles, has no way to change the timeouts.
 
 ## Decided fix
 
-1. **Three new flags in `api/src/cli.rs`**, with today's values as defaults:
-   `--heartbeat-interval-millis` (100), `--election-timeout-min-millis` (300)
-   and `--election-timeout-max-millis` (600). Each refuses zero through its
-   `value_parser`. Add their defaults to `defaults_are_inside_their_own_ranges`.
+1. **Three new flags in `api/src/cli.rs`**, with the values that were
+   hardcoded before as defaults: `--heartbeat-interval-millis` (100),
+   `--election-timeout-min-millis` (300) and `--election-timeout-max-millis`
+   (600). Each refuses zero through its `value_parser`. Add their defaults to
+   `defaults_are_inside_their_own_ranges`.
 2. **The values reach the node through `NodeConfig`**, because `Raft::new`
    runs inside `EventSorcererNode::new`. Update the struct literals that
    build `NodeConfig` (`api/src/main.rs`, `api/tests/cluster.rs`,
