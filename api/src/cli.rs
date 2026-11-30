@@ -138,9 +138,9 @@ pub struct Cli {
     ///
     /// When this flag is not given, the default follows the heartbeat: 64 MiB at 100 ms, scaled
     /// by `--heartbeat-interval-millis` / 100 (128 MiB at 200 ms, for example). A value given
-    /// here wins over that scaling. The 64 MiB figure was measured with members talking over loopback; on a
-    /// real network, set this lower. Only the leader enforces this limit, and it is the leader's
-    /// heartbeat that sets the ceiling.
+    /// here wins over that scaling. The 64 MiB figure was measured with members talking over
+    /// loopback; on a real network, set this lower. Only the leader enforces this limit, and it is
+    /// the leader's heartbeat that sets the ceiling.
     ///
     /// Enforced at Gate 1 only, so it needs no agreement between members — a limit consulted at
     /// apply time could have two replicas disagree about an entry that is already committed. The
