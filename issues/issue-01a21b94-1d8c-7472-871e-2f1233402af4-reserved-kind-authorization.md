@@ -76,3 +76,12 @@ rather than inventing a second one.
   and does the gatekeeping, so that a consumer can leave it out and
   run wide open (game state, for example). This issue only refuses the
   five cluster-internal kinds.
+- Q: Where are the five internal kinds refused: SDK `submit()`, SDK
+  `submit_bundle()`, or the `api` route? — A: Not in the SDK. Code
+  that embeds the SDK can publish them, which is a footgun to
+  document, not enforce. In `api`, prefer an allow-list of event kinds
+  over refusing named kinds, and put it in an optional validation
+  layer that is included like middleware, the same way the authn
+  layer will be. A fully trusted deployment can leave it out, and
+  performance may require that. Recorded in
+  `docs/adr/0009-publish-checks-are-optional-middleware.md`.
