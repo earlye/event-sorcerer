@@ -10,6 +10,9 @@
 name = "turso-conformance"
 version = "0.0.0"
 edition = "2021"
+# Excluded from the root workspace, so it cannot inherit this. Keep it in step
+# with `rust-version` in the root Cargo.toml.
+rust-version = "1.90"
 publish = false
 
 # Deliberately NOT a workspace member — see docs/adr/0003-turso-conformance-crate.md.
