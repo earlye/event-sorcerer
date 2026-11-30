@@ -144,19 +144,21 @@ async fn write(
     let message = message_from_request(&headers, &body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bundle rejected: {e}")))?;
 
-    let bundle = node
-        .decode_submission(&message)
-        .map_err(|e| submit_error(e.into()))?;
+    let bundle = node.decode_submission(&message).map_err(rejected)?;
     if let Some(kinds) = event_kinds {
-        if let Err(report) = kinds.check(&bundle) {
-            tracing::info!(error = %report, "client/write: event kind not allowed");
-            return Err((StatusCode::BAD_REQUEST, report.to_string()));
-        }
+        kinds.check(&bundle).map_err(rejected)?;
     }
     node.submit_bundle(bundle)
         .await
         .map(|r| Json(r.into()))
         .map_err(submit_error)
+}
+
+/// A refused bundle is the caller's bug, not the server's: 400, with the report as the body.
+/// The size and part limits, the decoder, the allow-list and Gate 1 all refuse this way.
+fn rejected(report: RejectionReport) -> (StatusCode, String) {
+    tracing::info!(error = %report, "client/write: bundle rejected");
+    (StatusCode::BAD_REQUEST, report.to_string())
 }
 
 fn submit_error(e: anyhow::Error) -> (StatusCode, String) {
@@ -173,8 +175,8 @@ fn submit_error(e: anyhow::Error) -> (StatusCode, String) {
             format!("not the leader; forward to: {:?}", fwd.leader_node),
         );
     }
-    // A rejection from the size and part limits, the decoder or Gate 1 is the caller's bug, not
-    // the server's: 400. A Gate 1 report names every problem rather than only the first.
+    // A Gate 1 rejection is refused like the others (see `rejected`), and its report names every
+    // problem rather than only the first.
     if e.downcast_ref::<RejectionReport>().is_some() {
         tracing::info!(error = %e, "client/write: bundle rejected");
         return (StatusCode::BAD_REQUEST, e.to_string());

@@ -1937,8 +1937,9 @@ async fn stored_kinds(node: &TestNode) -> Vec<String> {
         .collect()
 }
 
-/// The TTL and purge loops propose their internal kinds through `submit_bundle`, not through
-/// `/client/write`, so a list that refuses those kinds from clients leaves both loops working.
+/// The TTL and purge loops propose their chunks through `submit_bundle`, not through
+/// `/client/write`, and `apply()` writes the purge's progress and completion events itself. So
+/// a list that refuses the internal kinds from clients leaves both loops working.
 #[tokio::test]
 async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     let dir = tempfile::tempdir().expect("tempdir");

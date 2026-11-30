@@ -53,7 +53,7 @@ implementation, not further grilling.
   elevated role.** Handed over from
   `issue-01a21b94-...-reserved-kind-authorization.md` (2026-11-29).
   Today any client can publish it through `POST /client/write`, and
-  that issue leaves it open because no roles exist yet. It added an
+  that issue leaves it open because no roles exist yet. That issue added an
   optional event-kind allow-list on `POST /client/write` (ADR 0009),
   whose default `*` allows every kind, the five cluster-internal kinds
   included; an operator narrows it to refuse them. When this issue lands,
