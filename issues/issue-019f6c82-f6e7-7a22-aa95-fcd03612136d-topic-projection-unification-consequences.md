@@ -95,4 +95,13 @@ now so nothing breaks silently, not resolved.
   and row-granular MVCC means they don't contend. The design declares
   the opt-out, but nothing builds it now, because no projection write
   path exists yet. Whether to also allow a per-write opt-out is tracked
-  separately.
+  separately in `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
+- Q (#2): Does an applied `projection-entry.upserted` also write an
+  `es_events` row? — A: No. `apply()` routes it only to
+  `{type}_projections`. `es_events` is the topic event window, with
+  event-window TTL and point lookup; writing both would store every
+  entry twice and put it under the wrong TTL. The raft log keeps the
+  event until compaction. Consequence: there is no durable upsert
+  history, so any projection subscription (#3) comes from the live
+  apply tail, and a subscriber that falls behind gets current state,
+  not every intermediate upsert.
