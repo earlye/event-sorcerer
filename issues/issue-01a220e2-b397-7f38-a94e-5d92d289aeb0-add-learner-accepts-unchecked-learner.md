@@ -15,7 +15,7 @@ learner can never catch up:
   RAFT request for the given id with 421.
 
 The route records the learner either way, and
-`/cluster/change-membership` will then promote it. In a three-voter
+`/cluster/promote-learners` will then promote it. In a three-voter
 group, the joint configuration and the new one each reach a majority
 without the new member, so the promotion succeeds and leaves the group
 with a voter that never answers. That lowers the group's fault
@@ -41,7 +41,7 @@ learner, whether or not anything has been replicated.
 
 Open question:
 
-- Should `change-membership` also refuse to promote a learner that has
+- Should `promote-learners` also refuse to promote a learner that has
   not caught up, since a learner can go away after `add-learner`
   succeeded?
 

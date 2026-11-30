@@ -6,7 +6,7 @@ Split out of
 `issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
 
 `respond` in `api/src/routes/mod.rs` maps every failed operation to
-500. On `/cluster/add-learner` and `/cluster/change-membership`, that
+500. On `/cluster/add-learner`, `/cluster/remove-voters` and `/cluster/promote-learners`, that
 includes refusals caused by the request, not by the server:
 
 - an id in the member set that is not a learner;
@@ -23,7 +23,7 @@ and a member set that leaves out this node) to 400, and
 `add-learner` returns 400 for a `base_url` that is not http(s) or
 that carries a query or fragment, so the pattern exists.
 
-The tests `change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set`
+The tests `voter_routes_refuse_a_stranger_every_voter_and_an_empty_array`
 and `membership_routes_at_a_follower_fail_and_name_the_leader` in
 `api/tests/cluster.rs` record the current 500s.
 
