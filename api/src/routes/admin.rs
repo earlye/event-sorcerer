@@ -22,7 +22,8 @@ pub fn router() -> Router<Arc<EventSorcererNode>> {
     Router::new()
         .route("/cluster/init", post(init))
         .route("/cluster/add-learner", post(add_learner))
-        .route("/cluster/change-membership", post(change_membership))
+        .route("/cluster/remove-voters", post(remove_voters))
+        .route("/cluster/promote-learners", post(promote_learners))
         .route("/cluster/metrics", get(metrics))
 }
 
@@ -77,14 +78,38 @@ async fn add_learner(
     )
 }
 
-async fn change_membership(
+/// Takes a JSON array of voter ids to remove, and responds with the voter set after the change.
+/// An id that is not a voter is skipped, so a retry after a lost reply gets a 200 again. That
+/// also means a mistyped id gets a 200, and the response still lists the voter that was meant.
+/// An empty array is a 400.
+async fn remove_voters(
     State(node): State<Arc<EventSorcererNode>>,
-    Json(members): Json<BTreeSet<Uuid>>,
-) -> Result<Json<()>, (StatusCode, String)> {
-    respond(
-        "cluster/change-membership",
-        node.change_membership(members).await,
-    )
+    Json(ids): Json<BTreeSet<Uuid>>,
+) -> Result<Json<BTreeSet<Uuid>>, (StatusCode, String)> {
+    require_ids(&ids)?;
+    respond("cluster/remove-voters", node.remove_voters(ids).await)
+}
+
+/// Takes a JSON array of learner ids to promote, and responds with the voter set after the
+/// change. An id that is already a voter is skipped, so a retry after a lost reply gets a 200
+/// again. An id that is neither a learner nor a voter fails the whole request. An empty array is
+/// a 400.
+async fn promote_learners(
+    State(node): State<Arc<EventSorcererNode>>,
+    Json(ids): Json<BTreeSet<Uuid>>,
+) -> Result<Json<BTreeSet<Uuid>>, (StatusCode, String)> {
+    require_ids(&ids)?;
+    respond("cluster/promote-learners", node.promote_learners(ids).await)
+}
+
+fn require_ids(ids: &BTreeSet<Uuid>) -> Result<(), (StatusCode, String)> {
+    if ids.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "the request must name at least one member id".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 async fn metrics(

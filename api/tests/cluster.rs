@@ -1817,10 +1817,9 @@ async fn post_admin(
     (status, resp.text().await.expect("response text"))
 }
 
-/// The member sets that `addr` reports through `/cluster/metrics`, read the way an operator has
-/// to read them before posting to `/cluster/change-membership`: one set while the membership is
-/// uniform, two while a change is in its joint phase. The JSON path follows openraft 0.9's serde
-/// layout of `RaftMetrics`.
+/// The member sets that `addr` reports through `/cluster/metrics`: one set while the membership
+/// is uniform, two while a change is in its joint phase. The JSON path follows openraft 0.9's
+/// serde layout of `RaftMetrics`.
 async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> {
     let metrics: serde_json::Value = reqwest::get(format!("http://{addr}/cluster/metrics"))
         .await
@@ -1832,13 +1831,16 @@ async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> 
         .expect("membership configs in /cluster/metrics")
 }
 
-/// The one voter set that `addr` reports through `/cluster/metrics`, which must be uniform.
-async fn uniform_config_over_http(addr: &str) -> std::collections::BTreeSet<Uuid> {
-    let [config]: [_; 1] = configs_over_http(addr)
-        .await
-        .try_into()
-        .expect("a uniform membership");
-    config
+/// POSTs `ids` to one of `addr`'s voter routes (`/cluster/remove-voters` or
+/// `/cluster/promote-learners`), asserts a 200, and returns the voter set from the response.
+async fn post_voter_change(
+    addr: &str,
+    path: &str,
+    ids: &std::collections::BTreeSet<Uuid>,
+) -> std::collections::BTreeSet<Uuid> {
+    let (status, body) = post_admin(addr, path, ids).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{path}: {body}");
+    serde_json::from_str(&body).unwrap_or_else(|e| panic!("{path}: decode {body}: {e}"))
 }
 
 /// The learner ids in `node`'s current membership.
@@ -1867,12 +1869,12 @@ async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<
 
 /// The recovery that ADR 0007 prescribes for a member whose storage was wiped
 /// (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`), with every
-/// membership change made the way an operator makes it: through the admin HTTP routes, reading
-/// the member set from `/cluster/metrics` and posting back an absolute set each time.
+/// membership change made the way an operator makes it: through the admin HTTP routes, naming
+/// only the id that changes each time.
 ///
-/// 1. `change-membership` with the current set minus the dead id.
+/// 1. `remove-voters` with the dead id.
 /// 2. Restart the node on its wiped storage, at the same URL. It mints a new id.
-/// 3. `add-learner` with the new id, then `change-membership` with the set plus the new id.
+/// 3. `add-learner` with the new id, then `promote-learners` with the new id.
 ///
 /// The recovered member must hold the events written before the wipe and while it was out, must
 /// serve them over `/client/read`, and must count toward the quorum.
@@ -1911,13 +1913,15 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     let survivors: Vec<&TestNode> = nodes.iter().collect();
     let leader = agreed_leader(&survivors).await;
 
-    // Step 1: drop the dead id. The route takes the whole new set, so read the current one first.
-    let current = uniform_config_over_http(&leader.addr).await;
-    assert!(current.contains(&old_id), "{current:?}");
-    let mut without_old = current;
-    without_old.remove(&old_id);
-    let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &without_old).await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    // Step 1: drop the dead id.
+    let without_old: std::collections::BTreeSet<Uuid> = survivors.iter().map(|n| n.id).collect();
+    let voters_after = post_voter_change(
+        &leader.addr,
+        "/cluster/remove-voters",
+        &[old_id].into_iter().collect(),
+    )
+    .await;
+    assert_eq!(voters_after, without_old);
     wait_for_voters(leader, &without_old).await;
     assert_eq!(
         learners(leader),
@@ -1939,7 +1943,7 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
         .await
         .expect("restart the wiped member");
 
-    // Step 3: add the new id as a learner, then promote it with another absolute set.
+    // Step 3: add the new id as a learner, then promote it.
     let (status, body) = post_admin(
         &leader.addr,
         "/cluster/add-learner",
@@ -1953,10 +1957,15 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
         "add-learner must record the new id as a learner: {learner_ids:?}"
     );
 
-    let mut with_fresh = uniform_config_over_http(&leader.addr).await;
+    let mut with_fresh = without_old;
     with_fresh.insert(fresh.id);
-    let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &with_fresh).await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let voters_after = post_voter_change(
+        &leader.addr,
+        "/cluster/promote-learners",
+        &[fresh.id].into_iter().collect(),
+    )
+    .await;
+    assert_eq!(voters_after, with_fresh);
     wait_for_voters(leader, &with_fresh).await;
     wait_for_voters(&fresh, &with_fresh).await;
     assert_eq!(fresh.node.metrics().current_leader, Some(leader.id));
@@ -2010,14 +2019,16 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     .expect("submit with the recovered member as the second voter");
 }
 
-/// `change-membership` refuses a member set that openraft cannot apply, and changes nothing. Both
-/// refusals are client errors, but `respond` reports every failure as a 500 (see
-/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`).
+/// `promote-learners` refuses an id that is neither a learner nor a voter, and `remove-voters`
+/// refuses to remove every voter. Neither changes anything. Both refusals are client errors, but
+/// `respond` reports every openraft failure as a 500 (see
+/// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`). An empty array is
+/// refused by the route itself, with a 400.
 ///
 /// The texts matched here and in the follower test come from openraft 0.9's error messages, so
 /// an openraft upgrade that rewords them fails these assertions without a change in behaviour.
 #[tokio::test]
-async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set() {
+async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19171, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19172, &dir.path().join("b"), "/raft").await;
@@ -2026,29 +2037,73 @@ async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set(
     let before = voters(leader);
 
     let stranger = Uuid::now_v7();
-    let mut with_stranger = before.clone();
-    with_stranger.insert(stranger);
-    let (status, body) =
-        post_admin(&leader.addr, "/cluster/change-membership", &with_stranger).await;
+    let (status, body) = post_admin(&leader.addr, "/cluster/promote-learners", &[stranger]).await;
     assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert!(
         body.contains(&stranger.to_string()) && body.contains("add it as learner"),
         "{body}"
     );
 
-    let (status, body) = post_admin(
-        &leader.addr,
-        "/cluster/change-membership",
-        &std::collections::BTreeSet::<Uuid>::new(),
-    )
-    .await;
+    let (status, body) = post_admin(&leader.addr, "/cluster/remove-voters", &before).await;
     assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert!(body.contains("can not be empty"), "{body}");
+
+    for path in ["/cluster/remove-voters", "/cluster/promote-learners"] {
+        let (status, body) = post_admin(&leader.addr, path, &Vec::<Uuid>::new()).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert!(body.contains("at least one member id"), "{path}: {body}");
+    }
 
     assert_eq!(configs_over_http(&leader.addr).await, vec![before]);
 }
 
-/// Only the leader can change the membership. A follower refuses both routes with a 500 whose
+/// Both voter routes skip an id that is already in the state they ask for, so a retry after a
+/// lost reply gets a 200 and the same voter set. `remove-voters` with an id that was never a
+/// member, such as a typo, also gets a 200, and the response still lists every voter.
+#[tokio::test]
+async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19184, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19185, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19186, &dir.path().join("c"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let all = voters(leader);
+
+    let typo: std::collections::BTreeSet<Uuid> = [Uuid::now_v7()].into_iter().collect();
+    let after_typo = post_voter_change(&leader.addr, "/cluster/remove-voters", &typo).await;
+    assert_eq!(
+        after_typo, all,
+        "a mistyped id must leave every voter listed"
+    );
+
+    let follower = [&a, &b, &c]
+        .into_iter()
+        .find(|n| n.id != leader.id)
+        .expect("a follower");
+    let ids: std::collections::BTreeSet<Uuid> = [follower.id].into_iter().collect();
+    let mut without_follower = all.clone();
+    without_follower.remove(&follower.id);
+    for attempt in 1..=2 {
+        let after = post_voter_change(&leader.addr, "/cluster/remove-voters", &ids).await;
+        assert_eq!(after, without_follower, "remove-voters attempt {attempt}");
+    }
+    wait_for_voters(leader, &without_follower).await;
+
+    let (status, body) = post_admin(
+        &leader.addr,
+        "/cluster/add-learner",
+        &serde_json::json!({ "id": follower.id, "base_url": follower.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    for attempt in 1..=2 {
+        let after = post_voter_change(&leader.addr, "/cluster/promote-learners", &ids).await;
+        assert_eq!(after, all, "promote-learners attempt {attempt}");
+    }
+    wait_for_voters(leader, &all).await;
+}
+
+/// Only the leader can change the membership. A follower refuses every membership route with a 500 whose
 /// text names the leader, so an operator has to find the leader first. The 500 is tracked in
 /// `issue-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
 #[tokio::test]
@@ -2064,12 +2119,23 @@ async fn membership_routes_at_a_follower_fail_and_name_the_leader() {
         .expect("a follower");
     let before = voters(leader);
 
-    let (status, body) = post_admin(&follower.addr, "/cluster/change-membership", &before).await;
-    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert!(
-        body.contains("forward") && body.contains(&leader.id.to_string()),
-        "{body}"
-    );
+    // openraft checks the change against the membership before it checks for leadership, so
+    // each request names a change that the leader would accept.
+    for (path, id) in [
+        ("/cluster/remove-voters", follower.id),
+        ("/cluster/promote-learners", leader.id),
+    ] {
+        let (status, body) = post_admin(&follower.addr, path, &[id]).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "{path}: {body}"
+        );
+        assert!(
+            body.contains("forward") && body.contains(&leader.id.to_string()),
+            "{path}: {body}"
+        );
+    }
 
     let (status, body) = post_admin(
         &follower.addr,
@@ -2175,18 +2241,23 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     // each reach a majority without it. The group now has a voter that will never answer.
     let mut with_nobody = voters(leader);
     with_nobody.insert(nobody);
-    let (status, body) = post_admin(&leader.addr, "/cluster/change-membership", &with_nobody).await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let after = post_voter_change(
+        &leader.addr,
+        "/cluster/promote-learners",
+        &[nobody].into_iter().collect(),
+    )
+    .await;
+    assert_eq!(after, with_nobody);
     wait_for_voters(leader, &with_nobody).await;
 }
 
-/// A member set without the current leader is accepted. The leader commits the change, steps
+/// `remove-voters` accepts the current leader's own id. The leader commits the change, steps
 /// down, and is removed from the membership: the route passes `retain = false`, so it is not kept
 /// as a learner. It reports `ServerState::Learner`, which openraft uses for any node that is not a
 /// voter, and it has no leader. The remaining members elect a leader between themselves and keep
 /// committing.
 #[tokio::test]
-async fn change_membership_can_remove_the_leader_itself() {
+async fn remove_voters_can_remove_the_leader_itself() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19181, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19182, &dir.path().join("b"), "/raft").await;
@@ -2198,13 +2269,13 @@ async fn change_membership_can_remove_the_leader_itself() {
         .collect();
     let without_leader: std::collections::BTreeSet<Uuid> = rest.iter().map(|n| n.id).collect();
 
-    let (status, body) = post_admin(
+    let after = post_voter_change(
         &old_leader.addr,
-        "/cluster/change-membership",
-        &without_leader,
+        "/cluster/remove-voters",
+        &[old_leader.id].into_iter().collect(),
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(after, without_leader);
 
     let new_leader = agreed_leader(&rest).await;
     for n in &rest {
