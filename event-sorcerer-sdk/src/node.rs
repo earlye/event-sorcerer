@@ -109,7 +109,7 @@ impl EventSorcererNode {
 
         // Refuses a db that records a different id, or no id at all, so this member reads back
         // its vote, log and membership under the id it was given.
-        let (log_store, state_machine, freshness) = storage::open(&storage, id)?;
+        let (log_store, state_machine, freshness) = storage::open(&storage, group_id, id)?;
         tracing::info!(name = %storage.name, ?freshness, "opened group storage");
         let network = NetworkFactory::new();
 

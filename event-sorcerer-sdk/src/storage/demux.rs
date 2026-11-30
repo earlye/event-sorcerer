@@ -32,9 +32,9 @@ use crate::group_config;
 use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
 use crate::storage::turso_db::{Conn, Tx};
 use crate::ttl;
-use crate::types::{Outcome, PartOutcome};
+use crate::types::{GroupId, Outcome, PartOutcome};
 
-/// Demux one bundle into the event store, returning what became of each part.
+/// Demux one bundle into `group`'s event store, returning what became of each part.
 ///
 /// Wraps the whole bundle in a savepoint, so an `es-atomic: true` rejection can
 /// unwind this entry without discarding its batch-mates: `apply()` wraps a whole
@@ -43,6 +43,7 @@ use crate::types::{Outcome, PartOutcome};
 /// `turso-conformance/tests/claim_savepoint_rollback_to.rs`.
 pub fn apply_bundle(
     tx: &mut Tx,
+    group: GroupId,
     log_index: u64,
     message: &[u8],
 ) -> Result<Vec<PartOutcome>, LimboError> {
@@ -89,6 +90,7 @@ pub fn apply_bundle(
         let outcome = apply_part(
             &savepoint,
             Entry {
+                group,
                 log_index,
                 parts,
                 ingested_at,
@@ -122,9 +124,11 @@ pub fn apply_bundle(
     }
 }
 
-/// What every part of one entry shares: its log index, its part count, and the leader's stamps.
+/// What every part of one entry shares: its group, its log index, its part count, and the
+/// leader's stamps.
 #[derive(Clone, Copy)]
 struct Entry {
+    group: GroupId,
     log_index: u64,
     parts: usize,
     ingested_at: i64,
@@ -377,19 +381,35 @@ fn apply_evict_request(
 /// Store a `group.configured` event and set its key in the group configuration.
 ///
 /// The key is set only when the event itself lands, as with [`apply_evict_request`]: a duplicate
-/// changes nothing, and an atomic rollback of the bundle takes the new value with it. A body that
-/// is not `{"key": string, "value": string}` is rejected, so nothing is stored that the
-/// configuration does not reflect.
+/// changes nothing, and an atomic rollback of the bundle takes the new value with it. Rejected,
+/// so that nothing is stored that the configuration does not reflect:
+///
+/// - an event whose `es-topic` is not the group-topic, the group id in its canonical form;
+/// - a body that is not `{"key": string, "value": string}`;
+/// - a value that [`group_config::check_value`] refuses for its key.
+///
+/// All three read only the entry and the group id, so every member reaches the same verdict.
 fn apply_group_configured(
     conn: &Conn,
     entry: Entry,
     index: usize,
     part: Part<'_>,
 ) -> Result<Outcome, LimboError> {
+    let group_topic = entry.group.to_string();
+    let topic = part.headers.get(bundle::ES_TOPIC);
+    if topic != Some(group_topic.as_str()) {
+        return Ok(Outcome::Rejected(format!(
+            "{} must be on the group-topic {group_topic}, not {topic:?}",
+            group_config::GROUP_CONFIGURED
+        )));
+    }
     let body = match group_config::GroupConfiguredBody::decode(&part.body) {
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
+    if let Err(e) = group_config::check_value(&body.key, &body.value) {
+        return Ok(Outcome::Rejected(e));
+    }
     let outcome = store_event(conn, entry, index, part)?;
     if outcome == Outcome::Applied {
         event_store::set_config(conn, &body.key, &body.value)?;
@@ -679,7 +699,7 @@ mod tests {
     /// Apply one entry inside its own batch transaction, as `apply()` does.
     fn apply(db: &Handle, log_index: u64, message: &[u8]) -> Vec<PartOutcome> {
         let mut tx = db.blocking_begin().expect("begin");
-        let outcomes = apply_bundle(&mut tx, log_index, message).expect("demux");
+        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message).expect("demux");
         tx.commit().expect("commit");
         outcomes
     }
@@ -877,8 +897,8 @@ mod tests {
         // One transaction, two entries — the shape `apply()` actually gets from openraft, and
         // the reason the rollback is a savepoint rather than a `ROLLBACK`.
         let mut tx = db.blocking_begin().expect("begin");
-        apply_bundle(&mut tx, 1, &good).expect("demux good");
-        apply_bundle(&mut tx, 2, &bad).expect("demux bad");
+        apply_bundle(&mut tx, GroupId::nil(), 1, &good).expect("demux good");
+        apply_bundle(&mut tx, GroupId::nil(), 2, &bad).expect("demux bad");
         tx.commit().expect("commit");
 
         let rows = stored(&db);
@@ -2162,6 +2182,45 @@ mod tests {
         part.body = br#"{"key":"name","value":7}"#.to_vec().into();
 
         let result = apply(&db, 1, &stamped(Bundle::single(part), None));
+
+        assert!(matches!(verdicts(&result)[..], [Outcome::Rejected(_)]));
+        assert_eq!(config(&db), vec![]);
+        assert_eq!(stored(&db), vec![]);
+    }
+
+    /// Configuration is set only from the group-topic, so an ordinary write on some other topic
+    /// cannot change, say, the group's retention ceiling.
+    #[test]
+    fn group_configured_on_another_topic_is_rejected_and_sets_nothing() {
+        let db = store();
+        let mut part = configured(&id(1), group_config::GOVERNING_TTL_KEY, "60000");
+        part.headers.set(bundle::ES_TOPIC, "orders");
+
+        let result = apply(&db, 1, &stamped(Bundle::single(part), None));
+
+        assert!(matches!(verdicts(&result)[..], [Outcome::Rejected(_)]));
+        assert_eq!(config(&db), vec![]);
+        assert_eq!(stored(&db), vec![]);
+    }
+
+    /// A ceiling that is not a whole number would otherwise be read as unlimited, the opposite
+    /// of what whoever set it asked for.
+    #[test]
+    fn a_governing_ttl_that_is_not_a_whole_number_is_rejected_and_sets_nothing() {
+        let db = store();
+
+        let result = apply(
+            &db,
+            1,
+            &stamped(
+                Bundle::single(configured(
+                    &id(1),
+                    group_config::GOVERNING_TTL_KEY,
+                    "an hour",
+                )),
+                None,
+            ),
+        );
 
         assert!(matches!(verdicts(&result)[..], [Outcome::Rejected(_)]));
         assert_eq!(config(&db), vec![]);

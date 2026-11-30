@@ -929,7 +929,8 @@ mod tests {
     }
 
     fn open_group(storage: &Storage) -> anyhow::Result<Freshness> {
-        crate::storage::open(storage, uuid::Uuid::nil()).map(|(_, _, freshness)| freshness)
+        crate::storage::open(storage, uuid::Uuid::nil(), uuid::Uuid::nil())
+            .map(|(_, _, freshness)| freshness)
     }
 
     #[test]

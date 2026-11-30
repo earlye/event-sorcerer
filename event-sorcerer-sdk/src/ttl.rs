@@ -137,9 +137,8 @@ pub fn projection_table(projection_type: &str) -> String {
 /// the entry that is leader-stamped by construction.
 ///
 /// The chunk is published to the group-topic, whose name is the group's id, where the group's
-/// other control-plane events live. A chunk is not stored today, so the topic is only a label
-/// on the submission; using the group-topic now means that retaining chunks later as eviction
-/// records needs no migration of a fixed-string topic.
+/// other control-plane events live. A chunk is not stored, so the topic only labels the
+/// submission. If chunks are later kept as eviction records, they already carry the right topic.
 pub fn chunk_bundle<'a>(group: GroupId, event_kind: &'a str, body: &TtlChunkBody) -> Bundle<'a> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, event_kind);

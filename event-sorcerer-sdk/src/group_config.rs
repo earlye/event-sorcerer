@@ -1,9 +1,9 @@
 //! Group configuration as replicated state: `group.configured {key, value}` events on the
 //! group-topic, applied into the `es_group_config` table (see `storage::event_store`) and read
-//! back from there.
+//! back from there. Gate 2 rejects a `group.configured` event on any other topic.
 //!
 //! The table is a `map<string,string>`, the minimal shape of the group-configuration projection;
-//! its fuller shape is a separate issue. A key's meaning belongs to whoever reads it. The SDK
+//! a fuller shape is not designed yet. A key's meaning belongs to whoever reads it. The SDK
 //! reads [`GOVERNING_TTL_KEY`] when it stamps a bundle, and nothing reads [`NAME_KEY`] yet.
 
 use serde::{Deserialize, Serialize};
@@ -48,12 +48,25 @@ impl GroupConfiguredBody {
     }
 }
 
+/// Refuses a value that the SDK cannot read for `key`. Gate 2 rejects a `group.configured` event
+/// whose value this refuses, so only a key the SDK reads is checked: [`GOVERNING_TTL_KEY`] must
+/// be a whole number of milliseconds. Every other key is accepted as is.
+pub fn check_value(key: &str, value: &str) -> Result<(), String> {
+    if key == GOVERNING_TTL_KEY {
+        value.trim().parse::<u64>().map_err(|e| {
+            format!(
+                "{GOVERNING_TTL_KEY} must be a whole number of milliseconds, got {value:?}: {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// The governing TTL ceiling that a stored [`GOVERNING_TTL_KEY`] value gives, `None` meaning
 /// unlimited.
 ///
-/// An unparseable value is unlimited too, with a warning. It is read at stamp time rather than
-/// checked at apply time, so a bad value cannot reject anything that has already committed, and
-/// the next `group.configured` for the key replaces it.
+/// Gate 2 stores only values that [`check_value`] accepts, so an unparseable value should never
+/// reach here. If one does, it is read as unlimited, with a warning.
 ///
 /// Clamped to [`MAX_TTL_MILLIS`]: the ceiling is stamped as a decimal string and read back as an
 /// `i64` at Gate 2, so a value above `i64::MAX` would fail to parse there and reject every bundle

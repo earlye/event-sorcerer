@@ -36,6 +36,7 @@ use crate::storage::turso_db::Tx;
 use crate::storage::unbox;
 use crate::storage::HelperResult;
 use crate::types::AppResponse;
+use crate::types::GroupId;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::PartOutcome;
@@ -96,11 +97,14 @@ struct Checkpoint {
 #[derive(Clone)]
 pub struct StateMachineStore {
     db: Handle,
+    /// The group this store belongs to. Gate 2 accepts a `group.configured` event only on this
+    /// group's topic.
+    group: GroupId,
 }
 
 impl StateMachineStore {
-    pub fn new(db: Handle) -> Self {
-        Self { db }
+    pub fn new(db: Handle, group: GroupId) -> Self {
+        Self { db, group }
     }
 
     /// Every stored event, in position order — what the client harness polls to confirm
@@ -288,7 +292,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
         let mut tx = self.db.begin().await.map_err(to_io)?;
-        let responses = apply_entries(&mut tx, entries).map_err(unbox)?;
+        let responses = apply_entries(&mut tx, self.group, entries).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
         Ok(responses)
     }
@@ -351,7 +355,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 /// written before `last_applied_log` is recorded for the same entry, purely for read-order
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
-fn apply_entries<I>(tx: &mut Tx, entries: I) -> HelperResult<Vec<AppResponse>>
+fn apply_entries<I>(tx: &mut Tx, group: GroupId, entries: I) -> HelperResult<Vec<AppResponse>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
@@ -373,7 +377,8 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                outcomes = demux::apply_bundle(tx, log_id.index, &req.message).map_err(to_io)?;
+                outcomes =
+                    demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?;
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
@@ -420,7 +425,8 @@ mod tests {
     }
 
     fn open(storage: &Storage) -> StateMachineStore {
-        let (_log, state_machine, _) = storage::open(storage, NodeId::nil()).expect("open");
+        let (_log, state_machine, _) =
+            storage::open(storage, GroupId::nil(), NodeId::nil()).expect("open");
         state_machine
     }
 
@@ -659,7 +665,7 @@ mod tests {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, crate::group_config::GROUP_CONFIGURED);
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([1; 16]).to_string());
-        headers.push(bundle::ES_TOPIC, "group");
+        headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
         let configured = Part::new(
             headers,
             crate::group_config::GroupConfiguredBody::new("name", "orders").encode(),
