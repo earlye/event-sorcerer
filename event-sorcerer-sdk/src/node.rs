@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
 use openraft::Config;
@@ -24,8 +25,8 @@ use crate::bundle::validate::BundleValidator;
 use crate::bundle::validate::Rejection;
 use crate::bundle::validate::RejectionReport;
 use crate::bundle::validate::SubmissionLimits;
-use crate::bundle::validate::MAX_TTL_MILLIS;
 use crate::bundle::Bundle;
+use crate::group_config;
 use crate::network::NetworkFactory;
 use crate::storage;
 use crate::storage::event_store::EventRange;
@@ -36,22 +37,73 @@ use crate::storage::Storage;
 use crate::storage::StoredEvent;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
+use crate::types::GroupId;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
 /// What [`EventSorcererNode::new`] takes: one instance's membership in one group. An instance in
 /// several groups runs one node per group.
+///
+/// The group's peers are not here. Which group a node joins, and who else is in it, is the
+/// host's deployment concern; the SDK learns members only through `bootstrap` and the
+/// membership calls.
 pub struct NodeConfig {
+    /// The group this node is a member of. Supplied by the host: operator-configured, or
+    /// generated for a group that only this host will ever run.
+    pub group_id: GroupId,
     /// This member's identity in the group, openraft's NodeId. Supplied by the host, never
     /// minted here; checked against the identity `storage` records (see [`storage::open`]).
     pub instance_id: NodeId,
     /// The RAFT base URL this member advertises to its peers.
     pub base_url: Node,
     pub storage: Storage,
+    pub raft_timeouts: RaftTimeouts,
+}
+
+/// The openraft timeouts that this member runs with, in milliseconds.
+///
+/// They are per member, and nothing makes the members of a group agree on them. Startup checks
+/// only this member's own values, so a leader whose heartbeat is much longer than a follower's
+/// election timeouts makes that follower call elections. Give every member the same values.
+///
+/// openraft also uses `heartbeat_interval_millis` as the time limit for each `append_entries`
+/// call, so it sets the largest entry that can replicate. The leader's heartbeat is the one that
+/// matters for that.
+///
+/// [`EventSorcererNode::new`] refuses a zero `heartbeat_interval_millis`, which would leave no
+/// time for any `append_entries` call. openraft's `Config::validate` also makes it refuse values
+/// where `election_timeout_min_millis` is not above `heartbeat_interval_millis`, or is not below
+/// `election_timeout_max_millis`.
+///
+/// Nothing here sets an upper bound. openraft does arithmetic on these values without checking
+/// for overflow, so values far beyond any sensible timeout can make it panic; `api`'s CLI
+/// refuses anything above one hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaftTimeouts {
+    pub heartbeat_interval_millis: u64,
+    pub election_timeout_min_millis: u64,
+    pub election_timeout_max_millis: u64,
+}
+
+impl RaftTimeouts {
+    /// Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded machine.
+    /// `api`'s default bundle limit was measured at a 100 ms heartbeat.
+    pub const DEFAULT: Self = Self {
+        heartbeat_interval_millis: 100,
+        election_timeout_min_millis: 300,
+        election_timeout_max_millis: 600,
+    };
+}
+
+impl Default for RaftTimeouts {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 pub struct EventSorcererNode {
+    pub group_id: GroupId,
     pub id: NodeId,
     pub base_url: Node,
     pub raft: Raft<TypeConfig>,
@@ -61,14 +113,15 @@ pub struct EventSorcererNode {
     /// Speculative pre-checks run on the leader before anything is proposed. Never
     /// authoritative; Gate 2 re-decides inside `apply()`.
     validators: Vec<Arc<dyn BundleValidator>>,
-    /// The group's governing TTL ceiling in milliseconds, `None` meaning unlimited. Stamped
-    /// into every bundle this node proposes, so that `apply()` clamps against one value on
-    /// every member rather than each consulting its own configuration.
-    ///
-    /// `u64` because it is a duration, not an instant: a negative ceiling would give every event
-    /// in the group a `delete_after` before its own ingestion — born expired, and removed by the
-    /// first chunk — and there is no reason to let that be expressible.
-    governing_ttl: Option<u64>,
+}
+
+/// What [`EventSorcererNode::bootstrap`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bootstrapped {
+    /// `initialize()` ran: this call created the group.
+    Initialized,
+    /// This node already holds state for the group, so nothing was done.
+    AlreadyInitialized,
 }
 
 impl EventSorcererNode {
@@ -79,39 +132,47 @@ impl EventSorcererNode {
     /// naming the db are the host's job.
     pub async fn new(config: NodeConfig) -> anyhow::Result<Self> {
         let NodeConfig {
+            group_id,
             instance_id: id,
             base_url,
             storage,
+            raft_timeouts,
         } = config;
 
-        // Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded dev
-        // machine. `heartbeat_interval` is also the time limit openraft puts on each
-        // `append_entries` call, so it sets the largest entry that can replicate; see
-        // `--max-bundle-bytes` in `api`'s CLI.
+        // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
+        // `validate` refuses timeouts that are out of order, and its error stops startup.
+        anyhow::ensure!(
+            raft_timeouts.heartbeat_interval_millis > 0,
+            "the RAFT heartbeat interval must be above zero"
+        );
         let config = Config {
-            heartbeat_interval: 100,
-            election_timeout_min: 300,
-            election_timeout_max: 600,
+            heartbeat_interval: raft_timeouts.heartbeat_interval_millis,
+            election_timeout_min: raft_timeouts.election_timeout_min_millis,
+            election_timeout_max: raft_timeouts.election_timeout_max_millis,
             ..Default::default()
         };
-        let config = Arc::new(config.validate()?);
+        let config = Arc::new(
+            config
+                .validate()
+                .context("the RAFT timeouts are out of order")?,
+        );
 
         // Refuses a db that records a different id, or no id at all, so this member reads back
         // its vote, log and membership under the id it was given.
-        let (log_store, state_machine, freshness) = storage::open(&storage, id)?;
+        let (log_store, state_machine, freshness) = storage::open(&storage, group_id, id)?;
         tracing::info!(name = %storage.name, ?freshness, "opened group storage");
         let network = NetworkFactory::new();
 
         let raft = Raft::new(id, config, network, log_store, state_machine.clone()).await?;
 
         Ok(Self {
+            group_id,
             id,
             base_url,
             raft,
             state_machine,
             limits: SubmissionLimits::default(),
             validators: Vec::new(),
-            governing_ttl: None,
         })
     }
 
@@ -127,29 +188,6 @@ impl EventSorcererNode {
     /// side-effect-free.
     pub fn with_validator(mut self, validator: Arc<dyn BundleValidator>) -> Self {
         self.validators.push(validator);
-        self
-    }
-
-    /// Sets the group's governing TTL ceiling, in milliseconds.
-    ///
-    /// Unlike [`Self::with_limits`], this is *not* a leader-local knob in the same harmless
-    /// sense: it is stamped into the entry rather than consulted at apply time, precisely so
-    /// that members cannot compute different retentions for the same event. The ordinary
-    /// consequence is that the ceiling in force is whichever leader accepted the bundle — the
-    /// same property a rate limit has, and it disappears once group configuration is itself
-    /// replicated state, at which point the leader reads this from there instead.
-    ///
-    /// Unset means unlimited, which is a deliberate group-level decision rather than an
-    /// accident: a governing TTL that could not be unlimited would forbid never-evict events
-    /// outright.
-    /// Clamped to [`MAX_TTL_MILLIS`], for the same reason that constant exists and with the same
-    /// loss of nothing: a ceiling beyond it is indistinguishable from unlimited, which `None`
-    /// already expresses. The clamp is not cosmetic — the ceiling is stamped as a decimal string
-    /// and read back as an `i64` at Gate 2, so a value above `i64::MAX` would parse-fail there
-    /// and reject *every bundle the group accepts*, on every member, permanently, while the node
-    /// started normally and `/client/write` kept answering 200.
-    pub fn with_governing_ttl(mut self, governing_ttl: Option<u64>) -> Self {
-        self.governing_ttl = governing_ttl.map(|ttl| ttl.min(MAX_TTL_MILLIS as u64));
         self
     }
 
@@ -237,7 +275,7 @@ impl EventSorcererNode {
         bundle
             .headers
             .set(bundle::ES_INGESTED_AT, now_millis().to_string());
-        if let Some(governing_ttl) = self.governing_ttl {
+        if let Some(governing_ttl) = self.governing_ttl().await? {
             bundle
                 .headers
                 .set(bundle::ES_GOVERNING_TTL, governing_ttl.to_string());
@@ -257,6 +295,30 @@ impl EventSorcererNode {
             })
             .await?;
         Ok(resp.data)
+    }
+
+    /// The group's governing TTL ceiling in milliseconds, `None` meaning unlimited, read from the
+    /// group configuration this member has applied (`group_config::GOVERNING_TTL_KEY`).
+    ///
+    /// Stamped into every bundle this node proposes rather than consulted at apply time, so that
+    /// `apply()` clamps against one value on every member. The read may be stale, which is
+    /// harmless: whatever the leader stamps is authoritative for that entry.
+    ///
+    /// `u64` because it is a duration, not an instant: a negative ceiling would give every event
+    /// in the group a `delete_after` before its own ingestion, and there is no reason to let that
+    /// be expressible.
+    pub async fn governing_ttl(&self) -> anyhow::Result<Option<u64>> {
+        let value = self
+            .state_machine
+            .config_value(group_config::GOVERNING_TTL_KEY)
+            .await?;
+        Ok(group_config::governing_ttl(value.as_deref()))
+    }
+
+    /// The group configuration this member has applied: every key set by a `group.configured`
+    /// event. A local read, so a lagging follower may not have the latest value.
+    pub async fn group_config(&self) -> anyhow::Result<BTreeMap<String, String>> {
+        self.state_machine.read_config().await
     }
 
     /// Every event this member has stored, in position order.
@@ -302,19 +364,28 @@ impl EventSorcererNode {
     /// nodes" directly — no separate add_learner/change_membership dance is needed for initial
     /// formation; those remain useful later for dynamically growing an already-running cluster.
     ///
-    /// Only `InitializeError::NotAllowed` (this node is already initialized) is swallowed —
-    /// that's the sole case openraft's own docs say is safe to ignore. `NotInMembers` (the
-    /// given member set doesn't include this node's own id) is a real configuration bug and is
-    /// propagated, not silently treated as success.
-    pub async fn bootstrap(&self, members: BTreeMap<NodeId, Node>) -> anyhow::Result<()> {
+    /// `InitializeError::NotAllowed` is reported as [`Bootstrapped::AlreadyInitialized`] rather
+    /// than as an error: that's the sole case openraft's own docs say is safe to ignore. It is
+    /// decided from this node's own persisted vote and log alone, so it says nothing about the
+    /// group's other members; a caller that creates groups must ask them separately. A caller
+    /// that does something only when the group is new, such as submitting its bootstrap bundle,
+    /// does it only on [`Bootstrapped::Initialized`]. `NotInMembers` (the given member set
+    /// doesn't include this node's own id) is a real configuration bug and is propagated.
+    pub async fn bootstrap(&self, members: BTreeMap<NodeId, Node>) -> anyhow::Result<Bootstrapped> {
         match self.raft.initialize(members).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Bootstrapped::Initialized),
             Err(RaftError::APIError(InitializeError::NotAllowed(_))) => {
-                tracing::info!("cluster already initialized, skipping");
-                Ok(())
+                tracing::info!(group = %self.group_id, "group already initialized, skipping");
+                Ok(Bootstrapped::AlreadyInitialized)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Does this node hold any state for its group: a log entry, or a vote it has cast? The same
+    /// test that makes `initialize()` refuse with `NotAllowed`.
+    pub async fn is_initialized(&self) -> anyhow::Result<bool> {
+        Ok(self.raft.is_initialized().await?)
     }
 
     pub fn self_as_member(&self) -> (NodeId, Node) {
@@ -361,4 +432,79 @@ pub(crate) fn now_millis() -> i64 {
         // expired, and as `ttl-manager`'s probe cutoff nothing would ever be found to evict —
         // so a host this broken stops evicting rather than over-evicting.
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::scratch_storage;
+
+    /// Opens a fresh, uninitialized node with `raft_timeouts`.
+    async fn open(raft_timeouts: RaftTimeouts) -> anyhow::Result<EventSorcererNode> {
+        EventSorcererNode::new(NodeConfig {
+            group_id: GroupId::now_v7(),
+            instance_id: NodeId::now_v7(),
+            base_url: Node::new(url::Url::parse("http://127.0.0.1:1").expect("valid URL"))
+                .expect("valid RAFT URL"),
+            storage: scratch_storage(),
+            raft_timeouts,
+        })
+        .await
+    }
+
+    /// The error from opening a node with `raft_timeouts`, which must fail.
+    async fn open_error(raft_timeouts: RaftTimeouts) -> String {
+        match open(raft_timeouts).await {
+            Ok(_) => panic!("{raft_timeouts:?} should be refused"),
+            Err(err) => format!("{err:#}"),
+        }
+    }
+
+    /// Each field must reach the matching openraft setting; the default values alone would not
+    /// show a mix-up, because every other test uses them.
+    #[tokio::test]
+    async fn the_timeouts_reach_openraft() {
+        let node = open(RaftTimeouts {
+            heartbeat_interval_millis: 150,
+            election_timeout_min_millis: 700,
+            election_timeout_max_millis: 900,
+        })
+        .await
+        .expect("open node");
+
+        let config = node.raft.config();
+        assert_eq!(config.heartbeat_interval, 150);
+        assert_eq!(config.election_timeout_min, 700);
+        assert_eq!(config.election_timeout_max, 900);
+    }
+
+    /// The flags and `RaftTimeouts` promise that these values stop startup. openraft's
+    /// `validate` makes the ordering check, so this test fails if that call goes away.
+    #[tokio::test]
+    async fn timeouts_that_are_out_of_order_stop_startup() {
+        for raft_timeouts in [
+            RaftTimeouts {
+                heartbeat_interval_millis: 300,
+                ..RaftTimeouts::DEFAULT
+            },
+            RaftTimeouts {
+                election_timeout_min_millis: 600,
+                ..RaftTimeouts::DEFAULT
+            },
+        ] {
+            let err = open_error(raft_timeouts).await;
+            assert!(err.contains("out of order"), "{raft_timeouts:?}: {err}");
+        }
+    }
+
+    /// openraft accepts a zero heartbeat, and a node with one would start but never replicate.
+    #[tokio::test]
+    async fn a_zero_heartbeat_stops_startup() {
+        let err = open_error(RaftTimeouts {
+            heartbeat_interval_millis: 0,
+            ..RaftTimeouts::DEFAULT
+        })
+        .await;
+        assert!(err.contains("above zero"), "{err}");
+    }
 }

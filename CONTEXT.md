@@ -35,7 +35,8 @@ installation, which is not the model
 **Group**:
 A RAFT consensus unit — the thing with exactly one authoritative writer,
 owning a named collection of topics and their projections. An instance
-declares which groups it joins at startup (`rafts=`) and can be a voting
+declares which groups it joins at startup (`rafts=`, spelled `--group` in
+the reference server) and can be a voting
 member of several unrelated groups at once.
 _Avoid_: cluster, region (when used in this sense — see Flagged
 ambiguities)
@@ -56,28 +57,29 @@ by being published to. **As registry metadata** it is a row in the
 `topics` projection that `topic.created` populates, carrying name,
 RBAC and projection config. The first needs no bootstrap; the second
 does, and self-registers in the group-bootstrap bundle like any other
-projection-backed topic. A third case is not a sense of the topic
-existing at all: an `es-topic` value that is only a label on a control
-submission and is never stored. `"es.ttl"` on a TTL chunk is today's
-only instance — the chunk is applied and discarded before it reaches
-the event store, so the string labels a submission and nothing else.
-That case is being retired: TTL/eviction submissions move into the
-group-topic, after which every `es-topic` value again names a stream,
-registry metadata, or both.
+projection-backed topic. A third case is a control submission that
+names a real topic but is never stored in it. A TTL chunk is today's
+only instance: its `es-topic` is the group-topic, a real stream, but
+the chunk is applied and discarded before it reaches the event store.
+Using the group-topic rather than a fixed string (the retired
+`"es.ttl"`) means that retaining chunks later as eviction records
+needs no migration.
 _Avoid_: treating the absence of a registry row as meaning the topic
 does not exist — events in it are still stored and addressable.
-_Avoid_: reading `"es.ttl"` as a topic in either sense — it is a label
-on a submission that never lands, and it is on its way out.
+_Avoid_: `"es.ttl"` — the fixed-string label TTL chunks used to carry,
+retired in favour of the group-topic.
 
 **Group-topic**:
 The one topic that trivially exists the moment its group does, because
 its name is the group's own id rather than a well-known string. This
 is where control-plane events publish — `group.created`,
-`group.configured`, `topic.created`, `topic.renamed` and their
-projection-type equivalents — which is what closes the chicken-and-egg
-problem of creating a group's very first topic. Being derivable from
-the group id is the whole reason it gets this status: a topic named by
-a fixed string would itself need a `topic.created` to be discoverable.
+`group.configured`, `topic.created` and `topic.renamed` — which is
+what closes the chicken-and-egg problem of creating a group's very
+first topic. A projection type has no control-plane events of its own:
+it is a topic, registered by `topic.created` with `asProjection: true`.
+Being derivable from the group id is the whole reason it gets this
+status: a topic named by a fixed string would itself need a
+`topic.created` to be discoverable.
 _Avoid_: "group-config topic" — group configuration is carried by
 `group.configured` events *in* the group-topic and read back from the
 group-configuration projection; it is not a separate topic, and adding
@@ -91,12 +93,28 @@ multiple instances and multiple groups.
 _Avoid_: nothing — this is the correct, retained sense of the word.
 
 **Projection**:
-The derived, current state of an entity, computed by an external projector
-from events and readable back — both the write side (`PUT
-/projections/v1/{group}/{type}/{id}`) and the read side (`GET
-/projections/v1/{group}/{type}[/{id}]`) are the same concept, addressed two
-ways.
-_Avoid_: snapshot (retired — see Flagged ambiguities)
+The derived, current state of an entity, computed by a projector from
+events and readable back. A projection type is a **Topic** registered
+with `asProjection: true`, so writing and reading a projection are the
+same concept addressed two ways: a projector writes it by publishing a
+`projection-entry.upserted` or `projection-entry.deleted` event into
+that topic, like any other event, and a client reads it — or subscribes
+to it — as that topic's entries. A write replaces the entity's current
+state rather than adding to a history. It goes through consensus unless
+its projection type opts out.
+_Avoid_: snapshot (retired — see Flagged ambiguities); "projection
+type" as something separate from a topic
+
+**Left-view**:
+What a subscriber to a projection type is told when an entity it was
+watching stops matching that subscription's filter: the entity still
+exists, but it is no longer in the subscriber's view. It is delivered
+to that one subscriber only, and is never an event in the log. A
+subscriber is not told when an entity starts matching; it simply
+receives the entity's current state as an upsert.
+_Avoid_: "deleted" (the entity was not deleted); "hidden" (reads as
+redaction or an authorization denial — a filter is never a security
+boundary)
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's
@@ -115,7 +133,7 @@ log replication).
 
 **Voting member**:
 A member that counts toward a group's quorum and can participate in
-leader election. What `rafts=` joins an instance to today. Adding or
+leader election. What `rafts=` (`--group`) joins an instance to today. Adding or
 removing one goes through RAFT's joint-consensus membership-change
 protocol, since it's safety-critical to quorum math.
 
@@ -123,7 +141,7 @@ protocol, since it's safety-critical to quorum math.
 A member that replicates a group's log and checkpoints but does not vote
 and is not counted toward quorum — intended to be fully supported (e.g.
 for read-scaling or staged catch-up before promotion to voter), but not
-yet designed: `rafts=` has no syntax today for joining as a learner
+yet designed: `rafts=` (`--group`) has no syntax today for joining as a learner
 rather than a voting member, and it's not yet decided whether
 adding/removing a learner needs the same joint-consensus protocol voting
 membership changes require (most RAFT-with-learners systems don't require
@@ -363,7 +381,7 @@ replaced by **Group** or **Instance** depending on which was actually
 meant in context.
 
 **"Snapshot" was overloaded across two *unrelated* concepts.** The
-projected-entity read/write concept (`GET`/`PUT` on a projection) and
+projected-entity read/write concept (reading and writing a projection) and
 RAFT's own internal log-compaction artifact happened to share a name,
 despite having nothing to do with each other — one is a public API
 resource, the other is a consensus-protocol implementation detail. There
@@ -376,8 +394,8 @@ fully retired from this project's vocabulary.
 ## Example dialogue
 
 > **Dev**: Can one instance be a member of more than one group?
-> **Domain expert**: Yes — `rafts=` lists every group an instance joins at
-> startup; nothing caps it at one.
+> **Domain expert**: Yes — `rafts=` (one `--group` per group) lists every
+> group an instance joins at startup; nothing caps it at one.
 >
 > **Dev**: So if I say "the cluster lost quorum," what do I actually mean?
 > **Domain expert**: You mean a specific *group* lost quorum. The instance

@@ -8,3 +8,7 @@ exclude = ["turso-conformance"]
 
 [workspace.package]
 edition = "2021"
+# turso_core depends on roaring, and the locked versions (0.11.4 and 0.11.5)
+# declare rust-version 1.90.
+# turso-conformance/Cargo.toml repeats this value because it cannot inherit it.
+rust-version = "1.90"

@@ -336,7 +336,8 @@ mid-question, to resume.
   "projection is-a event" (per grilling `projections-api`) means
   there's nothing left for a dedicated method to hide; a projection
   write/delete is just an ordinary `Event` with
-  `es-event-kind: projection`/`projection-delete` passed to
+  `es-event-kind: projection`/`projection-delete` (since renamed
+  `projection-entry.upserted`/`.deleted`) passed to
   `send_events` like anything else. This flat shape still gives the
   replicator what it needs (publishing a fully-formed `Event` with a
   caller-supplied, pre-existing `es-id` rather than always minting a

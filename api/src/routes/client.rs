@@ -1,16 +1,17 @@
 //! Client harness — plain HTTP, no WebSocket. There is no push channel yet, so the integration
-//! test (and a human with `curl`) polls `GET /client/read`, which serves the demuxed event store
-//! rather than the entries it was demuxed from.
+//! test (and a human with `curl`) polls `GET /client/{group}/read`, which serves the demuxed
+//! event store rather than the entries it was demuxed from.
 //!
-//! `POST /client/write` takes a **bundle**: the request's `es-*` headers and raw body, exactly
-//! as `POST /events/v1/{group}` eventually will. It is still the toy harness — group scoping and
-//! the real route shape belong to `events-api` — but the wire format is no longer a placeholder.
+//! `POST /client/{group}/write` takes a **bundle**: the request's `es-*` headers and raw body,
+//! exactly as `POST /events/v1/{group}` eventually will. It is still the toy harness — the real
+//! route shape belongs to `events-api` — but the wire format is no longer a placeholder. The
+//! `{group}` segment is forced rather than chosen: with one node per group there is no single
+//! node for an unscoped route to bind to.
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::routing::get;
@@ -32,8 +33,10 @@ use serde::Serialize;
 
 use super::respond;
 use super::EventKindAllowList;
+use super::GroupNode;
+use super::Groups;
 
-/// The body limit is attached to the write route alone, not to the whole router: `/client/read`
+/// The body limit is attached to the write route alone, not to the whole router: the read route
 /// takes no body, and a router-wide layer would either miss later-added routes or strip the
 /// default guard from routes that have nothing to do with bundles (see `routes::router`).
 ///
@@ -41,25 +44,26 @@ use super::EventKindAllowList;
 pub fn router(
     max_bundle_bytes: Option<usize>,
     event_kinds: Option<EventKindAllowList>,
-) -> Router<Arc<EventSorcererNode>> {
+) -> Router<Groups> {
     let limit = match max_bundle_bytes {
         Some(max) => DefaultBodyLimit::max(max),
         None => DefaultBodyLimit::disable(),
     };
     let event_kinds = event_kinds.map(Arc::new);
     let write_route = post(
-        move |State(node): State<Arc<EventSorcererNode>>, headers: HeaderMap, body: Bytes| {
+        move |GroupNode(node): GroupNode, headers: HeaderMap, body: Bytes| {
             let event_kinds = event_kinds.clone();
             async move { write(node, event_kinds.as_deref(), headers, body).await }
         },
     );
     Router::new()
-        .route("/client/write", write_route.layer(limit))
-        .route("/client/read", get(read))
+        .route("/client/:group/write", write_route.layer(limit))
+        .route("/client/:group/read", get(read))
 }
 
+/// What became of each part of a submitted bundle, as JSON.
 #[derive(Serialize)]
-struct WriteResponseBody {
+pub struct WriteResponseBody {
     index: u64,
     parts: Vec<PartOutcomeBody>,
 }
@@ -118,7 +122,7 @@ impl From<AppResponse> for WriteResponseBody {
 /// and then discarded on the wrapped path. And handing `decode_submission` the composed bytes is what
 /// applies the raw-size cap, which exists precisely because `decode` discards a multipart
 /// preamble and epilogue.
-fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String> {
+pub(crate) fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String> {
     let mut collected = Headers::new();
     for (name, value) in headers {
         let name = name.as_str();
@@ -151,7 +155,7 @@ async fn write(
     node.submit_bundle(bundle)
         .await
         .map(|r| Json(r.into()))
-        .map_err(submit_error)
+        .map_err(|e| submission_error("client/write", e))
 }
 
 /// A refused bundle is the caller's bug, not the server's: 400, with the report as the body.
@@ -161,7 +165,9 @@ fn rejected(report: RejectionReport) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, report.to_string())
 }
 
-fn submit_error(e: anyhow::Error) -> (StatusCode, String) {
+/// The status a failed submission answers with. Shared with `/cluster/{group}/init`, which
+/// submits a bootstrap bundle.
+pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> (StatusCode, String) {
     // A write landing on a non-leader is routine, expected traffic in a healthy multi-node
     // cluster — not a server fault. Map it to 503 (retry elsewhere) rather than the general 500
     // `respond()` uses, so HTTP-status-based monitoring doesn't see ordinary follower traffic as
@@ -169,24 +175,22 @@ fn submit_error(e: anyhow::Error) -> (StatusCode, String) {
     if let Some(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) =
         e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()
     {
-        tracing::info!(leader = ?fwd.leader_id, "client/write: not the leader");
+        tracing::info!(operation = op, leader = ?fwd.leader_id, "not the leader");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("not the leader; forward to: {:?}", fwd.leader_node),
         );
     }
-    // A Gate 1 rejection is refused like the others (see `rejected`), and its report names every
-    // problem rather than only the first.
+    // A Gate 1 rejection is the caller's bug, not the server's: 400, with the aggregated report
+    // naming every problem rather than only the first.
     if e.downcast_ref::<RejectionReport>().is_some() {
-        tracing::info!(error = %e, "client/write: bundle rejected");
+        tracing::info!(operation = op, error = %e, "rejected at gate 1");
         return (StatusCode::BAD_REQUEST, e.to_string());
     }
-    tracing::warn!(operation = "client/write", error = %e, "request failed");
+    tracing::warn!(operation = op, error = %e, "request failed");
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
-async fn read(
-    State(node): State<Arc<EventSorcererNode>>,
-) -> Result<Json<Vec<StoredEvent>>, (StatusCode, String)> {
+async fn read(GroupNode(node): GroupNode) -> Result<Json<Vec<StoredEvent>>, (StatusCode, String)> {
     respond("client/read", node.read_events().await)
 }

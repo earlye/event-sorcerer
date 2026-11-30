@@ -16,6 +16,8 @@
 //! and an eviction cutoff is carried by the entry that triggers it
 //! (`docs/adr/0005-log-driven-ttl-eviction.md`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
@@ -52,6 +54,9 @@ use crate::bundle::{self, Headers};
 /// request whose chain has not yet been emptied, keyed by the request's own position. It has
 /// no foreign key to `es_events`, because a purge must outlive its request if the request's own
 /// retention runs out first. See [`OngoingPurge`].
+///
+/// `es_group_config` is the group-configuration projection: the latest value of each key set by
+/// an applied `group.configured` event (`crate::group_config`).
 pub const INIT_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS es_events ( \
         id TEXT PRIMARY KEY, \
@@ -80,6 +85,10 @@ pub const INIT_SQL: &str = "\
         start_of_chain TEXT NOT NULL, \
         link_key TEXT NOT NULL, \
         PRIMARY KEY (log_index, part) \
+    ); \
+    CREATE TABLE IF NOT EXISTS es_group_config ( \
+        key TEXT PRIMARY KEY, \
+        value TEXT NOT NULL \
     );\
 ";
 
@@ -92,8 +101,16 @@ pub const LINK_EDGES_TABLE: &str = "es_link_edges";
 /// The ongoing chain purges; see [`INIT_SQL`] and [`OngoingPurge`].
 pub const PURGES_TABLE: &str = "es_evict_purges";
 
+/// The group-configuration projection; see [`INIT_SQL`].
+pub const GROUP_CONFIG_TABLE: &str = "es_group_config";
+
 /// The core tables [`INIT_SQL`] creates.
-pub const TABLES: &[&str] = &[EVENTS_TABLE, LINK_EDGES_TABLE, PURGES_TABLE];
+pub const TABLES: &[&str] = &[
+    EVENTS_TABLE,
+    LINK_EDGES_TABLE,
+    PURGES_TABLE,
+    GROUP_CONFIG_TABLE,
+];
 
 /// One event as it lives in the store.
 ///
@@ -710,6 +727,48 @@ pub fn replace_purges(conn: &Conn, purges: &[OngoingPurge]) -> Result<(), LimboE
     conn.execute(Sql::new("DELETE FROM es_evict_purges")?)?;
     for purge in purges {
         insert_purge(conn, purge)?;
+    }
+    Ok(())
+}
+
+/// Set one group configuration key, replacing any earlier value.
+pub fn set_config(conn: &Conn, key: &str, value: &str) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "INSERT OR REPLACE INTO es_group_config (key, value) VALUES (?, ?)",
+    )?)?;
+    stmt.bind_at(position(1), Value::build_text(key.to_string()))?;
+    stmt.bind_at(position(2), Value::build_text(value.to_string()))?;
+    stmt.run_ignore_rows()
+}
+
+/// One group configuration key's value, if it has been set.
+pub fn config_value(conn: &Conn, key: &str) -> Result<Option<String>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new("SELECT value FROM es_group_config WHERE key = ?")?)?;
+    stmt.bind_at(position(1), Value::build_text(key.to_string()))?;
+    let mut value = None;
+    stmt.run_with_row_callback(|row| {
+        value = Some(row.get::<String>(0)?);
+        Ok(())
+    })?;
+    Ok(value)
+}
+
+/// Every group configuration key and its value.
+pub fn read_config(conn: &Conn) -> Result<BTreeMap<String, String>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new("SELECT key, value FROM es_group_config")?)?;
+    let mut config = BTreeMap::new();
+    stmt.run_with_row_callback(|row| {
+        config.insert(row.get::<String>(0)?, row.get::<String>(1)?);
+        Ok(())
+    })?;
+    Ok(config)
+}
+
+/// Replace the whole group configuration with a checkpoint's.
+pub fn replace_config(conn: &Conn, config: &BTreeMap<String, String>) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM es_group_config")?)?;
+    for (key, value) in config {
+        set_config(conn, key, value)?;
     }
     Ok(())
 }

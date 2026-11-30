@@ -26,56 +26,86 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Cli::parse();
     args.validate()?;
+    // Gate 1 and the transport's body ceiling use this one value.
+    let max_bundle_bytes = args.max_bundle_bytes();
 
-    // `{storage_root}/group.db` for the one group this binary runs. Becomes
-    // `{base}/{group-id}/group.db` when multi-group lands; see
-    // `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
-    let storage = api::platform_storage(&args.storage_root)?;
-    let instance_id = api::member_id(&storage)?;
-    tracing::info!(%instance_id, "starting with member id");
-    let node = Arc::new(
-        EventSorcererNode::new(NodeConfig {
-            instance_id,
-            base_url: args.self_node()?,
-            storage,
-        })
-        .await?
-        .with_limits(SubmissionLimits {
-            max_encoded_bytes: Some(args.max_bundle_bytes),
-            max_parts: args.max_bundle_parts,
-        })
-        .with_governing_ttl(args.governing_ttl_millis),
-    );
-
-    // Routine TTL eviction is log-anchored, so something has to propose the entries that carry
-    // it (`docs/adr/0005-log-driven-ttl-eviction.md`). Every member runs this; only the leader
-    // gets anywhere, and a follower's refusal is classified as routine rather than logged as a
-    // fault. Without it a node stores `delete_after` and never acts on it.
-    if args.ttl_interval_secs > 0 {
-        let manager = TtlManager::new(node.clone()).with_max_events(args.ttl_chunk_events);
-        let interval = Duration::from_secs(args.ttl_interval_secs);
-        tokio::spawn(manager.run(interval));
-    } else {
-        tracing::warn!("ttl eviction disabled; events will outlive their retention");
-    }
-
-    // Chain purges are recorded by `apply()`, but each chunk is a log entry that something has
-    // to propose. Like the TTL loop, every member runs this, and only the leader's proposals are
-    // accepted.
-    if args.evict_interval_secs > 0 {
-        let manager = PurgeManager::new(node.clone()).with_max_events(args.evict_chunk_events);
-        let interval = Duration::from_secs(args.evict_interval_secs);
-        tokio::spawn(manager.run(interval));
-    } else {
-        tracing::warn!(
-            "chain purges disabled; events.evict_immediately requests will be accepted and \
-             recorded, but no chunks will be proposed while this member leads"
+    // One node per group, each with its own storage, its own member id and its own eviction
+    // loops. The limits and loop settings are the same for every group.
+    let mut nodes = Vec::new();
+    for group in &args.groups {
+        let storage = api::platform_storage(&args.storage_root, group.id)?;
+        let instance_id = api::member_id(&storage)?;
+        tracing::info!(group = %group.id, %instance_id, "starting group with member id");
+        let node = Arc::new(
+            EventSorcererNode::new(NodeConfig {
+                group_id: group.id,
+                instance_id,
+                base_url: args.self_node(group.id)?,
+                storage,
+                raft_timeouts: args.raft_timeouts(),
+            })
+            .await?
+            .with_limits(SubmissionLimits {
+                max_encoded_bytes: Some(max_bundle_bytes),
+                max_parts: args.max_bundle_parts,
+            }),
         );
+
+        // Routine TTL eviction is log-anchored, so something has to propose the entries that
+        // carry it (`docs/adr/0005-log-driven-ttl-eviction.md`). Every member runs this; only the
+        // leader gets anywhere, and a follower's refusal is classified as routine rather than
+        // logged as a fault. Without it a node stores `delete_after` and never acts on it.
+        if args.ttl_interval_secs > 0 {
+            let manager = TtlManager::new(node.clone()).with_max_events(args.ttl_chunk_events);
+            let interval = Duration::from_secs(args.ttl_interval_secs);
+            tokio::spawn(manager.run(interval));
+        } else {
+            tracing::warn!(group = %group.id, "ttl eviction disabled; events will outlive their retention");
+        }
+
+        // Chain purges are recorded by `apply()`, but each chunk is a log entry that something
+        // has to propose. Like the TTL loop, every member runs this, and only the leader's
+        // proposals are accepted.
+        if args.evict_interval_secs > 0 {
+            let manager = PurgeManager::new(node.clone()).with_max_events(args.evict_chunk_events);
+            let interval = Duration::from_secs(args.evict_interval_secs);
+            tokio::spawn(manager.run(interval));
+        } else {
+            tracing::warn!(
+                group = %group.id,
+                "chain purges disabled; events.evict_immediately requests will be accepted and \
+                 recorded, but no chunks will be proposed while this member leads"
+            );
+        }
+        nodes.push((node, group.peers.clone()));
     }
 
-    let bootstrap_task = args
-        .bootstrap_leader
-        .then(|| api::spawn_bootstrap(node.clone(), args.rafts.clone()));
+    let groups = routes::Groups::new(nodes.iter().map(|(node, _)| node.clone()));
+
+    // Each group's bootstrap is independent: one that cannot reach its peers, or that refuses its
+    // group, leaves the others running, so a failure is logged rather than ending the process.
+    for (node, peers) in nodes {
+        let Some(entry) = args.bootstrap_for(node.group_id) else {
+            continue;
+        };
+        let group = node.group_id;
+        let task = api::spawn_bootstrap(groups.clone(), node, peers, entry.bundle.clone());
+        tokio::spawn(async move {
+            match task.await {
+                Ok(Ok(())) => {}
+                // Unless bootstrap refused the group, its routes stay up, and a group that was
+                // never created answers on them as if it had no leader yet. What to do depends on
+                // whether the group was created, so the errors that know say so themselves; the
+                // rest are storage or RAFT faults with no general remedy.
+                Ok(Err(e)) => tracing::error!(
+                    %group,
+                    error = format!("{e:#}"),
+                    "group bootstrap failed; its routes stay up unless it was refused"
+                ),
+                Err(e) => tracing::error!(%group, error = %e, "group bootstrap task panicked"),
+            }
+        });
+    }
 
     let event_kinds = args.event_kind_allow_list();
     if event_kinds.is_some() {
@@ -87,17 +117,13 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let app = routes::router(
-        node,
+        groups,
         routes::DEFAULT_RAFT_PREFIX,
-        Some(args.max_bundle_bytes),
+        Some(max_bundle_bytes),
         event_kinds,
     );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
-    let serve = async {
-        axum::serve(listener, app)
-            .await
-            .map_err(anyhow::Error::from)
-    };
-    api::serve_while_bootstrapping(serve, bootstrap_task).await
+    axum::serve(listener, app).await?;
+    Ok(())
 }

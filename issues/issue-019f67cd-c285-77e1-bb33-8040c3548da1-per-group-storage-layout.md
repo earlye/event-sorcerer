@@ -124,6 +124,16 @@ update can't be one transaction across two files). Instead:
 > where topic/projection-type metadata and `{type-id}_projections`
 > live.
 
+> **Updated 2026-11-29:** `PUT` no longer exists, and External-tier
+> projection writes no longer skip consensus by default. A projection
+> write is a `projection-entry.upserted` / `.deleted` event on
+> `POST /events/v1/{group}`, applied into `{type-id}_projections` only
+> (never also `es_events`); skipping consensus is a per-projection-type
+> opt-out, `consensus: bypass`. The metadata read above is
+> `GET /topics/v1/{group}/topics/entry/{id}`, since `/projections/v1`
+> is dropped. See
+> `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+
 All as tables in one shared turso file per group, relying on turso's
 MVCC (`BEGIN CONCURRENT`) for cross-table write concurrency — since
 verified by running it, not just by web search: `turso-conformance`
@@ -198,9 +208,13 @@ rather than a divergence.
   (Observability section — admin-scoped topic/health visibility).
 - `standards.md` (Vendored dependency: Turso; Patching forked
   dependencies via NQAF).
-- `issues/issue-019f6c82-...-topic-projection-unification-consequences.md`
+- `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`
   — open question of whether "skip RAFT consensus entirely" becomes a
   tunable knob or the extreme end of an existing Durability-tiers axis.
+  **Settled 2026-11-29:** a per-projection-type opt-out
+  (`consensus: required | bypass`, default `required`) and a new
+  fourth axis; see
+  `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md` — may
   significantly simplify or replace this issue's per-topic-table split
   (per-event TTL, one shared table); genuinely open, not yet decided.

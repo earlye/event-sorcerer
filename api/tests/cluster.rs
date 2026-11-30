@@ -8,10 +8,13 @@
 //! `api/src/routes/` get exercised end to end, not only the node methods they delegate to.
 
 use std::path::Path;
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::cli::GroupSpec;
 use api::routes::EventKindAllowList;
+use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
@@ -20,6 +23,7 @@ use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::evict;
 use event_sorcerer_sdk::evict::PurgeManager;
+use event_sorcerer_sdk::group_config;
 use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::storage::StoredEvent;
@@ -30,9 +34,13 @@ use event_sorcerer_sdk::types::Node as EsNode;
 use event_sorcerer_sdk::types::Outcome;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
+use event_sorcerer_sdk::RaftTimeouts;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use uuid::Uuid;
+
+/// The group every test node joins, unless a test says otherwise.
+const GROUP: Uuid = Uuid::from_u128(0x019f6760_0000_7000_8000_0000000000c1);
 
 /// A one-event bundle, the smallest thing `submit_bundle` accepts.
 fn one_event(body: &[u8]) -> Bundle<'static> {
@@ -46,25 +54,58 @@ fn one_event(body: &[u8]) -> Bundle<'static> {
 struct TestNode {
     id: Uuid,
     addr: String,
+    /// Where this node mounts every group's RAFT routes, the form a `--group` entry takes.
+    raft_base: url::Url,
+    /// This node's RAFT URL in `GROUP`: `raft_base` plus `/{GROUP}`.
     base_url: url::Url,
     node: Arc<EventSorcererNode>,
+    groups: Groups,
     server: tokio::task::JoinHandle<()>,
+    /// Starts the server's graceful shutdown, which closes the connections it has already
+    /// accepted. See `kill`.
+    stop: Arc<tokio::sync::Notify>,
 }
 
 impl TestNode {
     /// Simulates a process kill: shuts down this node's own Raft core (so it stops sending
     /// heartbeats/AppendEntries to peers over its *outbound* client — the previous version of
     /// this test only aborted the HTTP *server* task, which left the "dead" leader still able
-    /// to dial out and keep acting like a leader, so no election ever triggered) and aborts its
-    /// HTTP server task (so peers can't reach it either).
+    /// to dial out and keep acting like a leader, so no election ever triggered) and stops its
+    /// HTTP server, so that peers can't reach it either.
+    ///
+    /// `axum::serve` runs each connection in its own task, and peers pool their connections, so
+    /// aborting the server task alone would leave them reaching this node's old router, even
+    /// after a new node starts on the same port. A killed process closes its sockets, so `kill`
+    /// first signals a graceful shutdown, which closes idle connections at once and the rest as
+    /// soon as their current request finishes. axum waits for that
+    /// signal in a task of its own, so aborting the server task straight afterwards does not
+    /// cancel it. The abort makes the server task end at once instead of waiting for the
+    /// connections to drain.
     async fn kill(&self) {
         let _ = self.node.shutdown().await;
+        self.stop.notify_one();
         self.server.abort();
     }
 }
 
+/// Serves `app` on `listener` until the returned `Notify` is signalled.
+fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+) -> (tokio::task::JoinHandle<()>, Arc<tokio::sync::Notify>) {
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let signal = stop.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { signal.notified().await })
+            .await
+            .expect("test server failed");
+    });
+    (server, stop)
+}
+
 fn storage(root: &Path) -> Storage {
-    api::platform_storage(root).expect("storage")
+    api::platform_storage(root, GROUP).expect("storage")
 }
 
 /// `raft_prefix` is deliberately a per-call parameter, not a shared constant, so tests can prove
@@ -82,29 +123,49 @@ async fn spawn_node_as(
     storage_root: &Path,
     raft_prefix: &str,
 ) -> anyhow::Result<TestNode> {
+    spawn_node_as_with(id, port, storage_root, raft_prefix, None).await
+}
+
+/// [`spawn_node_as`], with an event-kind allow-list in front of `/client/{group}/write`.
+async fn spawn_node_as_with(
+    id: Uuid,
+    port: u16,
+    storage_root: &Path,
+    raft_prefix: &str,
+    event_kinds: Option<EventKindAllowList>,
+) -> anyhow::Result<TestNode> {
     let addr = format!("127.0.0.1:{port}");
-    let base_url = url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("valid URL");
+    let raft_base = url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("valid URL");
+    let base_url = url::Url::parse(&format!(
+        "http://{addr}{}",
+        api::routes::raft_mount(raft_prefix, GROUP)
+    ))
+    .expect("valid URL");
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
+            group_id: GROUP,
             instance_id: id,
             base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await?,
     );
-    let app = api::routes::router(node.clone(), raft_prefix, None, None);
+    let groups = Groups::new([node.clone()]);
+    let app = api::routes::router(groups.clone(), raft_prefix, None, event_kinds);
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let (server, stop) = serve(listener, app);
     // Give the listener a moment to actually start accepting before any peer dials it.
     tokio::time::sleep(Duration::from_millis(50)).await;
     Ok(TestNode {
         id,
         addr,
+        raft_base,
         base_url,
         node,
+        groups,
         server,
+        stop,
     })
 }
 
@@ -119,14 +180,14 @@ async fn three_node_convergence_and_leader_failover() {
         spawn_node(19103, &dir.path().join("c"), "/x").await,
     ];
 
-    // Drives bootstrap via the real HTTP `/cluster/init` route with a populated member list
+    // Drives bootstrap via the real HTTP `/cluster/{group}/init` route with a populated member list
     // (not the in-process `bootstrap()` method) — this is the one place a broken
     // `Vec<(Uuid, url::Url)>` JSON shape for a non-empty member list would otherwise ship
     // untested; the single-member test below only ever exercises the empty-body case.
     let members_body: Vec<(Uuid, url::Url)> =
         nodes.iter().map(|n| (n.id, n.base_url.clone())).collect();
     let init_status = reqwest::Client::new()
-        .post(format!("http://{}/cluster/init", nodes[0].addr))
+        .post(format!("http://{}/cluster/{GROUP}/init", nodes[0].addr))
         .json(&members_body)
         .send()
         .await
@@ -194,13 +255,16 @@ async fn three_node_convergence_and_leader_failover() {
     assert_eq!(converged[0][0].part, 0);
     assert_eq!(converged[0][0].body, b"hello");
 
-    // Exercise the real HTTP `/client/write` handler too (not just the in-process node method
-    // used above) — this is the one place a broken route path, header handling, or panicking
-    // handler would otherwise ship completely untested. An unwrapped single event: `es-*`
+    // Exercise the real HTTP `/client/{group}/write` handler too (not just the in-process node
+    // method used above) — this is the one place a broken route path, header handling, or
+    // panicking handler would otherwise ship completely untested. An unwrapped single event: `es-*`
     // headers at the top level, raw body, exactly what a plain `POST` of one event looks like.
     let http_client = reqwest::Client::new();
     let write_resp: serde_json::Value = http_client
-        .post(format!("http://{}/client/write", nodes[leader_idx].addr))
+        .post(format!(
+            "http://{}/client/{GROUP}/write",
+            nodes[leader_idx].addr
+        ))
         .header(bundle::ES_EVENT_KIND, "test.happened")
         .header(bundle::ES_ID, Uuid::now_v7().to_string())
         .header(bundle::ES_TOPIC, "cluster-test")
@@ -216,7 +280,7 @@ async fn three_node_convergence_and_leader_failover() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let read_resp: serde_json::Value = http_client
-                .get(format!("http://{}/client/read", nodes[0].addr))
+                .get(format!("http://{}/client/{GROUP}/read", nodes[0].addr))
                 .send()
                 .await
                 .expect("http read")
@@ -238,7 +302,7 @@ async fn three_node_convergence_and_leader_failover() {
 
     // Bundles far larger than a toy payload, replicated across all three nodes. Covers the
     // body-limit wiring: before it, a router-wide layer applied ahead of `.nest(...)` left the
-    // RAFT peer routes on axum's default while `/client/write` was exempt.
+    // RAFT peer routes on axum's default while `/client/{group}/write` was exempt.
     //
     // Also the regression test for large entries. When the peer RPC sent entries as JSON, a
     // bundle past roughly half a megabyte could not replicate within openraft's per-call time
@@ -248,7 +312,10 @@ async fn three_node_convergence_and_leader_failover() {
     for (i, size) in [1024 * 1024, 3 * 1024 * 1024].into_iter().enumerate() {
         let big = vec![b'x'; size];
         let big_resp = http_client
-            .post(format!("http://{}/client/write", nodes[leader_idx].addr))
+            .post(format!(
+                "http://{}/client/{GROUP}/write",
+                nodes[leader_idx].addr
+            ))
             .header(bundle::ES_EVENT_KIND, "test.happened")
             .header(bundle::ES_ID, Uuid::now_v7().to_string())
             .header(bundle::ES_TOPIC, "cluster-test")
@@ -371,9 +438,9 @@ async fn single_member_mode_commits_immediately() {
 
     // Bootstrap via the real HTTP admin route (empty body = single-node cluster), not the
     // in-process `bootstrap()` method — this is the path an operator's `curl` would actually
-    // take, and `POST /cluster/init` had no test coverage before this.
+    // take, and `POST /cluster/{group}/init` had no test coverage before this.
     let init_status = http_client
-        .post(format!("http://{}/cluster/init", node.addr))
+        .post(format!("http://{}/cluster/{GROUP}/init", node.addr))
         .json(&Vec::<(Uuid, url::Url)>::new())
         .send()
         .await
@@ -396,7 +463,7 @@ async fn single_member_mode_commits_immediately() {
     .expect("single node never became its own leader");
 
     let write_resp: serde_json::Value = http_client
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header(bundle::ES_EVENT_KIND, "test.happened")
         .header(bundle::ES_ID, Uuid::now_v7().to_string())
         .header(bundle::ES_TOPIC, "cluster-test")
@@ -410,7 +477,7 @@ async fn single_member_mode_commits_immediately() {
     let log_index = write_resp["index"].as_u64().expect("index in response");
 
     let read_resp: serde_json::Value = http_client
-        .get(format!("http://{}/client/read", node.addr))
+        .get(format!("http://{}/client/{GROUP}/read", node.addr))
         .send()
         .await
         .expect("http read")
@@ -448,7 +515,7 @@ async fn single_member_mode_commits_immediately() {
         id2 = Uuid::now_v7(),
     );
     let write_resp: serde_json::Value = http_client
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
         .body(body)
         .send()
@@ -476,20 +543,22 @@ async fn single_member_mode_commits_immediately() {
 
 #[tokio::test]
 async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
-    // Exercises `api::spawn_bootstrap` and `cli::PeerSpec` directly — the actual production
-    // `main.rs`/`--rafts`/`--bootstrap-leader` join path — rather than the in-process
-    // `node.bootstrap(members)` shortcut every other test in this file uses. Only node `a` is
-    // the bootstrap leader, matching real usage where exactly one instance sets
-    // `--bootstrap-leader`. It is given only URLs, so the member set it initializes with can
-    // only have come from the ids `b` and `c` report through `/cluster/metrics`.
+    // Exercises `api::spawn_bootstrap` and `cli::GroupSpec` directly — the actual production
+    // `main.rs`/`--group`/`--bootstrap-group` join path — rather than the in-process
+    // `node.bootstrap(members)` shortcut most other tests in this file use. Only node `a`
+    // creates the group, matching real usage where exactly one instance sets
+    // `--bootstrap-group`. It is given only URLs, so the member set it initializes with can
+    // only have come from the ids `b` and `c` report through `/cluster/{group}/metrics`.
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19501, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19502, &dir.path().join("b"), "/raft").await;
     let c = spawn_node(19503, &dir.path().join("c"), "/internal/raft").await;
 
     let bootstrap = api::spawn_bootstrap(
+        a.groups.clone(),
         a.node.clone(),
-        peer_specs(&[b.base_url.to_string(), c.base_url.to_string()]),
+        peers(&[b.raft_base.to_string(), c.raft_base.to_string()]),
+        None,
     );
 
     let nodes = [&a, &b, &c];
@@ -513,6 +582,28 @@ async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
         .expect("bootstrap succeeds");
 
     assert_eq!(voters(&a), nodes.iter().map(|n| n.id).collect());
+
+    // A restart of the creating node, with `--bootstrap-group` still set, runs bootstrap again.
+    // It must see its own state and stop there: not wait for a peer that is down, and not refuse
+    // its own group because the peers report it initialized.
+    c.kill().await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        api::spawn_bootstrap(
+            a.groups.clone(),
+            a.node.clone(),
+            peers(&[b.raft_base.to_string(), c.raft_base.to_string()]),
+            None,
+        ),
+    )
+    .await
+    .expect("a restart does not wait for its peers")
+    .expect("bootstrap task")
+    .expect("a restart succeeds");
+    assert!(
+        a.groups.node(GROUP).is_ok(),
+        "a restart does not refuse its own group"
+    );
 }
 
 /// The voter ids in `node`'s current membership.
@@ -587,12 +678,13 @@ async fn a_restarted_node_keeps_the_id_its_storage_records() {
     })
     .await
     .expect("the restarted member never led its group again under its old id");
-    let metrics: serde_json::Value = reqwest::get(format!("http://{}/cluster/metrics", again.addr))
-        .await
-        .expect("http metrics")
-        .json()
-        .await
-        .expect("decode metrics");
+    let metrics: serde_json::Value =
+        reqwest::get(format!("http://{}/cluster/{GROUP}/metrics", again.addr))
+            .await
+            .expect("http metrics")
+            .json()
+            .await
+            .expect("decode metrics");
     assert_eq!(metrics["id"], id.to_string());
 }
 
@@ -656,7 +748,7 @@ async fn a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id() {
     // A vote request addressed to the old id, at a term well past the group's.
     let term = leader.node.metrics().current_term + 10;
     let resp = reqwest::Client::new()
-        .post(wiped.base_url.join("raft/vote").expect("vote URL"))
+        .post(format!("{}/vote", wiped.base_url))
         .header(
             event_sorcerer_sdk::routes::ES_TARGET_MEMBER,
             old_c.to_string(),
@@ -691,20 +783,27 @@ async fn a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id() {
         .expect("the remaining two members still commit");
 }
 
-/// `Cli::validate` compares URLs exactly, so a trailing `/` gets past it, for two entries that
-/// reach one peer or for an entry that reaches this instance itself. Bootstrap must then fail,
-/// naming the entry, before it initializes anything, rather than form a cluster with fewer
-/// members than `--rafts` lists or leave the node up with no cluster.
+/// `Cli::validate` compares URLs exactly, so `localhost` for `127.0.0.1` gets past it, for two
+/// entries that reach one peer or for an entry that reaches this instance itself. Bootstrap must
+/// then fail, naming the entry, before it initializes anything, rather than form a group with
+/// fewer members than `--group` lists.
 #[tokio::test]
 async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19901, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19902, &dir.path().join("b"), "/raft").await;
 
-    let err = bootstrap_error(&a, &[b.base_url.to_string(), format!("{}/", b.base_url)]).await;
+    let err = bootstrap_error(
+        &a,
+        &[
+            b.raft_base.to_string(),
+            "http://localhost:19902/raft".to_string(),
+        ],
+    )
+    .await;
     assert!(err.to_string().contains("reach the same member"), "{err}");
 
-    let err = bootstrap_error(&a, &[format!("{}/", a.base_url)]).await;
+    let err = bootstrap_error(&a, &["http://localhost:19901/raft"]).await;
     assert!(err.to_string().contains("is this instance"), "{err}");
 
     assert_uninitialized(&a);
@@ -724,8 +823,12 @@ fn assert_uninitialized(node: &TestNode) {
 async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19905, &dir.path().join("a"), "/raft").await;
-    let bootstrap =
-        api::spawn_bootstrap(a.node.clone(), peer_specs(&["http://127.0.0.1:19906/raft"]));
+    let bootstrap = api::spawn_bootstrap(
+        a.groups.clone(),
+        a.node.clone(),
+        peers(&["http://127.0.0.1:19906/raft"]),
+        None,
+    );
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(
         !bootstrap.is_finished(),
@@ -741,14 +844,14 @@ async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
     assert_eq!(voters(&a), [a.id, b.id].into_iter().collect());
 }
 
-/// A peer that answers `/cluster/metrics` without an `id` is not an event-sorcerer api, and
-/// waiting will not change that, so bootstrap fails at once and names the entry.
+/// A peer that answers `/cluster/{group}/metrics` without an `id` is not an event-sorcerer api,
+/// and waiting will not change that, so bootstrap fails at once and names the entry.
 #[tokio::test]
 async fn spawn_bootstrap_fails_when_a_peer_reports_no_member_id() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19903, &dir.path().join("a"), "/raft").await;
     let stranger = axum::Router::new().route(
-        "/cluster/metrics",
+        &format!("/cluster/{GROUP}/metrics"),
         axum::routing::get(|| async { axum::Json(serde_json::json!({ "current_leader": null })) }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:19904")
@@ -765,18 +868,20 @@ async fn spawn_bootstrap_fails_when_a_peer_reports_no_member_id() {
     assert_uninitialized(&a);
 }
 
-/// `--rafts` entries, parsed the way the CLI parses them.
-fn peer_specs(urls: &[impl AsRef<str>]) -> Vec<api::cli::PeerSpec> {
-    urls.iter()
-        .map(|url| url.as_ref().parse().expect("valid --rafts entry"))
-        .collect()
+/// The peers of a `--group` entry for `GROUP` listing `urls`, parsed the way the CLI parses
+/// them, so each carries the `/{GROUP}` suffix.
+fn peers(urls: &[impl AsRef<str>]) -> Vec<EsNode> {
+    let urls: Vec<&str> = urls.iter().map(AsRef::as_ref).collect();
+    GroupSpec::from_str(&format!("{GROUP}:{}", urls.join(",")))
+        .expect("valid --group entry")
+        .peers
 }
 
 /// Runs bootstrap from `node` against `urls` and returns the error it must end with.
 async fn bootstrap_error(node: &TestNode, urls: &[impl AsRef<str>]) -> anyhow::Error {
     tokio::time::timeout(
         Duration::from_secs(10),
-        api::spawn_bootstrap(node.node.clone(), peer_specs(urls)),
+        api::spawn_bootstrap(node.groups.clone(), node.node.clone(), peers(urls), None),
     )
     .await
     .expect("bootstrap gave up in time")
@@ -784,51 +889,16 @@ async fn bootstrap_error(node: &TestNode, urls: &[impl AsRef<str>]) -> anyhow::E
     .expect_err("bootstrap must fail")
 }
 
-/// `main` must exit when bootstrap fails, and keep serving when it succeeds.
-#[tokio::test]
-async fn serve_while_bootstrapping_ends_on_a_bootstrap_failure_only() {
-    let failed = tokio::spawn(async { anyhow::bail!("bootstrap refused") });
-    let err = tokio::time::timeout(
-        Duration::from_secs(5),
-        api::serve_while_bootstrapping(std::future::pending(), Some(failed)),
-    )
-    .await
-    .expect("a failed bootstrap ends serving")
-    .expect_err("and the error is returned");
-    assert!(err.to_string().contains("bootstrap refused"), "{err}");
-
-    let succeeded = tokio::spawn(async { Ok(()) });
-    let still_serving = tokio::time::timeout(
-        Duration::from_millis(300),
-        api::serve_while_bootstrapping(std::future::pending(), Some(succeeded)),
-    )
-    .await;
-    assert!(
-        still_serving.is_err(),
-        "a successful bootstrap must leave the server running"
-    );
-
-    let panicked = tokio::spawn(async { panic!("bootstrap panicked on purpose") });
-    let err = tokio::time::timeout(
-        Duration::from_secs(5),
-        api::serve_while_bootstrapping(std::future::pending(), Some(panicked)),
-    )
-    .await
-    .expect("a panicked bootstrap ends serving")
-    .expect_err("and is reported");
-    assert!(format!("{err:#}").contains("panicked"), "{err:#}");
-}
-
 #[tokio::test]
 async fn cluster_init_rejects_an_invalid_peer_url() {
     // Proves `Node::new`'s validation is actually wired into the HTTP boundary, not just the
-    // CLI's `PeerSpec::from_str` — a bare struct-literal regression here would silently accept
+    // CLI's `GroupSpec::from_str` — a bare struct-literal regression here would silently accept
     // a malformed peer URL and only misbehave later, deep inside the network layer.
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_node(19601, &dir.path().join("single"), "/raft").await;
 
     let status = reqwest::Client::new()
-        .post(format!("http://{}/cluster/init", node.addr))
+        .post(format!("http://{}/cluster/{GROUP}/init", node.addr))
         .json(&vec![(
             Uuid::now_v7(),
             "http://127.0.0.1:9999/raft?x=1".to_string(),
@@ -860,7 +930,7 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
     let members_body: Vec<(Uuid, url::Url)> =
         nodes.iter().map(|n| (n.id, n.base_url.clone())).collect();
     let init_status = reqwest::Client::new()
-        .post(format!("http://{}/cluster/init", nodes[0].addr))
+        .post(format!("http://{}/cluster/{GROUP}/init", nodes[0].addr))
         .json(&members_body)
         .send()
         .await
@@ -1021,56 +1091,59 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
     );
 }
 
-/// A single-member node with a governing TTL ceiling configured, bootstrapped and ready.
+/// Publishes a `group.configured` event setting `key` on `node`'s group, which must be led by
+/// `node`.
+async fn configure(node: &EventSorcererNode, key: &str, value: &str) {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, node.group_id.to_string());
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    let response = node
+        .submit_bundle(Bundle::single(Part::new(
+            headers,
+            group_config::GroupConfiguredBody::new(key, value).encode(),
+        )))
+        .await
+        .expect("submit group.configured");
+    assert_eq!(response.parts[0].outcome, Outcome::Applied);
+}
+
+/// A single-member node, bootstrapped and ready, with its group's governing TTL ceiling set
+/// through replicated group configuration when `governing_ttl` is given.
 async fn spawn_single_member(
     port: u16,
     storage_root: &Path,
-    governing_ttl: Option<u64>,
+    governing_ttl: Option<&str>,
 ) -> TestNode {
     spawn_single_member_with(port, storage_root, governing_ttl, None).await
 }
 
-/// [`spawn_single_member`], with an event-kind allow-list in front of `/client/write`.
+/// [`spawn_single_member`], with an event-kind allow-list in front of `/client/{group}/write`.
 async fn spawn_single_member_with(
     port: u16,
     storage_root: &Path,
-    governing_ttl: Option<u64>,
+    governing_ttl: Option<&str>,
     event_kinds: Option<EventKindAllowList>,
 ) -> TestNode {
-    let id = Uuid::now_v7();
-    let addr = format!("127.0.0.1:{port}");
-    let base_url = url::Url::parse(&format!(
-        "http://{addr}{}",
-        api::routes::DEFAULT_RAFT_PREFIX
-    ))
-    .expect("url");
-    let node = Arc::new(
-        EventSorcererNode::new(NodeConfig {
-            instance_id: id,
-            base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
-            storage: storage(storage_root),
-        })
-        .await
-        .expect("open node")
-        .with_governing_ttl(governing_ttl),
-    );
-    let app = api::routes::router(
-        node.clone(),
+    let node = spawn_node_as_with(
+        Uuid::now_v7(),
+        port,
+        storage_root,
         api::routes::DEFAULT_RAFT_PREFIX,
-        None,
         event_kinds,
-    );
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    node.bootstrap(std::collections::BTreeMap::from([node.self_as_member()]))
+    )
+    .await
+    .expect("open node");
+    node.node
+        .bootstrap(std::collections::BTreeMap::from([node
+            .node
+            .self_as_member()]))
         .await
         .expect("bootstrap");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if node.metrics().current_leader.is_some() {
+            if node.node.metrics().current_leader.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1078,27 +1151,29 @@ async fn spawn_single_member_with(
     })
     .await
     .expect("single member did not become leader");
-    TestNode {
-        id,
-        addr,
-        base_url,
-        node,
-        server,
+    if let Some(ceiling) = governing_ttl {
+        configure(&node.node, group_config::GOVERNING_TTL_KEY, ceiling).await;
     }
+    node
 }
 
-/// The governing ceiling has to reach the entry, not just be stored on the node.
+/// The governing ceiling has to reach the entry, not just be stored in the group configuration.
 ///
 /// The clamp itself is unit-tested by feeding `es-governing-ttl` in by hand; this is the other
-/// half — that configuring the node actually stamps it. Without this, deleting the stamp block
-/// in `submit_bundle` would leave every test green while every event in the group silently took
-/// its requested retention instead of the ceiling.
+/// half — that a `group.configured` event setting the ceiling actually gets it stamped. Without
+/// this, deleting the stamp block in `submit_bundle` would leave every test green while every
+/// event in the group silently took its requested retention instead of the ceiling.
 #[tokio::test]
 async fn a_configured_governing_ttl_reaches_the_stored_event() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ceiling = 1_000u64;
 
-    let capped = spawn_single_member(19701, &dir.path().join("capped"), Some(ceiling)).await;
+    let capped = spawn_single_member(
+        19701,
+        &dir.path().join("capped"),
+        Some(&ceiling.to_string()),
+    )
+    .await;
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
@@ -1110,7 +1185,14 @@ async fn a_configured_governing_ttl_reaches_the_stored_event() {
         .await
         .expect("submit");
 
-    let rows = capped.node.read_events().await.expect("read");
+    let rows: Vec<_> = capped
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .filter(|row| row.topic == "ttl-test")
+        .collect();
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].delete_after,
@@ -1217,7 +1299,7 @@ async fn the_http_layer_reports_duplicate_and_rejected_outcomes() {
         let http = http.clone();
         let addr = node.addr.clone();
         async move {
-            http.post(format!("http://{addr}/client/write"))
+            http.post(format!("http://{addr}/client/{GROUP}/write"))
                 .header(bundle::ES_EVENT_KIND, "test.happened")
                 .header(bundle::ES_ID, id)
                 .header(bundle::ES_TOPIC, "http-test")
@@ -1246,7 +1328,7 @@ async fn the_http_layer_reports_duplicate_and_rejected_outcomes() {
     // A Gate 2 rejection: a projection chunk naming a type whose table does not exist.
     let chunk = TtlChunkBody::projection("nonexistent", 10);
     let rejected = http
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header(bundle::ES_EVENT_KIND, PROJECTION_ENTRY_TTL_CHUNK)
         .header(bundle::ES_ID, Uuid::now_v7().to_string())
         .header(bundle::ES_TOPIC, "http-test")
@@ -1301,7 +1383,7 @@ async fn es_atomic_false_survives_the_http_path() {
     );
 
     let response: serde_json::Value = http
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
         .header(bundle::ES_ATOMIC, "false")
         .body(body.clone())
@@ -1326,7 +1408,7 @@ async fn es_atomic_false_survives_the_http_path() {
     // nothing. If the header were being dropped, both halves would look like this one.
     let body = body.replace("atomic-test", "atomic-control");
     let response: serde_json::Value = http
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
         .body(body)
         .send()
@@ -1350,15 +1432,15 @@ async fn es_atomic_false_survives_the_http_path() {
 
 /// A governing ceiling too large to survive the stamp must not poison the group.
 ///
-/// The ceiling is stamped as a decimal string and read back as an `i64` at Gate 2. Taking
-/// `u64` makes a *negative* ceiling unrepresentable, which is what it is for — but it also
-/// admits values above `i64::MAX`, and those parse-fail at Gate 2 and reject **every bundle the
-/// group accepts**, on every member, permanently, while the node starts normally and
-/// `/client/write` keeps answering 200. Clamping is what keeps the round trip total.
+/// The ceiling is stamped as a decimal string and read back as an `i64` at Gate 2. Reading it as
+/// `u64` makes a *negative* ceiling unusable, which is what it is for — but it also admits
+/// values above `i64::MAX`, and those parse-fail at Gate 2 and reject **every bundle the group
+/// accepts**, on every member, permanently, while the node starts normally and
+/// `/client/{group}/write` keeps answering 200. Clamping is what keeps the round trip total.
 #[tokio::test]
 async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the_group() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let node = spawn_single_member(19707, &dir.path().join("a"), Some(u64::MAX)).await;
+    let node = spawn_single_member(19707, &dir.path().join("a"), Some(&u64::MAX.to_string())).await;
 
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
@@ -1375,7 +1457,14 @@ async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the
         "an absurd ceiling must clamp, not reject every write: {:?}",
         response.parts[0].outcome
     );
-    let rows = node.node.read_events().await.expect("read");
+    let rows: Vec<_> = node
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .filter(|row| row.topic == "ttl-test")
+        .collect();
     assert_eq!(rows.len(), 1);
     // Clamped to the same ceiling a per-event `es-ttl` gets, so the two agree.
     assert_eq!(
@@ -1400,23 +1489,27 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         "/unused",
         "--http-addr",
         "127.0.0.1:0",
+        "--group",
+        &GROUP.to_string(),
     ])
     .expect("the defaults parse")
-    .max_bundle_bytes;
+    .max_bundle_bytes();
 
     let dir = tempfile::tempdir().expect("tempdir");
     let id = Uuid::now_v7();
     let addr = "127.0.0.1:19710".to_string();
     let base_url = url::Url::parse(&format!(
         "http://{addr}{}",
-        api::routes::DEFAULT_RAFT_PREFIX
+        api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, GROUP)
     ))
     .expect("url");
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
+            group_id: GROUP,
             instance_id: id,
             base_url: EsNode::new(base_url).expect("valid RAFT URL"),
             storage: storage(&dir.path().join("a")),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await
         .expect("open node")
@@ -1426,7 +1519,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         }),
     );
     let app = api::routes::router(
-        node.clone(),
+        Groups::new([node.clone()]),
         api::routes::DEFAULT_RAFT_PREFIX,
         Some(limit),
         None,
@@ -1451,7 +1544,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         let addr = addr.clone();
         async move {
             reqwest::Client::new()
-                .post(format!("http://{addr}/client/write"))
+                .post(format!("http://{addr}/client/{GROUP}/write"))
                 .header(bundle::ES_EVENT_KIND, "test.happened")
                 .header(bundle::ES_ID, Uuid::now_v7().to_string())
                 .header(bundle::ES_TOPIC, "limit-test")
@@ -1764,7 +1857,1202 @@ async fn purges_run_in_request_order_and_a_pass_is_bounded() {
     );
 }
 
-/// Posts one event to `/client/write`, with its `es-*` headers on the request.
+/// Bootstraps `nodes` as one group and returns its leader once every node names the same one.
+async fn bootstrap_group<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
+    nodes[0]
+        .node
+        .bootstrap(nodes.iter().map(|n| n.node.self_as_member()).collect())
+        .await
+        .expect("bootstrap");
+    agreed_leader(nodes).await
+}
+
+/// Waits until every node in `nodes` names the same leader, and that leader is one of them.
+async fn agreed_leader<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let leader = nodes[0].node.metrics().current_leader;
+            if let Some(found) = leader.and_then(|id| nodes.iter().find(|n| n.id == id)) {
+                if nodes
+                    .iter()
+                    .all(|n| n.node.metrics().current_leader == leader)
+                {
+                    break *found;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the nodes never agreed on a leader among themselves")
+}
+
+/// POSTs a JSON body to one of `addr`'s admin routes for `GROUP`, `/cluster/{GROUP}/{op}`, and
+/// returns the status and response text.
+async fn post_admin(
+    addr: &str,
+    op: &str,
+    body: &impl serde::Serialize,
+) -> (reqwest::StatusCode, String) {
+    let resp = post_admin_response(addr, op, body).await;
+    let status = resp.status();
+    (status, resp.text().await.expect("response text"))
+}
+
+/// Posts to `/cluster/{GROUP}/{op}` on `addr` without following redirects, so a test sees a
+/// follower's 307 itself rather than the leader's answer to the repeated request.
+async fn post_admin_response(
+    addr: &str,
+    op: &str,
+    body: &impl serde::Serialize,
+) -> reqwest::Response {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("http client")
+        .post(format!("http://{addr}/cluster/{GROUP}/{op}"))
+        .json(body)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {op}: {e}"))
+}
+
+/// The member sets that `addr` reports through `/cluster/{group}/metrics`, read the way an
+/// operator has to read them before posting to `/cluster/{group}/change-membership`: one set
+/// while the membership is uniform, two while a change is in its joint phase. The JSON path follows openraft 0.9's serde
+/// layout of `RaftMetrics`.
+async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> {
+    let metrics: serde_json::Value = reqwest::get(format!("http://{addr}/cluster/{GROUP}/metrics"))
+        .await
+        .expect("http metrics")
+        .json()
+        .await
+        .expect("decode metrics");
+    serde_json::from_value(metrics["membership_config"]["membership"]["configs"].clone())
+        .expect("membership configs in /cluster/{group}/metrics")
+}
+
+/// The one voter set that `addr` reports through `/cluster/{group}/metrics`, which must be uniform.
+async fn uniform_config_over_http(addr: &str) -> std::collections::BTreeSet<Uuid> {
+    let [config]: [_; 1] = configs_over_http(addr)
+        .await
+        .try_into()
+        .expect("a uniform membership");
+    config
+}
+
+/// The learner ids in `node`'s current membership.
+fn learners(node: &TestNode) -> std::collections::BTreeSet<Uuid> {
+    node.node
+        .metrics()
+        .membership_config
+        .membership()
+        .learner_ids()
+        .collect()
+}
+
+/// Waits until `node` reports exactly `expected` as its one, uniform voter set.
+async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<Uuid>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if configs_over_http(&node.addr).await == vec![expected.clone()] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} never reported voters {expected:?}", node.id));
+}
+
+/// The recovery that ADR 0007 prescribes for a member whose storage was wiped
+/// (`docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery`), with every
+/// membership change made the way an operator makes it: through the admin HTTP routes, reading
+/// the member set from `/cluster/{group}/metrics` and posting back an absolute set each time.
+///
+/// 1. `change-membership` with the current set minus the dead id.
+/// 2. Restart the node on its wiped storage, at the same URL. It mints a new id.
+/// 3. `add-learner` with the new id, then `change-membership` with the set plus the new id.
+///
+/// The recovered member must hold the events written before the wipe and while it was out, must
+/// serve them over `/client/{group}/read`, and must count toward the quorum.
+#[tokio::test]
+async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ports = [19161, 19162, 19163];
+    let roots = ports.map(|port| dir.path().join(port.to_string()));
+    let mut nodes = Vec::new();
+    for (port, root) in ports.iter().zip(&roots) {
+        nodes.push(spawn_node(*port, root, "/raft").await);
+    }
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+
+    // Wipe a follower, so that the leader stays put and the admin requests have a stable target.
+    let victim_idx = nodes
+        .iter()
+        .position(|n| n.id != leader_id)
+        .expect("a follower");
+    let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
+    leader
+        .node
+        .submit_bundle(one_event(b"before the wipe"))
+        .await
+        .expect("submit before the wipe");
+
+    let victim = nodes.remove(victim_idx);
+    let old_id = victim.id;
+    victim.kill().await;
+    if let Err(e) = victim.server.await {
+        assert!(e.is_cancelled(), "the server task failed: {e}");
+    }
+    drop(victim.node);
+    std::fs::remove_dir_all(&roots[victim_idx]).expect("wipe the follower's storage");
+
+    let survivors: Vec<&TestNode> = nodes.iter().collect();
+    let leader = agreed_leader(&survivors).await;
+
+    // Step 1: drop the dead id. The route takes the whole new set, so read the current one first.
+    let current = uniform_config_over_http(&leader.addr).await;
+    assert!(current.contains(&old_id), "{current:?}");
+    let mut without_old = current;
+    without_old.remove(&old_id);
+    let (status, body) = post_admin(&leader.addr, "change-membership", &without_old).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    wait_for_voters(leader, &without_old).await;
+    assert_eq!(
+        learners(leader),
+        std::collections::BTreeSet::new(),
+        "the removed id must not stay on as a learner"
+    );
+
+    leader
+        .node
+        .submit_bundle(one_event(b"while it was out"))
+        .await
+        .expect("submit while the member is out");
+
+    // Step 2: the node restarts on its wiped storage at the same URL. The reference server's
+    // identity policy mints a new id, because the storage records none.
+    let fresh_id = api::member_id(&storage(&roots[victim_idx])).expect("mint");
+    assert_ne!(fresh_id, old_id, "a wiped member gets a new id");
+    let fresh = spawn_node_as(fresh_id, ports[victim_idx], &roots[victim_idx], "/raft")
+        .await
+        .expect("restart the wiped member");
+
+    // Step 3: add the new id as a learner, then promote it with another absolute set.
+    let (status, body) = post_admin(
+        &leader.addr,
+        "add-learner",
+        &serde_json::json!({ "id": fresh.id, "base_url": fresh.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let learner_ids = learners(leader);
+    assert!(
+        learner_ids.contains(&fresh.id),
+        "add-learner must record the new id as a learner: {learner_ids:?}"
+    );
+
+    let mut with_fresh = uniform_config_over_http(&leader.addr).await;
+    with_fresh.insert(fresh.id);
+    let (status, body) = post_admin(&leader.addr, "change-membership", &with_fresh).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    wait_for_voters(leader, &with_fresh).await;
+    wait_for_voters(&fresh, &with_fresh).await;
+    assert_eq!(fresh.node.metrics().current_leader, Some(leader.id));
+
+    leader
+        .node
+        .submit_bundle(one_event(b"after the promotion"))
+        .await
+        .expect("submit after the promotion");
+
+    // The recovered member serves every event over HTTP, including the ones written before it
+    // existed.
+    let expected: Vec<&[u8]> = vec![
+        b"before the wipe",
+        b"while it was out",
+        b"after the promotion",
+    ];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let served: Vec<StoredEvent> =
+                reqwest::get(format!("http://{}/client/{GROUP}/read", fresh.addr))
+                    .await
+                    .expect("http read")
+                    .json()
+                    .await
+                    .expect("decode read response");
+            if served.iter().map(|e| e.body.as_slice()).collect::<Vec<_>>() == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the recovered member never served every event");
+
+    // The recovered member counts toward the quorum: with the other follower gone, the leader
+    // can reach a majority of the three voters only through it.
+    let other_follower = nodes
+        .iter()
+        .find(|n| n.id != leader.id)
+        .expect("the other follower");
+    other_follower.kill().await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        leader
+            .node
+            .submit_bundle(one_event(b"quorum through the new member")),
+    )
+    .await
+    .expect("a write that needs the recovered member's vote did not commit in time")
+    .expect("submit with the recovered member as the second voter");
+}
+
+/// `change-membership` refuses a member set that openraft cannot apply with a 400, and changes
+/// nothing.
+///
+/// The texts matched here, in the follower test and in the no-leader test come from openraft
+/// 0.9's error messages, so an openraft upgrade that rewords them fails these assertions without
+/// a change in behaviour.
+#[tokio::test]
+async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19171, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19172, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19173, &dir.path().join("c"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let before = voters(leader);
+
+    let stranger = Uuid::now_v7();
+    let mut with_stranger = before.clone();
+    with_stranger.insert(stranger);
+    let (status, body) = post_admin(&leader.addr, "change-membership", &with_stranger).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains(&stranger.to_string()) && body.contains("add it as learner"),
+        "{body}"
+    );
+
+    let (status, body) = post_admin(
+        &leader.addr,
+        "change-membership",
+        &std::collections::BTreeSet::<Uuid>::new(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("can not be empty"), "{body}");
+
+    assert_eq!(configs_over_http(&leader.addr).await, vec![before]);
+}
+
+/// Only the leader can change the membership. A follower answers both routes with a 307 whose
+/// `Location` is the same route on the leader and whose text names the leader. It changes
+/// nothing itself.
+#[tokio::test]
+async fn membership_routes_at_a_follower_redirect_to_the_leader() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19191, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19192, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19193, &dir.path().join("c"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let follower = [&a, &b, &c]
+        .into_iter()
+        .find(|n| n.id != leader.id)
+        .expect("a follower");
+    let before = voters(leader);
+
+    let requests = [
+        ("change-membership", serde_json::json!(before)),
+        (
+            "add-learner",
+            serde_json::json!({ "id": Uuid::now_v7(), "base_url": "http://127.0.0.1:19194/raft" }),
+        ),
+    ];
+    for (op, body) in requests {
+        let resp = post_admin_response(&follower.addr, op, &body).await;
+        let status = resp.status();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .map(|l| l.to_str().expect("Location is text").to_owned());
+        let body = resp.text().await.expect("response text");
+        assert_eq!(
+            status,
+            reqwest::StatusCode::TEMPORARY_REDIRECT,
+            "{op}: {body}"
+        );
+        assert_eq!(
+            location,
+            Some(format!("http://{}/cluster/{GROUP}/{op}", leader.addr)),
+            "{op}"
+        );
+        assert!(
+            body.contains("forward") && body.contains(&leader.id.to_string()),
+            "{body}"
+        );
+    }
+
+    assert_eq!(voters(leader), before);
+    assert_eq!(learners(leader), std::collections::BTreeSet::new());
+}
+
+/// A node that knows no leader cannot say where to send a membership change, so it answers 503
+/// rather than a redirect. A node that has not joined a group is the simplest such node.
+///
+/// Only `add-learner` reaches that case here. openraft checks a `change-membership` member set
+/// before it checks for a leader, and such a node has no learners, so every non-empty set fails
+/// that check first and answers 400.
+#[tokio::test]
+async fn add_learner_without_a_known_leader_is_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lone = spawn_node(19195, &dir.path().join("lone"), "/raft").await;
+
+    let resp = post_admin_response(
+        &lone.addr,
+        "add-learner",
+        &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "http://127.0.0.1:19196/raft" }),
+    )
+    .await;
+    let status = resp.status();
+    let has_location = resp.headers().contains_key(reqwest::header::LOCATION);
+    let body = resp.text().await.expect("response text");
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(!has_location, "{body}");
+    assert!(body.contains("forward"), "{body}");
+}
+
+/// `add-learner` does not check that a learner can be reached, or that the node at its URL is
+/// the id it was given. It answers 200 at once in both cases and records the learner, and the
+/// learner can then be promoted to a voter.
+///
+/// The handler asks openraft to block until the learner is up to date, but openraft counts a
+/// learner as up to date once it is within `replication_lag_threshold` entries of the leader
+/// (5000 by default). A young group's whole log is shorter than that, so the call returns as soon
+/// as the leader starts replicating to the learner, whether or not anything arrives.
+///
+/// This test pins the current behaviour, which is tracked as a bug in
+/// `issue-01a220e2-b397-7f38-a94e-5d92d289aeb0-add-learner-accepts-unchecked-learner.md`.
+/// Invert its assertions when that issue is fixed.
+///
+/// A `base_url` that is not http(s), or that carries a query or fragment, is the one case that
+/// the handler itself refuses, with a 400. A `base_url` that does not parse never reaches the
+/// handler: axum's `Json` extractor refuses it with a 422.
+#[tokio::test]
+async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19174, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19175, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19176, &dir.path().join("c"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+
+    for (base_url, expected) in [
+        (
+            "ftp://127.0.0.1:19179/raft",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        (
+            "http://127.0.0.1:19179/raft?x=1",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        (
+            "http://127.0.0.1:19179/raft#x",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        ("not a url", reqwest::StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, body) = post_admin(
+            &leader.addr,
+            "add-learner",
+            &serde_json::json!({ "id": Uuid::now_v7(), "base_url": base_url }),
+        )
+        .await;
+        assert_eq!(status, expected, "{base_url}: {body}");
+    }
+    assert_eq!(learners(leader), std::collections::BTreeSet::new());
+
+    // Nothing listens at this URL. The timeout fails the test if the route starts waiting for
+    // the learner.
+    let at_once = Duration::from_secs(5);
+    let nobody = Uuid::now_v7();
+    let (status, body) = tokio::time::timeout(
+        at_once,
+        post_admin(
+            &leader.addr,
+            "add-learner",
+            &serde_json::json!({ "id": nobody, "base_url": "http://127.0.0.1:19177/raft" }),
+        ),
+    )
+    .await
+    .expect("add-learner now waits for an unreachable learner");
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    // A live node listens at this URL, but under a different id, so it refuses every RAFT
+    // request for `mismatched` with 421 (covered by
+    // `a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id`).
+    let other = spawn_node(19178, &dir.path().join("other"), "/raft").await;
+    let mismatched = Uuid::now_v7();
+    let (status, body) = tokio::time::timeout(
+        at_once,
+        post_admin(
+            &leader.addr,
+            "add-learner",
+            &serde_json::json!({ "id": mismatched, "base_url": other.base_url }),
+        ),
+    )
+    .await
+    .expect("add-learner now waits for a learner whose node has a different id");
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    assert_eq!(learners(leader), [nobody, mismatched].into_iter().collect());
+
+    // Promoting the unreachable learner also succeeds: the joint configuration and the new one
+    // each reach a majority without it. The group now has a voter that will never answer.
+    let mut with_nobody = voters(leader);
+    with_nobody.insert(nobody);
+    let (status, body) = post_admin(&leader.addr, "change-membership", &with_nobody).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    wait_for_voters(leader, &with_nobody).await;
+}
+
+/// A member set without the current leader is accepted. The leader commits the change, steps
+/// down, and is removed from the membership: the route passes `retain = false`, so it is not kept
+/// as a learner. It reports `ServerState::Learner`, which openraft uses for any node that is not a
+/// voter, and it has no leader. The remaining members elect a leader between themselves and keep
+/// committing.
+#[tokio::test]
+async fn change_membership_can_remove_the_leader_itself() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19181, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19182, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19183, &dir.path().join("c"), "/raft").await;
+    let old_leader = bootstrap_group(&[&a, &b, &c]).await;
+    let rest: Vec<&TestNode> = [&a, &b, &c]
+        .into_iter()
+        .filter(|n| n.id != old_leader.id)
+        .collect();
+    let without_leader: std::collections::BTreeSet<Uuid> = rest.iter().map(|n| n.id).collect();
+
+    let (status, body) = post_admin(&old_leader.addr, "change-membership", &without_leader).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+
+    let new_leader = agreed_leader(&rest).await;
+    for n in &rest {
+        wait_for_voters(n, &without_leader).await;
+    }
+    assert_eq!(learners(new_leader), std::collections::BTreeSet::new());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let metrics = old_leader.node.metrics();
+            if metrics.state == openraft::ServerState::Learner && metrics.current_leader.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the removed leader never stepped down");
+
+    new_leader
+        .node
+        .submit_bundle(one_event(b"after the leader left"))
+        .await
+        .expect("the remaining two members commit");
+}
+
+/// A bootstrap bundle for `group`, as the complete `multipart/x-es-bundle` document an operator
+/// keeps in a file: `group.created` with `created_id` as its `es-id`, and the group's name.
+fn bootstrap_document(group: Uuid, created_id: &str, name: &str) -> Vec<u8> {
+    let mut created = Headers::new();
+    created.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    created.push(bundle::ES_ID, created_id.to_string());
+    created.push(bundle::ES_TOPIC, group.to_string());
+    created.push(bundle::CONTENT_TYPE, "application/json");
+    let mut named = Headers::new();
+    named.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    named.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    named.push(bundle::ES_TOPIC, group.to_string());
+    named.push(bundle::CONTENT_TYPE, "application/json");
+    bundle::encode(&Bundle::new(
+        Headers::new(),
+        vec![
+            Part::new(created, b"{}".to_vec()),
+            Part::new(
+                named,
+                group_config::GroupConfiguredBody::new(group_config::NAME_KEY, name).encode(),
+            ),
+        ],
+    ))
+}
+
+/// Splits a complete MIME document into the `Content-Type` and body an HTTP request carries.
+fn as_request(document: &[u8]) -> (String, Vec<u8>) {
+    let end = document
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a header block");
+    let header = std::str::from_utf8(&document[..end]).expect("ascii headers");
+    let content_type = header
+        .split("\r\n")
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_string())
+        })
+        .expect("a content-type");
+    (content_type, document[end + 4..].to_vec())
+}
+
+async fn post_init_bundle(
+    addr: &str,
+    group: Uuid,
+    document: &[u8],
+) -> (reqwest::StatusCode, String) {
+    let (content_type, body) = as_request(document);
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/cluster/{group}/init"))
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body)
+        .send()
+        .await
+        .expect("http init");
+    let status = resp.status();
+    (status, resp.text().await.expect("body"))
+}
+
+/// `/cluster/{group}/init` with a bootstrap bundle creates the group and submits the bundle, and
+/// the bundle's `group.configured` lands in the group configuration. Calling it again on the
+/// created group does nothing, so the bundle is never announced twice.
+#[tokio::test]
+async fn init_with_a_bootstrap_bundle_submits_it_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19950, &dir.path().join("a"), "/raft").await;
+    let document = bootstrap_document(GROUP, &GROUP.to_string(), "orders");
+
+    let (status, body) = post_init_bundle(&node.addr, GROUP, &document).await;
+    assert_eq!(status, 200, "{body}");
+    let response: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(response["initialized"], true, "{response}");
+    let outcomes: Vec<_> = response["bundle"]["parts"]
+        .as_array()
+        .expect("bundle outcomes")
+        .iter()
+        .map(|p| p["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, ["applied", "applied"], "{response}");
+
+    let kinds = |events: Vec<StoredEvent>| -> Vec<String> {
+        events.into_iter().map(|e| e.event_kind).collect()
+    };
+    assert_eq!(
+        kinds(node.node.read_events().await.expect("read")),
+        [group_config::GROUP_CREATED, group_config::GROUP_CONFIGURED]
+    );
+    assert_eq!(
+        node.node.group_config().await.expect("config"),
+        std::collections::BTreeMap::from([(
+            group_config::NAME_KEY.to_string(),
+            "orders".to_string()
+        )])
+    );
+
+    let again = bootstrap_document(GROUP, &GROUP.to_string(), "renamed");
+    let (status, body) = post_init_bundle(&node.addr, GROUP, &again).await;
+    assert_eq!(status, 200, "{body}");
+    let response: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(response["initialized"], false, "{response}");
+    assert!(response["bundle"].is_null(), "{response}");
+    assert_eq!(node.node.read_events().await.expect("read").len(), 2);
+    assert_eq!(
+        node.node
+            .group_config()
+            .await
+            .expect("config")
+            .get(group_config::NAME_KEY)
+            .map(String::as_str),
+        Some("orders")
+    );
+}
+
+/// A bootstrap bundle whose `group.created` names another group is refused with a 400 before
+/// anything is initialized, so a copied file cannot create a group with no recorded name.
+#[tokio::test]
+async fn init_refuses_a_bundle_that_creates_another_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19951, &dir.path().join("a"), "/raft").await;
+    let elsewhere = Uuid::now_v7().to_string();
+
+    for created_id in [elsewhere.as_str(), &GROUP.to_string().to_uppercase()] {
+        let document = bootstrap_document(GROUP, created_id, "orders");
+        let (status, body) = post_init_bundle(&node.addr, GROUP, &document).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains(group_config::GROUP_CREATED), "{body}");
+    }
+
+    assert!(!node.node.is_initialized().await.expect("is_initialized"));
+    assert_uninitialized(&node);
+}
+
+/// `--bootstrap-group <group>=<bundle-path>`: bootstrap reads the file, creates the group and
+/// submits it. Run again, as on a restart with the flag still set, it does nothing, even with the
+/// file gone.
+#[tokio::test]
+async fn spawn_bootstrap_submits_the_bundle_file_only_when_it_creates_the_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19952, &dir.path().join("a"), "/raft").await;
+    let path = dir.path().join("bootstrap.bundle");
+    std::fs::write(
+        &path,
+        bootstrap_document(GROUP, &GROUP.to_string(), "orders"),
+    )
+    .expect("write bundle");
+
+    let run = || {
+        api::spawn_bootstrap(
+            node.groups.clone(),
+            node.node.clone(),
+            Vec::new(),
+            Some(path.clone()),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(10), run())
+        .await
+        .expect("bootstrap finished")
+        .expect("bootstrap task")
+        .expect("bootstrap succeeds");
+    assert_eq!(node.node.read_events().await.expect("read").len(), 2);
+    assert_eq!(
+        node.node
+            .group_config()
+            .await
+            .expect("config")
+            .get(group_config::NAME_KEY)
+            .map(String::as_str),
+        Some("orders")
+    );
+
+    std::fs::remove_file(&path).expect("remove bundle");
+    tokio::time::timeout(Duration::from_secs(10), run())
+        .await
+        .expect("bootstrap finished")
+        .expect("bootstrap task")
+        .expect("a restart needs no bundle file");
+    assert_eq!(node.node.read_events().await.expect("read").len(), 2);
+}
+
+/// A bundle file copied from another deployment stops bootstrap before it creates the group.
+#[tokio::test]
+async fn spawn_bootstrap_refuses_a_bundle_file_for_another_group() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19953, &dir.path().join("a"), "/raft").await;
+    let path = dir.path().join("bootstrap.bundle");
+    let other = Uuid::now_v7();
+    std::fs::write(
+        &path,
+        bootstrap_document(other, &other.to_string(), "orders"),
+    )
+    .expect("write bundle");
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(
+            node.groups.clone(),
+            node.node.clone(),
+            Vec::new(),
+            Some(path),
+        ),
+    )
+    .await
+    .expect("bootstrap finished")
+    .expect("bootstrap task")
+    .expect_err("bootstrap must refuse the bundle");
+
+    assert!(
+        format!("{err:#}").contains(group_config::GROUP_CREATED),
+        "{err:#}"
+    );
+    assert_uninitialized(&node);
+}
+
+/// A bundle file whose `group.configured` part Gate 2 would reject stops bootstrap before it
+/// creates the group, rather than creating a group whose bundle is then rejected as a whole.
+#[tokio::test]
+async fn spawn_bootstrap_refuses_a_bundle_file_that_gate_2_would_reject() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19959, &dir.path().join("a"), "/raft").await;
+    let mut created = Headers::new();
+    created.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    created.push(bundle::ES_ID, GROUP.to_string());
+    created.push(bundle::ES_TOPIC, GROUP.to_string());
+    let mut ttl = Headers::new();
+    ttl.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    ttl.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    ttl.push(bundle::ES_TOPIC, GROUP.to_string());
+    let path = dir.path().join("bootstrap.bundle");
+    std::fs::write(
+        &path,
+        bundle::encode(&Bundle::new(
+            Headers::new(),
+            vec![
+                Part::new(created, b"{}".to_vec()),
+                Part::new(
+                    ttl,
+                    group_config::GroupConfiguredBody::new(
+                        group_config::GOVERNING_TTL_KEY,
+                        "an hour",
+                    )
+                    .encode(),
+                ),
+            ],
+        )),
+    )
+    .expect("write bundle");
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(
+            node.groups.clone(),
+            node.node.clone(),
+            Vec::new(),
+            Some(path),
+        ),
+    )
+    .await
+    .expect("bootstrap finished")
+    .expect("bootstrap task")
+    .expect_err("bootstrap must refuse the bundle");
+
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("part 1")
+            && err.contains(group_config::GOVERNING_TTL_KEY)
+            && err.contains("restart this node"),
+        "{err}"
+    );
+    assert_uninitialized(&node);
+}
+
+/// A group refused before the router is built still gets its RAFT mount, so a peer is told why
+/// with a 503 rather than getting a 404.
+#[tokio::test]
+async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_routes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let addr = "127.0.0.1:19960";
+    let base_url = url::Url::parse(&format!(
+        "http://{addr}{}",
+        api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, GROUP)
+    ))
+    .expect("url");
+    let node = Arc::new(
+        EventSorcererNode::new(NodeConfig {
+            group_id: GROUP,
+            instance_id: Uuid::now_v7(),
+            base_url: EsNode::new(base_url).expect("valid RAFT URL"),
+            storage: storage(dir.path()),
+            raft_timeouts: RaftTimeouts::default(),
+        })
+        .await
+        .expect("open node"),
+    );
+    let groups = Groups::new([node.clone()]);
+    groups.refuse(GROUP, "refused for this test");
+    let app = api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None);
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    let (_server, _stop) = serve(listener, app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let vote = reqwest::Client::new()
+        .post(format!("http://{addr}/raft/{GROUP}/vote"))
+        .header(
+            event_sorcerer_sdk::routes::ES_TARGET_MEMBER,
+            node.id.to_string(),
+        )
+        .json(&openraft::raft::VoteRequest {
+            vote: openraft::Vote::new(1, Uuid::now_v7()),
+            last_log_id: None,
+        })
+        .send()
+        .await
+        .expect("http vote");
+
+    assert_eq!(vote.status(), 503);
+    assert!(vote
+        .text()
+        .await
+        .expect("body")
+        .contains("refused for this test"));
+}
+
+/// One instance, one server, two independent groups: each group's routes reach its own node, an
+/// event written to one is not in the other, and a group the instance does not run is a 404.
+#[tokio::test]
+async fn two_groups_on_one_server_are_routed_independently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+    let addr = "127.0.0.1:19954";
+    let mut nodes = Vec::new();
+    for group in [one, two] {
+        let base_url = url::Url::parse(&format!(
+            "http://{addr}{}",
+            api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, group)
+        ))
+        .expect("url");
+        nodes.push(Arc::new(
+            EventSorcererNode::new(NodeConfig {
+                group_id: group,
+                instance_id: Uuid::now_v7(),
+                base_url: EsNode::new(base_url).expect("valid RAFT URL"),
+                storage: api::platform_storage(dir.path(), group).expect("storage"),
+                raft_timeouts: RaftTimeouts::default(),
+            })
+            .await
+            .expect("open node"),
+        ));
+    }
+    let groups = Groups::new(nodes.clone());
+    let app = api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None);
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    let (_server, _stop) = serve(listener, app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let http = reqwest::Client::new();
+
+    for group in [one, two] {
+        let (status, body) = post_init_bundle(
+            addr,
+            group,
+            &bootstrap_document(group, &group.to_string(), &format!("group {group}")),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            dir.path().join(group.to_string()).join("group.db").exists(),
+            "each group has its own storage"
+        );
+    }
+
+    let id = Uuid::now_v7().to_string();
+    let write = http
+        .post(format!("http://{addr}/client/{one}/write"))
+        .header(bundle::ES_EVENT_KIND, "test.happened")
+        .header(bundle::ES_ID, &id)
+        .header(bundle::ES_TOPIC, "orders")
+        .body("x")
+        .send()
+        .await
+        .expect("http write");
+    assert_eq!(write.status(), 200);
+
+    let status_of = |path: String| {
+        let http = http.clone();
+        async move {
+            http.get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .expect("http")
+                .status()
+        }
+    };
+    assert_eq!(
+        status_of(format!("/topics/v1/{one}/orders/entry/{id}")).await,
+        200
+    );
+    assert_eq!(
+        status_of(format!("/topics/v1/{two}/orders/entry/{id}")).await,
+        404
+    );
+    for node in &nodes {
+        let names = node.group_config().await.expect("config");
+        assert_eq!(
+            names.get(group_config::NAME_KEY),
+            Some(&format!("group {}", node.group_id)),
+            "each group holds only its own configuration"
+        );
+    }
+    assert_eq!(nodes[0].read_events().await.expect("read").len(), 3);
+    assert_eq!(nodes[1].read_events().await.expect("read").len(), 2);
+
+    let metrics: serde_json::Value = http
+        .get(format!("http://{addr}/cluster/{two}/metrics"))
+        .send()
+        .await
+        .expect("http metrics")
+        .json()
+        .await
+        .expect("decode metrics");
+    assert_eq!(metrics["id"], nodes[1].id.to_string());
+
+    let unknown = Uuid::now_v7();
+    for path in [
+        format!("/cluster/{unknown}/metrics"),
+        format!("/client/{unknown}/read"),
+        format!("/topics/v1/{unknown}/orders"),
+        "/cluster/not-a-group/metrics".to_string(),
+    ] {
+        assert_eq!(status_of(path.clone()).await, 404, "{path}");
+    }
+    let vote = http
+        .post(format!("http://{addr}/raft/{unknown}/vote"))
+        .send()
+        .await
+        .expect("http vote");
+    assert_eq!(vote.status(), 404);
+}
+
+/// One server running a node for each of `groups`, all under `raft_prefix`.
+struct MultiGroupServer {
+    raft_base: url::Url,
+    nodes: Vec<Arc<EventSorcererNode>>,
+    groups: Groups,
+    _server: tokio::task::JoinHandle<()>,
+    _stop: Arc<tokio::sync::Notify>,
+}
+
+async fn spawn_multi_group_server(
+    port: u16,
+    storage_root: &Path,
+    raft_prefix: &str,
+    groups: &[Uuid],
+) -> MultiGroupServer {
+    let addr = format!("127.0.0.1:{port}");
+    let mut nodes = Vec::new();
+    for &group in groups {
+        let base_url = url::Url::parse(&format!(
+            "http://{addr}{}",
+            api::routes::raft_mount(raft_prefix, group)
+        ))
+        .expect("url");
+        nodes.push(Arc::new(
+            EventSorcererNode::new(NodeConfig {
+                group_id: group,
+                instance_id: Uuid::now_v7(),
+                base_url: EsNode::new(base_url).expect("valid RAFT URL"),
+                storage: api::platform_storage(storage_root, group).expect("storage"),
+                raft_timeouts: RaftTimeouts::default(),
+            })
+            .await
+            .expect("open node"),
+        ));
+    }
+    let table = Groups::new(nodes.clone());
+    let app = api::routes::router(table.clone(), raft_prefix, None, None);
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let (server, stop) = serve(listener, app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    MultiGroupServer {
+        raft_base: url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("url"),
+        nodes,
+        groups: table,
+        _server: server,
+        _stop: stop,
+    }
+}
+
+/// Two servers that both run two groups: each group replicates over its own RAFT mount, between
+/// that group's own nodes. One server creates both groups from `--group`-style peer entries, and
+/// the bootstrap bundle it submits for the first group reaches the other member too.
+#[tokio::test]
+async fn two_groups_replicate_independently_between_two_servers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+    let a = spawn_multi_group_server(19957, &dir.path().join("a"), "/raft", &[one, two]).await;
+    let b =
+        spawn_multi_group_server(19958, &dir.path().join("b"), "/internal/raft", &[one, two]).await;
+    let path = dir.path().join("bootstrap.bundle");
+    std::fs::write(&path, bootstrap_document(one, &one.to_string(), "orders"))
+        .expect("write bundle");
+
+    for (index, group) in [one, two].into_iter().enumerate() {
+        let spec = GroupSpec::from_str(&format!("{group}:{}", b.raft_base)).expect("group spec");
+        let bundle = (group == one).then(|| path.clone());
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            api::spawn_bootstrap(a.groups.clone(), a.nodes[index].clone(), spec.peers, bundle),
+        )
+        .await
+        .expect("bootstrap finished")
+        .expect("bootstrap task")
+        .expect("bootstrap succeeds");
+    }
+
+    for index in 0..2 {
+        let pair = [&a.nodes[index], &b.nodes[index]];
+        let leader = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let leaders: Vec<_> = pair.iter().map(|n| n.metrics().current_leader).collect();
+                if leaders[0].is_some() && leaders[0] == leaders[1] {
+                    break leaders[0].expect("a leader");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both members agree on a leader");
+        let voters: std::collections::BTreeSet<Uuid> = pair[0]
+            .metrics()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        assert_eq!(voters, pair.iter().map(|n| n.id).collect());
+
+        let leader = pair
+            .iter()
+            .find(|n| n.id == leader)
+            .expect("the leader is a member");
+        let response = leader
+            .submit_bundle(one_event(leader.group_id.as_bytes()))
+            .await
+            .expect("write");
+        assert_eq!(response.parts[0].outcome, Outcome::Applied);
+    }
+
+    // The first group holds its bootstrap bundle's two events and the write; the second holds
+    // only its write. Each event carries its own group's id as its body.
+    for (index, (group, expected)) in [(one, 3), (two, 1)].into_iter().enumerate() {
+        let follower = &b.nodes[index];
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = follower.read_events().await.expect("read");
+                if events.len() >= expected {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the write replicates");
+        assert_eq!(events.len(), expected, "group {group}");
+        assert_eq!(
+            events.last().expect("an event").body,
+            group.as_bytes(),
+            "group {group} holds only its own write"
+        );
+    }
+    assert_eq!(
+        b.nodes[0]
+            .group_config()
+            .await
+            .expect("config")
+            .get(group_config::NAME_KEY)
+            .map(String::as_str),
+        Some("orders"),
+        "the bootstrap bundle's configuration replicates"
+    );
+}
+
+/// A node with no state for a group that a peer already runs has lost its storage. Bootstrap must
+/// refuse that group rather than create a second one with the same id, and stop serving it, while
+/// the node's other group keeps running.
+#[tokio::test]
+async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let other = Uuid::now_v7();
+
+    // The peer already runs `GROUP`.
+    let peer = spawn_single_member(19955, &dir.path().join("peer"), None).await;
+
+    // The wiped node runs `GROUP` and `other` on one server.
+    let addr = "127.0.0.1:19956";
+    let mut nodes = Vec::new();
+    for group in [GROUP, other] {
+        let base_url = url::Url::parse(&format!(
+            "http://{addr}{}",
+            api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, group)
+        ))
+        .expect("url");
+        nodes.push(Arc::new(
+            EventSorcererNode::new(NodeConfig {
+                group_id: group,
+                instance_id: Uuid::now_v7(),
+                base_url: EsNode::new(base_url).expect("valid RAFT URL"),
+                storage: api::platform_storage(&dir.path().join("wiped"), group).expect("storage"),
+                raft_timeouts: RaftTimeouts::default(),
+            })
+            .await
+            .expect("open node"),
+        ));
+    }
+    let groups = Groups::new(nodes.clone());
+    let app = api::routes::router(groups.clone(), api::routes::DEFAULT_RAFT_PREFIX, None, None);
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    let (_server, _stop) = serve(listener, app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(
+            groups.clone(),
+            nodes[0].clone(),
+            peers(&[peer.raft_base.as_str()]),
+            None,
+        ),
+    )
+    .await
+    .expect("bootstrap finished")
+    .expect("bootstrap task")
+    .expect_err("bootstrap must refuse the group");
+    let refused = refused.to_string();
+    for remedy in [
+        "already report it".to_string(),
+        format!("without --bootstrap-group {GROUP}"),
+        format!("new id {}", nodes[0].id),
+        nodes[0].self_as_member().1.base_url().to_string(),
+    ] {
+        assert!(refused.contains(&remedy), "{remedy:?} in {refused}");
+    }
+    assert!(!nodes[0].is_initialized().await.expect("is_initialized"));
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        api::spawn_bootstrap(groups.clone(), nodes[1].clone(), Vec::new(), None),
+    )
+    .await
+    .expect("bootstrap finished")
+    .expect("bootstrap task")
+    .expect("the other group is unaffected");
+
+    let http = reqwest::Client::new();
+    let get = |path: String| {
+        let http = http.clone();
+        async move {
+            http.get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .expect("http")
+        }
+    };
+    let metrics = get(format!("/cluster/{GROUP}/metrics")).await;
+    assert_eq!(metrics.status(), 503);
+    assert!(
+        metrics.text().await.expect("body").contains("refused"),
+        "the refusal says why"
+    );
+    assert_eq!(get(format!("/client/{GROUP}/read")).await.status(), 503);
+    let vote = http
+        .post(format!("http://{addr}/raft/{GROUP}/vote"))
+        .header(
+            event_sorcerer_sdk::routes::ES_TARGET_MEMBER,
+            nodes[0].id.to_string(),
+        )
+        .json(&openraft::raft::VoteRequest {
+            vote: openraft::Vote::new(1, peer.id),
+            last_log_id: None,
+        })
+        .send()
+        .await
+        .expect("http vote");
+    assert_eq!(
+        vote.status(),
+        503,
+        "the refused group's RAFT routes are closed too"
+    );
+    assert_eq!(get(format!("/cluster/{other}/metrics")).await.status(), 200);
+    assert_eq!(get(format!("/client/{other}/read")).await.status(), 200);
+}
+
+/// Posts one event to `/client/{GROUP}/write`, with its `es-*` headers on the request.
 async fn post_event(
     addr: &str,
     kind: &str,
@@ -1773,7 +3061,7 @@ async fn post_event(
     extra: &[(&str, &str)],
 ) -> reqwest::Response {
     let mut request = reqwest::Client::new()
-        .post(format!("http://{addr}/client/write"))
+        .post(format!("http://{addr}/client/{GROUP}/write"))
         .header(bundle::ES_EVENT_KIND, kind)
         .header(bundle::ES_ID, Uuid::now_v7().to_string())
         .header(bundle::ES_TOPIC, topic);
@@ -1826,7 +3114,7 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
         id1 = Uuid::now_v7(),
     );
     let refused = reqwest::Client::new()
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
         .body(body)
         .send()
@@ -1841,7 +3129,7 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
 
     // A body that does not decode is still a 400 with the list installed, not a 500.
     let malformed = reqwest::Client::new()
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
         .body("no boundary here")
         .send()
@@ -1876,7 +3164,7 @@ async fn a_part_with_no_kind_passes_the_allow_list_and_is_refused_by_gate_1() {
     .await;
 
     let refused = reqwest::Client::new()
-        .post(format!("http://{}/client/write", node.addr))
+        .post(format!("http://{}/client/{GROUP}/write", node.addr))
         .header(bundle::ES_ID, Uuid::now_v7().to_string())
         .header(bundle::ES_TOPIC, "orders")
         .body("x")
@@ -1938,7 +3226,7 @@ async fn stored_kinds(node: &TestNode) -> Vec<String> {
 }
 
 /// The TTL and purge loops propose their chunks through `submit_bundle`, not through
-/// `/client/write`, and `apply()` writes the purge's progress and completion events itself. So
+/// `/client/{group}/write`, and `apply()` writes the purge's progress and completion events itself. So
 /// a list that refuses the internal kinds from clients leaves both loops working.
 #[tokio::test]
 async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
@@ -1957,7 +3245,7 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     let refused = post_event(
         &node.addr,
         event_sorcerer_sdk::ttl::EVENTS_TTL_CHUNK,
-        event_sorcerer_sdk::ttl::TTL_TOPIC,
+        &GROUP.to_string(),
         b"{}".to_vec(),
         &[],
     )

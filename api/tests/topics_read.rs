@@ -1,21 +1,22 @@
-//! The plain-HTTP event reads, `GET`/`HEAD /events/v1/{group}/{topic}/{id}` and
-//! `GET`/`HEAD /events/v1/{group}/{topic}`, driven over real HTTP against a single-member group
-//! whose events were published through `/client/write`.
+//! The plain-HTTP topic reads, `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` and
+//! `GET`/`HEAD /topics/v1/{group}/{topic}`, driven over real HTTP against a single-member group
+//! whose events were published through `/client/{group}/write`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::types::Node;
-use event_sorcerer_sdk::{EventSorcererNode, NodeConfig};
+use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
 use uuid::Uuid;
 
-const GROUP: &str = "g";
+const GROUP: &str = "019f6760-0000-7000-8000-0000000000e1";
 
 struct Server {
     addr: String,
@@ -24,30 +25,30 @@ struct Server {
 }
 
 /// A bootstrapped single-member group serving `app_for(node)`, on a port the OS picks.
-async fn serve_with(
-    storage_root: &Path,
-    app_for: impl FnOnce(Arc<EventSorcererNode>) -> axum::Router,
-) -> Server {
+async fn serve_with(storage_root: &Path, app_for: impl FnOnce(Groups) -> axum::Router) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("local addr").to_string();
+    let group = GROUP.parse().expect("group id");
     let base_url = url::Url::parse(&format!(
         "http://{addr}{}",
-        api::routes::DEFAULT_RAFT_PREFIX
+        api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, group)
     ))
     .expect("url");
-    let storage = api::platform_storage(storage_root).expect("storage");
+    let storage = api::platform_storage(storage_root, group).expect("storage");
     let node = Arc::new(
         EventSorcererNode::new(NodeConfig {
+            group_id: group,
             instance_id: Uuid::now_v7(),
             base_url: Node::new(base_url).expect("valid RAFT URL"),
             storage,
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await
         .expect("open node"),
     );
-    let app = app_for(node.clone());
+    let app = app_for(Groups::new([node.clone()]));
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -69,8 +70,8 @@ async fn serve_with(
 }
 
 async fn serve(storage_root: &Path) -> Server {
-    serve_with(storage_root, |node| {
-        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None, None)
+    serve_with(storage_root, |groups| {
+        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None)
     })
     .await
 }
@@ -84,7 +85,7 @@ impl Server {
     async fn publish(&self, topic: &str, id: &str, body: &str, extra: &[(&str, &str)]) -> u64 {
         let mut request = self
             .http
-            .post(self.url("/client/write"))
+            .post(self.url(&format!("/client/{GROUP}/write")))
             .header(bundle::ES_EVENT_KIND, "test.happened")
             .header(bundle::ES_ID, id)
             .header(bundle::ES_TOPIC, topic)
@@ -204,7 +205,9 @@ async fn a_point_lookup_returns_the_event_envelope() {
         )
         .await;
 
-    let response = server.get(&format!("/events/v1/{GROUP}/orders/{id}")).await;
+    let response = server
+        .get(&format!("/topics/v1/{GROUP}/orders/entry/{id}"))
+        .await;
 
     assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers();
@@ -242,7 +245,7 @@ async fn only_envelope_headers_are_returned() {
         .expect("multipart/mixed");
     let response: serde_json::Value = server
         .http
-        .post(server.url("/client/write"))
+        .post(server.url(&format!("/client/{GROUP}/write")))
         .header(
             "content-type",
             format!("{}{boundary}", bundle::ENVELOPE_MEDIA_TYPE),
@@ -256,7 +259,9 @@ async fn only_envelope_headers_are_returned() {
         .expect("write response");
     assert_eq!(response["parts"][0]["outcome"], "applied", "{response}");
 
-    let lookup = server.get(&format!("/events/v1/{GROUP}/orders/{id}")).await;
+    let lookup = server
+        .get(&format!("/topics/v1/{GROUP}/orders/entry/{id}"))
+        .await;
     assert_eq!(lookup.status(), StatusCode::OK);
     for name in ["set-cookie", "x-note"] {
         assert!(lookup.headers().get(name).is_none(), "{name}");
@@ -265,7 +270,7 @@ async fn only_envelope_headers_are_returned() {
     assert_eq!(lookup.headers()["content-type"], "text/plain");
     assert_eq!(lookup.bytes().await.expect("body").to_vec(), body);
 
-    let parts = parts_in(server.get(&format!("/events/v1/{GROUP}/orders")).await).await;
+    let parts = parts_in(server.get(&format!("/topics/v1/{GROUP}/orders")).await).await;
     let names: Vec<_> = parts[0]
         .0
         .iter()
@@ -291,21 +296,67 @@ async fn a_point_lookup_misses_with_404() {
     let id = Uuid::now_v7().to_string();
     server.publish("orders", &id, "x", &[]).await;
 
-    let never_published = server
-        .get(&format!("/events/v1/{GROUP}/orders/{}", Uuid::now_v7()))
-        .await;
+    let unknown = format!("/topics/v1/{GROUP}/orders/entry/{}", Uuid::now_v7());
+
+    let never_published = server.get(&unknown).await;
     assert_eq!(never_published.status(), StatusCode::NOT_FOUND);
 
     // The id exists, but not in the topic the caller addressed.
     let wrong_topic = server
-        .get(&format!("/events/v1/{GROUP}/invoices/{id}"))
+        .get(&format!("/topics/v1/{GROUP}/invoices/entry/{id}"))
         .await;
     assert_eq!(wrong_topic.status(), StatusCode::NOT_FOUND);
 
-    let head = server
-        .head(&format!("/events/v1/{GROUP}/orders/{}", Uuid::now_v7()))
-        .await;
+    let head = server.head(&unknown).await;
     assert_eq!(head.status(), StatusCode::NOT_FOUND);
+}
+
+/// Topic reads are served only under `/topics/v1`; `/events/v1/{group}/{topic}[/{id}]` is a 404.
+#[tokio::test]
+async fn the_old_events_read_paths_are_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "x", &[]).await;
+
+    for path in [
+        format!("/events/v1/{GROUP}/orders"),
+        format!("/events/v1/{GROUP}/orders/{id}"),
+    ] {
+        assert_eq!(
+            server.get(&path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+/// A group this instance does not run is a 404 on both read routes, whether or not the segment is
+/// a uuid, and the 404 names the group rather than an event.
+#[tokio::test]
+async fn a_group_this_instance_does_not_run_is_a_404() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "x", &[]).await;
+
+    for group in [Uuid::now_v7().to_string(), "g".to_string()] {
+        for path in [
+            format!("/topics/v1/{group}/orders/entry/{id}"),
+            format!("/topics/v1/{group}/orders"),
+        ] {
+            let response = server.get(&path).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("does not run group"),
+                "{path}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -324,7 +375,7 @@ async fn a_point_lookup_head_has_the_get_headers_and_no_body() {
             ],
         )
         .await;
-    let path = format!("/events/v1/{GROUP}/orders/{id}");
+    let path = format!("/topics/v1/{GROUP}/orders/entry/{id}");
 
     let get = server.get(&path).await;
     let head = server.head(&path).await;
@@ -360,7 +411,7 @@ async fn a_range_page_honours_since_until_and_length() {
         published[range].iter().map(|(_, id)| id.clone()).collect()
     };
     let index = |n: usize| published[n].0;
-    let page = |query: &str| format!("/events/v1/{GROUP}/orders{query}");
+    let page = |query: &str| format!("/topics/v1/{GROUP}/orders{query}");
 
     // No bounds: the whole topic, in order, with full envelopes.
     let parts = parts_in(server.get(&page("")).await).await;
@@ -400,7 +451,7 @@ async fn a_range_head_has_the_get_content_type_and_no_body() {
         .publish("orders", &Uuid::now_v7().to_string(), "x", &[])
         .await;
 
-    let head = server.head(&format!("/events/v1/{GROUP}/orders")).await;
+    let head = server.head(&format!("/topics/v1/{GROUP}/orders")).await;
 
     assert_eq!(head.status(), StatusCode::OK);
     let content_type = head.headers()["content-type"].to_str().unwrap();
@@ -422,9 +473,9 @@ async fn an_empty_range_is_an_empty_bundle() {
     // A topic nothing was published to, a range past the end of one that has events, and a
     // zero-length range.
     for path in [
-        format!("/events/v1/{GROUP}/nothing-here"),
-        format!("/events/v1/{GROUP}/orders?since={index}"),
-        format!("/events/v1/{GROUP}/orders?length=0"),
+        format!("/topics/v1/{GROUP}/nothing-here"),
+        format!("/topics/v1/{GROUP}/orders?since={index}"),
+        format!("/topics/v1/{GROUP}/orders?length=0"),
     ] {
         assert_eq!(server.ids_at(&path).await, Vec::<String>::new(), "{path}");
     }
@@ -436,38 +487,50 @@ async fn a_malformed_bound_is_a_400() {
     let server = serve(dir.path()).await;
     for query in ["since=-1", "length=many", "until=last-tuesday", "lenght=10"] {
         let response = server
-            .get(&format!("/events/v1/{GROUP}/orders?{query}"))
+            .get(&format!("/topics/v1/{GROUP}/orders?{query}"))
             .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
     }
 }
 
 /// The WebSocket subscribe route does not exist yet. This stands a stub in for it, to show that
-/// the two can be registered together and that a topic named `subscribe` leaves subscribe's
-/// address alone.
+/// the two can be registered together and that topics named `subscribe` and `entry` are read
+/// like any other topic: a topic's sub-resources have fixed names after the topic segment, so no
+/// topic name or event id can take their address.
 #[tokio::test]
 async fn the_read_routes_coexist_with_the_subscribe_route() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let server = serve_with(dir.path(), |node| {
-        api::routes::router(node, api::routes::DEFAULT_RAFT_PREFIX, None, None).route(
-            "/events/v1/:group/subscribe/:topic",
+    let server = serve_with(dir.path(), |groups| {
+        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None).route(
+            "/topics/v1/:group/:topic/subscribe",
             axum::routing::get(|| async { "subscribe stub" }),
         )
     })
     .await;
-    let id = Uuid::now_v7().to_string();
-    server.publish("subscribe", &id, "x", &[]).await;
+    let mut published = Vec::new();
+    for (topic, body) in [("subscribe", "x"), ("entry", "y")] {
+        let id = Uuid::now_v7().to_string();
+        server.publish(topic, &id, body, &[]).await;
+        published.push((topic, id, body));
+    }
 
-    let subscribe = server
-        .get(&format!("/events/v1/{GROUP}/subscribe/orders"))
-        .await;
-    assert_eq!(subscribe.text().await.unwrap(), "subscribe stub");
+    for topic in ["orders", "subscribe", "entry"] {
+        let subscribe = server
+            .get(&format!("/topics/v1/{GROUP}/{topic}/subscribe"))
+            .await;
+        assert_eq!(subscribe.text().await.unwrap(), "subscribe stub", "{topic}");
+    }
 
-    // The range route still serves the topic named `subscribe`.
-    assert_eq!(
-        server
-            .ids_at(&format!("/events/v1/{GROUP}/subscribe"))
-            .await,
-        vec![id]
-    );
+    for (topic, id, body) in published {
+        assert_eq!(
+            server.ids_at(&format!("/topics/v1/{GROUP}/{topic}")).await,
+            vec![id.clone()],
+            "{topic}"
+        );
+        let lookup = server
+            .get(&format!("/topics/v1/{GROUP}/{topic}/entry/{id}"))
+            .await;
+        assert_eq!(lookup.status(), StatusCode::OK, "{topic}");
+        assert_eq!(lookup.text().await.unwrap(), body, "{topic}");
+    }
 }
