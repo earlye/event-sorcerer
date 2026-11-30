@@ -74,22 +74,23 @@ pub fn bootstrap_bundle(message: &[u8], group: GroupId) -> anyhow::Result<Bundle
         bundle::decode(message).map_err(|e| anyhow::anyhow!("malformed bootstrap bundle: {e}"))?;
     let expected = group.to_string();
     for (index, part) in bundle.parts.iter().enumerate() {
-        let kind = part.headers.get(bundle::ES_EVENT_KIND);
-        if kind == Some(GROUP_CONFIGURED) {
-            group_config::check_configured(group, part)
-                .map_err(|e| anyhow::anyhow!("bootstrap bundle part {index}: {e}"))?;
-            continue;
+        match part.headers.get(bundle::ES_EVENT_KIND) {
+            Some(GROUP_CONFIGURED) => {
+                group_config::check_configured(group, part)
+                    .map_err(|e| anyhow::anyhow!("bootstrap bundle part {index}: {e}"))?;
+            }
+            Some(GROUP_CREATED) => {
+                let id = part.headers.get(bundle::ES_ID);
+                anyhow::ensure!(
+                    id == Some(expected.as_str()),
+                    "bootstrap bundle part {index} is {GROUP_CREATED} with {} {id:?}, but the \
+                     group being created is {expected}; was the bundle copied from another \
+                     deployment?",
+                    bundle::ES_ID
+                );
+            }
+            _ => {}
         }
-        if kind != Some(GROUP_CREATED) {
-            continue;
-        }
-        let id = part.headers.get(bundle::ES_ID);
-        anyhow::ensure!(
-            id == Some(expected.as_str()),
-            "bootstrap bundle part {index} is {GROUP_CREATED} with {} {id:?}, but the group \
-             being created is {expected}; was the bundle copied from another deployment?",
-            bundle::ES_ID
-        );
     }
     Ok(bundle)
 }
@@ -192,6 +193,7 @@ pub fn spawn_bootstrap(
         }
 
         let (self_id, self_node) = node.self_as_member();
+        let self_url = self_node.base_url().clone();
         let mut members = BTreeMap::from([(self_id, self_node)]);
         let mut initialized = Vec::new();
         let client = reqwest::Client::new();
@@ -267,7 +269,6 @@ pub fn spawn_bootstrap(
                  its RAFT URL for this group, {self_url}, then make it a voter with \
                  /cluster/{group}/change-membership",
                 initialized.join(", "),
-                self_url = node.self_as_member().1.base_url(),
             );
             tracing::error!(%group, %reason, "refusing to serve group");
             groups.refuse(group, reason.clone());
@@ -286,7 +287,9 @@ pub fn spawn_bootstrap(
             .as_deref()
             .map(|document| bootstrap_bundle(document, group))
             .transpose()
-            .with_context(|| format!("group {group} was not created"))?;
+            .with_context(|| {
+                format!("group {group} was not created; fix the bundle and restart this node")
+            })?;
 
         let members_len = members.len();
         let created = node

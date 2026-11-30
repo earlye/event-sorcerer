@@ -2908,6 +2908,7 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
         "already report it".to_string(),
         format!("without --bootstrap-group {GROUP}"),
         format!("new id {}", nodes[0].id),
+        nodes[0].self_as_member().1.base_url().to_string(),
     ] {
         assert!(refused.contains(&remedy), "{remedy:?} in {refused}");
     }

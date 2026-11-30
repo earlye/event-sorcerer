@@ -91,13 +91,12 @@ async fn main() -> anyhow::Result<()> {
             match task.await {
                 Ok(Ok(())) => {}
                 // Unless bootstrap refused the group, its routes stay up, and a group that was
-                // never created answers on them as if it had no leader yet. Restarting re-runs
-                // the peer check; `/cluster/{group}/init` would not, so it is not suggested.
+                // never created answers on them as if it had no leader yet. The error itself
+                // says what to do, which depends on whether the group was created.
                 Ok(Err(e)) => tracing::error!(
                     %group,
                     error = format!("{e:#}"),
-                    "group bootstrap failed; its routes stay up unless it was refused. Fix the \
-                     cause and restart this node to try again"
+                    "group bootstrap failed; its routes stay up unless it was refused"
                 ),
                 Err(e) => tracing::error!(%group, error = %e, "group bootstrap task panicked"),
             }
