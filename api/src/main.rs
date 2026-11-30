@@ -91,8 +91,9 @@ async fn main() -> anyhow::Result<()> {
             match task.await {
                 Ok(Ok(())) => {}
                 // Unless bootstrap refused the group, its routes stay up, and a group that was
-                // never created answers on them as if it had no leader yet. The error itself
-                // says what to do, which depends on whether the group was created.
+                // never created answers on them as if it had no leader yet. What to do depends on
+                // whether the group was created, so the errors that know say so themselves; the
+                // rest are storage or RAFT faults with no general remedy.
                 Ok(Err(e)) => tracing::error!(
                     %group,
                     error = format!("{e:#}"),

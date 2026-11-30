@@ -275,12 +275,16 @@ pub fn spawn_bootstrap(
             anyhow::bail!(reason);
         }
 
+        // The bundle borrows the bytes it decodes from, so the read and the check cannot share
+        // one context; each gives the same remedy.
         let document = match &bundle {
-            Some(path) => Some(
-                tokio::fs::read(path)
-                    .await
-                    .with_context(|| format!("reading bootstrap bundle {}", path.display()))?,
-            ),
+            Some(path) => Some(tokio::fs::read(path).await.with_context(|| {
+                format!(
+                    "group {group} was not created: reading bootstrap bundle {} failed; fix the \
+                     path and restart this node",
+                    path.display()
+                )
+            })?),
             None => None,
         };
         let bootstrap = document

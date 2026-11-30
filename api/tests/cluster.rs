@@ -2542,7 +2542,9 @@ async fn spawn_bootstrap_refuses_a_bundle_file_that_gate_2_would_reject() {
 
     let err = format!("{err:#}");
     assert!(
-        err.contains("part 1") && err.contains(group_config::GOVERNING_TTL_KEY),
+        err.contains("part 1")
+            && err.contains(group_config::GOVERNING_TTL_KEY)
+            && err.contains("restart this node"),
         "{err}"
     );
     assert_uninitialized(&node);
