@@ -27,9 +27,7 @@
 //! Both read this member's own store. A follower that is behind its leader can answer 404 for an
 //! event the leader already has.
 //!
-//! `{group}` is accepted and not checked. This binary runs exactly one group and has no group id
-//! to compare against yet; see
-//! `issues/issue-019f6760-756b-7ce2-a01d-ffb318da3c2a-multi-group-instantiation-routing.md`.
+//! `{group}` picks the group's own node, and an id this instance does not run is a 404.
 //!
 //! A topic named `subscribe` needs no special handling here. axum's router prefers a literal
 //! segment over a parameter at the same position, so once `/events/v1/{group}/subscribe/{topic}`
@@ -37,12 +35,9 @@
 //! The point lookup for an event in a topic named `subscribe` is the one address that the
 //! subscribe route will shadow.
 
-use std::sync::Arc;
-
 use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::Query;
-use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::HeaderName;
 use axum::http::HeaderValue;
@@ -56,19 +51,21 @@ use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::EventRange;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::StoredEvent;
-use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
+
+use super::GroupNode;
+use super::Groups;
 
 type Rejection = (StatusCode, String);
 
-pub fn router() -> Router<Arc<EventSorcererNode>> {
+pub fn router() -> Router<Groups> {
     Router::new()
         .route("/events/v1/:group/:topic", get(read_range))
         .route("/events/v1/:group/:topic/:id", get(read_one))
 }
 
 async fn read_one(
-    State(node): State<Arc<EventSorcererNode>>,
+    GroupNode(node): GroupNode,
     Path((_group, topic, id)): Path<(String, String, String)>,
 ) -> Result<Response, Rejection> {
     let event = node
@@ -124,7 +121,7 @@ struct RangeQuery {
 }
 
 async fn read_range(
-    State(node): State<Arc<EventSorcererNode>>,
+    GroupNode(node): GroupNode,
     Path((_group, topic)): Path<(String, String)>,
     Query(query): Query<RangeQuery>,
 ) -> Result<Response, Rejection> {
