@@ -79,3 +79,20 @@ now so nothing breaks silently, not resolved.
 - `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
 - `issues/issue-019f67cd-...-per-group-storage-layout.md` —
   Durability tiers axis reconciliation.
+
+## Grill Log
+
+### 2026-11-29
+
+- Q (#1): Do External-tier projection writes still skip consensus? — A:
+  No, not by default. Every projection write goes through consensus by
+  default. Skipping consensus is a per-projection-type opt-out
+  (`consensus: required | bypass`). It is a new, fourth Durability axis,
+  not the extreme end of an existing one, because `fsync`, quorum-ack
+  and forward-before-consensus all assume consensus happens. Bypassed
+  writes are the one stated exception to "all projection state is
+  apply-visible"; the `es-source-index` conditional upsert orders them,
+  and row-granular MVCC means they don't contend. The design declares
+  the opt-out, but nothing builds it now, because no projection write
+  path exists yet. Whether to also allow a per-write opt-out is tracked
+  separately.
