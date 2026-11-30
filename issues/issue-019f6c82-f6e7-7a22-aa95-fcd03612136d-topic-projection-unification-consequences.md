@@ -105,3 +105,29 @@ now so nothing breaks silently, not resolved.
   history, so any projection subscription (#3) comes from the live
   apply tail, and a subscriber that falls behind gets current state,
   not every intermediate upsert.
+- Q (#3): Can a client subscribe to a projection type directly? — A:
+  Yes, as a third client pattern next to Pull and Push+local-projection.
+  It adds a pattern and replaces neither. It uses the same
+  `GET /events/v1/{group}/subscribe/{topic}` route, because a projection
+  type is a topic. The subscriber gets a snapshot of current rows, then
+  `projection-entry.upserted` / `.deleted` from the live apply tail; a
+  subscriber that falls behind gets a new snapshot, not a replay.
+  Push+local-projection stays the choice when a client needs source
+  events or projector logic (offline, optimistic updates, projections
+  the server doesn't keep). Nothing is built now.
+- Q (#3a): How does subscribe filtering (`?query=`) work over overwrite
+  semantics? — A: The filter applies to both the snapshot and the live
+  stream, compared before and after each write. If the old row matched
+  and the new one doesn't, the server sends
+  `projection-entry.left-view`. That is a delivery-only kind: the
+  server creates it per subscriber, it is never written to the log, and
+  `apply()` never sees it. It is not a synthetic `.deleted`, because the
+  entity still exists. If the new row matches, the server sends
+  `upserted`; there is no `.entered-view`. If neither matches, it sends
+  nothing. `.hidden` was rejected because it reads as redaction or an
+  authz denial.
+- Q (#3b): Is "a clinic sees only its own patients" filtering? — A: No,
+  it is row-level authz. Filtering runs after security (df4b) and is
+  never a boundary. Row-level projection read authz goes with RBAC as
+  optional middleware, tracked in
+  `issue-01a22ae3-...-row-level-projection-read-authz.md`.
