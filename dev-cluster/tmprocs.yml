@@ -25,7 +25,8 @@
 # A request (including a retry) that arrives while an earlier membership change is still being
 # committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
 # `/cluster/metrics` shows two configs. Send the retry to the current leader (a non-leader's 500
-# names it), and the retry completes the change.
+# names it), and the retry completes the change. Send a retry to the current leader as well
+# after the leader removed its own id: that node is no longer the leader.
 #
 # tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
 # is why this lives in its own subdirectory rather than the repo root alongside dev-single/.

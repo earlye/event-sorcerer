@@ -86,7 +86,8 @@ async fn add_learner(
 /// A request (including a retry) that arrives while an earlier membership change is still being
 /// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
 /// `/cluster/metrics` shows two configs. Send the retry to the current leader (a non-leader's 500
-/// names it), and the retry completes the change.
+/// names it), and the retry completes the change. The same goes for a retry after the leader
+/// removed its own id: that node is no longer the leader.
 async fn remove_voters(
     State(node): State<Arc<EventSorcererNode>>,
     Json(ids): Json<BTreeSet<Uuid>>,
