@@ -1,5 +1,6 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_events`, `es_link_edges` and `es_evict_purges` tables of the group db (`turso_db`).
+//! `es_events`, `es_link_edges`, `es_evict_purges` and `es_group_config` tables of the group db
+//! (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
@@ -17,6 +18,8 @@ use openraft::SnapshotMeta;
 use openraft::StorageError;
 use openraft::StorageIOError;
 use openraft::StoredMembership;
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -33,6 +36,7 @@ use crate::storage::turso_db::Tx;
 use crate::storage::unbox;
 use crate::storage::HelperResult;
 use crate::types::AppResponse;
+use crate::types::GroupId;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::PartOutcome;
@@ -44,6 +48,7 @@ pub const TABLES: &[&str] = &[
     event_store::EVENTS_TABLE,
     event_store::LINK_EDGES_TABLE,
     event_store::PURGES_TABLE,
+    event_store::GROUP_CONFIG_TABLE,
 ];
 
 const SM_META_SQL: &str = "\
@@ -76,10 +81,13 @@ struct StoredSnapshot {
 /// rebuilds it from the events. The ongoing purges are carried, because nothing else records
 /// them: a member that installed a checkpoint taken mid-purge and lost the row would hold a
 /// different `es_evict_purges` from the others, and would never finish that purge as leader.
+/// The group configuration is carried for the same reason: it is projected from
+/// `group.configured` events, which may since have been evicted.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 struct Checkpoint {
     events: Vec<StoredEvent>,
     purges: Vec<OngoingPurge>,
+    config: BTreeMap<String, String>,
 }
 
 /// Same ownership shape as `LogStore` (a `Handle`, `Clone`, traits implemented directly on the
@@ -89,11 +97,14 @@ struct Checkpoint {
 #[derive(Clone)]
 pub struct StateMachineStore {
     db: Handle,
+    /// The group this store belongs to. Gate 2 accepts a `group.configured` event only on this
+    /// group's topic.
+    group: GroupId,
 }
 
 impl StateMachineStore {
-    pub fn new(db: Handle) -> Self {
-        Self { db }
+    pub fn new(db: Handle, group: GroupId) -> Self {
+        Self { db, group }
     }
 
     /// Every stored event, in position order — what the client harness polls to confirm
@@ -138,6 +149,18 @@ impl StateMachineStore {
     pub async fn first_purge(&self) -> anyhow::Result<Option<OngoingPurge>> {
         let conn = self.db.read().await?;
         event_store::first_purge(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// The whole group configuration, as applied so far on this member.
+    pub async fn read_config(&self) -> anyhow::Result<BTreeMap<String, String>> {
+        let conn = self.db.read().await?;
+        event_store::read_config(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// One group configuration key's value, as applied so far on this member.
+    pub async fn config_value(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.db.read().await?;
+        event_store::config_value(&conn, key).map_err(anyhow::Error::from)
     }
 }
 
@@ -216,6 +239,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
         let checkpoint = Checkpoint {
             events: event_store::read_all(&tx).map_err(to_io)?,
             purges: event_store::read_purges(&tx).map_err(to_io)?,
+            config: event_store::read_config(&tx).map_err(to_io)?,
         };
         let data = serde_json::to_vec(&checkpoint).map_err(to_io)?;
 
@@ -268,7 +292,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
         let mut tx = self.db.begin().await.map_err(to_io)?;
-        let responses = apply_entries(&mut tx, entries).map_err(unbox)?;
+        let responses = apply_entries(&mut tx, self.group, entries).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
         Ok(responses)
     }
@@ -294,6 +318,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let tx = self.db.begin().await.map_err(to_io)?;
         event_store::replace_all(&tx, checkpoint.events).map_err(to_io)?;
         event_store::replace_purges(&tx, &checkpoint.purges).map_err(to_io)?;
+        event_store::replace_config(&tx, &checkpoint.config).map_err(to_io)?;
         if let Some(log_id) = &meta.last_log_id {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
@@ -330,7 +355,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 /// written before `last_applied_log` is recorded for the same entry, purely for read-order
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
-fn apply_entries<I>(tx: &mut Tx, entries: I) -> HelperResult<Vec<AppResponse>>
+fn apply_entries<I>(tx: &mut Tx, group: GroupId, entries: I) -> HelperResult<Vec<AppResponse>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
@@ -352,7 +377,8 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                outcomes = demux::apply_bundle(tx, log_id.index, &req.message).map_err(to_io)?;
+                outcomes =
+                    demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?;
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
@@ -399,7 +425,8 @@ mod tests {
     }
 
     fn open(storage: &Storage) -> StateMachineStore {
-        let (_log, state_machine, _) = storage::open(storage, NodeId::nil()).expect("open");
+        let (_log, state_machine, _) =
+            storage::open(storage, GroupId::nil(), NodeId::nil()).expect("open");
         state_machine
     }
 
@@ -455,6 +482,7 @@ mod tests {
             serde_json::from_slice(&bytes).expect("a checkpoint deserializes as the event store");
         assert_eq!(carried.events, expected);
         assert_eq!(carried.purges, vec![]);
+        assert_eq!(carried.config, BTreeMap::new());
 
         let mut target = open(&scratch_storage());
         target
@@ -629,6 +657,44 @@ mod tests {
         );
     }
 
+    /// The group configuration must survive a checkpoint install even when the
+    /// `group.configured` event that set it has not: the projection is replicated state of its
+    /// own, not something rebuilt from the events the checkpoint carries.
+    #[tokio::test]
+    async fn the_group_configuration_survives_a_checkpoint_install() {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, crate::group_config::GROUP_CONFIGURED);
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([1; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        let configured = Part::new(
+            headers,
+            crate::group_config::GroupConfiguredBody::new("name", "orders").encode(),
+        );
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, leader_stamped(vec![configured]))])
+            .await
+            .expect("apply");
+
+        let snapshot = source.build_snapshot().await.expect("build snapshot");
+        let bytes = snapshot.snapshot.into_inner();
+        let mut carried: Checkpoint = serde_json::from_slice(&bytes).expect("checkpoint");
+        carried.events.clear();
+        let bytes = serde_json::to_vec(&carried).expect("encode checkpoint");
+
+        let mut target = open(&scratch_storage());
+        target
+            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
+            .await
+            .expect("install snapshot");
+
+        assert_eq!(
+            target.read_config().await.expect("read config"),
+            BTreeMap::from([("name".to_string(), "orders".to_string())])
+        );
+        assert_eq!(target.read_events().await.expect("read events"), vec![]);
+    }
+
     /// Reopening an existing store finds its schema, its rows and the last applied log id.
     #[tokio::test]
     async fn reopening_a_store_keeps_its_events() {
@@ -671,6 +737,7 @@ mod tests {
 
         let mut reopened = open(&storage);
         let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
             crate::ttl::EVENTS_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::events(10),
         );

@@ -366,7 +366,8 @@ mod tests {
     }
 
     fn open(storage: &Storage) -> LogStore {
-        let (log, _state_machine, _) = storage::open(storage, NodeId::nil()).expect("open");
+        let (log, _state_machine, _) =
+            storage::open(storage, crate::types::GroupId::nil(), NodeId::nil()).expect("open");
         log
     }
 
@@ -481,9 +482,13 @@ mod tests {
         crate::storage::turso_db::open(&storage, &tables, &old_init, &[], |_, _| Ok(()))
             .expect("old layout");
 
-        let err = storage::open(&storage, crate::types::NodeId::now_v7())
-            .err()
-            .expect("the old layout must be refused");
+        let err = storage::open(
+            &storage,
+            crate::types::GroupId::nil(),
+            crate::types::NodeId::now_v7(),
+        )
+        .err()
+        .expect("the old layout must be refused");
 
         assert!(err.to_string().contains("older layout"), "{err:#}");
     }
