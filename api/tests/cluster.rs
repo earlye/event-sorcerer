@@ -33,6 +33,7 @@ use event_sorcerer_sdk::types::Node as EsNode;
 use event_sorcerer_sdk::types::Outcome;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
+use event_sorcerer_sdk::RaftTimeouts;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use uuid::Uuid;
@@ -134,6 +135,7 @@ async fn spawn_node_as(
             instance_id: id,
             base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await?,
     );
@@ -1461,7 +1463,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         &GROUP.to_string(),
     ])
     .expect("the defaults parse")
-    .max_bundle_bytes;
+    .max_bundle_bytes();
 
     let dir = tempfile::tempdir().expect("tempdir");
     let id = Uuid::now_v7();
@@ -1477,6 +1479,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
             instance_id: id,
             base_url: EsNode::new(base_url).expect("valid RAFT URL"),
             storage: storage(&dir.path().join("a")),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await
         .expect("open node")
@@ -2617,6 +2620,7 @@ async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_rout
             instance_id: Uuid::now_v7(),
             base_url: EsNode::new(base_url).expect("valid RAFT URL"),
             storage: storage(dir.path()),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await
         .expect("open node"),
@@ -2670,6 +2674,7 @@ async fn two_groups_on_one_server_are_routed_independently() {
                 instance_id: Uuid::now_v7(),
                 base_url: EsNode::new(base_url).expect("valid RAFT URL"),
                 storage: api::platform_storage(dir.path(), group).expect("storage"),
+                raft_timeouts: RaftTimeouts::default(),
             })
             .await
             .expect("open node"),
@@ -2793,6 +2798,7 @@ async fn spawn_multi_group_server(
                 instance_id: Uuid::now_v7(),
                 base_url: EsNode::new(base_url).expect("valid RAFT URL"),
                 storage: api::platform_storage(storage_root, group).expect("storage"),
+                raft_timeouts: RaftTimeouts::default(),
             })
             .await
             .expect("open node"),
@@ -2931,6 +2937,7 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
                 instance_id: Uuid::now_v7(),
                 base_url: EsNode::new(base_url).expect("valid RAFT URL"),
                 storage: api::platform_storage(&dir.path().join("wiped"), group).expect("storage"),
+                raft_timeouts: RaftTimeouts::default(),
             })
             .await
             .expect("open node"),

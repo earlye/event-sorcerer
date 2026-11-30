@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
 use openraft::Config;
@@ -57,6 +58,48 @@ pub struct NodeConfig {
     /// The RAFT base URL this member advertises to its peers.
     pub base_url: Node,
     pub storage: Storage,
+    pub raft_timeouts: RaftTimeouts,
+}
+
+/// The openraft timeouts that this member runs with, in milliseconds.
+///
+/// They are per member, and nothing makes the members of a group agree on them. Startup checks
+/// only this member's own values, so a leader whose heartbeat is much longer than a follower's
+/// election timeouts makes that follower call elections. Give every member the same values.
+///
+/// openraft also uses `heartbeat_interval_millis` as the time limit for each `append_entries`
+/// call, so it sets the largest entry that can replicate. The leader's heartbeat is the one that
+/// matters for that.
+///
+/// [`EventSorcererNode::new`] refuses a zero `heartbeat_interval_millis`, which would leave no
+/// time for any `append_entries` call. openraft's `Config::validate` also makes it refuse values
+/// where `election_timeout_min_millis` is not above `heartbeat_interval_millis`, or is not below
+/// `election_timeout_max_millis`.
+///
+/// Nothing here sets an upper bound. openraft does arithmetic on these values without checking
+/// for overflow, so values far beyond any sensible timeout can make it panic; `api`'s CLI
+/// refuses anything above one hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaftTimeouts {
+    pub heartbeat_interval_millis: u64,
+    pub election_timeout_min_millis: u64,
+    pub election_timeout_max_millis: u64,
+}
+
+impl RaftTimeouts {
+    /// Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded machine.
+    /// `api`'s default bundle limit was measured at a 100 ms heartbeat.
+    pub const DEFAULT: Self = Self {
+        heartbeat_interval_millis: 100,
+        election_timeout_min_millis: 300,
+        election_timeout_max_millis: 600,
+    };
+}
+
+impl Default for RaftTimeouts {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 pub struct EventSorcererNode {
@@ -93,19 +136,26 @@ impl EventSorcererNode {
             instance_id: id,
             base_url,
             storage,
+            raft_timeouts,
         } = config;
 
-        // Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded dev
-        // machine. `heartbeat_interval` is also the time limit openraft puts on each
-        // `append_entries` call, so it sets the largest entry that can replicate; see
-        // `--max-bundle-bytes` in `api`'s CLI.
+        // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
+        // `validate` refuses timeouts that are out of order, and its error stops startup.
+        anyhow::ensure!(
+            raft_timeouts.heartbeat_interval_millis > 0,
+            "the RAFT heartbeat interval must be above zero"
+        );
         let config = Config {
-            heartbeat_interval: 100,
-            election_timeout_min: 300,
-            election_timeout_max: 600,
+            heartbeat_interval: raft_timeouts.heartbeat_interval_millis,
+            election_timeout_min: raft_timeouts.election_timeout_min_millis,
+            election_timeout_max: raft_timeouts.election_timeout_max_millis,
             ..Default::default()
         };
-        let config = Arc::new(config.validate()?);
+        let config = Arc::new(
+            config
+                .validate()
+                .context("the RAFT timeouts are out of order")?,
+        );
 
         // Refuses a db that records a different id, or no id at all, so this member reads back
         // its vote, log and membership under the id it was given.
@@ -361,4 +411,79 @@ pub(crate) fn now_millis() -> i64 {
         // expired, and as `ttl-manager`'s probe cutoff nothing would ever be found to evict —
         // so a host this broken stops evicting rather than over-evicting.
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::scratch_storage;
+
+    /// Opens a fresh, uninitialized node with `raft_timeouts`.
+    async fn open(raft_timeouts: RaftTimeouts) -> anyhow::Result<EventSorcererNode> {
+        EventSorcererNode::new(NodeConfig {
+            group_id: GroupId::now_v7(),
+            instance_id: NodeId::now_v7(),
+            base_url: Node::new(url::Url::parse("http://127.0.0.1:1").expect("valid URL"))
+                .expect("valid RAFT URL"),
+            storage: scratch_storage(),
+            raft_timeouts,
+        })
+        .await
+    }
+
+    /// The error from opening a node with `raft_timeouts`, which must fail.
+    async fn open_error(raft_timeouts: RaftTimeouts) -> String {
+        match open(raft_timeouts).await {
+            Ok(_) => panic!("{raft_timeouts:?} should be refused"),
+            Err(err) => format!("{err:#}"),
+        }
+    }
+
+    /// Each field must reach the matching openraft setting; the default values alone would not
+    /// show a mix-up, because every other test uses them.
+    #[tokio::test]
+    async fn the_timeouts_reach_openraft() {
+        let node = open(RaftTimeouts {
+            heartbeat_interval_millis: 150,
+            election_timeout_min_millis: 700,
+            election_timeout_max_millis: 900,
+        })
+        .await
+        .expect("open node");
+
+        let config = node.raft.config();
+        assert_eq!(config.heartbeat_interval, 150);
+        assert_eq!(config.election_timeout_min, 700);
+        assert_eq!(config.election_timeout_max, 900);
+    }
+
+    /// The flags and `RaftTimeouts` promise that these values stop startup. openraft's
+    /// `validate` makes the ordering check, so this test fails if that call goes away.
+    #[tokio::test]
+    async fn timeouts_that_are_out_of_order_stop_startup() {
+        for raft_timeouts in [
+            RaftTimeouts {
+                heartbeat_interval_millis: 300,
+                ..RaftTimeouts::DEFAULT
+            },
+            RaftTimeouts {
+                election_timeout_min_millis: 600,
+                ..RaftTimeouts::DEFAULT
+            },
+        ] {
+            let err = open_error(raft_timeouts).await;
+            assert!(err.contains("out of order"), "{raft_timeouts:?}: {err}");
+        }
+    }
+
+    /// openraft accepts a zero heartbeat, and a node with one would start but never replicate.
+    #[tokio::test]
+    async fn a_zero_heartbeat_stops_startup() {
+        let err = open_error(RaftTimeouts {
+            heartbeat_interval_millis: 0,
+            ..RaftTimeouts::DEFAULT
+        })
+        .await;
+        assert!(err.contains("above zero"), "{err}");
+    }
 }
