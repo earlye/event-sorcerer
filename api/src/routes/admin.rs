@@ -100,11 +100,16 @@ async fn change_membership(
 ///   the client's mistake: 400.
 /// - Only the leader can change the membership. A node that knows the leader's address answers
 ///   307, so the client repeats the same POST there. This assumes that the leader serves the
-///   admin routes at the root of the origin of its RAFT `base_url`, as `api` does. A node that
-///   knows no leader address answers 503, because the request can succeed once there is one.
-///   Both bodies carry openraft's text, which names the leader when there is one.
+///   admin routes at the same scheme, host and port as its RAFT `base_url`, with no path
+///   prefix, as `api` does. A node that knows no leader address answers 503, because the
+///   request can succeed once there is one. Both bodies carry openraft's text, which names the
+///   leader when there is one.
 /// - Anything else, including a membership change that is still in progress, stays a 500.
+///
+/// openraft checks the member set against this node's own view of the membership before it
+/// checks for a leader, so a follower can still answer 400 or 500 instead of redirecting.
 fn membership_refusal(route: &str, e: anyhow::Error) -> Response {
+    let operation = route.trim_start_matches('/');
     let text = e.to_string();
     if let Some(RaftError::APIError(err)) =
         e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()
@@ -114,34 +119,109 @@ fn membership_refusal(route: &str, e: anyhow::Error) -> Response {
                 ChangeMembershipError::EmptyMembership(_)
                 | ChangeMembershipError::LearnerNotFound(_),
             ) => {
-                tracing::info!(route, error = %text, "membership change refused");
+                tracing::info!(operation, error = %text, "membership change refused");
                 return (StatusCode::BAD_REQUEST, text).into_response();
             }
             ClientWriteError::ForwardToLeader(forward) => {
-                tracing::info!(route, error = %text, "membership change sent to a non-leader");
-                let leader_url = forward
+                let location = forward
                     .leader_node
                     .as_ref()
-                    .and_then(|leader| leader.base_url().join(route).ok());
-                return match leader_url {
-                    Some(url) => (
-                        StatusCode::TEMPORARY_REDIRECT,
-                        [(LOCATION, url.to_string())],
-                        text,
-                    )
-                        .into_response(),
-                    None => (StatusCode::SERVICE_UNAVAILABLE, text).into_response(),
+                    .and_then(|leader| leader_url(operation, leader, route));
+                return match location {
+                    Some(url) => {
+                        tracing::info!(
+                            operation,
+                            location = %url,
+                            error = %text,
+                            "membership change redirected to the leader"
+                        );
+                        (
+                            StatusCode::TEMPORARY_REDIRECT,
+                            [(LOCATION, url.to_string())],
+                            text,
+                        )
+                            .into_response()
+                    }
+                    None => {
+                        tracing::warn!(
+                            operation,
+                            error = %text,
+                            "membership change refused: no leader address is known"
+                        );
+                        (StatusCode::SERVICE_UNAVAILABLE, text).into_response()
+                    }
                 };
             }
+            // Falls through to the 500 below.
             ClientWriteError::ChangeMembershipError(ChangeMembershipError::InProgress(_)) => {}
         }
     }
-    tracing::warn!(route, error = %text, "request failed");
+    tracing::warn!(operation, error = %text, "request failed");
     (StatusCode::INTERNAL_SERVER_ERROR, text).into_response()
+}
+
+/// `route` on `leader`. `route` is an absolute path and `Node::new` admits only http(s) base
+/// URLs, so the join should not fail. If it does, this logs the error and returns `None`, and
+/// the caller answers 503.
+fn leader_url(operation: &str, leader: &Node, route: &str) -> Option<url::Url> {
+    leader
+        .base_url()
+        .join(route)
+        .map_err(|join_err| {
+            tracing::error!(
+                operation,
+                base_url = %leader.base_url(),
+                error = %join_err,
+                "cannot build the leader's admin URL"
+            );
+        })
+        .ok()
 }
 
 async fn metrics(
     State(node): State<Arc<EventSorcererNode>>,
 ) -> Json<openraft::RaftMetrics<Uuid, Node>> {
     Json(node.metrics())
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::error::ForwardToLeader;
+    use openraft::error::InProgress;
+
+    use super::*;
+
+    fn refusal(err: ClientWriteError<NodeId, Node>) -> Response {
+        membership_refusal(
+            CHANGE_MEMBERSHIP,
+            RaftError::<NodeId, ClientWriteError<NodeId, Node>>::APIError(err).into(),
+        )
+    }
+
+    #[test]
+    fn a_change_still_in_progress_is_a_server_error() {
+        let resp = refusal(ClientWriteError::ChangeMembershipError(
+            ChangeMembershipError::InProgress(InProgress {
+                committed: None,
+                membership_log_id: None,
+            }),
+        ));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn an_error_that_is_not_a_raft_error_is_a_server_error() {
+        let resp = membership_refusal(CHANGE_MEMBERSHIP, anyhow::anyhow!("storage broke"));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_leader_id_without_an_address_is_unavailable() {
+        let resp = refusal(ClientWriteError::ForwardToLeader(ForwardToLeader {
+            leader_id: Some(Uuid::now_v7()),
+            leader_node: None,
+        }));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().get(LOCATION).is_none());
+    }
 }

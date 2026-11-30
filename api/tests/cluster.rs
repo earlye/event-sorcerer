@@ -2026,8 +2026,9 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
 /// `change-membership` refuses a member set that openraft cannot apply with a 400, and changes
 /// nothing.
 ///
-/// The texts matched here and in the follower test come from openraft 0.9's error messages, so
-/// an openraft upgrade that rewords them fails these assertions without a change in behaviour.
+/// The texts matched here, in the follower test and in the no-leader test come from openraft
+/// 0.9's error messages, so an openraft upgrade that rewords them fails these assertions without
+/// a change in behaviour.
 #[tokio::test]
 async fn change_membership_refuses_an_id_that_is_not_a_learner_and_an_empty_set() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2085,20 +2086,22 @@ async fn membership_routes_at_a_follower_redirect_to_the_leader() {
     ];
     for (path, body) in requests {
         let resp = post_admin_response(&follower.addr, path, &body).await;
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::TEMPORARY_REDIRECT,
-            "{path}"
-        );
+        let status = resp.status();
         let location = resp
             .headers()
             .get(reqwest::header::LOCATION)
-            .unwrap_or_else(|| panic!("{path}: no Location header"))
-            .to_str()
-            .expect("Location is text")
-            .to_owned();
-        assert_eq!(location, format!("http://{}{path}", leader.addr));
+            .map(|l| l.to_str().expect("Location is text").to_owned());
         let body = resp.text().await.expect("response text");
+        assert_eq!(
+            status,
+            reqwest::StatusCode::TEMPORARY_REDIRECT,
+            "{path}: {body}"
+        );
+        assert_eq!(
+            location,
+            Some(format!("http://{}{path}", leader.addr)),
+            "{path}"
+        );
         assert!(
             body.contains("forward") && body.contains(&leader.id.to_string()),
             "{body}"
@@ -2113,8 +2116,8 @@ async fn membership_routes_at_a_follower_redirect_to_the_leader() {
 /// rather than a redirect. A node that has not joined a group is the simplest such node.
 ///
 /// Only `add-learner` reaches that case here. openraft checks a `change-membership` member set
-/// before it checks for a leader, and a pristine node has no learners, so every non-empty set
-/// fails that check first and answers 400.
+/// before it checks for a leader, and such a node has no learners, so every non-empty set fails
+/// that check first and answers 400.
 #[tokio::test]
 async fn add_learner_without_a_known_leader_is_unavailable() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2126,9 +2129,11 @@ async fn add_learner_without_a_known_leader_is_unavailable() {
         &serde_json::json!({ "id": Uuid::now_v7(), "base_url": "http://127.0.0.1:19196/raft" }),
     )
     .await;
-    assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(resp.headers().get(reqwest::header::LOCATION).is_none());
+    let status = resp.status();
+    let has_location = resp.headers().contains_key(reqwest::header::LOCATION);
     let body = resp.text().await.expect("response text");
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(!has_location, "{body}");
     assert!(body.contains("forward"), "{body}");
 }
 
