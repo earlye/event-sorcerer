@@ -1861,7 +1861,7 @@ async fn configs_over_http(addr: &str) -> Vec<std::collections::BTreeSet<Uuid>> 
         .await
         .expect("decode metrics");
     serde_json::from_value(metrics["membership_config"]["membership"]["configs"].clone())
-        .expect("membership configs in /cluster/metrics")
+        .expect("membership configs in /cluster/{group}/metrics")
 }
 
 /// The one voter set that `addr` reports through `/cluster/{group}/metrics`, which must be uniform.
