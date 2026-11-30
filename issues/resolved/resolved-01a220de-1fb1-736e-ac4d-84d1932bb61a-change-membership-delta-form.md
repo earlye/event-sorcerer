@@ -67,6 +67,10 @@ Decided in the grill (see the log below):
   stays openraft's `EmptyMembership` error. Removing the leader is
   allowed. openraft errors keep today's 500 mapping; the
   admin-client-errors-as-500 issue owns status codes for those.
+  (That issue landed on main before this branch merged. The new routes
+  now use its mapping: `LearnerNotFound` and `EmptyMembership` are 400s,
+  a follower redirects with a 307, a node that knows no leader answers
+  with a 503, and a change still in progress stays a 500.)
 - Move every test that posts to `change-membership` onto the delta
   routes. The recovery test must no longer read `/cluster/metrics` to
   build a set. Add tests for the idempotent retry of each route, the
