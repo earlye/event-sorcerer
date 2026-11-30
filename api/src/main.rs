@@ -38,10 +38,11 @@ async fn main() -> anyhow::Result<()> {
             instance_id,
             base_url: args.self_node()?,
             storage,
+            raft_timeouts: args.raft_timeouts(),
         })
         .await?
         .with_limits(SubmissionLimits {
-            max_encoded_bytes: Some(args.max_bundle_bytes),
+            max_encoded_bytes: Some(args.max_bundle_bytes()),
             max_parts: args.max_bundle_parts,
         })
         .with_governing_ttl(args.governing_ttl_millis),
@@ -80,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
     let app = routes::router(
         node,
         routes::DEFAULT_RAFT_PREFIX,
-        Some(args.max_bundle_bytes),
+        Some(args.max_bundle_bytes()),
     );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);

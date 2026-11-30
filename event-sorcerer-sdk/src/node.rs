@@ -49,6 +49,38 @@ pub struct NodeConfig {
     /// The RAFT base URL this member advertises to its peers.
     pub base_url: Node,
     pub storage: Storage,
+    pub raft_timeouts: RaftTimeouts,
+}
+
+/// The openraft timeouts that this member runs with, in milliseconds.
+///
+/// They are per member: nothing makes the members of a group agree on them, so every member
+/// should be given the same values. openraft also uses `heartbeat_interval_millis` as the time
+/// limit for each `append_entries` call, so it sets the largest entry that can replicate.
+///
+/// [`EventSorcererNode::new`] refuses values where `election_timeout_min_millis` is not above
+/// `heartbeat_interval_millis`, or is not below `election_timeout_max_millis`. openraft makes
+/// that check, not this crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaftTimeouts {
+    pub heartbeat_interval_millis: u64,
+    pub election_timeout_min_millis: u64,
+    pub election_timeout_max_millis: u64,
+}
+
+impl RaftTimeouts {
+    /// Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded dev machine.
+    pub const DEFAULT: Self = Self {
+        heartbeat_interval_millis: 100,
+        election_timeout_min_millis: 300,
+        election_timeout_max_millis: 600,
+    };
+}
+
+impl Default for RaftTimeouts {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 pub struct EventSorcererNode {
@@ -82,16 +114,17 @@ impl EventSorcererNode {
             instance_id: id,
             base_url,
             storage,
+            raft_timeouts,
         } = config;
 
-        // Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded dev
-        // machine. `heartbeat_interval` is also the time limit openraft puts on each
-        // `append_entries` call, so it sets the largest entry that can replicate; see
-        // `--max-bundle-bytes` in `api`'s CLI.
+        // The host chooses the timeouts; see [`RaftTimeouts`]. `heartbeat_interval` is also the
+        // time limit that openraft puts on each `append_entries` call, so it sets the largest
+        // entry that can replicate; see `--max-bundle-bytes` in `api`'s CLI. `validate` refuses
+        // timeouts that are out of order, and its error stops startup.
         let config = Config {
-            heartbeat_interval: 100,
-            election_timeout_min: 300,
-            election_timeout_max: 600,
+            heartbeat_interval: raft_timeouts.heartbeat_interval_millis,
+            election_timeout_min: raft_timeouts.election_timeout_min_millis,
+            election_timeout_max: raft_timeouts.election_timeout_max_millis,
             ..Default::default()
         };
         let config = Arc::new(config.validate()?);

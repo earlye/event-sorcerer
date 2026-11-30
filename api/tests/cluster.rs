@@ -29,6 +29,7 @@ use event_sorcerer_sdk::types::Node as EsNode;
 use event_sorcerer_sdk::types::Outcome;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
+use event_sorcerer_sdk::RaftTimeouts;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use uuid::Uuid;
@@ -117,6 +118,7 @@ async fn spawn_node_as(
             instance_id: id,
             base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await?,
     );
@@ -1066,6 +1068,7 @@ async fn spawn_single_member(
             instance_id: id,
             base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await
         .expect("open node")
@@ -1413,7 +1416,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         "127.0.0.1:0",
     ])
     .expect("the defaults parse")
-    .max_bundle_bytes;
+    .max_bundle_bytes();
 
     let dir = tempfile::tempdir().expect("tempdir");
     let id = Uuid::now_v7();
@@ -1428,6 +1431,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
             instance_id: id,
             base_url: EsNode::new(base_url).expect("valid RAFT URL"),
             storage: storage(&dir.path().join("a")),
+            raft_timeouts: RaftTimeouts::default(),
         })
         .await
         .expect("open node")
