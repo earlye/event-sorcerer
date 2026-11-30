@@ -64,3 +64,15 @@ rather than inventing a second one.
   `PROJECTION_ENTRY_TTL_CHUNK`, `TTL_TOPIC`, `TtlManager` — the
   existing reserved kinds and the code that proposes them.
 - `vision.md#authn-authz-design` — the full authorization design.
+
+## Grill Log
+
+### 2026-11-29
+
+- Q: No `SecurityContext` or roles exist yet, so what happens to
+  `events.evict_immediately`? — A: Leave it open in this issue and
+  note the gap in `minimal-admin-scoped-authz`. Authorization should
+  be a separate layer that wraps the SDK, attaches a `SecurityContext`
+  and does the gatekeeping, so that a consumer can leave it out and
+  run wide open (game state, for example). This issue only refuses the
+  five cluster-internal kinds.

@@ -49,6 +49,23 @@ continues.
 Design work is done (see Grill Log) — remaining work is
 implementation, not further grilling.
 
+- **Gate `events.evict_immediately` (topic `es.evict`) behind an
+  elevated role.** Handed over from
+  `issue-01a21b94-...-reserved-kind-authorization.md` (2026-11-29).
+  Today any client can publish it through `POST /client/write`, and
+  that issue deliberately leaves it open: no roles exist yet, so it
+  only refuses the five cluster-internal kinds. When this issue lands,
+  give `es.evict` an accepted-role list for write. Which role is still
+  to be decided here.
+- **Layering (user direction, 2026-11-29):** authorization should be a
+  separate layer that wraps the SDK. That layer attaches a
+  `SecurityContext` to each request and does the gatekeeping; the SDK
+  itself does not check roles. A consumer that wants the cluster wide
+  open (game state, for example) leaves the authn/authz layer out.
+  This may differ from `vision.md#authn-authz-design`, where the SDK
+  defines `SecurityContext` and an injected token resolver. Reconcile
+  the two before implementing.
+
 ## Grill Log
 
 ### 2026-07-17
