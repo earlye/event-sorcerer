@@ -77,8 +77,9 @@ is where control-plane events publish — `group.created`,
 what closes the chicken-and-egg problem of creating a group's very
 first topic. A projection type has no control-plane events of its own:
 it is a topic, registered by `topic.created` with `asProjection: true`.
-Being derivable from the group id is the whole reason it gets this status: a topic named by
-a fixed string would itself need a `topic.created` to be discoverable.
+Being derivable from the group id is the whole reason it gets this
+status: a topic named by a fixed string would itself need a
+`topic.created` to be discoverable.
 _Avoid_: "group-config topic" — group configuration is carried by
 `group.configured` events *in* the group-topic and read back from the
 group-configuration projection; it is not a separate topic, and adding

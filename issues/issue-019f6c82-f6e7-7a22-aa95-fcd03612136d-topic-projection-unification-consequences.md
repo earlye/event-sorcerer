@@ -23,19 +23,20 @@ registered with `topic.created { asProjection: true }`.
 
 1. Projection writes go through consensus by default. Skipping
    consensus is a per-projection-type opt-out
-   (`consensus: required | bypass`), a new fourth Durability axis. It is
-   declared, not built. Bypassed writes are the one exception to "all
+   (`consensus: required | bypass`), a new fourth Durability axis.
+   Nothing implements it yet. Bypassed writes are the one exception to "all
    projection state is apply-visible". A per-write opt-out is tracked in
    `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
 2. An applied `projection-entry.upserted` writes only to
    `{type}_projections`, never to `es_events`. There is no durable
    upsert history.
-3. A client can subscribe to a projection type (a snapshot, then live
-   `upserted` / `deleted`). This is a third client pattern next to Pull
-   and Push+local-projection. `?query=` filters are compared before and
-   after each write; a row that stops matching produces
+3. A client can subscribe to a projection type (the current rows, then
+   live `upserted` / `deleted`). This is a third client pattern next to
+   Pull and Push+local-projection. `?query=` filters are compared before
+   and after each upsert; a row that stops matching produces
    `projection-entry.left-view`, a delivery-only kind that is never
-   logged. Row-level read authz is separate from filtering and is
+   logged. A delete whose old row matched sends `deleted`; a delete
+   whose old row did not match sends nothing. Row-level read authz is separate from filtering and is
    tracked in `issue-01a22ae3-...-row-level-projection-read-authz.md`.
 4. The read routes merge under `/topics/v1`:
    `GET /topics/v1/:group/:topic[/entry/:id]` and
@@ -126,6 +127,9 @@ registered with `topic.created { asProjection: true }`.
 
 ### 2026-11-29
 
+Q (#3) uses the route shape from before Q (#4); see Decisions for the
+final routes.
+
 - Q (#1): Do External-tier projection writes still skip consensus? — A:
   No, not by default. Every projection write goes through consensus by
   default. Skipping consensus is a per-projection-type opt-out
@@ -151,15 +155,16 @@ registered with `topic.created { asProjection: true }`.
   Yes, as a third client pattern next to Pull and Push+local-projection.
   It adds a pattern and replaces neither. It uses the same
   `GET /events/v1/{group}/subscribe/{topic}` route, because a projection
-  type is a topic. The subscriber gets a snapshot of current rows, then
+  type is a topic. The subscriber gets the current rows, then
   `projection-entry.upserted` / `.deleted` from the live apply tail; a
-  subscriber that falls behind gets a new snapshot, not a replay.
+  subscriber that falls behind gets the current rows again, not a
+  replay.
   Push+local-projection stays the choice when a client needs source
   events or projector logic (offline, optimistic updates, projections
   the server doesn't keep). Nothing is built now.
 - Q (#3a): How does subscribe filtering (`?query=`) work over overwrite
-  semantics? — A: The filter applies to both the snapshot and the live
-  stream, compared before and after each write. If the old row matched
+  semantics? — A: The filter applies to both the current rows and the
+  live stream, compared before and after each write. If the old row matched
   and the new one doesn't, the server sends
   `projection-entry.left-view`. That is a delivery-only kind: the
   server creates it per subscriber, it is never written to the log, and
@@ -167,7 +172,9 @@ registered with `topic.created { asProjection: true }`.
   entity still exists. If the new row matches, the server sends
   `upserted`; there is no `.entered-view`. If neither matches, it sends
   nothing. `.hidden` was rejected because it reads as redaction or an
-  authz denial.
+  authz denial. [Clarified later: the old/new comparison applies to
+  upserts. A delete whose old row matched sends `.deleted`; a delete
+  whose old row did not match sends nothing.]
 - Q (#3b): Is "a clinic sees only its own patients" filtering? — A: No,
   it is row-level authz. Filtering runs after security (df4b) and is
   never a boundary. Row-level projection read authz goes with RBAC as

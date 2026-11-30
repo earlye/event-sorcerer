@@ -295,12 +295,9 @@ async fn a_point_lookup_misses_with_404() {
     let id = Uuid::now_v7().to_string();
     server.publish("orders", &id, "x", &[]).await;
 
-    let never_published = server
-        .get(&format!(
-            "/topics/v1/{GROUP}/orders/entry/{}",
-            Uuid::now_v7()
-        ))
-        .await;
+    let unknown = format!("/topics/v1/{GROUP}/orders/entry/{}", Uuid::now_v7());
+
+    let never_published = server.get(&unknown).await;
     assert_eq!(never_published.status(), StatusCode::NOT_FOUND);
 
     // The id exists, but not in the topic the caller addressed.
@@ -309,13 +306,28 @@ async fn a_point_lookup_misses_with_404() {
         .await;
     assert_eq!(wrong_topic.status(), StatusCode::NOT_FOUND);
 
-    let head = server
-        .head(&format!(
-            "/topics/v1/{GROUP}/orders/entry/{}",
-            Uuid::now_v7()
-        ))
-        .await;
+    let head = server.head(&unknown).await;
     assert_eq!(head.status(), StatusCode::NOT_FOUND);
+}
+
+/// The reads moved from `/events/v1` to `/topics/v1`; the old paths no longer answer.
+#[tokio::test]
+async fn the_old_events_read_paths_are_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "x", &[]).await;
+
+    for path in [
+        format!("/events/v1/{GROUP}/orders"),
+        format!("/events/v1/{GROUP}/orders/{id}"),
+    ] {
+        assert_eq!(
+            server.get(&path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -466,10 +478,12 @@ async fn the_read_routes_coexist_with_the_subscribe_route() {
         )
     })
     .await;
-    let subscribe_id = Uuid::now_v7().to_string();
-    server.publish("subscribe", &subscribe_id, "x", &[]).await;
-    let entry_id = Uuid::now_v7().to_string();
-    server.publish("entry", &entry_id, "y", &[]).await;
+    let mut published = Vec::new();
+    for (topic, body) in [("subscribe", "x"), ("entry", "y")] {
+        let id = Uuid::now_v7().to_string();
+        server.publish(topic, &id, body, &[]).await;
+        published.push((topic, id, body));
+    }
 
     for topic in ["orders", "subscribe", "entry"] {
         let subscribe = server
@@ -478,7 +492,7 @@ async fn the_read_routes_coexist_with_the_subscribe_route() {
         assert_eq!(subscribe.text().await.unwrap(), "subscribe stub", "{topic}");
     }
 
-    for (topic, id, body) in [("subscribe", &subscribe_id, "x"), ("entry", &entry_id, "y")] {
+    for (topic, id, body) in published {
         assert_eq!(
             server.ids_at(&format!("/topics/v1/{GROUP}/{topic}")).await,
             vec![id.clone()],

@@ -314,9 +314,8 @@ tier included — durable and replicated like any other event. Skipping
 consensus is a per-projection-type opt-out (`consensus: required |
 bypass`, default `required`) for when latency matters more than that
 durability, and it is a fourth Durability tiers axis rather than an
-extreme point on an existing one (Durability tiers, per topic). This
-was one of several open consequences of the unification; they are
-settled in `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+extreme point on an existing one (Durability tiers, per topic). See
+`docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
 <a name="two-ttls"></a>
 
@@ -404,11 +403,13 @@ This decomposes into at least four largely independent axes, not one:
    stated exception to "all projection state is apply-visible"; the
    conditional-ordering guard (Projections) still orders it, and
    row-granular MVCC means concurrent bypassed writes to different
-   entities do not contend. Declared, not built
+   entities do not contend. Nothing implements this axis yet
    (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
 
-These are orthogonal, so the interesting middle points matter as much
-as the two extremes — quorum-acknowledged but not `fsync`'d (durable
+Axes 1-3 are orthogonal to each other; axis 4 sits above them, because
+choosing `bypass` makes axes 2 and 3 moot for that projection type.
+Because axes 1-3 are orthogonal, the interesting middle points matter
+as much as the two extremes — quorum-acknowledged but not `fsync`'d (durable
 against single-node failure, not against power loss) is a reasonable
 default for plenty of non-financial data, not just a stepping stone
 between "fast" and "safe."
@@ -1467,9 +1468,13 @@ projection routes below were specified with.
 
 <a name="write-events-read-topics"></a>
 **You write events and read topics.** Writes are scoped to the group,
-because one bundle can span topics; every read is scoped to one topic,
-under `/topics/v1`, whether that topic is an ordinary event stream or
-a projection type (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
+because one bundle can span topics; every plain-HTTP read is scoped to
+one topic, under `/topics/v1`, whether that topic is an ordinary event
+stream or a projection type
+(`docs/adr/0010-topics-and-projection-types-are-one-concept.md`). The
+subscribe WebSocket can also carry group-scoped publishes; whether it
+should is open in
+`issues/issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md`.
 A topic's sub-resources (`entry/{id}`, `subscribe`) have fixed names
 after the topic segment, so they never compete with a topic name or an
 id.
@@ -1481,8 +1486,8 @@ id.
   back to the server (Event handlers), and can equally be used to
   publish independently of any subscription, since a bundle publish is
   the identical wire shape regardless of transport. On a projection
-  type, it streams the current rows and then each upsert or delete
-  (Subscribing, below).
+  type, it streams the current rows and then each upsert, delete or
+  `left-view` (Subscribing, below).
 - **`GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}`** — point-lookup one
   event by id, plain HTTP (no WebSocket upgrade), for a client that
   just wants a single fetch — walking `es-links` one hop at a time,
@@ -1493,9 +1498,8 @@ id.
   event-stream viewer rendering summary cards before lazily fetching
   bodies on demand). `404` if the event doesn't exist, whether never
   published or already TTL-evicted.
-- **`GET`/`HEAD /topics/v1/{group}/{topic}`** (no `{id}`) — the same
-  point-lookup route without an id, for a bounded *range* instead of
-  one event: `?since=`/`?until=`/`?length=`, reusing subscribe's
+- **`GET`/`HEAD /topics/v1/{group}/{topic}`** (no `/entry/{id}`) — the
+  topic's own path, for a bounded *range* instead of one event: `?since=`/`?until=`/`?length=`, reusing subscribe's
   bounding vocabulary. Returns a `multipart/mixed` bundle (one part
   per event in range — full envelope for `GET`, headers-only for
   `HEAD`), composing three already-established mechanisms (bounding
@@ -1817,7 +1821,7 @@ upsert.
 <a name="left-view"></a>
 **`?query=` on a projection subscription is compared before and after
 each write.** It applies to the initial rows and to the live stream.
-For each write, the server checks the stored row before the write and
+For each upsert, the server checks the stored row before the write and
 the new row after it against the filter:
 
 - the new row matches — the server sends `projection-entry.upserted`,
@@ -1825,6 +1829,10 @@ the new row after it against the filter:
 - the old row matched and the new row does not — the server sends
   `projection-entry.left-view`;
 - neither matches — the server sends nothing.
+
+A delete has no new row, so the server checks only the old row: if it
+matched, the server sends `projection-entry.deleted`; if it did not,
+the server sends nothing.
 
 `projection-entry.left-view` is a **delivery-only** kind: the server
 creates it for each subscriber it applies to, it is never written to

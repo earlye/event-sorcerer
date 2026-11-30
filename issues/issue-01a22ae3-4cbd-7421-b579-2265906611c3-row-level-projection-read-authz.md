@@ -6,7 +6,7 @@ This came up on 2026-11-29 while grilling
 `issue-019f6c82-...-topic-projection-unification-consequences.md`
 (consequence #3, subscribing to a projection type).
 
-Here is the scenario. A projection holds every patient in a health
+A projection holds every patient in a health
 system, and a client represents one clinic. The clinic may see only its
 own patients. In a real medical-history platform, HIPAA would make
 that an authorization requirement, not a convenience.
@@ -19,18 +19,18 @@ carried in the JWT (vision.md:2018-2030@a0eaed9). Nothing yet designs
 **row**-level (per-entity) read authz for projection reads or
 projection subscriptions.
 
-The user's direction: this belongs with RBAC. RBAC is implemented as
+Decision: this belongs with RBAC. RBAC is implemented as
 optional middleware, so a deployment that doesn't need authz leaves it
 out and a deployment that needs RBAC includes it. That framing is
 described in `issue-01a21b94-...-reserved-kind-authorization.md`
 (proposed `docs/adr/0009-publish-checks-are-optional-middleware.md`),
-which is on its own branch at the time of writing.
+which is on its own branch, not merged as of 2026-11-29.
 
 Questions to settle:
 
 - How a row-level decision applies to `GET /topics/v1/...` reads,
-  collection reads, and projection subscriptions (snapshot plus live
-  `upserted` / `deleted` / `left-view`).
+  collection reads, and projection subscriptions (the current rows,
+  then live `upserted` / `deleted` / `left-view`).
 - When a row's authz changes (the patient transfers clinics), whether
   the subscriber gets `projection-entry.left-view` or something
   distinct. Filtering and authz both remove rows from a view.

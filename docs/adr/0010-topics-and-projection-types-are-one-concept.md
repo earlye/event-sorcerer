@@ -34,9 +34,9 @@ This ADR records how they were settled (grill of 2026-11-29).
    they are ordered by the same `es-source-index` conditional upsert as
    every other projection write (`vision.md#conditional-ordering-guard`),
    and turso's row-granular MVCC means that concurrent bypassed writes
-   to different entities of one type do not contend. The opt-out is
-   declared, not built: no projection write path exists yet. A
-   per-write opt-out is a separate question, tracked in
+   to different entities of one type do not contend. Nothing
+   implements the opt-out yet, because no projection write path
+   exists. A per-write opt-out is a separate question, tracked in
    `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
 2. **An applied `projection-entry.upserted` writes only to
    `{type}_projections`, never to `es_events`.** `es_events` is the
@@ -54,11 +54,13 @@ This ADR records how they were settled (grill of 2026-11-29).
    client needs source events or projector logic: working offline,
    optimistic updates, or a projection the server does not keep.
    - A `?query=` filter applies to the current rows and to the live
-     stream. The server compares the old row and the new row against
-     the filter on each write. If the new row matches, it sends
+     stream. On each upsert, the server compares the old row and the
+     new row against the filter. If the new row matches, it sends
      `upserted`. If the old row matched and the new one does not, it
      sends `projection-entry.left-view`. If neither matches, it sends
-     nothing.
+     nothing. A delete has no new row: if the old row matched, the
+     server sends `projection-entry.deleted`; if it did not, the server
+     sends nothing.
    - `projection-entry.left-view` is a delivery-only kind. The server
      creates it per subscriber; it is never written to the log, and
      `apply()` never sees it.
@@ -74,8 +76,7 @@ This ADR records how they were settled (grill of 2026-11-29).
      event by id, or one projected entity.
    - `GET /topics/v1/{group}/{topic}/subscribe` subscribes.
    - Writes stay `POST /events/v1/{group}`, because a write is scoped
-     to the group: one bundle can span topics. You write events and
-     read topics.
+     to the group: one bundle can span topics.
    - `/projections/v1` is dropped. Topic metadata needs no route of its
      own, because the `topics` registry is itself a projection type.
 5. **The two TTLs stay independent.** Event-window TTL and projection
@@ -94,7 +95,7 @@ This ADR records how they were settled (grill of 2026-11-29).
   how. Skipping consensus is not a point on any of them, so it is a
   new axis.
 - **Bypass as the default for External-tier writes** — rejected. It
-  was today's `PUT` behaviour, but consensus is the safer default:
+  was the behaviour of the removed `PUT` route, but consensus is the safer default:
   durable, replicated, and apply-visible. The opt-out exists for the
   projection types where latency matters more.
 - **Store upsert history in `es_events` as well** — rejected. It

@@ -1,7 +1,8 @@
 //! Plain-HTTP topic reads: one event by id, or a bounded page of one topic.
 //!
-//! Reads live under `/topics/v1`, while writes stay group-scoped (`POST /events/v1/{group}`,
-//! today the `/client/write` harness), because one bundle can span topics. See
+//! Reads live under `/topics/v1`, while writes stay group-scoped (`POST /events/v1/{group}`;
+//! until that route exists, `/client/write` serves writes), because one bundle can span topics.
+//! See
 //! `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 //!
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the stored
