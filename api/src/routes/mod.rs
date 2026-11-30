@@ -1,6 +1,6 @@
 mod admin;
 mod client;
-mod events;
+mod topics;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -172,7 +172,7 @@ pub fn router(groups: Groups, raft_prefix: &str, max_bundle_bytes: Option<usize>
     let mut app = Router::new()
         .merge(admin::router())
         .merge(client::router(max_bundle_bytes))
-        .merge(events::router())
+        .merge(topics::router())
         .with_state(groups.clone());
     for node in groups.nodes() {
         let group = node.group_id;

@@ -104,8 +104,9 @@ when its last event is evicted.
   any `delete_after` change, must come from the log.
 - `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
   — the causal-chain-scoped sibling of topic-scoped recalculation.
-- `issues/issue-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
-  — topics and projection types as one concept.
+- `issues/resolved/resolved-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
+  — topics and projection types as one concept, settled in
+  `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 - `event-sorcerer-sdk/src/storage/event_store.rs` (`chunk`) and
   `event-sorcerer-sdk/src/storage/demux.rs` (`effective_ttl`,
   `run_chunk`) — the existing chunk shape and TTL ceiling.

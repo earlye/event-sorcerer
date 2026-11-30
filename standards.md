@@ -8,7 +8,7 @@ second design document.
 ## API URL shape
 
 `{domain}/{version}/{path}` — e.g. `/events/v1/{group}`,
-`/projections/v1/{group}/{type}/{id}` — not `{version}/{domain}/{path}`.
+`/topics/v1/{group}/{topic}/entry/{id}` — not `{version}/{domain}/{path}`.
 Versioning per-domain, rather than one shared version for the whole
 API, keeps each bounded context independently evolvable.
 

@@ -2724,11 +2724,11 @@ async fn two_groups_on_one_server_are_routed_independently() {
         }
     };
     assert_eq!(
-        status_of(format!("/events/v1/{one}/orders/{id}")).await,
+        status_of(format!("/topics/v1/{one}/orders/entry/{id}")).await,
         200
     );
     assert_eq!(
-        status_of(format!("/events/v1/{two}/orders/{id}")).await,
+        status_of(format!("/topics/v1/{two}/orders/entry/{id}")).await,
         404
     );
     for node in &nodes {
@@ -2756,7 +2756,7 @@ async fn two_groups_on_one_server_are_routed_independently() {
     for path in [
         format!("/cluster/{unknown}/metrics"),
         format!("/client/{unknown}/read"),
-        format!("/events/v1/{unknown}/orders"),
+        format!("/topics/v1/{unknown}/orders"),
         "/cluster/not-a-group/metrics".to_string(),
     ] {
         assert_eq!(status_of(path.clone()).await, 404, "{path}");

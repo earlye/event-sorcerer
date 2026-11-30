@@ -12,6 +12,15 @@ section specifies:
   entities, with optional field-selection/sparse-fieldset support and
   collection filtering via `?query=`.
 
+**Updated 2026-11-29:** both routes above are superseded. A projection
+write is a `projection-entry.upserted` or `projection-entry.deleted`
+event on `POST /events/v1/{group}`, and it goes through consensus
+unless its projection type opts out (`consensus: bypass`). Reads are
+`GET /topics/v1/{group}/{topic}[/entry/{id}]`, and `/projections/v1` is
+dropped. The Grill Log below uses the older kind names
+`es-event-kind: projection` / `projection-delete`. See
+`docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+
 None of this exists in the codebase today — there is no projection
 store, no projector-facing write path, and no read path. The admin
 UI's "group topology with member health/metrics graphs" view is
@@ -58,10 +67,10 @@ deletes) are now ordinary `POST /events/v1/{group}` traffic (see Grill
 Log). Write concurrency, full-replace semantics, projection-type
 granularity, and deletion are all settled. Still open: `?query=`/
 field-selection grammar (tracked separately,
-`issue-019f6c0c-...-query-filter-grammar.md`) and the full
-consequence-check of the topics/projections unification
-(`issue-019f6c82-...-topic-projection-unification-consequences.md`).
-This issue's own design work is otherwise done — remaining work is
+`issue-019f6c0c-...-query-filter-grammar.md`). The consequence-check
+of the topics/projections unification is settled in
+`docs/adr/0010-topics-and-projection-types-are-one-concept.md`
+(2026-11-29). This issue's own design work is otherwise done — remaining work is
 implementation, not further grilling.
 
 ## Grill Log
@@ -122,8 +131,9 @@ implementation, not further grilling.
   demux behavior: append (topics, TTL'd) vs. upsert-by-`es-id`
   (projections). Recorded in `vision.md`'s Projections section. This is
   a big enough insight that its full consequences aren't checked yet —
-  tracked separately, deliberately unresolved, in
-  `issue-019f6c82-...-topic-projection-unification-consequences.md`
+  tracked separately, deliberately unresolved at the time (resolved
+  2026-11-29; see `docs/adr/0010-topics-and-projection-types-are-one-concept.md`), in
+  `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`
   (does "skip RAFT consensus" become a tunable knob or fold into an
   existing Durability-tiers axis; does `event_topic_index` need to
   cover projection destinations too; does a projection type become
