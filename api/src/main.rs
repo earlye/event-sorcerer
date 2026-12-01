@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
                 base_url: args.self_node(group.id)?,
                 storage,
                 raft_timeouts: args.raft_timeouts(),
+                checkpoints: Default::default(),
             })
             .await?
             .with_limits(SubmissionLimits {

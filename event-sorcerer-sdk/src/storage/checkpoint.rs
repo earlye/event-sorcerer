@@ -1,0 +1,633 @@
+//! Checkpoints: how a leader streams one to a follower, and how the follower stages and installs
+//! it. See `docs/adr/0011-checkpoints-stream-as-mime-documents.md` for the decisions.
+//!
+//! # Wire format
+//!
+//! A checkpoint is a series of MIME documents. Each is a header block, a blank line, and a body
+//! of exactly `Content-Length` bytes, the way HTTP/1.1 delimits a message, so a reader never
+//! scans a body for a delimiter. `Content-Length` is the first header of every document. A part
+//! may carry a `content-length` of its own, which is stored with its other headers, so a later
+//! one in an event's document belongs to the event. Every document carries
+//! `es-meta-checkpoint-id`.
+//!
+//! ```text
+//! Content-Length: <n>                                  the header document
+//! es-meta-checkpoint-id: <uuid>
+//! es-meta-checkpoint-last-log-id: <LogId, JSON>
+//! es-meta-checkpoint-membership: <StoredMembership, JSON>
+//! es-meta-checkpoint-events: <count>
+//!
+//! {"purges":[...],"config":{...}}
+//! Content-Length: <n>                                  one per event, in (log_index, part) order
+//! <the event's stored headers, in stored order>
+//! es-meta-checkpoint-id: <uuid>
+//! es-meta-log-index: <n>
+//! es-meta-part: <n>
+//! es-meta-ingested-at: <ms>
+//! es-meta-delete-after: <ms>                           absent when the event is never evicted
+//!
+//! <the event's body, verbatim>
+//! Content-Length: 0                                    the end document
+//! es-meta-checkpoint-id: <uuid>
+//! es-meta-checkpoint-end-id: <uuid>
+//! es-meta-checkpoint-events: <count>
+//!
+//! ```
+//!
+//! The end document, not the end of the stream, is what says the checkpoint is complete: a
+//! checkpoint is often the start of a subscription, which goes on after it. Its count must match
+//! the events received. `es-meta-` is reserved (`crate::bundle::ES_META_PREFIX`), so a follower
+//! tells the store's bookkeeping from an event's own headers by name.
+//!
+//! # Transfer and resume
+//!
+//! The leader's [`Source`] holds a view (`turso_db::View`): a read transaction on a connection of
+//! its own, opened by `get_current_snapshot`, which `RaftNetwork::full_snapshot`
+//! (`crate::network`) streams from. Each connection that `full_snapshot` makes is two requests to
+//! the follower's `checkpoint` route (`crate::routes`):
+//!
+//! 1. `GET`, the handshake. The follower answers with the [`Staged`] checkpoint it holds: its id
+//!    and the position of the last event staged, or `null`.
+//! 2. `POST`, whose body is the stream. If the follower holds this source's checkpoint, the
+//!    leader sends the header document and then only the events past the staged position.
+//!    Otherwise it sends the whole checkpoint, and a header document with an id other than the
+//!    staged one is what tells the follower that its staged checkpoint is dead: it discards the
+//!    staging and starts again.
+//!
+//! The follower stages events in batched commits ([`receive`]), and when a connection drops it
+//! also commits every complete document it has, so the next handshake reports them. A handshake
+//! that overtakes that last commit reports less than is staged; the follower skips the events it
+//! already holds. `full_snapshot` gives up on a checkpoint when a connection drops without moving
+//! the staged position, and openraft starts over with a new one later. Resume never
+//! crosses `full_snapshot` calls: openraft marks the follower caught up to the `last_log_id` of
+//! the checkpoint it passed to that call, and the view closes when the call returns.
+//!
+//! Once the end document checks out, the follower hands openraft a [`Received`] checkpoint, and
+//! `install_snapshot` swaps the staged events in with the purges, config and meta, in one
+//! transaction.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use bytes::Buf;
+use bytes::Bytes;
+use bytes::BytesMut;
+use futures::Stream;
+use futures::StreamExt;
+use openraft::LogId;
+use openraft::SnapshotMeta;
+use openraft::StoredMembership;
+use serde::Deserialize;
+use serde::Serialize;
+use turso_core::LimboError;
+use uuid::Uuid;
+
+use crate::bundle;
+use crate::bundle::Headers;
+use crate::storage::event_store;
+use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::Position;
+use crate::storage::event_store::StoredEvent;
+use crate::storage::state_machine;
+use crate::storage::turso_db::Handle;
+use crate::storage::turso_db::View;
+use crate::types::Node;
+use crate::types::NodeId;
+
+/// The `Content-Type` of a checkpoint stream.
+pub const MEDIA_TYPE: &str = "application/x-es-checkpoint";
+
+pub const CHECKPOINT_ID: &str = "es-meta-checkpoint-id";
+pub const LAST_LOG_ID: &str = "es-meta-checkpoint-last-log-id";
+pub const MEMBERSHIP: &str = "es-meta-checkpoint-membership";
+pub const EVENTS: &str = "es-meta-checkpoint-events";
+pub const END_ID: &str = "es-meta-checkpoint-end-id";
+pub const LOG_INDEX: &str = "es-meta-log-index";
+pub const PART: &str = "es-meta-part";
+pub const INGESTED_AT: &str = "es-meta-ingested-at";
+pub const DELETE_AFTER: &str = "es-meta-delete-after";
+
+const CONTENT_LENGTH: &str = "content-length";
+
+/// Events per item of the leader's stream, and per read of its view.
+const SEND_PAGE: u64 = 32;
+
+/// The follower commits its staging once it holds this many events, or this many body bytes.
+const STAGE_BATCH_EVENTS: usize = 256;
+const STAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// A header block longer than this is refused rather than buffered while waiting for its end.
+/// An event's headers are a few lines, but `es-links` can make them long.
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+
+/// openraft's `SnapshotData`.
+pub enum CheckpointData {
+    /// A leader's open view, which `full_snapshot` streams.
+    Source(Source),
+    /// A follower's checkpoint, received in full and staged, which `install_snapshot` swaps in.
+    Received(Received),
+}
+
+/// A checkpoint as it is being sent: an id, the meta read inside the view, and the view.
+pub struct Source {
+    id: Uuid,
+    meta: SnapshotMeta<NodeId, Node>,
+    view: View,
+    /// Counted on first use rather than when the view opens: `get_current_snapshot`, which opens
+    /// it, runs on the task that applies entries, and a count reads every row.
+    events: Option<u64>,
+}
+
+impl Source {
+    /// `last_log_id` and `last_membership` must have been read inside `view`.
+    pub(crate) fn new(
+        view: View,
+        last_log_id: Option<LogId<NodeId>>,
+        last_membership: StoredMembership<NodeId, Node>,
+    ) -> Self {
+        let id = Uuid::now_v7();
+        Self {
+            id,
+            meta: SnapshotMeta {
+                last_log_id,
+                last_membership,
+                snapshot_id: id.to_string(),
+            },
+            view,
+            events: None,
+        }
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn meta(&self) -> &SnapshotMeta<NodeId, Node> {
+        &self.meta
+    }
+
+    fn events(&mut self) -> Result<u64, LimboError> {
+        if let Some(events) = self.events {
+            return Ok(events);
+        }
+        let events = event_store::count(&self.view, event_store::EVENTS_TABLE)?;
+        self.events = Some(events);
+        Ok(events)
+    }
+
+    fn header_document(&mut self) -> Result<Vec<u8>, LimboError> {
+        let body = serde_json::to_vec(&Contents {
+            purges: event_store::read_purges(&self.view)?,
+            config: event_store::read_config(&self.view)?,
+        })
+        .map_err(json_error)?;
+        let mut headers = Headers::new();
+        headers.push(CHECKPOINT_ID, self.id.to_string());
+        headers.push(
+            LAST_LOG_ID,
+            serde_json::to_string(&self.meta.last_log_id).map_err(json_error)?,
+        );
+        headers.push(
+            MEMBERSHIP,
+            serde_json::to_string(&self.meta.last_membership).map_err(json_error)?,
+        );
+        headers.push(EVENTS, self.events()?.to_string());
+        let mut out = Vec::new();
+        write_document(&mut out, &Headers::new(), &headers, &body);
+        Ok(out)
+    }
+
+    fn end_document(&mut self) -> Result<Vec<u8>, LimboError> {
+        let mut headers = Headers::new();
+        headers.push(CHECKPOINT_ID, self.id.to_string());
+        headers.push(END_ID, self.id.to_string());
+        headers.push(EVENTS, self.events()?.to_string());
+        let mut out = Vec::new();
+        write_document(&mut out, &Headers::new(), &headers, &[]);
+        Ok(out)
+    }
+
+    /// The next page of event documents past `after`, and the position of the last one, or
+    /// `None` once there are no more.
+    fn event_documents(
+        &self,
+        after: Option<Position>,
+    ) -> Result<Option<(Vec<u8>, Position)>, LimboError> {
+        let page = event_store::read_page(&self.view, event_store::EVENTS_TABLE, after, SEND_PAGE)?;
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
+        let last = (last.log_index, last.part);
+        let mut out = Vec::new();
+        for event in page {
+            let stored: Headers = serde_json::from_slice(&event.headers).map_err(|e| {
+                LimboError::ConversionError(format!("corrupt headers on event {}: {e}", event.id))
+            })?;
+            let mut meta = Headers::new();
+            meta.push(CHECKPOINT_ID, self.id.to_string());
+            meta.push(LOG_INDEX, event.log_index.to_string());
+            meta.push(PART, event.part.to_string());
+            meta.push(INGESTED_AT, event.ingested_at.to_string());
+            if let Some(delete_after) = event.delete_after {
+                meta.push(DELETE_AFTER, delete_after.to_string());
+            }
+            write_document(&mut out, &stored, &meta, &event.body);
+        }
+        Ok(Some((out, last)))
+    }
+}
+
+/// The header document's body: the replicated state beside the events.
+///
+/// `es_link_edges` is not carried, since the install rebuilds it from the events. The ongoing
+/// purges are carried, because nothing else records them: a member that installed a checkpoint
+/// taken mid-purge and lost the row would hold a different `es_evict_purges` from the others,
+/// and would never finish that purge as leader. The group configuration is carried for the same
+/// reason: it is projected from `group.configured` events, which may since have been evicted.
+#[derive(Serialize, Deserialize)]
+struct Contents {
+    purges: Vec<OngoingPurge>,
+    config: BTreeMap<String, String>,
+}
+
+fn json_error(e: serde_json::Error) -> LimboError {
+    LimboError::ConversionError(e.to_string())
+}
+
+fn write_document(out: &mut Vec<u8>, stored: &Headers, meta: &Headers, body: &[u8]) {
+    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    bundle::write_headers(out, stored);
+    bundle::write_headers(out, meta);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+}
+
+/// The documents of `source`'s checkpoint: the header document, the events past `after`, and the
+/// end document, a page of events per item. An error ends the stream.
+///
+/// The source is shared rather than moved in, because a stream that a dropped connection
+/// abandons must leave the view open for the next connection to resume from.
+pub fn documents(
+    source: Arc<Mutex<Source>>,
+    after: Option<Position>,
+) -> impl Stream<Item = Result<Bytes, LimboError>> + Send + 'static {
+    enum Next {
+        Header,
+        Events(Option<Position>),
+        Done,
+    }
+    futures::stream::unfold(Next::Header, move |next| {
+        let source = source.clone();
+        async move {
+            let mut source = source.lock().expect("a checkpoint source panicked");
+            let produced = match next {
+                Next::Header => source
+                    .header_document()
+                    .map(|doc| (doc, Next::Events(after))),
+                Next::Events(after) => match source.event_documents(after) {
+                    Ok(Some((docs, last))) => Ok((docs, Next::Events(Some(last)))),
+                    Ok(None) => source.end_document().map(|doc| (doc, Next::Done)),
+                    Err(e) => Err(e),
+                },
+                Next::Done => return None,
+            };
+            Some(match produced {
+                Ok((doc, next)) => (Ok(Bytes::from(doc)), next),
+                Err(e) => (Err(e), Next::Done),
+            })
+        }
+    })
+}
+
+/// The checkpoint a follower holds in its staging, which the handshake reports.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Staged {
+    pub id: Uuid,
+    /// The last event staged, or `None` before the first batch commits.
+    pub through: Option<Position>,
+}
+
+/// A checkpoint received in full: its events are staged, and the rest is here.
+pub struct Received {
+    pub(crate) id: Uuid,
+    pub(crate) meta: SnapshotMeta<NodeId, Node>,
+    pub(crate) purges: Vec<OngoingPurge>,
+    pub(crate) config: BTreeMap<String, String>,
+}
+
+impl Received {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn meta(&self) -> &SnapshotMeta<NodeId, Node> {
+        &self.meta
+    }
+}
+
+/// Why [`receive`] did not end with a whole checkpoint. Whatever it staged before failing stays
+/// staged, for a resume.
+#[derive(Debug)]
+pub enum ReceiveError {
+    /// The stream failed or ended before the end document.
+    Interrupted(String),
+    /// The documents do not make a checkpoint.
+    Malformed(String),
+    /// Staging failed on this member.
+    Storage(String),
+}
+
+impl std::fmt::Display for ReceiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Interrupted(why) => write!(f, "the checkpoint stream was cut off: {why}"),
+            Self::Malformed(why) => write!(f, "malformed checkpoint: {why}"),
+            Self::Storage(why) => write!(f, "staging the checkpoint failed: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ReceiveError {}
+
+fn malformed(why: impl Into<String>) -> ReceiveError {
+    ReceiveError::Malformed(why.into())
+}
+
+fn storage(e: impl std::fmt::Display) -> ReceiveError {
+    ReceiveError::Storage(e.to_string())
+}
+
+/// One document, split off the front of the stream.
+struct Document {
+    headers: Headers<'static>,
+    body: Bytes,
+}
+
+impl Document {
+    fn meta(&self, name: &str) -> Result<&str, ReceiveError> {
+        self.headers
+            .get(name)
+            .ok_or_else(|| malformed(format!("a document has no {name}")))
+    }
+
+    fn parsed<T: std::str::FromStr>(&self, name: &str) -> Result<T, ReceiveError> {
+        let value = self.meta(name)?;
+        value
+            .parse()
+            .map_err(|_| malformed(format!("{name} {value:?} does not parse")))
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T, ReceiveError> {
+        serde_json::from_str(self.meta(name)?)
+            .map_err(|e| malformed(format!("{name} does not parse: {e}")))
+    }
+
+    /// The event this document carries. Its stored headers are every header except the framing
+    /// `Content-Length`, which comes first, and the `es-meta-*` bookkeeping.
+    fn event(self) -> Result<StoredEvent, ReceiveError> {
+        let mut stored = Headers::new();
+        let mut framing = true;
+        for (name, value) in self.headers.iter() {
+            if framing && name == CONTENT_LENGTH {
+                framing = false;
+            } else if !name.starts_with(bundle::ES_META_PREFIX) {
+                stored.push(name.to_string(), value.to_string());
+            }
+        }
+        let field = |name| stored.get(name).unwrap_or_default().to_string();
+        Ok(StoredEvent {
+            id: field(bundle::ES_ID),
+            log_index: self.parsed(LOG_INDEX)?,
+            part: self.parsed(PART)?,
+            topic: field(bundle::ES_TOPIC),
+            event_kind: field(bundle::ES_EVENT_KIND),
+            headers: serde_json::to_vec(&stored).map_err(storage)?,
+            body: self.body.to_vec(),
+            ingested_at: self.parsed(INGESTED_AT)?,
+            delete_after: match self.headers.get(DELETE_AFTER) {
+                None => None,
+                Some(_) => Some(self.parsed(DELETE_AFTER)?),
+            },
+        })
+    }
+}
+
+/// Splits whole documents off a byte stream that arrives in arbitrary chunks.
+#[derive(Default)]
+struct DocumentReader {
+    buf: BytesMut,
+}
+
+impl DocumentReader {
+    fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// The next whole document, or `None` until more bytes arrive.
+    fn next(&mut self) -> Result<Option<Document>, ReceiveError> {
+        let Some((_, body_start)) = bundle::find_blank_line(&self.buf) else {
+            if self.buf.len() > MAX_HEADER_BYTES {
+                return Err(malformed(format!(
+                    "a header block runs past {MAX_HEADER_BYTES} bytes"
+                )));
+            }
+            return Ok(None);
+        };
+        let (headers, _) = bundle::split_headers(&self.buf[..body_start], false)
+            .map_err(|e| malformed(e.to_string()))?;
+        let mut owned = Headers::new();
+        for (name, value) in headers.iter() {
+            owned.push(name.to_string(), value.to_string());
+        }
+        let length = owned
+            .get(CONTENT_LENGTH)
+            .ok_or_else(|| malformed("a document has no Content-Length"))?;
+        let length: usize = length
+            .parse()
+            .map_err(|_| malformed(format!("Content-Length {length:?} does not parse")))?;
+        if self.buf.len() - body_start < length {
+            return Ok(None);
+        }
+        self.buf.advance(body_start);
+        Ok(Some(Document {
+            headers: owned,
+            body: self.buf.split_to(length).freeze(),
+        }))
+    }
+}
+
+/// The checkpoint this member has staged, for the handshake.
+pub async fn staged(db: &Handle) -> Result<Option<Staged>, ReceiveError> {
+    let conn = db.read().await.map_err(storage)?;
+    state_machine::read_staged(&conn).map_err(storage)
+}
+
+/// Discards the staged checkpoint if it is `id`'s: openraft declined to install it.
+pub async fn discard(db: &Handle, id: Uuid) -> Result<(), ReceiveError> {
+    let tx = db.begin().await.map_err(storage)?;
+    if state_machine::read_staged(&tx)
+        .map_err(storage)?
+        .is_some_and(|staged| staged.id == id)
+    {
+        event_store::clear_staging(&tx).map_err(storage)?;
+        state_machine::clear_staged(&tx).map_err(storage)?;
+    }
+    tx.commit().map_err(storage)
+}
+
+/// Events received but not yet committed to the staging table.
+struct Batch {
+    id: Uuid,
+    through: Option<Position>,
+    events: Vec<StoredEvent>,
+    bytes: usize,
+}
+
+impl Batch {
+    fn is_full(&self) -> bool {
+        self.events.len() >= STAGE_BATCH_EVENTS || self.bytes >= STAGE_BATCH_BYTES
+    }
+
+    async fn commit(&mut self, db: &Handle) -> Result<(), ReceiveError> {
+        if self.events.is_empty() {
+            return Ok(());
+        }
+        let tx = db.begin().await.map_err(storage)?;
+        for event in self.events.drain(..) {
+            event_store::stage(&tx, event).map_err(storage)?;
+        }
+        state_machine::write_staged(
+            &tx,
+            &Staged {
+                id: self.id,
+                through: self.through,
+            },
+        )
+        .map_err(storage)?;
+        self.bytes = 0;
+        tx.commit().map_err(storage)
+    }
+}
+
+/// Reads a checkpoint stream into the staging table, resuming the staged checkpoint if the
+/// stream continues it, and returns once the end document checks out.
+///
+/// If the stream breaks, the complete documents received so far are committed before the error
+/// is returned, so that the next connection resumes after them.
+pub async fn receive<S, E>(db: &Handle, body: S) -> Result<Received, ReceiveError>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: std::fmt::Display,
+{
+    let mut body = std::pin::pin!(body);
+    let mut reader = DocumentReader::default();
+
+    let header = loop {
+        if let Some(doc) = reader.next()? {
+            break doc;
+        }
+        match body.next().await {
+            Some(Ok(chunk)) => reader.push(&chunk),
+            Some(Err(e)) => return Err(ReceiveError::Interrupted(e.to_string())),
+            None => return Err(ReceiveError::Interrupted("no header document".into())),
+        }
+    };
+    let id: Uuid = header.parsed(CHECKPOINT_ID)?;
+    let events: u64 = header.parsed(EVENTS)?;
+    let meta = SnapshotMeta {
+        last_log_id: header.json(LAST_LOG_ID)?,
+        last_membership: header.json(MEMBERSHIP)?,
+        snapshot_id: id.to_string(),
+    };
+    let contents: Contents = serde_json::from_slice(&header.body)
+        .map_err(|e| malformed(format!("the header document's body does not parse: {e}")))?;
+
+    let through = {
+        let tx = db.begin().await.map_err(storage)?;
+        let through = match state_machine::read_staged(&tx).map_err(storage)? {
+            Some(staged) if staged.id == id => staged.through,
+            other => {
+                if let Some(dead) = other {
+                    tracing::info!(dead = %dead.id, %id, "discarding a staged checkpoint");
+                }
+                event_store::clear_staging(&tx).map_err(storage)?;
+                state_machine::write_staged(&tx, &Staged { id, through: None }).map_err(storage)?;
+                None
+            }
+        };
+        tx.commit().map_err(storage)?;
+        through
+    };
+
+    let mut batch = Batch {
+        id,
+        through,
+        events: Vec::new(),
+        bytes: 0,
+    };
+    let mut previous: Option<Position> = None;
+    loop {
+        while let Some(doc) = reader.next()? {
+            let doc_id: Uuid = doc.parsed(CHECKPOINT_ID)?;
+            if doc_id != id {
+                return Err(malformed(format!(
+                    "a document of checkpoint {doc_id} inside checkpoint {id}"
+                )));
+            }
+            if doc.headers.contains(END_ID) {
+                let end_id: Uuid = doc.parsed(END_ID)?;
+                let end_events: u64 = doc.parsed(EVENTS)?;
+                batch.commit(db).await?;
+                let staged = {
+                    let conn = db.read().await.map_err(storage)?;
+                    event_store::count(&conn, event_store::STAGING_TABLE).map_err(storage)?
+                };
+                if end_id != id || end_events != events || staged != events {
+                    return Err(malformed(format!(
+                        "the end document names checkpoint {end_id} with {end_events} events; \
+                         checkpoint {id} promised {events}, and {staged} are staged"
+                    )));
+                }
+                return Ok(Received {
+                    id,
+                    meta,
+                    purges: contents.purges,
+                    config: contents.config,
+                });
+            }
+            let event = doc.event()?;
+            let position = (event.log_index, event.part);
+            if previous.is_some_and(|previous| position <= previous) {
+                return Err(malformed(format!(
+                    "event {position:?} is not past {previous:?}"
+                )));
+            }
+            previous = Some(position);
+            // A handshake can report less than is staged, when it overtakes the commit of a
+            // connection that has just dropped. The events in between are already here.
+            if through.is_some_and(|through| position <= through) {
+                continue;
+            }
+            batch.through = Some(position);
+            batch.bytes += event.body.len();
+            batch.events.push(event);
+            if batch.is_full() {
+                batch.commit(db).await?;
+            }
+        }
+        match body.next().await {
+            Some(Ok(chunk)) => reader.push(&chunk),
+            Some(Err(e)) => {
+                batch.commit(db).await?;
+                return Err(ReceiveError::Interrupted(e.to_string()));
+            }
+            None => {
+                batch.commit(db).await?;
+                return Err(ReceiveError::Interrupted(
+                    "the stream ended before the end document".into(),
+                ));
+            }
+        }
+    }
+}

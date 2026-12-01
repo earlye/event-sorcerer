@@ -1,3 +1,4 @@
+pub mod checkpoint;
 mod demux;
 pub mod event_store;
 mod log;

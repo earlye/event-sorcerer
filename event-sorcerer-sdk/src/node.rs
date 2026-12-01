@@ -2,8 +2,9 @@
 //! instance wired to turso_core-backed storage and the HTTP network layer, and exposes
 //! higher-level, CLI-shaped operations (`submit`, `bootstrap`, `add_learner`, ...) on top of
 //! it. `raft` itself is public rather than hidden behind pass-through wrappers: the peer-RPC
-//! routes (`crate::routes::raft_router`) call `append_entries`/`vote`/`install_snapshot` on it
-//! directly, matching openraft's own reference network layer. The router checks that each
+//! routes (`crate::routes::raft_router`) call `append_entries`/`vote` on it directly, matching
+//! openraft's own reference network layer. A checkpoint is the exception, because it has to be
+//! staged before openraft sees it ([`EventSorcererNode::receive_checkpoint`]). The router checks that each
 //! request is addressed to this member before it delegates; the calls themselves add nothing,
 //! so wrapping them here would only add indirection.
 
@@ -12,12 +13,19 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use bytes::Bytes;
+use futures::Stream;
+use openraft::error::Fatal;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
+use openraft::raft::SnapshotResponse;
 use openraft::ChangeMembers;
 use openraft::Config;
 use openraft::Raft;
 use openraft::RaftMetrics;
+use openraft::Snapshot;
+use openraft::SnapshotPolicy;
+use openraft::Vote;
 
 use crate::bundle;
 use crate::bundle::validate::check_encoded_size;
@@ -30,6 +38,9 @@ use crate::bundle::Bundle;
 use crate::group_config;
 use crate::network::NetworkFactory;
 use crate::storage;
+use crate::storage::checkpoint::CheckpointData;
+use crate::storage::checkpoint::ReceiveError;
+use crate::storage::checkpoint::Staged;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Probe;
@@ -60,6 +71,7 @@ pub struct NodeConfig {
     pub base_url: Node,
     pub storage: Storage,
     pub raft_timeouts: RaftTimeouts,
+    pub checkpoints: CheckpointPolicy,
 }
 
 /// The openraft timeouts that this member runs with, in milliseconds.
@@ -103,6 +115,32 @@ impl Default for RaftTimeouts {
     }
 }
 
+/// When this member takes a checkpoint, and how many applied log entries it keeps behind one.
+///
+/// A follower that needs an entry the leader no longer keeps is sent a checkpoint instead, so
+/// these decide how far behind a follower can fall and still catch up from the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointPolicy {
+    /// Take a checkpoint once this many entries have been applied since the last one.
+    pub every_entries: u64,
+    /// Keep this many applied entries in the log behind the last checkpoint.
+    pub keep_entries: u64,
+}
+
+impl CheckpointPolicy {
+    /// openraft's defaults.
+    pub const DEFAULT: Self = Self {
+        every_entries: 5000,
+        keep_entries: 1000,
+    };
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 pub struct EventSorcererNode {
     pub group_id: GroupId,
     pub id: NodeId,
@@ -138,6 +176,7 @@ impl EventSorcererNode {
             base_url,
             storage,
             raft_timeouts,
+            checkpoints,
         } = config;
 
         // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
@@ -150,6 +189,8 @@ impl EventSorcererNode {
             heartbeat_interval: raft_timeouts.heartbeat_interval_millis,
             election_timeout_min: raft_timeouts.election_timeout_min_millis,
             election_timeout_max: raft_timeouts.election_timeout_max_millis,
+            snapshot_policy: SnapshotPolicy::LogsSinceLast(checkpoints.every_entries),
+            max_in_snapshot_log_to_keep: checkpoints.keep_entries,
             ..Default::default()
         };
         let config = Arc::new(
@@ -441,6 +482,39 @@ impl EventSorcererNode {
         Ok(membership.voter_ids().collect())
     }
 
+    /// The checkpoint that this member has staged, which it reports to a leader that is about
+    /// to send one (`crate::storage::checkpoint`).
+    pub async fn staged_checkpoint(&self) -> Result<Option<Staged>, ReceiveError> {
+        self.state_machine.staged_checkpoint().await
+    }
+
+    /// Stages a checkpoint stream from the leader whose vote is `vote`, then hands it to
+    /// openraft, which installs it or declines it.
+    ///
+    /// The `Err` is about the stream; the `Ok` carries openraft's answer, for the leader.
+    /// openraft answers only after an install has finished, so a checkpoint still staged by then
+    /// was declined, and is discarded.
+    pub async fn receive_checkpoint<S, E>(
+        &self,
+        vote: Vote<NodeId>,
+        body: S,
+    ) -> Result<Result<SnapshotResponse<NodeId>, Fatal<NodeId>>, ReceiveError>
+    where
+        S: Stream<Item = Result<Bytes, E>>,
+        E: std::fmt::Display,
+    {
+        let _receiving = self.state_machine.lock_receiving().await;
+        let received = self.state_machine.receive_checkpoint(body).await?;
+        let id = received.id();
+        let snapshot = Snapshot {
+            meta: received.meta().clone(),
+            snapshot: Box::new(CheckpointData::Received(received)),
+        };
+        let answer = self.raft.install_full_snapshot(vote, snapshot).await;
+        self.state_machine.discard_checkpoint(id).await?;
+        Ok(answer)
+    }
+
     pub fn metrics(&self) -> RaftMetrics<NodeId, Node> {
         self.raft.metrics().borrow().clone()
     }
@@ -486,6 +560,7 @@ mod tests {
                 .expect("valid RAFT URL"),
             storage: scratch_storage(),
             raft_timeouts,
+            checkpoints: CheckpointPolicy::default(),
         })
         .await
     }

@@ -60,6 +60,11 @@ pub const ES_TTL: &str = "es-ttl";
 
 pub const CONTENT_TYPE: &str = "content-type";
 
+/// Reserved for the store's own bookkeeping, which a checkpoint carries beside each event's
+/// stored headers (`crate::storage::checkpoint`). [`validate`] rejects a part with any header
+/// under this prefix, so that a follower can tell the two apart by name alone.
+pub const ES_META_PREFIX: &str = "es-meta-";
+
 /// Header names that are only meaningful on the outer message.
 pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL];
 
@@ -480,7 +485,7 @@ fn choose_boundary(parts: &[Part]) -> String {
     }
 }
 
-fn write_headers(out: &mut Vec<u8>, headers: &Headers) {
+pub(crate) fn write_headers(out: &mut Vec<u8>, headers: &Headers) {
     for (name, value) in headers.iter() {
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
@@ -491,7 +496,10 @@ fn write_headers(out: &mut Vec<u8>, headers: &Headers) {
 
 /// Splits a header section from the body at the first blank line, tolerating bare-LF line
 /// endings as well as CRLF (some HTTP clients and hand-written `curl` bodies produce them).
-fn split_headers(bytes: &[u8], log_renames: bool) -> Result<(Headers<'_>, &[u8]), BundleError> {
+pub(crate) fn split_headers(
+    bytes: &[u8],
+    log_renames: bool,
+) -> Result<(Headers<'_>, &[u8]), BundleError> {
     // A zero-length part — `--B\r\n--B--` — is a part with neither headers nor body, not a
     // malformed one. `multer` fails the neighbouring headerless case with an opaque "incomplete
     // multipart stream" error (found empirically in `~/c3`); both are handled here instead.
@@ -602,7 +610,7 @@ fn push_parsed<'a>(
 /// earlier of the two still misses `\n\r\n` and `\r\n\n`, which are blank lines that match
 /// neither pattern. Either way a payload line is silently promoted into the header set and the
 /// body truncated. A line scan sees a blank line as a blank line however it was spelled.
-fn find_blank_line(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn find_blank_line(bytes: &[u8]) -> Option<(usize, usize)> {
     let mut pos = 0;
     while pos < bytes.len() {
         let nl = pos + find_subslice(&bytes[pos..], b"\n")?;

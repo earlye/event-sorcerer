@@ -1,4 +1,4 @@
-//! RAFT peer RPCs — plain HTTP POST, correlated request/response, no WebSocket (per
+//! RAFT peer RPCs — plain HTTP, correlated request/response, no WebSocket (per
 //! `resolved-019f5ccf-...-raft-tmprocs-three-member-setup.md`'s "HTTP as the wire protocol"
 //! decision).
 //!
@@ -9,12 +9,13 @@
 //! the prefix — this crate never assumes what that prefix is, or that it's the same across
 //! peers (see `issue-019f628c-...-sdk-mountable-raft-router.md`'s Grill Log).
 //!
-//! `append` and `snapshot` take the framed body that [`crate::network::frame`] describes;
-//! `vote` takes JSON. A body that cannot be decoded is answered with 400, which the
-//! sender's `send_rpc` reports to openraft as a network error.
+//! `append` takes the framed body that [`crate::network::frame`] describes; `vote` takes JSON.
+//! `GET checkpoint` is the handshake of a checkpoint transfer, and `POST checkpoint` takes the
+//! stream, read as it arrives (`crate::storage::checkpoint` describes both). A body that cannot
+//! be decoded is answered with 400, which the sender reports to openraft as a network error.
 //!
 //! Every request must name the member id that it is addressed to, in the [`ES_TARGET_MEMBER`]
-//! header. openraft 0.9's Vote, AppendEntries and InstallSnapshot messages do not name their
+//! header. openraft 0.9's Vote, AppendEntries and snapshot messages do not name their
 //! recipient (`openraft@0.9.24:src/raft/message/vote.rs:13-16`,
 //! `openraft@0.9.24:src/raft/message/append_entries.rs:14-27`). Without this check, a node whose
 //! storage was wiped, and that came back at the same URL with a new id, would answer the requests
@@ -24,29 +25,40 @@
 
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::Request;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
+use axum::routing::get;
 use axum::routing::post;
 use axum::Json;
 use axum::Router;
+use openraft::error::Fatal;
 use openraft::raft::AppendEntriesResponse;
-use openraft::raft::InstallSnapshotResponse;
+use openraft::raft::SnapshotResponse;
 use openraft::raft::VoteRequest;
 use openraft::raft::VoteResponse;
+use openraft::Vote;
 
 use crate::network::frame;
 use crate::network::frame::FrameError;
+use crate::storage::checkpoint::ReceiveError;
+use crate::storage::checkpoint::Staged;
 use crate::types::NodeId;
 use crate::EventSorcererNode;
 
 /// The request header that names the member id a RAFT request is addressed to. `network.rs` sets
 /// it on every request, from the target id that openraft passes to `new_client`.
 pub const ES_TARGET_MEMBER: &str = "es-target-member";
+
+/// The request header of `POST checkpoint` that carries the leader's vote, as JSON. openraft checks
+/// it when the follower installs the checkpoint.
+pub const ES_CHECKPOINT_VOTE: &str = "es-checkpoint-vote";
 
 fn bad_frame(rpc: &'static str) -> impl FnOnce(FrameError) -> (StatusCode, String) {
     move |e| {
@@ -59,7 +71,7 @@ pub fn raft_router(node: Arc<EventSorcererNode>) -> Router {
     Router::new()
         .route("/append", post(append))
         .route("/vote", post(vote))
-        .route("/snapshot", post(snapshot))
+        .route("/checkpoint", get(staged_checkpoint).post(checkpoint))
         .route_layer(axum::middleware::from_fn_with_state(
             node.clone(),
             require_target_member,
@@ -113,20 +125,45 @@ async fn vote(
     Json(node.raft.vote(req).await)
 }
 
-async fn snapshot(
+/// The handshake: the checkpoint that this member has staged, if any.
+async fn staged_checkpoint(
     State(node): State<Arc<EventSorcererNode>>,
-    body: Bytes,
-) -> Result<
-    Json<
-        Result<
-            InstallSnapshotResponse<uuid::Uuid>,
-            openraft::error::RaftError<uuid::Uuid, openraft::error::InstallSnapshotError>,
-        >,
-    >,
-    (StatusCode, String),
-> {
-    let req = frame::decode_snapshot(body).map_err(bad_frame("snapshot"))?;
-    Ok(Json(node.raft.install_snapshot(req).await))
+) -> Result<Json<Option<Staged>>, (StatusCode, String)> {
+    node.staged_checkpoint()
+        .await
+        .map(Json)
+        .map_err(refused_checkpoint)
+}
+
+/// Reads the body as it arrives: a checkpoint is streamed, never held whole.
+async fn checkpoint(
+    State(node): State<Arc<EventSorcererNode>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<Result<SnapshotResponse<NodeId>, Fatal<NodeId>>>, (StatusCode, String)> {
+    let vote: Vote<NodeId> = headers
+        .get(ES_CHECKPOINT_VOTE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| serde_json::from_str(value).ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("checkpoint: no {ES_CHECKPOINT_VOTE} header holding a vote"),
+            )
+        })?;
+    node.receive_checkpoint(vote, body.into_data_stream())
+        .await
+        .map(Json)
+        .map_err(refused_checkpoint)
+}
+
+fn refused_checkpoint(e: ReceiveError) -> (StatusCode, String) {
+    let status = match e {
+        ReceiveError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        ReceiveError::Interrupted(_) | ReceiveError::Malformed(_) => StatusCode::BAD_REQUEST,
+    };
+    tracing::warn!(error = %e, "refused a checkpoint");
+    (status, format!("checkpoint: {e}"))
 }
 
 #[cfg(test)]
@@ -162,6 +199,7 @@ mod tests {
                 base_url: Node::new(base_url.clone()).expect("valid RAFT URL"),
                 storage: scratch_storage(),
                 raft_timeouts: RaftTimeouts::default(),
+                checkpoints: Default::default(),
             })
             .await
             .expect("open node"),

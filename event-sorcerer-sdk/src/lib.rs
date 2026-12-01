@@ -10,6 +10,7 @@ pub mod types;
 
 pub use bundle::Bundle;
 pub use node::Bootstrapped;
+pub use node::CheckpointPolicy;
 pub use node::EventSorcererNode;
 pub use node::NodeConfig;
 pub use node::RaftTimeouts;
