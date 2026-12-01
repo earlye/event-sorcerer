@@ -38,3 +38,27 @@ Open questions:
   `install_snapshot`.
 - `event-sorcerer-sdk/src/node.rs` — the openraft `Config`; snapshot
   settings are openraft defaults.
+
+## Grill Log
+
+### 2026-11-30
+
+- Q: Should a checkpoint hold each bundle's raw MIME bytes, or parsed
+  events, and how should it be encoded? — A: Keep the parsed
+  contents (events, purges, config). Raw bundles are not retained
+  after apply (`state_machine.rs:5-8`), and a follower could not
+  rebuild the store from bundles alone, because dedup, TTL/evict
+  entries and purges also shape it. Encode with bincode rather than
+  `serde_json`, and stop storing the persisted copy
+  (`StoredSnapshot`) as JSON inside JSON. The user considers the loss
+  of raw MIME bytes after apply to be likely unintended; that is
+  tracked as a separate issue.
+- Q: Should checkpoints stream rather than be built whole in memory? —
+  A: Yes, if it can be supported, and without a temp file: read an
+  event record, send it, read the next, until all records have been
+  sent. openraft 0.9.24 supports this through the
+  `generic-snapshot-data` feature, with our own `full_snapshot`.
+- Q: How does this interact with file-backed bundle storage? — A: The
+  same shape: records on the wire. No separate manifest; the stream
+  needs only a leading header (meta, purges, config) and an end
+  marker or count so that a truncated stream is detectable.
