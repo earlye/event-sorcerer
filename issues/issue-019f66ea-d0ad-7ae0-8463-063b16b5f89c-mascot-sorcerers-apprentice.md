@@ -1,5 +1,7 @@
 # event-sorcerer needs a mascot
 
+**Deferred until:** 2026-12-15. Not planned before mid-December 2026.
+
 ## Context
 
 Idea floated: a mascot playing on the "sorcerer" name, possibly a knock-off of Mickey Mouse's

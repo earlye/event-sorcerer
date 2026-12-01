@@ -1,5 +1,7 @@
 # Typed SQL builder: a valid-by-typing `Statement` implementor
 
+**Deferred until:** 2026-12-15. Not planned before mid-December 2026.
+
 ## Context
 
 `issues/issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`

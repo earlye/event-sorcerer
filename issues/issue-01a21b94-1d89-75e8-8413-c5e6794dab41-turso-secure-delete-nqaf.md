@@ -1,5 +1,7 @@
 # NQAF ask: PRAGMA secure_delete in turso
 
+**Deferred until:** 2026-12-15. Not planned before mid-December 2026.
+
 ## Context
 
 Follow-up from `resolved-019f80ab-...-events-evict-immediately.md`

@@ -1,5 +1,7 @@
 # Raft timeouts as replicated group configuration
 
+**Deferred until:** 2026-12-15. Not planned before mid-December 2026.
+
 ## Context
 
 Split out of

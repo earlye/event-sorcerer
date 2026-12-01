@@ -1,5 +1,7 @@
 # Add `just stop` for both dev clusters once tmprocs supports herdr
 
+**Deferred until:** 2026-12-15. Not planned before mid-December 2026.
+
 ## Context
 
 Hand-off from
