@@ -883,7 +883,7 @@ impl Deref for Read {
 /// turso keeps a WAL snapshot per connection, so a `View` goes on seeing the db as it was at its
 /// first read while the shared connection commits. That is what lets a checkpoint stream out of
 /// a consistent state without holding the mutex that `apply()` needs. The cost is the WAL: no
-/// checkpoint can copy frames back past an open view, so the WAL grows until the view drops.
+/// WAL checkpoint can copy frames back past an open view, so the WAL grows until the view drops.
 ///
 /// Dropping it rolls the read transaction back. A view cannot write, so a failed rollback leaves
 /// nothing behind on the shared connection, and does not poison the db.

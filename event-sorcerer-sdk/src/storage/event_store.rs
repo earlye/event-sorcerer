@@ -76,6 +76,7 @@ pub const INIT_SQL: &str = "\
     ); \
     CREATE INDEX IF NOT EXISTS es_events_topic_log_index ON es_events (topic, log_index); \
     CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id); \
+    CREATE INDEX IF NOT EXISTS es_events_position ON es_events (log_index, part); \
     CREATE TABLE IF NOT EXISTS es_link_edges ( \
         link_key TEXT NOT NULL, \
         target_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
@@ -395,7 +396,8 @@ pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
 
 /// At most `limit` events from `table` ([`EVENTS_TABLE`] or [`STAGING_TABLE`]) past `after`, in
 /// position order. A checkpoint is read and restored page by page so that no step holds the
-/// whole store in memory.
+/// whole store in memory. Both tables are indexed on `(log_index, part)`, so a page seeks to
+/// `after` rather than sorting the table.
 pub fn read_page(
     conn: &Conn,
     table: &str,
@@ -409,7 +411,7 @@ pub fn read_page(
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
            FROM {table} \
-          WHERE log_index > ?1 OR (log_index = ?1 AND part > ?2) \
+          WHERE log_index >= ?1 AND (log_index > ?1 OR part > ?2) \
           ORDER BY log_index, part LIMIT ?3"
     ))?)?;
     stmt.bind_at(position(1), Value::from_i64(index))?;

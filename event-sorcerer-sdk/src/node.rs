@@ -484,7 +484,11 @@ impl EventSorcererNode {
 
     /// The checkpoint that this member has staged, which it reports to a leader that is about
     /// to send one (`crate::storage::checkpoint`).
+    ///
+    /// Waits for any receive in progress, so that a leader whose connection has just dropped
+    /// sees what that connection delivered, not the staging from before it.
     pub async fn staged_checkpoint(&self) -> Result<Option<Staged>, ReceiveError> {
+        let _receiving = self.state_machine.lock_receiving().await;
         self.state_machine.staged_checkpoint().await
     }
 
@@ -511,7 +515,10 @@ impl EventSorcererNode {
             snapshot: Box::new(CheckpointData::Received(received)),
         };
         let answer = self.raft.install_full_snapshot(vote, snapshot).await;
-        self.state_machine.discard_checkpoint(id).await?;
+        // openraft's answer stands either way; the next checkpoint clears stale staging.
+        if let Err(e) = self.state_machine.discard_checkpoint(id).await {
+            tracing::warn!(checkpoint = %id, error = %e, "discarding a declined checkpoint failed");
+        }
         Ok(answer)
     }
 

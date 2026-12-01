@@ -1,7 +1,6 @@
 //! The body of the `append` RAFT peer RPC. See
 //! `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` for why this is not JSON.
-//! A checkpoint used to travel in this frame too; it is now a stream of its own
-//! (`crate::storage::checkpoint`).
+//! A checkpoint does not use this frame; see `crate::storage::checkpoint`.
 //!
 //! ```text
 //! digest length  8 bytes, u64 little-endian

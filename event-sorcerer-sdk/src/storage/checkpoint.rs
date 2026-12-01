@@ -55,9 +55,10 @@
 //!    staging and starts again.
 //!
 //! The follower stages events in batched commits ([`receive`]), and when a connection drops it
-//! also commits every complete document it has, so the next handshake reports them. A handshake
-//! that overtakes that last commit reports less than is staged; the follower skips the events it
-//! already holds. `full_snapshot` gives up on a checkpoint when a connection drops without moving
+//! also commits every complete document it has, so the next handshake reports them. The
+//! handshake waits for a receive in progress to finish, so that a leader that noticed the drop
+//! first does not see the staging from before it and give up. A stream that starts before what
+//! is staged is still accepted: the follower skips the events it already holds. `full_snapshot` gives up on a checkpoint when a connection drops without moving
 //! the staged position, and openraft starts over with a new one later. Resume never
 //! crosses `full_snapshot` calls: openraft marks the follower caught up to the `last_log_id` of
 //! the checkpoint it passed to that call, and the view closes when the call returns.
@@ -117,9 +118,15 @@ const SEND_PAGE: u64 = 32;
 const STAGE_BATCH_EVENTS: usize = 256;
 const STAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
-/// A header block longer than this is refused rather than buffered while waiting for its end.
-/// An event's headers are a few lines, but `es-links` can make them long.
+/// While no blank line has arrived, a buffer longer than this is refused rather than kept waiting
+/// for the end of its header block. An event's headers are a few lines, but `es-links` can make
+/// them long.
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
+
+/// How long either side of a transfer waits for the stream to move before it treats the
+/// connection as dropped. Without it, a peer that vanishes without closing the connection would
+/// hold the follower's receive, and with it every later checkpoint, forever.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// openraft's `SnapshotData`.
 pub enum CheckpointData {
@@ -224,6 +231,18 @@ impl Source {
             let stored: Headers = serde_json::from_slice(&event.headers).map_err(|e| {
                 LimboError::ConversionError(format!("corrupt headers on event {}: {e}", event.id))
             })?;
+            // The follower would read such a header as bookkeeping. Validation refuses them at
+            // ingest, so one here was stored before that check existed.
+            if let Some((name, _)) = stored
+                .iter()
+                .find(|(name, _)| name.starts_with(bundle::ES_META_PREFIX))
+            {
+                return Err(LimboError::ConversionError(format!(
+                    "event {} has a stored header {name} under the reserved {} prefix",
+                    event.id,
+                    bundle::ES_META_PREFIX
+                )));
+            }
             let mut meta = Headers::new();
             meta.push(CHECKPOINT_ID, self.id.to_string());
             meta.push(LOG_INDEX, event.log_index.to_string());
@@ -294,7 +313,12 @@ pub fn documents(
             };
             Some(match produced {
                 Ok((doc, next)) => (Ok(Bytes::from(doc)), next),
-                Err(e) => (Err(e), Next::Done),
+                Err(e) => {
+                    // The transport reports this only as a failed request, so the cause is
+                    // logged here.
+                    tracing::error!(checkpoint = %source.id, error = %e, "reading the checkpoint view failed; ending the stream");
+                    (Err(e), Next::Done)
+                }
             })
         }
     })
@@ -395,13 +419,20 @@ impl Document {
                 stored.push(name.to_string(), value.to_string());
             }
         }
-        let field = |name| stored.get(name).unwrap_or_default().to_string();
+        let field = |name: &str| {
+            stored.get(name).map(str::to_string).ok_or_else(|| {
+                malformed(format!(
+                    "the event at {LOG_INDEX} {:?} has no {name}",
+                    self.headers.get(LOG_INDEX)
+                ))
+            })
+        };
         Ok(StoredEvent {
-            id: field(bundle::ES_ID),
+            id: field(bundle::ES_ID)?,
             log_index: self.parsed(LOG_INDEX)?,
             part: self.parsed(PART)?,
-            topic: field(bundle::ES_TOPIC),
-            event_kind: field(bundle::ES_EVENT_KIND),
+            topic: field(bundle::ES_TOPIC)?,
+            event_kind: field(bundle::ES_EVENT_KIND)?,
             headers: serde_json::to_vec(&stored).map_err(storage)?,
             body: self.body.to_vec(),
             ingested_at: self.parsed(INGESTED_AT)?,
@@ -520,19 +551,23 @@ where
     S: Stream<Item = Result<Bytes, E>>,
     E: std::fmt::Display,
 {
+    receive_with_idle(db, body, IDLE_TIMEOUT).await
+}
+
+/// [`receive`], waiting at most `idle` for each chunk of the stream.
+pub(super) async fn receive_with_idle<S, E>(
+    db: &Handle,
+    body: S,
+    idle: std::time::Duration,
+) -> Result<Received, ReceiveError>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: std::fmt::Display,
+{
     let mut body = std::pin::pin!(body);
     let mut reader = DocumentReader::default();
 
-    let header = loop {
-        if let Some(doc) = reader.next()? {
-            break doc;
-        }
-        match body.next().await {
-            Some(Ok(chunk)) => reader.push(&chunk),
-            Some(Err(e)) => return Err(ReceiveError::Interrupted(e.to_string())),
-            None => return Err(ReceiveError::Interrupted("no header document".into())),
-        }
-    };
+    let header = next_document(&mut reader, &mut body, idle, "no header document").await?;
     let id: Uuid = header.parsed(CHECKPOINT_ID)?;
     let events: u64 = header.parsed(EVENTS)?;
     let meta = SnapshotMeta {
@@ -568,65 +603,98 @@ where
     };
     let mut previous: Option<Position> = None;
     loop {
-        while let Some(doc) = reader.next()? {
-            let doc_id: Uuid = doc.parsed(CHECKPOINT_ID)?;
-            if doc_id != id {
-                return Err(malformed(format!(
-                    "a document of checkpoint {doc_id} inside checkpoint {id}"
-                )));
-            }
-            if doc.headers.contains(END_ID) {
-                let end_id: Uuid = doc.parsed(END_ID)?;
-                let end_events: u64 = doc.parsed(EVENTS)?;
-                batch.commit(db).await?;
-                let staged = {
-                    let conn = db.read().await.map_err(storage)?;
-                    event_store::count(&conn, event_store::STAGING_TABLE).map_err(storage)?
-                };
-                if end_id != id || end_events != events || staged != events {
-                    return Err(malformed(format!(
-                        "the end document names checkpoint {end_id} with {end_events} events; \
-                         checkpoint {id} promised {events}, and {staged} are staged"
+        let doc = match next_document(
+            &mut reader,
+            &mut body,
+            idle,
+            "the stream ended before the end document",
+        )
+        .await
+        {
+            Ok(doc) => doc,
+            Err(ReceiveError::Interrupted(why)) => {
+                if let Err(e) = batch.commit(db).await {
+                    return Err(ReceiveError::Storage(format!(
+                        "{e}, after the stream was cut off: {why}"
                     )));
                 }
-                return Ok(Received {
-                    id,
-                    meta,
-                    purges: contents.purges,
-                    config: contents.config,
-                });
+                return Err(ReceiveError::Interrupted(why));
             }
-            let event = doc.event()?;
-            let position = (event.log_index, event.part);
-            if previous.is_some_and(|previous| position <= previous) {
+            Err(e) => return Err(e),
+        };
+        let doc_id: Uuid = doc.parsed(CHECKPOINT_ID)?;
+        if doc_id != id {
+            return Err(malformed(format!(
+                "a document of checkpoint {doc_id} inside checkpoint {id}"
+            )));
+        }
+        if doc.headers.contains(END_ID) {
+            let end_id: Uuid = doc.parsed(END_ID)?;
+            let end_events: u64 = doc.parsed(EVENTS)?;
+            batch.commit(db).await?;
+            let staged = {
+                let conn = db.read().await.map_err(storage)?;
+                event_store::count(&conn, event_store::STAGING_TABLE).map_err(storage)?
+            };
+            if end_id != id || end_events != events || staged != events {
                 return Err(malformed(format!(
-                    "event {position:?} is not past {previous:?}"
+                    "the end document names checkpoint {end_id} with {end_events} events; \
+                     checkpoint {id} promised {events}, and {staged} are staged"
                 )));
             }
-            previous = Some(position);
-            // A handshake can report less than is staged, when it overtakes the commit of a
-            // connection that has just dropped. The events in between are already here.
-            if through.is_some_and(|through| position <= through) {
-                continue;
-            }
-            batch.through = Some(position);
-            batch.bytes += event.body.len();
-            batch.events.push(event);
-            if batch.is_full() {
-                batch.commit(db).await?;
-            }
+            return Ok(Received {
+                id,
+                meta,
+                purges: contents.purges,
+                config: contents.config,
+            });
         }
-        match body.next().await {
-            Some(Ok(chunk)) => reader.push(&chunk),
-            Some(Err(e)) => {
-                batch.commit(db).await?;
-                return Err(ReceiveError::Interrupted(e.to_string()));
-            }
-            None => {
-                batch.commit(db).await?;
-                return Err(ReceiveError::Interrupted(
-                    "the stream ended before the end document".into(),
-                ));
+        let event = doc.event()?;
+        let position = (event.log_index, event.part);
+        if previous.is_some_and(|previous| position <= previous) {
+            return Err(malformed(format!(
+                "event {position:?} is not past {previous:?}"
+            )));
+        }
+        previous = Some(position);
+        // A stream that starts before what is staged is accepted; the events in between are
+        // already here.
+        if through.is_some_and(|through| position <= through) {
+            continue;
+        }
+        batch.through = Some(position);
+        batch.bytes += event.body.len();
+        batch.events.push(event);
+        if batch.is_full() {
+            batch.commit(db).await?;
+        }
+    }
+}
+
+/// The next whole document of `body`, reading more of it as needed. A stream that fails, ends,
+/// or sends nothing for `idle` is `Interrupted`; `ended` says why when it ends.
+async fn next_document<S, E>(
+    reader: &mut DocumentReader,
+    body: &mut std::pin::Pin<&mut S>,
+    idle: std::time::Duration,
+    ended: &str,
+) -> Result<Document, ReceiveError>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: std::fmt::Display,
+{
+    loop {
+        if let Some(doc) = reader.next()? {
+            return Ok(doc);
+        }
+        match tokio::time::timeout(idle, body.next()).await {
+            Ok(Some(Ok(chunk))) => reader.push(&chunk),
+            Ok(Some(Err(e))) => return Err(ReceiveError::Interrupted(e.to_string())),
+            Ok(None) => return Err(ReceiveError::Interrupted(ended.into())),
+            Err(_) => {
+                return Err(ReceiveError::Interrupted(format!(
+                    "nothing arrived for {idle:?}"
+                )))
             }
         }
     }

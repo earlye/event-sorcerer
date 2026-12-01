@@ -8,7 +8,7 @@ Raised on 2026-11-30 while grilling
 `demux::apply_bundle` parses each bundle into events and stores, per
 event, its headers as a JSON-encoded ordered list of pairs plus its
 body. The module doc of `event-sorcerer-sdk/src/storage/state_machine.rs`
-(lines 5-8) says that nothing retains the raw multipart message after
+says that nothing retains the raw multipart message after
 apply, because the RAFT log already holds the stamped bundle. The log's
 copy disappears when the log is compacted.
 

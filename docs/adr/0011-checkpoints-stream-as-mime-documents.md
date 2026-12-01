@@ -21,9 +21,10 @@ serialized with one `serde_json::to_vec`. Event bodies are bytes, so
 JSON wrote them as arrays of decimal numbers (about 4x), and the
 persisted copy, `StoredSnapshot`, was JSON-encoded a second time. The
 whole store was held in memory, then sent in openraft's 3 MiB chunks,
-each cancelled after 200 ms. ADR
-`0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` fixed how a
-chunk travels, not what a checkpoint contains.
+each cancelled after 200 ms. The binary frame in `network/frame.rs`,
+which ADR `0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`
+introduced for `append`, also carried those chunks. It changed how a
+chunk travelled, not what a checkpoint contains.
 
 ## Decision
 
@@ -36,8 +37,8 @@ chunk travels, not what a checkpoint contains.
   names survive), followed by `es-meta-log-index`, `es-meta-part`,
   `es-meta-ingested-at` and `es-meta-delete-after`, then the body
   verbatim. Events may hold arbitrary data and formatting. We chose
-  this over a binary digest beside each part (the ADR 0008 shape)
-  because the stream should read as plain HTTP-like messages rather
+  this over a binary digest beside each part (the shape of the
+  `network/frame.rs` frame) because the stream should read as plain HTTP-like messages rather
   than carry an intermediary frame.
 - **The stream marks its own end.** A checkpoint is often the start of
   a subscription, so closing the stream cannot signal the end. Clients
@@ -55,8 +56,11 @@ chunk travels, not what a checkpoint contains.
   `es-meta-checkpoint-id`. The follower stages records in batched
   commits and, on each connection, reports the id and last
   `(log_index, part)` it holds. The leader sends the rest if it still
-  holds that checkpoint's reader, or declares it dead and starts a new
-  one, and the follower then discards its staging. Installing swaps
+  holds that checkpoint's reader. Otherwise it sends its own
+  checkpoint from the start, and the new id in its header document
+  tells the follower to discard its staging. A leader gives up on a
+  checkpoint when a connection drops without moving the staged
+  position; openraft starts a new checkpoint later. Installing swaps
   the staged rows in with one transaction.
 
 ## Consequences
@@ -73,5 +77,6 @@ chunk travels, not what a checkpoint contains.
   and a reader lives no longer than its `full_snapshot` call.
 - Catching up over a flaky connection no longer restarts from the
   first event after every drop.
-- The chunked `install_snapshot` route and the ADR 0008 snapshot
-  frame are removed; openraft's `generic-snapshot-data` feature is on.
+- The chunked `install_snapshot` route and the snapshot frame in
+  `network/frame.rs` are removed; openraft's `generic-snapshot-data`
+  feature is on.

@@ -95,21 +95,23 @@ Out of scope: retaining each bundle's raw MIME bytes after apply
 
 ## Relevant files
 
+- `event-sorcerer-sdk/src/storage/checkpoint.rs` — the wire format,
+  `Source`, `receive`, staging and resume.
 - `event-sorcerer-sdk/src/storage/state_machine.rs` — `build_snapshot`,
-  `get_current_snapshot`, `begin_receiving_snapshot`,
-  `install_snapshot`, `StoredSnapshot`, `Checkpoint`.
-- `event-sorcerer-sdk/src/storage/turso_db.rs` — the single mutex-guarded
-  connection; a reader connection is new.
-- `event-sorcerer-sdk/src/storage/event_store.rs` — `read_all`,
-  `SELECT_EVENTS`, `replace_all`.
-- `event-sorcerer-sdk/src/bundle/mod.rs` — `es-*` constants, `validate`.
+  `get_current_snapshot`, `install_snapshot`.
+- `event-sorcerer-sdk/src/storage/turso_db.rs` — `View`, a read
+  transaction on a connection of its own.
+- `event-sorcerer-sdk/src/storage/event_store.rs` — `read_page`,
+  `stage`, `replace_all_from_staging`.
+- `event-sorcerer-sdk/src/bundle/mod.rs`, `bundle/validate.rs` —
+  `ES_META_PREFIX` and its check.
 - `event-sorcerer-sdk/src/types.rs` — `declare_raft_types!`
   (`SnapshotData`).
-- `event-sorcerer-sdk/src/network.rs`, `network/frame.rs` — peer
-  transport.
-- `api/src/routes/...` — the snapshot handler.
-- `event-sorcerer-sdk/src/node.rs` — the openraft `Config`; snapshot
-  settings are openraft defaults.
+- `event-sorcerer-sdk/src/network.rs` — `full_snapshot` and the resume
+  loop.
+- `event-sorcerer-sdk/src/routes.rs` — the `checkpoint` route.
+- `event-sorcerer-sdk/src/node.rs` — `CheckpointPolicy`,
+  `receive_checkpoint`.
 
 ## Grill Log
 

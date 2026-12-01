@@ -12,6 +12,8 @@ pub use turso_db::Freshness;
 pub use turso_db::Storage;
 
 #[cfg(test)]
+pub(crate) use state_machine::tests as state_machine_tests;
+#[cfg(test)]
 pub(crate) use turso_db::scratch_storage;
 
 use openraft::StorageError;

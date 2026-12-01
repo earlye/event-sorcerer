@@ -1,6 +1,6 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_events`, `es_link_edges`, `es_evict_purges` and `es_group_config` tables of the group db
-//! (`turso_db`).
+//! `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config` and
+//! `es_checkpoint_staging` tables of the group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
@@ -433,7 +433,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bundle;
     use crate::bundle::{Bundle, Headers, Part};
@@ -448,13 +448,13 @@ mod tests {
     use openraft::Entry;
     use std::sync::Mutex;
 
-    fn leader_stamped(parts: Vec<Part>) -> Vec<u8> {
+    pub(crate) fn leader_stamped(parts: Vec<Part>) -> Vec<u8> {
         let mut bundle = Bundle::new(Headers::new(), parts);
         bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
         bundle::encode(&bundle)
     }
 
-    fn event(n: u8, body: &str) -> Part<'static> {
+    pub(crate) fn event(n: u8, body: &str) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
@@ -462,13 +462,13 @@ mod tests {
         Part::new(headers, body.as_bytes().to_vec())
     }
 
-    fn open(storage: &Storage) -> StateMachineStore {
+    pub(crate) fn open(storage: &Storage) -> StateMachineStore {
         let (_log, state_machine, _) =
             storage::open(storage, GroupId::nil(), NodeId::nil()).expect("open");
         state_machine
     }
 
-    fn entry(index: u64, message: Vec<u8>) -> Entry<TypeConfig> {
+    pub(crate) fn entry(index: u64, message: Vec<u8>) -> Entry<TypeConfig> {
         Entry {
             log_id: LogId::new(CommittedLeaderId::new(1, NodeId::nil()), index),
             payload: EntryPayload::Normal(AppRequest {
@@ -479,7 +479,7 @@ mod tests {
 
     /// The current checkpoint of `source`: its meta, and its view, shared the way
     /// `full_snapshot` shares it across connections.
-    async fn checkpoint_of(
+    pub(crate) async fn checkpoint_of(
         source: &mut StateMachineStore,
     ) -> (SnapshotMeta<NodeId, Node>, Arc<Mutex<Source>>) {
         let snapshot = source
@@ -494,7 +494,10 @@ mod tests {
     }
 
     /// Every byte of the stream of `view`'s checkpoint past `after`.
-    async fn stream_bytes(view: &Arc<Mutex<Source>>, after: Option<Position>) -> Vec<u8> {
+    pub(crate) async fn stream_bytes(
+        view: &Arc<Mutex<Source>>,
+        after: Option<Position>,
+    ) -> Vec<u8> {
         checkpoint::documents(view.clone(), after)
             .map(|chunk| chunk.expect("read the view"))
             .fold(Vec::new(), |mut out, chunk| async move {
@@ -506,7 +509,7 @@ mod tests {
 
     /// `bytes` as a stream that arrives in small chunks, so that documents straddle them, and
     /// that then fails if `drops`.
-    fn arriving(bytes: &[u8], drops: bool) -> impl Stream<Item = Result<Bytes, String>> {
+    pub(crate) fn arriving(bytes: &[u8], drops: bool) -> impl Stream<Item = Result<Bytes, String>> {
         let mut chunks: Vec<Result<Bytes, String>> = bytes
             .chunks(7)
             .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
@@ -556,7 +559,7 @@ mod tests {
     /// A body that no text encoding survives, holding what a reader scanning for a delimiter
     /// would stop at, in a part that carries a `content-length` of its own, which must not be
     /// read as the framing.
-    fn binary(n: u8) -> Part<'static> {
+    pub(crate) fn binary(n: u8) -> Part<'static> {
         let mut part = event(n, "");
         part.headers.push("content-length", "3");
         part.body = [
@@ -690,7 +693,7 @@ mod tests {
     }
 
     /// One binary event per entry, so that a stream spans several pages.
-    async fn many_events(store: &mut StateMachineStore, count: u8) {
+    pub(crate) async fn many_events(store: &mut StateMachineStore, count: u8) {
         let entries = (1..=count)
             .map(|n| entry(u64::from(n), leader_stamped(vec![binary(n)])))
             .collect::<Vec<_>>();
@@ -840,6 +843,119 @@ mod tests {
             event_store::count(&conn, event_store::STAGING_TABLE).expect("count"),
             0
         );
+    }
+
+    /// One text event per entry, so that a stream can be edited as text.
+    async fn text_events(store: &mut StateMachineStore, count: u8) {
+        let entries = (1..=count)
+            .map(|n| {
+                let body = format!("body {n}");
+                entry(u64::from(n), leader_stamped(vec![event(n, &body)]))
+            })
+            .collect::<Vec<_>>();
+        store.apply(entries).await.expect("apply");
+    }
+
+    /// Documents that do not make a checkpoint are refused before any of their events reach the
+    /// store.
+    #[tokio::test]
+    async fn malformed_documents_are_refused() {
+        let mut source = open(&scratch_storage());
+        text_events(&mut source, 3).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = String::from_utf8(stream_bytes(&view, None).await).expect("text events");
+        let id = view.lock().unwrap().id().to_string();
+        let other = uuid::Uuid::now_v7().to_string();
+        let second = format!("es-meta-checkpoint-id: {id}\r\nes-meta-log-index: 2\r\n");
+        let second_es_id = format!("{}: {}\r\n", bundle::ES_ID, uuid::Uuid::from_bytes([2; 16]));
+        let cases = [
+            (
+                "a document of another checkpoint",
+                second.clone(),
+                second.replace(&id, &other),
+            ),
+            (
+                "an event that is not past the one before",
+                "es-meta-log-index: 2\r\n".to_string(),
+                "es-meta-log-index: 1\r\n".to_string(),
+            ),
+            (
+                "an end document naming another checkpoint",
+                format!("es-meta-checkpoint-end-id: {id}"),
+                format!("es-meta-checkpoint-end-id: {other}"),
+            ),
+            ("an event with no es-id", second_es_id, String::new()),
+            (
+                "a Content-Length that does not parse",
+                "Content-Length: ".to_string(),
+                "Content-Length: x".to_string(),
+            ),
+        ];
+
+        let target = open(&scratch_storage());
+        for (case, from, to) in cases {
+            assert!(
+                whole.contains(&from),
+                "{case}: {from:?} is not in the stream"
+            );
+            let tampered = whole.replacen(&from, &to, 1);
+            let err = target
+                .receive_checkpoint(arriving(tampered.as_bytes(), false))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case} was accepted"));
+            assert!(matches!(err, ReceiveError::Malformed(_)), "{case}: {err}");
+        }
+        assert_eq!(target.read_events().await.expect("read target"), vec![]);
+    }
+
+    /// A stream that stops moving without closing counts as dropped: what arrived is staged for a
+    /// resume, and the receive returns rather than holding the follower's staging forever.
+    #[tokio::test]
+    async fn a_stalled_stream_is_dropped() {
+        let mut source = open(&scratch_storage());
+        many_events(&mut source, 20).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+
+        let target = open(&scratch_storage());
+        let stalled = arriving(&whole[..whole.len() / 2], false).chain(futures::stream::pending());
+        let err = checkpoint::receive_with_idle(
+            &target.db,
+            stalled,
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .err()
+        .expect("a stalled stream");
+        assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
+        assert!(resume_point(&target, &view).await.is_some());
+    }
+
+    /// An event stored with a header under the reserved prefix, from before ingest refused them,
+    /// fails the leader's stream rather than reaching a follower that would read it as
+    /// bookkeeping.
+    #[tokio::test]
+    async fn a_stored_reserved_header_fails_the_stream() {
+        let mut source = open(&scratch_storage());
+        text_events(&mut source, 1).await;
+        let stored = source.read_events().await.expect("read source");
+        let mut headers: Headers = serde_json::from_slice(&stored[0].headers).expect("headers");
+        headers.push("es-meta-log-index", "99");
+        let hex: String = serde_json::to_vec(&headers)
+            .expect("encode")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let tx = source.db.begin().await.expect("begin");
+        tx.execute(Sql::new(format!("UPDATE es_events SET headers = X'{hex}'")).expect("checked"))
+            .expect("update");
+        tx.commit().expect("commit");
+
+        let (_, view) = checkpoint_of(&mut source).await;
+        let items: Vec<_> = checkpoint::documents(view, None).collect().await;
+        assert!(items[0].is_ok(), "the header document");
+        assert!(items.last().expect("an item").is_err(), "the event page");
     }
 
     fn linking(n: u8, body: &str, key: &str, target: u8) -> Part<'static> {
