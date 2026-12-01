@@ -14,6 +14,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
+use openraft::ChangeMembers;
 use openraft::Config;
 use openraft::Raft;
 use openraft::RaftMetrics;
@@ -361,8 +362,8 @@ impl EventSorcererNode {
     /// Initializes a pristine cluster with the given member set (which may be just this node,
     /// for single-member mode). Per openraft's own docs, `initialize()` "will work for
     /// single-node or multi-node cluster formation" and "should be called with all discovered
-    /// nodes" directly — no separate add_learner/change_membership dance is needed for initial
-    /// formation; those remain useful later for dynamically growing an already-running cluster.
+    /// nodes" directly, so initial bootstrap does not need separate add_learner and
+    /// promote_learners calls. Those remain useful later for growing an already-running cluster.
     ///
     /// `InitializeError::NotAllowed` is reported as [`Bootstrapped::AlreadyInitialized`] rather
     /// than as an error: that's the sole case openraft's own docs say is safe to ignore. It is
@@ -398,9 +399,46 @@ impl EventSorcererNode {
         Ok(())
     }
 
-    pub async fn change_membership(&self, members: BTreeSet<NodeId>) -> anyhow::Result<()> {
-        self.raft.change_membership(members, false).await?;
-        Ok(())
+    /// Removes `ids` from the voters. A removed voter does not stay on as a learner. An id that
+    /// is not a voter is skipped, so a retry after a lost reply succeeds again. Returns the voter
+    /// set after the change, so a voter whose id the caller mistyped is still listed.
+    ///
+    /// openraft refuses a request (including a retry) that arrives while an earlier membership
+    /// change is still being committed; retry until it succeeds. If an earlier change was
+    /// interrupted, the metrics show two configs, and a retry completes the change. Send every
+    /// retry to the current leader, as the metrics of any member name it. A former leader that
+    /// removed its own id is no longer the leader and may not know the new one.
+    ///
+    /// openraft refuses to remove every voter. Removing the leader is allowed: it commits the
+    /// change and steps down.
+    pub async fn remove_voters(&self, ids: BTreeSet<NodeId>) -> anyhow::Result<BTreeSet<NodeId>> {
+        self.change_voters(ChangeMembers::RemoveVoters(ids)).await
+    }
+
+    /// Promotes the learners `ids` to voters. An id that is already a voter is skipped, so a
+    /// retry after a lost reply succeeds again. An id that is neither a learner nor a voter is
+    /// refused by openraft. Returns the voter set after the change.
+    ///
+    /// openraft refuses a request (including a retry) that arrives while an earlier membership
+    /// change is still being committed; retry until it succeeds. If an earlier change was
+    /// interrupted, the metrics show two configs, and a retry completes the change. Send every
+    /// retry to the current leader, as the metrics of any member name it.
+    pub async fn promote_learners(
+        &self,
+        ids: BTreeSet<NodeId>,
+    ) -> anyhow::Result<BTreeSet<NodeId>> {
+        self.change_voters(ChangeMembers::AddVoterIds(ids)).await
+    }
+
+    async fn change_voters(
+        &self,
+        change: ChangeMembers<NodeId, Node>,
+    ) -> anyhow::Result<BTreeSet<NodeId>> {
+        let res = self.raft.change_membership(change, false).await?;
+        let membership = res
+            .membership
+            .context("openraft returned no membership for a membership change")?;
+        Ok(membership.voter_ids().collect())
     }
 
     pub fn metrics(&self) -> RaftMetrics<NodeId, Node> {

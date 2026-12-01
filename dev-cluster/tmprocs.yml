@@ -13,16 +13,25 @@
 # changed. The recommended recovery order
 # (docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery):
 #   1. Keep the wiped node stopped.
-#   2. POST the leader's `/cluster/{group}/change-membership` with the voter set from its
-#      `/cluster/{group}/metrics`, minus the old id. The route takes the whole set, not an id to
-#      remove.
+#   2. POST `["<old id>"]` to the leader's `/cluster/{group}/remove-voters`. The response lists
+#      the voters after the change; check that the old id is gone from it.
 #   3. Start the node. For node A, drop `--bootstrap-group` first: with it, a fresh A finds B and
 #      C running the group and refuses to serve it, which would also block step 4.
 #   4. Read the node's new id from its own `/cluster/{group}/metrics`, and POST
 #      `{"id": "<new id>", "base_url": "<its RAFT URL, e.g. http://127.0.0.1:9002/raft/{group}>"}`
 #      to the leader's `/cluster/{group}/add-learner`.
-#   5. POST `/cluster/{group}/change-membership` again with the new id included, to make it a
-#      voter.
+#   5. POST `["<new id>"]` to the leader's `/cluster/{group}/promote-learners`, to make it a voter.
+#      The response lists the voters after the change.
+#
+# Both voter routes are safe to retry: an id that is already removed, or already a voter, is
+# skipped. A request (including a retry) that arrives while an earlier membership change is still
+# being committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
+# `/cluster/{group}/metrics` shows two configs, and a retry completes the change. Promoting an id
+# that is not a learner, removing every voter, or sending an empty array gets a 400 and changes
+# nothing. A follower that knows the leader answers 307 with the same route on the leader in
+# `Location` (`curl -L` follows it); a node that knows no leader answers 503. `current_leader` in
+# any member's `/cluster/{group}/metrics` names the leader. A former leader that removed its own id
+# is no longer the leader and may not know the new one, so ask a remaining member.
 #
 # tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
 # is why this lives in its own subdirectory rather than the repo root alongside dev-single/.

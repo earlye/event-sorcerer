@@ -211,7 +211,7 @@ cross-boundary debugging.
 **Design constraint, corrected 2026-09-03.** The earlier form of this
 said `event-sorcerer-sdk`'s public API "must stay FFI-expressible while
 it is still unwritten." Both halves were wrong: the API is written
-(`EventSorcererNode::{new,submit,read_applied,bootstrap,add_learner,change_membership,metrics,shutdown}`,
+(`EventSorcererNode::{new,submit,read_applied,bootstrap,add_learner,remove_voters,promote_learners,metrics,shutdown}`,
 plus `raft_router` and `TypeConfig`), and it is already FFI-hostile —
 `pub raft: Raft<TypeConfig>` as a public field, `anyhow::Result`
 returns, `RaftMetrics<NodeId, Node>`, `url::Url` and `&Path`

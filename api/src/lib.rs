@@ -264,10 +264,10 @@ pub fn spawn_bootstrap(
                 "this node holds no state for group {group}, but {} already report it \
                  initialized, so creating it here would fork the group. To rejoin this node: \
                  restart it without --bootstrap-group {group}; then, on the group's leader, \
-                 remove this member's old id with /cluster/{group}/change-membership, add \
+                 remove this member's old id with /cluster/{group}/remove-voters, add \
                  this node with /cluster/{group}/add-learner under its new id {self_id} and \
                  its RAFT URL for this group, {self_url}, then make it a voter with \
-                 /cluster/{group}/change-membership",
+                 /cluster/{group}/promote-learners",
                 initialized.join(", "),
             );
             tracing::error!(%group, %reason, "refusing to serve group");

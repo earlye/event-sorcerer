@@ -32,17 +32,22 @@ use super::GroupNode;
 use super::Groups;
 use super::WriteResponseBody;
 
-/// The last path segment of the two membership routes, `/cluster/{group}/<action>`.
+/// The last path segment of the three membership routes, `/cluster/{group}/<action>`.
 const ADD_LEARNER: &str = "add-learner";
-const CHANGE_MEMBERSHIP: &str = "change-membership";
+const REMOVE_VOTERS: &str = "remove-voters";
+const PROMOTE_LEARNERS: &str = "promote-learners";
 
 pub fn router() -> Router<Groups> {
     Router::new()
         .route("/cluster/:group/init", post(init))
         .route(&format!("/cluster/:group/{ADD_LEARNER}"), post(add_learner))
         .route(
-            &format!("/cluster/:group/{CHANGE_MEMBERSHIP}"),
-            post(change_membership),
+            &format!("/cluster/:group/{REMOVE_VOTERS}"),
+            post(remove_voters),
+        )
+        .route(
+            &format!("/cluster/:group/{PROMOTE_LEARNERS}"),
+            post(promote_learners),
         )
         .route("/cluster/:group/metrics", get(metrics))
 }
@@ -62,7 +67,7 @@ struct InitResponse {
 ///
 /// - **`multipart/x-es-bundle`**: the group's bootstrap bundle
 ///   (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`), and this node alone as
-///   the first member. Grow the group afterwards with `add-learner` and `change-membership`.
+///   the first member. Grow the group afterwards with `add-learner` and `promote-learners`.
 /// - **Anything else**: a JSON list of `(id, url)` member pairs, which initializes with that full
 ///   member set directly; an empty body or an empty list means this node alone. Both are valid
 ///   per openraft's own `initialize()` semantics (see `EventSorcererNode::bootstrap`'s doc
@@ -186,22 +191,85 @@ async fn add_learner(
         .map_err(|e| membership_refusal(node.group_id, ADD_LEARNER, e))
 }
 
-async fn change_membership(
+/// Takes a JSON array of voter ids to remove, and responds with the voter set after the change.
+/// An id that is not a voter is skipped, so a retry after a lost reply gets a 200 again. A
+/// mistyped id also gets a 200, and the response still lists the voter that was meant. An empty
+/// array, or one that would remove every voter, is a 400.
+///
+/// A request (including a retry) that arrives while an earlier membership change is still being
+/// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
+/// `/cluster/{group}/metrics` shows two configs, and a retry completes the change. A follower
+/// that knows the leader answers 307 to the same route on the leader, so send every retry there,
+/// or to the member that `current_leader` in `/cluster/{group}/metrics` names. A former leader
+/// that removed its own id is no longer the leader and may not know the new one, so it can
+/// answer 503; read `current_leader` from a remaining member instead.
+async fn remove_voters(
     GroupNode(node): GroupNode,
-    Json(members): Json<BTreeSet<Uuid>>,
-) -> Result<Json<()>, Response> {
-    node.change_membership(members)
-        .await
+    Json(ids): Json<BTreeSet<Uuid>>,
+) -> Result<Json<BTreeSet<Uuid>>, Response> {
+    require_ids(&ids).map_err(IntoResponse::into_response)?;
+    let result = node.remove_voters(ids.clone()).await;
+    log_voter_change(node.group_id, REMOVE_VOTERS, &ids, &result);
+    result
         .map(Json)
-        .map_err(|e| membership_refusal(node.group_id, CHANGE_MEMBERSHIP, e))
+        .map_err(|e| membership_refusal(node.group_id, REMOVE_VOTERS, e))
 }
 
-/// Maps a failed `add-learner` or `change-membership` to a status, the way `init` maps its own
-/// errors. `action` is the route's last segment; a redirect repeats the same
+/// Takes a JSON array of learner ids to promote, and responds with the voter set after the
+/// change. An id that is already a voter is skipped, so a retry after a lost reply gets a 200
+/// again. An id that is neither a learner nor a voter fails the whole request with a 400. An
+/// empty array is a 400.
+///
+/// A request (including a retry) that arrives while an earlier membership change is still being
+/// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
+/// `/cluster/{group}/metrics` shows two configs, and a retry completes the change. A follower
+/// that knows the leader answers 307 to the same route on the leader, so send every retry there,
+/// or to the member that `current_leader` in `/cluster/{group}/metrics` names.
+async fn promote_learners(
+    GroupNode(node): GroupNode,
+    Json(ids): Json<BTreeSet<Uuid>>,
+) -> Result<Json<BTreeSet<Uuid>>, Response> {
+    require_ids(&ids).map_err(IntoResponse::into_response)?;
+    let result = node.promote_learners(ids.clone()).await;
+    log_voter_change(node.group_id, PROMOTE_LEARNERS, &ids, &result);
+    result
+        .map(Json)
+        .map_err(|e| membership_refusal(node.group_id, PROMOTE_LEARNERS, e))
+}
+
+fn log_voter_change(
+    group: GroupId,
+    action: &str,
+    requested: &BTreeSet<Uuid>,
+    result: &anyhow::Result<BTreeSet<Uuid>>,
+) {
+    if let Ok(voters) = result {
+        tracing::info!(
+            operation = format!("cluster/{action}"),
+            group = %group,
+            ?requested,
+            ?voters,
+            "voter change committed"
+        );
+    }
+}
+
+fn require_ids(ids: &BTreeSet<Uuid>) -> Result<(), (StatusCode, &'static str)> {
+    if ids.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "the request must name at least one member id",
+        ));
+    }
+    Ok(())
+}
+
+/// Maps a failed `add-learner`, `remove-voters` or `promote-learners` to a status, the way `init`
+/// maps its own errors. `action` is the route's last segment; a redirect repeats the same
 /// `/cluster/{group}/{action}` path on the leader.
 ///
-/// - A member set that openraft cannot apply (an id that is not a learner, or no ids at all) is
-///   the client's mistake: 400.
+/// - A change that openraft cannot apply (promoting an id that is not a learner, or removing
+///   every voter) is the client's mistake: 400.
 /// - Only the leader can change the membership. A node that knows the leader's address answers
 ///   307, so the client repeats the same POST there. This assumes that the leader serves the
 ///   admin routes at the same scheme, host and port as its RAFT `base_url`, with no path
@@ -210,7 +278,7 @@ async fn change_membership(
 ///   leader when there is one.
 /// - Anything else, including a membership change that is still in progress, stays a 500.
 ///
-/// openraft checks the member set against this node's own view of the membership before it
+/// openraft checks the change against this node's own view of the membership before it
 /// checks for a leader, so a follower can still answer 400 or 500 instead of redirecting.
 fn membership_refusal(group: GroupId, action: &str, e: anyhow::Error) -> Response {
     let operation = format!("cluster/{action}");
@@ -294,7 +362,7 @@ mod tests {
     fn refusal(err: ClientWriteError<NodeId, Node>) -> Response {
         membership_refusal(
             Uuid::now_v7(),
-            CHANGE_MEMBERSHIP,
+            REMOVE_VOTERS,
             RaftError::<NodeId, ClientWriteError<NodeId, Node>>::APIError(err).into(),
         )
     }
@@ -314,7 +382,7 @@ mod tests {
     fn an_error_that_is_not_a_raft_error_is_a_server_error() {
         let resp = membership_refusal(
             Uuid::now_v7(),
-            CHANGE_MEMBERSHIP,
+            REMOVE_VOTERS,
             anyhow::anyhow!("storage broke"),
         );
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);

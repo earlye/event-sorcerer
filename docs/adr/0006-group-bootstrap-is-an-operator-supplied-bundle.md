@@ -15,7 +15,7 @@ deployment's configuration, e.g. `[group.created {}, group.configured
 The node that drives a group's bootstrap automatically reads the same
 document from a file named by `--bootstrap-group
 <group-id>[=<bundle-path>]`. Only the call that *creates* a group
-carries one; `add-learner`/`change-membership` carry none, since a
+carries one; `add-learner`/`promote-learners` carry none, since a
 joining node receives the bootstrap entries by ordinary log
 replication and must never re-announce `group.created`.
 
