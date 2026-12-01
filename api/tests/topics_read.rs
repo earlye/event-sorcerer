@@ -44,6 +44,7 @@ async fn serve_with(storage_root: &Path, app_for: impl FnOnce(Groups) -> axum::R
             base_url: Node::new(base_url).expect("valid RAFT URL"),
             storage,
             raft_timeouts: RaftTimeouts::default(),
+            checkpoints: Default::default(),
         })
         .await
         .expect("open node"),

@@ -1,11 +1,14 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_events`, `es_link_edges`, `es_evict_purges` and `es_group_config` tables of the group db
-//! (`turso_db`).
+//! `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config` and
+//! `es_checkpoint_staging` tables of the group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
 //! message past that point — the RAFT log already holds the stamped bundle, under
 //! compaction's lifetime rather than the store's.
+//!
+//! A checkpoint is the event store itself, read through a view and streamed; nothing persists
+//! one. See `crate::storage::checkpoint`.
 
 use openraft::storage::RaftSnapshotBuilder;
 use openraft::storage::RaftStateMachine;
@@ -19,10 +22,18 @@ use openraft::StorageError;
 use openraft::StorageIOError;
 use openraft::StoredMembership;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use serde::Deserialize;
+use bytes::Bytes;
+use futures::Stream;
 use serde::Serialize;
 
+use crate::storage::checkpoint;
+use crate::storage::checkpoint::CheckpointData;
+use crate::storage::checkpoint::ReceiveError;
+use crate::storage::checkpoint::Received;
+use crate::storage::checkpoint::Source;
+use crate::storage::checkpoint::Staged;
 use crate::storage::demux;
 use crate::storage::event_store;
 use crate::storage::event_store::EventRange;
@@ -49,6 +60,7 @@ pub const TABLES: &[&str] = &[
     event_store::LINK_EDGES_TABLE,
     event_store::PURGES_TABLE,
     event_store::GROUP_CONFIG_TABLE,
+    event_store::STAGING_TABLE,
 ];
 
 const SM_META_SQL: &str = "\
@@ -64,31 +76,8 @@ pub fn init_sql() -> String {
 /// a typo here is a compile error instead of `read_sm_meta` silently returning `Ok(None)`.
 const META_LAST_APPLIED_LOG: &str = "last_applied_log";
 const META_LAST_MEMBERSHIP: &str = "last_membership";
-const META_CURRENT_SNAPSHOT: &str = "current_snapshot";
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-struct StoredSnapshot {
-    meta: Option<SnapshotMeta<NodeId, Node>>,
-    /// A JSON-encoded [`Checkpoint`].
-    data: Vec<u8>,
-}
-
-/// What a checkpoint carries: the whole replicated state at snapshot time.
-///
-/// The event store, not the entries it was demuxed from. A checkpoint carrying raw bundles
-/// would make an installing member re-run `apply()` over all of them, which is precisely
-/// the work a checkpoint exists to avoid. `es_link_edges` is not carried, since `replace_all`
-/// rebuilds it from the events. The ongoing purges are carried, because nothing else records
-/// them: a member that installed a checkpoint taken mid-purge and lost the row would hold a
-/// different `es_evict_purges` from the others, and would never finish that purge as leader.
-/// The group configuration is carried for the same reason: it is projected from
-/// `group.configured` events, which may since have been evicted.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-struct Checkpoint {
-    events: Vec<StoredEvent>,
-    purges: Vec<OngoingPurge>,
-    config: BTreeMap<String, String>,
-}
+/// The [`Staged`] checkpoint that this member is receiving, if any.
+const META_STAGED_CHECKPOINT: &str = "staged_checkpoint";
 
 /// Same ownership shape as `LogStore` (a `Handle`, `Clone`, traits implemented directly on the
 /// type) rather than requiring callers to wrap this in an external `Arc` — the two stores are
@@ -100,11 +89,25 @@ pub struct StateMachineStore {
     /// The group this store belongs to. Gate 2 accepts a `group.configured` event only on this
     /// group's topic.
     group: GroupId,
+    /// Held from the start of a checkpoint receive until openraft has installed or declined it.
+    /// There is one staging table, and a second leader's stream would otherwise discard the
+    /// staging that a first one's install is about to swap in.
+    receiving: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl StateMachineStore {
     pub fn new(db: Handle, group: GroupId) -> Self {
-        Self { db, group }
+        Self {
+            db,
+            group,
+            receiving: Arc::default(),
+        }
+    }
+
+    /// Waits for any other checkpoint receive to finish. Hold the guard across
+    /// [`Self::receive_checkpoint`], the install, and [`Self::discard_checkpoint`].
+    pub async fn lock_receiving(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.receiving.clone().lock_owned().await
     }
 
     /// Every stored event, in position order — what the client harness polls to confirm
@@ -162,11 +165,60 @@ impl StateMachineStore {
         let conn = self.db.read().await?;
         event_store::config_value(&conn, key).map_err(anyhow::Error::from)
     }
+
+    /// The checkpoint that this member has staged, which it reports in the handshake.
+    pub async fn staged_checkpoint(&self) -> Result<Option<Staged>, ReceiveError> {
+        checkpoint::staged(&self.db).await
+    }
+
+    /// Stages a checkpoint stream; see [`checkpoint::receive`].
+    pub async fn receive_checkpoint<S, E>(&self, body: S) -> Result<Received, ReceiveError>
+    where
+        S: Stream<Item = Result<Bytes, E>>,
+        E: std::fmt::Display,
+    {
+        checkpoint::receive(&self.db, body).await
+    }
+
+    /// [`Self::receive_checkpoint`], waiting at most `idle` for each chunk.
+    #[cfg(test)]
+    pub(crate) async fn receive_checkpoint_with_idle<S, E>(
+        &self,
+        body: S,
+        idle: std::time::Duration,
+    ) -> Result<Received, ReceiveError>
+    where
+        S: Stream<Item = Result<Bytes, E>>,
+        E: std::fmt::Display,
+    {
+        checkpoint::receive_with_idle(&self.db, body, idle).await
+    }
+
+    /// Discards staged checkpoint `id`, which openraft declined to install.
+    pub async fn discard_checkpoint(&self, id: uuid::Uuid) -> Result<(), ReceiveError> {
+        checkpoint::discard(&self.db, id).await
+    }
+
+    /// Opens a view and reads the checkpoint's meta inside it.
+    fn open_source(&self) -> HelperResult<Source> {
+        let view = self.db.view().map_err(to_read_io)?;
+        let last_applied_log = read_sm_meta::<LogId<NodeId>>(&view, META_LAST_APPLIED_LOG)?;
+        let last_membership =
+            read_sm_meta::<StoredMembership<NodeId, Node>>(&view, META_LAST_MEMBERSHIP)?
+                .unwrap_or_default();
+        Ok(Source::new(view, last_applied_log, last_membership))
+    }
 }
 
 fn to_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
     StorageError::IO {
         source: StorageIOError::write_state_machine(&e),
+    }
+}
+
+fn to_read_io<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
+    StorageError::IO {
+        source: StorageIOError::read_state_machine(&e),
     }
 }
 
@@ -225,48 +277,35 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> Helpe
     Ok(result)
 }
 
+pub(super) fn read_staged(conn: &Conn) -> HelperResult<Option<Staged>> {
+    read_sm_meta(conn, META_STAGED_CHECKPOINT)
+}
+
+pub(super) fn write_staged(conn: &Conn, staged: &Staged) -> HelperResult<()> {
+    write_sm_meta(conn, META_STAGED_CHECKPOINT, staged)
+}
+
+pub(super) fn clear_staged(conn: &Conn) -> HelperResult<()> {
+    let mut stmt = conn
+        .prepare(Sql::new("DELETE FROM es_raft_state_machine_meta WHERE key = ?").map_err(to_io)?)
+        .map_err(to_io)?;
+    stmt.bind_at(
+        1.try_into().unwrap(),
+        turso_core::Value::build_text(META_STAGED_CHECKPOINT.to_string()),
+    )
+    .map_err(to_io)?;
+    stmt.run_ignore_rows().map_err(to_io)?;
+    Ok(())
+}
+
 impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
+    /// openraft keeps only the meta of a snapshot it builds, so this reads only the meta. The view
+    /// that it reads through closes as soon as openraft drops the data.
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let tx = self.db.begin().await.map_err(to_io)?;
-
-        let last_applied_log =
-            read_sm_meta::<LogId<NodeId>>(&tx, META_LAST_APPLIED_LOG).map_err(unbox)?;
-        let last_membership =
-            read_sm_meta::<StoredMembership<NodeId, Node>>(&tx, META_LAST_MEMBERSHIP)
-                .map_err(unbox)?
-                .unwrap_or_default();
-
-        let checkpoint = Checkpoint {
-            events: event_store::read_all(&tx).map_err(to_io)?,
-            purges: event_store::read_purges(&tx).map_err(to_io)?,
-            config: event_store::read_config(&tx).map_err(to_io)?,
-        };
-        let data = serde_json::to_vec(&checkpoint).map_err(to_io)?;
-
-        let snapshot_id = match &last_applied_log {
-            Some(id) => format!("{}-{}", id.leader_id, id.index),
-            None => "--0".to_string(),
-        };
-        let meta = SnapshotMeta {
-            last_log_id: last_applied_log,
-            last_membership,
-            snapshot_id,
-        };
-
-        write_sm_meta(
-            &tx,
-            META_CURRENT_SNAPSHOT,
-            &StoredSnapshot {
-                meta: Some(meta.clone()),
-                data: data.clone(),
-            },
-        )
-        .map_err(unbox)?;
-        tx.commit().map_err(to_io)?;
-
+        let source = self.open_source().map_err(unbox)?;
         Ok(Snapshot {
-            meta,
-            snapshot: Box::new(std::io::Cursor::new(data)),
+            meta: source.meta().clone(),
+            snapshot: Box::new(CheckpointData::Source(source)),
         })
     }
 }
@@ -301,50 +340,60 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         self.clone()
     }
 
+    /// Never called: a follower receives a checkpoint through the `checkpoint` route, which hands
+    /// openraft a [`Received`] checkpoint to install. openraft calls this only from its chunked
+    /// transport, which `generic-snapshot-data` turns off.
     async fn begin_receiving_snapshot(
         &mut self,
     ) -> Result<Box<<TypeConfig as RaftTypeConfig>::SnapshotData>, StorageError<NodeId>> {
-        Ok(Box::new(std::io::Cursor::new(Vec::new())))
+        Err(to_io(std::io::Error::other(
+            "checkpoints are received through the checkpoint route, not in chunks",
+        )))
     }
 
+    /// Swaps the staged events in, with the purges, config and meta, in one transaction.
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<NodeId, Node>,
         snapshot: Box<<TypeConfig as RaftTypeConfig>::SnapshotData>,
     ) -> Result<(), StorageError<NodeId>> {
-        let data = snapshot.into_inner();
-        let checkpoint: Checkpoint = serde_json::from_slice(&data).map_err(to_io)?;
-
+        let CheckpointData::Received(received) = *snapshot else {
+            return Err(to_io(std::io::Error::other(
+                "only a received checkpoint can be installed",
+            )));
+        };
         let tx = self.db.begin().await.map_err(to_io)?;
-        event_store::replace_all(&tx, checkpoint.events).map_err(to_io)?;
-        event_store::replace_purges(&tx, &checkpoint.purges).map_err(to_io)?;
-        event_store::replace_config(&tx, &checkpoint.config).map_err(to_io)?;
+        let staged = read_staged(&tx).map_err(unbox)?;
+        if staged.map(|staged| staged.id) != Some(received.id) {
+            return Err(to_io(std::io::Error::other(format!(
+                "checkpoint {} is no longer staged ({staged:?} is)",
+                received.id
+            ))));
+        }
+        event_store::replace_all_from_staging(&tx).map_err(to_io)?;
+        clear_staged(&tx).map_err(unbox)?;
+        event_store::replace_purges(&tx, &received.purges).map_err(to_io)?;
+        event_store::replace_config(&tx, &received.config).map_err(to_io)?;
         if let Some(log_id) = &meta.last_log_id {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
         write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership).map_err(unbox)?;
-        write_sm_meta(
-            &tx,
-            META_CURRENT_SNAPSHOT,
-            &StoredSnapshot {
-                meta: Some(meta.clone()),
-                data,
-            },
-        )
-        .map_err(unbox)?;
         tx.commit().map_err(to_io)
     }
 
+    /// The store as it is now, through a view of its own. Opening one reads only the meta, which
+    /// matters because this runs on the task that applies entries; `full_snapshot` streams the
+    /// rest. A store that has applied nothing has no checkpoint to send.
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        let conn = self.db.read().await.map_err(to_io)?;
-        let stored = read_sm_meta::<StoredSnapshot>(&conn, META_CURRENT_SNAPSHOT).map_err(unbox)?;
-        Ok(stored.and_then(|s| {
-            s.meta.map(|meta| Snapshot {
-                meta,
-                snapshot: Box::new(std::io::Cursor::new(s.data)),
-            })
+        let source = self.open_source().map_err(unbox)?;
+        if source.meta().last_log_id.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Snapshot {
+            meta: source.meta().clone(),
+            snapshot: Box::new(CheckpointData::Source(source)),
         }))
     }
 }
@@ -398,25 +447,28 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bundle;
     use crate::bundle::{Bundle, Headers, Part};
     use crate::storage;
+    use crate::storage::event_store::Position;
     use crate::storage::turso_db::scratch_storage;
     use crate::storage::Storage;
     use crate::types::AppRequest;
     use crate::types::Outcome;
+    use futures::StreamExt;
     use openraft::CommittedLeaderId;
     use openraft::Entry;
+    use std::sync::Mutex;
 
-    fn leader_stamped(parts: Vec<Part>) -> Vec<u8> {
+    pub(crate) fn leader_stamped(parts: Vec<Part>) -> Vec<u8> {
         let mut bundle = Bundle::new(Headers::new(), parts);
         bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
         bundle::encode(&bundle)
     }
 
-    fn event(n: u8, body: &str) -> Part<'static> {
+    pub(crate) fn event(n: u8, body: &str) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
@@ -424,13 +476,13 @@ mod tests {
         Part::new(headers, body.as_bytes().to_vec())
     }
 
-    fn open(storage: &Storage) -> StateMachineStore {
+    pub(crate) fn open(storage: &Storage) -> StateMachineStore {
         let (_log, state_machine, _) =
             storage::open(storage, GroupId::nil(), NodeId::nil()).expect("open");
         state_machine
     }
 
-    fn entry(index: u64, message: Vec<u8>) -> Entry<TypeConfig> {
+    pub(crate) fn entry(index: u64, message: Vec<u8>) -> Entry<TypeConfig> {
         Entry {
             log_id: LogId::new(CommittedLeaderId::new(1, NodeId::nil()), index),
             payload: EntryPayload::Normal(AppRequest {
@@ -439,26 +491,114 @@ mod tests {
         }
     }
 
-    /// A checkpoint must carry the **event store**, not the entries it was demuxed from.
-    ///
-    /// Nothing else reaches this code: openraft only builds a snapshot once its threshold of log
-    /// entries has accumulated, which no cluster test comes near, so a broken `StoredEvent`
-    /// round-trip or a broken `replace_all` would leave every other test green and surface only
-    /// when a real member installed a checkpoint. The property is worth stating directly rather
-    /// than waiting for that.
+    /// The current checkpoint of `source`: its meta, and its view, shared the way
+    /// `full_snapshot` shares it across connections.
+    pub(crate) async fn checkpoint_of(
+        source: &mut StateMachineStore,
+    ) -> (SnapshotMeta<NodeId, Node>, Arc<Mutex<Source>>) {
+        let snapshot = source
+            .get_current_snapshot()
+            .await
+            .expect("get checkpoint")
+            .expect("a store that has applied entries has a checkpoint");
+        let CheckpointData::Source(view) = *snapshot.snapshot else {
+            panic!("a leader's checkpoint is a source");
+        };
+        (snapshot.meta, Arc::new(Mutex::new(view)))
+    }
+
+    /// Every byte of the stream of `view`'s checkpoint past `after`.
+    async fn stream_bytes(view: &Arc<Mutex<Source>>, after: Option<Position>) -> Vec<u8> {
+        checkpoint::documents(view.clone(), after)
+            .map(|chunk| chunk.expect("read the view"))
+            .fold(Vec::new(), |mut out, chunk| async move {
+                out.extend_from_slice(&chunk);
+                out
+            })
+            .await
+    }
+
+    /// `bytes` as a stream that arrives in small chunks, so that documents straddle them, and
+    /// that then fails if `drops`.
+    fn arriving(bytes: &[u8], drops: bool) -> impl Stream<Item = Result<Bytes, String>> {
+        let mut chunks: Vec<Result<Bytes, String>> = bytes
+            .chunks(7)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        if drops {
+            chunks.push(Err("connection reset".to_string()));
+        }
+        futures::stream::iter(chunks)
+    }
+
+    /// The handshake: where `target` asks the stream of `view`'s checkpoint to start.
+    async fn resume_point(
+        target: &StateMachineStore,
+        view: &Arc<Mutex<Source>>,
+    ) -> Option<Position> {
+        let id = view.lock().unwrap().id();
+        match target.staged_checkpoint().await.expect("handshake") {
+            Some(staged) if staged.id == id => staged.through,
+            _ => None,
+        }
+    }
+
+    /// What the network does: a handshake, the stream past what `target` has staged, and the
+    /// install.
+    async fn send(source: &mut StateMachineStore, target: &mut StateMachineStore) {
+        let (meta, view) = checkpoint_of(source).await;
+        let after = resume_point(target, &view).await;
+        let bytes = stream_bytes(&view, after).await;
+        install(target, &meta, &bytes).await;
+    }
+
+    async fn install(
+        target: &mut StateMachineStore,
+        meta: &SnapshotMeta<NodeId, Node>,
+        bytes: &[u8],
+    ) {
+        let received = target
+            .receive_checkpoint(arriving(bytes, false))
+            .await
+            .expect("receive");
+        target
+            .install_snapshot(meta, Box::new(CheckpointData::Received(received)))
+            .await
+            .expect("install");
+    }
+
+    /// A body that no text encoding survives, holding what a reader scanning for a delimiter
+    /// would stop at, in a part that carries a `content-length` of its own, which must not be
+    /// read as the framing.
+    fn binary(n: u8) -> Part<'static> {
+        let mut part = event(n, "");
+        part.headers.push("content-length", "3");
+        part.body = [
+            &[0u8, 0xff, 0xfe][..],
+            b"\r\n\r\nContent-Length: 9\r\n\r\n",
+            &[n; 300],
+        ]
+        .concat()
+        .into();
+        part
+    }
+
+    /// A checkpoint must carry the **event store**, not the entries it was demuxed from, and
+    /// must carry each event exactly: its headers in order, its position, its timestamps and its
+    /// body. A member installing raw bundles would have to re-run `apply()` over all of them,
+    /// which is the work a checkpoint exists to avoid.
     #[tokio::test]
     async fn a_checkpoint_round_trips_the_event_store() {
         let mut source = open(&scratch_storage());
 
         // A two-part bundle and a one-part bundle: three events across two log indexes, so the
         // round-trip has to preserve `part` as well as `log_index`.
+        let mut expiring = event(3, "third");
+        expiring.headers.push(bundle::ES_TTL, "5000");
         let responses = source
             .apply([
-                entry(
-                    1,
-                    leader_stamped(vec![event(1, "first"), event(2, "second")]),
-                ),
-                entry(2, leader_stamped(vec![event(3, "third")])),
+                entry(1, leader_stamped(vec![binary(1), event(2, "second")])),
+                entry(2, leader_stamped(vec![expiring])),
             ])
             .await
             .expect("apply");
@@ -471,26 +611,36 @@ mod tests {
         );
         let expected = source.read_events().await.expect("read source");
         assert_eq!(expected.len(), 3);
+        assert_eq!(expected[2].delete_after, Some(1_005_000));
 
-        let snapshot = source.build_snapshot().await.expect("build snapshot");
-        let bytes = snapshot.snapshot.into_inner();
-
-        // The checkpoint is the store, not the bundles. A member installing raw bundles would
-        // have to re-run `apply()` over all of them at install time — the work a checkpoint
-        // exists to avoid — so this is the property, not an implementation detail.
-        let carried: Checkpoint =
-            serde_json::from_slice(&bytes).expect("a checkpoint deserializes as the event store");
-        assert_eq!(carried.events, expected);
-        assert_eq!(carried.purges, vec![]);
-        assert_eq!(carried.config, BTreeMap::new());
+        // The stream is MIME documents: the header document first, then one per event, each with
+        // its stored headers before its bookkeeping, then its body verbatim, then the end.
+        let (_, view) = checkpoint_of(&mut source).await;
+        let bytes = stream_bytes(&view, None).await;
+        let id = view.lock().unwrap().id();
+        assert!(bytes.starts_with(b"Content-Length: "));
+        let first_event = format!(
+            "content-length: 3\r\nes-meta-checkpoint-id: {id}\r\nes-meta-log-index: 1\r\n\
+             es-meta-part: 0\r\nes-meta-ingested-at: 1000000\r\n\r\n"
+        );
+        let at = bytes
+            .windows(first_event.len())
+            .position(|w| w == first_event.as_bytes())
+            .expect("the first event's document");
+        assert!(bytes[at + first_event.len()..].starts_with(&expected[0].body));
+        assert!(bytes.ends_with(
+            format!(
+                "Content-Length: 0\r\nes-meta-checkpoint-id: {id}\r\n\
+                 es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-events: 3\r\n\r\n"
+            )
+            .as_bytes()
+        ));
 
         let mut target = open(&scratch_storage());
-        target
-            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
-            .await
-            .expect("install snapshot");
+        send(&mut source, &mut target).await;
 
         assert_eq!(target.read_events().await.expect("read target"), expected);
+        assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
         let (last_applied, _) = target.applied_state().await.expect("applied state");
         assert_eq!(
             last_applied.map(|id| id.index),
@@ -498,6 +648,30 @@ mod tests {
             "an installed checkpoint must carry its own last-applied position, or the member \
              replays entries the snapshot already contains"
         );
+    }
+
+    /// A view keeps the state that it first read, so a checkpoint is the store as of one moment
+    /// even while `apply()` goes on.
+    #[tokio::test]
+    async fn a_checkpoint_is_the_store_as_its_view_first_read_it() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, leader_stamped(vec![event(1, "before")]))])
+            .await
+            .expect("apply");
+        let (meta, view) = checkpoint_of(&mut source).await;
+        source
+            .apply([entry(2, leader_stamped(vec![event(2, "after")]))])
+            .await
+            .expect("apply while the view is open");
+
+        let mut target = open(&scratch_storage());
+        install(&mut target, &meta, &stream_bytes(&view, None).await).await;
+
+        let rows = target.read_events().await.expect("read target");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, b"before");
+        assert_eq!(meta.last_log_id.map(|id| id.index), Some(1));
     }
 
     /// Installing a checkpoint replaces the store rather than merging into it.
@@ -515,8 +689,6 @@ mod tests {
             )])
             .await
             .expect("apply source");
-        let snapshot = source.build_snapshot().await.expect("build snapshot");
-        let bytes = snapshot.snapshot.into_inner();
 
         let mut target = open(&scratch_storage());
         target
@@ -524,14 +696,276 @@ mod tests {
             .await
             .expect("apply target");
 
-        target
-            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
-            .await
-            .expect("install snapshot");
+        send(&mut source, &mut target).await;
 
         let rows = target.read_events().await.expect("read target");
         assert_eq!(rows.len(), 1, "the pre-existing row must not survive");
         assert_eq!(rows[0].body, b"from the checkpoint");
+    }
+
+    /// One binary event per entry, so that a stream spans several pages.
+    pub(crate) async fn many_events(store: &mut StateMachineStore, count: u8) {
+        let entries = (1..=count)
+            .map(|n| entry(u64::from(n), leader_stamped(vec![binary(n)])))
+            .collect::<Vec<_>>();
+        store.apply(entries).await.expect("apply");
+    }
+
+    /// A connection that drops mid-stream leaves what it delivered staged, and the next one sends
+    /// only the rest.
+    #[tokio::test]
+    async fn a_dropped_stream_resumes_where_it_stopped() {
+        let mut source = open(&scratch_storage());
+        many_events(&mut source, 120).await;
+        let expected = source.read_events().await.expect("read source");
+        let (meta, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+
+        let mut target = open(&scratch_storage());
+        let cut = whole.len() * 3 / 5;
+        let err = target
+            .receive_checkpoint(arriving(&whole[..cut], true))
+            .await
+            .err()
+            .expect("a dropped connection");
+        assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
+
+        let through = resume_point(&target, &view)
+            .await
+            .expect("the complete documents were staged");
+        assert!(through > (40, 0) && through < (120, 0), "{through:?}");
+        assert_eq!(target.read_events().await.expect("read target"), vec![]);
+
+        let rest = stream_bytes(&view, Some(through)).await;
+        assert!(
+            rest.len() < whole.len() - cut + 4096,
+            "the resume sent {} bytes of {}",
+            rest.len(),
+            whole.len()
+        );
+        install(&mut target, &meta, &rest).await;
+        assert_eq!(target.read_events().await.expect("read target"), expected);
+    }
+
+    /// A stream of a different checkpoint tells the follower that the one it staged is dead: the
+    /// staging goes, and none of it reaches the store. A row that the newer checkpoint no longer
+    /// has, such as an evicted one, must not survive from the older one.
+    #[tokio::test]
+    async fn a_new_checkpoint_discards_the_staging_of_a_dead_one() {
+        let mut source = open(&scratch_storage());
+        many_events(&mut source, 60).await;
+        let (_, dead) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&dead, None).await;
+
+        let mut target = open(&scratch_storage());
+        target
+            .receive_checkpoint(arriving(&whole[..whole.len() / 2], true))
+            .await
+            .err()
+            .expect("a dropped connection");
+        assert!(resume_point(&target, &dead).await.is_some());
+        drop(dead);
+
+        // Event 1 goes before the next checkpoint is taken.
+        let tx = source.db.begin().await.expect("begin");
+        tx.execute(Sql::new("DELETE FROM es_events WHERE log_index = 1").expect("checked"))
+            .expect("delete");
+        tx.commit().expect("commit");
+        let expected = source.read_events().await.expect("read source");
+        assert_eq!(expected.len(), 59);
+
+        send(&mut source, &mut target).await;
+        assert_eq!(target.read_events().await.expect("read target"), expected);
+    }
+
+    /// Without its end document a checkpoint is not whole, however much of it arrived, and the
+    /// store is left as it was. An end document that disagrees with what arrived is refused too.
+    #[tokio::test]
+    async fn a_cut_off_stream_never_installs() {
+        let mut source = open(&scratch_storage());
+        many_events(&mut source, 10).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+        let end = whole
+            .windows(b"Content-Length: 0\r\n".len())
+            .rposition(|w| w == b"Content-Length: 0\r\n")
+            .expect("the end document");
+
+        let mut target = open(&scratch_storage());
+        target
+            .apply([entry(1, leader_stamped(vec![event(9, "kept")]))])
+            .await
+            .expect("apply target");
+        let before = target.read_events().await.expect("read target");
+
+        // Nothing; part of the header document; half; every event but no end document; all but
+        // the end document's blank line.
+        for cut in [0, 10, whole.len() / 2, end, whole.len() - 2] {
+            let err = target
+                .receive_checkpoint(arriving(&whole[..cut], false))
+                .await
+                .err()
+                .expect("a stream without its end document");
+            assert!(matches!(err, ReceiveError::Interrupted(_)), "{cut}: {err}");
+        }
+
+        let miscounted = String::from_utf8(whole[end..].to_vec())
+            .expect("the end document is text")
+            .replace(
+                "es-meta-checkpoint-events: 10",
+                "es-meta-checkpoint-events: 11",
+            );
+        let mut tampered = whole[..end].to_vec();
+        tampered.extend_from_slice(miscounted.as_bytes());
+        let err = target
+            .receive_checkpoint(arriving(&tampered, false))
+            .await
+            .err()
+            .expect("an end document that miscounts");
+        assert!(matches!(err, ReceiveError::Malformed(_)), "{err}");
+
+        assert_eq!(target.read_events().await.expect("read target"), before);
+        let (last_applied, _) = target.applied_state().await.expect("applied state");
+        assert_eq!(last_applied.map(|id| id.index), Some(1));
+    }
+
+    /// openraft may decline a checkpoint that it no longer needs; the staging must not outlive
+    /// that.
+    #[tokio::test]
+    async fn a_declined_checkpoint_is_discarded() {
+        let mut source = open(&scratch_storage());
+        many_events(&mut source, 3).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let bytes = stream_bytes(&view, None).await;
+
+        let target = open(&scratch_storage());
+        let received = target
+            .receive_checkpoint(arriving(&bytes, false))
+            .await
+            .expect("receive");
+        target
+            .discard_checkpoint(received.id())
+            .await
+            .expect("discard");
+
+        assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
+        let conn = target.db.read().await.expect("read");
+        assert_eq!(
+            event_store::count(&conn, event_store::STAGING_TABLE).expect("count"),
+            0
+        );
+    }
+
+    /// One text event per entry, so that a stream can be edited as text.
+    async fn text_events(store: &mut StateMachineStore, count: u8) {
+        let entries = (1..=count)
+            .map(|n| {
+                let body = format!("body {n}");
+                entry(u64::from(n), leader_stamped(vec![event(n, &body)]))
+            })
+            .collect::<Vec<_>>();
+        store.apply(entries).await.expect("apply");
+    }
+
+    /// Documents that do not make a checkpoint are refused as malformed, which the leader does
+    /// not retry, rather than as a cut-off stream, which it would resume.
+    #[tokio::test]
+    async fn malformed_documents_are_refused() {
+        let mut source = open(&scratch_storage());
+        text_events(&mut source, 3).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = String::from_utf8(stream_bytes(&view, None).await).expect("text events");
+        let id = view.lock().unwrap().id().to_string();
+        let other = uuid::Uuid::now_v7().to_string();
+        let second = format!("es-meta-checkpoint-id: {id}\r\nes-meta-log-index: 2\r\n");
+        let second_es_id = format!("{}: {}\r\n", bundle::ES_ID, uuid::Uuid::from_bytes([2; 16]));
+        let cases = [
+            (
+                "a document of another checkpoint",
+                second.clone(),
+                second.replace(&id, &other),
+            ),
+            (
+                "an event that is not past the one before",
+                "es-meta-log-index: 2\r\n".to_string(),
+                "es-meta-log-index: 1\r\n".to_string(),
+            ),
+            (
+                "an end document naming another checkpoint",
+                format!("es-meta-checkpoint-end-id: {id}"),
+                format!("es-meta-checkpoint-end-id: {other}"),
+            ),
+            ("an event with no es-id", second_es_id, String::new()),
+            (
+                "a Content-Length that does not parse",
+                "Content-Length: ".to_string(),
+                "Content-Length: x".to_string(),
+            ),
+        ];
+
+        let target = open(&scratch_storage());
+        for (case, from, to) in cases {
+            assert!(
+                whole.contains(&from),
+                "{case}: {from:?} is not in the stream"
+            );
+            let tampered = whole.replacen(&from, &to, 1);
+            let err = target
+                .receive_checkpoint(arriving(tampered.as_bytes(), false))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case} was accepted"));
+            assert!(matches!(err, ReceiveError::Malformed(_)), "{case}: {err}");
+        }
+    }
+
+    /// A stream that stops moving without closing counts as dropped: what arrived is staged for a
+    /// resume, and the receive returns rather than holding the follower's staging forever.
+    #[tokio::test]
+    async fn a_stalled_stream_is_dropped() {
+        let mut source = open(&scratch_storage());
+        many_events(&mut source, 20).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+
+        let target = open(&scratch_storage());
+        let stalled = arriving(&whole[..whole.len() / 2], false).chain(futures::stream::pending());
+        let err = checkpoint::receive_with_idle(
+            &target.db,
+            stalled,
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .err()
+        .expect("a stalled stream");
+        assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
+        assert!(resume_point(&target, &view).await.is_some());
+    }
+
+    /// An event stored with a header under the reserved prefix, from before ingest refused them,
+    /// fails the leader's stream rather than reaching a follower that would read it as
+    /// bookkeeping.
+    #[tokio::test]
+    async fn a_stored_reserved_header_fails_the_stream() {
+        let mut source = open(&scratch_storage());
+        text_events(&mut source, 1).await;
+        let stored = source.read_events().await.expect("read source");
+        let mut headers: Headers = serde_json::from_slice(&stored[0].headers).expect("headers");
+        headers.push("es-meta-log-index", "99");
+        let hex: String = serde_json::to_vec(&headers)
+            .expect("encode")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let tx = source.db.begin().await.expect("begin");
+        tx.execute(Sql::new(format!("UPDATE es_events SET headers = X'{hex}'")).expect("checked"))
+            .expect("update");
+        tx.commit().expect("commit");
+
+        let (_, view) = checkpoint_of(&mut source).await;
+        let items: Vec<_> = checkpoint::documents(view, None).collect().await;
+        assert!(items[0].is_ok(), "the header document");
+        assert!(items.last().expect("an item").is_err(), "the event page");
     }
 
     fn linking(n: u8, body: &str, key: &str, target: u8) -> Part<'static> {
@@ -586,9 +1020,6 @@ mod tests {
         let expected = edges(&source).await;
         assert_eq!(expected.len(), 2);
 
-        let snapshot = source.build_snapshot().await.expect("build snapshot");
-        let bytes = snapshot.snapshot.into_inner();
-
         let mut target = open(&scratch_storage());
         // A stale edge that the checkpoint does not contain.
         target
@@ -598,10 +1029,7 @@ mod tests {
             )])
             .await
             .expect("apply target");
-        target
-            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
-            .await
-            .expect("install snapshot");
+        send(&mut source, &mut target).await;
 
         assert_eq!(edges(&target).await, expected);
     }
@@ -636,19 +1064,13 @@ mod tests {
         assert_eq!(expected.len(), 1);
         assert_eq!((expected[0].log_index, expected[0].part), (2, 0));
 
-        let snapshot = source.build_snapshot().await.expect("build snapshot");
-        let bytes = snapshot.snapshot.into_inner();
-
         // The target starts with a stale purge of its own, which the install must replace.
         let mut target = open(&scratch_storage());
         target
             .apply([entry(1, leader_stamped(vec![evict_request(9, 8)]))])
             .await
             .expect("apply target");
-        target
-            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
-            .await
-            .expect("install snapshot");
+        send(&mut source, &mut target).await;
 
         assert_eq!(target.read_purges().await.expect("read purges"), expected);
         assert_eq!(
@@ -676,17 +1098,14 @@ mod tests {
             .await
             .expect("apply");
 
-        let snapshot = source.build_snapshot().await.expect("build snapshot");
-        let bytes = snapshot.snapshot.into_inner();
-        let mut carried: Checkpoint = serde_json::from_slice(&bytes).expect("checkpoint");
-        carried.events.clear();
-        let bytes = serde_json::to_vec(&carried).expect("encode checkpoint");
+        // The event goes, as eviction would take it; its projection stays.
+        let tx = source.db.begin().await.expect("begin");
+        tx.execute(Sql::new("DELETE FROM es_events").expect("checked"))
+            .expect("delete");
+        tx.commit().expect("commit");
 
         let mut target = open(&scratch_storage());
-        target
-            .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(bytes)))
-            .await
-            .expect("install snapshot");
+        send(&mut source, &mut target).await;
 
         assert_eq!(
             target.read_config().await.expect("read config"),

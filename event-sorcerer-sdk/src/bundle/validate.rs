@@ -25,6 +25,7 @@ use super::ES_HOP_COUNT;
 use super::ES_ID;
 use super::ES_INGESTED_AT;
 use super::ES_LINKS;
+use super::ES_META_PREFIX;
 use super::ES_POSITIONS;
 use super::ES_TOPIC;
 use super::ES_TTL;
@@ -365,6 +366,15 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
             }
         }
 
+        for (name, _) in part.headers.iter() {
+            if name.to_ascii_lowercase().starts_with(ES_META_PREFIX) {
+                out.push(Rejection::part(
+                    index,
+                    format!("{name} is under the reserved prefix {ES_META_PREFIX}"),
+                ));
+            }
+        }
+
         out.extend(
             header_problems(&part.headers)
                 .into_iter()
@@ -548,6 +558,24 @@ mod tests {
         let mut outer = Headers::new();
         outer.push(ES_ATOMIC, "false");
         assert!(check(&Bundle::new(outer, vec![good_part()])).is_ok());
+    }
+
+    /// A checkpoint renders an event's stored headers beside its own `es-meta-*` bookkeeping, so
+    /// a part carrying one under that prefix would be read back as bookkeeping.
+    #[test]
+    fn rejects_a_part_header_under_the_reserved_prefix() {
+        for name in ["es-meta-log-index", "ES-META-anything"] {
+            let mut part = good_part();
+            part.headers.push(name, "1");
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert_eq!(report.len(), 1, "{report}");
+            assert!(
+                report.to_string().contains("part 1: es-meta-")
+                    && report.to_string().contains("reserved prefix"),
+                "{report}"
+            );
+        }
     }
 
     /// An unwrapped single event arrives with both kinds of header flattened together, but

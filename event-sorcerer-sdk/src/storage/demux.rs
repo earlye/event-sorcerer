@@ -1465,19 +1465,31 @@ mod tests {
         )
     }
 
-    /// `replace_all` restores events in position order whatever order it is handed them in, so
-    /// it records the same edges `apply()` did: the backward link, not the forward one.
+    /// A checkpoint install restores events in position order whatever order they were staged
+    /// in, so it records the same edges `apply()` did: the backward link, not the forward one.
     #[test]
-    fn replace_all_rebuilds_edges_in_position_order_whatever_the_input_order() {
+    fn replacing_from_staging_rebuilds_edges_in_position_order_whatever_the_staging_order() {
         let db = store();
         apply(&db, 1, &forward_and_backward_links());
         let mut events = stored(&db);
         events.reverse();
 
         let tx = db.blocking_begin().expect("begin");
-        event_store::replace_all(&tx, events).expect("replace_all");
+        for event in events {
+            event_store::stage(&tx, event).expect("stage");
+        }
+        event_store::replace_all_from_staging(&tx).expect("replace");
         tx.commit().expect("commit");
 
+        assert_eq!(stored(&db).len(), 2);
+        assert_eq!(
+            event_store::count(
+                &db.blocking_read().expect("read"),
+                event_store::STAGING_TABLE
+            )
+            .expect("count"),
+            0
+        );
         assert_eq!(linked_from(&db, &id(2), None), vec![]);
         assert_eq!(
             linked_from(&db, &id(1), None),

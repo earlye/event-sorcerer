@@ -95,7 +95,10 @@ the purge would delete the record that it reports against.
   stored checkpoint, in RAFT log entries not yet compacted, and in free
   pages of the database file, and turso has no `secure_delete`.
   Rebuilding the checkpoint and compacting the log after
-  `events.evict_completed` are follow-ups.
+  `events.evict_completed` are follow-ups. Later note (ADR 0011):
+  checkpoints are no longer stored, so that copy and that follow-up
+  are gone; a follower's staging table holds copies only until it
+  installs or discards the checkpoint it is receiving.
 - **The completed total counts only progress events whose link to the
   request still exists.** If the request expires from `es.evict` while
   its purge is still running, the cascade removes the edges from every

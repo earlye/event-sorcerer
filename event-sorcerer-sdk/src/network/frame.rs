@@ -1,5 +1,6 @@
-//! The body of the two RAFT peer RPCs that carry payloads, `append` and `snapshot`. See
+//! The body of the `append` RAFT peer RPC. See
 //! `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` for why this is not JSON.
+//! A checkpoint does not use this frame; see `crate::storage::checkpoint`.
 //!
 //! ```text
 //! digest length  8 bytes, u64 little-endian
@@ -9,11 +10,10 @@
 //! ```
 //!
 //! The **digest** is everything in the request except the payload bytes: for `append`, the vote,
-//! `prev_log_id`, `leader_commit`, and each entry's log id, kind and payload length; for
-//! `snapshot`, the vote, the snapshot meta, the offset, `done` and the chunk length. One part
-//! follows for each payload the digest names, in order: one per `Normal` entry, or the single
-//! snapshot chunk. A `Blank` entry has no payload, and a `Membership` entry is small and rare, so
-//! it travels inside the digest instead.
+//! `prev_log_id`, `leader_commit`, and each entry's log id, kind and payload length. One part
+//! follows for each payload the digest names, in order: one per `Normal` entry. A `Blank` entry
+//! has no payload, and a `Membership` entry is small and rare, so it travels inside the digest
+//! instead.
 //!
 //! Every length is known before the bytes it describes, so decoding never scans a payload for a
 //! delimiter. Each part's own headers repeat its type and length, so that a body dumped to a file
@@ -28,12 +28,10 @@ use std::fmt;
 use bincode::Options;
 use bytes::Bytes;
 use openraft::raft::AppendEntriesRequest;
-use openraft::raft::InstallSnapshotRequest;
 use openraft::Entry;
 use openraft::EntryPayload;
 use openraft::LogId;
 use openraft::Membership;
-use openraft::SnapshotMeta;
 use openraft::Vote;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -47,9 +45,6 @@ use crate::types::TypeConfig;
 /// The type of a bundle part: a complete MIME message, which may carry 8-bit and binary bodies
 /// (RFC 6532). The bytes are `AppRequest::message`, unchanged.
 pub const BUNDLE_CONTENT_TYPE: &str = "message/global";
-
-/// The type of a snapshot chunk part. Its contents are whatever `build_snapshot` produced.
-pub const SNAPSHOT_CHUNK_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// The `Content-Type` of a whole framed request body.
 pub const BODY_CONTENT_TYPE: &str = "application/octet-stream";
@@ -147,16 +142,6 @@ impl EntryDigest {
     }
 }
 
-/// A `snapshot` request with its chunk replaced by the chunk's length.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotDigest {
-    pub vote: Vote<NodeId>,
-    pub meta: SnapshotMeta<NodeId, Node>,
-    pub offset: u64,
-    pub done: bool,
-    pub len: u64,
-}
-
 /// Why a framed body could not be built or read, or a raft log row could not be joined back into
 /// an entry ([`EntryDigest::join`]).
 #[derive(Debug)]
@@ -250,37 +235,6 @@ pub fn decode_append(body: Bytes) -> Result<AppendEntriesRequest<TypeConfig>, Fr
         prev_log_id: digest.prev_log_id,
         entries,
         leader_commit: digest.leader_commit,
-    })
-}
-
-/// Builds a `snapshot` body: the digest, then the chunk as one part.
-pub fn encode_snapshot(req: InstallSnapshotRequest<TypeConfig>) -> Result<Vec<u8>, FrameError> {
-    let digest = SnapshotDigest {
-        vote: req.vote,
-        meta: req.meta,
-        offset: req.offset,
-        done: req.done,
-        len: req.data.len() as u64,
-    };
-    encode(
-        &digest,
-        &[(SNAPSHOT_CHUNK_CONTENT_TYPE, Bytes::from(req.data))],
-    )
-}
-
-/// Reads a `snapshot` body. openraft holds a chunk as a `Vec<u8>`, so this one is copied.
-pub fn decode_snapshot(body: Bytes) -> Result<InstallSnapshotRequest<TypeConfig>, FrameError> {
-    let mut reader = Reader::new(body);
-    let digest: SnapshotDigest = reader.digest()?;
-    tracing::trace!(?digest, "snapshot digest");
-    let data = reader.part(SNAPSHOT_CHUNK_CONTENT_TYPE, digest.len)?;
-    reader.finish()?;
-    Ok(InstallSnapshotRequest {
-        vote: digest.vote,
-        meta: digest.meta,
-        offset: digest.offset,
-        data: data.to_vec(),
-        done: digest.done,
     })
 }
 
@@ -443,7 +397,6 @@ mod tests {
     use std::collections::BTreeSet;
 
     use openraft::CommittedLeaderId;
-    use openraft::StoredMembership;
 
     use super::*;
 
@@ -534,23 +487,6 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_round_trips() {
-        let req = InstallSnapshotRequest::<TypeConfig> {
-            vote: Vote::new_committed(2, NodeId::nil()),
-            meta: SnapshotMeta {
-                last_log_id: Some(log_id(10)),
-                last_membership: StoredMembership::default(),
-                snapshot_id: "3-10".into(),
-            },
-            offset: 0,
-            data: b"{\"events\":[]}".to_vec(),
-            done: true,
-        };
-        let body = Bytes::from(encode_snapshot(req.clone()).expect("encode"));
-        assert_eq!(decode_snapshot(body).expect("decode"), req);
-    }
-
-    #[test]
     fn the_digest_can_be_read_alone_for_debugging() {
         let body = encode_append(request()).expect("encode");
         let digest: AppendDigest = read_digest(&body).expect("digest");
@@ -610,23 +546,15 @@ mod tests {
     /// rather than make the follower allocate that many bytes.
     #[test]
     fn a_huge_length_inside_the_digest_is_an_error_not_an_allocation() {
-        let req = InstallSnapshotRequest::<TypeConfig> {
-            vote: Vote::new(1, NodeId::nil()),
-            meta: SnapshotMeta {
-                snapshot_id: "zz".into(),
-                ..SnapshotMeta::default()
-            },
-            offset: 0,
-            data: vec![],
-            done: true,
-        };
-        let body = encode_snapshot(req).expect("encode");
+        // The membership entry's node URL is the one string in the digest.
+        let url = b"http://127.0.0.1:9001/raft";
+        let body = encode_append(request()).expect("encode");
         let mut huge = (u64::MAX / 2).to_le_bytes().to_vec();
-        huge.extend_from_slice(b"zz");
-        let mut stated = 2u64.to_le_bytes().to_vec();
-        stated.extend_from_slice(b"zz");
+        huge.extend_from_slice(url);
+        let mut stated = (url.len() as u64).to_le_bytes().to_vec();
+        stated.extend_from_slice(url);
         let tampered = replace_once(&body, &stated, &huge);
-        let err = decode_snapshot(Bytes::from(tampered)).expect_err("huge string length");
+        let err = decode_append(Bytes::from(tampered)).expect_err("huge string length");
         assert!(matches!(err, FrameError::Digest(_)), "{err}");
     }
 
@@ -732,20 +660,12 @@ mod tests {
 
     #[test]
     fn a_part_of_the_wrong_type_is_rejected() {
-        let req = InstallSnapshotRequest::<TypeConfig> {
-            vote: Vote::new(1, NodeId::nil()),
-            meta: SnapshotMeta::default(),
-            offset: 0,
-            data: b"chunk".to_vec(),
-            done: true,
-        };
-        let body = encode_snapshot(req).expect("encode");
         let tampered = replace_once(
-            &body,
-            b"Content-Type: application/octet-stream",
-            b"Content-Type: application/octet-strean",
+            &one_large_entry(),
+            b"Content-Type: message/global",
+            b"Content-Type: message/globam",
         );
-        let err = decode_snapshot(Bytes::from(tampered)).expect_err("wrong type");
+        let err = decode_append(Bytes::from(tampered)).expect_err("wrong type");
         assert!(matches!(err, FrameError::TypeMismatch { .. }), "{err}");
     }
 

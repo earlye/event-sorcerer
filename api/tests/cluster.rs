@@ -1,7 +1,7 @@
 //! Automated proof of this milestone's success criteria (see the issue's Success criteria
 //! section): a 3-member RAFT group converges and survives a leader kill, and single-member
 //! mode commits immediately with no peers. Each node runs a real axum HTTP server so RAFT's
-//! peer traffic (AppendEntries/Vote/InstallSnapshot) exercises the actual network layer, not
+//! peer traffic (AppendEntries/Vote/checkpoints) exercises the actual network layer, not
 //! just in-process Rust calls. The single-member test additionally drives bootstrap/write/read
 //! through real HTTP requests (not just in-process node method calls), and the 3-node test
 //! does the same for one of its writes, so the actual JSON request/response handlers in
@@ -32,6 +32,7 @@ use event_sorcerer_sdk::ttl::TtlManager;
 use event_sorcerer_sdk::ttl::PROJECTION_ENTRY_TTL_CHUNK;
 use event_sorcerer_sdk::types::Node as EsNode;
 use event_sorcerer_sdk::types::Outcome;
+use event_sorcerer_sdk::CheckpointPolicy;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
 use event_sorcerer_sdk::RaftTimeouts;
@@ -123,16 +124,26 @@ async fn spawn_node_as(
     storage_root: &Path,
     raft_prefix: &str,
 ) -> anyhow::Result<TestNode> {
-    spawn_node_as_with(id, port, storage_root, raft_prefix, None).await
+    spawn_node_as_with(
+        id,
+        port,
+        storage_root,
+        raft_prefix,
+        None,
+        CheckpointPolicy::default(),
+    )
+    .await
 }
 
-/// [`spawn_node_as`], with an event-kind allow-list in front of `/client/{group}/write`.
+/// [`spawn_node_as`], with an event-kind allow-list in front of `/client/{group}/write`, and a
+/// checkpoint policy.
 async fn spawn_node_as_with(
     id: Uuid,
     port: u16,
     storage_root: &Path,
     raft_prefix: &str,
     event_kinds: Option<EventKindAllowList>,
+    checkpoints: CheckpointPolicy,
 ) -> anyhow::Result<TestNode> {
     let addr = format!("127.0.0.1:{port}");
     let raft_base = url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("valid URL");
@@ -148,6 +159,7 @@ async fn spawn_node_as_with(
             base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
             raft_timeouts: RaftTimeouts::default(),
+            checkpoints,
         })
         .await?,
     );
@@ -1132,6 +1144,7 @@ async fn spawn_single_member_with(
         storage_root,
         api::routes::DEFAULT_RAFT_PREFIX,
         event_kinds,
+        CheckpointPolicy::default(),
     )
     .await
     .expect("open node");
@@ -1510,6 +1523,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
             base_url: EsNode::new(base_url).expect("valid RAFT URL"),
             storage: storage(&dir.path().join("a")),
             raft_timeouts: RaftTimeouts::default(),
+            checkpoints: Default::default(),
         })
         .await
         .expect("open node")
@@ -1580,14 +1594,15 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
 
 /// A peer body that cannot be decoded, such as the JSON that the peer RPC used to send, is
 /// answered with a 400 that names the RPC, and never reaches openraft. The request names this
-/// member, so that the target check passes and the body is what is refused.
+/// member, so that the target check passes and the body is what is refused. A checkpoint is
+/// refused for the vote that it lacks, before its body is read.
 #[tokio::test]
 async fn a_peer_request_that_cannot_be_decoded_gets_a_400() {
     let dir = tempfile::tempdir().expect("tempdir");
     let member = spawn_single_member(19711, &dir.path().join("a"), None).await;
     let last_log_before = member.node.metrics().last_log_index;
 
-    for rpc in ["append", "snapshot"] {
+    for rpc in ["append", "checkpoint"] {
         let resp = reqwest::Client::new()
             .post(format!("{}/{rpc}", member.base_url))
             .header(
@@ -1605,6 +1620,122 @@ async fn a_peer_request_that_cannot_be_decoded_gets_a_400() {
     }
     assert_eq!(member.node.metrics().last_log_index, last_log_before);
     member.kill().await;
+}
+
+/// A member that falls behind the oldest entry its leader keeps catches up from a checkpoint,
+/// streamed over the real peer routes, and ends with the same events, binary bodies included.
+///
+/// Checkpoints are taken every few entries and keep no log behind them, so the leader purges
+/// the entries that the stopped member missed. That member can then only catch up from a
+/// checkpoint, which also has to replace the state it already held.
+#[tokio::test]
+async fn a_lagging_member_catches_up_from_a_streamed_checkpoint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let checkpoints = CheckpointPolicy {
+        every_entries: 5,
+        keep_entries: 0,
+    };
+    let ports = [19971, 19972, 19973];
+    let roots = ports.map(|port| dir.path().join(port.to_string()));
+    let mut nodes = Vec::new();
+    for (port, root) in ports.iter().zip(&roots) {
+        nodes.push(
+            spawn_node_as_with(Uuid::now_v7(), *port, root, "/raft", None, checkpoints)
+                .await
+                .expect("open node"),
+        );
+    }
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+    let binary = |n: u8| {
+        let mut body = (0..=255u8).collect::<Vec<_>>();
+        body.extend_from_slice(b"\r\n\r\nContent-Length: 0\r\n\r\n");
+        body.push(n);
+        body
+    };
+    let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
+    for n in 0..3 {
+        leader
+            .node
+            .submit_bundle(one_event(&binary(n)))
+            .await
+            .expect("submit before the stop");
+    }
+
+    let lagging_idx = nodes
+        .iter()
+        .position(|n| n.id != leader_id)
+        .expect("a follower");
+    let lagging = nodes.remove(lagging_idx);
+    let lagging_id = lagging.id;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lagging.node.read_events().await.expect("read").len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the follower never applied the first events");
+    let behind = lagging.node.metrics().last_log_index.expect("a log");
+    lagging.kill().await;
+    let _ = lagging.server.await;
+    drop(lagging.node);
+
+    let leader_id = agreed_leader(&nodes.iter().collect::<Vec<_>>()).await.id;
+    let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
+    for n in 3..30 {
+        leader
+            .node
+            .submit_bundle(one_event(&binary(n)))
+            .await
+            .expect("submit while the follower is stopped");
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while leader.node.metrics().purged.map(|id| id.index) <= Some(behind + 1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader never purged the entries the stopped follower needs");
+    let expected = leader.node.read_events().await.expect("read leader");
+    assert_eq!(expected.len(), 30);
+
+    let restarted = spawn_node_as_with(
+        lagging_id,
+        ports[lagging_idx],
+        &roots[lagging_idx],
+        "/raft",
+        None,
+        checkpoints,
+    )
+    .await
+    .expect("restart the follower");
+    nodes.push(restarted);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if read_all(&nodes)
+                .await
+                .iter()
+                .all(|events| events == &expected)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the restarted follower never caught up");
+    assert_eq!(
+        nodes
+            .last()
+            .expect("restarted")
+            .node
+            .staged_checkpoint()
+            .await
+            .expect("staged"),
+        None
+    );
+    for node in &nodes {
+        node.kill().await;
+    }
 }
 
 /// A part with an `es-links` header naming one target.
@@ -2730,6 +2861,7 @@ async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_rout
             base_url: EsNode::new(base_url).expect("valid RAFT URL"),
             storage: storage(dir.path()),
             raft_timeouts: RaftTimeouts::default(),
+            checkpoints: Default::default(),
         })
         .await
         .expect("open node"),
@@ -2784,6 +2916,7 @@ async fn two_groups_on_one_server_are_routed_independently() {
                 base_url: EsNode::new(base_url).expect("valid RAFT URL"),
                 storage: api::platform_storage(dir.path(), group).expect("storage"),
                 raft_timeouts: RaftTimeouts::default(),
+                checkpoints: Default::default(),
             })
             .await
             .expect("open node"),
@@ -2908,6 +3041,7 @@ async fn spawn_multi_group_server(
                 base_url: EsNode::new(base_url).expect("valid RAFT URL"),
                 storage: api::platform_storage(storage_root, group).expect("storage"),
                 raft_timeouts: RaftTimeouts::default(),
+                checkpoints: Default::default(),
             })
             .await
             .expect("open node"),
@@ -3047,6 +3181,7 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
                 base_url: EsNode::new(base_url).expect("valid RAFT URL"),
                 storage: api::platform_storage(&dir.path().join("wiped"), group).expect("storage"),
                 raft_timeouts: RaftTimeouts::default(),
+                checkpoints: Default::default(),
             })
             .await
             .expect("open node"),

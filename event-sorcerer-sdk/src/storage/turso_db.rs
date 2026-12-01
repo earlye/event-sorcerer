@@ -7,7 +7,8 @@
 //! guard is what makes that impossible: nothing outside this module issues transaction-control
 //! SQL, and [`Sql`]'s constructor refuses it. Per-consumer handles are the seam for giving each
 //! consumer its own connection later (`BEGIN CONCURRENT`, or a dedicated reader) without
-//! touching their callers.
+//! touching their callers. A [`View`] is the one exception today: a read transaction on a
+//! connection of its own, which a checkpoint streams from.
 //!
 //! Rollback on drop is synchronous and inline. `Connection::execute` is synchronous and drives
 //! its own IO, so tokio cannot cancel mid-statement, and a guard dropped by a cancelled future or
@@ -202,7 +203,11 @@ fn connect(storage: &Storage) -> anyhow::Result<GroupDb> {
     // the init transaction and on every open. `es_link_edges` relies on its cascades.
     conn.execute("PRAGMA foreign_keys = ON")
         .with_context(context)?;
-    Ok(GroupDb::new(Box::new(conn)))
+    let connect: Connect = Arc::new(move || {
+        let conn: Box<dyn Backend> = Box::new(db.connect()?);
+        Ok(conn)
+    });
+    Ok(GroupDb::new(Box::new(conn), connect))
 }
 
 fn refusal(storage: &Storage, found: &BTreeSet<String>, tables: &[&str]) -> anyhow::Error {
@@ -389,6 +394,9 @@ impl Backend for Arc<turso_core::Connection> {
     }
 }
 
+/// Opens another connection to the same db, for a [`View`].
+type Connect = Arc<dyn Fn() -> Result<Box<dyn Backend>, LimboError> + Send + Sync>;
+
 /// A connection that runs only checked statements.
 ///
 /// Reached through a [`Tx`], a [`Savepoint`] or a [`Read`], each of which holds the mutex.
@@ -457,13 +465,15 @@ impl Drop for Prepared<'_> {
 pub struct GroupDb {
     conn: Arc<Mutex<Conn>>,
     poison: Arc<Poison>,
+    connect: Connect,
 }
 
 impl GroupDb {
-    fn new(backend: Box<dyn Backend>) -> Self {
+    fn new(backend: Box<dyn Backend>, connect: Connect) -> Self {
         Self {
             conn: Arc::new(Mutex::new(Conn { backend })),
             poison: Arc::new(Poison::default()),
+            connect,
         }
     }
 
@@ -474,6 +484,7 @@ impl GroupDb {
         Handle {
             conn: self.conn.clone(),
             poison: self.poison.clone(),
+            connect: self.connect.clone(),
             consumer,
         }
     }
@@ -511,6 +522,7 @@ impl Poison {
 pub struct Handle {
     conn: Arc<Mutex<Conn>>,
     poison: Arc<Poison>,
+    connect: Connect,
     consumer: &'static str,
 }
 
@@ -533,6 +545,20 @@ impl Handle {
     /// a transaction whose rollback fails is refused rather than handed the stuck connection.
     pub async fn read(&self) -> Result<Read, LimboError> {
         Read::new(self.conn.clone().lock_owned().await, &self.poison)
+    }
+
+    /// Opens a [`View`] on a connection of its own. Its snapshot of the db is taken by its first
+    /// read, not here.
+    pub fn view(&self) -> Result<View, LimboError> {
+        self.poison.check()?;
+        let backend = (self.connect)()?;
+        backend.set_query_only(true);
+        let conn = Conn { backend };
+        conn.control("BEGIN")?;
+        Ok(View {
+            conn,
+            consumer: self.consumer,
+        })
     }
 
     #[cfg(test)]
@@ -852,6 +878,39 @@ impl Deref for Read {
     }
 }
 
+/// A read transaction on a connection of its own, outside the mutex.
+///
+/// turso keeps a WAL snapshot per connection, so a `View` goes on seeing the db as it was at its
+/// first read while the shared connection commits. That is what lets a checkpoint stream out of
+/// a consistent state without holding the mutex that `apply()` needs. The cost is the WAL: no
+/// WAL checkpoint can copy frames back past an open view, so the WAL grows until the view drops.
+///
+/// Dropping it rolls the read transaction back. A view cannot write, so a failed rollback leaves
+/// nothing behind on the shared connection, and does not poison the db.
+pub struct View {
+    conn: Conn,
+    consumer: &'static str,
+}
+
+impl Deref for View {
+    type Target = Conn;
+
+    fn deref(&self) -> &Conn {
+        &self.conn
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if !self.conn.backend.in_transaction() {
+            return;
+        }
+        if let Err(e) = self.conn.control("ROLLBACK") {
+            tracing::warn!(error = %e, consumer = self.consumer, "ending a view failed");
+        }
+    }
+}
+
 /// A `MemoryIO` storage under a name no other test shares.
 ///
 /// Unique because turso keeps a process-wide registry of open dbs keyed by name for `MemoryIO`,
@@ -907,6 +966,42 @@ mod tests {
         })
         .expect("step");
         keys
+    }
+
+    // --- views ---
+
+    /// A checkpoint streams out of a view while `apply()` commits on the shared connection, so
+    /// the view must keep the state of its first read, and must not block those commits.
+    #[tokio::test]
+    async fn a_view_keeps_its_first_read_while_the_shared_connection_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for storage in [scratch_storage(), platform_storage(dir.path())] {
+            let (db, _) = open(
+                &storage,
+                &["t"],
+                "CREATE TABLE t (k INTEGER PRIMARY KEY)",
+                &[],
+                |_, _| Ok(()),
+            )
+            .expect("open");
+            let db = db.handle("test");
+            let tx = db.begin().await.expect("begin");
+            insert(&tx, 1);
+            tx.commit().expect("commit");
+
+            let view = db.view().expect("view");
+            assert_eq!(keys_in(&view), [1]);
+            for k in 2..50 {
+                let tx = db.begin().await.expect("begin");
+                insert(&tx, k);
+                tx.commit().expect("a commit while a view is open");
+            }
+            assert_eq!(keys_in(&view), [1], "{}", storage.name);
+            assert_eq!(keys(&db).await.len(), 49);
+            drop(view);
+
+            assert_eq!(keys_in(&db.view().expect("view")).len(), 49);
+        }
     }
 
     // --- open: freshness is schema presence ---
@@ -1412,7 +1507,14 @@ mod tests {
         }
 
         fn db(&self) -> GroupDb {
-            GroupDb::new(Box::new(self.clone()))
+            GroupDb::new(
+                Box::new(self.clone()),
+                Arc::new(|| {
+                    Err(LimboError::InternalError(
+                        "the fake opens no other connection".into(),
+                    ))
+                }),
+            )
         }
     }
 

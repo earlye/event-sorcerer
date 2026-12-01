@@ -123,6 +123,12 @@ genesis. Purely an implementation detail of consensus; never exposed
 through any API.
 _Avoid_: snapshot (retired — see Flagged ambiguities)
 
+**`es-meta-` headers**:
+A reserved header prefix for store bookkeeping that travels beside an
+event, such as its log index or deletion time in a checkpoint stream
+(`docs/adr/0011-checkpoints-stream-as-mime-documents.md`). No published
+part may carry a header with this prefix.
+
 **Member**:
 Umbrella term for any instance participating in a group's replication —
 covers both **Voting member** and **Learner**. Use the specific term

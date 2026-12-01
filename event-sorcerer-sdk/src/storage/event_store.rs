@@ -57,6 +57,11 @@ use crate::bundle::{self, Headers};
 ///
 /// `es_group_config` is the group-configuration projection: the latest value of each key set by
 /// an applied `group.configured` event (`crate::group_config`).
+///
+/// `es_checkpoint_staging` holds the events of a checkpoint that this member is receiving, with
+/// `es_events`'s columns, until [`replace_all_from_staging`] swaps them in
+/// (`crate::storage::checkpoint`). It has no `id` index: rows arrive in position order, and are
+/// read back only in that order.
 pub const INIT_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS es_events ( \
         id TEXT PRIMARY KEY, \
@@ -71,6 +76,7 @@ pub const INIT_SQL: &str = "\
     ); \
     CREATE INDEX IF NOT EXISTS es_events_topic_log_index ON es_events (topic, log_index); \
     CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id); \
+    CREATE INDEX IF NOT EXISTS es_events_position ON es_events (log_index, part); \
     CREATE TABLE IF NOT EXISTS es_link_edges ( \
         link_key TEXT NOT NULL, \
         target_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
@@ -89,6 +95,18 @@ pub const INIT_SQL: &str = "\
     CREATE TABLE IF NOT EXISTS es_group_config ( \
         key TEXT PRIMARY KEY, \
         value TEXT NOT NULL \
+    ); \
+    CREATE TABLE IF NOT EXISTS es_checkpoint_staging ( \
+        id TEXT NOT NULL, \
+        log_index INTEGER NOT NULL, \
+        part INTEGER NOT NULL, \
+        topic TEXT NOT NULL, \
+        event_kind TEXT NOT NULL, \
+        headers BLOB NOT NULL, \
+        body BLOB NOT NULL, \
+        ingested_at INTEGER NOT NULL, \
+        delete_after INTEGER, \
+        PRIMARY KEY (log_index, part) \
     );\
 ";
 
@@ -104,13 +122,20 @@ pub const PURGES_TABLE: &str = "es_evict_purges";
 /// The group-configuration projection; see [`INIT_SQL`].
 pub const GROUP_CONFIG_TABLE: &str = "es_group_config";
 
+/// The events of a checkpoint being received; see [`INIT_SQL`].
+pub const STAGING_TABLE: &str = "es_checkpoint_staging";
+
 /// The core tables [`INIT_SQL`] creates.
 pub const TABLES: &[&str] = &[
     EVENTS_TABLE,
     LINK_EDGES_TABLE,
     PURGES_TABLE,
     GROUP_CONFIG_TABLE,
+    STAGING_TABLE,
 ];
+
+/// An event's address within its group: `(log_index, part)`.
+pub type Position = (u64, u32);
 
 /// One event as it lives in the store.
 ///
@@ -358,26 +383,92 @@ fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboErr
     })
 }
 
-/// Replace the whole store with a checkpoint's contents.
+/// How many rows `table` holds: [`EVENTS_TABLE`] or [`STAGING_TABLE`].
+pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM {table}"))?)?;
+    let mut count = 0;
+    stmt.run_with_row_callback(|row| {
+        count = row.get::<i64>(0)? as u64;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// At most `limit` events from `table` ([`EVENTS_TABLE`] or [`STAGING_TABLE`]) past `after`, in
+/// position order. A checkpoint is read and restored page by page so that no step holds the
+/// whole store in memory. Both tables are indexed on `(log_index, part)`, so a page seeks to
+/// `after` rather than sorting the table.
+pub fn read_page(
+    conn: &Conn,
+    table: &str,
+    after: Option<Position>,
+    limit: u64,
+) -> Result<Vec<StoredEvent>, LimboError> {
+    let (index, part) = match after {
+        Some((index, part)) => (saturating_i64(index), i64::from(part)),
+        None => (-1, -1),
+    };
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after \
+           FROM {table} \
+          WHERE log_index >= ?1 AND (log_index > ?1 OR part > ?2) \
+          ORDER BY log_index, part LIMIT ?3"
+    ))?)?;
+    stmt.bind_at(position(1), Value::from_i64(index))?;
+    stmt.bind_at(position(2), Value::from_i64(part))?;
+    stmt.bind_at(position(3), Value::from_i64(saturating_i64(limit)))?;
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(event_at(row, 0)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Add one event to the checkpoint being received.
+pub fn stage(conn: &Conn, event: StoredEvent) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "INSERT INTO es_checkpoint_staging \
+             (id, log_index, part, topic, event_kind, headers, body, ingested_at, delete_after) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )?)?;
+    for (index, value) in row_values(event).into_iter().enumerate() {
+        stmt.bind_at(position(index + 1), value)?;
+    }
+    stmt.run_ignore_rows()
+}
+
+/// Discard the checkpoint being received.
+pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM es_checkpoint_staging")?)
+}
+
+/// Replace the whole store with the staged checkpoint's events, and empty the staging table.
 ///
 /// A checkpoint carries events only; `es_link_edges` is rebuilt from their stored `es-links`.
 /// Events are restored in position order, each followed by its own edges, so the skip rule in
 /// [`insert_links`] sees what `apply()` saw: an edge whose target sits at a later position was
 /// skipped when its source was applied, and is skipped here too.
-pub fn replace_all(conn: &Conn, mut events: Vec<StoredEvent>) -> Result<(), LimboError> {
+pub fn replace_all_from_staging(conn: &Conn) -> Result<(), LimboError> {
+    const PAGE: u64 = 256;
     conn.execute(Sql::new("DELETE FROM es_link_edges")?)?;
     conn.execute(Sql::new("DELETE FROM es_events")?)?;
-    events.sort_by_key(|event| (event.log_index, event.part));
-    for event in events {
-        let headers: Headers = serde_json::from_slice(&event.headers).map_err(|e| {
-            LimboError::ConversionError(format!("corrupt headers on event {}: {e}", event.id))
-        })?;
-        let links = links_in(&headers);
-        let source_id = event.id.clone();
-        insert(conn, event)?;
-        insert_links(conn, &source_id, &links)?;
+    let mut after = None;
+    loop {
+        let page = read_page(conn, STAGING_TABLE, after, PAGE)?;
+        let Some(last) = page.last() else { break };
+        after = Some((last.log_index, last.part));
+        for event in page {
+            let headers: Headers = serde_json::from_slice(&event.headers).map_err(|e| {
+                LimboError::ConversionError(format!("corrupt headers on event {}: {e}", event.id))
+            })?;
+            let links = links_in(&headers);
+            let source_id = event.id.clone();
+            insert(conn, event)?;
+            insert_links(conn, &source_id, &links)?;
+        }
     }
-    Ok(())
+    clear_staging(conn)
 }
 
 /// A part's `es-links` entries, as `(link_key, target_id)` pairs.
@@ -408,7 +499,7 @@ pub fn links_in(headers: &Headers) -> Vec<(String, String)> {
 /// The result depends only on which ids are in `es_events`, which is apply-visible state.
 ///
 /// Runs on the caller's `conn`, so the edges commit or roll back with the event insert they
-/// accompany: inside `apply()`'s part savepoint, or inside `replace_all`'s transaction.
+/// accompany: inside `apply()`'s part savepoint, or inside a checkpoint install's transaction.
 pub fn insert_links(
     conn: &Conn,
     source_id: &str,

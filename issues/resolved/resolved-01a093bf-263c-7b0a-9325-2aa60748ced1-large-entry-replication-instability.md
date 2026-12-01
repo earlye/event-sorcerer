@@ -133,7 +133,7 @@ the wire format decision.
 
 ## Out of scope, filed separately
 
-- `issue-01a21b92-7472-768d-af12-07e626c06a5c-snapshot-contents-format.md`
+- `resolved/resolved-01a21b92-7472-768d-af12-07e626c06a5c-snapshot-contents-format.md`
   — snapshot contents are the whole event store as one JSON document.
 - `issue-01a21b92-7476-7287-9f18-a4993c261f53-operator-set-raft-timeouts.md`
   — timeouts set by the operator rather than hardcoded.

@@ -1,5 +1,3 @@
-use std::io::Cursor;
-
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -132,4 +130,5 @@ openraft::declare_raft_types!(
         R = AppResponse,
         NodeId = NodeId,
         Node = Node,
+        SnapshotData = crate::storage::checkpoint::CheckpointData,
 );
