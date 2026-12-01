@@ -24,18 +24,90 @@ by default). I believe, but have not tested, that a store of real size
 can make the chunk transfer time out repeatedly, in the same way that
 large entries did.
 
-Open questions:
+The persisted copy is worse: `StoredSnapshot { meta, data }` is
+JSON-encoded again into the meta table, so its byte fields are inflated
+twice. (CONTEXT.md calls this artifact a **checkpoint**; "snapshot"
+survives only in openraft's API names.)
 
-- Should a snapshot hold each bundle's raw MIME bytes rather than parsed
-  events?
-- Should snapshots stream rather than be built whole in memory?
-- How does this interact with
-  `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`?
+## Plan (settled by the grill; see ADR 0011)
+
+A checkpoint is streamed, never built whole, and never persisted. On
+the wire it is a series of MIME documents, each delimited by its own
+`Content-Length`, the way HTTP/1.1 delimits messages.
+
+1. **Reserved prefix.** `es-meta-` is reserved. `bundle::validate`
+   rejects any published part with a header starting with `es-meta-`.
+2. **Source.** `build_snapshot` records only the meta (openraft
+   discards its data). `get_current_snapshot` opens a read transaction
+   on a new reader connection (turso gives WAL snapshot isolation
+   across connections), reads `last_applied` and membership inside
+   it, and returns `SnapshotData` that holds the transaction open. It
+   must not stream: it runs on the same task as `apply()`.
+   `StoredSnapshot` and the `current_snapshot` meta row go away.
+3. **Stream.** Every document carries `es-meta-checkpoint-id`.
+   - Header document: `es-meta-checkpoint-last-log-id`, membership,
+     the event count; body is purges and config as JSON.
+   - One document per event, ordered by `(log_index, part)`: the
+     stored headers rendered in stored order, plus
+     `es-meta-log-index`, `es-meta-part`, `es-meta-ingested-at`,
+     `es-meta-delete-after`; body verbatim.
+   - End document, no body: `es-meta-checkpoint-end-id` and the event
+     count. Clients MUST recognize it; the stream is not closed to
+     signal the end.
+4. **Transport.** Enable openraft's `generic-snapshot-data` and
+   implement `RaftNetwork::full_snapshot`; the follower calls
+   `Raft::install_full_snapshot`. reqwest needs its `stream` feature;
+   the axum handler reads `Body` incrementally. The chunked
+   `install_snapshot` route and `frame::encode_snapshot` /
+   `decode_snapshot` are removed.
+5. **Resume.** The follower stages records for checkpoint A in a
+   staging table in batched commits, recording the last
+   `(log_index, part)` received. Each connection starts with a
+   handshake in which the follower reports what it holds. If the
+   leader still holds A's reader it sends the rest
+   (`(log_index, part) > K` within A's transaction); otherwise it says
+   A is dead and starts B, and the follower discards A's staging.
+   Resume happens only inside the single `full_snapshot` call that
+   holds A, because openraft marks the follower caught up to the
+   `last_log_id` of the checkpoint passed to that call. When that call
+   ends, A's reader closes.
+6. **Install.** After the end document checks out (id and count), one
+   transaction swaps the staged rows in, along with purges, config and
+   meta, and rebuilds `es_link_edges`.
+
+Accepted cost: the WAL cannot be checkpointed past an open reader, so
+it grows during a transfer; one reader per follower being sent to.
+
+Tests:
+
+- Stream round trip (header, events with binary bodies, end).
+- Resume after a dropped connection.
+- "A is dead, start B" discards A's staging.
+- A cut-off stream never installs.
+- A published part with an `es-meta-*` header is rejected.
+- Cluster test in `api/tests/cluster.rs`: low `snapshot_policy`,
+  `max_in_snapshot_log_to_keep` 0, binary bodies, a lagging node that
+  ends up with the same events. This is the codebase's first
+  end-to-end checkpoint test.
+
+Out of scope: retaining each bundle's raw MIME bytes after apply
+(tracked separately); resume for client subscriptions.
 
 ## Relevant files
 
 - `event-sorcerer-sdk/src/storage/state_machine.rs` — `build_snapshot`,
-  `install_snapshot`.
+  `get_current_snapshot`, `begin_receiving_snapshot`,
+  `install_snapshot`, `StoredSnapshot`, `Checkpoint`.
+- `event-sorcerer-sdk/src/storage/turso_db.rs` — the single mutex-guarded
+  connection; a reader connection is new.
+- `event-sorcerer-sdk/src/storage/event_store.rs` — `read_all`,
+  `SELECT_EVENTS`, `replace_all`.
+- `event-sorcerer-sdk/src/bundle/mod.rs` — `es-*` constants, `validate`.
+- `event-sorcerer-sdk/src/types.rs` — `declare_raft_types!`
+  (`SnapshotData`).
+- `event-sorcerer-sdk/src/network.rs`, `network/frame.rs` — peer
+  transport.
+- `api/src/routes/...` (`routes.rs:116-130`) — the snapshot handler.
 - `event-sorcerer-sdk/src/node.rs` — the openraft `Config`; snapshot
   settings are openraft defaults.
 
@@ -82,3 +154,26 @@ Open questions:
   list of pairs, so rendering keeps order, duplicates and names; the
   body is verbatim. The follower installs in one write transaction
   and commits only when the stream ends complete.
+
+### 2026-12-01
+
+- Q: Reserve the four names individually, or a prefix? — A: Reserve
+  the prefix `es-meta-`. `bundle::validate` rejects any published part
+  header that starts with it.
+- Q: How does the stream end? — A: Not by closing it: a checkpoint is
+  often the start of a subscription, so the stream must mark its own
+  end. Clients MUST recognize a final document carrying
+  `es-meta-checkpoint-end-id`. A separate end document (rather than a
+  flag on the last event) also works for a checkpoint with no events.
+- Q: Can a follower commit a partial checkpoint and resume? — A: Not
+  against a different view: eviction, TTL and purges can delete rows
+  anywhere between view A and a newer view B, so resuming A's prefix
+  with B's suffix would keep rows that other replicas deleted. Instead
+  every document carries `es-meta-checkpoint-id`; the follower stages
+  records in batches and tells the leader what it holds ("A through
+  K"); the leader answers "here's the rest" if it still holds A's
+  reader, or "A is dead, here's B". Resume happens only inside the
+  `full_snapshot` call that holds A, because openraft marks the
+  follower as caught up to the `last_log_id` of the checkpoint it
+  passed to that call. The user likes that this makes catching up
+  over a flaky connection bearable.
