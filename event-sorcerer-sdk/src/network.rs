@@ -781,10 +781,18 @@ mod tests {
         let upstream = serve(follower.router()).await;
         let (proxy, stalled) = proxy(upstream, 20_000, Fault::Stall, 1).await;
 
-        connection_to(proxy, checkpoint::IDLE_TIMEOUT)
-            .send_checkpoint(Vote::default(), source, HANDSHAKE)
-            .await
-            .expect("the checkpoint is sent");
+        // Well inside the leader's own idle limit, so only the follower's 408 can end the stall.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connection_to(proxy, checkpoint::IDLE_TIMEOUT).send_checkpoint(
+                Vote::default(),
+                source,
+                HANDSHAKE,
+            ),
+        )
+        .await
+        .expect("the follower's 408 ended the stalled stream")
+        .expect("the checkpoint is sent");
         assert_eq!(
             stalled.load(Ordering::SeqCst),
             1,
