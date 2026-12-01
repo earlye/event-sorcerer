@@ -57,11 +57,12 @@
 //! The follower stages events in batched commits ([`receive`]), and when a connection drops it
 //! also commits every complete document it has, so the next handshake reports them. The
 //! handshake waits for a receive in progress to finish, so that a leader that noticed the drop
-//! first does not see the staging from before it and give up. A stream that starts before what
-//! is staged is still accepted: the follower skips the events it already holds. `full_snapshot` gives up on a checkpoint when a connection drops without moving
-//! the staged position, and openraft starts over with a new one later. Resume never
-//! crosses `full_snapshot` calls: openraft marks the follower caught up to the `last_log_id` of
-//! the checkpoint it passed to that call, and the view closes when the call returns.
+//! first does not see the staging from before it and give up. A follower whose stream stops
+//! arriving for [`IDLE_TIMEOUT`] answers 408, which the leader treats as a drop.
+//! `full_snapshot` gives up on a checkpoint when a connection drops without moving the staged
+//! position, and openraft starts over with a new one later. Resume never crosses
+//! `full_snapshot` calls: openraft marks the follower caught up to the `last_log_id` of the
+//! checkpoint it passed to that call, and the view closes when the call returns.
 //!
 //! Once the end document checks out, the follower hands openraft a [`Received`] checkpoint, and
 //! `install_snapshot` swaps the staged events in with the purges, config and meta, in one
@@ -124,8 +125,9 @@ const STAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 
 /// How long either side of a transfer waits for the stream to move before it treats the
-/// connection as dropped. Without it, a peer that vanishes without closing the connection would
-/// hold the follower's receive, and with it every later checkpoint, forever.
+/// connection as dropped: the follower for a chunk of bytes, the leader for its transport to
+/// take the next page of events. Without it, a peer that vanishes without closing the connection
+/// would hold the follower's receive, and with it every later checkpoint, forever.
 pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// openraft's `SnapshotData`.
@@ -316,7 +318,11 @@ pub fn documents(
                 Err(e) => {
                     // The transport reports this only as a failed request, so the cause is
                     // logged here.
-                    tracing::error!(checkpoint = %source.id, error = %e, "reading the checkpoint view failed; ending the stream");
+                    tracing::error!(
+                        checkpoint = %source.id,
+                        error = %e,
+                        "reading the checkpoint view failed; ending the stream"
+                    );
                     (Err(e), Next::Done)
                 }
             })
@@ -657,8 +663,8 @@ where
             )));
         }
         previous = Some(position);
-        // A stream that starts before what is staged is accepted; the events in between are
-        // already here.
+        // Defensive: the handshake waits for the previous receive, so a stream normally starts
+        // just past what is staged. One that starts earlier must not stage an event twice.
         if through.is_some_and(|through| position <= through) {
             continue;
         }

@@ -38,8 +38,8 @@ chunk travelled, not what a checkpoint contains.
   `es-meta-ingested-at` and `es-meta-delete-after`, then the body
   verbatim. Events may hold arbitrary data and formatting. We chose
   this over a binary digest beside each part (the shape of the
-  `network/frame.rs` frame) because the stream should read as plain HTTP-like messages rather
-  than carry an intermediary frame.
+  `network/frame.rs` frame) because the stream should read as plain
+  HTTP-like messages rather than carry an intermediary frame.
 - **The stream marks its own end.** The checkpoint itself stays
   internal to RAFT (CONTEXT.md, **Checkpoint**), but its transfer
   format is meant to be reused: a client subscription could begin by

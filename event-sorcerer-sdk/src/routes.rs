@@ -157,10 +157,13 @@ async fn checkpoint(
         .map_err(refused_checkpoint)
 }
 
-fn refused_checkpoint(e: ReceiveError) -> (StatusCode, String) {
+/// An interrupted stream is 408, which the leader resumes on a new connection
+/// (`crate::network`); a malformed one is 400, which it does not.
+pub(crate) fn refused_checkpoint(e: ReceiveError) -> (StatusCode, String) {
     let status = match e {
         ReceiveError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        ReceiveError::Interrupted(_) | ReceiveError::Malformed(_) => StatusCode::BAD_REQUEST,
+        ReceiveError::Interrupted(_) => StatusCode::REQUEST_TIMEOUT,
+        ReceiveError::Malformed(_) => StatusCode::BAD_REQUEST,
     };
     tracing::warn!(error = %e, "refused a checkpoint");
     (status, format!("checkpoint: {e}"))

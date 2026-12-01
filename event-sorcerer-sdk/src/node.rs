@@ -485,8 +485,8 @@ impl EventSorcererNode {
     /// The checkpoint that this member has staged, which it reports to a leader that is about
     /// to send one (`crate::storage::checkpoint`).
     ///
-    /// Waits for any receive in progress, so that a leader whose connection has just dropped
-    /// sees what that connection delivered, not the staging from before it.
+    /// Waits for any receive or install in progress, so that a leader whose connection has just
+    /// dropped sees what that connection delivered, not the staging from before it.
     pub async fn staged_checkpoint(&self) -> Result<Option<Staged>, ReceiveError> {
         let _receiving = self.state_machine.lock_receiving().await;
         self.state_machine.staged_checkpoint().await

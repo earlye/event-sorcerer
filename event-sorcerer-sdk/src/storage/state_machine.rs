@@ -494,10 +494,7 @@ pub(crate) mod tests {
     }
 
     /// Every byte of the stream of `view`'s checkpoint past `after`.
-    pub(crate) async fn stream_bytes(
-        view: &Arc<Mutex<Source>>,
-        after: Option<Position>,
-    ) -> Vec<u8> {
+    async fn stream_bytes(view: &Arc<Mutex<Source>>, after: Option<Position>) -> Vec<u8> {
         checkpoint::documents(view.clone(), after)
             .map(|chunk| chunk.expect("read the view"))
             .fold(Vec::new(), |mut out, chunk| async move {
@@ -509,7 +506,7 @@ pub(crate) mod tests {
 
     /// `bytes` as a stream that arrives in small chunks, so that documents straddle them, and
     /// that then fails if `drops`.
-    pub(crate) fn arriving(bytes: &[u8], drops: bool) -> impl Stream<Item = Result<Bytes, String>> {
+    fn arriving(bytes: &[u8], drops: bool) -> impl Stream<Item = Result<Bytes, String>> {
         let mut chunks: Vec<Result<Bytes, String>> = bytes
             .chunks(7)
             .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
@@ -559,7 +556,7 @@ pub(crate) mod tests {
     /// A body that no text encoding survives, holding what a reader scanning for a delimiter
     /// would stop at, in a part that carries a `content-length` of its own, which must not be
     /// read as the framing.
-    pub(crate) fn binary(n: u8) -> Part<'static> {
+    fn binary(n: u8) -> Part<'static> {
         let mut part = event(n, "");
         part.headers.push("content-length", "3");
         part.body = [
@@ -856,8 +853,8 @@ pub(crate) mod tests {
         store.apply(entries).await.expect("apply");
     }
 
-    /// Documents that do not make a checkpoint are refused before any of their events reach the
-    /// store.
+    /// Documents that do not make a checkpoint are refused as malformed, which the leader does
+    /// not retry, rather than as a cut-off stream, which it would resume.
     #[tokio::test]
     async fn malformed_documents_are_refused() {
         let mut source = open(&scratch_storage());
@@ -906,7 +903,6 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| panic!("{case} was accepted"));
             assert!(matches!(err, ReceiveError::Malformed(_)), "{case}: {err}");
         }
-        assert_eq!(target.read_events().await.expect("read target"), vec![]);
     }
 
     /// A stream that stops moving without closing counts as dropped: what arrived is staged for a

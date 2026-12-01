@@ -19,8 +19,6 @@
 
 pub mod frame;
 
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Poll;
@@ -81,9 +79,12 @@ impl NetworkFactory {
             // connection pool across every peer instead of paying a fresh TCP handshake per RPC.
             client: reqwest::Client::builder()
                 .pool_idle_timeout(None)
-                // Notices a peer that vanished while this member waits on it, such as a follower
-                // installing a checkpoint, which sends nothing until it answers.
+                // Notices, within about a minute, a peer that vanished while this member waits
+                // on it, such as a follower installing a checkpoint, which sends nothing until it
+                // answers.
                 .tcp_keepalive(Duration::from_secs(30))
+                .tcp_keepalive_interval(Duration::from_secs(10))
+                .tcp_keepalive_retries(3)
                 .build()
                 .expect("reqwest client"),
         }
@@ -98,6 +99,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
             client: self.client.clone(),
             target,
             base_url: node.base_url().clone(),
+            stream_idle: checkpoint::IDLE_TIMEOUT,
         }
     }
 }
@@ -106,6 +108,9 @@ pub struct NetworkConnection {
     client: reqwest::Client,
     target: NodeId,
     base_url: url::Url,
+    /// How long a checkpoint stream may go without the transport taking a page before the
+    /// connection is dropped.
+    stream_idle: Duration,
 }
 
 /// Why a peer request got no usable response, in the two classes openraft treats differently.
@@ -268,18 +273,17 @@ impl NetworkConnection {
     ) -> Result<SnapshotResponse<NodeId>, Attempt> {
         let vote = serde_json::to_string(vote)
             .map_err(|e| Attempt::Failed(StreamingError::Network(NetworkError::new(&e))))?;
-        // When the transport last took a page, and whether it has taken them all. A follower that
-        // stops reading stops the transport polling the stream, so the stream cannot notice that
-        // itself; the loop below does.
-        let last_taken = Arc::new(Mutex::new(Instant::now()));
-        let all_taken = Arc::new(AtomicBool::new(false));
+        // When the transport last took a page, or `None` once it has taken them all. A follower
+        // that stops reading stops the transport polling the stream, so the stream cannot notice
+        // that itself; the loop below does.
+        let last_taken = Arc::new(Mutex::new(Some(Instant::now())));
         let documents = {
-            let last_taken = last_taken.clone();
-            let all_taken = all_taken.clone();
+            let taken = last_taken.clone();
+            let finished = last_taken.clone();
             checkpoint::documents(source, after)
-                .inspect(move |_| *last_taken.lock().expect("unpoisoned") = Instant::now())
+                .inspect(move |_| *taken.lock().expect("unpoisoned") = Some(Instant::now()))
                 .chain(futures::stream::poll_fn(move |_| {
-                    all_taken.store(true, Ordering::Relaxed);
+                    *finished.lock().expect("unpoisoned") = None;
                     Poll::Ready(None)
                 }))
         };
@@ -296,10 +300,14 @@ impl NetworkConnection {
             tokio::select! {
                 sent = &mut send => break sent
                     .map_err(|e| Attempt::Dropped(self.send_failed(CHECKPOINT, e).into()))?,
-                () = tokio::time::sleep(checkpoint::IDLE_TIMEOUT / 4) => {
-                    let idle = last_taken.lock().expect("unpoisoned").elapsed();
-                    if !all_taken.load(Ordering::Relaxed) && idle >= checkpoint::IDLE_TIMEOUT {
-                        tracing::warn!(peer = %self.base_url, ?idle, "a checkpoint stream stopped moving; dropping the connection");
+                () = tokio::time::sleep(self.stream_idle / 4) => {
+                    let idle = last_taken.lock().expect("unpoisoned").map(|t| t.elapsed());
+                    if let Some(idle) = idle.filter(|idle| *idle >= self.stream_idle) {
+                        tracing::warn!(
+                            peer = %self.base_url,
+                            ?idle,
+                            "a checkpoint stream stopped moving; dropping the connection"
+                        );
                         return Err(Attempt::Dropped(StreamingError::Network(NetworkError::new(
                             &std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
@@ -310,8 +318,20 @@ impl NetworkConnection {
                 }
             }
         };
+        // The follower answers 408 when the stream stopped reaching it, which a new connection
+        // may resume, like a drop that this side noticed.
+        let interrupted = resp.status() == reqwest::StatusCode::REQUEST_TIMEOUT;
+        let resp = self
+            .check_status(CHECKPOINT, resp)
+            .await
+            .map_err(|failure| {
+                if interrupted {
+                    Attempt::Dropped(failure.into())
+                } else {
+                    Attempt::Failed(failure.into())
+                }
+            })?;
         let fail = |failure: PeerFailure| Attempt::Failed(failure.into());
-        let resp = self.check_status(CHECKPOINT, resp).await.map_err(fail)?;
         let result: Result<SnapshotResponse<NodeId>, Fatal<NodeId>> =
             self.json(CHECKPOINT, resp).await.map_err(fail)?;
         result.map_err(|e| Attempt::Failed(RemoteError::new(self.target, e).into()))
@@ -330,7 +350,13 @@ impl NetworkConnection {
         // Where the last connection started, and how it ended.
         let mut previous: Option<(Option<Position>, SendError)> = None;
         loop {
-            let after = match self.staged_checkpoint(handshake_timeout).await? {
+            // After a drop, the follower answers only once its receive has noticed the drop and
+            // committed what arrived, which can take up to its own idle limit.
+            let timeout = match previous {
+                None => handshake_timeout,
+                Some(_) => handshake_timeout.max(HANDSHAKE_AFTER_DROP),
+            };
+            let after = match self.staged_checkpoint(timeout).await? {
                 Some(staged) if staged.id == id => staged.through,
                 _ => None,
             };
@@ -355,6 +381,11 @@ type SendError = StreamingError<TypeConfig, Fatal<NodeId>>;
 
 /// The route that a checkpoint goes to.
 const CHECKPOINT: &str = "checkpoint";
+
+/// How long a handshake after a dropped connection may take: the follower's idle limit, which
+/// may pass before it notices the drop, and time to commit what arrived.
+const HANDSHAKE_AFTER_DROP: Duration =
+    checkpoint::IDLE_TIMEOUT.saturating_add(Duration::from_secs(10));
 
 /// How one connection of a checkpoint transfer ended, when it did not succeed.
 enum Attempt {
@@ -408,8 +439,9 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
 
     /// Streams the checkpoint until the follower has installed it, refused it, or stopped
     /// making progress. `option`'s time limit, which openraft sizes for one chunk, bounds only
-    /// the handshake: a stream takes as long as the store takes to send, and is dropped only
-    /// when it stops moving for `checkpoint::IDLE_TIMEOUT`.
+    /// the first handshake; one after a drop waits for the follower to finish with that
+    /// connection. A stream takes as long as the store takes to send, and is dropped only when
+    /// the transport takes no page of it for `checkpoint::IDLE_TIMEOUT`.
     async fn full_snapshot(
         &mut self,
         vote: Vote<NodeId>,
@@ -436,6 +468,7 @@ impl RaftNetwork<TypeConfig> for NetworkConnection {
 mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use axum::body::Body;
     use axum::extract::State;
@@ -450,53 +483,81 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+    use crate::routes::refused_checkpoint;
+    use crate::storage::checkpoint::ReceiveError;
     use crate::storage::scratch_storage;
     use crate::storage::state_machine_tests::checkpoint_of;
+    use crate::storage::state_machine_tests::entry;
+    use crate::storage::state_machine_tests::event;
+    use crate::storage::state_machine_tests::leader_stamped;
     use crate::storage::state_machine_tests::many_events;
     use crate::storage::state_machine_tests::open;
     use crate::storage::StateMachineStore;
 
-    /// A follower's `checkpoint` route over a bare state machine, locking the way
-    /// `EventSorcererNode` does.
-    fn follower(store: StateMachineStore) -> Router {
+    /// A follower's `checkpoint` route over a bare state machine. It locks and answers the way
+    /// the route and `EventSorcererNode` do, but installs directly instead of through openraft.
+    #[derive(Clone)]
+    struct Follower {
+        store: StateMachineStore,
+        /// How long it keeps the lock after an interrupted receive, as a slow commit would.
+        interrupted_delay: Duration,
+        /// How long it takes to install, after the whole stream has arrived.
+        install_delay: Duration,
+    }
+
+    impl Follower {
+        fn new(store: StateMachineStore) -> Self {
+            Self {
+                store,
+                interrupted_delay: Duration::ZERO,
+                install_delay: Duration::ZERO,
+            }
+        }
+
+        fn router(self) -> Router {
+            Router::new()
+                .route("/checkpoint", get(Self::handshake).post(Self::receive))
+                .with_state(self)
+        }
+
         async fn handshake(
-            State(store): State<StateMachineStore>,
+            State(follower): State<Self>,
         ) -> Result<Json<Option<Staged>>, (StatusCode, String)> {
-            let _receiving = store.lock_receiving().await;
-            store
+            let _receiving = follower.store.lock_receiving().await;
+            follower
+                .store
                 .staged_checkpoint()
                 .await
                 .map(Json)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                .map_err(refused_checkpoint)
         }
+
         async fn receive(
-            State(store): State<StateMachineStore>,
+            State(follower): State<Self>,
             body: Body,
         ) -> Result<Json<Result<SnapshotResponse<NodeId>, Fatal<NodeId>>>, (StatusCode, String)>
         {
-            // Spawned, so that a dropped connection cannot cancel the commit of what it delivered.
-            tokio::spawn(async move {
-                let mut store = store;
-                let _receiving = store.lock_receiving().await;
-                let received = store
-                    .receive_checkpoint(body.into_data_stream())
-                    .await
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                let meta = received.meta().clone();
-                store
-                    .install_snapshot(&meta, Box::new(CheckpointData::Received(received)))
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                Ok(Json(Ok(SnapshotResponse {
-                    vote: Vote::default(),
-                })))
-            })
-            .await
-            .expect("the receive task")
+            let mut store = follower.store.clone();
+            let _receiving = store.lock_receiving().await;
+            let received = match store.receive_checkpoint(body.into_data_stream()).await {
+                Ok(received) => received,
+                Err(e) => {
+                    if matches!(e, ReceiveError::Interrupted(_)) {
+                        tokio::time::sleep(follower.interrupted_delay).await;
+                    }
+                    return Err(refused_checkpoint(e));
+                }
+            };
+            tokio::time::sleep(follower.install_delay).await;
+            let meta = received.meta().clone();
+            store
+                .install_snapshot(&meta, Box::new(CheckpointData::Received(received)))
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(Ok(SnapshotResponse {
+                vote: Vote::default(),
+            })))
         }
-        Router::new()
-            .route("/checkpoint", get(handshake).post(receive))
-            .with_state(store)
     }
 
     async fn serve(router: Router) -> SocketAddr {
@@ -506,18 +567,28 @@ mod tests {
         addr
     }
 
-    /// Forwards connections to `upstream`. The first `cuts` connections that send more than
-    /// `limit` bytes are closed, both ways, once they have forwarded `limit`. Returns its address
-    /// and how many connections it has cut.
-    async fn cutting_proxy(
+    /// What [`proxy`] does to a connection once it has sent `limit` bytes upstream.
+    #[derive(Clone, Copy)]
+    enum Fault {
+        /// Close it, both ways.
+        Cut,
+        /// Stop reading from the client, and keep it open.
+        Stall,
+    }
+
+    /// Forwards connections to `upstream`. The first `faults` connections that send more than
+    /// `limit` bytes get `fault` once they have forwarded `limit`. Returns its address and how
+    /// many connections it has faulted.
+    async fn proxy(
         upstream: SocketAddr,
         limit: usize,
-        cuts: usize,
+        fault: Fault,
+        faults: usize,
     ) -> (SocketAddr, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let cut = Arc::new(AtomicUsize::new(0));
-        let counter = cut.clone();
+        let faulted = Arc::new(AtomicUsize::new(0));
+        let counter = faulted.clone();
         tokio::spawn(async move {
             loop {
                 let (client, _) = listener.accept().await.expect("accept");
@@ -539,12 +610,17 @@ mod tests {
                         if sent + n > limit
                             && counter
                                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |done| {
-                                    (done < cuts).then_some(done + 1)
+                                    (done < faults).then_some(done + 1)
                                 })
                                 .is_ok()
                         {
                             let _ = to_upstream.write_all(&buf[..limit - sent]).await;
-                            down.abort();
+                            match fault {
+                                Fault::Cut => down.abort(),
+                                Fault::Stall => {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
                             return;
                         }
                         if to_upstream.write_all(&buf[..n]).await.is_err() {
@@ -556,18 +632,19 @@ mod tests {
                 });
             }
         });
-        (addr, cut)
+        (addr, faulted)
     }
 
-    fn connection_to(addr: SocketAddr) -> NetworkConnection {
+    fn connection_to(addr: SocketAddr, stream_idle: Duration) -> NetworkConnection {
         NetworkConnection {
-            // One connection per request, so that a cut connection is never the next one's.
+            // One connection per request, so that a faulted connection is never the next one's.
             client: reqwest::Client::builder()
                 .pool_max_idle_per_host(0)
                 .build()
                 .expect("client"),
             target: NodeId::nil(),
             base_url: format!("http://{addr}").parse().expect("url"),
+            stream_idle,
         }
     }
 
@@ -577,8 +654,21 @@ mod tests {
         view.into_inner().expect("unpoisoned")
     }
 
+    /// One event of `size` bytes per entry.
+    async fn large_events(store: &mut StateMachineStore, count: u8, size: usize) {
+        let body = "x".repeat(size);
+        let entries = (1..=count)
+            .map(|n| entry(u64::from(n), leader_stamped(vec![event(n, &body)])))
+            .collect::<Vec<_>>();
+        store.apply(entries).await.expect("apply");
+    }
+
+    /// openraft's default `install_snapshot_timeout`, which bounds the first handshake.
+    const HANDSHAKE: Duration = Duration::from_millis(200);
+
     /// A connection that drops partway through is followed by a handshake and a stream of only
-    /// the rest, and the follower ends with the leader's events.
+    /// the rest, and the follower ends with the leader's events. The handshake after the drop
+    /// waits for a follower that is slower than openraft's handshake limit to commit.
     #[tokio::test]
     async fn a_dropped_connection_resumes_and_installs() {
         let mut leader = open(&scratch_storage());
@@ -586,47 +676,95 @@ mod tests {
         let expected = leader.read_events().await.expect("read leader");
         let source = source_of(&mut leader).await;
 
-        let follower_store = open(&scratch_storage());
-        let upstream = serve(follower(follower_store.clone())).await;
-        let (proxy, cut) = cutting_proxy(upstream, 20_000, 1).await;
+        let store = open(&scratch_storage());
+        let follower = Follower {
+            interrupted_delay: HANDSHAKE * 3,
+            ..Follower::new(store.clone())
+        };
+        let upstream = serve(follower.router()).await;
+        let (proxy, cut) = proxy(upstream, 20_000, Fault::Cut, 1).await;
 
-        connection_to(proxy)
-            .send_checkpoint(Vote::default(), source, Duration::from_secs(5))
+        connection_to(proxy, checkpoint::IDLE_TIMEOUT)
+            .send_checkpoint(Vote::default(), source, HANDSHAKE)
             .await
             .expect("the checkpoint is sent");
         assert_eq!(cut.load(Ordering::SeqCst), 1, "the first stream was cut");
-        assert_eq!(
-            follower_store.read_events().await.expect("read follower"),
-            expected
-        );
-        assert_eq!(
-            follower_store.staged_checkpoint().await.expect("staged"),
-            None
-        );
+        assert_eq!(store.read_events().await.expect("read follower"), expected);
+        assert_eq!(store.staged_checkpoint().await.expect("staged"), None);
     }
 
-    /// When a dropped connection delivered nothing that the follower could stage, the leader
+    /// When a dropped connection delivered no event that the follower could stage, the leader
     /// gives up on the checkpoint instead of trying forever.
     #[tokio::test]
     async fn a_connection_that_makes_no_progress_gives_up() {
         let mut leader = open(&scratch_storage());
-        many_events(&mut leader, 3).await;
+        large_events(&mut leader, 3, 4096).await;
         let source = source_of(&mut leader).await;
+        let id = source.id();
 
-        let follower_store = open(&scratch_storage());
-        let upstream = serve(follower(follower_store.clone())).await;
-        // Past a handshake request, short of the end of the header document.
-        let (proxy, cut) = cutting_proxy(upstream, 400, usize::MAX).await;
+        let store = open(&scratch_storage());
+        let upstream = serve(Follower::new(store.clone()).router()).await;
+        // Past the request head and the header document, short of the first event.
+        let (proxy, cut) = proxy(upstream, 2500, Fault::Cut, usize::MAX).await;
 
-        let result = connection_to(proxy)
-            .send_checkpoint(Vote::default(), source, Duration::from_secs(5))
+        let result = connection_to(proxy, checkpoint::IDLE_TIMEOUT)
+            .send_checkpoint(Vote::default(), source, HANDSHAKE)
             .await;
-        assert!(result.is_err(), "the leader gave up");
+        assert!(
+            matches!(result, Err(StreamingError::Network(_))),
+            "the leader gave up on the dropped connection"
+        );
         assert_eq!(
             cut.load(Ordering::SeqCst),
             1,
             "the handshake after the drop shows no progress, so no second stream starts"
         );
-        assert_eq!(follower_store.read_events().await.expect("read"), vec![]);
+        assert_eq!(
+            store.staged_checkpoint().await.expect("staged"),
+            Some(Staged { id, through: None }),
+            "the follower read the header document and no event"
+        );
+    }
+
+    /// A follower that stops taking the stream, without closing the connection, is dropped once
+    /// the transport has taken nothing for the idle limit.
+    #[tokio::test]
+    async fn a_stream_the_follower_stops_taking_is_dropped() {
+        let mut leader = open(&scratch_storage());
+        // More than the socket buffers between the two hold.
+        large_events(&mut leader, 200, 64 * 1024).await;
+        let source = Arc::new(Mutex::new(source_of(&mut leader).await));
+
+        let upstream = serve(Follower::new(open(&scratch_storage())).router()).await;
+        let (proxy, stalled) = proxy(upstream, 100_000, Fault::Stall, 1).await;
+
+        let attempt = connection_to(proxy, Duration::from_millis(300))
+            .stream_checkpoint(&Vote::default(), source, None)
+            .await;
+        assert!(matches!(attempt, Err(Attempt::Dropped(_))));
+        assert_eq!(stalled.load(Ordering::SeqCst), 1);
+    }
+
+    /// A follower that takes the whole stream and then installs for longer than the idle limit
+    /// is not dropped: the limit is for a stream that stops moving, not for the install.
+    #[tokio::test]
+    async fn a_slow_install_is_not_dropped() {
+        let mut leader = open(&scratch_storage());
+        many_events(&mut leader, 10).await;
+        let expected = leader.read_events().await.expect("read leader");
+        let source = source_of(&mut leader).await;
+
+        let store = open(&scratch_storage());
+        let follower = Follower {
+            install_delay: Duration::from_secs(1),
+            ..Follower::new(store.clone())
+        };
+        let upstream = serve(follower.router()).await;
+
+        connection_to(upstream, Duration::from_millis(100))
+            .send_checkpoint(Vote::default(), source, HANDSHAKE)
+            .await
+            .expect("the checkpoint is sent");
+        assert_eq!(store.read_events().await.expect("read follower"), expected);
     }
 }
