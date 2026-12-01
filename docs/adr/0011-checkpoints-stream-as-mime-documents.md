@@ -40,9 +40,13 @@ chunk travelled, not what a checkpoint contains.
   this over a binary digest beside each part (the shape of the
   `network/frame.rs` frame) because the stream should read as plain HTTP-like messages rather
   than carry an intermediary frame.
-- **The stream marks its own end.** A checkpoint is often the start of
-  a subscription, so closing the stream cannot signal the end. Clients
-  MUST recognize the end document, which carries
+- **The stream marks its own end.** The checkpoint itself stays
+  internal to RAFT (CONTEXT.md, **Checkpoint**), but its transfer
+  format is meant to be reused: a client subscription could begin by
+  sending the store's current events as these documents and then
+  carry on with live ones. Such a stream does not close after the
+  current events, so closing cannot signal the end. Readers of the
+  format MUST recognize the end document, which carries
   `es-meta-checkpoint-end-id` and the event count. A separate end
   document, rather than a flag on the last event, also covers a
   checkpoint with no events.
