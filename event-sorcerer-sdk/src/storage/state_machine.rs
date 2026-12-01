@@ -180,6 +180,20 @@ impl StateMachineStore {
         checkpoint::receive(&self.db, body).await
     }
 
+    /// [`Self::receive_checkpoint`], waiting at most `idle` for each chunk.
+    #[cfg(test)]
+    pub(crate) async fn receive_checkpoint_with_idle<S, E>(
+        &self,
+        body: S,
+        idle: std::time::Duration,
+    ) -> Result<Received, ReceiveError>
+    where
+        S: Stream<Item = Result<Bytes, E>>,
+        E: std::fmt::Display,
+    {
+        checkpoint::receive_with_idle(&self.db, body, idle).await
+    }
+
     /// Discards staged checkpoint `id`, which openraft declined to install.
     pub async fn discard_checkpoint(&self, id: uuid::Uuid) -> Result<(), ReceiveError> {
         checkpoint::discard(&self.db, id).await

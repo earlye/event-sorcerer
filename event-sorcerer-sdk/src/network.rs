@@ -383,7 +383,9 @@ type SendError = StreamingError<TypeConfig, Fatal<NodeId>>;
 const CHECKPOINT: &str = "checkpoint";
 
 /// How long a handshake after a dropped connection may take: the follower's idle limit, which
-/// may pass before it notices the drop, and time to commit what arrived.
+/// may pass before it notices the drop, and time to commit what arrived. A drop noticed during
+/// an install waits for the install, which this does not cover; that handshake fails, and
+/// openraft tries again later.
 const HANDSHAKE_AFTER_DROP: Duration =
     checkpoint::IDLE_TIMEOUT.saturating_add(Duration::from_secs(10));
 
@@ -503,6 +505,8 @@ mod tests {
         interrupted_delay: Duration,
         /// How long it takes to install, after the whole stream has arrived.
         install_delay: Duration,
+        /// How long its receive waits for the stream to move.
+        idle: Duration,
     }
 
     impl Follower {
@@ -511,6 +515,7 @@ mod tests {
                 store,
                 interrupted_delay: Duration::ZERO,
                 install_delay: Duration::ZERO,
+                idle: checkpoint::IDLE_TIMEOUT,
             }
         }
 
@@ -539,7 +544,10 @@ mod tests {
         {
             let mut store = follower.store.clone();
             let _receiving = store.lock_receiving().await;
-            let received = match store.receive_checkpoint(body.into_data_stream()).await {
+            let received = match store
+                .receive_checkpoint_with_idle(body.into_data_stream(), follower.idle)
+                .await
+            {
                 Ok(received) => received,
                 Err(e) => {
                     if matches!(e, ReceiveError::Interrupted(_)) {
@@ -738,11 +746,51 @@ mod tests {
         let upstream = serve(Follower::new(open(&scratch_storage())).router()).await;
         let (proxy, stalled) = proxy(upstream, 100_000, Fault::Stall, 1).await;
 
-        let attempt = connection_to(proxy, Duration::from_millis(300))
-            .stream_checkpoint(&Vote::default(), source, None)
-            .await;
-        assert!(matches!(attempt, Err(Attempt::Dropped(_))));
+        // Well inside the follower's own idle limit, whose 408 would also be a drop.
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(5),
+            connection_to(proxy, Duration::from_millis(300)).stream_checkpoint(
+                &Vote::default(),
+                source,
+                None,
+            ),
+        )
+        .await
+        .expect("the leader noticed the stall itself");
+        let Err(Attempt::Dropped(e)) = attempt else {
+            panic!("a stalled stream is a drop");
+        };
+        assert!(e.to_string().contains("did not move"), "{e}");
         assert_eq!(stalled.load(Ordering::SeqCst), 1);
+    }
+
+    /// A follower that notices the stall first answers 408 on the still-open connection, and
+    /// the leader resumes rather than giving up.
+    #[tokio::test]
+    async fn a_follower_that_times_out_first_is_resumed() {
+        let mut leader = open(&scratch_storage());
+        many_events(&mut leader, 120).await;
+        let expected = leader.read_events().await.expect("read leader");
+        let source = source_of(&mut leader).await;
+
+        let store = open(&scratch_storage());
+        let follower = Follower {
+            idle: Duration::from_millis(200),
+            ..Follower::new(store.clone())
+        };
+        let upstream = serve(follower.router()).await;
+        let (proxy, stalled) = proxy(upstream, 20_000, Fault::Stall, 1).await;
+
+        connection_to(proxy, checkpoint::IDLE_TIMEOUT)
+            .send_checkpoint(Vote::default(), source, HANDSHAKE)
+            .await
+            .expect("the checkpoint is sent");
+        assert_eq!(
+            stalled.load(Ordering::SeqCst),
+            1,
+            "the first stream stalled"
+        );
+        assert_eq!(store.read_events().await.expect("read follower"), expected);
     }
 
     /// A follower that takes the whole stream and then installs for longer than the idle limit
