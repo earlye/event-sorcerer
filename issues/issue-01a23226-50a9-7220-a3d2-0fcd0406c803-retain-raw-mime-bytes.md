@@ -3,7 +3,7 @@
 ## Context
 
 Raised on 2026-11-30 while grilling
-`issue-01a21b92-7472-768d-af12-07e626c06a5c-snapshot-contents-format.md`.
+`resolved/resolved-01a21b92-7472-768d-af12-07e626c06a5c-snapshot-contents-format.md`.
 
 `demux::apply_bundle` parses each bundle into events and stores, per
 event, its headers as a JSON-encoded ordered list of pairs plus its

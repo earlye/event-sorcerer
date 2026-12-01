@@ -11,7 +11,7 @@ resume, but only against the same checkpoint and only within the one
 `RaftNetwork::full_snapshot` call that holds it.
 
 Settled while grilling
-`issue-01a21b92-...-snapshot-contents-format.md` (2026-11-30 and
+`resolved-01a21b92-...-snapshot-contents-format.md` (2026-11-30 and
 2026-12-01).
 
 ## Context
