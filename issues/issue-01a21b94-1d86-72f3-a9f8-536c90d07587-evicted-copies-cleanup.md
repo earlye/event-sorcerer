@@ -51,3 +51,9 @@ copy would make log compaction less urgent for eviction.
 - `event-sorcerer-sdk/src/storage/state_machine.rs`
   `META_CURRENT_SNAPSHOT`, `get_current_snapshot` — where the snapshot
   blob is kept.
+
+## Grill Log
+
+### 2026-12-01
+
+- Q: The stored snapshot blob no longer exists (PR #39 streams checkpoints from a read transaction on the live store). What is the scope now? — A: (a) compact the RAFT log past the evicted entries on every node; (b) clear stale follower checkpoint staging (`es_checkpoint_staging`) that holds evicted events; (c) fix the stale "stored checkpoint" text in `CONTEXT.md:247-249`. A checkpoint send already in flight keeps its MVCC view and can still deliver events evicted after it opened; accept that as a window limited to that send and document it, rather than cancel transfers. The follower deletes those rows when it applies the eviction from the log after installing the checkpoint.
