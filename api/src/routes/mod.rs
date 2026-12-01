@@ -1,6 +1,10 @@
 mod admin;
 mod client;
+mod event_kinds;
 mod topics;
+
+pub use event_kinds::EventKindAllowList;
+pub use event_kinds::ALLOW_ALL;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -168,10 +172,21 @@ impl FromRequestParts<Groups> for GroupNode {
 ///
 /// Only groups in `groups` when this is called get RAFT routes. A refused group keeps its mount,
 /// and its RAFT routes answer 503 with the reason.
-pub fn router(groups: Groups, raft_prefix: &str, max_bundle_bytes: Option<usize>) -> Router {
+///
+/// `event_kinds`, when present, refuses a `/client/{group}/write` bundle with a 400 if any part's
+/// `es-event-kind` matches none of its patterns. `None` leaves the check out entirely, for a
+/// deployment where nothing untrusted reaches the write path
+/// (`docs/adr/0009-publish-checks-are-optional-middleware.md`). The `api` binary passes `None`
+/// when `--allowed-event-kinds` contains `*`, which is its default.
+pub fn router(
+    groups: Groups,
+    raft_prefix: &str,
+    max_bundle_bytes: Option<usize>,
+    event_kinds: Option<EventKindAllowList>,
+) -> Router {
     let mut app = Router::new()
         .merge(admin::router())
-        .merge(client::router(max_bundle_bytes))
+        .merge(client::router(max_bundle_bytes, event_kinds))
         .merge(topics::router())
         .with_state(groups.clone());
     for node in groups.nodes() {

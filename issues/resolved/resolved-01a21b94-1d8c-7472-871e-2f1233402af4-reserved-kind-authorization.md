@@ -43,14 +43,29 @@ limits and revocation, not about which kinds a client may publish.
 This issue should build on the per-topic mechanism where it fits
 rather than inventing a second one.
 
-### Questions to settle
+## Decided scope (grill, 2026-11-29 to 2026-11-30)
 
-- Where the internal-kind check lives: in the `api` publish handler,
-  in `event-sorcerer-sdk`'s client write path, or both. Internal
-  proposals from `TtlManager` and the purge loop must still pass.
-- Whether reserved topics (`es.*`) carry their own accepted-role lists
-  like any other topic, or are refused for clients by prefix.
-- Which role may publish `events.evict_immediately`.
+Settled in the Grill Log below and in
+`docs/adr/0009-publish-checks-are-optional-middleware.md`.
+
+- The SDK does not refuse any kind. Code that embeds the SDK can
+  publish internal kinds through `submit()` or `submit_bundle()`.
+  Document this on both functions and name the five internal kinds.
+- `api` gets an optional event-kind allow-list layer on
+  `POST /client/write`, included like middleware. It checks every
+  part's `es-event-kind` against `wildmatch` patterns from config and
+  refuses the whole request with a 400 if any part does not match.
+  The default list is `*`, so the reference `api` allows everything
+  out of the box. A deployment can narrow the list or leave the layer
+  out.
+- To avoid decoding the body twice, the layer decodes the bundle once
+  and passes it to `submit_bundle()`.
+- `events.evict_immediately` stays open. Gating it by role belongs to
+  `minimal-admin-scoped-authz`, which is now noted there.
+- ADR 0008's "not gated" consequence gets a note that a remedy exists
+  but is opt-in.
+- Tests: a narrowed allow-list refuses a kind with a 400; the default
+  `*` allows everything; the TTL and purge loops are unaffected.
 
 ## Relevant files
 
@@ -64,3 +79,34 @@ rather than inventing a second one.
   `PROJECTION_ENTRY_TTL_CHUNK`, `TTL_TOPIC`, `TtlManager` — the
   existing reserved kinds and the code that proposes them.
 - `vision.md#authn-authz-design` — the full authorization design.
+
+## Grill Log
+
+### 2026-11-29
+
+- Q: No `SecurityContext` or roles exist yet, so what happens to
+  `events.evict_immediately`? — A: Leave it open in this issue and
+  note the gap in `minimal-admin-scoped-authz`. Authorization should
+  be a separate layer that wraps the SDK, attaches a `SecurityContext`
+  and does the gatekeeping, so that a consumer can leave it out and
+  run wide open (game state, for example). This issue only refuses the
+  five cluster-internal kinds.
+- Q: Where are the five internal kinds refused: SDK `submit()`, SDK
+  `submit_bundle()`, or the `api` route? — A: Not in the SDK. Code
+  that embeds the SDK can publish them, which is a footgun to
+  document, not enforce. In `api`, prefer an allow-list of event kinds
+  over refusing named kinds, and put it in an optional validation
+  layer that is included like middleware, the same way the authn
+  layer will be. A fully trusted deployment can leave it out, and
+  performance may require that. Recorded in
+  `docs/adr/0009-publish-checks-are-optional-middleware.md`.
+
+### 2026-11-30
+
+- Q: What do the allow-list patterns look like, and what is the
+  default? — A: Glob with `*`, using the `wildmatch` crate. The
+  reference `api` allows everything (`*`); embedders set whatever they
+  like.
+- Q: Is the scope right, given that the reference `api` still accepts
+  the internal kinds by default? — A: Yes: the optional layer, SDK
+  docs about the footgun, a note in ADR 0008, and tests.

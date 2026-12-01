@@ -71,7 +71,7 @@ async fn serve_with(storage_root: &Path, app_for: impl FnOnce(Groups) -> axum::R
 
 async fn serve(storage_root: &Path) -> Server {
     serve_with(storage_root, |groups| {
-        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None)
+        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None)
     })
     .await
 }
@@ -501,7 +501,7 @@ async fn a_malformed_bound_is_a_400() {
 async fn the_read_routes_coexist_with_the_subscribe_route() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve_with(dir.path(), |groups| {
-        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None).route(
+        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None).route(
             "/topics/v1/:group/:topic/subscribe",
             axum::routing::get(|| async { "subscribe stub" }),
         )

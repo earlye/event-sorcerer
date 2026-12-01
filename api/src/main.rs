@@ -107,7 +107,21 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let app = routes::router(groups, routes::DEFAULT_RAFT_PREFIX, Some(max_bundle_bytes));
+    let event_kinds = args.event_kind_allow_list();
+    if event_kinds.is_some() {
+        tracing::info!(allowed_event_kinds = ?args.allowed_event_kinds, "client/write: event-kind allow-list installed");
+    } else {
+        tracing::warn!(
+            "client/write accepts every event kind, including the cluster-internal ones; narrow \
+             --allowed-event-kinds if untrusted clients can write"
+        );
+    }
+    let app = routes::router(
+        groups,
+        routes::DEFAULT_RAFT_PREFIX,
+        Some(max_bundle_bytes),
+        event_kinds,
+    );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);
     axum::serve(listener, app).await?;

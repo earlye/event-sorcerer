@@ -8,6 +8,8 @@
 //! `{group}` segment is forced rather than chosen: with one node per group there is no single
 //! node for an unscoped route to bind to.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderMap;
@@ -17,30 +19,45 @@ use axum::routing::post;
 use axum::Json;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::validate::RejectionReport;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::types::AppResponse;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
 use event_sorcerer_sdk::types::Outcome;
+use event_sorcerer_sdk::EventSorcererNode;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use serde::Serialize;
 
 use super::respond;
+use super::EventKindAllowList;
 use super::GroupNode;
 use super::Groups;
 
 /// The body limit is attached to the write route alone, not to the whole router: the read route
 /// takes no body, and a router-wide layer would either miss later-added routes or strip the
 /// default guard from routes that have nothing to do with bundles (see `routes::router`).
-pub fn router(max_bundle_bytes: Option<usize>) -> Router<Groups> {
+///
+/// With no `event_kinds`, the write route skips the allow-list check and accepts every kind.
+pub fn router(
+    max_bundle_bytes: Option<usize>,
+    event_kinds: Option<EventKindAllowList>,
+) -> Router<Groups> {
     let limit = match max_bundle_bytes {
         Some(max) => DefaultBodyLimit::max(max),
         None => DefaultBodyLimit::disable(),
     };
+    let event_kinds = event_kinds.map(Arc::new);
+    let write_route = post(
+        move |GroupNode(node): GroupNode, headers: HeaderMap, body: Bytes| {
+            let event_kinds = event_kinds.clone();
+            async move { write(node, event_kinds.as_deref(), headers, body).await }
+        },
+    );
     Router::new()
-        .route("/client/:group/write", post(write).layer(limit))
+        .route("/client/:group/write", write_route.layer(limit))
         .route("/client/:group/read", get(read))
 }
 
@@ -102,7 +119,7 @@ impl From<AppResponse> for WriteResponseBody {
 /// conventional multipart `POST` puts the boundary on the request and only delimiters in the
 /// body, with no header block inside it — decoding the body alone rejects that outright, which
 /// made multi-event bundles unreachable over HTTP. The request's own `es-atomic` was collected
-/// and then discarded on the wrapped path. And handing `submit` the composed bytes is what
+/// and then discarded on the wrapped path. And handing `decode_submission` the composed bytes is what
 /// applies the raw-size cap, which exists precisely because `decode` discards a multipart
 /// preamble and epilogue.
 pub(crate) fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String> {
@@ -120,18 +137,32 @@ pub(crate) fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<
     Ok(bundle::compose_message(&collected, body))
 }
 
+/// Decodes the bundle once, checks it against `event_kinds` when there is one, and hands the
+/// decoded bundle to `submit_bundle`, so the check costs no second decode.
 async fn write(
-    GroupNode(node): GroupNode,
+    node: Arc<EventSorcererNode>,
+    event_kinds: Option<&EventKindAllowList>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<WriteResponseBody>, (StatusCode, String)> {
     let message = message_from_request(&headers, &body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bundle rejected: {e}")))?;
 
-    node.submit(message)
+    let bundle = node.decode_submission(&message).map_err(rejected)?;
+    if let Some(kinds) = event_kinds {
+        kinds.check(&bundle).map_err(rejected)?;
+    }
+    node.submit_bundle(bundle)
         .await
         .map(|r| Json(r.into()))
         .map_err(|e| submission_error("client/write", e))
+}
+
+/// A refused bundle is the caller's bug, not the server's: 400, with the report as the body.
+/// The size and part limits, the decoder, the allow-list and Gate 1 all refuse this way.
+fn rejected(report: RejectionReport) -> (StatusCode, String) {
+    tracing::info!(error = %report, "client/write: bundle rejected");
+    (StatusCode::BAD_REQUEST, report.to_string())
 }
 
 /// The status a failed submission answers with. Shared with `/cluster/{group}/init`, which
@@ -152,9 +183,7 @@ pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> (StatusCode, Strin
     }
     // A Gate 1 rejection is the caller's bug, not the server's: 400, with the aggregated report
     // naming every problem rather than only the first.
-    if e.downcast_ref::<event_sorcerer_sdk::bundle::validate::RejectionReport>()
-        .is_some()
-    {
+    if e.downcast_ref::<RejectionReport>().is_some() {
         tracing::info!(operation = op, error = %e, "rejected at gate 1");
         return (StatusCode::BAD_REQUEST, e.to_string());
     }

@@ -231,9 +231,54 @@ pub struct Cli {
         value_parser = clap::value_parser!(u64).range(1..=event_sorcerer_sdk::ttl::MAX_MAX_EVENTS),
     )]
     pub evict_chunk_events: u64,
+
+    /// Event kinds that `/client/{group}/write` accepts, as comma-separated glob patterns (`*` and `?`).
+    /// A bundle with any part whose `es-event-kind` matches none of them is refused with a 400,
+    /// and nothing is proposed.
+    ///
+    /// The default, `*`, accepts every kind, including the kinds that only the cluster itself
+    /// should produce (`events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
+    /// `events.evict_progress`, `events.evict_completed`). A deployment that takes writes from
+    /// untrusted clients should list the kinds those clients may publish. The TTL and purge
+    /// loops do not go through this route, so narrowing the list does not affect them. See
+    /// `docs/adr/0009-publish-checks-are-optional-middleware.md`.
+    ///
+    /// Spaces around each pattern are trimmed, and an empty pattern is refused at startup. A list
+    /// that contains `*` installs no check at all, because it would match every kind anyway.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = routes::ALLOW_ALL,
+        value_parser = parse_kind_pattern,
+    )]
+    pub allowed_event_kinds: Vec<String>,
+}
+
+/// One `--allowed-event-kinds` entry, trimmed. An empty entry (`""`, or a stray comma) would
+/// match no real kind and silently refuse writes, so it is an error instead.
+fn parse_kind_pattern(s: &str) -> Result<String, String> {
+    let pattern = s.trim();
+    if pattern.is_empty() {
+        return Err("an event-kind pattern must not be empty".to_string());
+    }
+    Ok(pattern.to_string())
 }
 
 impl Cli {
+    /// The allow-list for `/client/{group}/write`, or `None` when `--allowed-event-kinds` contains `*`,
+    /// so that the default skips the per-part check rather than running one that always passes.
+    pub fn event_kind_allow_list(&self) -> Option<routes::EventKindAllowList> {
+        if self
+            .allowed_event_kinds
+            .iter()
+            .any(|p| p == routes::ALLOW_ALL)
+        {
+            None
+        } else {
+            Some(routes::EventKindAllowList::new(&self.allowed_event_kinds))
+        }
+    }
+
     /// The openraft timeouts this node runs with, from the three timeout flags.
     pub fn raft_timeouts(&self) -> RaftTimeouts {
         RaftTimeouts {
@@ -452,6 +497,52 @@ mod tests {
         assert_eq!(cli.heartbeat_interval_millis, 100);
         assert_eq!(cli.election_timeout_min_millis, 300);
         assert_eq!(cli.election_timeout_max_millis, 600);
+        assert_eq!(cli.allowed_event_kinds, ["*"]);
+    }
+
+    #[test]
+    fn allowed_event_kinds_is_a_list_of_patterns() {
+        let mut args = base();
+        args.extend(["--allowed-event-kinds", "order.*,user.logged_in"]);
+
+        let cli = Cli::try_parse_from(args).expect("parses");
+
+        assert_eq!(cli.allowed_event_kinds, ["order.*", "user.logged_in"]);
+        let list = cli.event_kind_allow_list().expect("a narrowed list");
+        assert!(list.allows("user.logged_in"));
+        assert!(!list.allows("events.evict_chunk"));
+    }
+
+    #[test]
+    fn allowed_event_kinds_are_trimmed() {
+        let mut args = base();
+        args.extend(["--allowed-event-kinds", "order.*, user.logged_in"]);
+
+        let cli = Cli::try_parse_from(args).expect("parses");
+
+        assert_eq!(cli.allowed_event_kinds, ["order.*", "user.logged_in"]);
+    }
+
+    #[test]
+    fn an_empty_event_kind_pattern_is_refused() {
+        for value in ["", "order.*,", "order.*, ,user.x"] {
+            let mut args = base();
+            args.extend(["--allowed-event-kinds", value]);
+            assert!(Cli::try_parse_from(args).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_containing_the_wildcard_installs_no_check() {
+        assert!(Cli::try_parse_from(base())
+            .expect("parses")
+            .event_kind_allow_list()
+            .is_none());
+
+        let mut args = base();
+        args.extend(["--allowed-event-kinds", "order.*,*"]);
+        let cli = Cli::try_parse_from(args).expect("parses");
+        assert!(cli.event_kind_allow_list().is_none());
     }
 
     /// Zero would leave openraft no time for any `append_entries` call, or let a follower call
