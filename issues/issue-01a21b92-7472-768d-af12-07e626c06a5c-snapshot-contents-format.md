@@ -107,7 +107,7 @@ Out of scope: retaining each bundle's raw MIME bytes after apply
   (`SnapshotData`).
 - `event-sorcerer-sdk/src/network.rs`, `network/frame.rs` — peer
   transport.
-- `api/src/routes/...` (`routes.rs:116-130`) — the snapshot handler.
+- `api/src/routes/...` — the snapshot handler.
 - `event-sorcerer-sdk/src/node.rs` — the openraft `Config`; snapshot
   settings are openraft defaults.
 
@@ -118,7 +118,7 @@ Out of scope: retaining each bundle's raw MIME bytes after apply
 - Q: Should a checkpoint hold each bundle's raw MIME bytes, or parsed
   events, and how should it be encoded? — A: Keep the parsed
   contents (events, purges, config). Raw bundles are not retained
-  after apply (`state_machine.rs:5-8`), and a follower could not
+  after apply (the module doc of `state_machine.rs` says so), and a follower could not
   rebuild the store from bundles alone, because dedup, TTL/evict
   entries and purges also shape it. Encode with bincode rather than
   `serde_json`, and stop storing the persisted copy
