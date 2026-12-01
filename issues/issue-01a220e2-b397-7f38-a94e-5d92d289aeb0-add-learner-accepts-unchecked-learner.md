@@ -50,3 +50,19 @@ Open question:
 - `api/src/routes/admin.rs` — `add_learner`.
 - `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::add_learner`.
 - `api/tests/cluster.rs` — `add_learner_accepts_a_learner_that_cannot_be_reached`.
+
+## Grill Log
+
+### 2026-12-01
+
+- Q: What should `add-learner` check before it answers 200? — A: Both,
+  in order. First a preflight: `GET` the learner's
+  `/cluster/{group}/metrics` (derived from `base_url` the way
+  `spawn_bootstrap` does) and refuse if it does not answer or reports a
+  different `id`; nothing is committed in that case. Then, after the
+  learner is committed, wait a bounded time for the leader's
+  `RaftMetrics.replication[learner]` to become `Some(_)`, which proves
+  that RAFT traffic gets through. This checks that replication has
+  started, not that the learner has caught up. In a group whose leader
+  has purged early entries, `Some` arrives only after a checkpoint
+  transfer, so "started" can include one.
