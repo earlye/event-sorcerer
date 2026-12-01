@@ -62,3 +62,23 @@ Open questions:
   same shape: records on the wire. No separate manifest; the stream
   needs only a leading header (meta, purges, config) and an end
   marker or count so that a truncated stream is detectable.
+- Q: Where does a checkpoint's data come from, and does a persisted
+  copy survive? — A: No persisted copy. `build_snapshot` records only
+  the meta (openraft discards its data anyway). `get_current_snapshot`
+  opens a read transaction on a new reader connection (turso supports
+  WAL snapshot isolation across connections), takes `last_applied`
+  and membership from inside it, and returns `SnapshotData` that holds
+  the transaction open; `full_snapshot` streams from it. One reader
+  per follower being sent to. Accepted cost: the WAL cannot be
+  checkpointed past an open reader, so it grows during a transfer.
+  `StoredSnapshot` and its meta-table row go away. Condition: each
+  event is sent as MIME bytes, so events can hold arbitrary data and
+  formatting — "here's an HTTP response, and another, and another".
+- Q: What does each event look like on the wire? — A: Pure MIME, with
+  no intermediary binary frame. The columns not already in an event's
+  headers (`log_index`, `part`, `ingested_at`, `delete_after`) travel
+  as `es-*` headers, and those names must be reserved so that a
+  published part can never carry them. Stored headers are an ordered
+  list of pairs, so rendering keeps order, duplicates and names; the
+  body is verbatim. The follower installs in one write transaction
+  and commits only when the stream ends complete.
