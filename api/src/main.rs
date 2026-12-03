@@ -110,10 +110,10 @@ async fn main() -> anyhow::Result<()> {
 
     let event_kinds = args.event_kind_allow_list();
     if event_kinds.is_some() {
-        tracing::info!(allowed_event_kinds = ?args.allowed_event_kinds, "client/write: event-kind allow-list installed");
+        tracing::info!(allowed_event_kinds = ?args.allowed_event_kinds, "publish routes: event-kind allow-list installed");
     } else {
         tracing::warn!(
-            "client/write accepts every event kind, including the cluster-internal ones; narrow \
+            "the publish routes accept every event kind, including the cluster-internal ones; narrow \
              --allowed-event-kinds if untrusted clients can write"
         );
     }

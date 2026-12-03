@@ -16,7 +16,7 @@ That is sound only while nothing inside `apply()` reads what the sweep
 deletes. Gate 2 dedup does. Duplicate detection is `ON CONFLICT (id)
 DO NOTHING` against the live event rows, with the dedup window
 deliberately tracking the event's retention rather than the log's
-(`issue-019f6760-...-events-api.md#dedup-against-live-event-rows`), and nothing outlives an
+(`resolved-019f6760-...-events-api.md#dedup-against-live-event-rows`), and nothing outlives an
 event row for dedup purposes. So a bundle carrying an `es-id` whose
 earlier copy has expired but not been swept everywhere applies as a
 duplicate on a member that has not yet swept and as a fresh insert on

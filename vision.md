@@ -159,11 +159,14 @@ occupied, one entry per copy:
 
 ```
 es-positions: [
-  {"group": "...", "topic": "...", "index": 91,
-   "observed-at": "...", "group-observed-at": "..."},
+  {"group": "...", "index": 91, "part": 0, "topic": "...",
+   "observed-at": 1764633600000, "group-observed-at": 1764633599000},
   ...
 ]
 ```
+
+Both timestamps are integer milliseconds since the Unix epoch, the same
+reading `es-ingested-at` carries.
 
 **Forward-accumulated only.** A copy knows every position upstream of
 itself and none downstream, because a group's replicated state has to
@@ -1470,6 +1473,28 @@ projection routes below were specified with.
   payload, and identity (for idempotency); the service assigns the
   RAFT-log-ordered sequence. This is also how a projection is written
   (`projection-entry.upserted` / `.deleted`, Core model > Projections).
+  <a name="publish-response"></a>The response is `multipart/mixed`,
+  one part per submitted part, in order, each with an empty body and
+  these headers: `es-id` (the submitted part's id); `es-outcome`
+  (`applied`, `duplicate` or `rejected`); `es-reason` (why, on
+  `rejected` only, percent-encoded since it is free text); and
+  `es-positions`, a one-element array holding the part's full position.
+  An `applied` part carries its position, whose two timestamps are both
+  the leader's `es-ingested-at` stamp. The exception is an applied part
+  of a kind that is never stored (a TTL chunk or an evict chunk, which
+  runs its action and is discarded): no read can return anything at
+  its position, so it carries none. A `rejected` part never
+  does, including every part of an atomic bundle that rolled back. A
+  `duplicate` part carries the *stored* copy's position, which the
+  server reads back by id after the commit, so that racing duplicate
+  submitters converge on one answer. Dedup is by `es-id` alone, so the
+  stored copy may be in a different topic from the one the duplicate
+  named, and the position names the stored copy's topic. The outer
+  header `es-get-duplicate-position: false` skips that read and omits
+  the position, which is also absent if the stored copy was evicted
+  before the read. The status is 200 whenever the entry committed and
+  its response could be built, even if some parts were rejected; a
+  Gate 1 refusal is a 400, and nothing reaches the log.
 
 <a name="write-events-read-topics"></a>
 **You write events and read topics.** Writes are scoped to the group,
@@ -1480,9 +1505,9 @@ stream or a projection type
 subscribe WebSocket can also carry group-scoped publishes; whether it
 should is open in
 `issues/issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md`.
-A topic's sub-resources (`entry/{id}`, `subscribe`) have fixed names
-after the topic segment, so they never compete with a topic name or an
-id.
+A topic's sub-resources (`entry/{id}`, `entry/{id}/links`,
+`subscribe`) have fixed names after the topic segment, so they never
+compete with a topic name or an id.
 
 - **`GET /topics/v1/{group}/{topic}/subscribe`** (upgraded to
   WebSocket) — subscribe to one topic's event stream, cursor-based and
@@ -1503,6 +1528,16 @@ id.
   event-stream viewer rendering summary cards before lazily fetching
   bodies on demand). `404` if the event doesn't exist, whether never
   published or already TTL-evicted.
+- **`GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`**
+  — the events that link to `{id}` through `es-links`, under any key or
+  under `{key}` alone, as a `multipart/mixed` bundle in position order,
+  with one part per link to that event: a source that links under two
+  keys appears twice, once with each `es-link-key`. Each part is the
+  linking event's full envelope plus `es-link-key`, the key it matched
+  under (percent-encoded, since a link key is free text). The linking
+  events may be in any topic. Zero results is an
+  empty bundle; `404` if `{topic}` does not hold `{id}`, as for the
+  point lookup.
 - **`GET`/`HEAD /topics/v1/{group}/{topic}`** (no `/entry/{id}`) — the
   topic's own path, for a bounded *range* instead of one event:
   `?since=`/`?until=`/`?length=`, reusing subscribe's bounding
@@ -1714,8 +1749,11 @@ many-part bundle on a high-volume topic could otherwise accumulate.
   serializing with non-ASCII escaped keeps the whole header value pure
   ASCII, so `es-links` needs no separate percent-encoding pass.
 - `es-positions` — **one header, JSON-array-valued**: the provenance
-  set (see Event provenance). Each element is `{group, topic, index,
-  observed-at, group-observed-at}`, all fields required. A copy's own
+  set (see Event provenance). Each element is `{group, index, part,
+  topic, observed-at, group-observed-at}`, all fields required; Gate 1
+  rejects a part with an element that lacks one, or has one of the
+  wrong type. `index` and `part` are non-negative integers, and both
+  timestamps are integer milliseconds. A copy's own
   entry is server-appended at publication, never supplied by the
   caller — the log index does not exist until the entry is appended.
 - `es-hop-count` — integer, counting forwards from `0`; makes
@@ -1729,6 +1767,17 @@ many-part bundle on a high-volume topic could otherwise accumulate.
   metrics topic wanting an hour under a 90-day ceiling gets an hour.
 - `body` — the caller's raw payload bytes, untouched by any of the
   above.
+
+Two caller-set headers are accepted on the **outer message only**,
+each `true` or `false`. Gate 1 rejects either one on a part, or with
+any other value, so that a caller who thinks they set it finds out:
+
+- `es-atomic` (default `true`) — whether one rejected part rolls back
+  the whole bundle (see Atomic multi-event bundles).
+- `es-get-duplicate-position` (default `true`) — whether the publish
+  response looks up and reports the stored copy's position for a
+  `duplicate` part (see the publish route under API surface). It
+  shapes only the response; `apply()` ignores it.
 
 Two further headers exist on the **outer message only**, and are
 server-assigned rather than caller-supplied — a caller sending either
