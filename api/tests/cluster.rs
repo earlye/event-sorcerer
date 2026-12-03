@@ -2056,14 +2056,15 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
     assert_eq!(report["done"], false, "{report}");
     assert_eq!(report["compact_through"], completed_at, "{report}");
 
+    // The purge loop, as `api` runs it, takes the cleanup step on every member.
+    let loops = nodes
+        .iter()
+        .map(|n| tokio::spawn(PurgeManager::new(n.node.clone()).run(Duration::from_millis(50))))
+        .collect::<Vec<_>>();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let mut done = true;
             for n in &nodes {
-                n.node
-                    .clean_up_evicted_copies()
-                    .await
-                    .expect("cleanup step");
                 let report = eviction_cleanup_over_http(&n.addr).await;
                 done &= report["done"] == true && report["compact_through"] == completed_at;
             }
@@ -2075,6 +2076,9 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
     })
     .await
     .expect("not every member compacted its log through the completed purge");
+    for task in loops {
+        task.abort();
+    }
 
     for n in &nodes {
         let report = eviction_cleanup_over_http(&n.addr).await;

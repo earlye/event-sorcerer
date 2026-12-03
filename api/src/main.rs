@@ -76,7 +76,7 @@ async fn main() -> anyhow::Result<()> {
                 group = %group.id,
                 "chain purges disabled; events.evict_immediately requests will be accepted and \
                  recorded, but no chunks will be proposed while this member leads, and this \
-                 member will not compact its log early to remove completed purges; the \
+                 member will not compact its log early to remove evicted events; the \
                  checkpoint policy still compacts it"
             );
         }

@@ -127,8 +127,8 @@ the purge would delete the record that it reports against.
 Added 2026-12. The `DELETE` removes a chain from `es_events`, but
 copies of it stayed on every member: in `es_raft_log`, until the
 checkpoint policy compacted it (every 5000 entries by default, keeping
-1000), and in checkpoint staging that a follower abandoned. Each member now removes
-its own copies.
+1000), and in checkpoint staging that a follower abandoned. Each member
+now removes its own copies.
 
 1. **The entry that completes a purge is the compaction target.** When
    a chunk stores `events.evict_completed`, the same `apply()` writes
@@ -149,12 +149,16 @@ its own copies.
    started with chain purges disabled runs no `PurgeManager`, so it
    takes no step, and its log keeps those entries until the checkpoint
    policy compacts them.
-3. **No manual purge while a checkpoint build may be running.** On a
+3. **A manual purge and a checkpoint build never overlap.** On a
    leader, a build that finishes while a manual purge waits for
    replication can lower the purge's target, which fails a
    `debug_assert` in openraft
    (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
-   openraft does not report a running build, so the step infers one:
+   So the step does not ask for a checkpoint while a purge it asked for
+   has not landed (`purged` below that purge's target), which matters
+   when a second purge completes soon after the first. Nor does it ask
+   for the purge while a build may be running. openraft does not report
+   a running build, so the step infers one:
    a build it asked for may run until openraft's checkpoint changes,
    and a policy build may run while the policy's condition holds
    (`committed` at least `every_entries` past the checkpoint). In that

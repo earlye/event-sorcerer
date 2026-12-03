@@ -245,7 +245,7 @@ with it, and descendants with longer retention can no longer be
 reached from it. A purge of such a chain must start from a root that is
 still stored. "Evicted" here means gone from query results and harder
 to recover, not physically erased. Copies survive for a while on each
-member: in RAFT log entries until that member compacts its log past
+member: in RAFT log entries until that member compacts its log through
 the entry that completed the purge; in a follower's checkpoint staging
 until it installs or discards that checkpoint; and in a checkpoint
 send that was already running when the purge completed, which reads
