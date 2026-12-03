@@ -50,7 +50,6 @@ use crate::types::AppResponse;
 use crate::types::GroupId;
 use crate::types::Node;
 use crate::types::NodeId;
-use crate::types::PartOutcome;
 use crate::types::TypeConfig;
 
 /// The tables this store writes, and nothing else does.
@@ -121,6 +120,24 @@ impl StateMachineStore {
     pub async fn read_event(&self, topic: &str, id: &str) -> anyhow::Result<Option<StoredEvent>> {
         let conn = self.db.read().await?;
         event_store::read_one(&conn, topic, id).map_err(anyhow::Error::from)
+    }
+
+    /// The events that link to the event `target_id` in `topic`, each with the link key it
+    /// matched under, or `None` if `topic` holds no such event. One read, so the target and its
+    /// links are seen together.
+    pub async fn links_to(
+        &self,
+        topic: &str,
+        target_id: &str,
+        link_key: Option<&str>,
+    ) -> anyhow::Result<Option<Vec<(String, StoredEvent)>>> {
+        let conn = self.db.read().await?;
+        if event_store::read_one(&conn, topic, target_id)?.is_none() {
+            return Ok(None);
+        }
+        event_store::links_to(&conn, target_id, link_key)
+            .map(Some)
+            .map_err(anyhow::Error::from)
     }
 
     /// The events this member has stored in `topic` within `range`, in position order.
@@ -412,7 +429,11 @@ where
 
     for entry in entries {
         let log_id = *entry.get_log_id();
-        let mut outcomes: Vec<PartOutcome> = Vec::new();
+        let mut response = AppResponse {
+            index: log_id.index,
+            ingested_at: None,
+            parts: Vec::new(),
+        };
 
         match entry.payload {
             EntryPayload::Blank => {}
@@ -426,7 +447,7 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                outcomes =
+                response =
                     demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?;
             }
             EntryPayload::Membership(membership) => {
@@ -438,10 +459,7 @@ where
         // The order within the transaction does not matter: the entry and `last_applied_log`
         // commit together.
         write_sm_meta(tx, META_LAST_APPLIED_LOG, &log_id)?;
-        responses.push(AppResponse {
-            index: log_id.index,
-            parts: outcomes,
-        });
+        responses.push(response);
     }
     Ok(responses)
 }

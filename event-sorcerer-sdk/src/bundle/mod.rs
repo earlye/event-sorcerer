@@ -35,6 +35,11 @@ pub const ENVELOPE_MEDIA_TYPE: &str = "multipart/x-es-bundle";
 /// Rejected by [`validate`] if it appears on a part — silently ignoring it would let a caller
 /// believe they had set per-part atomicity.
 pub const ES_ATOMIC: &str = "es-atomic";
+/// Outer-only: whether the publish response reports where a `duplicate` part's stored copy sits
+/// (`true`, the default) or skips that lookup and reports the bare outcome (`false`). It shapes
+/// only the response, so `apply()` ignores it; it is checked and placed like [`ES_ATOMIC`] so that
+/// a caller who sets it on a part, or misspells a value, is told rather than ignored.
+pub const ES_GET_DUPLICATE_POSITION: &str = "es-get-duplicate-position";
 /// Outer-only: the leader's single clock reading, stamped before the bundle is parsed so the
 /// replicated bytes carry it. Every replica derives per-event `observed-at` and `delete_after`
 /// from this one value rather than reading its own clock, which would diverge.
@@ -58,6 +63,14 @@ pub const ES_HOP_COUNT: &str = "es-hop-count";
 /// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`].
 pub const ES_TTL: &str = "es-ttl";
 
+/// Publish response only: what became of one submitted part, `applied`, `duplicate` or
+/// `rejected`.
+pub const ES_OUTCOME: &str = "es-outcome";
+/// Publish response only: why a part was rejected, percent-encoded, since it is free text.
+pub const ES_REASON: &str = "es-reason";
+/// Reverse-link reads only: the link key under which a returned event links to the target.
+pub const ES_LINK_KEY: &str = "es-link-key";
+
 pub const CONTENT_TYPE: &str = "content-type";
 
 /// Reserved for the store's own bookkeeping, which a checkpoint carries beside each event's
@@ -66,7 +79,12 @@ pub const CONTENT_TYPE: &str = "content-type";
 pub const ES_META_PREFIX: &str = "es-meta-";
 
 /// Header names that are only meaningful on the outer message.
-pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL];
+pub const OUTER_ONLY_HEADERS: &[&str] = &[
+    ES_ATOMIC,
+    ES_GET_DUPLICATE_POSITION,
+    ES_INGESTED_AT,
+    ES_GOVERNING_TTL,
+];
 
 /// Header names that describe one event, and so belong on a part rather than on the envelope.
 ///
@@ -83,6 +101,25 @@ pub const PART_ONLY_HEADERS: &[&str] = &[
     ES_HOP_COUNT,
     ES_TTL,
 ];
+
+/// One element of [`ES_POSITIONS`]: an **Event position** and its two timestamps
+/// (`CONTEXT.md`, Event provenance). Every field is required, because an entry travels complete
+/// or not at all; [`validate`] rejects a part whose entries do not all parse as this.
+///
+/// Both timestamps are integer milliseconds since the Unix epoch, the same reading
+/// [`ES_INGESTED_AT`] carries. Fields serialize in the order the wire documents them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PositionEntry {
+    pub group: String,
+    pub index: u64,
+    pub part: u32,
+    pub topic: String,
+    /// The observing group's own reading.
+    pub observed_at: i64,
+    /// The owning group's reading for this position, set once and forwarded unchanged.
+    pub group_observed_at: i64,
+}
 
 /// Case-insensitive, order-preserving header list.
 ///
@@ -239,6 +276,15 @@ impl<'a> Bundle<'a> {
     /// default — [`validate`] rejects it — so this is only meaningful on a validated bundle.
     pub fn is_atomic(&self) -> bool {
         match self.headers.get(ES_ATOMIC) {
+            Some(v) => !v.trim().eq_ignore_ascii_case("false"),
+            None => true,
+        }
+    }
+
+    /// `es-get-duplicate-position`, defaulting to `true`. Like [`Self::is_atomic`], only
+    /// meaningful on a validated bundle.
+    pub fn gets_duplicate_position(&self) -> bool {
+        match self.headers.get(ES_GET_DUPLICATE_POSITION) {
             Some(v) => !v.trim().eq_ignore_ascii_case("false"),
             None => true,
         }

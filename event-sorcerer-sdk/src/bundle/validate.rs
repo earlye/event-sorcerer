@@ -18,8 +18,10 @@ use std::fmt;
 
 use super::Bundle;
 use super::Headers;
+use super::PositionEntry;
 use super::ES_ATOMIC;
 use super::ES_EVENT_KIND;
+use super::ES_GET_DUPLICATE_POSITION;
 use super::ES_GOVERNING_TTL;
 use super::ES_HOP_COUNT;
 use super::ES_ID;
@@ -335,12 +337,14 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
         out.push(Rejection::submission("bundle contains no events"));
     }
 
-    if let Some(value) = bundle.headers.get(ES_ATOMIC) {
-        let value = value.trim();
-        if !value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false") {
-            out.push(Rejection::bundle(format!(
-                "{ES_ATOMIC} must be `true` or `false`, got {value:?}"
-            )));
+    for name in [ES_ATOMIC, ES_GET_DUPLICATE_POSITION] {
+        if let Some(value) = bundle.headers.get(name) {
+            let value = value.trim();
+            if !value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false") {
+                out.push(Rejection::bundle(format!(
+                    "{name} must be `true` or `false`, got {value:?}"
+                )));
+            }
         }
     }
 
@@ -425,7 +429,16 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
 
         if let Some(positions) = part.headers.get(ES_POSITIONS) {
             match serde_json::from_str::<serde_json::Value>(positions) {
-                Ok(serde_json::Value::Array(_)) => {}
+                Ok(serde_json::Value::Array(entries)) => {
+                    for (i, entry) in entries.into_iter().enumerate() {
+                        if let Err(e) = serde_json::from_value::<PositionEntry>(entry) {
+                            out.push(Rejection::part(
+                                index,
+                                format!("{ES_POSITIONS}[{i}] is not a complete position: {e}"),
+                            ));
+                        }
+                    }
+                }
                 Ok(_) => out.push(Rejection::part(
                     index,
                     format!("{ES_POSITIONS} must be a JSON array"),
@@ -535,6 +548,78 @@ mod tests {
         assert_eq!(report.len(), 2);
         assert!(report.to_string().contains("must be a JSON object"));
         assert!(report.to_string().contains("must be a JSON array"));
+    }
+
+    fn complete_position() -> serde_json::Value {
+        serde_json::json!({
+            "group": "019f6760-0000-7000-8000-0000000000e1",
+            "index": 91,
+            "part": 0,
+            "topic": "t",
+            "observed-at": 1_757_548_800_000_i64,
+            "group-observed-at": 1_757_548_799_000_i64,
+        })
+    }
+
+    #[test]
+    fn accepts_complete_positions() {
+        let mut part = good_part();
+        let positions = serde_json::json!([complete_position(), complete_position()]);
+        part.headers.push(ES_POSITIONS, positions.to_string());
+        assert!(check(&Bundle::single(part)).is_ok());
+    }
+
+    /// An entry travels complete or not at all, so a missing field is as malformed as a
+    /// non-object.
+    #[test]
+    fn rejects_a_position_missing_any_field() {
+        for field in [
+            "group",
+            "index",
+            "part",
+            "topic",
+            "observed-at",
+            "group-observed-at",
+        ] {
+            let mut entry = complete_position();
+            entry.as_object_mut().expect("object").remove(field);
+            let mut part = good_part();
+            part.headers.push(
+                ES_POSITIONS,
+                serde_json::json!([complete_position(), entry]).to_string(),
+            );
+            let report = check(&Bundle::single(part)).expect_err("should reject");
+            assert_eq!(report.len(), 1, "{field}: {report}");
+            assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+            let text = report.to_string();
+            assert!(
+                text.contains("es-positions[1]") && text.contains(field),
+                "{field}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_position_that_is_not_an_object_or_has_a_mistyped_field() {
+        for (field, value) in [
+            ("index", serde_json::json!(-1)),
+            ("part", serde_json::json!("0")),
+            ("group", serde_json::json!(7)),
+            ("observed-at", serde_json::json!("2026-12-02T00:00:00Z")),
+        ] {
+            let mut entry = complete_position();
+            entry[field] = value;
+            let mut part = good_part();
+            part.headers
+                .push(ES_POSITIONS, serde_json::json!([entry]).to_string());
+            let report = check(&Bundle::single(part)).expect_err("should reject");
+            assert!(report.to_string().contains("es-positions[0]"), "{field}");
+        }
+
+        let mut part = good_part();
+        part.headers.push(ES_POSITIONS, "[42]");
+        let report = check(&Bundle::single(part)).expect_err("should reject");
+        assert!(report.to_string().contains("es-positions[0]"), "{report}");
     }
 
     #[test]
@@ -704,6 +789,47 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         let bundle = Bundle::new(outer, vec![good_part()]);
         let report = check(&bundle).expect_err("should reject");
         assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+    }
+
+    #[test]
+    fn es_get_duplicate_position_is_a_boolean_on_the_outer_message_only() {
+        for value in ["true", "false", "FALSE"] {
+            let mut outer = Headers::new();
+            outer.push(ES_GET_DUPLICATE_POSITION, value);
+            assert!(
+                check(&Bundle::new(outer, vec![good_part()])).is_ok(),
+                "{value}"
+            );
+        }
+
+        let mut outer = Headers::new();
+        outer.push(ES_GET_DUPLICATE_POSITION, "sometimes");
+        let report = check(&Bundle::new(outer, vec![good_part()])).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+        assert!(report.to_string().contains(ES_GET_DUPLICATE_POSITION));
+
+        let mut part = good_part();
+        part.headers.push(ES_GET_DUPLICATE_POSITION, "false");
+        let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+            .expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Part(1));
+        assert!(report
+            .to_string()
+            .contains("only accepted on the outer message"));
+    }
+
+    /// An unwrapped single event carries it beside the event's own headers; `decode` must sort
+    /// it to the outer message, as it does `es-atomic`.
+    #[test]
+    fn an_unwrapped_event_carries_es_get_duplicate_position_on_the_outer_message() {
+        let raw = b"es-get-duplicate-position: false\r\nes-event-kind: test.happened\r\n\
+es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
+        let bundle = crate::bundle::decode(raw).expect("decode");
+        assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
+        assert!(!bundle.gets_duplicate_position());
+        assert!(crate::bundle::decode(b"es-event-kind: k\r\n\r\n")
+            .expect("decode")
+            .gets_duplicate_position());
     }
 
     #[test]

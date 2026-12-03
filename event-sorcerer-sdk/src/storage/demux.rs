@@ -32,9 +32,10 @@ use crate::group_config;
 use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
 use crate::storage::turso_db::{Conn, Tx};
 use crate::ttl;
-use crate::types::{GroupId, Outcome, PartOutcome};
+use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
 
-/// Demux one bundle into `group`'s event store, returning what became of each part.
+/// Demux one bundle into `group`'s event store, returning what became of each part, and the
+/// ingestion stamp the parts were stored under.
 ///
 /// Wraps the whole bundle in a savepoint, so an `es-atomic: true` rejection can
 /// unwind this entry without discarding its batch-mates: `apply()` wraps a whole
@@ -46,13 +47,18 @@ pub fn apply_bundle(
     group: GroupId,
     log_index: u64,
     message: &[u8],
-) -> Result<Vec<PartOutcome>, LimboError> {
+) -> Result<AppResponse, LimboError> {
+    let unstamped = |parts| AppResponse {
+        index: log_index,
+        ingested_at: None,
+        parts,
+    };
     let bundle = match bundle::decode(message) {
         Ok(bundle) => bundle,
         // Gate 1 parsed this same message before proposing it, so reaching here
         // means the log holds something Gate 1 never saw. Rejecting says so
         // identically on every member.
-        Err(e) => return Ok(reject_all(1, format!("malformed bundle: {e}"))),
+        Err(e) => return Ok(unstamped(reject_all(1, format!("malformed bundle: {e}")))),
     };
 
     // Re-derived rather than trusted: `structural_checks` is deliberately the
@@ -62,22 +68,25 @@ pub fn apply_bundle(
     let structural = validate::structural_checks(&bundle);
     if !structural.is_empty() {
         let report = validate::RejectionReport::new(structural);
-        return Ok(reject_all(bundle.parts.len(), report.to_string()));
+        return Ok(unstamped(reject_all(
+            bundle.parts.len(),
+            report.to_string(),
+        )));
     }
 
     let ingested_at = match outer_millis(&bundle, bundle::ES_INGESTED_AT) {
         Ok(Some(at)) => at,
         Ok(None) => {
-            return Ok(reject_all(
+            return Ok(unstamped(reject_all(
                 bundle.parts.len(),
                 format!("{} is missing", bundle::ES_INGESTED_AT),
-            ))
+            )))
         }
-        Err(reason) => return Ok(reject_all(bundle.parts.len(), reason)),
+        Err(reason) => return Ok(unstamped(reject_all(bundle.parts.len(), reason))),
     };
     let governing_ttl = match outer_millis(&bundle, bundle::ES_GOVERNING_TTL) {
         Ok(ttl) => ttl,
-        Err(reason) => return Ok(reject_all(bundle.parts.len(), reason)),
+        Err(reason) => return Ok(unstamped(reject_all(bundle.parts.len(), reason))),
     };
 
     let savepoint = tx.savepoint()?;
@@ -112,16 +121,21 @@ pub fn apply_bundle(
     // verdicts within it. A dedup conflict is never a failure in either mode —
     // 99 inserts and one no-op is one transaction — which is why `Duplicate`
     // does not reach here.
-    match first_rejection {
+    let parts = match first_rejection {
         Some((index, reason)) if atomic => {
             savepoint.rollback()?;
-            Ok(rolled_back(outcomes, index, &reason))
+            rolled_back(outcomes, index, &reason)
         }
         _ => {
             savepoint.release()?;
-            Ok(outcomes)
+            outcomes
         }
-    }
+    };
+    Ok(AppResponse {
+        index: log_index,
+        ingested_at: Some(ingested_at),
+        parts,
+    })
 }
 
 /// What every part of one entry shares: its group, its log index, its part count, and the
@@ -683,7 +697,9 @@ mod tests {
     /// Apply one entry inside its own batch transaction, as `apply()` does.
     fn apply(db: &Handle, log_index: u64, message: &[u8]) -> Vec<PartOutcome> {
         let mut tx = db.blocking_begin().expect("begin");
-        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message).expect("demux");
+        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message)
+            .expect("demux")
+            .parts;
         tx.commit().expect("commit");
         outcomes
     }

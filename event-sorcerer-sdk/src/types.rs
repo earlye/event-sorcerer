@@ -93,6 +93,10 @@ pub struct AppRequest {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppResponse {
     pub index: u64,
+    /// The leader's `es-ingested-at` stamp, as `apply()` read it from the entry. Every event the
+    /// entry stored was observed at this instant. `None` for an entry with no bundle, and for a
+    /// bundle rejected whole before its parts were demuxed.
+    pub ingested_at: Option<i64>,
     pub parts: Vec<PartOutcome>,
 }
 
