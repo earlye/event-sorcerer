@@ -1399,8 +1399,9 @@ async fn es_atomic_false_survives_the_publish_path() {
 /// The ceiling is stamped as a decimal string and read back as an `i64` at Gate 2. Reading it as
 /// `u64` makes a *negative* ceiling unusable, which is what it is for — but it also admits
 /// values above `i64::MAX`, and those parse-fail at Gate 2 and reject **every bundle the group
-/// accepts**, on every member, permanently, while the node starts normally and
-/// publishing keeps reporting success. Clamping is what keeps the round trip total.
+/// accepts**, on every member, permanently, while the node starts normally and each publish is
+/// answered without an error but with every part `rejected`. Clamping is what keeps the round
+/// trip total.
 #[tokio::test]
 async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the_group() {
     let dir = tempfile::tempdir().expect("tempdir");
