@@ -1,9 +1,9 @@
 //! The publish path: `POST /events/v1/{group}`, and the shared function behind it and the
 //! `/client/{group}/write` harness.
 //!
-//! Both routes take a bundle (the request's `es-*` headers and raw body) and both call
-//! [`publish`], so they apply the same body limit, event-kind allow-list and gates. They differ
-//! only in how they answer. `/client/{group}/write` answers with JSON,
+//! Both routes take a bundle (the request's `es-*` headers and raw body). Both call [`publish`],
+//! which applies the event-kind allow-list and the gates, and both attach the [`body_limit`]
+//! layer. They differ only in how they answer. `/client/{group}/write` answers with JSON,
 //! which the tests in `api/tests/` read; `/events/v1/{group}` answers with `multipart/mixed`, one
 //! part per submitted part, in order, each with an empty body and these headers:
 //!
@@ -260,8 +260,8 @@ fn own_position(
 /// conventional multipart `POST` puts the boundary on the request and only delimiters in the
 /// body, with no header block inside it — decoding the body alone rejects that outright, which
 /// made multi-event bundles unreachable over HTTP. The request's own `es-atomic` was collected
-/// and then discarded on the wrapped path. And handing `decode_submission` the composed bytes is what
-/// applies the raw-size cap, which exists precisely because `decode` discards a multipart
+/// and then discarded on the wrapped path. And handing `decode_submission` the composed bytes is
+/// what applies the raw-size cap, which exists precisely because `decode` discards a multipart
 /// preamble and epilogue.
 pub(crate) fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String> {
     let mut collected = Headers::new();

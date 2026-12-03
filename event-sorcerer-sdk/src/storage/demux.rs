@@ -98,8 +98,7 @@ pub fn apply_bundle(
     let mut outcomes = Vec::with_capacity(parts);
     let mut first_rejection = None;
     for (index, part) in bundle.parts.into_iter().enumerate() {
-        let retained = is_retained(part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default());
-        let outcome = apply_part(
+        let (outcome, stored) = apply_part(
             &savepoint,
             Entry {
                 group,
@@ -116,7 +115,7 @@ pub fn apply_bundle(
         }
         outcomes.push(PartOutcome {
             part: index as u32,
-            stored: retained && outcome == Outcome::Applied,
+            stored,
             outcome,
         });
     }
@@ -153,38 +152,37 @@ struct Entry {
     governing_ttl: Option<i64>,
 }
 
-/// Whether an applied part of `kind` is kept in the event store. The chunk kinds that
-/// [`apply_part`] runs and discards are not; every other kind lands through `store_event`.
-fn is_retained(kind: &str) -> bool {
-    ![
-        evict::EVENTS_EVICT_CHUNK,
-        ttl::EVENTS_TTL_CHUNK,
-        ttl::PROJECTION_ENTRY_TTL_CHUNK,
-    ]
-    .contains(&kind)
+/// A part that lands in the event store when it is applied.
+fn kept(outcome: Outcome) -> (Outcome, bool) {
+    let stored = outcome == Outcome::Applied;
+    (outcome, stored)
 }
 
-/// One part's verdict, and its effect. A kind that this runs without storing must also be left
-/// out by [`is_retained`].
+/// A part that is run and then discarded, so it is never in the event store.
+fn discarded(outcome: Outcome) -> (Outcome, bool) {
+    (outcome, false)
+}
+
+/// One part's verdict and its effect, and whether the part is now in the event store.
 fn apply_part(
     conn: &Conn,
     entry: Entry,
     index: usize,
     part: Part<'_>,
-) -> Result<Outcome, LimboError> {
+) -> Result<(Outcome, bool), LimboError> {
     // Present and non-empty: `structural_checks` already required it.
     let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
 
     // A chain purge request is stored like any event, and records its ongoing purge in the same
     // `apply()` (Atomic tier). A chunk is applied and discarded like a TTL chunk.
     if kind == evict::EVENTS_EVICT_IMMEDIATELY {
-        return apply_evict_request(conn, entry, index, part);
+        return apply_evict_request(conn, entry, index, part).map(kept);
     }
     if kind == evict::EVENTS_EVICT_CHUNK {
-        return run_evict_chunk(conn, entry, index, &part);
+        return run_evict_chunk(conn, entry, index, &part).map(discarded);
     }
     if kind == group_config::GROUP_CONFIGURED {
-        return apply_group_configured(conn, entry, index, part);
+        return apply_group_configured(conn, entry, index, part).map(kept);
     }
 
     // A TTL chunk is an ordinary event whose handler fires a local action rather
@@ -198,24 +196,25 @@ fn apply_part(
             &part,
             event_store::EVENTS_TABLE.to_string(),
             entry.ingested_at,
-        );
+        )
+        .map(discarded);
     }
     if kind == ttl::PROJECTION_ENTRY_TTL_CHUNK {
         let body = match ttl::TtlChunkBody::decode(&part.body) {
             Ok(body) => body,
-            Err(e) => return Ok(Outcome::Rejected(e)),
+            Err(e) => return Ok(discarded(Outcome::Rejected(e))),
         };
         let Some(projection_type) = body.projection_type.as_deref() else {
-            return Ok(Outcome::Rejected(format!(
+            return Ok(discarded(Outcome::Rejected(format!(
                 "{} needs a projection_type",
                 ttl::PROJECTION_ENTRY_TTL_CHUNK
-            )));
+            ))));
         };
         let table = ttl::projection_table(projection_type);
-        return run_chunk(conn, &part, table, entry.ingested_at);
+        return run_chunk(conn, &part, table, entry.ingested_at).map(discarded);
     }
 
-    store_event(conn, entry, index, part)
+    store_event(conn, entry, index, part).map(kept)
 }
 
 /// Land one part in the event store.
@@ -1165,6 +1164,10 @@ mod tests {
         let result = apply(&db, 1, &bundle::encode(&chunk));
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert!(
+            !result[0].stored,
+            "an applied projection chunk is not stored"
+        );
         // Projection TTL is a second, independent TTL over a second table — which is why there
         // are two chunk kinds rather than one. The row at 900 outlives this cutoff.
         assert_eq!(
@@ -2114,11 +2117,23 @@ mod tests {
         let request = id(50);
         apply(&db, 1, &evict_request(&request, &id(9), "physical"));
 
-        evict_chunk(&db, 2, &request, &id(9), "physical", 10);
+        let body = evict::EvictChunkBody {
+            request: request.to_string(),
+            start_of_chain: id(9),
+            events_caused_via_link: "physical".to_string(),
+            max_events: 10,
+        };
+        let result = apply(&db, 2, &stamped(evict::chunk_bundle(&body), None));
 
         assert!(stored(&db)
             .iter()
             .all(|e| e.event_kind != evict::EVENTS_EVICT_CHUNK));
+        assert!(
+            result
+                .iter()
+                .all(|o| o.outcome == Outcome::Applied && !o.stored),
+            "{result:?}"
+        );
     }
 
     #[test]

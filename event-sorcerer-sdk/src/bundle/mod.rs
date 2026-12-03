@@ -85,10 +85,10 @@ pub const ES_META_PREFIX: &str = "es-meta-";
 /// [`GATE_ONE_OUTER_ONLY_HEADERS`] instead.
 pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL];
 
-/// Outer-only headers whose placement only Gate 1 checks. `apply()` never checks them, so adding
-/// a name here cannot change how an existing log entry replays. [`decode`] still sorts them to the outer message of an
-/// unwrapped event, as it does [`OUTER_ONLY_HEADERS`]. That cannot change how an entry replays,
-/// because the leader always replicates a wrapped bundle, which `decode` does not split.
+/// Outer-only headers whose placement only Gate 1 checks. Adding a name here cannot change how an
+/// existing log entry replays: `apply()` never checks their placement, and although [`decode`]
+/// sorts them to the outer message of an unwrapped event, as it does [`OUTER_ONLY_HEADERS`], the
+/// leader always replicates a wrapped bundle, which `decode` does not split.
 pub const GATE_ONE_OUTER_ONLY_HEADERS: &[&str] = &[ES_GET_DUPLICATE_POSITION];
 
 /// Header names that describe one event, and so belong on a part rather than on the envelope.
@@ -261,8 +261,9 @@ impl<'a> Part<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bundle<'a> {
     /// Outer-message headers: those describing the *submission* ([`OUTER_ONLY_HEADERS`] and
-    /// [`GATE_ONE_OUTER_ONLY_HEADERS`]) rather than any one event. Headers describing an event always live on its part, including for an
-    /// unwrapped single event, which [`decode`] splits by role.
+    /// [`GATE_ONE_OUTER_ONLY_HEADERS`]) rather than any one event. Headers describing an event
+    /// always live on its part, including for an unwrapped single event, which [`decode`] splits
+    /// by role.
     pub headers: Headers<'a>,
     pub parts: Vec<Part<'a>>,
 }
