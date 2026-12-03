@@ -2051,13 +2051,17 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
             "nothing has compacted the log yet"
         );
     }
+    // Only the leader is sure to have applied the completion; a follower may still report none.
+    let report = eviction_cleanup_over_http(&leader.addr).await;
+    assert_eq!(report["done"], false, "{report}");
+    assert_eq!(report["compact_through"], completed_at, "{report}");
 
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let mut done = true;
             for n in &nodes {
-                PurgeManager::new(n.node.clone())
-                    .clean_up_once()
+                n.node
+                    .clean_up_evicted_copies()
                     .await
                     .expect("cleanup step");
                 let report = eviction_cleanup_over_http(&n.addr).await;

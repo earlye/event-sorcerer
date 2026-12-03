@@ -485,7 +485,7 @@ fn run_evict_chunk(
             &purge.request_id,
             total,
         )?;
-        // Every entry that carried a member of this chain comes before this one, so each member
+        // Every entry that carried an event of this chain comes before this one, so each node
         // compacts its log through here (`docs/adr/0008-chain-purge.md`, Residual copies).
         state_machine::raise_compact_through(conn, entry.log_index)
             .map_err(|e| LimboError::InternalError(e.to_string()))?;
@@ -1863,29 +1863,13 @@ mod tests {
 
     fn compact_through(db: &Handle) -> Option<u64> {
         let conn = db.blocking_read().expect("read guard");
-        let mut value = None;
-        let mut stmt = conn
-            .prepare(
-                Sql::new(
-                    "SELECT value_json FROM es_raft_state_machine_meta \
-                     WHERE key = 'compact_through'",
-                )
-                .expect("checked"),
-            )
-            .expect("query meta");
-        stmt.run_with_row_callback(|row| {
-            let turso_core::Value::Blob(bytes) = row.get::<&turso_core::Value>(0)? else {
-                panic!("meta values are blobs");
-            };
-            value = Some(serde_json::from_slice(bytes).expect("an index"));
-            Ok(())
-        })
-        .expect("step meta");
-        value
+        state_machine::read_residue(&conn)
+            .expect("read residue")
+            .compact_through
     }
 
-    /// The entry that completes a purge is the one every member compacts its log through: every
-    /// entry that carried a chain member comes before it. A chunk that only makes progress
+    /// The entry that completes a purge is the one every node compacts its log through: every
+    /// entry that carried an event of the chain comes before it. A chunk that only makes progress
     /// records nothing, and a later completion raises the target but nothing lowers it.
     #[test]
     fn a_completed_purge_records_its_entry_as_the_compaction_target() {

@@ -204,7 +204,8 @@ pub const DEFAULT_MAX_CHUNKS_PER_PASS: usize = 16;
 /// resumes from the replicated table. One purge at a time, in request order.
 ///
 /// Each tick of [`Self::run`] also takes a cleanup step on this member, leader or not, which
-/// removes the log and staging copies of evicted events ([`Self::clean_up_once`]).
+/// removes the log and staging copies of evicted events
+/// ([`EventSorcererNode::clean_up_evicted_copies`]).
 pub struct PurgeManager {
     node: Arc<EventSorcererNode>,
     max_events: u64,
@@ -265,14 +266,8 @@ impl PurgeManager {
         Ok(proposed)
     }
 
-    /// One step of removing this member's copies of evicted events, which runs on every member,
-    /// not only the leader. See [`EventSorcererNode::clean_up_evicted_copies`].
-    pub async fn clean_up_once(&self) -> anyhow::Result<()> {
-        self.node.clean_up_evicted_copies().await
-    }
-
     /// Run passes forever, one every `interval`, each with a cleanup step
-    /// ([`Self::clean_up_once`]).
+    /// ([`EventSorcererNode::clean_up_evicted_copies`]).
     ///
     /// Polls rather than being woken: `TtlManager` has no wake mechanism either, and a pass that
     /// finds no ongoing purge is one indexed read. A follower's pass fails with
@@ -283,13 +278,13 @@ impl PurgeManager {
         let mut cleanup_failures = 0u32;
         loop {
             tokio::time::sleep(interval).await;
-            match self.clean_up_once().await {
+            match self.node.clean_up_evicted_copies().await {
                 Ok(()) => cleanup_failures = 0,
                 Err(e) => {
                     cleanup_failures += 1;
                     tracing::warn!(
                         group = %self.node.group_id,
-                        error = %e,
+                        error = format!("{e:#}"),
                         consecutive_failures = cleanup_failures,
                         "cleanup of evicted events' copies failed; copies may remain on this \
                          member"

@@ -363,8 +363,9 @@ async fn eviction_cleanup(
     GroupNode(node): GroupNode,
 ) -> Result<Json<EvictionCleanup>, (StatusCode, String)> {
     node.eviction_cleanup().await.map(Json).map_err(|e| {
-        tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "eviction-cleanup failed");
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+        let message = format!("{e:#}");
+        tracing::warn!(group = %node.group_id, error = %message, "eviction-cleanup failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
     })
 }
 

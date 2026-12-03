@@ -241,7 +241,8 @@ impl StateMachineStore {
     /// to resume or replace it leaves its staging behind, and that staging can hold events that
     /// were evicted since.
     ///
-    /// Does nothing while a receive or install holds the staging: that one decides its own fate.
+    /// Does nothing while a receive or install holds the staging; that receive or install keeps or
+    /// discards it.
     pub(crate) async fn discard_stale_checkpoint(&self) -> anyhow::Result<Option<Staged>> {
         let Ok(_receiving) = self.receiving.clone().try_lock_owned() else {
             return Ok(None);
@@ -352,7 +353,7 @@ pub(super) fn raise_compact_through(conn: &Conn, index: u64) -> HelperResult<()>
     write_sm_meta(conn, META_COMPACT_THROUGH, &index)
 }
 
-fn read_residue(conn: &Conn) -> HelperResult<Residue> {
+pub(super) fn read_residue(conn: &Conn) -> HelperResult<Residue> {
     Ok(Residue {
         compact_through: read_sm_meta(conn, META_COMPACT_THROUGH)?,
         staged: read_staged(conn)?,
@@ -1004,6 +1005,18 @@ pub(crate) mod tests {
             !residue.is_clean(None),
             "stale staging holds copies even with no purge to compact through"
         );
+
+        let receiving = target.lock_receiving().await;
+        assert_eq!(
+            target.discard_stale_checkpoint().await.expect("discard"),
+            None,
+            "a receive or install that holds the staging keeps or discards it itself"
+        );
+        assert_eq!(
+            target.staged_checkpoint().await.expect("staged"),
+            Some(legacy)
+        );
+        drop(receiving);
 
         assert_eq!(
             target.discard_stale_checkpoint().await.expect("discard"),

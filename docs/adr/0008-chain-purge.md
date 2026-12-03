@@ -99,8 +99,8 @@ the purge would delete the record that it reports against.
   checkpoints are no longer stored, so that copy and that follow-up
   are gone; a follower's staging table holds copies only until it
   installs or discards the checkpoint it is receiving. Later note
-  (2026-12): the log and staging copies are now removed; see Residual
-  copies below.
+  (2026-12): members that run chain purges now remove the log and
+  staging copies; see Residual copies below.
 
 - **The completed total counts only progress events whose link to the
   request still exists.** If the request expires from `es.evict` while
@@ -125,9 +125,9 @@ the purge would delete the record that it reports against.
 ## Residual copies
 
 Added 2026-12. The `DELETE` removes a chain from `es_events`, but
-copies of it stayed on every member: in `es_raft_log`, until the checkpoint policy
-compacted it (every 5000 entries by default, keeping 1000), and in
-checkpoint staging that a follower abandoned. Each member now removes
+copies of it stayed on every member: in `es_raft_log`, until the
+checkpoint policy compacted it (every 5000 entries by default, keeping
+1000), and in checkpoint staging that a follower abandoned. Each member now removes
 its own copies.
 
 1. **The entry that completes a purge is the compaction target.** When
@@ -152,7 +152,8 @@ its own copies.
 3. **No manual purge while a checkpoint build may be running.** On a
    leader, a build that finishes while a manual purge waits for
    replication can lower the purge's target, which fails a
-   `debug_assert` in openraft (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
+   `debug_assert` in openraft
+   (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
    openraft does not report a running build, so the step infers one:
    a build it asked for may run until openraft's checkpoint changes,
    and a policy build may run while the policy's condition holds
@@ -174,8 +175,10 @@ its own copies.
    member reports `done: true` and a `purged` at or past the leader's
    `compact_through`. Comparing `compact_through` across members does
    not work, because a member that catches up by installing a
-   checkpoint does not receive it. The endpoint is separate from `/cluster/{group}/metrics`, which returns openraft's
-   `RaftMetrics` unchanged.
+   checkpoint does not receive `compact_through`: the checkpoint does
+   not carry it. The endpoint is separate from
+   `/cluster/{group}/metrics`, which returns openraft's `RaftMetrics`
+   unchanged.
 
 What this leaves:
 

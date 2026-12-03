@@ -69,7 +69,9 @@ not replace this work.
    `GET /cluster/:group/eviction-cleanup` returning `compact_through`,
    `purged`, `staged_checkpoint` (`{ id, last_log_id }` or `null`) and
    `done` (`purged >= compact_through` and no stale staging). An
-   operator checks that every node reports `done: true`. Not added to
+   operator checks that every node reports `done: true` and a
+   `purged` at or past the leader's `compact_through` (a lagging node
+   reports `done` against the purges it has applied). Not added to
    `/metrics`, which returns openraft's `RaftMetrics` unchanged.
 5. **Docs.** Fix the stale "stored checkpoint" text in
    `CONTEXT.md:247-249@036fc5d`; describe the in-flight send window; add a
