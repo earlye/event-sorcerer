@@ -7,6 +7,8 @@ Split out of
 The test `add_learner_accepts_a_learner_that_cannot_be_reached` in
 `api/tests/cluster.rs` recorded the behaviour before the fix.
 
+The rest of this section describes the code before the fix.
+
 `/cluster/add-learner` answers 200 at once in two cases where the
 learner can never catch up:
 
@@ -60,7 +62,7 @@ fix needs its own checks; tuning openraft config is not enough.
 
 Record the leader's last log index when the request arrives. Wait up to
 the same 10 s for every requested learner's `replication[id]` to reach
-it. If all do, call `change_membership` as today. If any doesn't,
+it. If all do, call `change_membership`. If any doesn't,
 promote none and answer **504**, naming each lagging learner and its
 matched index (or "none"). The gap between the check and the joint
 commit is accepted.

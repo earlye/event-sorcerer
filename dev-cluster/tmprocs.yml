@@ -21,7 +21,7 @@
 #      `{"id": "<new id>", "base_url": "<its RAFT URL, e.g. http://127.0.0.1:9002/raft/{group}>"}`
 #      to the leader's `/cluster/{group}/add-learner`. Before recording anything, the leader asks
 #      `/cluster/{group}/metrics` at base_url's host and port for the node's id: no usable answer
-#      within 3 s gets a 502, and a different id gets a 409, and neither records the learner.
+#      within 3 s gets a 502 and a different id gets a 409; neither records the learner.
 #      Otherwise the learner is recorded, and the route answers 200 once the leader has
 #      replicated to it. If that has not happened after 10 s (most likely a wrong RAFT path in
 #      base_url), it answers 504 and the learner stays recorded. A repeat of the request resumes
@@ -38,11 +38,12 @@
 # `/cluster/{group}/metrics` shows two configs, and a retry completes the change. Promoting an id
 # that is not a learner, removing every voter, or sending an empty array gets a 400 and changes
 # nothing. A follower that knows the leader answers 307, with the same route on the leader in
-# `Location` (`curl -L` follows it); a node that knows no leader answers 503. add-learner always
-# redirects from a follower. The two voter routes can still answer 400 or 500 there, because
-# openraft checks the change against that node's view of the membership first. `current_leader`
-# in any member's `/cluster/{group}/metrics` names the leader. A former leader that removed its
-# own id is no longer the leader and may not know the new one, so ask a remaining member.
+# `Location` (`curl -L` follows it); a node that knows no leader answers 503. From a follower,
+# add-learner always answers 307 or 503. The two voter routes can still answer 400 or 500 there,
+# because openraft checks the change against that node's view of the membership first.
+# `current_leader` in any member's `/cluster/{group}/metrics` names the leader. A former leader
+# that removed its own id is no longer the leader and may not know the new one, so ask a
+# remaining member.
 #
 # tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
 # is why this lives in its own subdirectory rather than the repo root alongside dev-single/.

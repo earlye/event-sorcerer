@@ -456,7 +456,7 @@ impl EventSorcererNode {
     /// leader no longer keeps the early entries, the first replication is a checkpoint transfer,
     /// which has to finish within the wait.
     ///
-    /// The learner stays added when the wait runs out. Adding an id that is already a member
+    /// The learner stays recorded when the wait runs out. Adding an id that is already a member
     /// leaves openraft's membership as it is, including the `base_url` recorded first, so a retry
     /// resumes the wait.
     ///
@@ -469,7 +469,7 @@ impl EventSorcererNode {
         let waited = self
             .wait_as_leader(|replication| matched_index(replication, &id).is_some())
             .await?;
-        if waited.is_ok() {
+        if let Waited::Done = waited {
             return Ok(());
         }
         // A retry with another base_url does not replace the one recorded first, so name the
@@ -515,7 +515,7 @@ impl EventSorcererNode {
     /// is [`LearnersBehind`]. A learner can still fall behind between that check and the commit.
     /// The check is skipped when `ids` names an id that is neither a learner nor a voter, which
     /// openraft refuses anyway, and on a node that is not the leader, which openraft refuses or
-    /// redirects. A node that becomes the leader between that test and openraft's own check
+    /// redirects. A node that becomes the leader after this check, but before openraft's own,
     /// promotes without waiting.
     ///
     /// openraft refuses a request (including a retry) that arrives while an earlier membership
@@ -528,8 +528,10 @@ impl EventSorcererNode {
     ) -> anyhow::Result<BTreeSet<NodeId>> {
         let metrics = self.metrics();
         let membership = metrics.membership_config.membership();
-        let learners: BTreeSet<NodeId> = membership.learner_ids().collect();
-        let waiting: BTreeSet<NodeId> = ids.intersection(&learners).copied().collect();
+        let waiting: BTreeSet<NodeId> = membership
+            .learner_ids()
+            .filter(|id| ids.contains(id))
+            .collect();
         let check = metrics.state.is_leader()
             && !waiting.is_empty()
             && ids.iter().all(|id| membership.get_node(id).is_some());
@@ -541,7 +543,7 @@ impl EventSorcererNode {
                     .iter()
                     .all(|id| reached(matched_index(replication, id)))
             };
-            if let Err(replication) = self.wait_as_leader(caught_up).await? {
+            if let Waited::TimedOut(replication) = self.wait_as_leader(caught_up).await? {
                 let lagging = waiting
                     .iter()
                     .map(|id| (*id, matched_index(&replication, id)))
@@ -559,14 +561,12 @@ impl EventSorcererNode {
     }
 
     /// Waits up to [`MEMBERSHIP_WAIT`] for the leader's replication metrics to satisfy `done`.
-    /// Returns `Ok(Err(last))` when the wait runs out, where `last` is the replication map that
-    /// `done` last refused, so the caller reports the same state that decided the outcome.
     /// Returns openraft's `ForwardToLeader` when this node stops being the leader meanwhile, so
     /// the caller can repeat the request on the new leader.
     async fn wait_as_leader(
         &self,
         mut done: impl FnMut(&Replication) -> bool,
-    ) -> anyhow::Result<Result<(), Replication>> {
+    ) -> anyhow::Result<Waited> {
         let mut rx = self.raft.metrics();
         let mut last = Replication::new();
         let waited = tokio::time::timeout(MEMBERSHIP_WAIT, async {
@@ -586,8 +586,8 @@ impl EventSorcererNode {
         })
         .await;
         match waited {
-            Ok(result) => result.map(Ok),
-            Err(_elapsed) => Ok(Err(last)),
+            Ok(result) => result.map(|()| Waited::Done),
+            Err(_elapsed) => Ok(Waited::TimedOut(last)),
         }
     }
 
@@ -661,8 +661,17 @@ pub const MEMBERSHIP_WAIT: Duration = Duration::from_secs(10);
 /// The leader's replication metrics: each member's highest log id that the leader knows it holds.
 type Replication = BTreeMap<NodeId, Option<LogId<NodeId>>>;
 
-/// [`EventSorcererNode::add_learner`] added the learner, but the leader did not replicate to it
-/// within the wait. The learner stays added.
+/// How [`EventSorcererNode::wait_as_leader`] ended, other than by an error.
+enum Waited {
+    /// The replication metrics satisfied the caller's test.
+    Done,
+    /// The wait ran out. This is the replication map that the test last refused, so the caller
+    /// reports the same state that decided the outcome.
+    TimedOut(Replication),
+}
+
+/// [`EventSorcererNode::add_learner`] recorded the learner, but the leader did not replicate to
+/// it within the wait. The learner stays recorded.
 #[derive(Debug)]
 pub struct ReplicationNotStarted {
     pub learner: NodeId,
@@ -687,8 +696,7 @@ impl std::fmt::Display for ReplicationNotStarted {
         if let Some(requested) = &self.requested {
             write!(
                 f,
-                ". This request asked for {requested}, but the learner keeps the base_url \
-                 recorded when it was first added"
+                ". This request asked for {requested}; the recorded base_url is kept"
             )?;
         }
         Ok(())

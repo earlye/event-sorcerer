@@ -194,11 +194,11 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 /// 2. Before anything is committed, the leader asks the learner's `/cluster/{group}/metrics`, at
 ///    `base_url`'s scheme, host and port, for its member id (as `crate::spawn_bootstrap` asks its
 ///    peers). No usable answer within `PREFLIGHT_TIMEOUT` is a 502, and an answer under a
-///    different id is a 409. Neither adds the learner.
-/// 3. The learner is added, and the route waits up to `MEMBERSHIP_WAIT` for the leader to
+///    different id is a 409. Neither records the learner.
+/// 3. The learner is recorded, and the route waits up to `MEMBERSHIP_WAIT` for the leader to
 ///    replicate to it (see `EventSorcererNode::add_learner`). If that does not happen, the answer
-///    is a 504, and the learner stays added. If this node stops being the leader during the
-///    wait, the answer is a 307 or 503 as in step 1, but the learner may already be added;
+///    is a 504, and the learner stays recorded. If this node stops being the leader during the
+///    wait, the answer is a 307 or 503 as in step 1, but the learner may already be recorded;
 ///    repeating the request on the new leader resumes the wait.
 async fn add_learner(
     GroupNode(node): GroupNode,
@@ -217,7 +217,7 @@ async fn add_learner(
 }
 
 /// `add-learner`'s preflight: does the node at `base_url` answer as member `id`? A 502 when it
-/// gives no usable answer, and a 409 when it answers as another member.
+/// gives no usable answer, and a 409 when it answers under a different id.
 async fn check_learner(
     group: GroupId,
     id: NodeId,
@@ -241,17 +241,11 @@ async fn check_learner(
         ),
         Err(PeerMetricsError::Unanswered(failure)) => (
             StatusCode::BAD_GATEWAY,
-            format!(
-                "GET {metrics_url} gave no usable answer ({failure}; the limit is {} s)",
-                PREFLIGHT_TIMEOUT.as_secs()
-            ),
+            format!("GET {metrics_url} gave no usable answer ({failure})"),
         ),
         Err(PeerMetricsError::Undecodable(e)) => (
             StatusCode::BAD_GATEWAY,
-            format!(
-                "{metrics_url} answered, but its body has no member `id`, `last_log_index` or \
-                 `vote` (is {base_url} an event-sorcerer api?): {e}"
-            ),
+            crate::undecodable_metrics(&metrics_url, base_url, &e),
         ),
     };
     let text = format!("learner {id} was not added: {why}; nothing was changed");
@@ -363,7 +357,7 @@ fn membership_refusal(group: GroupId, action: &str, e: anyhow::Error) -> Respons
     let text = e.to_string();
     if let Some(err) = e.downcast_ref::<ReplicationNotStarted>() {
         let text = format!(
-            "{err}. The learner stays registered; it does not count toward the quorum. \
+            "{err}. The learner stays recorded; it does not count toward the quorum. \
              Repeating this request resumes the wait, but keeps the base_url recorded first, so \
              it cannot correct a wrong one. No admin route removes a learner: \
              /cluster/{group}/{REMOVE_VOTERS} skips an id that is not a voter. \
@@ -509,7 +503,7 @@ mod tests {
         let body = body_text(resp).await;
         assert!(
             body.contains(&learner.to_string())
-                && body.contains("stays registered")
+                && body.contains("stays recorded")
                 && body.contains("No admin route removes a learner"),
             "{body}"
         );

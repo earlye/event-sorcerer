@@ -166,6 +166,19 @@ pub(crate) enum PeerMetricsError {
     Undecodable(serde_json::Error),
 }
 
+/// The text for [`PeerMetricsError::Undecodable`]: `metrics_url` answered, but not as the metrics
+/// of an event-sorcerer api at `peer_url`.
+pub(crate) fn undecodable_metrics(
+    metrics_url: &url::Url,
+    peer_url: &url::Url,
+    e: &serde_json::Error,
+) -> String {
+    format!(
+        "{metrics_url} answered, but its body has no member `id`, `last_log_index` or `vote` (is \
+         `{peer_url}` an event-sorcerer api?): {e}"
+    )
+}
+
 /// One `GET` of `metrics_url`, decoded as [`PeerMetrics`].
 pub(crate) async fn fetch_peer_metrics(
     client: &reqwest::Client,
@@ -182,10 +195,17 @@ pub(crate) async fn fetch_peer_metrics(
                 with_causes(&e)
             ))),
         },
-        Ok(resp) => Err(PeerMetricsError::Unanswered(format!(
-            "metrics answered {}",
-            resp.status()
-        ))),
+        Ok(resp) => {
+            // The body says why, for example that the node refuses the group.
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let body: String = body.trim().chars().take(500).collect();
+            Err(PeerMetricsError::Unanswered(if body.is_empty() {
+                format!("metrics answered {status}")
+            } else {
+                format!("metrics answered {status}: {body}")
+            }))
+        }
         Err(e) if e.is_timeout() => Err(PeerMetricsError::Unanswered(format!(
             "timed out: {}",
             with_causes(&e)
@@ -266,10 +286,9 @@ pub fn spawn_bootstrap(
                 let failure = match fetch_peer_metrics(&client, &metrics_url).await {
                     Ok(metrics) => break metrics,
                     // Waiting will not change a body that lacks the fields bootstrap reads.
-                    Err(PeerMetricsError::Undecodable(e)) => anyhow::bail!(
-                        "{metrics_url} answered, but its body has no member `id`, \
-                         `last_log_index` or `vote` (is `{peer_url}` an event-sorcerer api?): {e}"
-                    ),
+                    Err(PeerMetricsError::Undecodable(e)) => {
+                        anyhow::bail!("{}", undecodable_metrics(&metrics_url, peer_url, &e))
+                    }
                     Err(PeerMetricsError::Unanswered(failure)) => failure,
                 };
                 tracing::debug!(%group, peer = %peer_url, %failure, attempts, "peer not ready, retrying");

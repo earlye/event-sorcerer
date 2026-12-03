@@ -2445,7 +2445,7 @@ async fn add_learner_without_a_known_leader_is_unavailable() {
 /// - A node whose `/cluster/{group}/metrics` answers with the right id, but whose RAFT routes are
 ///   not at `base_url` (a mistyped RAFT prefix), passes that check, so the learner is recorded.
 ///   The leader never manages to replicate to it, and after the route's wait the answer is a
-///   504 that says the learner stays registered. The test checks that it is still a learner.
+///   504 that says the learner stays recorded. The test checks that it is still a learner.
 /// - Repeating the request with the right `base_url` does not replace the recorded one, so it
 ///   gets another 504, which names the recorded URL and the one that was asked for.
 #[tokio::test]
@@ -2551,7 +2551,7 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     .await;
     assert_eq!(status, reqwest::StatusCode::GATEWAY_TIMEOUT, "{body}");
     assert!(
-        body.contains(&other.id.to_string()) && body.contains("stays registered"),
+        body.contains(&other.id.to_string()) && body.contains("stays recorded"),
         "{body}"
     );
     assert_eq!(learners(leader), [other.id].into_iter().collect());
@@ -2632,6 +2632,55 @@ async fn promote_learners_refuses_a_learner_that_has_gone_away() {
     assert_eq!(voters(leader), before);
     assert_eq!(learners(leader), [d.id, e.id].into_iter().collect());
     assert_eq!(configs_over_http(&leader.addr).await, vec![before]);
+}
+
+/// `add-learner` stops waiting for replication when its node stops being the leader. The
+/// learner's RAFT prefix is wrong, so the route would otherwise wait the full 10 s and answer 504.
+/// Meanwhile the leader removes itself, and the route answers 307 or 503 at once instead, so the
+/// operator repeats the request on the new leader. The learner stays recorded.
+#[tokio::test]
+async fn add_learner_stops_waiting_when_its_node_stops_being_the_leader() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19146, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19147, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19148, &dir.path().join("c"), "/raft").await;
+    let d = spawn_node(19149, &dir.path().join("d"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let rest: Vec<&TestNode> = [&a, &b, &c]
+        .into_iter()
+        .filter(|n| n.id != leader.id)
+        .collect();
+
+    let mut wrong_prefix = d.base_url.clone();
+    wrong_prefix.set_path(&format!("/rafts/{GROUP}"));
+    let request = serde_json::json!({ "id": d.id, "base_url": wrong_prefix });
+    let started = std::time::Instant::now();
+    let adding = post_admin_response(&leader.addr, "add-learner", &request);
+    let removing = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !learners(leader).contains(&d.id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("add-learner never recorded the learner");
+        post_voter_change(&leader.addr, "remove-voters", &[leader.id]).await
+    };
+    let (resp, _) = tokio::join!(adding, removing);
+    let status = resp.status();
+    let body = resp.text().await.expect("body");
+    assert!(
+        status == reqwest::StatusCode::TEMPORARY_REDIRECT
+            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "{status}: {body}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the route waited out its timer: {body}"
+    );
+
+    let new_leader = agreed_leader(&rest).await;
+    assert!(learners(new_leader).contains(&d.id));
 }
 
 /// `remove-voters` accepts the current leader's own id. The leader commits the change, steps
