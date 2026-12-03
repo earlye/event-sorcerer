@@ -9,3 +9,4 @@ review-*.md
 turso-conformance/target
 
 .claude/worktrees/
+.babysit-pr-auto/
