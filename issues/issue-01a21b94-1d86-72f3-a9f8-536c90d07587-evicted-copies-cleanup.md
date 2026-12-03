@@ -3,54 +3,90 @@
 ## Context
 
 Follow-up from `resolved-019f80ab-...-events-evict-immediately.md`
-(`resolved-019f80ab-...-events-evict-immediately.md#residual-copies`).
-`events.evict_immediately` removes a causal chain from `es_events` with
-an ordinary `DELETE`, and ends by storing `events.evict_completed`.
-After that, the evicted events are gone from query results, but copies
-of them still exist on every replica:
+(`#residual-copies`). `events.evict_immediately` removes a causal chain
+from `es_events` with an ordinary `DELETE`, and the last
+`events.evict_chunk` stores `events.evict_completed`. After that, the
+evicted events are gone from query results, but copies of them can
+still exist on each replica.
 
-- **The snapshot blob.** `current_snapshot` in
-  `es_raft_state_machine_meta` holds a JSON copy of every event that
-  was stored when the snapshot was built. An evicted event stays in it
-  until the next snapshot replaces it, and a lagging follower can still
-  be sent that snapshot.
-- **The RAFT log.** `es_raft_log` holds the original bundle that
-  carried each event, until log compaction removes that entry.
+When this issue was written, one of those copies was a stored snapshot
+blob (`current_snapshot` in `es_raft_state_machine_meta`). PR #39
+(snapshot-contents-format) removed it: the leader now streams each
+checkpoint from a read transaction on the live store (ADR 0011) and
+stores no copy. The copies that remain are:
 
-Both are per-node, local actions rather than replicated state: each
-replica rebuilds its own snapshot and compacts its own log. They
-therefore cannot simply run inside the `events.evict_completed`
-`apply()`, and they need their own design. Questions to settle:
+- **The RAFT log.** `es_raft_log` holds the bundle that carried each
+  event until compaction removes that entry. Today compaction runs only
+  from the snapshot policy (a checkpoint every 5000 entries, keeping
+  1000), so an evicted event can stay in every node's log for thousands
+  of entries.
+- **Abandoned follower staging.** A follower saves an incoming
+  checkpoint in `es_checkpoint_staging`. If the stream stops (crash,
+  restart, or a new leader that catches the follower up from the log)
+  and no later stream arrives, the staged rows stay, and they can
+  include events that were evicted since.
+- **A checkpoint send already in flight.** It keeps its MVCC view, so it
+  can deliver events evicted after the view opened. Accepted: the window
+  ends with that send, and the follower deletes those rows when it
+  applies the eviction from the log after installing the checkpoint.
 
-- What triggers the rebuild and the compaction on each replica:
-  observing `events.evict_completed` in `apply()` and then scheduling
-  local work, or something else?
-- Can each node compact its log as far as the evicted entries, given
-  that openraft decides how much log to keep for followers that are
-  behind?
-- What happens to an old snapshot that is already being sent to a
-  follower when the purge completes?
-- How does an operator confirm that every replica has finished?
+Free pages in the database file are a further copy, tracked separately
+in `issue-01a21b94-...-turso-secure-delete-nqaf.md`. Crypto-shredding
+(`issue-01a09fd3-...-file-backed-bundle-storage.md`) is exploratory,
+and would still leave plaintext in the log until compaction, so it does
+not replace this work.
 
-Free pages in the database file are a third copy. They are covered
-separately by `issue-01a21b94-...-turso-secure-delete-nqaf.md`.
+## Plan
 
-`issue-01a09fd3-...-file-backed-bundle-storage.md` discusses the same
-plaintext window in the RAFT log, which it bounds by compaction rather
-than by TTL, and proposes crypto-shredding (per-part keys held in the
-event row) for the compact bundle shape. Any design here should be
-checked against that direction, since crypto-shredding of the log
-copy would make log compaction less urgent for eviction.
+1. **Record the compaction target.** When `run_evict_chunk`
+   (`demux.rs`) stores `events.evict_completed`, it also writes that
+   entry's log index to a state-machine meta key `compact_through`,
+   keeping the maximum. Every evicted event was logged before that
+   entry, so purging through it removes every bundle that carried one.
+2. **Compact on each node.** The `PurgeManager` loop (`evict.rs`), which
+   already runs on every member, checks on each tick against the node's
+   own `RaftMetrics`, until `purged >= compact_through`:
+   - no checkpoint covers `compact_through` → `raft.trigger().snapshot()`;
+   - a checkpoint covers it → `raft.trigger().purge_log(compact_through)`.
+
+   Repeating is required and harmless: openraft 0.9.24 drops a snapshot
+   trigger while a build runs, and drops the part of a purge past the
+   current snapshot without remembering it. Manual `purge_log` ignores
+   `max_in_snapshot_log_to_keep`; on the leader it waits only while a
+   replication request is reading those entries, and a follower behind
+   the purge gets a checkpoint. Do not issue the manual purge while a
+   checkpoint build is in progress: an automatic purge that finishes
+   while a manual one is pending on the leader can lower the pending
+   target, which fails a `debug_assert` in openraft
+   (`engine/handler/log_handler/mod.rs:66`).
+3. **Discard stale staging.** Add `last_log_id` to `Staged`
+   (`storage/checkpoint.rs:333-339`), written from the header document
+   when staging. The same loop discards staging when
+   `last_log_id <= last_applied` (openraft would refuse to install it).
+   Staging without `last_log_id` (written before this change) is
+   treated as stale.
+4. **Operator check.** Add a per-node endpoint
+   `GET /cluster/:group/eviction-cleanup` returning `compact_through`,
+   `purged`, `staged_checkpoint` (`{ id, last_log_id }` or `null`) and
+   `done` (`purged >= compact_through` and no stale staging). An
+   operator checks that every node reports `done: true`. Not added to
+   `/metrics`, which returns openraft's `RaftMetrics` unchanged.
+5. **Docs.** Fix the stale "stored checkpoint" text in
+   `CONTEXT.md:247-249`; describe the in-flight send window; add a
+   residual-copies section to ADR 0008 (chain purge).
 
 ## Relevant files
 
-- `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
-  — the purge design whose residual copies this cleans up.
-- `issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
-  — RAFT log plaintext window and crypto-shredding.
-- `event-sorcerer-sdk/src/storage/state_machine.rs`
-  `META_CURRENT_SNAPSHOT`, `get_current_snapshot` — where the snapshot
-  blob is kept.
+- `event-sorcerer-sdk/src/demux.rs` — `run_evict_chunk`.
+- `event-sorcerer-sdk/src/storage/state_machine.rs` — meta keys,
+  `discard_checkpoint`, `install_snapshot`.
+- `event-sorcerer-sdk/src/storage/checkpoint.rs` — `Staged`,
+  `receive_with_idle`.
+- `event-sorcerer-sdk/src/node.rs` — raft `Config`, `metrics()`,
+  `receive_checkpoint`.
+- `api/src/evict.rs` — `PurgeManager::run`.
+- `api/src/routes/admin.rs` — admin routes.
+- `CONTEXT.md`, `docs/adr/0008-chain-purge.md`.
 
 ## Grill Log
 
@@ -59,3 +95,4 @@ copy would make log compaction less urgent for eviction.
 - Q: The stored snapshot blob no longer exists (PR #39 streams checkpoints from a read transaction on the live store). What is the scope now? — A: (a) compact the RAFT log past the evicted entries on every node; (b) clear stale follower checkpoint staging (`es_checkpoint_staging`) that holds evicted events; (c) fix the stale "stored checkpoint" text in `CONTEXT.md:247-249`. A checkpoint send already in flight keeps its MVCC view and can still deliver events evicted after it opened; accept that as a window limited to that send and document it, rather than cancel transfers. The follower deletes those rows when it applies the eviction from the log after installing the checkpoint.
 - Q: What triggers log compaction on each node? — A: When `run_evict_chunk` stores `events.evict_completed`, it also records that entry's log index in a state-machine meta key (`compact_through`, keep the max). The `PurgeManager` loop, which already runs on every member, compares it on each tick with the node's `RaftMetrics`: if no checkpoint covers `compact_through`, call `raft.trigger().snapshot()`; once one does, call `raft.trigger().purge_log(compact_through)`. It repeats each tick until `purged >= compact_through`, because openraft 0.9.24 drops a snapshot trigger while a build runs, and drops the part of a purge past the current snapshot without remembering it. Rejected: a channel or `Notify` from `apply()`, which a restart loses. Verified in openraft 0.9.24: manual `purge_log` ignores `max_in_snapshot_log_to_keep`; the leader delays it only while a replication request is reading those entries; a follower behind the purge gets a checkpoint. Quirk: an automatic purge that finishes while a manual purge is pending on the leader can lower the pending target, which fails a `debug_assert` (`engine/handler/log_handler/mod.rs:66`) in debug builds. Avoid by not issuing the manual purge while a checkpoint build is in progress.
 - Q: How is a follower's abandoned checkpoint staging cleaned up? — A: `Staged` persists only `{ id, through }` (`storage/checkpoint.rs:333-339`); the header's `last_log_id` lives only in memory. `node.rs:519` already discards staging after every `install_full_snapshot`, so the remaining gap is a stream that stops (crash, restart, or a new leader that catches the follower up from the log) with no later stream. Add `last_log_id` to `Staged`, written from the header when staging a new checkpoint. The `PurgeManager` loop discards staging when `last_log_id <= last_applied`, since openraft would refuse to install it. Staging written before this change has no `last_log_id` (deserializes as `None`) and is treated as stale. Rejected: deleting evicted chain members from staging directly, since staging has no chain columns and would need each row's headers parsed. Rejected: discarding staging whenever an eviction completes, which would throw away a transfer that can still resume.
+- Q: How does an operator confirm that every node has finished? — A: A per-node endpoint `GET /cluster/:group/eviction-cleanup` returning `compact_through`, `purged`, `staged_checkpoint` and `done`. Rejected: adding fields to `/metrics`, which returns openraft's `RaftMetrics` unchanged. The fix also corrects `CONTEXT.md`, documents the in-flight send window, and adds a residual-copies section to ADR 0008.
