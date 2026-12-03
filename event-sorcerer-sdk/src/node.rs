@@ -44,6 +44,7 @@ use crate::storage::checkpoint::Staged;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Probe;
+use crate::storage::Link;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
 use crate::storage::StoredEvent;
@@ -394,7 +395,7 @@ impl EventSorcererNode {
         topic: &str,
         target_id: &str,
         link_key: Option<&str>,
-    ) -> anyhow::Result<Option<Vec<(String, StoredEvent)>>> {
+    ) -> anyhow::Result<Option<Vec<Link>>> {
         self.state_machine
             .links_to(topic, target_id, link_key)
             .await

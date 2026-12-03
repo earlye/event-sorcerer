@@ -5,18 +5,19 @@
 //! because one bundle can span topics. See
 //! `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 //!
-//! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the stored
-//!   part's `es-*` headers (and its own `Content-Type`, if it had one) as response headers, and
-//!   its raw payload as the body. 404 when the topic does not hold that id, whether it was never
-//!   published or has been evicted. An event past its `delete_after` is still returned until a
-//!   TTL chunk removes it.
+//! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the
+//!   stored part's `es-*` headers (and its own `Content-Type`, if it had one) as response
+//!   headers, and its raw payload as the body. 404 when the topic does not hold that id, whether
+//!   it was never published or has been evicted. An event past its `delete_after` is still
+//!   returned until a TTL chunk removes it.
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}/links` returns the events that link to
 //!   that event, under any link key, as a `multipart/mixed` bundle in position order. It returns
 //!   one part per link to that event: a source that links under two keys appears twice, once with
 //!   each `es-link-key`. That header carries the key the part matched under, percent-encoded
-//!   since a link key is free text. `.../links/{key}` returns only those that link under `{key}`. Both answer 404 as
-//!   the point lookup does when the topic does not hold `{id}`, and an empty bundle when it does
-//!   but nothing links to it. The linking events may be in any topic.
+//!   since a link key is free text. `.../links/{key}` returns only those that link under
+//!   `{key}`. Both answer 404 as the point lookup does when the topic does not hold `{id}`, and
+//!   an empty bundle when it does but nothing links to it. The linking events may be in any
+//!   topic.
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}` returns the events in a range as a `multipart/mixed`
 //!   bundle, one part per event, bounded by the `?since=`, `?until=` and `?length=` query
 //!   parameters. Any other query parameter is a 400, so that a misspelled bound is not read as
@@ -121,10 +122,10 @@ async fn links_response(
         .ok_or_else(|| not_found(topic, id))?;
     let parts = links
         .iter()
-        .map(|(key, event)| {
-            let mut part = event_part(event)?;
+        .map(|link| {
+            let mut part = event_part(&link.source)?;
             part.headers
-                .set(bundle::ES_LINK_KEY, bundle::percent_encode(key));
+                .set(bundle::ES_LINK_KEY, bundle::percent_encode(&link.key));
             Ok(part)
         })
         .collect::<anyhow::Result<Vec<_>>>()

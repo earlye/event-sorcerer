@@ -1479,8 +1479,11 @@ projection routes below were specified with.
   (`applied`, `duplicate` or `rejected`); `es-reason` (why, on
   `rejected` only, percent-encoded since it is free text); and
   `es-positions`, a one-element array holding the part's full position.
-  An `applied` part always carries its position, whose two timestamps
-  are both the leader's `es-ingested-at` stamp. A `rejected` part never
+  An `applied` part carries its position, whose two timestamps are both
+  the leader's `es-ingested-at` stamp. The exception is an applied part
+  of a kind that is never stored (a TTL chunk or an evict chunk, which
+  runs its action and is discarded): no read can return anything at
+  its position, so it carries none. A `rejected` part never
   does, including every part of an atomic bundle that rolled back. A
   `duplicate` part carries the *stored* copy's position, which the
   server reads back by id after the commit, so that racing duplicate

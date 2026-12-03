@@ -104,6 +104,10 @@ pub struct AppResponse {
 pub struct PartOutcome {
     pub part: u32,
     pub outcome: Outcome,
+    /// Whether this part's own event is in the event store at `(group, index, part)`. True only
+    /// for an `Applied` part of a kind that is kept. A TTL chunk or an evict chunk applies by
+    /// running its action and is then discarded, so it is `Applied` but not stored.
+    pub stored: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -126,6 +130,18 @@ pub enum Outcome {
     /// plain identifier, and the restatement every part receives when an atomic bundle rolls
     /// back. Topic, authz and plugin verdicts join this list when they are built.
     Rejected(String),
+}
+
+impl Outcome {
+    /// The name that the HTTP routes report this outcome under: `applied`, `duplicate` or
+    /// `rejected`. Spelled out rather than taken from `Debug`, which is not a wire format.
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            Outcome::Applied => "applied",
+            Outcome::Duplicate => "duplicate",
+            Outcome::Rejected(_) => "rejected",
+        }
+    }
 }
 
 openraft::declare_raft_types!(

@@ -98,6 +98,7 @@ pub fn apply_bundle(
     let mut outcomes = Vec::with_capacity(parts);
     let mut first_rejection = None;
     for (index, part) in bundle.parts.into_iter().enumerate() {
+        let retained = is_retained(part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default());
         let outcome = apply_part(
             &savepoint,
             Entry {
@@ -115,6 +116,7 @@ pub fn apply_bundle(
         }
         outcomes.push(PartOutcome {
             part: index as u32,
+            stored: retained && outcome == Outcome::Applied,
             outcome,
         });
     }
@@ -151,7 +153,19 @@ struct Entry {
     governing_ttl: Option<i64>,
 }
 
-/// One part's verdict, and its effect.
+/// Whether an applied part of `kind` is kept in the event store. The chunk kinds that
+/// [`apply_part`] runs and discards are not; every other kind lands through `store_event`.
+fn is_retained(kind: &str) -> bool {
+    ![
+        evict::EVENTS_EVICT_CHUNK,
+        ttl::EVENTS_TTL_CHUNK,
+        ttl::PROJECTION_ENTRY_TTL_CHUNK,
+    ]
+    .contains(&kind)
+}
+
+/// One part's verdict, and its effect. A kind that this runs without storing must also be left
+/// out by [`is_retained`].
 fn apply_part(
     conn: &Conn,
     entry: Entry,
@@ -595,6 +609,7 @@ fn reject_all(parts: usize, reason: impl Into<String>) -> Vec<PartOutcome> {
         .map(|part| PartOutcome {
             part: part as u32,
             outcome: Outcome::Rejected(reason.clone()),
+            stored: false,
         })
         .collect()
 }
@@ -616,6 +631,7 @@ fn rolled_back(outcomes: Vec<PartOutcome>, index: usize, reason: &str) -> Vec<Pa
                     outcome: Outcome::Rejected(format!(
                         "bundle rolled back: part {index} was rejected ({reason})"
                     )),
+                    stored: false,
                 }
             }
         })
@@ -749,6 +765,7 @@ mod tests {
         let result = apply(&db, 7, &message);
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied, Outcome::Applied]);
+        assert!(result.iter().all(|o| o.stored));
         let rows = stored(&db);
         assert_eq!(rows.len(), 2);
         // The address is `(index, part)`: both parts share the entry's index, and `part` is what
@@ -1072,11 +1089,13 @@ mod tests {
             &crate::ttl::TtlChunkBody::events(10),
         );
 
-        apply(&db, 1, &stamped(chunk, None));
+        let result = apply(&db, 1, &stamped(chunk, None));
 
         // Storing the evictor would subject it to its own eviction, and nothing needs to replay
         // it: a chunk is convergent, not idempotent.
         assert!(stored(&db).is_empty());
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert!(!result[0].stored, "an applied chunk is not stored");
     }
 
     #[test]

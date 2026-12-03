@@ -13,6 +13,7 @@ use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::PositionEntry;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::ttl::TtlChunkBody;
+use event_sorcerer_sdk::ttl::EVENTS_TTL_CHUNK;
 use event_sorcerer_sdk::ttl::PROJECTION_ENTRY_TTL_CHUNK;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
@@ -87,8 +88,9 @@ async fn serve(storage_root: &Path) -> Server {
     serve_with(storage_root, None, None).await
 }
 
-/// One part of a wrapped bundle, written out by hand so that a test can send a header that the
-/// codec would place differently.
+/// One event to publish, either as a part of a hand-written wrapped bundle ([`Server::publish`])
+/// or unwrapped as request headers ([`Server::publish_one`]). The bundle is written out by hand so
+/// that a test can send a header that the codec would place differently.
 struct Event<'a> {
     id: String,
     kind: &'a str,
@@ -468,6 +470,9 @@ async fn rejected_parts_carry_a_reason_and_no_position() {
     assert!(parts[1]
         .reason()
         .is_some_and(|r| r.contains("nonexistent_projections")));
+    // The reason is free text, sent percent-encoded: its spaces arrive as `%20`.
+    let raw = parts[1].get(bundle::ES_REASON).expect("es-reason");
+    assert!(raw.contains("%20") && !raw.contains(' '), "{raw}");
     assert!(parts[0]
         .reason()
         .is_some_and(|r| r.starts_with("bundle rolled back: part 1 was rejected")));
@@ -489,6 +494,34 @@ async fn rejected_parts_carry_a_reason_and_no_position() {
     assert_eq!(parts[2].outcome(), "applied");
     assert_eq!(parts[1].get(bundle::ES_POSITIONS), None);
     assert_eq!(parts[2].position().expect("position").part, 2);
+}
+
+/// A TTL chunk applies by running its eviction and is then discarded, so nothing is stored at its
+/// position, and its part reports none. An ordinary event in the same bundle still does.
+#[tokio::test]
+async fn an_applied_part_that_is_not_stored_reports_no_position() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let chunk = Event {
+        kind: EVENTS_TTL_CHUNK,
+        body: TtlChunkBody::events(10).encode(),
+        ..Event::new("orders", "")
+    };
+
+    let parts = outcomes(
+        server
+            .publish(&[chunk, Event::new("orders", "kept")], &[])
+            .await,
+    )
+    .await;
+
+    assert_eq!(parts[0].outcome(), "applied");
+    assert_eq!(parts[0].get(bundle::ES_POSITIONS), None);
+    assert_eq!(parts[1].outcome(), "applied");
+    assert_eq!(parts[1].position().expect("position").part, 1);
+    let stored = server.stored().await;
+    assert_eq!(stored.len(), 1, "only the ordinary event is stored");
+    assert_eq!(stored[0].part, 1);
 }
 
 /// Gate 1 refuses before anything is proposed: a 400, and nothing stored.
@@ -551,7 +584,8 @@ async fn gate_one_refusals_are_400s_and_store_nothing() {
 }
 
 /// The allow-list and the body limit guard `/events/v1` exactly as they guard
-/// `/client/{group}/write`, because both call the same function.
+/// `/client/{group}/write`, because both routes call `events::publish`, which applies the
+/// allow-list, and both attach the `events::body_limit` layer.
 #[tokio::test]
 async fn the_allow_list_and_body_limit_apply_to_events_v1() {
     let dir = tempfile::tempdir().expect("tempdir");

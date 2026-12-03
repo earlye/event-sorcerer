@@ -82,24 +82,17 @@ impl From<AppResponse> for WriteResponseBody {
             parts: response
                 .parts
                 .into_iter()
-                .map(|p| match p.outcome {
-                    // Mapped explicitly rather than via `{:?}`: `Debug` output is Rust-escaped,
-                    // not meant for clients, and would change with the enum's own shape.
-                    Outcome::Applied => PartOutcomeBody {
+                .map(|p| {
+                    let outcome = p.outcome.wire_name();
+                    let reason = match p.outcome {
+                        Outcome::Rejected(reason) => Some(reason),
+                        Outcome::Applied | Outcome::Duplicate => None,
+                    };
+                    PartOutcomeBody {
                         part: p.part,
-                        outcome: "applied",
-                        reason: None,
-                    },
-                    Outcome::Duplicate => PartOutcomeBody {
-                        part: p.part,
-                        outcome: "duplicate",
-                        reason: None,
-                    },
-                    Outcome::Rejected(reason) => PartOutcomeBody {
-                        part: p.part,
-                        outcome: "rejected",
-                        reason: Some(reason),
-                    },
+                        outcome,
+                        reason,
+                    }
                 })
                 .collect(),
         }

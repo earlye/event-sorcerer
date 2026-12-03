@@ -211,10 +211,11 @@ pub trait BundleValidator: Send + Sync {
 ///
 /// Note what is *here* rather than in [`structural_checks`]: rejecting the caller-supplied
 /// server-assigned headers (`es-ingested-at`, `es-governing-ttl`), the operator's part limit,
-/// and [`gate_one_only_checks`]. None may reject an already-committed entry — the leader stamps
-/// both headers itself before replicating, a limit is leader-local, and the newer checks would
-/// reject older entries on replay — so Gate 2 re-runs [`structural_checks`] alone. The byte limit is [`check_encoded_size`], kept separate so nothing encodes a bundle
-/// purely to measure it.
+/// and [`gate_one_only_checks`]. None of these can run against an already-committed entry: the
+/// leader stamps both headers itself before replicating, a limit is leader-local, and
+/// [`gate_one_only_checks`] holds rules that `apply()` must never re-run on logged entries. So
+/// Gate 2 re-runs [`structural_checks`] alone. The byte limit is [`check_encoded_size`], kept
+/// separate so nothing encodes a bundle purely to measure it.
 pub fn gate_one(
     bundle: &Bundle,
     limits: &SubmissionLimits,
@@ -329,10 +330,10 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
         .then(|| Rejection::bundle(format!("{name} must be `true` or `false`, got {value:?}")))
 }
 
-/// Checks that only [`gate_one`] runs, because they were added after entries were already being
-/// committed: `es-get-duplicate-position`'s value and placement, and that every `es-positions`
-/// element is a complete [`PositionEntry`]. In [`structural_checks`] they would reject, on
-/// replay, an older entry that broke one of them, and so change what a replica applies.
+/// Checks that only [`gate_one`] runs, so that `apply()` never re-runs them on a logged entry:
+/// `es-get-duplicate-position`'s value and placement, and that every `es-positions` element is a
+/// complete [`PositionEntry`]. Adding a check here cannot change how an existing log entry
+/// replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));

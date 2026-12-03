@@ -420,8 +420,13 @@ logic), not further design.
   position. `rejected` never does, including every part of an atomic
   bundle that rolled back. `duplicate` carries the **stored copy's**
   position by default: the handler looks it up with
-  `read_event(topic, id)` after the commit, which keeps the 2026-07-15
+  `read_event_by_id(id)` after the commit, which keeps the 2026-07-15
   promise that racing duplicates converge on the canonical position.
+  (Self-review changed this lookup from `read_event(topic, id)`:
+  dedup is by `es-id` alone, so the stored copy may be in another
+  topic. Self-review also left the position off an applied part of a
+  kind that is never stored, such as a TTL or evict chunk, because no
+  read can return anything at that position.)
   A caller can send `es-get-duplicate-position: false` to skip that
   lookup and get a bare `es-outcome: duplicate`. Like `es-atomic`,
   that header is accepted only on the outer message, and Gate 1

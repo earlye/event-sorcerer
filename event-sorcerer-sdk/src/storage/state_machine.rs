@@ -78,6 +78,14 @@ const META_LAST_MEMBERSHIP: &str = "last_membership";
 /// The [`Staged`] checkpoint that this member is receiving, if any.
 const META_STAGED_CHECKPOINT: &str = "staged_checkpoint";
 
+/// One event that links to a target, and the link key it links under. A source that links to
+/// the same target under two keys is two `Link`s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub key: String,
+    pub source: StoredEvent,
+}
+
 /// Same ownership shape as `LogStore` (a `Handle`, `Clone`, traits implemented directly on the
 /// type) rather than requiring callers to wrap this in an external `Arc` — the two stores are
 /// meant to be parallel abstractions over the group db, so they share one calling convention
@@ -136,14 +144,18 @@ impl StateMachineStore {
         topic: &str,
         target_id: &str,
         link_key: Option<&str>,
-    ) -> anyhow::Result<Option<Vec<(String, StoredEvent)>>> {
+    ) -> anyhow::Result<Option<Vec<Link>>> {
         let conn = self.db.read().await?;
         if event_store::read_one(&conn, topic, target_id)?.is_none() {
             return Ok(None);
         }
-        event_store::links_to(&conn, target_id, link_key)
-            .map(Some)
-            .map_err(anyhow::Error::from)
+        let links = event_store::links_to(&conn, target_id, link_key)?;
+        Ok(Some(
+            links
+                .into_iter()
+                .map(|(key, source)| Link { key, source })
+                .collect(),
+        ))
     }
 
     /// The events this member has stored in `topic` within `range`, in position order.

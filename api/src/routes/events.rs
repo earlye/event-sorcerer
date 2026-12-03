@@ -12,7 +12,9 @@
 //! - `es-reason`: why the part was rejected, percent-encoded. Only on `rejected`.
 //! - `es-positions`: a one-element array holding the part's position (`bundle::PositionEntry`).
 //!   On `applied`, it is where the part landed, and both timestamps are the leader's
-//!   `es-ingested-at` stamp. On `duplicate`, it is the position of the copy that was already
+//!   `es-ingested-at` stamp. An applied part of a kind that is never stored (a TTL chunk or an
+//!   evict chunk, which run their action and are discarded) gets no position, because no read
+//!   can return anything at it. On `duplicate`, it is the position of the copy that was already
 //!   stored, read back by id after the commit, so that racing duplicate submitters all report the
 //!   same position. Dedup is by `es-id` alone, so that copy may sit in a different topic from the
 //!   one the duplicate named; the position names the stored copy's own topic. A caller that sends
@@ -45,6 +47,7 @@ use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::bundle::PositionEntry;
 use event_sorcerer_sdk::types::AppResponse;
+use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
 use event_sorcerer_sdk::types::Outcome;
@@ -180,9 +183,12 @@ async fn outcome_parts(
     for (Submitted { id, topic }, outcome) in submitted.into_iter().zip(response.parts) {
         let mut headers = Headers::new();
         headers.push(bundle::ES_ID, id.clone());
+        headers.push(bundle::ES_OUTCOME, outcome.outcome.wire_name());
         let position = match outcome.outcome {
+            // A kind that applies without being stored (a TTL or evict chunk) has nothing at
+            // its position for a reader to fetch, so it reports none.
+            Outcome::Applied if !outcome.stored => None,
             Outcome::Applied => {
-                headers.push(bundle::ES_OUTCOME, "applied");
                 let ingested_at = response.ingested_at.ok_or_else(|| {
                     anyhow::anyhow!(
                         "entry {} applied part {} but reported no ingestion stamp",
@@ -190,35 +196,28 @@ async fn outcome_parts(
                         outcome.part
                     )
                 })?;
-                Some(PositionEntry {
+                Some(own_position(
                     group,
-                    index: response.index,
-                    part: outcome.part,
+                    response.index,
+                    outcome.part,
                     topic,
-                    observed_at: ingested_at,
-                    group_observed_at: ingested_at,
+                    ingested_at,
+                ))
+            }
+            Outcome::Duplicate if gets_duplicate_position => {
+                // By id alone, as dedup is: the stored copy may be in another topic.
+                node.read_event_by_id(&id).await?.map(|stored| {
+                    own_position(
+                        group,
+                        stored.log_index,
+                        stored.part,
+                        stored.topic,
+                        stored.ingested_at,
+                    )
                 })
             }
-            Outcome::Duplicate => {
-                headers.push(bundle::ES_OUTCOME, "duplicate");
-                if gets_duplicate_position {
-                    // By id alone, as dedup is: the stored copy may be in another topic.
-                    node.read_event_by_id(&id)
-                        .await?
-                        .map(|stored| PositionEntry {
-                            group,
-                            index: stored.log_index,
-                            part: stored.part,
-                            topic: stored.topic,
-                            observed_at: stored.ingested_at,
-                            group_observed_at: stored.ingested_at,
-                        })
-                } else {
-                    None
-                }
-            }
+            Outcome::Duplicate => None,
             Outcome::Rejected(reason) => {
-                headers.push(bundle::ES_OUTCOME, "rejected");
                 headers.push(bundle::ES_REASON, bundle::percent_encode(&reason));
                 None
             }
@@ -229,6 +228,25 @@ async fn outcome_parts(
         parts.push(Part::new(headers, Vec::new()));
     }
     Ok(parts)
+}
+
+/// The position an event holds in its own group: both timestamps are the instant it was
+/// ingested, since it was observed here first.
+fn own_position(
+    group: GroupId,
+    index: u64,
+    part: u32,
+    topic: String,
+    ingested_at: i64,
+) -> PositionEntry {
+    PositionEntry {
+        group,
+        index,
+        part,
+        topic,
+        observed_at: ingested_at,
+        group_observed_at: ingested_at,
+    }
 }
 
 /// Assembles the complete MIME message an HTTP request represents.
@@ -299,7 +317,8 @@ fn unbuilt_response(op: &str, index: u64, e: impl std::fmt::Display) -> Rejectio
         op,
         format!(
             "entry {index} committed, but building the publish response failed: {e}; \
-             resubmitting is safe and will report duplicates"
+             resubmitting is safe, and parts that were applied and are still stored will report \
+             `duplicate`"
         ),
     )
 }
