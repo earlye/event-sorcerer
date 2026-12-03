@@ -169,20 +169,42 @@ now removes its own copies.
    `last_applied`, since openraft would refuse to install it. Staging
    written by an older version has no `last_log_id` and is treated as
    stale. The step skips staging that a receive or install holds.
-5. **Operators check each member.** `GET
-   /cluster/{group}/eviction-cleanup` returns `compact_through`,
-   `purged`, `staged_checkpoint` (`{ id, last_log_id }` or `null`) and
-   `done`: `purged >= compact_through` and no stale staging.
-   `compact_through` is the latest completion that this member has
-   applied, so a member that lags the leader reports `done: true`
-   against an older purge. An operator therefore checks that every
-   member reports `done: true` and a `purged` at or past the leader's
-   `compact_through`. Comparing `compact_through` across members does
-   not work, because a member that catches up by installing a
-   checkpoint does not receive `compact_through`: the checkpoint does
-   not carry it. The endpoint is separate from
-   `/cluster/{group}/metrics`, which returns openraft's `RaftMetrics`
-   unchanged.
+5. **Operators check each member, per purge.** `GET
+   /cluster/{group}/eviction-cleanup` returns:
+
+   - `purged_through`: the last log index this member has purged, or
+     `null`;
+   - `compact_through`: the log index of the latest purge completion
+     that this member has applied, or `null`. A member that lags the
+     leader reports an older value, and a member that caught up by
+     installing a checkpoint may report none, because the checkpoint
+     does not carry it. It is a record of what this member has seen,
+     not a target to compare other members against;
+   - `staged_checkpoint`: `{ id, last_log_id }` or `null`;
+   - `staging_stale`: staging is present and its `last_log_id` is
+     `null` or at or before `last_applied`, the rule that item 4 uses.
+     The next cleanup step discards it;
+   - `cleanup_enabled`: a `PurgeManager` loop is running on this
+     member. It is `false` on a member started with chain purges
+     disabled.
+
+   Each purge has its own target: the log index of the entry that
+   holds its `events.evict_completed` event. The read routes do not
+   expose that index: a stored event carries no `es-positions` header,
+   and only the publish response reports an index, which an internally
+   proposed completion never gets. So the operator reads the leader's
+   `compact_through` once the purge's `events.evict_completed` event
+   appears in the `es.evict` topic. If a later purge has completed in
+   the meantime, the value is that purge's index, which is higher and
+   so still a safe target. For that target, every member must report
+   `purged_through` at or past it, `staging_stale: false` and
+   `cleanup_enabled: true`. A member with `cleanup_enabled: false`
+   keeps the data until the checkpoint policy compacts its log. The
+   endpoint does not judge whether a member is finished: a member
+   that lags can only judge against the purges it has applied, which
+   is why an earlier `done` field was removed. The endpoint is separate
+   from `/cluster/{group}/metrics`, which returns openraft's
+   `RaftMetrics` unchanged.
 
 What this leaves:
 

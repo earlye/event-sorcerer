@@ -10,6 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -160,6 +162,19 @@ pub struct EventSorcererNode {
     /// authoritative; Gate 2 re-decides inside `apply()`.
     validators: Vec<Arc<dyn BundleValidator>>,
     cleanup_requests: std::sync::Mutex<CleanupRequests>,
+    /// How many [`crate::evict::PurgeManager::run`] loops are running on this node. While none
+    /// is, nothing takes the cleanup step here.
+    cleanup_loops: AtomicUsize,
+}
+
+/// Counts one running cleanup loop on a node until it is dropped, which happens when the loop's
+/// task ends or is aborted.
+pub(crate) struct CleanupLoop<'a>(&'a EventSorcererNode);
+
+impl Drop for CleanupLoop<'_> {
+    fn drop(&mut self) {
+        self.0.cleanup_loops.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What [`EventSorcererNode::clean_up_evicted_copies`] has asked openraft for that may still be
@@ -181,22 +196,28 @@ struct CleanupRequests {
 struct HeldWhenAsked(Option<LogId<NodeId>>);
 
 /// One member's progress removing the copies of evicted events that survive the `DELETE`
-/// (`docs/adr/0008-chain-purge.md`, Residual copies). Every member reports its own, against the
-/// purges that it has applied.
+/// (`docs/adr/0008-chain-purge.md`, Residual copies). Every member reports its own state. It
+/// does not say whether a given purge's copies are gone: compare `purged_through` with the log
+/// index of that purge's `events.evict_completed` entry.
 ///
-/// Only [`EventSorcererNode::eviction_cleanup`] builds one, so `done` always agrees with the
-/// other fields.
+/// Only [`EventSorcererNode::eviction_cleanup`] builds one, so `staging_stale` always agrees with
+/// `staged_checkpoint`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EvictionCleanup {
-    /// The log index of the latest entry that completed a chain purge, or `None` if this member
-    /// has applied no purge completion. A member that lags the leader reports an older value.
+    /// The log index of the latest purge completion that this member has applied, or `None` if
+    /// it has applied none. A member that lags the leader reports an older value, so this is not
+    /// a target to compare other members against.
     compact_through: Option<u64>,
     /// The last log index this member has purged, or `None` if it has purged nothing.
-    purged: Option<u64>,
+    purged_through: Option<u64>,
     /// The checkpoint this member has staged, if any.
     staged_checkpoint: Option<StagedCheckpoint>,
-    /// The log is purged through `compact_through`, and no stale checkpoint is staged.
-    done: bool,
+    /// A checkpoint is staged that openraft would refuse to install: its `last_log_id` is unknown
+    /// or at or before what this member has applied. The next cleanup step discards it.
+    staging_stale: bool,
+    /// A purge loop is running on this member, so it compacts its log for each purge on its own.
+    /// When `false`, only the checkpoint policy compacts it.
+    cleanup_enabled: bool,
 }
 
 /// The staged checkpoint as `eviction-cleanup` reports it: [`Staged`] without `through`.
@@ -283,6 +304,7 @@ impl EventSorcererNode {
             limits: SubmissionLimits::default(),
             validators: Vec::new(),
             cleanup_requests: std::sync::Mutex::default(),
+            cleanup_loops: AtomicUsize::new(0),
         })
     }
 
@@ -740,16 +762,22 @@ impl EventSorcererNode {
     /// what `GET /cluster/{group}/eviction-cleanup` reports.
     pub async fn eviction_cleanup(&self) -> anyhow::Result<EvictionCleanup> {
         let residue = self.state_machine.residue().await?;
-        let purged = self.metrics().purged.index();
         Ok(EvictionCleanup {
             compact_through: residue.compact_through,
-            purged,
+            purged_through: self.metrics().purged.index(),
             staged_checkpoint: residue.staged.map(|staged| StagedCheckpoint {
                 id: staged.id,
                 last_log_id: staged.last_log_id,
             }),
-            done: residue.is_clean(purged),
+            staging_stale: residue.staging_is_stale(),
+            cleanup_enabled: self.cleanup_loops.load(Ordering::Relaxed) > 0,
         })
+    }
+
+    /// Marks a cleanup loop as running on this node until the returned guard is dropped.
+    pub(crate) fn cleanup_loop(&self) -> CleanupLoop<'_> {
+        self.cleanup_loops.fetch_add(1, Ordering::Relaxed);
+        CleanupLoop(self)
     }
 
     /// One step toward removing this member's copies of evicted events: discard stale checkpoint
@@ -1196,12 +1224,42 @@ mod tests {
                 last_log_id: None,
             })
         );
-        assert!(!before.done);
+        assert!(before.staging_stale);
 
         node.clean_up_evicted_copies().await.expect("cleanup step");
         let after = node.eviction_cleanup().await.expect("report");
         assert_eq!(after.staged_checkpoint, None);
-        assert!(after.done);
+        assert!(!after.staging_stale);
+    }
+
+    /// The report says whether a purge loop is running on this node, and only while one is.
+    #[tokio::test]
+    async fn the_report_says_whether_a_cleanup_loop_is_running() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        assert!(
+            !node
+                .eviction_cleanup()
+                .await
+                .expect("report")
+                .cleanup_enabled
+        );
+
+        let running = node.cleanup_loop();
+        assert!(
+            node.eviction_cleanup()
+                .await
+                .expect("report")
+                .cleanup_enabled
+        );
+
+        drop(running);
+        assert!(
+            !node
+                .eviction_cleanup()
+                .await
+                .expect("report")
+                .cleanup_enabled
+        );
     }
 
     /// The error from opening a node with `raft_timeouts`, which must fail.

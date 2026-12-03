@@ -101,12 +101,6 @@ impl Residue {
             Some(last) => Some(last) <= self.last_applied,
         })
     }
-
-    /// Does this member hold no copies of the purges it has applied, given the last log index it
-    /// has `purged`? Its log is purged through `compact_through`, and no stale staging is left.
-    pub(crate) fn is_clean(&self, purged: Option<u64>) -> bool {
-        purged >= self.compact_through && !self.staging_is_stale()
-    }
 }
 
 /// One event that links to a target, and the link key it links under. A source that links to
@@ -1045,10 +1039,6 @@ pub(crate) mod tests {
 
         let residue = target.residue().await.expect("residue");
         assert!(residue.staging_is_stale());
-        assert!(
-            !residue.is_clean(None),
-            "stale staging holds copies even with no purge to compact through"
-        );
 
         let receiving = target.lock_receiving().await;
         assert_eq!(

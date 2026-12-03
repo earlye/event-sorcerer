@@ -66,13 +66,17 @@ not replace this work.
    Staging without `last_log_id` (written before this change) is
    treated as stale.
 4. **Operator check.** Add a per-node endpoint
-   `GET /cluster/:group/eviction-cleanup` returning `compact_through`,
-   `purged`, `staged_checkpoint` (`{ id, last_log_id }` or `null`) and
-   `done` (`purged >= compact_through` and no stale staging). An
-   operator checks that every node reports `done: true` and a
-   `purged` at or past the leader's `compact_through` (a lagging node
-   reports `done` against the purges it has applied). Not added to
-   `/metrics`, which returns openraft's `RaftMetrics` unchanged.
+   `GET /cluster/:group/eviction-cleanup` returning `purged_through`,
+   `compact_through` (the latest purge completion this node has
+   applied), `staged_checkpoint` (`{ id, last_log_id }` or `null`),
+   `staging_stale` and `cleanup_enabled` (a purge loop runs on this
+   node). For one purge, an operator takes the log index of its
+   `events.evict_completed` entry (the leader's `compact_through` once
+   the completion appears; the read routes do not expose an event's
+   log index) and checks that every node reports `purged_through` at
+   or past it, `staging_stale: false` and `cleanup_enabled: true`. Not
+   added to `/metrics`, which returns openraft's `RaftMetrics`
+   unchanged.
 5. **Docs.** Fix the stale "stored checkpoint" text in
    `CONTEXT.md:247-249@036fc5d`; describe the in-flight send window; add a
    residual-copies section to ADR 0008 (chain purge).
@@ -98,3 +102,7 @@ not replace this work.
 - Q: What triggers log compaction on each node? — A: When `run_evict_chunk` stores `events.evict_completed`, it also records that entry's log index in a state-machine meta key (`compact_through`, keep the max). The `PurgeManager` loop, which already runs on every member, compares it on each tick with the node's `RaftMetrics`: if no checkpoint covers `compact_through`, call `raft.trigger().snapshot()`; once one does, call `raft.trigger().purge_log(compact_through)`. It repeats each tick until `purged >= compact_through`, because openraft 0.9.24 drops a snapshot trigger while a build runs, and drops the part of a purge past the current snapshot without remembering it. Rejected: a channel or `Notify` from `apply()`, which a restart loses. Verified in openraft 0.9.24: manual `purge_log` ignores `max_in_snapshot_log_to_keep`; the leader delays it only while a replication request is reading those entries; a follower behind the purge gets a checkpoint. Quirk: an automatic purge that finishes while a manual purge is pending on the leader can lower the pending target, which fails a `debug_assert` (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`) in debug builds. Avoid by not issuing the manual purge while a checkpoint build is in progress.
 - Q: How is a follower's abandoned checkpoint staging cleaned up? — A: `Staged` persists only `{ id, through }` (`storage/checkpoint.rs:333-339@036fc5d`); the header's `last_log_id` lives only in memory. `node.rs:519@036fc5d` already discards staging after every `install_full_snapshot`, so the remaining gap is a stream that stops (crash, restart, or a new leader that catches the follower up from the log) with no later stream. Add `last_log_id` to `Staged`, written from the header when staging a new checkpoint. The `PurgeManager` loop discards staging when `last_log_id <= last_applied`, since openraft would refuse to install it. Staging written before this change has no `last_log_id` (deserializes as `None`) and is treated as stale. Rejected: deleting evicted chain members from staging directly, since staging has no chain columns and would need each row's headers parsed. Rejected: discarding staging whenever an eviction completes, which would throw away a transfer that can still resume.
 - Q: How does an operator confirm that every node has finished? — A: A per-node endpoint `GET /cluster/:group/eviction-cleanup` returning `compact_through`, `purged`, `staged_checkpoint` and `done`. Rejected: adding fields to `/metrics`, which returns openraft's `RaftMetrics` unchanged. The fix also corrects `CONTEXT.md`, documents the in-flight send window, and adds a residual-copies section to ADR 0008.
+
+### 2026-12-03
+
+- Q: Should the endpoint report `done`? — A: No. Each node compared against the purges it had applied, so a lagging node reported `done: true` while it still held evicted data. Replaced by `purged_through` (renamed from `purged`), `staging_stale` and `cleanup_enabled`, with `compact_through` documented as the latest completion this node has applied rather than a target. Each purge's target is the log index of its `events.evict_completed` entry. The read routes do not expose an event's log index, so an operator uses the leader's `compact_through` once the completion appears.

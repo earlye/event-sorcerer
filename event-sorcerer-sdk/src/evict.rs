@@ -273,7 +273,10 @@ impl PurgeManager {
     /// finds no ongoing purge is one indexed read. A follower's pass fails with
     /// `ForwardToLeader` whenever a purge is ongoing; that is routine and logged at debug. The
     /// cleanup step runs first, and its failure does not skip the pass.
+    ///
+    /// While this runs, the node's eviction-cleanup report says `cleanup_enabled: true`.
     pub async fn run(self, interval: Duration) {
+        let _running = self.node.cleanup_loop();
         let mut consecutive_failures = 0u32;
         let mut cleanup_failures = 0u32;
         loop {

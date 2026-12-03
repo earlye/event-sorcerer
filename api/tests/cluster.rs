@@ -2000,7 +2000,8 @@ async fn eviction_cleanup_over_http(addr: &str) -> serde_json::Value {
 
 /// After a chain purge completes, every member, the followers included, compacts its log through
 /// the entry that completed it, so no member's log still holds a bundle that carried an evicted
-/// event, and each member's eviction-cleanup route reports `done: true`.
+/// event, and each member's eviction-cleanup route reports a `purged_through` at or past that
+/// entry's log index.
 #[tokio::test]
 async fn every_member_compacts_its_log_past_a_completed_purge() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2053,8 +2054,16 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
     }
     // Only the leader is sure to have applied the completion; a follower may still report none.
     let report = eviction_cleanup_over_http(&leader.addr).await;
-    assert_eq!(report["done"], false, "{report}");
+    assert!(
+        report["purged_through"].as_u64() < Some(completed_at),
+        "{report}"
+    );
     assert_eq!(report["compact_through"], completed_at, "{report}");
+    assert_eq!(report["staging_stale"], false, "{report}");
+    assert_eq!(
+        report["cleanup_enabled"], false,
+        "no purge loop runs yet: {report}"
+    );
 
     // The purge loop, as `api` runs it, takes the cleanup step on every member.
     let loops = nodes
@@ -2066,7 +2075,9 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
             let mut done = true;
             for n in &nodes {
                 let report = eviction_cleanup_over_http(&n.addr).await;
-                done &= report["done"] == true && report["compact_through"] == completed_at;
+                done &= report["purged_through"].as_u64() >= Some(completed_at)
+                    && report["staging_stale"] == false
+                    && report["cleanup_enabled"] == true;
             }
             if done {
                 break;
@@ -2082,7 +2093,10 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
 
     for n in &nodes {
         let report = eviction_cleanup_over_http(&n.addr).await;
-        assert!(report["purged"].as_u64() >= Some(completed_at), "{report}");
+        assert!(
+            report["purged_through"].as_u64() >= Some(completed_at),
+            "{report}"
+        );
         assert_eq!(report["staged_checkpoint"], serde_json::Value::Null);
     }
 

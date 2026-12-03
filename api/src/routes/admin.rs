@@ -449,10 +449,10 @@ async fn metrics(GroupNode(node): GroupNode) -> Json<openraft::RaftMetrics<Uuid,
 }
 
 /// This member's progress removing the copies of evicted events that survive the `DELETE`
-/// (`docs/adr/0008-chain-purge.md`, Residual copies). Each member answers for itself, against the
-/// purges that it has applied, so an operator asks every member and checks that each reports
-/// `done: true` and a `purged` at or past the leader's `compact_through`. Kept apart from
-/// `metrics`, which returns openraft's `RaftMetrics` unchanged.
+/// (`docs/adr/0008-chain-purge.md`, Residual copies). Each member answers for itself. For one
+/// purge, an operator takes the log index of its completion entry and checks that every member
+/// reports `purged_through` at or past it, `staging_stale: false` and `cleanup_enabled: true`.
+/// Kept apart from `metrics`, which returns openraft's `RaftMetrics` unchanged.
 async fn eviction_cleanup(
     GroupNode(node): GroupNode,
 ) -> Result<Json<EvictionCleanup>, (StatusCode, String)> {
