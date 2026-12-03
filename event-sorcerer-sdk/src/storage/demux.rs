@@ -33,9 +33,10 @@ use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
 use crate::storage::state_machine;
 use crate::storage::turso_db::{Conn, Tx};
 use crate::ttl;
-use crate::types::{GroupId, Outcome, PartOutcome};
+use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
 
-/// Demux one bundle into `group`'s event store, returning what became of each part.
+/// Demux one bundle into `group`'s event store, returning what became of each part, and the
+/// ingestion stamp the parts were stored under.
 ///
 /// Wraps the whole bundle in a savepoint, so an `es-atomic: true` rejection can
 /// unwind this entry without discarding its batch-mates: `apply()` wraps a whole
@@ -47,38 +48,48 @@ pub fn apply_bundle(
     group: GroupId,
     log_index: u64,
     message: &[u8],
-) -> Result<Vec<PartOutcome>, LimboError> {
+) -> Result<AppResponse, LimboError> {
+    let unstamped = |parts| AppResponse {
+        index: log_index,
+        ingested_at: None,
+        parts,
+    };
     let bundle = match bundle::decode(message) {
         Ok(bundle) => bundle,
         // Gate 1 parsed this same message before proposing it, so reaching here
         // means the log holds something Gate 1 never saw. Rejecting says so
         // identically on every member.
-        Err(e) => return Ok(reject_all(1, format!("malformed bundle: {e}"))),
+        Err(e) => return Ok(unstamped(reject_all(1, format!("malformed bundle: {e}")))),
     };
+
+    let reject_whole = |reason: String| unstamped(reject_all(bundle.parts.len(), reason));
 
     // Re-derived rather than trusted: `structural_checks` is deliberately the
     // subset of Gate 1 that holds on the *stamped* bytes, so re-running it here
-    // can only reproduce Gate 1's verdict, never invent a new one. It is public
-    // for exactly this call.
+    // reproduces Gate 1's verdict for an entry this build proposed. It is public
+    // for exactly this call. It must also stay stable across builds: this runs
+    // on every entry already in the log, so a check added to it would reject,
+    // on replay, an older entry that an older build applied. New checks go in
+    // `gate_one` instead, which runs only before an entry is proposed.
     let structural = validate::structural_checks(&bundle);
     if !structural.is_empty() {
         let report = validate::RejectionReport::new(structural);
-        return Ok(reject_all(bundle.parts.len(), report.to_string()));
+        return Ok(reject_whole(report.to_string()));
     }
 
     let ingested_at = match outer_millis(&bundle, bundle::ES_INGESTED_AT) {
         Ok(Some(at)) => at,
         Ok(None) => {
-            return Ok(reject_all(
-                bundle.parts.len(),
-                format!("{} is missing", bundle::ES_INGESTED_AT),
-            ))
+            return Ok(reject_whole(format!(
+                "{} is missing",
+                bundle::ES_INGESTED_AT
+            )))
         }
-        Err(reason) => return Ok(reject_all(bundle.parts.len(), reason)),
+        Err(reason) => return Ok(reject_whole(reason)),
     };
     let governing_ttl = match outer_millis(&bundle, bundle::ES_GOVERNING_TTL) {
         Ok(ttl) => ttl,
-        Err(reason) => return Ok(reject_all(bundle.parts.len(), reason)),
+        Err(reason) => return Ok(reject_whole(reason)),
     };
 
     let savepoint = tx.savepoint()?;
@@ -88,7 +99,7 @@ pub fn apply_bundle(
     let mut outcomes = Vec::with_capacity(parts);
     let mut first_rejection = None;
     for (index, part) in bundle.parts.into_iter().enumerate() {
-        let outcome = apply_part(
+        let (outcome, stored) = apply_part(
             &savepoint,
             Entry {
                 group,
@@ -105,6 +116,7 @@ pub fn apply_bundle(
         }
         outcomes.push(PartOutcome {
             part: index as u32,
+            stored,
             outcome,
         });
     }
@@ -113,16 +125,21 @@ pub fn apply_bundle(
     // verdicts within it. A dedup conflict is never a failure in either mode —
     // 99 inserts and one no-op is one transaction — which is why `Duplicate`
     // does not reach here.
-    match first_rejection {
+    let parts = match first_rejection {
         Some((index, reason)) if atomic => {
             savepoint.rollback()?;
-            Ok(rolled_back(outcomes, index, &reason))
+            rolled_back(outcomes, index, &reason)
         }
         _ => {
             savepoint.release()?;
-            Ok(outcomes)
+            outcomes
         }
-    }
+    };
+    Ok(AppResponse {
+        index: log_index,
+        ingested_at: Some(ingested_at),
+        parts,
+    })
 }
 
 /// What every part of one entry shares: its group, its log index, its part count, and the
@@ -136,26 +153,37 @@ struct Entry {
     governing_ttl: Option<i64>,
 }
 
-/// One part's verdict, and its effect.
+/// A part that lands in the event store when it is applied.
+fn kept(outcome: Outcome) -> (Outcome, bool) {
+    let stored = outcome == Outcome::Applied;
+    (outcome, stored)
+}
+
+/// A part that is run and then discarded, so it is never in the event store.
+fn discarded(outcome: Outcome) -> (Outcome, bool) {
+    (outcome, false)
+}
+
+/// One part's verdict and its effect, and whether the part is now in the event store.
 fn apply_part(
     conn: &Conn,
     entry: Entry,
     index: usize,
     part: Part<'_>,
-) -> Result<Outcome, LimboError> {
+) -> Result<(Outcome, bool), LimboError> {
     // Present and non-empty: `structural_checks` already required it.
     let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
 
     // A chain purge request is stored like any event, and records its ongoing purge in the same
     // `apply()` (Atomic tier). A chunk is applied and discarded like a TTL chunk.
     if kind == evict::EVENTS_EVICT_IMMEDIATELY {
-        return apply_evict_request(conn, entry, index, part);
+        return apply_evict_request(conn, entry, index, part).map(kept);
     }
     if kind == evict::EVENTS_EVICT_CHUNK {
-        return run_evict_chunk(conn, entry, index, &part);
+        return run_evict_chunk(conn, entry, index, &part).map(discarded);
     }
     if kind == group_config::GROUP_CONFIGURED {
-        return apply_group_configured(conn, entry, index, part);
+        return apply_group_configured(conn, entry, index, part).map(kept);
     }
 
     // A TTL chunk is an ordinary event whose handler fires a local action rather
@@ -169,24 +197,25 @@ fn apply_part(
             &part,
             event_store::EVENTS_TABLE.to_string(),
             entry.ingested_at,
-        );
+        )
+        .map(discarded);
     }
     if kind == ttl::PROJECTION_ENTRY_TTL_CHUNK {
         let body = match ttl::TtlChunkBody::decode(&part.body) {
             Ok(body) => body,
-            Err(e) => return Ok(Outcome::Rejected(e)),
+            Err(e) => return Ok(discarded(Outcome::Rejected(e))),
         };
         let Some(projection_type) = body.projection_type.as_deref() else {
-            return Ok(Outcome::Rejected(format!(
+            return Ok(discarded(Outcome::Rejected(format!(
                 "{} needs a projection_type",
                 ttl::PROJECTION_ENTRY_TTL_CHUNK
-            )));
+            ))));
         };
         let table = ttl::projection_table(projection_type);
-        return run_chunk(conn, &part, table, entry.ingested_at);
+        return run_chunk(conn, &part, table, entry.ingested_at).map(discarded);
     }
 
-    store_event(conn, entry, index, part)
+    store_event(conn, entry, index, part).map(kept)
 }
 
 /// Land one part in the event store.
@@ -584,6 +613,7 @@ fn reject_all(parts: usize, reason: impl Into<String>) -> Vec<PartOutcome> {
         .map(|part| PartOutcome {
             part: part as u32,
             outcome: Outcome::Rejected(reason.clone()),
+            stored: false,
         })
         .collect()
 }
@@ -605,6 +635,7 @@ fn rolled_back(outcomes: Vec<PartOutcome>, index: usize, reason: &str) -> Vec<Pa
                     outcome: Outcome::Rejected(format!(
                         "bundle rolled back: part {index} was rejected ({reason})"
                     )),
+                    stored: false,
                 }
             }
         })
@@ -688,7 +719,9 @@ mod tests {
     /// Apply one entry inside its own batch transaction, as `apply()` does.
     fn apply(db: &Handle, log_index: u64, message: &[u8]) -> Vec<PartOutcome> {
         let mut tx = db.blocking_begin().expect("begin");
-        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message).expect("demux");
+        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message)
+            .expect("demux")
+            .parts;
         tx.commit().expect("commit");
         outcomes
     }
@@ -736,6 +769,7 @@ mod tests {
         let result = apply(&db, 7, &message);
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied, Outcome::Applied]);
+        assert!(result.iter().all(|o| o.stored));
         let rows = stored(&db);
         assert_eq!(rows.len(), 2);
         // The address is `(index, part)`: both parts share the entry's index, and `part` is what
@@ -1059,11 +1093,13 @@ mod tests {
             &crate::ttl::TtlChunkBody::events(10),
         );
 
-        apply(&db, 1, &stamped(chunk, None));
+        let result = apply(&db, 1, &stamped(chunk, None));
 
         // Storing the evictor would subject it to its own eviction, and nothing needs to replay
         // it: a chunk is convergent, not idempotent.
         assert!(stored(&db).is_empty());
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert!(!result[0].stored, "an applied chunk is not stored");
     }
 
     #[test]
@@ -1133,6 +1169,10 @@ mod tests {
         let result = apply(&db, 1, &bundle::encode(&chunk));
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert!(
+            !result[0].stored,
+            "an applied projection chunk is not stored"
+        );
         // Projection TTL is a second, independent TTL over a second table — which is why there
         // are two chunk kinds rather than one. The row at 900 outlives this cutoff.
         assert_eq!(
@@ -1301,6 +1341,26 @@ mod tests {
         };
         assert!(reason.contains(bundle::ES_TTL), "{reason}");
         assert!(stored(&db).is_empty());
+    }
+
+    /// An entry that only the Gate 1-only checks would reject (a malformed `es-positions`
+    /// element, or a misplaced or misspelled `es-get-duplicate-position`) still lands when it is
+    /// replayed, because `apply()` never runs those checks.
+    #[test]
+    fn apply_ignores_the_gate_one_only_checks() {
+        let db = store();
+        let mut part = event(&id(1), "alpha", "x");
+        part.headers.push(bundle::ES_POSITIONS, "[{}]");
+        part.headers
+            .push(bundle::ES_GET_DUPLICATE_POSITION, "sometimes");
+        let mut outer = Headers::new();
+        outer.push(bundle::ES_GET_DUPLICATE_POSITION, "sometimes");
+        let message = stamped(Bundle::new(outer, vec![part]), None);
+
+        let result = apply(&db, 1, &message);
+
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert_eq!(stored(&db).len(), 1);
     }
 
     /// Two parts of one bundle sharing an `es-id`.
@@ -2094,13 +2154,27 @@ mod tests {
     fn a_chunk_is_not_stored() {
         let db = store();
         let request = id(50);
-        apply(&db, 1, &evict_request(&request, &id(9), "physical"));
+        let evicted = apply(&db, 1, &evict_request(&request, &id(9), "physical"));
+        assert_eq!(verdicts(&evicted), vec![Outcome::Applied]);
+        assert!(evicted[0].stored, "{evicted:?}");
 
-        evict_chunk(&db, 2, &request, &id(9), "physical", 10);
+        let body = evict::EvictChunkBody {
+            request: request.to_string(),
+            start_of_chain: id(9),
+            events_caused_via_link: "physical".to_string(),
+            max_events: 10,
+        };
+        let result = apply(&db, 2, &stamped(evict::chunk_bundle(&body), None));
 
         assert!(stored(&db)
             .iter()
             .all(|e| e.event_kind != evict::EVENTS_EVICT_CHUNK));
+        assert!(
+            result
+                .iter()
+                .all(|o| o.outcome == Outcome::Applied && !o.stored),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -2200,6 +2274,7 @@ mod tests {
         );
 
         assert_eq!(verdicts(&first), vec![Outcome::Applied]);
+        assert!(first[0].stored, "{first:?}");
         assert_eq!(config(&db), vec![("name".into(), "billing".into())]);
         assert_eq!(
             stored(&db)

@@ -1,6 +1,7 @@
 mod admin;
 mod client;
 mod event_kinds;
+mod events;
 mod topics;
 
 pub use event_kinds::EventKindAllowList;
@@ -11,23 +12,29 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use axum::async_trait;
+use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::FromRequestParts;
 use axum::extract::RawPathParams;
 use axum::extract::Request;
+use axum::http::header::InvalidHeaderValue;
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
+use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::Json;
 use axum::Router;
+use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::EventSorcererNode;
 use serde::Serialize;
 
-pub(crate) use client::message_from_request;
 pub use client::WriteResponseBody;
+pub(crate) use events::message_from_request;
 
 /// Where this instance mounts `event_sorcerer_sdk::raft_router`'s peer-RPC routes by default. Purely
 /// `api`'s own choice — the SDK has no opinion on it (see the issue's Grill Log) — and every
@@ -142,18 +149,18 @@ impl FromRequestParts<Groups> for GroupNode {
     }
 }
 
-/// One HTTP surface for every group's RAFT peer traffic, admin operations, event reads and the
-/// client harness — not one server or port per group. Each route names its group, and each
-/// group's peer-RPC routes are nested at [`raft_mount`]`(raft_prefix, group)`. `raft_prefix` is
-/// `api`'s own choice; the SDK itself is agnostic to it. `max_bundle_bytes` bounds the publish
-/// route, and only the publish route, identically for every group.
+/// One HTTP surface for every group's RAFT peer traffic, admin operations, publishing, event
+/// reads and the client harness — not one server or port per group. Each route names its group,
+/// and each group's peer-RPC routes are nested at [`raft_mount`]`(raft_prefix, group)`.
+/// `raft_prefix` is `api`'s own choice; the SDK itself is agnostic to it. `max_bundle_bytes`
+/// bounds the publish routes, and only the publish routes, identically for every group.
 ///
 /// Three route groups with genuinely different needs, which is why this is not one router-wide
 /// layer:
 ///
-/// - **`/client/{group}/write`** takes `max_bundle_bytes`, or no limit when it is `None`. The
-///   `api` binary always passes a value, because `--max-bundle-bytes` has a default. This is the
-///   ingress the limit is *about*.
+/// - **The publish routes, `/events/v1/{group}` and `/client/{group}/write`,** take
+///   `max_bundle_bytes`, or no limit when it is `None`. The `api` binary always passes a value,
+///   because `--max-bundle-bytes` has a default. This is the ingress the limit is *about*.
 /// - **Admin routes** keep axum's 2 MB default, which also bounds a bootstrap bundle sent to
 ///   `/cluster/{group}/init`. They have nothing to do with ordinary publishing, so a router-wide
 ///   `disable()` would strip their only guard and let one unauthenticated request buffer
@@ -173,7 +180,7 @@ impl FromRequestParts<Groups> for GroupNode {
 /// Only groups in `groups` when this is called get RAFT routes. A refused group keeps its mount,
 /// and its RAFT routes answer 503 with the reason.
 ///
-/// `event_kinds`, when present, refuses a `/client/{group}/write` bundle with a 400 if any part's
+/// `event_kinds`, when present, refuses a bundle on either publish route with a 400 if any part's
 /// `es-event-kind` matches none of its patterns. `None` leaves the check out entirely, for a
 /// deployment where nothing untrusted reaches the write path
 /// (`docs/adr/0009-publish-checks-are-optional-middleware.md`). The `api` binary passes `None`
@@ -184,9 +191,11 @@ pub fn router(
     max_bundle_bytes: Option<usize>,
     event_kinds: Option<EventKindAllowList>,
 ) -> Router {
+    let event_kinds = event_kinds.map(Arc::new);
     let mut app = Router::new()
         .merge(admin::router())
-        .merge(client::router(max_bundle_bytes, event_kinds))
+        .merge(client::router(max_bundle_bytes, event_kinds.clone()))
+        .merge(events::router(max_bundle_bytes, event_kinds))
         .merge(topics::router())
         .with_state(groups.clone());
     for node in groups.nodes() {
@@ -210,6 +219,17 @@ pub fn router(
         );
     }
     app
+}
+
+/// Several parts as one `multipart/mixed` response. The publish response and the topic reads
+/// share it.
+pub(crate) fn mixed_response(parts: &[Part]) -> Result<Response, InvalidHeaderValue> {
+    let (content_type, body) = bundle::encode_mixed(parts);
+    let mut response = Response::new(Body::from(body));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_str(&content_type)?);
+    Ok(response)
 }
 
 /// Shared admin/client-route response mapping: unlike `Json<Result<T, String>>` (which axum

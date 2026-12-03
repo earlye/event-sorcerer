@@ -320,7 +320,8 @@ observed-at, group-observed-at}`. Each entry pairs an **Event
 position** with two timestamps, both required: `observed-at`, the observing
 group's own receipt reading, and `group-observed-at`, the owning
 group's own reading for that position, set once and forwarded
-immutably. An entry travels complete or does not travel. Their
+immutably. Both are integer milliseconds since the Unix epoch, like
+`es-ingested-at`. An entry travels complete or does not travel. Their
 difference is a lag measurement only — never an ordering key, since
 the two clocks are unsynchronized.
 _Avoid_: `replica-origin` (retired — it framed this as replica-only

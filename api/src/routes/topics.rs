@@ -1,14 +1,23 @@
-//! Plain-HTTP topic reads: one event by id, or a bounded page of one topic.
+//! Plain-HTTP topic reads: one event by id, the events that link to it, or a bounded page of one
+//! topic.
 //!
-//! Reads live under `/topics/v1`, while writes stay group-scoped (`POST /events/v1/{group}`;
-//! until that route exists, `/client/{group}/write` serves writes), because one bundle can span
-//! topics. See `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
+//! Reads live under `/topics/v1`, while writes stay group-scoped (`POST /events/v1/{group}`),
+//! because one bundle can span topics. See
+//! `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 //!
-//! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the stored
-//!   part's `es-*` headers (and its own `Content-Type`, if it had one) as response headers, and
-//!   its raw payload as the body. 404 when the topic does not hold that id, whether it was never
-//!   published or has been evicted. An event past its `delete_after` is still returned until a
-//!   TTL chunk removes it.
+//! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the
+//!   stored part's `es-*` headers (and its own `Content-Type`, if it had one) as response
+//!   headers, and its raw payload as the body. 404 when the topic does not hold that id, whether
+//!   it was never published or has been evicted. An event past its `delete_after` is still
+//!   returned until a TTL chunk removes it.
+//! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}/links` returns the events that link to
+//!   that event, under any link key, as a `multipart/mixed` bundle in position order. It returns
+//!   one part per link to that event: a source that links under two keys appears twice, once with
+//!   each `es-link-key`. That header carries the key the part matched under, percent-encoded
+//!   since a link key is free text. `.../links/{key}` returns only those that link under
+//!   `{key}`. Both answer 404 as the point lookup does when the topic does not hold `{id}`, and
+//!   an empty bundle when it does but nothing links to it. The linking events may be in any
+//!   topic.
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}` returns the events in a range as a `multipart/mixed`
 //!   bundle, one part per event, bounded by the `?since=`, `?until=` and `?length=` query
 //!   parameters. Any other query parameter is a 400, so that a misspelled bound is not read as
@@ -29,19 +38,18 @@
 //! parts, but an HTTP `HEAD` response carries no body, so this route returns only the `GET`
 //! response's own headers. A caller that wants each part's headers uses `GET`.
 //!
-//! Both read this member's own store. A follower that is behind its leader can answer 404 for an
-//! event the leader already has.
+//! All of them read this member's own store. A follower that is behind its leader can answer 404
+//! for an event the leader already has.
 //!
 //! `{group}` picks the group's own node, and an id this instance does not run is a 404.
 //!
-//! A topic's sub-resources (`entry/{id}`, `subscribe`) have fixed names that come after the topic
-//! segment, so no topic name or event id can take their address: a topic named `subscribe` or
-//! `entry` is read like any other.
+//! A topic's sub-resources (`entry/{id}`, `entry/{id}/links`, `subscribe`) have fixed names that
+//! come after the topic segment, so no topic name or event id can take their address: a topic
+//! named `subscribe` or `entry` is read like any other.
 
 use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::Query;
-use axum::http::header::CONTENT_TYPE;
 use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
@@ -54,8 +62,10 @@ use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::EventRange;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::StoredEvent;
+use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
 
+use super::mixed_response;
 use super::GroupNode;
 use super::Groups;
 
@@ -65,6 +75,11 @@ pub fn router() -> Router<Groups> {
     Router::new()
         .route("/topics/v1/:group/:topic", get(read_range))
         .route("/topics/v1/:group/:topic/entry/:id", get(read_one))
+        .route("/topics/v1/:group/:topic/entry/:id/links", get(read_links))
+        .route(
+            "/topics/v1/:group/:topic/entry/:id/links/:key",
+            get(read_links_under_key),
+        )
 }
 
 async fn read_one(
@@ -75,13 +90,54 @@ async fn read_one(
         .read_event(&topic, &id)
         .await
         .map_err(|e| internal("topics/read_one", &topic, e))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("no event {id:?} in topic {topic:?}"),
-            )
-        })?;
+        .ok_or_else(|| not_found(&topic, &id))?;
     envelope_response(event).map_err(|e| internal("topics/read_one", &topic, e))
+}
+
+async fn read_links(
+    GroupNode(node): GroupNode,
+    Path((_group, topic, id)): Path<(String, String, String)>,
+) -> Result<Response, Rejection> {
+    links_response(&node, &topic, &id, None).await
+}
+
+async fn read_links_under_key(
+    GroupNode(node): GroupNode,
+    Path((_group, topic, id, key)): Path<(String, String, String, String)>,
+) -> Result<Response, Rejection> {
+    links_response(&node, &topic, &id, Some(&key)).await
+}
+
+/// The events that link to `id`, each part carrying the key it matched under.
+async fn links_response(
+    node: &EventSorcererNode,
+    topic: &str,
+    id: &str,
+    link_key: Option<&str>,
+) -> Result<Response, Rejection> {
+    let links = node
+        .links_to(topic, id, link_key)
+        .await
+        .map_err(|e| internal("topics/read_links", topic, e))?
+        .ok_or_else(|| not_found(topic, id))?;
+    let parts = links
+        .iter()
+        .map(|link| {
+            let mut part = event_part(&link.source)?;
+            part.headers
+                .set(bundle::ES_LINK_KEY, bundle::percent_encode(&link.key));
+            Ok(part)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(|e| internal("topics/read_links", topic, e))?;
+    mixed_response(&parts).map_err(|e| internal("topics/read_links", topic, e))
+}
+
+fn not_found(topic: &str, id: &str) -> Rejection {
+    (
+        StatusCode::NOT_FOUND,
+        format!("no event {id:?} in topic {topic:?}"),
+    )
 }
 
 /// One event as an HTTP response: its envelope headers as response headers, its payload as the
@@ -133,21 +189,17 @@ async fn read_range(
         .read_range(&topic, &range)
         .await
         .map_err(|e| internal("topics/read_range", &topic, e))?;
-    mixed_response(&events).map_err(|e| internal("topics/read_range", &topic, e))
+    let parts = events
+        .iter()
+        .map(event_part)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(|e| internal("topics/read_range", &topic, e))?;
+    mixed_response(&parts).map_err(|e| internal("topics/read_range", &topic, e))
 }
 
-/// Several events as one `multipart/mixed` response, one part per event.
-fn mixed_response(events: &[StoredEvent]) -> anyhow::Result<Response> {
-    let mut parts = Vec::with_capacity(events.len());
-    for event in events {
-        parts.push(Part::new(envelope_headers(event)?, event.body.as_slice()));
-    }
-    let (content_type, body) = bundle::encode_mixed(&parts);
-    let mut response = Response::new(Body::from(body));
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_str(&content_type)?);
-    Ok(response)
+/// One event as a part of a `multipart/mixed` response: its envelope headers and its payload.
+fn event_part(event: &StoredEvent) -> anyhow::Result<Part<'_>> {
+    Ok(Part::new(envelope_headers(event)?, event.body.as_slice()))
 }
 
 /// The range parameters: `since` and `length` are non-negative integers, and `until` is either a
