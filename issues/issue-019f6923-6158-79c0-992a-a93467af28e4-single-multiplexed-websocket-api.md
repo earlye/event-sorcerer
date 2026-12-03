@@ -45,3 +45,8 @@ group) a single browser client could hold open.
   browser cap still counts as a supporting reason, because users keep dozens of tabs open, and
   leaving the most room before the cap is a goal. Recorded in
   `docs/adr/0012-one-multiplexed-websocket-per-client.md`.
+- Q: Does one connection cover one group, or every group on the instance? — A: Every group
+  the instance holds (`rafts=`). Route `GET /ws/v1`, no group in the path; each frame names its
+  group (and subscribes name a topic). Ordering and cursors stay per group; nothing promises order
+  between groups. A frame naming a group the instance doesn't hold gets that request rejected and
+  the connection stays open. Forwarding to another instance is out of scope.
