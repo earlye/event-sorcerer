@@ -3,7 +3,7 @@
 ## Context
 
 Split out of the grill of
-`issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md` (2026-12-03).
+`issues/resolved/resolved-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md` (2026-12-03).
 That issue builds `GET /ws/v1` with an internal per-subscription delivery-stage trait. A stage
 sees committed events in log order, with the clock, and may pass, drop or hold events. The
 cursor moves past every event that the stage is offered, so an event that it holds or drops is
@@ -37,5 +37,5 @@ Delivery-time compaction is chosen per subscription, writes nothing, and leaves 
 ## Relevant files
 
 - `docs/adr/0012-one-multiplexed-websocket-per-client.md`
-- `issues/issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md` —
+- `issues/resolved/resolved-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md` —
   Grill Log, 2026-12-03.

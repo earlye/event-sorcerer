@@ -3,7 +3,7 @@
 A client holds one WebSocket that carries all of its subscriptions and its publishes. Each
 subscription is tagged within that connection. It does not open a socket per topic. This
 replaces `vision.md`'s earlier rule that "one subscribe connection is scoped to one topic" (grill
-of `issue-019f6923-...-single-multiplexed-websocket-api.md`, 2026-12-03).
+of `resolved-019f6923-...-single-multiplexed-websocket-api.md`, 2026-12-03).
 
 The connection is scoped to the instance, not to a group: `GET /ws/v1` carries traffic for every
 group that the instance holds (`rafts=`), and each message names its group. Cursors and ordering
