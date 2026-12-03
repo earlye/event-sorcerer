@@ -66,3 +66,9 @@ Open question:
   started, not that the learner has caught up. In a group whose leader
   has purged early entries, `Some` arrives only after a checkpoint
   transfer, so "started" can include one.
+- Q: What status does each refusal get? — A: Preflight gets no usable
+  answer (connect error, timeout, non-2xx, unparseable body) → 502.
+  Preflight answers with a different `id` → 409. Learner committed but
+  `replication[learner]` still `None` at the deadline → 504. Each body
+  says what happened (e.g. "base_url answered as node X, not Y"). 421
+  stays reserved for the RAFT router.
