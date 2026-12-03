@@ -202,6 +202,9 @@ pub const DEFAULT_MAX_CHUNKS_PER_PASS: usize = 16;
 /// proposals fail with `ForwardToLeader`. It holds no state of its own. Each pass reads the oldest
 /// row of `es_evict_purges` and proposes a chunk for it, so after a leader change the new leader
 /// resumes from the replicated table. One purge at a time, in request order.
+///
+/// Each tick of [`Self::run`] also takes a cleanup step on this member, leader or not, which
+/// removes the log and staging copies of evicted events ([`Self::clean_up_once`]).
 pub struct PurgeManager {
     node: Arc<EventSorcererNode>,
     max_events: u64,
@@ -262,15 +265,30 @@ impl PurgeManager {
         Ok(proposed)
     }
 
-    /// Run passes forever, one every `interval`.
+    /// One step of removing this member's copies of evicted events, which runs on every member,
+    /// not only the leader. See [`EventSorcererNode::clean_up_evicted_copies`].
+    pub async fn clean_up_once(&self) -> anyhow::Result<()> {
+        self.node.clean_up_evicted_copies().await
+    }
+
+    /// Run passes forever, one every `interval`, each with a cleanup step
+    /// ([`Self::clean_up_once`]).
     ///
     /// Polls rather than being woken: `TtlManager` has no wake mechanism either, and a pass that
     /// finds no ongoing purge is one indexed read. A follower's pass fails with
-    /// `ForwardToLeader` whenever a purge is ongoing; that is routine and logged at debug.
+    /// `ForwardToLeader` whenever a purge is ongoing; that is routine and logged at debug. The
+    /// cleanup step runs whatever the pass did.
     pub async fn run(self, interval: Duration) {
         let mut consecutive_failures = 0u32;
         loop {
             tokio::time::sleep(interval).await;
+            if let Err(e) = self.clean_up_once().await {
+                tracing::warn!(
+                    error = %e,
+                    "evicted-copies cleanup failed; copies of evicted events may remain on this \
+                     member"
+                );
+            }
             match self.run_once().await {
                 Ok(_) => consecutive_failures = 0,
                 Err(e) if is_not_leader(&e) => {

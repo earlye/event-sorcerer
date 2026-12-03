@@ -1988,6 +1988,118 @@ async fn purges_run_in_request_order_and_a_pass_is_bounded() {
     );
 }
 
+/// What `addr` reports through `/cluster/{group}/eviction-cleanup`.
+async fn eviction_cleanup_over_http(addr: &str) -> serde_json::Value {
+    reqwest::get(format!("http://{addr}/cluster/{GROUP}/eviction-cleanup"))
+        .await
+        .expect("http eviction-cleanup")
+        .json()
+        .await
+        .expect("decode eviction-cleanup")
+}
+
+/// After a chain purge completes, every member, the followers included, compacts its log through
+/// the entry that completed it, so no member's log still holds a bundle that carried an evicted
+/// event, and each member's eviction-cleanup route reports `done: true`.
+#[tokio::test]
+async fn every_member_compacts_its_log_past_a_completed_purge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let roots = ["a", "b", "c"].map(|name| dir.path().join(name));
+    let mut nodes = Vec::new();
+    for (port, root) in [19831, 19832, 19833].iter().zip(&roots) {
+        nodes.push(spawn_node(*port, root, "/raft").await);
+    }
+    let leader = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await;
+
+    let (r, a) = (Uuid::now_v7(), Uuid::now_v7());
+    leader
+        .node
+        .submit_bundle(Bundle::single(linked_event(r, b"R", "unrelated", r)))
+        .await
+        .expect("submit root");
+    leader
+        .node
+        .submit_bundle(Bundle::single(linked_event(a, b"A", "physical", r)))
+        .await
+        .expect("submit A");
+    leader
+        .node
+        .submit_bundle(evict::request_bundle(
+            Uuid::now_v7().to_string(),
+            &evict::EvictRequestBody::new(r.to_string(), "physical"),
+        ))
+        .await
+        .expect("submit the request");
+    let proposed = PurgeManager::new(leader.node.clone())
+        .run_once()
+        .await
+        .expect("purge pass");
+    assert_eq!(proposed, 1, "one chunk empties the chain");
+
+    let completed_at = leader
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .find(|e| e.event_kind == evict::EVENTS_EVICT_COMPLETED)
+        .expect("a completion")
+        .log_index;
+    for n in &nodes {
+        assert!(
+            n.node.metrics().purged.map(|id| id.index) < Some(completed_at),
+            "nothing has compacted the log yet"
+        );
+    }
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mut done = true;
+            for n in &nodes {
+                PurgeManager::new(n.node.clone())
+                    .clean_up_once()
+                    .await
+                    .expect("cleanup step");
+                let report = eviction_cleanup_over_http(&n.addr).await;
+                done &= report["done"] == true && report["compact_through"] == completed_at;
+            }
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("not every member compacted its log through the completed purge");
+
+    for n in &nodes {
+        let report = eviction_cleanup_over_http(&n.addr).await;
+        assert!(report["purged"].as_u64() >= Some(completed_at), "{report}");
+        assert_eq!(report["staged_checkpoint"], serde_json::Value::Null);
+    }
+
+    // The log itself, read back from each member's storage once it has stopped.
+    let ids = nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+    for n in nodes {
+        n.kill().await;
+        let _ = n.server.await;
+    }
+    for (id, root) in ids.into_iter().zip(&roots) {
+        let (mut log, _, _) =
+            event_sorcerer_sdk::storage::open(&storage(root), GROUP, id).expect("reopen");
+        let left = openraft::RaftLogReader::try_get_log_entries(&mut log, ..=completed_at)
+            .await
+            .expect("read the log");
+        assert_eq!(
+            left.iter()
+                .map(|entry| entry.log_id.index)
+                .collect::<Vec<_>>(),
+            Vec::<u64>::new(),
+            "member {id} still logs entries up to the completion"
+        );
+    }
+}
+
 /// Bootstraps `nodes` as one group and returns its leader once every node names the same one.
 async fn bootstrap_group<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
     nodes[0]

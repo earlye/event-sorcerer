@@ -21,11 +21,14 @@ use openraft::error::RaftError;
 use openraft::raft::SnapshotResponse;
 use openraft::ChangeMembers;
 use openraft::Config;
+use openraft::LogId;
+use openraft::LogIdOptionExt;
 use openraft::Raft;
 use openraft::RaftMetrics;
 use openraft::Snapshot;
 use openraft::SnapshotPolicy;
 use openraft::Vote;
+use serde::Serialize;
 
 use crate::bundle;
 use crate::bundle::validate::check_encoded_size;
@@ -152,6 +155,30 @@ pub struct EventSorcererNode {
     /// Speculative pre-checks run on the leader before anything is proposed. Never
     /// authoritative; Gate 2 re-decides inside `apply()`.
     validators: Vec<Arc<dyn BundleValidator>>,
+    /// Set when [`Self::clean_up_evicted_copies`] asks openraft for a checkpoint: the checkpoint
+    /// openraft held then. While openraft still holds that one, the build may still be running.
+    snapshot_requested_at: std::sync::Mutex<Option<Option<LogId<NodeId>>>>,
+}
+
+/// One member's progress removing the copies of evicted events that survive the `DELETE`
+/// (`docs/adr/0008-chain-purge.md`, Residual copies). Every member reports its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EvictionCleanup {
+    /// The log index of the latest entry that completed a chain purge, or `None` if none has
+    /// on this member.
+    pub compact_through: Option<u64>,
+    /// The last log index this member has purged.
+    pub purged: Option<u64>,
+    /// The checkpoint this member has staged, if any.
+    pub staged_checkpoint: Option<StagedCheckpoint>,
+    /// The log is purged through `compact_through`, and no stale checkpoint is staged.
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StagedCheckpoint {
+    pub id: uuid::Uuid,
+    pub last_log_id: Option<LogId<NodeId>>,
 }
 
 /// What [`EventSorcererNode::bootstrap`] did.
@@ -215,6 +242,7 @@ impl EventSorcererNode {
             state_machine,
             limits: SubmissionLimits::default(),
             validators: Vec::new(),
+            snapshot_requested_at: std::sync::Mutex::new(None),
         })
     }
 
@@ -524,6 +552,98 @@ impl EventSorcererNode {
 
     pub fn metrics(&self) -> RaftMetrics<NodeId, Node> {
         self.raft.metrics().borrow().clone()
+    }
+
+    /// This member's progress removing the copies of evicted events that survive the `DELETE`:
+    /// what `GET /cluster/{group}/eviction-cleanup` reports.
+    pub async fn eviction_cleanup(&self) -> anyhow::Result<EvictionCleanup> {
+        let residue = self.state_machine.residue().await?;
+        let purged = self.metrics().purged.map(|id| id.index);
+        Ok(EvictionCleanup {
+            compact_through: residue.compact_through,
+            purged,
+            staged_checkpoint: residue.staged.map(|staged| StagedCheckpoint {
+                id: staged.id,
+                last_log_id: staged.last_log_id,
+            }),
+            done: purged >= residue.compact_through && !residue.staging_is_stale(),
+        })
+    }
+
+    /// One step toward removing this member's copies of evicted events: discard stale checkpoint
+    /// staging, then compact the log through the entry that completed the latest chain purge.
+    /// The purge loop calls this on every member, the followers included, on every tick
+    /// (`docs/adr/0008-chain-purge.md`, Residual copies).
+    ///
+    /// Each call asks openraft for at most one thing, and repeating it is harmless:
+    ///
+    /// - while no checkpoint covers the target, a checkpoint. openraft drops the request while a
+    ///   build is running, so a later call asks again;
+    /// - once one does, a purge through the target. openraft drops the part of a purge past its
+    ///   checkpoint without remembering it, so a later call asks again.
+    ///
+    /// It never asks for the purge while a checkpoint build may be running. On a leader, a build
+    /// that finishes while a manual purge waits for replication can lower the purge's target,
+    /// which fails a `debug_assert` in openraft 0.9.24 (`engine/handler/log_handler/mod.rs:66`).
+    /// openraft does not report whether a build is running, so this infers it:
+    ///
+    /// - a build that this method asked for may be running until openraft's checkpoint changes
+    ///   from the one it held when asked;
+    /// - a build that the checkpoint policy started may be running while the policy's own
+    ///   condition holds, read from openraft's state: `committed` at least `every_entries` past
+    ///   the checkpoint. On a leader that condition stays true for as long as such a build runs.
+    ///   When it holds, this asks for a checkpoint too, which ends it even on an idle group.
+    ///
+    /// A policy build can still start between that read and the purge, if enough entries commit
+    /// in between. Its checkpoint is then at least `every_entries` past the purge target, so the
+    /// policy's own purge lands at or past the target unless `keep_entries` is larger than
+    /// `every_entries`.
+    pub async fn clean_up_evicted_copies(&self) -> anyhow::Result<()> {
+        if let Some(staged) = self.state_machine.discard_stale_checkpoint().await? {
+            tracing::info!(
+                checkpoint = %staged.id,
+                last_log_id = ?staged.last_log_id,
+                "discarded a stale staged checkpoint"
+            );
+        }
+        let Some(target) = self.state_machine.residue().await?.compact_through else {
+            return Ok(());
+        };
+        if self.metrics().purged.map(|id| id.index) >= Some(target) {
+            return Ok(());
+        }
+
+        let (committed, snapshot) = self
+            .raft
+            .with_raft_state(|state| (state.committed, state.snapshot_meta.last_log_id))
+            .await?;
+        {
+            let mut requested = self
+                .snapshot_requested_at
+                .lock()
+                .expect("a cleanup step panicked");
+            if *requested == Some(snapshot) {
+                return Ok(());
+            }
+            *requested = None;
+        }
+        let policy_build = match self.raft.config().snapshot_policy {
+            SnapshotPolicy::LogsSinceLast(every) => {
+                committed > snapshot
+                    && committed.next_index() >= snapshot.next_index().saturating_add(every)
+            }
+            SnapshotPolicy::Never => false,
+        };
+        if policy_build || snapshot.map(|id| id.index) < Some(target) {
+            *self
+                .snapshot_requested_at
+                .lock()
+                .expect("a cleanup step panicked") = Some(snapshot);
+            self.raft.trigger().snapshot().await?;
+        } else {
+            self.raft.trigger().purge_log(target).await?;
+        }
+        Ok(())
     }
 
     pub async fn shutdown(&self) -> anyhow::Result<()> {

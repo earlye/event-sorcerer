@@ -75,7 +75,8 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(
                 group = %group.id,
                 "chain purges disabled; events.evict_immediately requests will be accepted and \
-                 recorded, but no chunks will be proposed while this member leads"
+                 recorded, but no chunks will be proposed while this member leads, and this \
+                 member will not compact its log past completed purges"
             );
         }
         nodes.push((node, group.peers.clone()));
