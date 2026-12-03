@@ -5,9 +5,10 @@
 Split out of the grill of
 `issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md` (2026-12-03).
 That issue builds `GET /ws/v1` with an internal per-subscription delivery-stage trait. A stage
-sees committed events in log order, with the clock, and may pass, drop or hold events (advancing
-the cursor past dropped ones). It may never reorder or invent events, because inventing events is
-a projector's job. That issue builds only the topic and whole-group stages. This issue adds
+sees committed events in log order, with the clock, and may pass, drop or hold events. The
+cursor moves past every event that the stage is offered, so an event that it holds or drops is
+not read again. A stage may never reorder or invent events, because inventing events is a
+projector's job. That issue builds only the topic and whole-group stages. This issue adds
 compaction stages that a subscriber requests for itself.
 
 Motivating case: a fleet dashboard follows `vehicle.position` for 5,000 trucks, each reporting

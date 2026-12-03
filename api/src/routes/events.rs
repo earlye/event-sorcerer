@@ -116,9 +116,9 @@ pub(super) async fn publish_request(
     publish(node, event_kinds, &message, op).await
 }
 
-/// Decodes the bundle in `message`, a complete MIME message, once, checks it against
-/// `event_kinds` when there is one, and hands the decoded bundle to `submit_bundle`, so the
-/// check costs no second decode. `op` names the route in log lines.
+/// Decodes `message`, a complete MIME message, checks it against `event_kinds` when there is one,
+/// and hands the decoded bundle to `submit_bundle`. The check reuses that one decode. `op` names
+/// the route in log lines.
 pub(super) async fn publish(
     node: &EventSorcererNode,
     event_kinds: Option<&EventKindAllowList>,
@@ -288,7 +288,7 @@ pub(crate) fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<
     let mut collected = Headers::new();
     for (name, value) in headers {
         let name = name.as_str();
-        if !name.starts_with("es-") && name != "content-type" {
+        if !kept_in_message(name) {
             continue;
         }
         let value = value
@@ -297,6 +297,12 @@ pub(crate) fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<
         collected.push(name, value);
     }
     Ok(bundle::compose_message(&collected, body))
+}
+
+/// Whether a request header belongs to the message that [`message_from_request`] composes: the
+/// `es-*` headers and `Content-Type`. The WebSocket's `publish` keeps the same ones.
+pub(super) fn kept_in_message(name: &str) -> bool {
+    name.starts_with("es-") || name == bundle::CONTENT_TYPE
 }
 
 /// A bundle refused before submission is the caller's bug, not the server's: 400, with the

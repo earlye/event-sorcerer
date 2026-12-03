@@ -16,6 +16,8 @@
 //!   every topic in the group.
 //! - `es-meta-since`, `es-meta-until` and `es-meta-length` bound a subscription, with the values
 //!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
+//! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
+//!   entry `since`, rather than after the whole entry.
 //!
 //! The client sends:
 //!
@@ -43,7 +45,8 @@
 //!   request only; the connection stays open. The codes are listed on [`code`].
 //!
 //! A message larger than `max_bundle_bytes` plus [`document::MAX_HEADER_BYTES`] closes the
-//! connection, because the WebSocket layer refuses it before any document is read.
+//! connection with close code 1009, because the WebSocket layer refuses it before any document is
+//! read.
 //!
 //! # Subscriptions
 //!
@@ -59,7 +62,10 @@
 //! `length` events delivered. A subscription that falls more than `subscription_lag_limit` events
 //! behind after `caught-up` is sent `error` with code `lagged`, carrying the
 //! `es-meta-log-index` and `es-meta-part` of the last event delivered (absent if none was), and is
-//! dropped; the client resubscribes with `es-meta-since`.
+//! dropped. The client resumes by subscribing with those values as `es-meta-since` and
+//! `es-meta-since-part`, because the last event delivered can be partway through an entry. Lag is
+//! measured only when a live read returns a full page of [`PAGE`] events, so a subscription fewer
+//! than [`PAGE`] events behind is never dropped, whatever the limit.
 //!
 //! A `subscribe` that reuses the id of a subscription still open ends both, with one `error` of
 //! code `sub-in-use`, so that an `error` always ends what it names.
@@ -70,6 +76,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use axum::extract::ws::close_code;
+use axum::extract::ws::CloseFrame;
 use axum::extract::ws::Message;
 use axum::extract::ws::WebSocket;
 use axum::extract::ws::WebSocketUpgrade;
@@ -84,6 +92,7 @@ use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::checkpoint;
+use event_sorcerer_sdk::storage::event_store::end_of;
 use event_sorcerer_sdk::storage::event_store::Position;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::StoredEvent;
@@ -111,6 +120,7 @@ const REQ: &str = "es-meta-req";
 const GROUP: &str = "es-meta-group";
 const TOPIC: &str = "es-meta-topic";
 const SINCE: &str = "es-meta-since";
+const SINCE_PART: &str = "es-meta-since-part";
 const UNTIL: &str = "es-meta-until";
 const LENGTH: &str = "es-meta-length";
 const CODE: &str = "es-meta-code";
@@ -131,7 +141,8 @@ mod code {
     pub const MALFORMED: &str = "malformed";
     /// This instance does not hold the group.
     pub const UNKNOWN_GROUP: &str = "unknown-group";
-    /// The group is refused on this instance, or this member is not its leader.
+    /// The group is refused on this instance, this member is not its leader, or the group's raft
+    /// has stopped.
     pub const UNAVAILABLE: &str = "unavailable";
     /// The bundle was refused before it was proposed, as `POST /events/v1/{group}` answers 400.
     pub const REJECTED: &str = "rejected";
@@ -145,6 +156,16 @@ mod code {
     pub const LAGGED: &str = "lagged";
     /// The server failed.
     pub const INTERNAL: &str = "internal";
+}
+
+/// The code for an error status from a route's shared function or from [`Groups::node`].
+fn code_for(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::NOT_FOUND => code::UNKNOWN_GROUP,
+        StatusCode::BAD_REQUEST => code::REJECTED,
+        StatusCode::SERVICE_UNAVAILABLE => code::UNAVAILABLE,
+        _ => code::INTERNAL,
+    }
 }
 
 #[derive(Clone)]
@@ -187,7 +208,8 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
     let (mut sink, mut incoming) = socket.split();
     let (publish_tx, publish_rx) = mpsc::channel(PUBLISH_QUEUE);
     // Unbounded, so that the publish task never waits for the loop while the loop waits to queue a
-    // publish. At most one reply per queued publish can be waiting.
+    // publish. The loop sends every waiting reply before it reads more input, so no more replies
+    // wait here than there are publishes queued or being submitted: `PUBLISH_QUEUE` plus one.
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let mut connection = Connection {
         publisher: tokio::spawn(publish_in_order(
@@ -208,11 +230,22 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
         let applied = connection.applied.clone();
         let out = tokio::select! {
             biased;
+            Some(reply) = replies.recv() => vec![reply],
             message = incoming.next() => match message {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "WebSocket read failed");
+                    if is_too_large(e) {
+                        let close = CloseFrame {
+                            code: close_code::SIZE,
+                            reason: "the message is over the size limit".into(),
+                        };
+                        let _ = sink.send(Message::Close(Some(close))).await;
+                    }
+                    break;
+                }
                 Some(Ok(message)) => connection.receive(message, &publish_tx).await,
             },
-            Some(reply) = replies.recv() => vec![reply],
             () = applied.notified() => Vec::new(),
             () = tokio::time::sleep_until(wake_at.unwrap_or_else(Instant::now)),
                 if wake_at.is_some() => connection.wake(Instant::now()),
@@ -224,6 +257,14 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
             }
         }
     }
+}
+
+/// Whether a read failed because the message was over the size limit.
+fn is_too_large(e: axum::Error) -> bool {
+    matches!(
+        e.into_inner().downcast_ref::<tungstenite::Error>(),
+        Some(tungstenite::Error::Capacity(_))
+    )
 }
 
 /// One connection's subscriptions, and the tasks that serve it.
@@ -322,6 +363,34 @@ impl Connection {
             length: doc.headers.get(LENGTH).map(str::to_string),
         })
         .map_err(|e| error_document(code::MALFORMED, tag, &format!("es-meta-{e}")))?;
+        let since_part = doc
+            .headers
+            .get(SINCE_PART)
+            .map(|raw| {
+                raw.parse::<u32>().map_err(|_| {
+                    error_document(
+                        code::MALFORMED,
+                        tag,
+                        &format!("{SINCE_PART} {raw:?} is not a part number"),
+                    )
+                })
+            })
+            .transpose()?;
+        let cursor = match (range.since, since_part) {
+            (Some(since), Some(part)) => Some((since, part)),
+            (Some(since), None) => Some(end_of(since)),
+            (None, Some(_)) => {
+                return Err(error_document(
+                    code::MALFORMED,
+                    tag,
+                    &format!("{SINCE_PART} needs {SINCE}"),
+                ))
+            }
+            (None, None) => None,
+        };
+        if range.length == Some(0) {
+            return Ok(vec![end_document(id)]);
+        }
         let stage: Box<dyn DeliveryStage> = match doc.headers.get(TOPIC) {
             Some(topic) => Box::new(stage::Topic(topic.to_string())),
             None => Box::new(stage::WholeGroup),
@@ -333,7 +402,7 @@ impl Connection {
             stage,
             until: range.until,
             remaining: range.length,
-            cursor: range.since.map(|since| (since, u32::MAX)),
+            cursor,
             delivered: None,
             caught_up: false,
         });
@@ -377,13 +446,9 @@ impl Connection {
                 ));
             }
         }
-        // What `events::message_from_request` keeps of an HTTP request: its `es-*` headers and
-        // its `Content-Type`, less the socket's own control headers.
         let mut headers = Headers::new();
         for (name, value) in doc.content() {
-            if (name.starts_with("es-") && !name.starts_with(bundle::ES_META_PREFIX))
-                || name == bundle::CONTENT_TYPE
-            {
+            if events::kept_in_message(name) && !name.starts_with(bundle::ES_META_PREFIX) {
                 headers.push(name.to_string(), value.to_string());
             }
         }
@@ -392,8 +457,14 @@ impl Connection {
             node,
             message: bundle::compose_message(&headers, &doc.body),
         };
-        // The publish task ends only when the connection does.
-        let _ = publish_tx.send(publish).await;
+        if publish_tx.send(publish).await.is_err() {
+            tracing::error!(request = req, "the connection's publish task has stopped");
+            return Err(error_document(
+                code::INTERNAL,
+                tag,
+                "the connection's publish task has stopped",
+            ));
+        }
         Ok(Vec::new())
     }
 
@@ -411,30 +482,28 @@ impl Connection {
                 &format!("this instance does not hold group {raw:?}, which is not a uuid"),
             )
         })?;
-        self.groups.node(group).map_err(|(status, message)| {
-            let code = if status == StatusCode::NOT_FOUND {
-                code::UNKNOWN_GROUP
-            } else {
-                code::UNAVAILABLE
-            };
-            error_document(code, tag, &message)
-        })
+        self.groups
+            .node(group)
+            .map_err(|(status, message)| error_document(code_for(status), tag, &message))
     }
 
     /// Starts forwarding `last_applied` changes in `node`'s group, unless that is already done.
+    /// It also notifies when the group's raft stops, and once more when its metrics channel
+    /// closes, so that the group's subscriptions see that it has stopped.
     fn watch(&mut self, node: &EventSorcererNode) {
-        let notify = self.applied.clone();
-        let mut metrics = node.raft.metrics();
         self.watchers.entry(node.group_id).or_insert_with(|| {
+            let notify = self.applied.clone();
+            let mut metrics = node.raft.metrics();
             tokio::spawn(async move {
                 let mut last = metrics.borrow_and_update().last_applied;
                 while metrics.changed().await.is_ok() {
-                    let applied = metrics.borrow_and_update().last_applied;
-                    if applied != last {
-                        last = applied;
+                    let current = metrics.borrow_and_update();
+                    if current.last_applied != last || current.running_state.is_err() {
+                        last = current.last_applied;
                         notify.notify_one();
                     }
                 }
+                notify.notify_one();
             })
         });
     }
@@ -485,7 +554,8 @@ struct Subscription {
     node: Arc<EventSorcererNode>,
     stage: Box<dyn DeliveryStage>,
     until: Option<Until>,
-    /// How many more events `length` allows, if it was given.
+    /// How many more events `length` allows, if it was given. Never zero: a `length` of zero is
+    /// answered with `end` at once, and the subscription ends when the count reaches zero.
     remaining: Option<u64>,
     /// The last position offered to the stage, or the position that a read reached when it found
     /// nothing more.
@@ -505,20 +575,23 @@ impl Subscription {
             .map(|log_id| log_id.index)
     }
 
-    /// Is there an applied log entry past the cursor?
-    fn behind(&self, applied: Option<u64>) -> bool {
-        applied.is_some_and(|applied| self.cursor < Some((applied, u32::MAX)))
+    /// Has the group's raft stopped?
+    fn stopped(&self) -> bool {
+        self.node.raft.metrics().borrow().running_state.is_err()
     }
 
-    /// Has a bound been reached without an event to show it: a `length` of zero, or a cursor
-    /// past an index `until`?
+    /// Is there an applied log entry past the cursor?
+    fn behind(&self, applied: Option<u64>) -> bool {
+        applied.is_some_and(|applied| self.cursor < Some(end_of(applied)))
+    }
+
+    /// Has the cursor passed an index `until` without an event to show it?
     fn bounded(&self) -> bool {
-        self.remaining == Some(0)
-            || matches!(self.until, Some(Until::Index(until)) if self.cursor >= Some((until, u32::MAX)))
+        matches!(self.until, Some(Until::Index(until)) if self.cursor >= Some(end_of(until)))
     }
 
     fn has_work(&self) -> bool {
-        !self.caught_up || self.bounded() || self.behind(self.applied())
+        !self.caught_up || self.bounded() || self.stopped() || self.behind(self.applied())
     }
 
     /// Reads the next page past the cursor and offers it to the stage. Returns the documents to
@@ -528,6 +601,11 @@ impl Subscription {
         if self.bounded() {
             self.finish(&mut out);
             return (out, true);
+        }
+        if self.stopped() {
+            let message = format!("group {} has stopped on this instance", self.node.group_id);
+            let error = error_document(code::UNAVAILABLE, Some((SUB, &self.id)), &message);
+            return (vec![error], true);
         }
         let applied = self.applied();
         if !self.behind(applied) {
@@ -571,7 +649,7 @@ impl Subscription {
             }
         }
         if !full {
-            self.cursor = self.cursor.max(applied.map(|applied| (applied, u32::MAX)));
+            self.cursor = self.cursor.max(applied.map(end_of));
         }
         (out, false)
     }
@@ -618,7 +696,8 @@ impl Subscription {
             meta.push(checkpoint::PART, part.to_string());
         }
         let message = format!(
-            "subscription {:?} fell more than {lag_limit} events behind; resubscribe with {SINCE}",
+            "subscription {:?} fell more than {lag_limit} events behind; resubscribe with {SINCE} \
+             and {SINCE_PART} set to the position of the last event delivered",
             self.id
         );
         text_document(meta, &message)
@@ -638,21 +717,15 @@ async fn publish_in_order(
 ) {
     const OP_NAME: &str = "ws/publish";
     while let Some(Publish { req, node, message }) = requests.recv().await {
-        let parts = match events::publish(&node, event_kinds.as_deref(), &message, OP_NAME).await {
-            Ok(published) => events::published_parts(&node, published, OP_NAME).await,
-            Err(rejection) => Err(rejection),
-        };
+        let parts = async {
+            let published =
+                events::publish(&node, event_kinds.as_deref(), &message, OP_NAME).await?;
+            events::published_parts(&node, published, OP_NAME).await
+        }
+        .await;
         let document = match parts {
             Ok(parts) => published_document(&req, node.group_id, &parts),
-            Err((status, message)) => {
-                let code = match status {
-                    StatusCode::BAD_REQUEST => code::REJECTED,
-                    StatusCode::PAYLOAD_TOO_LARGE => code::TOO_LARGE,
-                    StatusCode::SERVICE_UNAVAILABLE => code::UNAVAILABLE,
-                    _ => code::INTERNAL,
-                };
-                error_document(code, Some((REQ, &req)), &message)
-            }
+            Err((status, message)) => error_document(code_for(status), Some((REQ, &req)), &message),
         };
         if replies.send(document).is_err() {
             return;

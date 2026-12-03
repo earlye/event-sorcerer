@@ -372,14 +372,7 @@ fn storage(e: impl std::fmt::Display) -> ReceiveError {
 }
 
 /// What a checkpoint reads from each document.
-trait Fields: Sized {
-    fn meta(&self, name: &str) -> Result<&str, ReceiveError>;
-    fn parsed<T: std::str::FromStr>(&self, name: &str) -> Result<T, ReceiveError>;
-    fn json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T, ReceiveError>;
-    fn event(self) -> Result<StoredEvent, ReceiveError>;
-}
-
-impl Fields for Document {
+impl Document {
     fn meta(&self, name: &str) -> Result<&str, ReceiveError> {
         self.headers
             .get(name)

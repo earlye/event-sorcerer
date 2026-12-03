@@ -194,7 +194,10 @@ pub struct Cli {
     pub max_bundle_parts: Option<usize>,
 
     /// How many events a live WebSocket subscription may fall behind before it is dropped with a
-    /// `lagged` error. The client then subscribes again from the last position it received.
+    /// `lagged` error. The client then subscribes again with `es-meta-since` and
+    /// `es-meta-since-part` set to the `es-meta-log-index` and `es-meta-part` that the error
+    /// carries. Lag is measured only when a read returns a full page of 64 events, so a
+    /// subscription fewer than 64 events behind is never dropped, whatever this limit is.
     #[arg(
         long,
         env = "EVENT_SORCERER_SUBSCRIPTION_LAG_LIMIT",

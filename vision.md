@@ -1845,12 +1845,12 @@ WebSocket's binary frames avoid entirely.
 connection per topic: `GET /ws/v1` (upgraded to WebSocket). The
 connection is scoped to the instance, and each subscription on it is
 tagged with an id that the client chooses and names a group and either
-one topic or the whole group. The reasons, strongest first, are less
-for customer-site proxies and firewalls to throttle or drop, delivery
-across topics in group-log order from one cursor, fewer handshakes and
-authorization checks, and the `client-sdk` shape of one `Connection`
-with many `Subscription`s; leaving room under the browser's cap on
-WebSockets is a supporting reason
+one topic or the whole group. In order of weight, the reasons are:
+fewer connections for proxies and firewalls at customer sites to
+throttle or drop; delivery across topics in group-log order from one
+cursor; fewer handshakes and authorization checks; and the `client-sdk`
+shape of one `Connection` with many `Subscription`s. Leaving room under
+the browser's cap on WebSockets is a supporting reason
 (`docs/adr/0012-one-multiplexed-websocket-per-client.md`). Ordering and
 cursors stay per group; nothing promises an order between groups. A
 request naming a group that the instance does not hold gets an `error`
@@ -1873,7 +1873,9 @@ where history ends and the live tail begins. The live tail is driven by
 applies log entries, so the server then reads the store from each
 subscription's cursor. This is what "catch-up on reconnect" (Fog of
 war) actually is: a client remembers the last `log_index` it saw and
-subscribes again with that as `since` — there's no protocol-level
+subscribes again with that as `since` (and, to resume partway through
+a multi-part entry, the last `part` it saw as `es-meta-since-part`) —
+there's no protocol-level
 automatic resume (unlike SSE's `Last-Event-ID`, which WebSocket has no
 equivalent of), so this bookkeeping is the client's own responsibility.
 
@@ -1894,17 +1896,23 @@ a subscription early with `unsubscribe`, which is also answered with
 TCP there is no flow control. A subscription that falls more than a
 configured number of events behind (`--subscription-lag-limit`) after
 `caught-up` gets an `error` with code `lagged`, which carries the
-position of the last event delivered, and only that subscription is
-dropped; the client subscribes again with `since`. A shared read-ahead
+position of the last event delivered (`es-meta-log-index` and
+`es-meta-part`), and only that subscription is dropped. The client
+subscribes again with those values as `es-meta-since` and
+`es-meta-since-part`, because the last event delivered can be partway
+through a multi-part entry. Lag is measured only when a read returns a
+full page of 64 events, so a subscription fewer than 64 events behind
+is never dropped, whatever the limit. A shared read-ahead
 for many subscribers to one topic is left out, because turso's page
 cache and the OS file cache already absorb repeated reads.
 
 **Which events a subscription delivers is decided by a delivery stage
 that belongs to that subscription.** A stage sees committed events in
 log order, with the clock, and may pass, drop or hold them, moving the
-cursor past those it drops. It never reorders or invents events:
-inventing events is a projector's job. Two stages exist, one topic and
-the whole group. The boundary is there so that compaction that a
+cursor past every event it is offered, so an event that it holds or
+drops is not read again. It never reorders or invents events:
+inventing events is a projector's job. Two stages exist: one delivers a
+single topic, the other the whole group. The boundary is there so that compaction that a
 subscriber asks for (at most one update per `es-id` every 2 seconds
 for a phone on a weak link, say) can be added without changing the
 protocol
@@ -1970,8 +1978,8 @@ message as UTF-8. Control travels in headers under the reserved
 names the operation, `es-meta-sub` and `es-meta-req` carry the
 subscription id and publish request id that the client chose,
 `es-meta-group` and `es-meta-topic` say what a request is for, and
-`es-meta-since`, `es-meta-until` and `es-meta-length` bound a
-subscription.
+`es-meta-since` (with `es-meta-since-part` to start partway through an
+entry), `es-meta-until` and `es-meta-length` bound a subscription.
 
 - **The client sends** `subscribe` (no `es-meta-topic` means the whole
   group), `unsubscribe`, and `publish`, whose headers and body are what
@@ -1987,10 +1995,6 @@ subscription.
   body, for one `es-meta-req`), `caught-up`, `end`, and `error`, which
   carries `es-meta-code` and a text message and ends only the
   subscription or request it names.
-
-The earlier design paired a JSON metadata text frame with a binary
-payload frame on a connection per topic. It was replaced so that one
-format serves everywhere.
 
 ### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event
 

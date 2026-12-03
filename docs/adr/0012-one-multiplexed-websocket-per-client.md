@@ -6,7 +6,7 @@ replaces `vision.md`'s earlier rule that "one subscribe connection is scoped to 
 of `issue-019f6923-...-single-multiplexed-websocket-api.md`, 2026-12-03).
 
 The connection is scoped to the instance, not to a group: `GET /ws/v1` carries traffic for every
-group that the instance holds (`rafts=`), and each frame names its group. Cursors and ordering
+group that the instance holds (`rafts=`), and each message names its group. Cursors and ordering
 stay per group. A request for a group that the instance doesn't hold is rejected on its own, and
 the connection stays open.
 
@@ -51,8 +51,9 @@ in openraft's metrics; openraft only orders and applies log entries, so the serv
 the store from each subscription's cursor.
 
 Which events a subscription receives is decided by a delivery stage, internal to the api crate.
-A stage sees committed events in log order, with the clock, and may pass, drop or hold them,
-advancing the cursor past events that it drops. It never reorders or invents events: inventing
+A stage sees committed events in log order, with the clock, and may pass, drop or hold them. The
+cursor moves past every event that the stage is offered, so an event that it holds or drops is
+not read again. It never reorders or invents events: inventing
 events is a projector's job, and keeping that line keeps provenance clear. The stage boundary
 exists so that compaction requested by the subscriber (for example, at most one update per
 `es-id` every 2 seconds for a phone on a weak link) can be added later without changing the

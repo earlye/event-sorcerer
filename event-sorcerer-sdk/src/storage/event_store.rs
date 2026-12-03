@@ -137,6 +137,11 @@ pub const TABLES: &[&str] = &[
 /// An event's address within its group: `(log_index, part)`.
 pub type Position = (u64, u32);
 
+/// The position past every part of entry `index`.
+pub fn end_of(index: u64) -> Position {
+    (index, u32::MAX)
+}
+
 /// One event as it lives in the store.
 ///
 /// `log_index` and `part` are the own-position half `apply()` fills, since the

@@ -11,6 +11,7 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::Headers;
+use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use futures::SinkExt;
@@ -19,6 +20,9 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 const GROUP: &str = "019f6923-0000-7000-8000-0000000000e1";
+const OTHER_GROUP: &str = "019f6923-0000-7000-8000-0000000000e2";
+
+const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -26,57 +30,74 @@ type Socket =
 struct Server {
     addr: String,
     http: reqwest::Client,
+    nodes: Vec<Arc<EventSorcererNode>>,
     _server: tokio::task::JoinHandle<()>,
 }
 
 /// A bootstrapped single-member group serving the full router, on a port the OS picks.
 async fn serve(storage_root: &Path) -> Server {
+    serve_with(
+        storage_root,
+        &[GROUP],
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    )
+    .await
+}
+
+/// A bootstrapped single-member group for each of `groups`, all on one server.
+async fn serve_with(storage_root: &Path, groups: &[&str], subscription_lag_limit: u64) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("local addr").to_string();
-    let group = GROUP.parse().expect("group id");
-    let base_url = url::Url::parse(&format!(
-        "http://{addr}{}",
-        api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, group)
-    ))
-    .expect("url");
-    let storage = api::platform_storage(storage_root, group).expect("storage");
-    let node = Arc::new(
-        EventSorcererNode::new(NodeConfig {
-            group_id: group,
-            instance_id: Uuid::now_v7(),
-            base_url: Node::new(base_url).expect("valid RAFT URL"),
-            storage,
-            raft_timeouts: RaftTimeouts::default(),
-            checkpoints: Default::default(),
-        })
-        .await
-        .expect("open node"),
-    );
+    let mut nodes = Vec::new();
+    for group in groups {
+        let group = group.parse().expect("group id");
+        let base_url = url::Url::parse(&format!(
+            "http://{addr}{}",
+            api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, group)
+        ))
+        .expect("url");
+        let storage = api::platform_storage(storage_root, group).expect("storage");
+        nodes.push(Arc::new(
+            EventSorcererNode::new(NodeConfig {
+                group_id: group,
+                instance_id: Uuid::now_v7(),
+                base_url: Node::new(base_url).expect("valid RAFT URL"),
+                storage,
+                raft_timeouts: RaftTimeouts::default(),
+                checkpoints: Default::default(),
+            })
+            .await
+            .expect("open node"),
+        ));
+    }
     let app = api::routes::router(
-        Groups::new([node.clone()]),
+        Groups::new(nodes.clone()),
         api::routes::DEFAULT_RAFT_PREFIX,
-        Some(1024 * 1024),
+        Some(MAX_BUNDLE_BYTES),
         None,
-        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        subscription_lag_limit,
     );
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    node.bootstrap(BTreeMap::from([node.self_as_member()]))
+    for node in &nodes {
+        node.bootstrap(BTreeMap::from([node.self_as_member()]))
+            .await
+            .expect("bootstrap");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while node.metrics().current_leader.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await
-        .expect("bootstrap");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while node.metrics().current_leader.is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("single member did not become leader");
+        .expect("single member did not become leader");
+    }
     Server {
         addr,
         http: reqwest::Client::new(),
+        nodes,
         _server: server,
     }
 }
@@ -91,9 +112,14 @@ impl Server {
 
     /// Publishes one event over HTTP and returns its log index.
     async fn publish(&self, topic: &str, id: &str, body: &str) -> u64 {
+        self.publish_to(GROUP, topic, id, body).await
+    }
+
+    /// Publishes one event to `group` over HTTP and returns its log index.
+    async fn publish_to(&self, group: &str, topic: &str, id: &str, body: &str) -> u64 {
         let response: serde_json::Value = self
             .http
-            .post(format!("http://{}/client/{GROUP}/write", self.addr))
+            .post(format!("http://{}/client/{group}/write", self.addr))
             .header(bundle::ES_EVENT_KIND, "test.happened")
             .header(bundle::ES_ID, id)
             .header(bundle::ES_TOPIC, topic)
@@ -106,6 +132,43 @@ impl Server {
             .expect("write response");
         assert_eq!(response["parts"][0]["outcome"], "applied", "{response}");
         response["index"].as_u64().expect("index")
+    }
+
+    /// Publishes `count` events to `topic` over HTTP in one bundle, so in one log entry. Returns
+    /// the entry's log index and the events' ids, in part order.
+    async fn publish_bundle(&self, topic: &str, count: usize) -> (u64, Vec<String>) {
+        let ids: Vec<String> = (0..count).map(|_| Uuid::now_v7().to_string()).collect();
+        let parts: Vec<Part> = ids
+            .iter()
+            .map(|id| {
+                let mut headers = Headers::new();
+                headers.push(bundle::ES_EVENT_KIND, "test.happened");
+                headers.push(bundle::ES_ID, id.clone());
+                headers.push(bundle::ES_TOPIC, topic.to_string());
+                Part::new(headers, id.as_bytes().to_vec())
+            })
+            .collect();
+        let (content_type, body) = bundle::encode_mixed(&parts);
+        let content_type =
+            content_type.replacen(bundle::MIXED_MEDIA_TYPE, bundle::ENVELOPE_MEDIA_TYPE, 1);
+        let response: serde_json::Value = self
+            .http
+            .post(format!("http://{}/client/{GROUP}/write", self.addr))
+            .header(bundle::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+            .expect("write")
+            .json()
+            .await
+            .expect("write response");
+        let outcomes = response["parts"].as_array().expect("parts");
+        assert_eq!(outcomes.len(), count, "{response}");
+        assert!(
+            outcomes.iter().all(|part| part["outcome"] == "applied"),
+            "{response}"
+        );
+        (response["index"].as_u64().expect("index"), ids)
     }
 }
 
@@ -532,4 +595,292 @@ async fn a_text_message_is_rejected() {
     )
     .await;
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A `publish` document for one event in `GROUP`.
+fn publish_document(req: &str, id: &str, body: &[u8]) -> Vec<u8> {
+    document(
+        &[
+            ("es-meta-op", "publish"),
+            ("es-meta-req", req),
+            ("es-meta-group", GROUP),
+        ],
+        &[
+            (bundle::ES_EVENT_KIND, "test.happened"),
+            (bundle::ES_ID, id),
+            (bundle::ES_TOPIC, "orders"),
+        ],
+        body,
+    )
+}
+
+/// A subscription that reads one page of a multi-part entry, then ends on `length`, resumes
+/// partway through that entry with `es-meta-since-part`.
+#[tokio::test]
+async fn since_part_resumes_partway_through_an_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let (index, ids) = server.publish_bundle("orders", 70).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "first"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-length", "64"),
+        ],
+    )
+    .await;
+    for id in &ids[..63] {
+        assert_event(&receive(&mut socket).await, "first", id);
+    }
+    let last = receive(&mut socket).await;
+    assert_event(&last, "first", &ids[63]);
+    assert_eq!(header(&last, "es-meta-log-index"), index.to_string());
+    assert_eq!(header(&last, "es-meta-part"), "63");
+    assert_eq!(op(&receive(&mut socket).await), "end");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rest"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-since", &index.to_string()),
+            ("es-meta-since-part", "63"),
+        ],
+    )
+    .await;
+    for id in &ids[64..] {
+        assert_event(&receive(&mut socket).await, "rest", id);
+    }
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "no-since"),
+            ("es-meta-group", GROUP),
+            ("es-meta-since-part", "0"),
+        ],
+    )
+    .await;
+    let error = receive(&mut socket).await;
+    assert_eq!(header(&error, "es-meta-code"), "malformed");
+    assert_eq!(header(&error, "es-meta-sub"), "no-since");
+}
+
+/// A live subscription that falls more than the lag limit behind gets `lagged` with the position
+/// of the last event delivered. Only it is dropped, and resubscribing from that position delivers
+/// everything after it.
+#[tokio::test]
+async fn a_subscription_that_falls_behind_is_dropped_with_lagged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve_with(dir.path(), &[GROUP], 8).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "slow"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    let first = Uuid::now_v7().to_string();
+    let first_index = server.publish("orders", &first, "x").await;
+    assert_event(&receive(&mut socket).await, "slow", &first);
+
+    let (_, ids) = server.publish_bundle("orders", 70).await;
+    let lagged = receive(&mut socket).await;
+    assert_eq!(op(&lagged), "error");
+    assert_eq!(header(&lagged, "es-meta-code"), "lagged");
+    assert_eq!(header(&lagged, "es-meta-sub"), "slow");
+    assert_eq!(
+        header(&lagged, "es-meta-log-index"),
+        first_index.to_string()
+    );
+    assert_eq!(header(&lagged, "es-meta-part"), "0");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "slow"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-since", header(&lagged, "es-meta-log-index")),
+            ("es-meta-since-part", header(&lagged, "es-meta-part")),
+        ],
+    )
+    .await;
+    for id in &ids {
+        assert_event(&receive(&mut socket).await, "slow", id);
+    }
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A `subscribe` that reuses an open subscription's id ends both with one `sub-in-use` error,
+/// and nothing more is delivered for that id.
+#[tokio::test]
+async fn a_reused_subscription_id_ends_both() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    let orders = |sub| {
+        [
+            ("es-meta-sub", sub),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ]
+    };
+    subscribe(&mut socket, &orders("dup")).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    subscribe(&mut socket, &orders("dup")).await;
+    let error = receive(&mut socket).await;
+    assert_eq!(header(&error, "es-meta-code"), "sub-in-use");
+    assert_eq!(header(&error, "es-meta-sub"), "dup");
+
+    subscribe(&mut socket, &orders("probe")).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "x").await;
+    assert_event(&receive(&mut socket).await, "probe", &id);
+}
+
+/// A publish body over `max_bundle_bytes`, in a message that the WebSocket layer still takes, is
+/// answered with `too-large`, and the connection stays open.
+#[tokio::test]
+async fn an_oversized_publish_body_is_too_large() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+
+    let body = vec![b'x'; MAX_BUNDLE_BYTES + 1];
+    send(
+        &mut socket,
+        publish_document("big", &Uuid::now_v7().to_string(), &body),
+    )
+    .await;
+    let error = receive(&mut socket).await;
+    assert_eq!(op(&error), "error");
+    assert_eq!(header(&error, "es-meta-code"), "too-large");
+    assert_eq!(header(&error, "es-meta-req"), "big");
+
+    subscribe(
+        &mut socket,
+        &[("es-meta-sub", "s1"), ("es-meta-group", GROUP)],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A publish that the bundle checks refuse is answered with `rejected`, and publishes sent back
+/// to back are answered in the order that they were sent.
+#[tokio::test]
+async fn publishes_are_answered_in_order_and_a_refused_one_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+
+    send(
+        &mut socket,
+        document(
+            &[
+                ("es-meta-op", "publish"),
+                ("es-meta-req", "no-id"),
+                ("es-meta-group", GROUP),
+            ],
+            &[
+                (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_TOPIC, "orders"),
+            ],
+            b"x",
+        ),
+    )
+    .await;
+    let error = receive(&mut socket).await;
+    assert_eq!(op(&error), "error");
+    assert_eq!(header(&error, "es-meta-code"), "rejected");
+    assert_eq!(header(&error, "es-meta-req"), "no-id");
+
+    let ids = [Uuid::now_v7().to_string(), Uuid::now_v7().to_string()];
+    send(&mut socket, publish_document("r1", &ids[0], b"one")).await;
+    send(&mut socket, publish_document("r2", &ids[1], b"two")).await;
+    for (req, id) in ["r1", "r2"].into_iter().zip(&ids) {
+        let published = receive(&mut socket).await;
+        assert_eq!(op(&published), "published");
+        assert_eq!(header(&published, "es-meta-req"), req);
+        let parts = parts_of(header(&published, "content-type"), &published.body);
+        assert_eq!(parts[0].get(bundle::ES_ID), Some(id.as_str()));
+    }
+}
+
+/// One socket carries subscriptions to two groups that the instance holds, and each delivers its
+/// own group's live events.
+#[tokio::test]
+async fn one_socket_subscribes_to_two_groups() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve_with(
+        dir.path(),
+        &[GROUP, OTHER_GROUP],
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    )
+    .await;
+    let mut socket = server.connect().await;
+    for (sub, group) in [("one", GROUP), ("two", OTHER_GROUP)] {
+        subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", sub),
+                ("es-meta-group", group),
+                ("es-meta-topic", "orders"),
+            ],
+        )
+        .await;
+    }
+    let mut caught_up = Vec::new();
+    for _ in 0..2 {
+        let document = receive(&mut socket).await;
+        assert_eq!(op(&document), "caught-up");
+        caught_up.push(header(&document, "es-meta-sub").to_string());
+    }
+    caught_up.sort();
+    assert_eq!(caught_up, ["one", "two"]);
+
+    for (sub, group) in [("two", OTHER_GROUP), ("one", GROUP)] {
+        let id = Uuid::now_v7().to_string();
+        server.publish_to(group, "orders", &id, "x").await;
+        let delivered = receive(&mut socket).await;
+        assert_event(&delivered, sub, &id);
+        let positions: serde_json::Value =
+            serde_json::from_str(header(&delivered, bundle::ES_POSITIONS)).expect("json");
+        assert_eq!(
+            positions.as_array().expect("array").last().expect("own")["group"],
+            group
+        );
+    }
+}
+
+/// When a group's raft stops, its subscriptions end with `unavailable`.
+#[tokio::test]
+async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[("es-meta-sub", "s1"), ("es-meta-group", GROUP)],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    server.nodes[0].raft.shutdown().await.expect("shutdown");
+    let error = receive(&mut socket).await;
+    assert_eq!(op(&error), "error");
+    assert_eq!(header(&error, "es-meta-code"), "unavailable");
+    assert_eq!(header(&error, "es-meta-sub"), "s1");
 }
