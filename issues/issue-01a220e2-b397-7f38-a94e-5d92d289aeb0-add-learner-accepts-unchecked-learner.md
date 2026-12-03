@@ -72,3 +72,9 @@ Open question:
   `replication[learner]` still `None` at the deadline → 504. Each body
   says what happened (e.g. "base_url answered as node X, not Y"). 421
   stays reserved for the RAFT router.
+- Q: On the 504, roll the learner back, and how long is the wait? — A:
+  Leave it registered (a learner doesn't count toward quorum; a rollback
+  is another membership change that can fail; re-adding is a no-op in
+  openraft, so a retry resumes the wait). The 504 body says that it stays
+  registered and how to remove it. The wait is a fixed 10 s; making it
+  configurable belongs with `raft-timeouts-as-group-configuration`.
