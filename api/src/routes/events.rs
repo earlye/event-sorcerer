@@ -1,11 +1,12 @@
-//! The publish path: `POST /events/v1/{group}`, and the shared function behind it and the
-//! `/client/{group}/write` harness.
+//! The publish path: `POST /events/v1/{group}`, and the shared function behind it, the
+//! `/client/{group}/write` harness and the WebSocket's `publish` documents (`super::ws`).
 //!
 //! Both routes take a bundle (the request's `es-*` headers and raw body). Both call [`publish`],
 //! which applies the event-kind allow-list and the gates, and both attach the [`body_limit`]
 //! layer. They differ only in how they answer. `/client/{group}/write` answers with JSON,
 //! which the tests in `api/tests/` read; `/events/v1/{group}` answers with `multipart/mixed`, one
-//! part per submitted part, in order, each with an empty body and these headers:
+//! part per submitted part, in order, each with an empty body and these headers. A `published`
+//! document on the WebSocket carries the same parts ([`published_parts`]).
 //!
 //! - `es-id`: the submitted part's id.
 //! - `es-outcome`: `applied`, `duplicate` or `rejected`.
@@ -102,10 +103,8 @@ pub(super) struct Submitted {
     pub topic: String,
 }
 
-/// Decodes the bundle once, checks it against `event_kinds` when there is one, and hands the
-/// decoded bundle to `submit_bundle`, so the check costs no second decode. `op` names the route
-/// in log lines.
-pub(super) async fn publish(
+/// Composes the request's message with [`message_from_request`] and publishes it.
+pub(super) async fn publish_request(
     node: &EventSorcererNode,
     event_kinds: Option<&EventKindAllowList>,
     headers: &HeaderMap,
@@ -114,9 +113,20 @@ pub(super) async fn publish(
 ) -> Result<Published, Rejection> {
     let message = message_from_request(headers, body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bundle rejected: {e}")))?;
+    publish(node, event_kinds, &message, op).await
+}
 
+/// Decodes the bundle in `message`, a complete MIME message, once, checks it against
+/// `event_kinds` when there is one, and hands the decoded bundle to `submit_bundle`, so the
+/// check costs no second decode. `op` names the route in log lines.
+pub(super) async fn publish(
+    node: &EventSorcererNode,
+    event_kinds: Option<&EventKindAllowList>,
+    message: &[u8],
+    op: &str,
+) -> Result<Published, Rejection> {
     let bundle = node
-        .decode_submission(&message)
+        .decode_submission(message)
         .map_err(|report| rejected(op, report))?;
     if let Some(kinds) = event_kinds {
         kinds
@@ -153,12 +163,23 @@ async fn write(
     body: Bytes,
 ) -> Result<Response, Rejection> {
     const OP: &str = "events/write";
-    let published = publish(&node, event_kinds, &headers, &body, OP).await?;
+    let published = publish_request(&node, event_kinds, &headers, &body, OP).await?;
     let index = published.response.index;
-    let parts = outcome_parts(&node, published)
-        .await
-        .map_err(|e| unbuilt_response(OP, index, e))?;
+    let parts = published_parts(&node, published, OP).await?;
     mixed_response(&parts).map_err(|e| unbuilt_response(OP, index, e))
+}
+
+/// The response parts for a committed submission; see the module doc. A failure to build them
+/// is the 500 that says the entry committed.
+pub(super) async fn published_parts(
+    node: &EventSorcererNode,
+    published: Published,
+    op: &str,
+) -> Result<Vec<Part<'static>>, Rejection> {
+    let index = published.response.index;
+    outcome_parts(node, published)
+        .await
+        .map_err(|e| unbuilt_response(op, index, e))
 }
 
 /// One response part per submitted part, in order. See the module doc for the headers.
@@ -232,7 +253,7 @@ async fn outcome_parts(
 
 /// The position an event holds in its own group: both timestamps are the instant it was
 /// ingested, since it was observed here first.
-fn own_position(
+pub(super) fn own_position(
     group: GroupId,
     index: u64,
     part: u32,

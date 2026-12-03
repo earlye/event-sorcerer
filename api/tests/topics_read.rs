@@ -72,7 +72,13 @@ async fn serve_with(storage_root: &Path, app_for: impl FnOnce(Groups) -> axum::R
 
 async fn serve(storage_root: &Path) -> Server {
     serve_with(storage_root, |groups| {
-        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None)
+        api::routes::router(
+            groups,
+            api::routes::DEFAULT_RAFT_PREFIX,
+            None,
+            None,
+            api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        )
     })
     .await
 }
@@ -494,20 +500,13 @@ async fn a_malformed_bound_is_a_400() {
     }
 }
 
-/// The WebSocket subscribe route does not exist yet. This stands a stub in for it, to show that
-/// the two can be registered together and that topics named `subscribe` and `entry` are read
-/// like any other topic: a topic's sub-resources have fixed names after the topic segment, so no
-/// topic name or event id can take their address.
+/// Topics named `entry` and `subscribe` are read like any other topic: a topic's sub-resources
+/// have fixed names after the topic segment, so no topic name or event id can take their address.
+/// Subscribing is done on the WebSocket at `/ws/v1`, so there is no per-topic subscribe route.
 #[tokio::test]
-async fn the_read_routes_coexist_with_the_subscribe_route() {
+async fn topics_named_like_sub_resources_are_read_like_any_other() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let server = serve_with(dir.path(), |groups| {
-        api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None).route(
-            "/topics/v1/:group/:topic/subscribe",
-            axum::routing::get(|| async { "subscribe stub" }),
-        )
-    })
-    .await;
+    let server = serve(dir.path()).await;
     let mut published = Vec::new();
     for (topic, body) in [("subscribe", "x"), ("entry", "y")] {
         let id = Uuid::now_v7().to_string();
@@ -519,7 +518,7 @@ async fn the_read_routes_coexist_with_the_subscribe_route() {
         let subscribe = server
             .get(&format!("/topics/v1/{GROUP}/{topic}/subscribe"))
             .await;
-        assert_eq!(subscribe.text().await.unwrap(), "subscribe stub", "{topic}");
+        assert_eq!(subscribe.status(), StatusCode::NOT_FOUND, "{topic}");
     }
 
     for (topic, id, body) in published {

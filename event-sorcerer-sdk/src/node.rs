@@ -47,6 +47,7 @@ use crate::storage::checkpoint::ReceiveError;
 use crate::storage::checkpoint::Staged;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::Link;
 use crate::storage::StateMachineStore;
@@ -413,6 +414,29 @@ impl EventSorcererNode {
         range: &EventRange,
     ) -> anyhow::Result<Vec<StoredEvent>> {
         self.state_machine.read_range(topic, range).await
+    }
+
+    /// At most `limit` events past the position `after`, in `topic` or in every topic when it is
+    /// `None`, in position order. A local read, like [`Self::read_event`]. Paging with this, from
+    /// the last position returned, never holds a whole range in memory.
+    pub async fn read_after(
+        &self,
+        topic: Option<&str>,
+        after: Option<Position>,
+        limit: u64,
+    ) -> anyhow::Result<Vec<StoredEvent>> {
+        self.state_machine.read_after(topic, after, limit).await
+    }
+
+    /// How many events this member has stored past the position `after`, in `topic` or in every
+    /// topic, counting no further than `cap`.
+    pub async fn count_after(
+        &self,
+        topic: Option<&str>,
+        after: Option<Position>,
+        cap: u64,
+    ) -> anyhow::Result<u64> {
+        self.state_machine.count_after(topic, after, cap).await
     }
 
     /// `ttl-manager`'s probe: does this member hold anything a chunk with this cutoff would

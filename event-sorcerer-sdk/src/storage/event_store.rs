@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
-use crate::storage::turso_db::{Conn, Sql};
+use crate::storage::turso_db::{Conn, Prepared, Sql};
 
 use crate::bundle::{self, Headers};
 
@@ -436,6 +436,77 @@ pub fn read_page(
         Ok(())
     })?;
     Ok(out)
+}
+
+/// At most `limit` events past `after`, in position order: in `topic`, or in every topic when it
+/// is `None`. A subscription reads its history this way, a page at a time, so that it never holds
+/// a whole range in memory.
+pub fn read_after(
+    conn: &Conn,
+    topic: Option<&str>,
+    after: Option<Position>,
+    limit: u64,
+) -> Result<Vec<StoredEvent>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(after_sql(SELECT_EVENTS, topic))?)?;
+    bind_after(&mut stmt, topic, after, limit)?;
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(event_at(row, 0)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// How many events lie past `after`, in `topic` or in every topic, counting no further than
+/// `cap`, so that the answer costs at most `cap` rows however far behind `after` is.
+pub fn count_after(
+    conn: &Conn,
+    topic: Option<&str>,
+    after: Option<Position>,
+    cap: u64,
+) -> Result<u64, LimboError> {
+    let inner = after_sql("SELECT 1 FROM es_events", topic);
+    let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM ({inner})"))?)?;
+    bind_after(&mut stmt, topic, after, cap)?;
+    let mut count = 0;
+    stmt.run_with_row_callback(|row| {
+        count = row.get::<i64>(0)? as u64;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// `select` over `es_events`, past the position `?1, ?2`, in topic `?4` when `topic` is set, in
+/// position order and limited to `?3` rows. See [`bind_after`].
+fn after_sql(select: &str, topic: Option<&str>) -> String {
+    let in_topic = if topic.is_some() {
+        " AND topic = ?4"
+    } else {
+        ""
+    };
+    format!(
+        "{select} WHERE log_index >= ?1 AND (log_index > ?1 OR part > ?2){in_topic} \
+         ORDER BY log_index, part LIMIT ?3"
+    )
+}
+
+fn bind_after(
+    stmt: &mut Prepared<'_>,
+    topic: Option<&str>,
+    after: Option<Position>,
+    limit: u64,
+) -> Result<(), LimboError> {
+    let (index, part) = match after {
+        Some((index, part)) => (saturating_i64(index), i64::from(part)),
+        None => (-1, -1),
+    };
+    stmt.bind_at(position(1), Value::from_i64(index))?;
+    stmt.bind_at(position(2), Value::from_i64(part))?;
+    stmt.bind_at(position(3), Value::from_i64(saturating_i64(limit)))?;
+    if let Some(topic) = topic {
+        stmt.bind_at(position(4), Value::build_text(topic.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Add one event to the checkpoint being received.
@@ -1034,6 +1105,32 @@ mod tests {
         assert_eq!(ids_in_range(&db, until(250)), vec!["1.0"]);
         assert_eq!(ids_in_range(&db, until(100)), vec!["1.0"]);
         assert_eq!(ids_in_range(&db, until(99)), Vec::<String>::new());
+    }
+
+    /// A page can start partway through an entry, and a count stops at its cap.
+    #[test]
+    fn read_after_pages_from_a_position_and_count_after_is_capped() {
+        let db = store_with(&[(5, 0, 0), (5, 1, 0), (5, 2, 0), (7, 0, 0)]);
+        let conn = db.blocking_read().expect("read guard");
+        let ids = |topic, after, limit| -> Vec<String> {
+            read_after(&conn, topic, after, limit)
+                .expect("read")
+                .into_iter()
+                .map(|event| event.id)
+                .collect()
+        };
+
+        assert_eq!(ids(None, None, 2), vec!["5.0", "5.1"]);
+        assert_eq!(ids(Some("t"), Some((5, 1)), 10), vec!["5.2", "7.0"]);
+        assert_eq!(ids(None, Some((5, u32::MAX)), 10), vec!["7.0"]);
+        assert_eq!(ids(Some("other"), None, 10), Vec::<String>::new());
+
+        assert_eq!(count_after(&conn, None, None, 10).expect("count"), 4);
+        assert_eq!(count_after(&conn, Some("t"), None, 3).expect("count"), 3);
+        assert_eq!(
+            count_after(&conn, Some("other"), None, 3).expect("count"),
+            0
+        );
     }
 
     #[test]

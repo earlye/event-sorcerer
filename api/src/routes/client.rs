@@ -1,10 +1,11 @@
-//! Client harness — plain HTTP, no WebSocket. There is no push channel yet, so the integration
-//! test (and a human with `curl`) polls `GET /client/{group}/read`, which serves the demuxed
-//! event store rather than the entries it was demuxed from.
+//! Client harness — plain HTTP. The integration tests (and a human with `curl`) poll
+//! `GET /client/{group}/read`, which serves the demuxed event store rather than the entries it
+//! was demuxed from. Clients that want events pushed to them subscribe on the WebSocket
+//! (`super::ws`).
 //!
 //! `POST /client/{group}/write` publishes exactly as `POST /events/v1/{group}` does, through
-//! `events::publish`, and differs only in answering with JSON rather than `multipart/mixed`. It
-//! stays as the harness that `api/tests/` reads until it is retired.
+//! `events::publish_request`, and differs only in answering with JSON rather than
+//! `multipart/mixed`. It stays as the harness that `api/tests/` reads until it is retired.
 
 use std::sync::Arc;
 
@@ -39,7 +40,7 @@ pub fn router(
         move |GroupNode(node): GroupNode, headers: HeaderMap, body: Bytes| {
             let event_kinds = event_kinds.clone();
             async move {
-                events::publish(
+                events::publish_request(
                     &node,
                     event_kinds.as_deref(),
                     &headers,

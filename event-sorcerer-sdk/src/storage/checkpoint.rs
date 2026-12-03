@@ -3,12 +3,9 @@
 //!
 //! # Wire format
 //!
-//! A checkpoint is a series of MIME documents. Each is a header block, a blank line, and a body
-//! of exactly `Content-Length` bytes, the way HTTP/1.1 delimits a message, so a reader never
-//! scans a body for a delimiter. `Content-Length` is the first header of every document. A part
-//! may carry a `content-length` of its own, which is stored with its other headers, so a later
-//! one in an event's document belongs to the event. Every document carries
-//! `es-meta-checkpoint-id`.
+//! A checkpoint is a series of MIME documents (`crate::bundle::document`). A part may carry a
+//! `content-length` of its own, which is stored with its other headers, so a later one in an
+//! event's document belongs to the event. Every document carries `es-meta-checkpoint-id`.
 //!
 //! ```text
 //! Content-Length: <n>                                  the header document
@@ -72,9 +69,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use bytes::Buf;
 use bytes::Bytes;
-use bytes::BytesMut;
 use futures::Stream;
 use futures::StreamExt;
 use openraft::LogId;
@@ -86,6 +81,9 @@ use turso_core::LimboError;
 use uuid::Uuid;
 
 use crate::bundle;
+use crate::bundle::document::write_document;
+use crate::bundle::document::Document;
+use crate::bundle::document::DocumentReader;
 use crate::bundle::Headers;
 use crate::storage::event_store;
 use crate::storage::event_store::OngoingPurge;
@@ -110,19 +108,12 @@ pub const PART: &str = "es-meta-part";
 pub const INGESTED_AT: &str = "es-meta-ingested-at";
 pub const DELETE_AFTER: &str = "es-meta-delete-after";
 
-const CONTENT_LENGTH: &str = "content-length";
-
 /// Events per item of the leader's stream, and per read of its view.
 const SEND_PAGE: u64 = 32;
 
 /// The follower commits its staging once it holds this many events, or this many body bytes.
 const STAGE_BATCH_EVENTS: usize = 256;
 const STAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
-
-/// While no blank line has arrived, a buffer longer than this is refused rather than kept waiting
-/// for the end of its header block. An event's headers are a few lines, but `es-links` can make
-/// them long.
-const MAX_HEADER_BYTES: usize = 1024 * 1024;
 
 /// How long either side of a transfer waits for the stream to move before it treats the
 /// connection as dropped: the follower for a chunk of bytes, the leader for its transport to
@@ -276,14 +267,6 @@ fn json_error(e: serde_json::Error) -> LimboError {
     LimboError::ConversionError(e.to_string())
 }
 
-fn write_document(out: &mut Vec<u8>, stored: &Headers, meta: &Headers, body: &[u8]) {
-    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    bundle::write_headers(out, stored);
-    bundle::write_headers(out, meta);
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
-}
-
 /// The documents of `source`'s checkpoint: the header document, the events past `after`, and the
 /// end document, a page of events per item. An error ends the stream.
 ///
@@ -388,13 +371,15 @@ fn storage(e: impl std::fmt::Display) -> ReceiveError {
     ReceiveError::Storage(e.to_string())
 }
 
-/// One document, split off the front of the stream.
-struct Document {
-    headers: Headers<'static>,
-    body: Bytes,
+/// What a checkpoint reads from each document.
+trait Fields: Sized {
+    fn meta(&self, name: &str) -> Result<&str, ReceiveError>;
+    fn parsed<T: std::str::FromStr>(&self, name: &str) -> Result<T, ReceiveError>;
+    fn json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T, ReceiveError>;
+    fn event(self) -> Result<StoredEvent, ReceiveError>;
 }
 
-impl Document {
+impl Fields for Document {
     fn meta(&self, name: &str) -> Result<&str, ReceiveError> {
         self.headers
             .get(name)
@@ -417,11 +402,8 @@ impl Document {
     /// `Content-Length`, which comes first, and the `es-meta-*` bookkeeping.
     fn event(self) -> Result<StoredEvent, ReceiveError> {
         let mut stored = Headers::new();
-        let mut framing = true;
-        for (name, value) in self.headers.iter() {
-            if framing && name == CONTENT_LENGTH {
-                framing = false;
-            } else if !name.starts_with(bundle::ES_META_PREFIX) {
+        for (name, value) in self.content() {
+            if !name.starts_with(bundle::ES_META_PREFIX) {
                 stored.push(name.to_string(), value.to_string());
             }
         }
@@ -447,50 +429,6 @@ impl Document {
                 Some(_) => Some(self.parsed(DELETE_AFTER)?),
             },
         })
-    }
-}
-
-/// Splits whole documents off a byte stream that arrives in arbitrary chunks.
-#[derive(Default)]
-struct DocumentReader {
-    buf: BytesMut,
-}
-
-impl DocumentReader {
-    fn push(&mut self, chunk: &[u8]) {
-        self.buf.extend_from_slice(chunk);
-    }
-
-    /// The next whole document, or `None` until more bytes arrive.
-    fn next(&mut self) -> Result<Option<Document>, ReceiveError> {
-        let Some((_, body_start)) = bundle::find_blank_line(&self.buf) else {
-            if self.buf.len() > MAX_HEADER_BYTES {
-                return Err(malformed(format!(
-                    "a header block runs past {MAX_HEADER_BYTES} bytes"
-                )));
-            }
-            return Ok(None);
-        };
-        let (headers, _) = bundle::split_headers(&self.buf[..body_start], false)
-            .map_err(|e| malformed(e.to_string()))?;
-        let mut owned = Headers::new();
-        for (name, value) in headers.iter() {
-            owned.push(name.to_string(), value.to_string());
-        }
-        let length = owned
-            .get(CONTENT_LENGTH)
-            .ok_or_else(|| malformed("a document has no Content-Length"))?;
-        let length: usize = length
-            .parse()
-            .map_err(|_| malformed(format!("Content-Length {length:?} does not parse")))?;
-        if self.buf.len() - body_start < length {
-            return Ok(None);
-        }
-        self.buf.advance(body_start);
-        Ok(Some(Document {
-            headers: owned,
-            body: self.buf.split_to(length).freeze(),
-        }))
     }
 }
 
@@ -690,7 +628,7 @@ where
     E: std::fmt::Display,
 {
     loop {
-        if let Some(doc) = reader.next()? {
+        if let Some(doc) = reader.next_document().map_err(malformed)? {
             return Ok(doc);
         }
         match tokio::time::timeout(idle, body.next()).await {

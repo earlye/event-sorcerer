@@ -38,6 +38,7 @@ use crate::storage::demux;
 use crate::storage::event_store;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
 use crate::storage::turso_db::Conn;
@@ -166,6 +167,28 @@ impl StateMachineStore {
     ) -> anyhow::Result<Vec<StoredEvent>> {
         let conn = self.db.read().await?;
         event_store::read_range(&conn, topic, range).map_err(anyhow::Error::from)
+    }
+
+    /// At most `limit` events past `after`, in `topic` or in every topic, in position order.
+    pub async fn read_after(
+        &self,
+        topic: Option<&str>,
+        after: Option<Position>,
+        limit: u64,
+    ) -> anyhow::Result<Vec<StoredEvent>> {
+        let conn = self.db.read().await?;
+        event_store::read_after(&conn, topic, after, limit).map_err(anyhow::Error::from)
+    }
+
+    /// How many events lie past `after`, in `topic` or in every topic, up to `cap`.
+    pub async fn count_after(
+        &self,
+        topic: Option<&str>,
+        after: Option<Position>,
+        cap: u64,
+    ) -> anyhow::Result<u64> {
+        let conn = self.db.read().await?;
+        event_store::count_after(&conn, topic, after, cap).map_err(anyhow::Error::from)
     }
 
     /// Is there any row in `table` that a chunk with this cutoff would remove?

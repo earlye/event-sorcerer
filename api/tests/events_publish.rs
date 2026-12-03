@@ -63,6 +63,7 @@ async fn serve_with(
         api::routes::DEFAULT_RAFT_PREFIX,
         max_bundle_bytes,
         event_kinds,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
     );
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

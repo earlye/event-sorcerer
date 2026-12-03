@@ -193,6 +193,15 @@ pub struct Cli {
     #[arg(long, env = "EVENT_SORCERER_MAX_BUNDLE_PARTS")]
     pub max_bundle_parts: Option<usize>,
 
+    /// How many events a live WebSocket subscription may fall behind before it is dropped with a
+    /// `lagged` error. The client then subscribes again from the last position it received.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_SUBSCRIPTION_LAG_LIMIT",
+        default_value_t = routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    )]
+    pub subscription_lag_limit: u64,
+
     /// How often this node runs a TTL eviction pass for each group, in seconds. Zero disables
     /// it.
     ///

@@ -29,9 +29,8 @@
 //! those are left out: on a point lookup they would become HTTP response headers, where a
 //! publisher could set `content-length`, `set-cookie` and the like on this server's responses.
 //!
-//! These are one-shot reads, not a replacement for the planned WebSocket subscribe route,
-//! `GET /topics/v1/{group}/{topic}/subscribe`, which will stream history and then live events
-//! over one connection.
+//! These are one-shot reads. A client that wants history followed by live events subscribes on
+//! the WebSocket (`super::ws`), which takes the same `since`, `until` and `length` bounds.
 //!
 //! `HEAD` is axum's: a `get` route also answers `HEAD` with the same headers and the body
 //! removed. vision.md#api-surface-routes describes a range `HEAD` as returning headers-only
@@ -43,9 +42,9 @@
 //!
 //! `{group}` picks the group's own node, and an id this instance does not run is a 404.
 //!
-//! A topic's sub-resources (`entry/{id}`, `entry/{id}/links`, `subscribe`) have fixed names that
-//! come after the topic segment, so no topic name or event id can take their address: a topic
-//! named `subscribe` or `entry` is read like any other.
+//! A topic's sub-resources (`entry/{id}` and `entry/{id}/links`) have fixed names that come after
+//! the topic segment, so no topic name or event id can take their address: a topic named `entry`
+//! is read like any other.
 
 use axum::body::Body;
 use axum::extract::Path;
@@ -170,13 +169,14 @@ fn envelope_response(event: StoredEvent) -> anyhow::Result<Response> {
 }
 
 /// The range route's query string, kept as text so that each bad value gets its own 400 message
-/// rather than serde's generic one.
+/// rather than serde's generic one. A WebSocket `subscribe` fills it from its `es-meta-since`,
+/// `es-meta-until` and `es-meta-length` headers.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RangeQuery {
-    since: Option<String>,
-    until: Option<String>,
-    length: Option<String>,
+pub(super) struct RangeQuery {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub length: Option<String>,
 }
 
 async fn read_range(
@@ -204,7 +204,7 @@ fn event_part(event: &StoredEvent) -> anyhow::Result<Part<'_>> {
 
 /// The range parameters: `since` and `length` are non-negative integers, and `until` is either a
 /// log index or an RFC 3339 timestamp.
-fn parse_range(query: &RangeQuery) -> Result<EventRange, String> {
+pub(super) fn parse_range(query: &RangeQuery) -> Result<EventRange, String> {
     let since = query
         .since
         .as_deref()
@@ -240,7 +240,7 @@ fn parse_until(value: &str) -> Result<Until, String> {
 
 /// The envelope headers that `apply()` stored with the event: its `es-*` headers and its
 /// `Content-Type`. Any other stored header is left out; see the module doc.
-fn envelope_headers(event: &StoredEvent) -> anyhow::Result<Headers<'static>> {
+pub(super) fn envelope_headers(event: &StoredEvent) -> anyhow::Result<Headers<'static>> {
     let stored: Headers<'static> = serde_json::from_slice(&event.headers)
         .map_err(|e| anyhow::anyhow!("corrupt headers on stored event {}: {e}", event.id))?;
     let mut out = Headers::new();

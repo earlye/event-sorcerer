@@ -164,7 +164,13 @@ async fn spawn_node_as_with(
         .await?,
     );
     let groups = Groups::new([node.clone()]);
-    let app = api::routes::router(groups.clone(), raft_prefix, None, event_kinds);
+    let app = api::routes::router(
+        groups.clone(),
+        raft_prefix,
+        None,
+        event_kinds,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let (server, stop) = serve(listener, app);
     // Give the listener a moment to actually start accepting before any peer dials it.
@@ -1537,6 +1543,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         api::routes::DEFAULT_RAFT_PREFIX,
         Some(limit),
         None,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let server = tokio::spawn(async move {
@@ -3051,7 +3058,13 @@ async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_rout
     );
     let groups = Groups::new([node.clone()]);
     groups.refuse(GROUP, "refused for this test");
-    let app = api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None);
+    let app = api::routes::router(
+        groups,
+        api::routes::DEFAULT_RAFT_PREFIX,
+        None,
+        None,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let (_server, _stop) = serve(listener, app);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3106,7 +3119,13 @@ async fn two_groups_on_one_server_are_routed_independently() {
         ));
     }
     let groups = Groups::new(nodes.clone());
-    let app = api::routes::router(groups, api::routes::DEFAULT_RAFT_PREFIX, None, None);
+    let app = api::routes::router(
+        groups,
+        api::routes::DEFAULT_RAFT_PREFIX,
+        None,
+        None,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let (_server, _stop) = serve(listener, app);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3231,7 +3250,13 @@ async fn spawn_multi_group_server(
         ));
     }
     let table = Groups::new(nodes.clone());
-    let app = api::routes::router(table.clone(), raft_prefix, None, None);
+    let app = api::routes::router(
+        table.clone(),
+        raft_prefix,
+        None,
+        None,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let (server, stop) = serve(listener, app);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3371,7 +3396,13 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
         ));
     }
     let groups = Groups::new(nodes.clone());
-    let app = api::routes::router(groups.clone(), api::routes::DEFAULT_RAFT_PREFIX, None, None);
+    let app = api::routes::router(
+        groups.clone(),
+        api::routes::DEFAULT_RAFT_PREFIX,
+        None,
+        None,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let (_server, _stop) = serve(listener, app);
     tokio::time::sleep(Duration::from_millis(50)).await;
