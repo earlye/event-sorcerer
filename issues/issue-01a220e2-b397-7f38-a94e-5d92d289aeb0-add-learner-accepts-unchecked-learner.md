@@ -27,28 +27,64 @@ learner as up to date once it is within `replication_lag_threshold`
 entries of the leader (5000 by default, and this project does not
 override it). A young group's whole log is shorter than that, so the
 call returns as soon as the leader's replication metrics list the
-learner, whether or not anything has been replicated.
+learner, whether or not anything has been replicated. Worse, in
+openraft 0.9.24 the blocking wait uses a 100-year timeout and its
+result is only logged: `add_learner` returns `Ok` regardless. So the
+fix needs its own checks; tuning openraft config is not enough.
 
-## Scope
+## Plan
 
-- Decide what `add-learner` should check before it answers 200: that
-  the learner answers at all, that it answers under the given id, that
-  it has caught up, or some combination.
-- Decide what status a refusal gets. See
-  `issues/resolved/resolved-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`.
-- Invert the assertions of `add_learner_accepts_a_learner_that_cannot_be_reached`
-  to match.
+### `add-learner`
 
-Open question:
+1. **Preflight, before committing anything.** `GET` the learner's
+   `/cluster/{group}/metrics`, derived from `base_url` the way
+   `spawn_bootstrap` (`api/src/lib.rs`) derives it. Bound it with a
+   short timeout.
+   - No usable answer (connect error, timeout, non-2xx, unparseable
+     body) → **502**, body names the URL and the error.
+   - Answers with a different `id` → **409**, body says "base_url
+     answered as node X, not Y".
+2. **Commit** the learner (`raft.add_learner`). Don't rely on its
+   blocking wait.
+3. **Replication check.** Wait up to a fixed **10 s** for the leader's
+   `RaftMetrics.replication[learner]` to become `Some(_)`. That proves
+   RAFT traffic gets through. It means replication has started, not that
+   the learner has caught up. If the leader has purged early entries,
+   `Some` arrives only after a checkpoint transfer.
+   - Still `None` at the deadline → **504**. Leave the learner
+     registered (no rollback). The body says it stays registered, that a
+     retry resumes the wait, and how to remove it (confirm whether
+     `remove-voters` accepts a learner id; say what does if not).
 
-- Should `promote-learners` also refuse to promote a learner that has
-  not caught up, since a learner can go away after `add-learner`
-  succeeded?
+### `promote-learners`
+
+Record the leader's last log index when the request arrives. Wait up to
+the same 10 s for every requested learner's `replication[id]` to reach
+it. If all do, call `change_membership` as today. If any doesn't,
+promote none and answer **504**, naming each lagging learner and its
+matched index (or "none"). The gap between the check and the joint
+commit is accepted.
+
+### Other
+
+- 421 stays reserved for the RAFT router (see
+  `issues/resolved/resolved-01a220e2-b3a6-7ce7-8b22-c7eab1d871a1-admin-client-errors-as-500.md`).
+- Invert `add_learner_accepts_a_learner_that_cannot_be_reached` to
+  assert 502 (unreachable), 409 (wrong id), that neither is recorded,
+  and add coverage for the 504 paths and for promote-learners refusing a
+  learner that has gone away.
+- Update the documented statuses in `dev-cluster/tmprocs.yml`.
+- A configurable wait belongs with
+  `issue-01a22ac8-…-raft-timeouts-as-group-configuration.md`.
 
 ## Relevant files
 
-- `api/src/routes/admin.rs` — `add_learner`.
-- `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::add_learner`.
+- `api/src/routes/admin.rs` — `add_learner`, `promote_learners`,
+  `membership_refusal`.
+- `api/src/lib.rs` — `spawn_bootstrap`'s metrics discovery.
+- `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::add_learner`,
+  `promote_learners`.
+- `dev-cluster/tmprocs.yml` — operator runbook and statuses.
 - `api/tests/cluster.rs` — `add_learner_accepts_a_learner_that_cannot_be_reached`.
 
 ## Grill Log
@@ -78,3 +114,8 @@ Open question:
   openraft, so a retry resumes the wait). The 504 body says that it stays
   registered and how to remove it. The wait is a fixed 10 s; making it
   configurable belongs with `raft-timeouts-as-group-configuration`.
+- Q: Should `promote-learners` also check learners? — A: Yes. Wait up
+  to 10 s for each requested learner to reach the leader's last log
+  index as of the request; otherwise promote none and answer 504 naming
+  the laggards. Refusing only `None` entries was rejected because it
+  would pass a learner that acknowledged once and then went away.
