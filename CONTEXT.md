@@ -244,9 +244,22 @@ nothing once the root is gone: when a root expires by TTL its edges go
 with it, and descendants with longer retention can no longer be
 reached from it. A purge of such a chain must start from a root that is
 still stored. "Evicted" here means gone from query results and harder
-to recover, not physically erased: copies survive in the stored
-checkpoint, in RAFT log entries not yet compacted, and in free pages of
-the database file, and the engine has no `secure_delete`.
+to recover, not physically erased. Copies survive for a while on each
+member: in RAFT log entries until that member compacts its log through
+the entry that completed the purge; in a follower's checkpoint staging
+until it installs or discards that checkpoint; and in a checkpoint
+send that was already running when the purge completed, which reads
+the store as it was when the send began. Such a send can still deliver
+evicted events. The follower deletes them again when it catches up
+past the purge after installing, from the log or from a later
+checkpoint. Free pages of the database file hold copies too, and the
+engine has no `secure_delete`. To confirm that a purge's log and
+staging copies are gone, an operator takes the log index of the entry
+that completed it and checks that every member's
+`GET /cluster/{group}/eviction-cleanup` reports `purged_through` at or
+past it, `staging_stale: false` and `cleanup_enabled: true`
+(`docs/adr/0008-chain-purge.md`, Residual copies, says how to find
+that index).
 _Avoid_: "secure delete", "erasure" — the purge guarantees neither.
 
 **Ongoing purge**:

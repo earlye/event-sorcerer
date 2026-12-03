@@ -709,6 +709,7 @@ mod tests {
         large_events(&mut leader, 3, 4096).await;
         let source = source_of(&mut leader).await;
         let id = source.id();
+        let last_log_id = source.meta().last_log_id;
 
         let store = open(&scratch_storage());
         let upstream = serve(Follower::new(store.clone()).router()).await;
@@ -729,7 +730,11 @@ mod tests {
         );
         assert_eq!(
             store.staged_checkpoint().await.expect("staged"),
-            Some(Staged { id, through: None }),
+            Some(Staged {
+                id,
+                through: None,
+                last_log_id
+            }),
             "the follower read the header document and no event"
         );
     }

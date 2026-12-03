@@ -30,6 +30,7 @@ use crate::bundle::{self, validate, Bundle, Headers, Part};
 use crate::evict;
 use crate::group_config;
 use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
+use crate::storage::state_machine;
 use crate::storage::turso_db::{Conn, Tx};
 use crate::ttl;
 use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
@@ -513,6 +514,10 @@ fn run_evict_chunk(
             &purge.request_id,
             total,
         )?;
+        // Every entry that carried an event of this chain comes before this one, so each node
+        // compacts its log through here (`docs/adr/0008-chain-purge.md`, Residual copies).
+        state_machine::raise_compact_through(conn, entry.log_index)
+            .map_err(|e| LimboError::InternalError(e.to_string()))?;
     }
     Ok(Outcome::Applied)
 }
@@ -666,8 +671,8 @@ mod tests {
     fn store() -> Handle {
         let (db, _) = turso_db::open(
             &scratch_storage(),
-            event_store::TABLES,
-            event_store::INIT_SQL,
+            state_machine::TABLES,
+            &state_machine::init_sql(),
             &[],
             |_, _| Ok(()),
         )
@@ -1914,6 +1919,40 @@ mod tests {
             assert_eq!(event.ingested_at, INGESTED_AT);
             assert_eq!(event.delete_after, None);
         }
+    }
+
+    fn compact_through(db: &Handle) -> Option<u64> {
+        let conn = db.blocking_read().expect("read guard");
+        state_machine::read_residue(&conn)
+            .expect("read residue")
+            .compact_through
+    }
+
+    /// The entry that completes a purge is the one every node compacts its log through: every
+    /// entry that carried an event of the chain comes before it. A chunk that only makes progress
+    /// records nothing, and a later completion raises the target but nothing lowers it.
+    #[test]
+    fn a_completed_purge_records_its_entry_as_the_compaction_target() {
+        let db = store();
+        chain_fixture(&db);
+        let request = id(50);
+        let root = id(2);
+        apply(&db, 7, &evict_request(&request, &root, "physical"));
+
+        evict_chunk(&db, 8, &request, &root, "physical", 2);
+        assert_eq!(compact_through(&db), None, "the purge is still ongoing");
+        evict_chunk(&db, 9, &request, &root, "physical", 10);
+        assert_eq!(compact_through(&db), Some(9));
+
+        let second = id(51);
+        apply(&db, 10, &evict_request(&second, &id(99), "physical"));
+        evict_chunk(&db, 11, &second, &id(99), "physical", 10);
+        assert_eq!(compact_through(&db), Some(11));
+
+        let tx = db.blocking_begin().expect("begin");
+        state_machine::raise_compact_through(&tx, 5).expect("raise");
+        tx.commit().expect("commit");
+        assert_eq!(compact_through(&db), Some(11), "the target never goes down");
     }
 
     /// `es_evict_purges` has no foreign key to `es_events` on purpose: the request's own retention

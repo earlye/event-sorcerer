@@ -14,6 +14,7 @@ use axum::routing::post;
 use axum::Json;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::node::EvictionCleanup;
 use event_sorcerer_sdk::node::LearnersBehind;
 use event_sorcerer_sdk::node::ReplicationNotStarted;
 use event_sorcerer_sdk::types::GroupId;
@@ -54,6 +55,7 @@ pub fn router() -> Router<Groups> {
             post(promote_learners),
         )
         .route("/cluster/:group/metrics", get(metrics))
+        .route("/cluster/:group/eviction-cleanup", get(eviction_cleanup))
 }
 
 #[derive(Serialize)]
@@ -444,6 +446,21 @@ fn leader_url(leader: &Node, route: &str) -> Option<url::Url> {
 
 async fn metrics(GroupNode(node): GroupNode) -> Json<openraft::RaftMetrics<Uuid, Node>> {
     Json(node.metrics())
+}
+
+/// This member's progress removing the copies of evicted events that survive the `DELETE`
+/// (`docs/adr/0008-chain-purge.md`, Residual copies). Each member answers for itself. For one
+/// purge, an operator takes the log index of its completion entry and checks that every member
+/// reports `purged_through` at or past it, `staging_stale: false` and `cleanup_enabled: true`.
+/// Kept apart from `metrics`, which returns openraft's `RaftMetrics` unchanged.
+async fn eviction_cleanup(
+    GroupNode(node): GroupNode,
+) -> Result<Json<EvictionCleanup>, (StatusCode, String)> {
+    node.eviction_cleanup().await.map(Json).map_err(|e| {
+        let message = format!("{e:#}");
+        tracing::warn!(group = %node.group_id, error = %message, "eviction-cleanup failed");
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
+    })
 }
 
 #[cfg(test)]

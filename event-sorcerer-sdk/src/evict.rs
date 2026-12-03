@@ -202,6 +202,10 @@ pub const DEFAULT_MAX_CHUNKS_PER_PASS: usize = 16;
 /// proposals fail with `ForwardToLeader`. It holds no state of its own. Each pass reads the oldest
 /// row of `es_evict_purges` and proposes a chunk for it, so after a leader change the new leader
 /// resumes from the replicated table. One purge at a time, in request order.
+///
+/// Each tick of [`Self::run`] also takes a cleanup step on this member, leader or not, which
+/// removes the log and staging copies of evicted events
+/// ([`EventSorcererNode::clean_up_evicted_copies`]).
 pub struct PurgeManager {
     node: Arc<EventSorcererNode>,
     max_events: u64,
@@ -262,15 +266,34 @@ impl PurgeManager {
         Ok(proposed)
     }
 
-    /// Run passes forever, one every `interval`.
+    /// Run passes forever, one every `interval`, each with a cleanup step
+    /// ([`EventSorcererNode::clean_up_evicted_copies`]).
     ///
     /// Polls rather than being woken: `TtlManager` has no wake mechanism either, and a pass that
     /// finds no ongoing purge is one indexed read. A follower's pass fails with
-    /// `ForwardToLeader` whenever a purge is ongoing; that is routine and logged at debug.
+    /// `ForwardToLeader` whenever a purge is ongoing; that is routine and logged at debug. The
+    /// cleanup step runs first, and its failure does not skip the pass.
+    ///
+    /// While this runs, the node's eviction-cleanup report says `cleanup_enabled: true`.
     pub async fn run(self, interval: Duration) {
+        let _running = self.node.cleanup_loop();
         let mut consecutive_failures = 0u32;
+        let mut cleanup_failures = 0u32;
         loop {
             tokio::time::sleep(interval).await;
+            match self.node.clean_up_evicted_copies().await {
+                Ok(()) => cleanup_failures = 0,
+                Err(e) => {
+                    cleanup_failures += 1;
+                    tracing::warn!(
+                        group = %self.node.group_id,
+                        error = format!("{e:#}"),
+                        consecutive_failures = cleanup_failures,
+                        "cleanup of evicted events' copies failed; copies may remain on this \
+                         member"
+                    );
+                }
+            }
             match self.run_once().await {
                 Ok(_) => consecutive_failures = 0,
                 Err(e) if is_not_leader(&e) => {
