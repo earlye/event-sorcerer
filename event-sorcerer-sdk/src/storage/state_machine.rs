@@ -236,6 +236,14 @@ impl StateMachineStore {
         Ok(read_residue(&conn).map_err(unbox)?)
     }
 
+    /// Records `staged` as this member's staging, without staging any events.
+    #[cfg(test)]
+    pub(crate) async fn write_staged_for_test(&self, staged: &Staged) {
+        let tx = self.db.begin().await.expect("begin");
+        write_staged(&tx, staged).map_err(unbox).expect("write");
+        tx.commit().expect("commit");
+    }
+
     /// Discards the staged checkpoint if openraft would refuse it now
     /// ([`Residue::staging_is_stale`]), and returns it. A stream that stopped with no later one
     /// to resume or replace it leaves its staging behind, and that staging can hold events that

@@ -141,10 +141,10 @@ now removes its own copies.
    `compact_through`, the step asks openraft for a checkpoint while
    none covers the target, and for `purge_log(compact_through)` once
    one does. openraft 0.9.24 drops a checkpoint request while a build
-   runs, and drops the part of a purge past its checkpoint without
-   remembering it, so the step repeats until it is done. A manual purge
-   ignores `max_in_snapshot_log_to_keep`; on the leader it waits only
-   while a replication request reads those entries, and a follower
+   runs, and a policy build can lower a purge that is still waiting
+   (see the race below), so the step repeats until it is done. A manual
+   purge ignores `max_in_snapshot_log_to_keep`; on the leader it waits
+   only while a replication request reads those entries, and a follower
    that falls behind the purge gets a checkpoint instead. A member
    started with chain purges disabled runs no `PurgeManager`, so it
    takes no step, and its log keeps those entries until the checkpoint
@@ -156,13 +156,13 @@ now removes its own copies.
    (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
    So the step does not ask for a checkpoint while a purge it asked for
    has not landed (`purged` below that purge's target), which matters
-   when a second purge completes soon after the first. Nor does it ask
-   for the purge while a build may be running. openraft does not report
-   a running build, so the step infers one:
-   a build it asked for may run until openraft's checkpoint changes,
-   and a policy build may run while the policy's condition holds
-   (`committed` at least `every_entries` past the checkpoint). In that
-   case the step asks for a checkpoint instead of the purge.
+   when a second purge completes soon after the first; it asks for that
+   purge again instead. Nor does it ask for a purge while a build may
+   be running. openraft does not report a running build, so the step
+   infers one: a build it asked for may run until openraft's checkpoint
+   changes, and a policy build may run while the policy's condition
+   holds (`committed` at least `every_entries` past the checkpoint).
+   In that case the step asks for a checkpoint instead of the purge.
 4. **Stale staging is discarded.** `Staged` records the `last_log_id`
    from the checkpoint's header document. The same step discards
    staging whose `last_log_id` is at or before the member's
@@ -199,8 +199,8 @@ What this leaves:
   `every_entries` past the purge target, so the policy's own purge
   lands at or past the target, unless `keep_entries` is larger than
   `every_entries`. In that case a debug build fails the `debug_assert`;
-  a release build lowers the waiting purge, and the next step asks
-  again.
+  a release build lowers the waiting purge, and the next step asks for
+  it again.
 
 Rejected: waking the step from `apply()` through a channel, which a
 restart loses; deleting chain members from staging directly, since
