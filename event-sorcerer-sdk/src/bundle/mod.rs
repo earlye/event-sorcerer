@@ -19,6 +19,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub mod document;
 pub mod validate;
 
 /// The envelope's own media type, deliberately **not** `multipart/mixed`.

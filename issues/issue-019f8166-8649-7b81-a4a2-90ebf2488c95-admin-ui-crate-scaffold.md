@@ -17,9 +17,15 @@ Scope:
 - `SecurityContext` + injected bearer-token-resolution trait wiring
   (`issue-019f6762-...-minimal-admin-scoped-authz.md`), enforced at
   this crate's own HTTP boundary.
-- Base HTMX + `htmx-ext-ws` page shell wired to the group's live-update
-  WS route, so the two views built on top have a working
-  out-of-band-swap target to hook into — no view-specific content yet.
+- Base HTMX + `htmx-ext-ws` page shell wired to live updates from the
+  instance's client WebSocket (`GET /ws/v1`, one connection per client
+  that carries every subscription; see
+  `docs/adr/0012-one-multiplexed-websocket-per-client.md`), so the two
+  views built on top have a working out-of-band-swap target to hook
+  into — no view-specific content yet. The socket speaks MIME documents
+  rather than HTML fragments, so the page cannot point `htmx-ext-ws`
+  at it directly; whether this crate relays it, or the page uses a
+  small script instead, is for this issue to decide.
 - `handlebars` template setup: base layout partial only, no view
   partials.
 - A routing skeleton with a mount point for the Events tab and generic
@@ -61,7 +67,8 @@ Paused mid-`md-issue-fix` (2026-07-21) — see Grill Log below for why.
 Re-run `/md-issue-fix` on this issue once all three `Blocked by` issues
 above have real Rust implementations (not just resolved designs), so
 this crate can be a genuine `client-sdk` consumer against a live WS
-route instead of a stub.
+route instead of a stub. The WebSocket itself now exists (`GET /ws/v1`,
+from `single-multiplexed-websocket-api`); `client-sdk` does not yet.
 
 Open thread for next grill session: whether a partial scaffold (crate
 skeletons, handlebars base layout only, no router/WS logic) is worth

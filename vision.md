@@ -1223,9 +1223,10 @@ deployment nuance:
    over loopback just to talk to yourself in-process, which is both
    wasteful and friction-prone on iOS specifically.
 2. **`api`** — a thin HTTP/WS shell around `event-sorcerer-sdk`, translating
-   the wire protocol (`POST /events/v1/{group}`, `GET`/WS
-   `/topics/v1/{group}/{topic}/subscribe`, `GET
-   /topics/v1/{group}/{topic}[/entry/{id}]`) into direct calls against
+   the wire protocol (`POST /events/v1/{group}`, `GET
+   /topics/v1/{group}/{topic}[/entry/{id}]`, and the one multiplexed
+   WebSocket per client at `GET /ws/v1`, which carries subscriptions and
+   publishes for every group on the instance) into direct calls against
    it. This is "the
    event-sorcerer binary" as described
    everywhere else in this doc — for k8s/docker-compose/laptop-as-
@@ -1237,7 +1238,9 @@ deployment nuance:
    service."
 3. **`client-sdk`** — the client side of `api`'s wire protocol, for
    anyone consuming a *remote* instance rather than embedding a local
-   one.
+   one. Its `Connection` is that one WebSocket, and each `Subscription`
+   is tagged within it
+   (`docs/adr/0012-one-multiplexed-websocket-per-client.md`).
 
 <a name="replicator-is-a-client-sdk-consumer"></a>
 **This reuses itself: the replicator is just a `client-sdk`
@@ -1463,7 +1466,9 @@ Every route is versioned (`v1`) and scoped by `{group}`, since one
 instance can host multiple groups (`8245`) and every route touching a
 topic or projection needs to know which group's namespace it's
 addressing — extended consistently here from the group-scoping the
-projection routes below were specified with.
+projection routes below were specified with. The one exception is the
+client WebSocket, `GET /ws/v1`: it serves every group that the
+instance holds, so each message on it names its own group instead.
 
 <a name="publish-assigns-raft-sequence"></a>
 - **`POST /events/v1/{group}`** — publish one event, or an atomic
@@ -1501,23 +1506,30 @@ projection routes below were specified with.
 because one bundle can span topics; every plain-HTTP read is scoped to
 one topic, under `/topics/v1`, whether that topic is an ordinary event
 stream or a projection type
-(`docs/adr/0010-topics-and-projection-types-are-one-concept.md`). The
-subscribe WebSocket can also carry group-scoped publishes; whether it
-should is open in
-`issues/issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md`.
-A topic's sub-resources (`entry/{id}`, `entry/{id}/links`,
-`subscribe`) have fixed names after the topic segment, so they never
-compete with a topic name or an id.
+(`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
+Subscribing, and publishing alongside it, happen on the client
+WebSocket below, which is not scoped to a topic or a group. A topic's
+sub-resources (`entry/{id}` and `entry/{id}/links`) have fixed names
+after the topic segment, so they never compete with a topic name or an
+id.
 
-- **`GET /topics/v1/{group}/{topic}/subscribe`** (upgraded to
-  WebSocket) — subscribe to one topic's event stream, cursor-based and
-  filterable (see Subscribing: WebSocket, cursors, and filtering,
-  below). The same connection carries ack/nack and follow-on events
-  back to the server (Event handlers), and can equally be used to
-  publish independently of any subscription, since a bundle publish is
-  the identical wire shape regardless of transport. On a projection
-  type, it streams the current rows and then each upsert, delete or
-  `left-view` (Subscribing, below).
+<a name="client-websocket"></a>
+- **`GET /ws/v1`** (upgraded to WebSocket) — one connection per client
+  per instance, carrying all of that client's subscriptions and, if it
+  wants, its publishes, for every group that the instance holds
+  (`docs/adr/0012-one-multiplexed-websocket-per-client.md`). Each
+  binary message is one MIME document in the format that checkpoints
+  already use (`docs/adr/0011-checkpoints-stream-as-mime-documents.md`),
+  and control travels in reserved `es-meta-` headers (see Subscribing:
+  WebSocket, cursors, and filtering, below). A subscription names a
+  group and either one topic or the whole group, and is cursor-based.
+  A `publish` document carries the same bundle as a `POST
+  /events/v1/{group}` body and is answered with the same
+  `multipart/mixed` response, so ack/nack and follow-on events go back
+  over the connection that delivered the event (Event handlers).
+  `POST /events/v1/{group}` stays, as a second way to publish. On a
+  projection type, a subscription streams the current rows and then
+  each upsert, delete or `left-view` (Subscribing, below).
 - **`GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}`** — point-lookup one
   event by id, plain HTTP (no WebSocket upgrade), for a client that
   just wants a single fetch — walking `es-links` one hop at a time,
@@ -1540,17 +1552,17 @@ compete with a topic name or an id.
   point lookup.
 - **`GET`/`HEAD /topics/v1/{group}/{topic}`** (no `/entry/{id}`) — the
   topic's own path, for a bounded *range* instead of one event:
-  `?since=`/`?until=`/`?length=`, reusing subscribe's bounding
-  vocabulary. Returns a `multipart/mixed` bundle (one part
+  `?since=`/`?until=`/`?length=`, the same bounds that a WebSocket
+  subscription takes. Returns a `multipart/mixed` bundle (one part
   per event in range — full envelope for `GET`, headers-only for
   `HEAD`), composing three already-established mechanisms (bounding
   params, `multipart/mixed`, the `GET`/`HEAD` distinction) rather than
   adding new wire vocabulary. Plain HTTP, not a WebSocket upgrade —
-  deliberately not a replacement for the WS-based bounded subscribe;
+  deliberately not a replacement for a bounded WebSocket subscription;
   this is for a client that wants a one-shot page and is done (a
-  `curl` call from a shell script, say), where the WS path is for a
+  `curl` call from a shell script, say), where a subscription is for a
   client that wants history *then* a seamless transition into live
-  tailing in one continuous connection. Both are legitimate, serving
+  tailing on one continuous connection. Both are legitimate, serving
   different intents, not redundant with each other.
 - **`PUT /projections/v1/{group}/{type}/{id}`** — ~~external projectors
   write derived entity state~~ **removed: projection writes are now
@@ -1828,55 +1840,111 @@ base64 encoding (~33% overhead, plus encode/decode cost) purely to fit
 the transport — an asymmetry against `POST`'s raw-bytes body that
 WebSocket's binary frames avoid entirely.
 
-**One subscribe connection is scoped to one topic**, not a whole
-group: `GET /topics/v1/{group}/{topic}/subscribe` (upgraded to
-WebSocket). A client wanting several topics opens several connections
-— consistent with a topic already being the physically addressable,
-independently-queryable unit everywhere else in this design (Data
-storage model).
+<a name="one-websocket-per-client"></a>
+**One WebSocket per client carries every subscription**, not one
+connection per topic: `GET /ws/v1` (upgraded to WebSocket). The
+connection is scoped to the instance, and each subscription on it is
+tagged with an id that the client chooses and names a group and either
+one topic or the whole group. In order of weight, the reasons are:
+fewer connections for proxies and firewalls at customer sites to
+throttle or drop; delivery across topics in group-log order from one
+cursor; fewer handshakes and authorization checks; and the `client-sdk`
+shape of one `Connection` with many `Subscription`s. Leaving room under
+the browser's cap on WebSockets is a supporting reason
+(`docs/adr/0012-one-multiplexed-websocket-per-client.md`). Ordering and
+cursors stay per group; nothing promises an order between groups. A
+request naming a group that the instance does not hold gets an `error`
+for that request alone, and the connection stays open. Forwarding to
+another instance is not part of this.
 
-**Cursor-based, not push-only: `?since={log_index}`.** A subscribe
-connection streams everything after `since` first (paged history,
-reusing the topic's own gap-free `log_index` ordering — no separate
-pagination-token scheme needed), then transitions to live delivery
-once it catches up to the topic's current high-water mark, all over
-the same connection. This is what "catch-up on reconnect" (Fog of war)
-actually is: a client remembers the last `log_index` it saw and
-reconnects with that as `since` — there's no protocol-level automatic
-resume (unlike SSE's `Last-Event-ID`, which WebSocket has no
+**Subscriptions are opt-in.** Connecting delivers nothing. A client
+receives only events from the subscriptions it opened, after each one's
+cursor, and only after the event commits and is applied. A publisher
+sees its own events only if it is subscribed to them.
+
+**Cursor-based, not push-only: `es-meta-since={log_index}`.** A
+subscription streams everything after `since` first, then moves to live
+delivery, all over the same connection. The cursor is a position in the
+group log, not in the topic, so a topic subscriber's cursor moves past
+events of other topics too. History is read lazily, a page at a time,
+only as fast as the socket takes it, and a `caught-up` document marks
+where history ends and the live tail begins. The live tail is driven by
+`last_applied` moving in openraft's metrics: openraft only orders and
+applies log entries, so the server then reads the store from each
+subscription's cursor. This is what "catch-up on reconnect" (Fog of
+war) actually is: a client remembers the `es-meta-log-index` and
+`es-meta-part` of the last event it saw, and subscribes again with them
+as `es-meta-since` and `es-meta-since-part`. `since` alone skips the
+rest of that entry. There's no protocol-level
+automatic resume (unlike SSE's `Last-Event-ID`, which WebSocket has no
 equivalent of), so this bookkeeping is the client's own responsibility.
 
-**Optional bounding: `until={log_index}`, `until={iso-timestamp}`,
-`length={n}`.** Without any of these, a connection stays open
-indefinitely (history, then live). With one or more, the server closes
-the connection once the bound is reached instead of transitioning to
-live delivery — useful for a one-shot bounded read (the admin UI's
-Linear event history view paging through a fixed window) without
-needing a separate non-WebSocket read path. If more than one bound is
-given, whichever is reached first ends the stream.
+**Optional bounding: `es-meta-until={log_index}`,
+`es-meta-until={iso-timestamp}`, `es-meta-length={n}`.** Without any of
+these, a subscription stays open indefinitely (history, then live).
+With one or more, the server sends `end` for that subscription once the
+bound is reached — useful for a one-shot bounded read (the admin UI's
+Linear event history view paging through a fixed window). If more than
+one bound is given, whichever is reached first ends the subscription.
+`length` counts delivered events, and an index `until` is inclusive. A
+time `until` ends the subscription at the first event ingested after
+that time. The connection stays open after `end`, and a client can end
+a subscription early with `unsubscribe`, which is also answered with
+`end`.
+
+**A slow subscriber is dropped, not buffered without bound.** Beyond
+TCP there is no flow control. A subscription that falls more than a
+configured number of events behind (`--subscription-lag-limit`) after
+`caught-up` gets an `error` with code `lagged`, and only that
+subscription is dropped. The error carries a position
+(`es-meta-log-index` and `es-meta-part`): that of the last event
+delivered or, if none was, where the subscription started. The client
+subscribes again with those values as `es-meta-since` and
+`es-meta-since-part`, because the last event delivered can be partway
+through a multi-part entry. The position is absent only when the
+subscription started at the start of the log and delivered nothing; the
+client then subscribes again without a `since`. Lag is measured only
+when a read returns a full page of 64 events, so a subscription fewer
+than 64 events behind
+is never dropped, whatever the limit. A shared read-ahead
+for many subscribers to one topic is left out, because turso's page
+cache and the OS file cache already absorb repeated reads.
+
+**Which events a subscription delivers is decided by a delivery stage
+that belongs to that subscription.** A stage sees committed events in
+log order, with the clock, and may pass, drop or hold them, moving the
+cursor past every event it is offered, so an event that it holds or
+drops is not read again. It never reorders or invents events:
+inventing events is a projector's job. Two stages exist: one delivers a
+single topic, the other the whole group. The boundary is there so that compaction that a
+subscriber asks for (at most one update per `es-id` every 2 seconds
+for a phone on a weak link, say) can be added without changing the
+protocol
+(`issues/issue-01a23da3-31de-7895-b4aa-48a9615038cf-delivery-time-subscription-compaction.md`).
 
 **Filtering reuses the Projections API's selection-set syntax
-(`c745`), not a new grammar**: `?query=events(where: {event-kind:
-"foo"})`, the same GraphQL-selection-set-derived mechanism already
-used for collection filtering on `GET /topics/v1/{group}/{topic}` for
-a projection type. One filter-expression implementation serves both
-read paths; the exact grammar is specified wherever that mechanism is
-designed in full, not duplicated here.
+(`c745`), not a new grammar**: a subscription's filter is the same
+GraphQL-selection-set-derived expression (`events(where: {event-kind:
+"foo"})`) that `?query=` takes for collection filtering on `GET
+/topics/v1/{group}/{topic}` for a projection type. One
+filter-expression implementation serves both read paths; the exact
+grammar is specified wherever that mechanism is designed in full, not
+duplicated here. Filtering is not built yet.
 
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not
-history.** A projection type is a topic, so the same route subscribes
-to it, but what flows differs. An applied `projection-entry.upserted`
+history.** A projection type is a topic, so a `subscribe` that names
+it works the same way, but what flows differs. An applied `projection-entry.upserted`
 replaces a row in `{type}_projections` and leaves no `es_events` row
 (Core model > Projections), so there is no upsert history to page
-through with `?since=`. The subscriber first receives the type's
+through with `since`. The subscriber first receives the type's
 current rows, then `projection-entry.upserted` and
 `projection-entry.deleted` from the live apply tail. A subscriber that
 falls behind receives the current rows again, not every intermediate
 upsert.
 
 <a name="left-view"></a>
-**`?query=` on a projection subscription is compared before and after
+**A filter on a projection subscription is compared before and after
 each write.** It applies to the initial rows and to the live stream.
 For each upsert, the server checks the stored row before the write and
 the new row after it against the filter:
@@ -1900,14 +1968,37 @@ is never a security boundary: which rows an identity may see at all is
 row-level read authorization, which runs before filtering
 (`issue-01a22ae3-...-row-level-projection-read-authz.md`).
 
-**Wire shape per delivered event: two WebSocket frames, not a JSON
-envelope.** A text frame carrying the event's metadata as JSON
-(`es-event-kind`, `es-id`, `es-topic`, `es-links`, `es-positions`,
-`es-hop-count` — the local position arrives inside `es-positions`
-rather than as a bare `log_index` field),
-immediately followed by a binary frame carrying the raw, untouched
-payload — leaning on WebSocket's own frame boundaries for structure
-rather than inventing a custom length-prefixed packing format.
+<a name="websocket-wire-format"></a>
+**Wire shape: one MIME document per binary WebSocket message, in both
+directions, not JSON.** Each message is byte-for-byte a document of the
+format that checkpoints stream in
+(`docs/adr/0011-checkpoints-stream-as-mime-documents.md`), with its
+`Content-Length`, so one parser reads checkpoints, socket traffic, and
+`POST` and `GET` bodies. There are no text messages, because a text
+message must be valid UTF-8 and event bodies can be arbitrary bytes;
+browser dev tools can still show the headers by displaying a binary
+message as UTF-8. Control travels in headers under the reserved
+`es-meta-` prefix, which published parts may not carry: `es-meta-op`
+names the operation, `es-meta-sub` and `es-meta-req` carry the
+subscription id and publish request id that the client chose,
+`es-meta-group` and `es-meta-topic` say what a request is for, and
+`es-meta-since` (with `es-meta-since-part` to start partway through an
+entry), `es-meta-until` and `es-meta-length` bound a subscription.
+
+- **The client sends** `subscribe` (no `es-meta-topic` means the whole
+  group), `unsubscribe`, and `publish`, whose headers and body are what
+  a `POST /events/v1/{group}` request carries, limited to
+  `--max-bundle-bytes`.
+- **The server sends** one document per delivered event: the event's
+  envelope headers (`es-event-kind`, `es-id`, `es-topic`, `es-links`,
+  `es-positions` ending in the event's own position, and
+  `es-hop-count`), the bookkeeping that a checkpoint carries
+  (`es-meta-log-index`, `es-meta-part`, `es-meta-ingested-at`,
+  `es-meta-delete-after`), and `es-meta-sub`, then the raw, untouched
+  payload as the body. It also sends `published` (the `POST` response
+  body, for one `es-meta-req`), `caught-up`, `end`, and `error`, which
+  carries `es-meta-code` and a text message and ends only the
+  subscription or request it names.
 
 ### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event
 
@@ -1915,10 +2006,10 @@ rather than inventing a custom length-prefixed packing format.
 follow-ons attached (Event handlers) — are the same primitive: a
 bundle of one or more event parts, submitted as `Content-Type:
 multipart/mixed`.** This holds over both transports identically: the
-exact same bytes are valid as a `POST` request body or a WebSocket
-message payload, so one parser/generator implementation serves both,
-with no divergence between "the `POST` format" and "the WebSocket
-format." A single event never needs the `multipart` wrapper at all —
+exact same bytes are valid as a `POST` request body or as the body of a
+`publish` document on the WebSocket, so one parser/generator
+implementation serves both, with no divergence between "the `POST`
+format" and "the WebSocket format." A single event never needs the `multipart` wrapper at all —
 that's purely additive once there's more than one part to bundle, so
 the common case (one event) stays exactly as already specified.
 
@@ -2000,9 +2091,10 @@ supported:
 - **Pull**: `GET` a projection directly when a client just needs
   current state and doesn't care about staying live.
 - **Push + local projection**: `GET` an initial projection, then
-  subscribe over WebSocket and run the same kind of projector logic
-  locally to stay continuously up to date — the same subscription
-  mechanism external projectors use, just consumed client-side.
+  subscribe over the client's WebSocket and run the same kind of
+  projector logic locally to stay continuously up to date — the same
+  subscription mechanism external projectors use, just consumed
+  client-side.
 - **Projection subscription**: subscribe to the projection type
   itself and receive its current rows, then each upsert, delete or
   `left-view` as the server applies writes (Subscribing, above). The
@@ -2010,6 +2102,16 @@ supported:
   when a client needs the source events or the projector logic itself
   — working offline, optimistic updates, or a projection the server
   does not keep.
+
+<a name="client-holds-one-connection"></a>
+**A client holds one WebSocket per instance, whatever it consumes.**
+Every subscription that a client opens, for any topic or projection
+type in any group that the instance holds, shares that one connection,
+and the client can publish on it too
+(`docs/adr/0012-one-multiplexed-websocket-per-client.md`). A browser tab
+that follows four topics therefore uses one socket, not four. Plain
+`GET` reads and `POST` publishes stay available beside it for a client
+that does not want a connection at all.
 
 ## Event handlers: ack, nack, and atomic follow-on events
 

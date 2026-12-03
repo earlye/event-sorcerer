@@ -75,6 +75,10 @@ This ADR records how they were settled (grill of 2026-11-29).
    - `GET /topics/v1/{group}/{topic}/entry/{id}` reads one entry: an
      event by id, or one projected entity.
    - `GET /topics/v1/{group}/{topic}/subscribe` subscribes.
+     **Superseded** by
+     `docs/adr/0012-one-multiplexed-websocket-per-client.md`: a client
+     subscribes on its one WebSocket, `GET /ws/v1`, and this route was
+     never built.
    - Writes stay `POST /events/v1/{group}`, because a write is scoped
      to the group: one bundle can span topics.
    - `/projections/v1` is dropped. Topic metadata needs no route of its
@@ -132,7 +136,9 @@ This ADR records how they were settled (grill of 2026-11-29).
 - The existing read routes in `api` move from
   `/events/v1/:group/:topic[/:id]` to
   `/topics/v1/:group/:topic[/entry/:id]`. The subscribe route, when it
-  is built, is `/topics/v1/:group/:topic/subscribe`.
+  is built, is `/topics/v1/:group/:topic/subscribe`. (**Superseded** by
+  `docs/adr/0012-one-multiplexed-websocket-per-client.md`: subscribing
+  is done on `GET /ws/v1` instead.)
 - `docs/adr/0004-one-shared-event-store-table-per-group.md` described
   External-tier projection writes as "skipping consensus entirely".
   That is now true only of a projection type that opts out.

@@ -193,6 +193,21 @@ pub struct Cli {
     #[arg(long, env = "EVENT_SORCERER_MAX_BUNDLE_PARTS")]
     pub max_bundle_parts: Option<usize>,
 
+    /// How many events a live WebSocket subscription may fall behind before it is dropped with a
+    /// `lagged` error. The client then subscribes again with `es-meta-since` and
+    /// `es-meta-since-part` set to the `es-meta-log-index` and `es-meta-part` that the error
+    /// carries: those of the last event delivered or, if none was, where the subscription
+    /// started. They are absent only when the subscription started at the start of the log and
+    /// delivered nothing, and the client then subscribes again without them. Lag is measured only
+    /// when a read returns a full page of 64 events, so a subscription fewer than 64 events behind
+    /// is never dropped, whatever this limit is.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_SUBSCRIPTION_LAG_LIMIT",
+        default_value_t = routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    )]
+    pub subscription_lag_limit: u64,
+
     /// How often this node runs a TTL eviction pass for each group, in seconds. Zero disables
     /// it.
     ///
