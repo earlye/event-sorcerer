@@ -1,5 +1,11 @@
 # Retire the toy /client routes
 
+> **Deferred 2026-12-03:** blocked on
+> `issues/issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md`.
+> Once that lands, retire `/client/*` by reducing the tests to `/ws/v1`
+> (or whatever route that issue settles on), not to `/events/v1` and
+> `/topics/v1`. The migration plan below predates this decision.
+
 ## Context
 
 `POST /client/{group}/write` and `GET /client/{group}/read` are the toy
@@ -32,3 +38,15 @@ is a thin wrapper that converts the outcomes to JSON.
 - `api/src/routes/events.rs` — `events::publish`, which both write
   routes share.
 - `api/tests/cluster.rs`, `api/tests/topics_read.rs` — the callers.
+
+## Grill Log
+
+### 2026-12-03
+
+- Q: What replaces `GET /client/{group}/read`? The options were to
+  delete it and have tests call `node.read_events()` in-process, to add
+  a group-wide HTTP read route, or to make several `/topics/v1` reads.
+  — A: None yet. Defer the whole issue until after a93467 (the single
+  multiplexed WebSocket API), then reduce the tests to `/ws/v1` or
+  whatever route that issue ends up with. A migration to the current
+  HTTP routes now would only be redone.
