@@ -1,6 +1,6 @@
-//! The plain-HTTP topic reads, `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` and
-//! `GET`/`HEAD /topics/v1/{group}/{topic}`, driven over real HTTP against a single-member group
-//! whose events were published through `/client/{group}/write`.
+//! The plain-HTTP topic reads, `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` with its
+//! `/links` routes, and `GET`/`HEAD /topics/v1/{group}/{topic}`, driven over real HTTP against a
+//! single-member group whose events were published through `/client/{group}/write`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -533,5 +533,119 @@ async fn the_read_routes_coexist_with_the_subscribe_route() {
             .await;
         assert_eq!(lookup.status(), StatusCode::OK, "{topic}");
         assert_eq!(lookup.text().await.unwrap(), body, "{topic}");
+    }
+}
+
+/// Publishes an event in `topic` whose `es-links` is `links`, and returns its id.
+async fn publish_linking(server: &Server, topic: &str, links: serde_json::Value) -> String {
+    let id = Uuid::now_v7().to_string();
+    server
+        .publish(
+            topic,
+            &id,
+            "linking",
+            &[(bundle::ES_LINKS, &links.to_string())],
+        )
+        .await;
+    id
+}
+
+/// `(es-id, es-link-key)` for each part of a links response, in order.
+async fn links_at(server: &Server, path: &str) -> Vec<(String, String)> {
+    parts_in(server.get(path).await)
+        .await
+        .into_iter()
+        .map(|(headers, _)| {
+            (
+                headers.get(bundle::ES_ID).expect("es-id").to_string(),
+                headers
+                    .get(bundle::ES_LINK_KEY)
+                    .expect("es-link-key")
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Both reverse-link routes return the linking events in position order, each tagged with the
+/// key it matched under. A source in another topic still counts, and one source linking under
+/// two keys appears once per key.
+#[tokio::test]
+async fn the_links_routes_return_the_events_that_link_to_an_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let target = Uuid::now_v7().to_string();
+    server.publish("orders", &target, "target", &[]).await;
+    let other = Uuid::now_v7().to_string();
+    server.publish("orders", &other, "other", &[]).await;
+
+    let physical =
+        publish_linking(&server, "orders", serde_json::json!({"physical": target})).await;
+    publish_linking(&server, "orders", serde_json::json!({"physical": other})).await;
+    let both = publish_linking(
+        &server,
+        "invoices",
+        serde_json::json!({"actor": target, "on behalf": target}),
+    )
+    .await;
+
+    let all = format!("/topics/v1/{GROUP}/orders/entry/{target}/links");
+    assert_eq!(
+        links_at(&server, &all).await,
+        [
+            (physical.clone(), "physical".to_string()),
+            (both.clone(), "actor".to_string()),
+            (both.clone(), "on%20behalf".to_string()),
+        ]
+    );
+
+    let parts = parts_in(server.get(&all).await).await;
+    assert_eq!(parts[0].0.get(bundle::ES_TOPIC), Some("orders"));
+    assert_eq!(parts[1].0.get(bundle::ES_TOPIC), Some("invoices"));
+    assert_eq!(parts[0].1, b"linking");
+
+    assert_eq!(
+        links_at(&server, &format!("{all}/physical")).await,
+        [(physical, "physical".to_string())]
+    );
+    // The key is a path segment, so a key with a space is percent-encoded there too.
+    assert_eq!(
+        links_at(&server, &format!("{all}/on%20behalf")).await,
+        [(both, "on%20behalf".to_string())]
+    );
+    assert_eq!(
+        links_at(&server, &format!("{all}/nobody-uses-this")).await,
+        Vec::<(String, String)>::new()
+    );
+}
+
+/// An entry that nothing links to is an empty bundle. An entry the topic does not hold is a 404
+/// on both routes, as it is for the point lookup.
+#[tokio::test]
+async fn the_links_routes_are_empty_for_an_unlinked_entry_and_404_for_a_missing_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "x", &[]).await;
+
+    for path in [
+        format!("/topics/v1/{GROUP}/orders/entry/{id}/links"),
+        format!("/topics/v1/{GROUP}/orders/entry/{id}/links/physical"),
+    ] {
+        assert_eq!(server.ids_at(&path).await, Vec::<String>::new(), "{path}");
+    }
+
+    let unknown = Uuid::now_v7();
+    for path in [
+        format!("/topics/v1/{GROUP}/orders/entry/{unknown}/links"),
+        format!("/topics/v1/{GROUP}/orders/entry/{unknown}/links/physical"),
+        format!("/topics/v1/{GROUP}/invoices/entry/{id}/links"),
+        format!("/topics/v1/{GROUP}/invoices/entry/{id}/links/physical"),
+    ] {
+        assert_eq!(
+            server.get(&path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
     }
 }
