@@ -33,7 +33,7 @@ and its reasons are in `docs/adr/0012-one-multiplexed-websocket-per-client.md`.
 - Wire format: each binary WebSocket message is one MIME document, byte-identical to an ADR 0011
   document (`Content-Length` kept). No text frames. Control headers use the reserved `es-meta-`
   prefix: `es-meta-op`, `es-meta-sub`, `es-meta-req`, `es-meta-group`, `es-meta-topic`,
-  `es-meta-since`, `es-meta-until`, `es-meta-length`.
+  `es-meta-since`, `es-meta-since-part`, `es-meta-until`, `es-meta-length`.
   - Client ops: `subscribe` (no `es-meta-topic` means the whole group), `unsubscribe`,
     `publish` (body is the same `multipart/mixed` bundle as a POST body).
   - Server ops: event documents (ADR 0011 event shape plus `es-meta-sub`; they carry
@@ -44,7 +44,10 @@ and its reasons are in `docs/adr/0012-one-multiplexed-websocket-per-client.md`.
   events-api grill (whichever bound is reached first wins; `length` counts delivered events).
   History is read lazily; `caught-up` marks the start of the live tail; `end` closes a bounded
   subscription; a subscription that falls more than N events behind gets `error` code `lagged`
-  with its last delivered position and is dropped.
+  with its last delivered position (`es-meta-log-index` and `es-meta-part`) and is dropped.
+  The client resumes with both, as `es-meta-since` and `es-meta-since-part`; `since` alone
+  would skip the rest of a multi-part entry. (`es-meta-since-part` was added in self-review;
+  the grill answer below that says "resubscribes with `since`" predates it.)
 - Live tail: driven by openraft's metrics channel (`last_applied`), then a store read from each
   subscription's cursor.
 - Fan-out: an internal per-subscription delivery-stage trait. Stages see committed events in
