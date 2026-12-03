@@ -50,7 +50,6 @@ use crate::types::AppResponse;
 use crate::types::GroupId;
 use crate::types::Node;
 use crate::types::NodeId;
-use crate::types::PartOutcome;
 use crate::types::TypeConfig;
 
 /// The tables this store writes, and nothing else does.
@@ -78,6 +77,14 @@ const META_LAST_APPLIED_LOG: &str = "last_applied_log";
 const META_LAST_MEMBERSHIP: &str = "last_membership";
 /// The [`Staged`] checkpoint that this member is receiving, if any.
 const META_STAGED_CHECKPOINT: &str = "staged_checkpoint";
+
+/// One event that links to a target, and the link key it links under. A source that links to
+/// the same target under two keys is two `Link`s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub key: String,
+    pub source: StoredEvent,
+}
 
 /// Same ownership shape as `LogStore` (a `Handle`, `Clone`, traits implemented directly on the
 /// type) rather than requiring callers to wrap this in an external `Arc` — the two stores are
@@ -121,6 +128,34 @@ impl StateMachineStore {
     pub async fn read_event(&self, topic: &str, id: &str) -> anyhow::Result<Option<StoredEvent>> {
         let conn = self.db.read().await?;
         event_store::read_one(&conn, topic, id).map_err(anyhow::Error::from)
+    }
+
+    /// The event with this id, in whatever topic it is stored, if this member has it.
+    pub async fn read_event_by_id(&self, id: &str) -> anyhow::Result<Option<StoredEvent>> {
+        let conn = self.db.read().await?;
+        event_store::read_by_id(&conn, id).map_err(anyhow::Error::from)
+    }
+
+    /// The events that link to the event `target_id` in `topic`, each with the link key it
+    /// matched under, or `None` if `topic` holds no such event. Both queries run under the same
+    /// `read()` lock, so no apply can land between them.
+    pub async fn links_to(
+        &self,
+        topic: &str,
+        target_id: &str,
+        link_key: Option<&str>,
+    ) -> anyhow::Result<Option<Vec<Link>>> {
+        let conn = self.db.read().await?;
+        if event_store::read_one(&conn, topic, target_id)?.is_none() {
+            return Ok(None);
+        }
+        let links = event_store::links_to(&conn, target_id, link_key)?;
+        Ok(Some(
+            links
+                .into_iter()
+                .map(|(key, source)| Link { key, source })
+                .collect(),
+        ))
     }
 
     /// The events this member has stored in `topic` within `range`, in position order.
@@ -412,10 +447,14 @@ where
 
     for entry in entries {
         let log_id = *entry.get_log_id();
-        let mut outcomes: Vec<PartOutcome> = Vec::new();
+        let empty = AppResponse {
+            index: log_id.index,
+            ingested_at: None,
+            parts: Vec::new(),
+        };
 
-        match entry.payload {
-            EntryPayload::Blank => {}
+        let response = match entry.payload {
+            EntryPayload::Blank => empty,
             EntryPayload::Normal(req) => {
                 // Gate 2. The bundle's parts are demuxed into the event store here and the raw
                 // message is not retained: the RAFT log already holds the stamped bundle — every
@@ -426,22 +465,19 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                outcomes =
-                    demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?;
+                demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
                 write_sm_meta(tx, META_LAST_MEMBERSHIP, &stored)?;
+                empty
             }
-        }
+        };
 
         // The order within the transaction does not matter: the entry and `last_applied_log`
         // commit together.
         write_sm_meta(tx, META_LAST_APPLIED_LOG, &log_id)?;
-        responses.push(AppResponse {
-            index: log_id.index,
-            parts: outcomes,
-        });
+        responses.push(response);
     }
     Ok(responses)
 }

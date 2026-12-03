@@ -43,7 +43,7 @@ deterministic input.
 **The dedup half.** Duplicate detection is `INSERT ... ON CONFLICT
 (id) DO NOTHING` against the live event rows, and the dedup window is
 deliberately the event's own retention rather than the log's:
-`issue-019f6760-...-events-api.md#dedup-against-live-event-rows` — "Not against
+`resolved-019f6760-...-events-api.md#dedup-against-live-event-rows` — "Not against
 `raft_events` — against the target topic's own `{topic-id}_events`
 table, whose retention matches that topic's own TTL rather than RAFT's
 independent compaction cadence." (Written before
@@ -496,7 +496,7 @@ is deferred rather than answered:**
 ## Relevant files
 
 - `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
-  dedup's substrate and window (`issue-019f6760-...-events-api.md#dedup-against-live-event-rows`).
+  dedup's substrate and window (`resolved-019f6760-...-events-api.md#dedup-against-live-event-rows`).
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   — the chunking and pacing design (`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), the uniform eviction
   query (`issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`), and the Atomic-tier determinism argument this

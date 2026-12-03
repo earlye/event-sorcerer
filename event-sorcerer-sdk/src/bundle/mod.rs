@@ -35,6 +35,12 @@ pub const ENVELOPE_MEDIA_TYPE: &str = "multipart/x-es-bundle";
 /// Rejected by [`validate`] if it appears on a part — silently ignoring it would let a caller
 /// believe they had set per-part atomicity.
 pub const ES_ATOMIC: &str = "es-atomic";
+/// Outer-only: whether the publish response reports where a `duplicate` part's stored copy sits
+/// (`true`, the default) or skips that lookup and reports the bare outcome (`false`). It shapes
+/// only the response, so `apply()` ignores it. Gate 1 checks its value and placement as it does
+/// [`ES_ATOMIC`]'s, so that a caller who sets it on a part, or misspells a value, is told rather
+/// than ignored; see [`GATE_ONE_OUTER_ONLY_HEADERS`] for why only Gate 1 does.
+pub const ES_GET_DUPLICATE_POSITION: &str = "es-get-duplicate-position";
 /// Outer-only: the leader's single clock reading, stamped before the bundle is parsed so the
 /// replicated bytes carry it. Every replica derives per-event `observed-at` and `delete_after`
 /// from this one value rather than reading its own clock, which would diverge.
@@ -58,6 +64,14 @@ pub const ES_HOP_COUNT: &str = "es-hop-count";
 /// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`].
 pub const ES_TTL: &str = "es-ttl";
 
+/// Publish response only: what became of one submitted part, `applied`, `duplicate` or
+/// `rejected`.
+pub const ES_OUTCOME: &str = "es-outcome";
+/// Publish response only: why a part was rejected, percent-encoded, since it is free text.
+pub const ES_REASON: &str = "es-reason";
+/// Reverse-link reads only: the link key under which a returned event links to the target.
+pub const ES_LINK_KEY: &str = "es-link-key";
+
 pub const CONTENT_TYPE: &str = "content-type";
 
 /// Reserved for the store's own bookkeeping, which a checkpoint carries beside each event's
@@ -65,8 +79,17 @@ pub const CONTENT_TYPE: &str = "content-type";
 /// under this prefix, so that a follower can tell the two apart by name alone.
 pub const ES_META_PREFIX: &str = "es-meta-";
 
-/// Header names that are only meaningful on the outer message.
+/// Header names that are only meaningful on the outer message. `apply()` re-checks their
+/// placement on every entry, so this list must not grow: a name added here would reject, on
+/// replay, an older committed entry that carried it on a part. A new outer-only header goes in
+/// [`GATE_ONE_OUTER_ONLY_HEADERS`] instead.
 pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL];
+
+/// Outer-only headers whose placement only Gate 1 checks. Adding a name here cannot change how an
+/// existing log entry replays: `apply()` never checks their placement, and although [`decode`]
+/// sorts them to the outer message of an unwrapped event, as it does [`OUTER_ONLY_HEADERS`], the
+/// leader always replicates a wrapped bundle, which `decode` does not split.
+pub const GATE_ONE_OUTER_ONLY_HEADERS: &[&str] = &[ES_GET_DUPLICATE_POSITION];
 
 /// Header names that describe one event, and so belong on a part rather than on the envelope.
 ///
@@ -83,6 +106,26 @@ pub const PART_ONLY_HEADERS: &[&str] = &[
     ES_HOP_COUNT,
     ES_TTL,
 ];
+
+/// One element of [`ES_POSITIONS`]: an **Event position** and its two timestamps
+/// (`CONTEXT.md`, Event provenance). Every field is required, because an entry travels complete
+/// or not at all; Gate 1 ([`validate::gate_one`]) rejects a part whose entries do not all parse
+/// as this.
+///
+/// Both timestamps are integer milliseconds since the Unix epoch, the same reading
+/// [`ES_INGESTED_AT`] carries. Fields serialize in the order the wire documents them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PositionEntry {
+    pub group: crate::types::GroupId,
+    pub index: u64,
+    pub part: u32,
+    pub topic: String,
+    /// The observing group's own reading.
+    pub observed_at: i64,
+    /// The owning group's reading for this position, set once and forwarded unchanged.
+    pub group_observed_at: i64,
+}
 
 /// Case-insensitive, order-preserving header list.
 ///
@@ -181,10 +224,12 @@ impl<'a> Headers<'a> {
     /// caller's `Content-Type` on the outer message, where [`encode`] must overwrite it with the
     /// envelope type, making a decoded bundle fail to survive a re-encode.
     pub fn partition_outer_only(self) -> (Headers<'a>, Headers<'a>) {
-        let (outer, rest): (Vec<_>, Vec<_>) = self
-            .0
-            .into_iter()
-            .partition(|(k, _)| OUTER_ONLY_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o)));
+        let (outer, rest): (Vec<_>, Vec<_>) = self.0.into_iter().partition(|(k, _)| {
+            OUTER_ONLY_HEADERS
+                .iter()
+                .chain(GATE_ONE_OUTER_ONLY_HEADERS)
+                .any(|o| k.eq_ignore_ascii_case(o))
+        });
         (Headers(outer), Headers(rest))
     }
 
@@ -215,9 +260,10 @@ impl<'a> Part<'a> {
 /// One multipart MIME message carrying 1+ events; one RAFT log entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bundle<'a> {
-    /// Outer-message headers: those describing the *submission* ([`OUTER_ONLY_HEADERS`]) rather
-    /// than any one event. Headers describing an event always live on its part, including for an
-    /// unwrapped single event, which [`decode`] splits by role.
+    /// Outer-message headers: those describing the *submission* ([`OUTER_ONLY_HEADERS`] and
+    /// [`GATE_ONE_OUTER_ONLY_HEADERS`]) rather than any one event. Headers describing an event
+    /// always live on its part, including for an unwrapped single event, which [`decode`] splits
+    /// by role.
     pub headers: Headers<'a>,
     pub parts: Vec<Part<'a>>,
 }
@@ -238,7 +284,18 @@ impl<'a> Bundle<'a> {
     /// `es-atomic`, defaulting to `true`. An unparseable value is *not* silently treated as the
     /// default — [`validate`] rejects it — so this is only meaningful on a validated bundle.
     pub fn is_atomic(&self) -> bool {
-        match self.headers.get(ES_ATOMIC) {
+        self.outer_flag(ES_ATOMIC)
+    }
+
+    /// `es-get-duplicate-position`, defaulting to `true`. Like [`Self::is_atomic`], only
+    /// meaningful on a validated bundle.
+    pub fn gets_duplicate_position(&self) -> bool {
+        self.outer_flag(ES_GET_DUPLICATE_POSITION)
+    }
+
+    /// An outer boolean header that defaults to `true`: anything but `false` reads as `true`.
+    fn outer_flag(&self, name: &str) -> bool {
+        match self.headers.get(name) {
             Some(v) => !v.trim().eq_ignore_ascii_case("false"),
             None => true,
         }
@@ -819,6 +876,18 @@ mod tests {
         headers.push(ES_ID, uuid::Uuid::now_v7().to_string());
         headers.push(ES_TOPIC, topic);
         Part::new(headers, body)
+    }
+
+    /// `apply()` re-checks this list's placement on every log entry, so a name added to it would
+    /// reject, on replay, an older entry that carried that header on a part.
+    #[test]
+    fn outer_only_headers_does_not_grow() {
+        assert_eq!(
+            OUTER_ONLY_HEADERS,
+            [ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL],
+            "OUTER_ONLY_HEADERS must not change; put a new outer-only header in \
+             GATE_ONE_OUTER_ONLY_HEADERS, whose placement only Gate 1 checks"
+        );
     }
 
     #[test]

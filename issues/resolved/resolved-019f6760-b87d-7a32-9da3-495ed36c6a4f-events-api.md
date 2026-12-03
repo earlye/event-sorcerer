@@ -126,11 +126,30 @@ never appears in either route's result.
 
 ## Next steps
 
-Wire shape is fully settled (see Grill Log and the `vision.md`
-sections above); not yet broken into concrete implementation tasks
-(route handlers, `AppRequest` shape change, header parsing/validation,
-`multipart/mixed` encode/decode, WebSocket upgrade + cursor/live-tail
-logic).
+Scope was settled in the 2026-12-02 grill. Most of the publish path
+already exists behind `POST /client/{group}/write`: the bundle codec
+(`event-sorcerer-sdk/src/bundle/mod.rs`), Gate 1
+(`bundle/validate.rs`), Gate 2 dedup (`storage/demux.rs`), and
+`event_store::links_to`. The work for this issue is:
+
+1. Move the body of `client::write` into a shared function, and add
+   `POST /events/v1/{group}` beside `/client/{group}/write`, with the
+   same allow-list, body limit, and gates.
+2. Have `/events/v1` answer with the `multipart/mixed` response that
+   the 2026-12-02 log describes (`es-id`, `es-outcome`, `es-reason`,
+   `es-positions`, and the duplicate lookup with its
+   `es-get-duplicate-position: false` opt-out).
+3. Tighten Gate 1 so that it checks every `es-positions` element for
+   all six fields.
+4. Add a `links_to` method on the node, and the two reverse-link
+   routes under `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`.
+
+Out of scope:
+- Subscribe, tracked in
+  `issue-01a23a0e-11ab-7312-9e35-61a8325e42c6-topic-subscribe-route.md`.
+- Gate 2 topic-exists and authz checks, which wait on the
+  topic-registry and minimal-admin-scoped-authz issues.
+- Retiring `/client/*`, which gets its own cleanup issue.
 
 ## Grill Log
 
@@ -370,3 +389,58 @@ logic), not further design.
   non-deduped so a duplicate arrival's alternate path is merged instead
   of dropped. It also gives hop count first-arrival-wins semantics for
   free.
+
+### 2026-12-02
+
+- Q: Is subscribe (`GET /topics/v1/{group}/{topic}/subscribe`, the
+  WebSocket design in this log's 2026-07-16 entry) in scope for this
+  issue? — A: No. This issue ships the write route, its
+  `multipart/mixed` response, the Gate 1 tightening, and the two
+  reverse-link routes. Subscribe gets its own tracked issue, because
+  `issue-019f6923-...-single-multiplexed-websocket-api.md` may
+  replace the per-topic WebSocket design, and building it now risks
+  throwing it away. Tracked as
+  `issue-01a23a0e-11ab-7312-9e35-61a8325e42c6-topic-subscribe-route.md`.
+- Q: What happens to the toy `/client/{group}/write` and
+  `/client/{group}/read` routes? — A: Keep both. `POST
+  /events/v1/{group}` is added beside them, and the body of
+  `client::write` moves into a shared function that both routes call,
+  so the event-kind allow-list, the body limit, and both gates apply
+  to each route in the same way. `/client/*` stays as the JSON test
+  harness that `api/tests/` depends on in about 30 places. Retiring it
+  is a separate cleanup issue.
+- Q: What does each part of the `multipart/mixed` publish response
+  contain? — A: An empty body, with everything in `es-*` headers:
+  `es-id` (the submitted part's id), `es-outcome`
+  (`applied|duplicate|rejected`), `es-reason` (only on `rejected`),
+  and `es-positions`, a one-element JSON array holding the full
+  `{group, index, part, topic, observed-at, group-observed-at}`
+  object. For a locally published event, both timestamps are the
+  leader's `es-ingested-at` stamp. `applied` always carries a
+  position. `rejected` never does, including every part of an atomic
+  bundle that rolled back. `duplicate` carries the **stored copy's**
+  position by default: the handler looks it up with
+  `read_event_by_id(id)` after the commit, which keeps the 2026-07-15
+  promise that racing duplicates converge on the canonical position.
+  (Self-review changed this lookup from `read_event(topic, id)`:
+  dedup is by `es-id` alone, so the stored copy may be in another
+  topic. Self-review also left the position off an applied part of a
+  kind that is never stored, such as a TTL or evict chunk, because no
+  read can return anything at that position.)
+  A caller can send `es-get-duplicate-position: false` to skip that
+  lookup and get a bare `es-outcome: duplicate`. Like `es-atomic`,
+  that header is accepted only on the outer message, and Gate 1
+  rejects any other value or placement. The response is HTTP 200
+  whenever the entry committed, even if some parts were rejected.
+  Gate 1 failures stay 400, with nothing logged. Rejected
+  alternatives: always skipping the duplicate lookup (it breaks
+  convergence), and a JSON body for each part (it would give outcomes
+  a different wire shape from events).
+- Q: The remaining scope edges? — A: The Gate 2 topic-exists and
+  authz checks are out of scope, because the topic-registry and
+  minimal-admin-scoped-authz issues are still open. The Gate 1
+  `es-positions` check is in scope: every element must have all six
+  fields. The reverse-link routes go at
+  `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`, which
+  confirms the spelling that was derived from ADR 0010. A follow-up
+  issue for retiring `/client/*` gets filed when this issue resolves.

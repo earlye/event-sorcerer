@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::client::submission_error;
+use super::events::submission_error;
 use super::message_from_request;
 use super::GroupNode;
 use super::Groups;

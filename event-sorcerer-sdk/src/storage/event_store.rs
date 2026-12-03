@@ -275,6 +275,19 @@ pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent
     Ok(found)
 }
 
+/// The event with this id, whatever topic it is stored in. Dedup is by id alone (see
+/// [`contains`]), so this is the stored copy that a resubmitted id was deduplicated against.
+pub fn read_by_id(conn: &Conn, id: &str) -> Result<Option<StoredEvent>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!("{SELECT_EVENTS} WHERE id = ?"))?)?;
+    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
+    let mut found = None;
+    stmt.run_with_row_callback(|row| {
+        found = Some(event_at(row, 0)?);
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// Where a bounded read of one topic stops: the `?until=` query parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Until {

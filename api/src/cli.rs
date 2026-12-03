@@ -158,7 +158,8 @@ pub struct Cli {
     ///
     /// A bundle over the limit is rejected with a 400 when it is submitted, before anything is
     /// proposed.
-    /// The transport's body ceiling on `/client/{group}/write` is set from this same value (see
+    /// The transport's body ceiling on the publish routes, `/events/v1/{group}` and
+    /// `/client/{group}/write`, is set from this same value (see
     /// `routes::router`), so a request body that is itself over the limit gets a 413 instead.
     ///
     /// The limit exists because replication has a ceiling. openraft uses
@@ -232,7 +233,8 @@ pub struct Cli {
     )]
     pub evict_chunk_events: u64,
 
-    /// Event kinds that `/client/{group}/write` accepts, as comma-separated glob patterns (`*` and `?`).
+    /// Event kinds that the publish routes, `/events/v1/{group}` and `/client/{group}/write`,
+    /// accept, as comma-separated glob patterns (`*` and `?`).
     /// A bundle with any part whose `es-event-kind` matches none of them is refused with a 400,
     /// and nothing is proposed.
     ///

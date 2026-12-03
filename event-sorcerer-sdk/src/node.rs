@@ -48,6 +48,7 @@ use crate::storage::checkpoint::Staged;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Probe;
+use crate::storage::Link;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
 use crate::storage::StoredEvent;
@@ -376,6 +377,32 @@ impl EventSorcererNode {
     /// follower may not have it yet.
     pub async fn read_event(&self, topic: &str, id: &str) -> anyhow::Result<Option<StoredEvent>> {
         self.state_machine.read_event(topic, id).await
+    }
+
+    /// The event with this id, in whatever topic it is stored, if this member has it stored.
+    /// Dedup is by id alone, so this finds the copy that a resubmitted id was deduplicated
+    /// against even when the resubmission named another topic. A local read, like
+    /// [`Self::read_event`].
+    pub async fn read_event_by_id(&self, id: &str) -> anyhow::Result<Option<StoredEvent>> {
+        self.state_machine.read_event_by_id(id).await
+    }
+
+    /// The events that link to the event `target_id` in `topic`, each with the link key it
+    /// matched under, in position order. `link_key` narrows the result to one key. `None` when
+    /// `topic` holds no event `target_id`, as [`Self::read_event`] would report it. A local read,
+    /// like [`Self::read_event`].
+    ///
+    /// A link whose target was not stored when its source was applied has no edge, so its source
+    /// never appears here.
+    pub async fn links_to(
+        &self,
+        topic: &str,
+        target_id: &str,
+        link_key: Option<&str>,
+    ) -> anyhow::Result<Option<Vec<Link>>> {
+        self.state_machine
+            .links_to(topic, target_id, link_key)
+            .await
     }
 
     /// The events this member has stored in `topic` within `range`, in position order. A local
