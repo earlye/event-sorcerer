@@ -380,4 +380,13 @@ logic), not further design.
   reverse-link routes. Subscribe gets its own tracked issue, because
   `issue-019f6923-...-single-multiplexed-websocket-api.md` may
   replace the per-topic WebSocket design, and building it now risks
-  throwing it away.
+  throwing it away. Tracked as
+  `issue-01a23a0e-11ab-7312-9e35-61a8325e42c6-topic-subscribe-route.md`.
+- Q: What happens to the toy `/client/{group}/write` and
+  `/client/{group}/read` routes? — A: Keep both. `POST
+  /events/v1/{group}` is added beside them, and the body of
+  `client::write` moves into a shared function that both routes call,
+  so the event-kind allow-list, the body limit, and both gates apply
+  to each route in the same way. `/client/*` stays as the JSON test
+  harness that `api/tests/` depends on in about 30 places. Retiring it
+  is a separate cleanup issue.
