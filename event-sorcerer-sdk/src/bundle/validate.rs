@@ -349,10 +349,10 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
         }
 
         // `structural_checks` has already rejected a value that is not a JSON array.
-        let Some(Ok(serde_json::Value::Array(entries))) = part
+        let Some(Ok(entries)) = part
             .headers
             .get(ES_POSITIONS)
-            .map(serde_json::from_str::<serde_json::Value>)
+            .map(serde_json::from_str::<Vec<serde_json::Value>>)
         else {
             continue;
         };
@@ -853,8 +853,8 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     }
 
     /// The `es-positions` element check and the `es-get-duplicate-position` checks are Gate 1
-    /// only. `apply()` re-runs `structural_checks` on every entry, including entries committed
-    /// before these checks existed, so they must not appear there.
+    /// only. `apply()` re-runs `structural_checks` on every logged entry, so adding one of these
+    /// checks there would change how existing entries replay.
     #[test]
     fn structural_checks_do_not_run_the_gate_one_only_checks() {
         let mut part = good_part();

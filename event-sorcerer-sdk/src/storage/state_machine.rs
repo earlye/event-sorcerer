@@ -447,14 +447,14 @@ where
 
     for entry in entries {
         let log_id = *entry.get_log_id();
-        let mut response = AppResponse {
+        let empty = AppResponse {
             index: log_id.index,
             ingested_at: None,
             parts: Vec::new(),
         };
 
-        match entry.payload {
-            EntryPayload::Blank => {}
+        let response = match entry.payload {
+            EntryPayload::Blank => empty,
             EntryPayload::Normal(req) => {
                 // Gate 2. The bundle's parts are demuxed into the event store here and the raw
                 // message is not retained: the RAFT log already holds the stamped bundle — every
@@ -465,14 +465,14 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                response =
-                    demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?;
+                demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
                 write_sm_meta(tx, META_LAST_MEMBERSHIP, &stored)?;
+                empty
             }
-        }
+        };
 
         // The order within the transaction does not matter: the entry and `last_applied_log`
         // commit together.

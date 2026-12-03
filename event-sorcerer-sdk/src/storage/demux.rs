@@ -1338,11 +1338,11 @@ mod tests {
         assert!(stored(&db).is_empty());
     }
 
-    /// An entry committed before Gate 1 checked each `es-positions` element, or
-    /// `es-get-duplicate-position`, still lands when it is replayed. Those checks are Gate 1 only,
-    /// so a member running a newer build applies the entry as the older build did.
+    /// An entry that only the Gate 1-only checks would reject (a malformed `es-positions`
+    /// element, or a misplaced or misspelled `es-get-duplicate-position`) still lands when it is
+    /// replayed, because `apply()` never runs those checks.
     #[test]
-    fn an_entry_that_predates_the_gate_one_only_checks_still_lands() {
+    fn apply_ignores_the_gate_one_only_checks() {
         let db = store();
         let mut part = event(&id(1), "alpha", "x");
         part.headers.push(bundle::ES_POSITIONS, "[{}]");
@@ -2115,7 +2115,9 @@ mod tests {
     fn a_chunk_is_not_stored() {
         let db = store();
         let request = id(50);
-        apply(&db, 1, &evict_request(&request, &id(9), "physical"));
+        let evicted = apply(&db, 1, &evict_request(&request, &id(9), "physical"));
+        assert_eq!(verdicts(&evicted), vec![Outcome::Applied]);
+        assert!(evicted[0].stored, "{evicted:?}");
 
         let body = evict::EvictChunkBody {
             request: request.to_string(),
@@ -2233,6 +2235,7 @@ mod tests {
         );
 
         assert_eq!(verdicts(&first), vec![Outcome::Applied]);
+        assert!(first[0].stored, "{first:?}");
         assert_eq!(config(&db), vec![("name".into(), "billing".into())]);
         assert_eq!(
             stored(&db)

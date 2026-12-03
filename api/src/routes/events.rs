@@ -278,8 +278,10 @@ pub(crate) fn message_from_request(headers: &HeaderMap, body: &Bytes) -> Result<
     Ok(bundle::compose_message(&collected, body))
 }
 
-/// A refused bundle is the caller's bug, not the server's: 400, with the report as the body.
-/// The size and part limits, the decoder, the allow-list and Gate 1 all refuse this way.
+/// A bundle refused before submission is the caller's bug, not the server's: 400, with the
+/// report as the body. The byte and part limits, the decoder and the allow-list refuse this way.
+/// Gate 1 and the encoded-size check run inside `submit_bundle` and reach the caller through
+/// [`submission_error`], also as a 400.
 fn rejected(op: &str, report: RejectionReport) -> Rejection {
     tracing::info!(operation = op, error = %report, "bundle rejected");
     (StatusCode::BAD_REQUEST, report.to_string())
