@@ -579,8 +579,8 @@ async fn gate_one_refusals_are_400s_and_store_nothing() {
     assert!(server.stored().await.is_empty());
 }
 
-/// The allow-list and the body limit guard `/events/v1`: the route calls `events::publish`, which
-/// applies the allow-list, and attaches the `events::body_limit` layer.
+/// The allow-list and the body limit guard `/events/v1`. The route calls `events::publish`, which
+/// applies the allow-list, and the route also carries the `events::body_limit` layer.
 #[tokio::test]
 async fn the_allow_list_and_body_limit_apply_to_events_v1() {
     let dir = tempfile::tempdir().expect("tempdir");

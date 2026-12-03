@@ -3,9 +3,9 @@
 //!
 //! The route takes a bundle (the request's `es-*` headers and raw body) and calls [`publish`],
 //! which applies the event-kind allow-list and the gates. The route carries the [`body_limit`]
-//! layer. It answers with `multipart/mixed`, one part per submitted part, in order, each with an empty body
-//! and these headers. A `published` document on the WebSocket carries the same parts
-//! ([`published_parts`]).
+//! layer. It answers with `multipart/mixed`, one part per submitted part, in order, each with
+//! an empty body and these headers. A `published` document on the WebSocket carries the same
+//! parts ([`published_parts`]).
 //!
 //! - `es-id`: the submitted part's id.
 //! - `es-outcome`: `applied`, `duplicate` or `rejected`.

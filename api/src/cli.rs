@@ -158,9 +158,9 @@ pub struct Cli {
     ///
     /// A bundle over the limit is rejected with a 400 when it is submitted, before anything is
     /// proposed.
-    /// The transport's body ceiling on the publish route, `/events/v1/{group}`, is set from this
-    /// same value (see `routes::router`), so a request body that is itself over the limit gets a
-    /// 413 instead.
+    /// The transport's body ceiling on `POST /events/v1/{group}` and on each `/ws/v1` `publish` is
+    /// set from this same value (see `routes::router`), so a body that is itself over the limit
+    /// gets a 413 (`too-large` on the WebSocket) instead.
     ///
     /// The limit exists because replication has a ceiling. openraft uses
     /// `--heartbeat-interval-millis` as the time limit for each `append_entries` call, and sends

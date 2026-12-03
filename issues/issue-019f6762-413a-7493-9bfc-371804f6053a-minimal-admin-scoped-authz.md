@@ -55,10 +55,10 @@ implementation, not further grilling.
   Today any client can publish it through `POST /events/v1/{group}`
   or a `/ws/v1` `publish`, and that issue leaves it open because no
   roles exist yet. That issue added an optional event-kind allow-list
-  on publishing (ADR 0009), whose default `*` allows every kind, the five cluster-internal kinds
-  included; an operator narrows it to refuse them. When this issue lands,
-  give `es.evict` an accepted-role list for write. Which role is still
-  to be decided here.
+  on publishing (ADR 0009), whose default `*` allows every kind, the
+  five cluster-internal kinds included; an operator narrows it to
+  refuse them. When this issue lands, give `es.evict` an accepted-role
+  list for write. Which role is still to be decided here.
 - **Layering (user direction, 2026-11-29):** authorization should be a
   separate layer that wraps the SDK. That layer attaches a
   `SecurityContext` to each request and does the gatekeeping; the SDK

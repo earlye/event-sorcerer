@@ -148,11 +148,11 @@ impl FromRequestParts<Groups> for GroupNode {
 }
 
 /// One HTTP surface for every group's RAFT peer traffic, admin operations, publishing, event
-/// reads and the client WebSocket — not one server or port per group. Each
-/// route names its group, except the WebSocket at `/ws/v1`, whose messages name theirs; each
-/// group's peer-RPC routes are nested at [`raft_mount`]`(raft_prefix, group)`. `raft_prefix` is
-/// `api`'s own choice; the SDK itself is agnostic to it. `max_bundle_bytes` bounds the publish
-/// route and the WebSocket's publishes, and nothing else, identically for every group.
+/// reads and the client WebSocket — not one server or port per group. Each route names its group,
+/// except the WebSocket at `/ws/v1`, whose messages name theirs; each group's peer-RPC routes are
+/// nested at [`raft_mount`]`(raft_prefix, group)`. `raft_prefix` is `api`'s own choice; the SDK
+/// itself is agnostic to it. `max_bundle_bytes` bounds the publish route and the WebSocket's
+/// publishes, and nothing else, identically for every group.
 ///
 /// Three route groups with genuinely different needs, which is why this is not one router-wide
 /// layer:
