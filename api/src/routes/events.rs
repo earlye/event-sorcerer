@@ -1,11 +1,10 @@
-//! The publish path: `POST /events/v1/{group}`, and the shared function behind it, the
-//! `/client/{group}/write` harness and the WebSocket's `publish` documents (`super::ws`).
+//! The publish path: `POST /events/v1/{group}`, and the shared function behind it and the
+//! WebSocket's `publish` documents (`super::ws`).
 //!
-//! Both routes take a bundle (the request's `es-*` headers and raw body). Both call [`publish`],
-//! which applies the event-kind allow-list and the gates, and both attach the [`body_limit`]
-//! layer. They differ only in how they answer. `/client/{group}/write` answers with JSON,
-//! which the tests in `api/tests/` read; `/events/v1/{group}` answers with `multipart/mixed`, one
-//! part per submitted part, in order, each with an empty body and these headers. A `published`
+//! The route takes a bundle (the request's `es-*` headers and raw body), calls [`publish`], which
+//! applies the event-kind allow-list and the gates, and attaches the [`body_limit`] layer. It
+//! answers with `multipart/mixed`, one part per submitted part, in order, each with an empty body
+//! and these headers. A `published`
 //! document on the WebSocket carries the same parts ([`published_parts`]).
 //!
 //! - `es-id`: the submitted part's id.
@@ -80,7 +79,7 @@ pub fn router(
 }
 
 /// The body limit for a publish route: `max_bundle_bytes`, or none at all. See `routes::router`
-/// for why it is attached to the publish routes alone.
+/// for why it is attached to the publish route alone.
 pub(super) fn body_limit(max_bundle_bytes: Option<usize>) -> DefaultBodyLimit {
     match max_bundle_bytes {
         Some(max) => DefaultBodyLimit::max(max),
@@ -318,8 +317,7 @@ fn rejected(op: &str, report: RejectionReport) -> Rejection {
 /// submits a bootstrap bundle.
 pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> Rejection {
     // A write landing on a non-leader is routine, expected traffic in a healthy multi-node
-    // cluster — not a server fault. Map it to 503 (retry elsewhere) rather than the general 500
-    // `respond()` uses, so HTTP-status-based monitoring doesn't see ordinary follower traffic as
+    // cluster — not a server fault. Map it to 503 (retry elsewhere) rather than a general 500, so HTTP-status-based monitoring doesn't see ordinary follower traffic as
     // a failure, and so callers get a status they can sensibly retry on.
     if let Some(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) =
         e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()

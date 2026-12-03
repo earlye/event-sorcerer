@@ -21,6 +21,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+mod common;
+
 const GROUP: &str = "019f6923-0000-7000-8000-0000000000e1";
 const OTHER_GROUP: &str = "019f6923-0000-7000-8000-0000000000e2";
 
@@ -112,32 +114,31 @@ impl Server {
         socket
     }
 
-    /// Publishes one event over HTTP and returns its log index.
+    /// Publishes one event and returns its log index.
     async fn publish(&self, topic: &str, id: &str, body: &str) -> u64 {
         self.publish_to(GROUP, topic, id, body).await
     }
 
-    /// Publishes one event to `group` over HTTP and returns its log index.
+    /// Publishes one event to `group`, on a connection of its own, and returns its log index.
     async fn publish_to(&self, group: &str, topic: &str, id: &str, body: &str) -> u64 {
-        let response: serde_json::Value = self
-            .http
-            .post(format!("http://{}/client/{group}/write", self.addr))
-            .header(bundle::ES_EVENT_KIND, "test.happened")
-            .header(bundle::ES_ID, id)
-            .header(bundle::ES_TOPIC, topic)
-            .body(body.to_string())
-            .send()
-            .await
-            .expect("write")
-            .json()
-            .await
-            .expect("write response");
-        assert_eq!(response["parts"][0]["outcome"], "applied", "{response}");
-        response["index"].as_u64().expect("index")
+        let published = common::publish(
+            &self.addr,
+            group,
+            &[
+                (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_ID, id),
+                (bundle::ES_TOPIC, topic),
+            ],
+            body,
+        )
+        .await
+        .expect("publish");
+        assert_eq!(published.outcome(0), "applied", "{published:?}");
+        published.index()
     }
 
-    /// Publishes `count` events to `topic` over HTTP in one bundle, so in one log entry. Returns
-    /// the entry's log index and the events' ids, in part order.
+    /// Publishes `count` events to `topic` in one bundle, so in one log entry, on a connection of
+    /// its own. Returns the entry's log index and the events' ids, in part order.
     async fn publish_bundle(&self, topic: &str, count: usize) -> (u64, Vec<String>) {
         let ids: Vec<String> = (0..count).map(|_| Uuid::now_v7().to_string()).collect();
         let parts: Vec<Part> = ids
@@ -153,24 +154,20 @@ impl Server {
         let (content_type, body) = bundle::encode_mixed(&parts);
         let content_type =
             content_type.replacen(bundle::MIXED_MEDIA_TYPE, bundle::ENVELOPE_MEDIA_TYPE, 1);
-        let response: serde_json::Value = self
-            .http
-            .post(format!("http://{}/client/{GROUP}/write", self.addr))
-            .header(bundle::CONTENT_TYPE, content_type)
-            .body(body)
-            .send()
-            .await
-            .expect("write")
-            .json()
-            .await
-            .expect("write response");
-        let outcomes = response["parts"].as_array().expect("parts");
-        assert_eq!(outcomes.len(), count, "{response}");
+        let published = common::publish(
+            &self.addr,
+            GROUP,
+            &[(bundle::CONTENT_TYPE, &content_type)],
+            body,
+        )
+        .await
+        .expect("publish");
+        assert_eq!(published.parts.len(), count, "{published:?}");
         assert!(
-            outcomes.iter().all(|part| part["outcome"] == "applied"),
-            "{response}"
+            (0..count).all(|i| published.outcome(i) == "applied"),
+            "{published:?}"
         );
-        (response["index"].as_u64().expect("index"), ids)
+        (published.index(), ids)
     }
 }
 
@@ -234,33 +231,6 @@ fn assert_event<'d>(document: &'d Document, sub: &str, id: &str) -> &'d Document
     document
 }
 
-/// The parts of a `multipart/mixed` body. `bundle::decode` splits only the envelope media type,
-/// so the boundary is carried over to that type first.
-fn parts_of(content_type: &str, body: &[u8]) -> Vec<Headers<'static>> {
-    let boundary = content_type
-        .strip_prefix(bundle::MIXED_MEDIA_TYPE)
-        .and_then(|rest| rest.strip_prefix("; boundary="))
-        .unwrap_or_else(|| panic!("not multipart/mixed: {content_type}"));
-    let mut outer = Headers::new();
-    outer.push(
-        bundle::CONTENT_TYPE,
-        format!("{}; boundary={boundary}", bundle::ENVELOPE_MEDIA_TYPE),
-    );
-    let message = bundle::compose_message(&outer, body);
-    bundle::decode(&message)
-        .expect("decode the published body")
-        .parts
-        .into_iter()
-        .map(|part| {
-            let mut headers = Headers::new();
-            for (name, value) in part.headers.iter() {
-                headers.push(name.to_string(), value.to_string());
-            }
-            headers
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn a_publish_on_the_socket_is_answered_with_published() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -290,7 +260,7 @@ async fn a_publish_on_the_socket_is_answered_with_published() {
     assert_eq!(op(&published), "published");
     assert_eq!(header(&published, "es-meta-req"), "r1");
     assert_eq!(header(&published, "es-meta-group"), GROUP);
-    let parts = parts_of(header(&published, "content-type"), &published.body);
+    let parts = common::parts_of(header(&published, "content-type"), &published.body);
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].get(bundle::ES_ID), Some(id.as_str()));
     assert_eq!(parts[0].get(bundle::ES_OUTCOME), Some("applied"));
@@ -873,7 +843,7 @@ async fn publishes_are_answered_in_order_and_a_refused_one_is_rejected() {
         let published = receive(&mut socket).await;
         assert_eq!(op(&published), "published");
         assert_eq!(header(&published, "es-meta-req"), req);
-        let parts = parts_of(header(&published, "content-type"), &published.body);
+        let parts = common::parts_of(header(&published, "content-type"), &published.body);
         assert_eq!(parts[0].get(bundle::ES_ID), Some(id.as_str()));
     }
 }

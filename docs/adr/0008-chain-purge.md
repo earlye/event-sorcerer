@@ -114,7 +114,7 @@ the purge would delete the record that it reports against.
   completion total would count. Gating the reserved kinds as a group is
   a follow-up; `events.ttl_chunk` has the same gap today.
   Later note (ADR 0009, 2026-11): `api` has an event-kind allow-list
-  on `POST /client/write` that can refuse these kinds. Its default,
+  on its publish routes that can refuse these kinds. Its default,
   `*`, allows every kind, so an operator must narrow it with
   `--allowed-event-kinds`.
 - **The checkpoint format changed** from a bare list of events to

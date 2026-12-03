@@ -17,6 +17,7 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::node::EvictionCleanup;
 use event_sorcerer_sdk::node::LearnersBehind;
 use event_sorcerer_sdk::node::ReplicationNotStarted;
+use event_sorcerer_sdk::types::AppResponse;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
@@ -34,7 +35,6 @@ use super::events::submission_error;
 use super::message_from_request;
 use super::GroupNode;
 use super::Groups;
-use super::WriteResponseBody;
 use crate::PeerMetricsError;
 
 /// The last path segment of the three membership routes, `/cluster/{group}/<action>`.
@@ -65,7 +65,47 @@ struct InitResponse {
     initialized: bool,
     /// What became of the bootstrap bundle's parts, when one was sent and submitted.
     #[serde(skip_serializing_if = "Option::is_none")]
-    bundle: Option<WriteResponseBody>,
+    bundle: Option<BundleResponseBody>,
+}
+
+/// What became of each part of the bootstrap bundle, as JSON.
+#[derive(Serialize)]
+struct BundleResponseBody {
+    index: u64,
+    parts: Vec<PartOutcomeBody>,
+}
+
+#[derive(Serialize)]
+struct PartOutcomeBody {
+    part: u32,
+    outcome: &'static str,
+    /// Present only for a rejection, carrying why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl From<AppResponse> for BundleResponseBody {
+    fn from(response: AppResponse) -> Self {
+        Self {
+            index: response.index,
+            parts: response
+                .parts
+                .into_iter()
+                .map(|p| {
+                    let outcome = p.outcome.wire_name();
+                    let reason = match p.outcome {
+                        Outcome::Rejected(reason) => Some(reason),
+                        Outcome::Applied | Outcome::Duplicate => None,
+                    };
+                    PartOutcomeBody {
+                        part: p.part,
+                        outcome,
+                        reason,
+                    }
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Creates the group. The body picks the member set and the bootstrap bundle, by its
