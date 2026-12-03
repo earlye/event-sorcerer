@@ -370,3 +370,14 @@ logic), not further design.
   non-deduped so a duplicate arrival's alternate path is merged instead
   of dropped. It also gives hop count first-arrival-wins semantics for
   free.
+
+### 2026-12-02
+
+- Q: Is subscribe (`GET /topics/v1/{group}/{topic}/subscribe`, the
+  WebSocket design in this log's 2026-07-16 entry) in scope for this
+  issue? — A: No. This issue ships the write route, its
+  `multipart/mixed` response, the Gate 1 tightening, and the two
+  reverse-link routes. Subscribe gets its own tracked issue, because
+  `issue-019f6923-...-single-multiplexed-websocket-api.md` may
+  replace the per-topic WebSocket design, and building it now risks
+  throwing it away.
