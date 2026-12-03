@@ -109,10 +109,7 @@ async fn serve_with(storage_root: &Path, groups: &[&str], subscription_lag_limit
 
 impl Server {
     async fn connect(&self) -> Socket {
-        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws/v1", self.addr))
-            .await
-            .expect("connect");
-        socket
+        common::connect(&self.addr).await
     }
 
     /// Publishes one event and returns its log index.

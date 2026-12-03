@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// How long to wait for the connection and for each document from the server. Generous, because
 /// a large publish to a three-member group has to replicate before it is answered.
-const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -85,9 +85,9 @@ pub struct Delivered {
     pub body: Vec<u8>,
 }
 
-async fn connect(addr: &str) -> Socket {
+pub async fn connect(addr: &str) -> Socket {
     let (socket, _) = tokio::time::timeout(
-        RECEIVE_TIMEOUT,
+        SOCKET_TIMEOUT,
         tokio_tungstenite::connect_async(format!("ws://{addr}/ws/v1")),
     )
     .await
@@ -99,7 +99,7 @@ async fn connect(addr: &str) -> Socket {
 /// The next document the server sends, which must be a binary message.
 pub async fn receive(socket: &mut Socket) -> Document {
     loop {
-        let message = tokio::time::timeout(RECEIVE_TIMEOUT, socket.next())
+        let message = tokio::time::timeout(SOCKET_TIMEOUT, socket.next())
             .await
             .expect("a document from /ws/v1 in time")
             .expect("the connection stays open")
@@ -122,7 +122,7 @@ fn ws_error(document: &Document) -> WsError {
         code: document
             .headers
             .get("es-meta-code")
-            .unwrap_or_default()
+            .unwrap_or_else(|| panic!("no es-meta-code on error: {:?}", document.headers))
             .to_string(),
         message: String::from_utf8_lossy(&document.body).into_owned(),
     }

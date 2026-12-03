@@ -487,7 +487,7 @@ async fn single_member_mode_commits_immediately() {
     assert_eq!(applied[0].log_index, log_index);
     assert_eq!(applied[0].body, b"solo".to_vec());
 
-    // A *multi-event* bundle over the same socket — the conventional multipart shape, with the
+    // A *multi-event* bundle through `/ws/v1` — the conventional multipart shape, with the
     // boundary on the document's `content-type` and only delimiters in the body. The publish
     // handler composes the document's headers and body into one message, and this checks that
     // composition end to end.
@@ -1273,8 +1273,9 @@ async fn a_configured_but_unbuilt_projection_type_proposes_nothing() {
 
 /// Clients see the `duplicate` and `rejected` per-part outcomes through the publish answer.
 ///
-/// A Gate 2 rejection is a *successful* publish carrying a per-part verdict; only Gate 1 produces
-/// the `rejected` error.
+/// A Gate 2 rejection is a *successful* publish carrying a per-part verdict. The `rejected` error
+/// comes only from the checks that run before anything is proposed: the limits, the decoder, the
+/// allow-list and Gate 1.
 #[tokio::test]
 async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1317,7 +1318,7 @@ async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
         chunk.encode(),
     )
     .await
-    .expect("a Gate 2 rejection commits an entry and reports per-part; only Gate 1 is an error");
+    .expect("a Gate 2 rejection is not an error");
     assert_eq!(rejected.outcome(0), "rejected");
     assert!(
         rejected
@@ -1524,9 +1525,12 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
     };
 
     // A body exactly at the limit passes the transport's own check, and the bundle composed from
-    // it (the body plus its headers) is over the limit, so Gate 1 refuses it. Both transports are
-    // checked, because each sets its own body limit from `--max-bundle-bytes`.
-    let at_limit = ws_post(limit).await.expect_err("Gate 1 must refuse it");
+    // it (the body plus its headers) is over the limit, so the decoder's size check refuses it
+    // before Gate 1 runs. Both transports are checked, because each sets its own body limit from
+    // `--max-bundle-bytes`.
+    let at_limit = ws_post(limit)
+        .await
+        .expect_err("the size check must refuse it");
     assert_eq!(at_limit.code, "rejected", "{at_limit:?}");
     assert!(
         at_limit
@@ -1542,7 +1546,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         "{text}"
     );
 
-    // A body over the limit is refused by the transport before Gate 1 sees it.
+    // A body over the limit is refused by the transport before the decoder sees it.
     let over = ws_post(limit + 1)
         .await
         .expect_err("the socket must refuse it");
@@ -2923,6 +2927,7 @@ async fn init_with_a_bootstrap_bundle_submits_it_once() {
     assert_eq!(status, 200, "{body}");
     let response: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(response["initialized"], true, "{response}");
+    assert!(response["bundle"]["index"].is_u64(), "{response}");
     let outcomes: Vec<_> = response["bundle"]["parts"]
         .as_array()
         .expect("bundle outcomes")
