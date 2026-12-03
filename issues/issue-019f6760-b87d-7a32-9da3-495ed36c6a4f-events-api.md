@@ -390,3 +390,25 @@ logic), not further design.
   to each route in the same way. `/client/*` stays as the JSON test
   harness that `api/tests/` depends on in about 30 places. Retiring it
   is a separate cleanup issue.
+- Q: What does each part of the `multipart/mixed` publish response
+  contain? — A: An empty body, with everything in `es-*` headers:
+  `es-id` (the submitted part's id), `es-outcome`
+  (`applied|duplicate|rejected`), `es-reason` (only on `rejected`),
+  and `es-positions`, a one-element JSON array holding the full
+  `{group, index, part, topic, observed-at, group-observed-at}`
+  object. For a locally published event, both timestamps are the
+  leader's `es-ingested-at` stamp. `applied` always carries a
+  position. `rejected` never does, including every part of an atomic
+  bundle that rolled back. `duplicate` carries the **stored copy's**
+  position by default: the handler looks it up with
+  `read_event(topic, id)` after the commit, which keeps the 2026-07-15
+  promise that racing duplicates converge on the canonical position.
+  A caller can send `es-get-duplicate-position: false` to skip that
+  lookup and get a bare `es-outcome: duplicate`. Like `es-atomic`,
+  that header is accepted only on the outer message, and Gate 1
+  rejects any other value or placement. The response is HTTP 200
+  whenever the entry committed, even if some parts were rejected.
+  Gate 1 failures stay 400, with nothing logged. Rejected
+  alternatives: always skipping the duplicate lookup (it breaks
+  convergence), and a JSON body for each part (it would give outcomes
+  a different wire shape from events).
