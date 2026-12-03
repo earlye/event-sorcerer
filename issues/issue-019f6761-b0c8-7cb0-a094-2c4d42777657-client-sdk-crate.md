@@ -27,6 +27,30 @@ projections API, `client-sdk` crate, metrics-as-events convention,
 minimal admin-scoped authz) — these may get consolidated as that grill
 continues.
 
+## The server side of the socket (2026-12-03)
+
+`api` now serves one multiplexed WebSocket per client, `GET /ws/v1`
+(`docs/adr/0012-one-multiplexed-websocket-per-client.md`,
+`vision.md#client-websocket`). There is no per-topic subscribe route.
+For this crate, that means:
+
+- A `Connection` is that one socket, and it covers every group on the
+  instance, so connecting takes the instance's address rather than a
+  group. The 2026-07-16 Grill Log's `connect(group)` is superseded in
+  that respect.
+- `Connection::subscribe` names a group and either one topic or the
+  whole group, plus optional `since`/`until`/`length`, and tags the
+  subscription with an id that the client chooses.
+- `Connection::send_events` can publish on the same socket, as a
+  `publish` document whose body is the `POST /events/v1/{group}`
+  bundle, and is answered by a `published` document. The HTTP route
+  stays available.
+- Every message is one MIME document in the checkpoint format
+  (`docs/adr/0011-checkpoints-stream-as-mime-documents.md`), so the
+  codec that this crate shares with `api` reads socket traffic,
+  checkpoints and HTTP bodies alike. `api/src/routes/ws.rs` documents
+  the operations and headers.
+
 ## Relevant files
 
 - `vision.md` (Library layering: event-sorcerer-sdk, api, client-sdk)

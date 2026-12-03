@@ -29,7 +29,7 @@ Delivery-time compaction is chosen per subscription, writes nothing, and leaves 
 - Whether a compacting stage replaces `lagged` for a subscription that falls behind, by
   collapsing superseded updates instead of dropping the subscription. This overlaps with
   `vision.md`'s re-sending of current rows to a projection subscriber that falls behind
-  (around vision.md:1874).
+  (`vision.md#projection-type-subscription`).
 - How `es-meta-length` counts when events are dropped (it counts delivered events today).
 - Whether stages become a public plugin interface (see the plugin-lifecycle issue).
 
