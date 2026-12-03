@@ -249,13 +249,15 @@ member: in RAFT log entries until that member compacts its log past
 the entry that completed the purge; in a follower's checkpoint staging
 until it installs or discards that checkpoint; and in a checkpoint
 send that was already running when the purge completed, which reads
-the store as it was when the send began and so can still deliver
-evicted events (the follower loses them again when it catches up past
-the purge after installing, from the log or from a later checkpoint).
-Free pages of the database file
-hold copies too, and the engine has no `secure_delete`. Each member's
+the store as it was when the send began. Such a send can still deliver
+evicted events. The follower deletes them again when it catches up
+past the purge after installing, from the log or from a later
+checkpoint. Free pages of the database file hold copies too, and the
+engine has no `secure_delete`. Each member's
 `GET /cluster/{group}/eviction-cleanup` reports `done: true` once its
-log and staging hold no copies (`docs/adr/0008-chain-purge.md`).
+log and staging hold no copies of the purges that it has applied; an
+operator also checks that each member's `purged` is at or past the
+leader's `compact_through` (`docs/adr/0008-chain-purge.md`).
 _Avoid_: "secure delete", "erasure" — the purge guarantees neither.
 
 **Ongoing purge**:

@@ -84,23 +84,29 @@ const META_STAGED_CHECKPOINT: &str = "staged_checkpoint";
 const META_COMPACT_THROUGH: &str = "compact_through";
 
 /// What a member reads to decide whether copies of evicted events are left on it: the log index
-/// it must compact through, and the checkpoint it has staged.
+/// it must compact through, the checkpoint it has staged, and the last log id it has applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Residue {
-    pub compact_through: Option<u64>,
-    pub staged: Option<Staged>,
-    pub last_applied: Option<LogId<NodeId>>,
+pub(crate) struct Residue {
+    pub(crate) compact_through: Option<u64>,
+    pub(crate) staged: Option<Staged>,
+    pub(crate) last_applied: Option<LogId<NodeId>>,
 }
 
 impl Residue {
     /// Is the staged checkpoint one that openraft would refuse to install? A checkpoint that
-    /// ends at or before what this member has applied is, and staging written before
-    /// `Staged::last_log_id` existed is treated the same way.
-    pub fn staging_is_stale(&self) -> bool {
+    /// ends at or before what this member has applied is. Staging without a `last_log_id`,
+    /// which older versions wrote, is treated the same way.
+    pub(crate) fn staging_is_stale(&self) -> bool {
         self.staged.is_some_and(|staged| match staged.last_log_id {
             None => true,
             Some(last) => Some(last) <= self.last_applied,
         })
+    }
+
+    /// Does this member hold no copies of the purges it has applied, given the last log index it
+    /// has `purged`? Its log is purged through `compact_through`, and no stale staging is left.
+    pub(crate) fn is_clean(&self, purged: Option<u64>) -> bool {
+        purged >= self.compact_through && !self.staging_is_stale()
     }
 }
 
@@ -225,9 +231,9 @@ impl StateMachineStore {
     }
 
     /// The compaction target, the staged checkpoint and the last applied log id, read together.
-    pub async fn residue(&self) -> anyhow::Result<Residue> {
+    pub(crate) async fn residue(&self) -> anyhow::Result<Residue> {
         let conn = self.db.read().await?;
-        read_residue(&conn).map_err(|e| anyhow::Error::from(unbox(e)))
+        Ok(read_residue(&conn).map_err(unbox)?)
     }
 
     /// Discards the staged checkpoint if openraft would refuse it now
@@ -236,17 +242,17 @@ impl StateMachineStore {
     /// were evicted since.
     ///
     /// Does nothing while a receive or install holds the staging: that one decides its own fate.
-    pub async fn discard_stale_checkpoint(&self) -> anyhow::Result<Option<Staged>> {
+    pub(crate) async fn discard_stale_checkpoint(&self) -> anyhow::Result<Option<Staged>> {
         let Ok(_receiving) = self.receiving.clone().try_lock_owned() else {
             return Ok(None);
         };
         let tx = self.db.begin().await?;
-        let residue = read_residue(&tx).map_err(|e| anyhow::Error::from(unbox(e)))?;
+        let residue = read_residue(&tx).map_err(unbox)?;
         if !residue.staging_is_stale() {
             return Ok(None);
         }
         event_store::clear_staging(&tx)?;
-        clear_staged(&tx).map_err(|e| anyhow::Error::from(unbox(e)))?;
+        clear_staged(&tx).map_err(unbox)?;
         tx.commit()?;
         Ok(residue.staged)
     }
@@ -991,6 +997,13 @@ pub(crate) mod tests {
         let tx = target.db.begin().await.expect("begin");
         write_staged(&tx, &legacy).map_err(unbox).expect("write");
         tx.commit().expect("commit");
+
+        let residue = target.residue().await.expect("residue");
+        assert!(residue.staging_is_stale());
+        assert!(
+            !residue.is_clean(None),
+            "stale staging holds copies even with no purge to compact through"
+        );
 
         assert_eq!(
             target.discard_stale_checkpoint().await.expect("discard"),

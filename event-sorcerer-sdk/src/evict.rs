@@ -277,17 +277,24 @@ impl PurgeManager {
     /// Polls rather than being woken: `TtlManager` has no wake mechanism either, and a pass that
     /// finds no ongoing purge is one indexed read. A follower's pass fails with
     /// `ForwardToLeader` whenever a purge is ongoing; that is routine and logged at debug. The
-    /// cleanup step runs whatever the pass did.
+    /// cleanup step runs first, and its failure does not skip the pass.
     pub async fn run(self, interval: Duration) {
         let mut consecutive_failures = 0u32;
+        let mut cleanup_failures = 0u32;
         loop {
             tokio::time::sleep(interval).await;
-            if let Err(e) = self.clean_up_once().await {
-                tracing::warn!(
-                    error = %e,
-                    "evicted-copies cleanup failed; copies of evicted events may remain on this \
-                     member"
-                );
+            match self.clean_up_once().await {
+                Ok(()) => cleanup_failures = 0,
+                Err(e) => {
+                    cleanup_failures += 1;
+                    tracing::warn!(
+                        group = %self.node.group_id,
+                        error = %e,
+                        consecutive_failures = cleanup_failures,
+                        "cleanup of evicted events' copies failed; copies may remain on this \
+                         member"
+                    );
+                }
             }
             match self.run_once().await {
                 Ok(_) => consecutive_failures = 0,

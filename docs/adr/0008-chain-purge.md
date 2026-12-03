@@ -102,76 +102,6 @@ the purge would delete the record that it reports against.
   (2026-12): the log and staging copies are now removed; see Residual
   copies below.
 
-## Residual copies
-
-Added 2026-12 (`issue-...-evicted-copies-cleanup.md`). The `DELETE`
-removes a chain from `es_events`, but until this change copies stayed
-on every member: in `es_raft_log`, until the checkpoint policy
-compacted it (every 5000 entries by default, keeping 1000), and in
-checkpoint staging that a follower abandoned. Each member now removes
-its own copies.
-
-1. **The entry that completes a purge is the compaction target.** When
-   a chunk stores `events.evict_completed`, the same `apply()` writes
-   that entry's log index to the state-machine meta key
-   `compact_through`, keeping the maximum. Every entry that carried an
-   evicted event comes before it.
-2. **Each member compacts its own log.** `PurgeManager::run`, which
-   runs on every member, also takes one cleanup step per tick, on
-   followers as well as the leader. Until the member's `purged` reaches
-   `compact_through`, the step asks openraft for a checkpoint while
-   none covers the target, and for `purge_log(compact_through)` once
-   one does. openraft 0.9.24 drops a checkpoint request while a build
-   runs, and drops the part of a purge past its checkpoint without
-   remembering it, so the step repeats until it is done. A manual purge
-   ignores `max_in_snapshot_log_to_keep`; on the leader it waits only
-   while a replication request reads those entries, and a follower
-   that falls behind the purge gets a checkpoint instead.
-3. **No manual purge while a checkpoint build may be running.** On a
-   leader, a build that finishes while a manual purge waits for
-   replication can lower the purge's target, which fails a
-   `debug_assert` in openraft (`engine/handler/log_handler/mod.rs:66`).
-   openraft does not report a running build, so the step infers one:
-   a build it asked for may run until openraft's checkpoint changes,
-   and a policy build may run while the policy's condition holds
-   (`committed` at least `every_entries` past the checkpoint). In that
-   case the step asks for a checkpoint instead of the purge.
-4. **Stale staging is discarded.** `Staged` records the `last_log_id`
-   from the checkpoint's header document. The same step discards
-   staging whose `last_log_id` is at or before the member's
-   `last_applied`, since openraft would refuse to install it. Staging
-   written before this change has no `last_log_id` and is treated as
-   stale. The step skips staging that a receive or install holds.
-5. **Operators check each member.** `GET
-   /cluster/{group}/eviction-cleanup` returns `compact_through`,
-   `purged`, `staged_checkpoint` (`{ id, last_log_id }` or `null`) and
-   `done`: `purged >= compact_through` and no stale staging. It is
-   separate from `/cluster/{group}/metrics`, which returns openraft's
-   `RaftMetrics` unchanged.
-
-What this leaves:
-
-- **A checkpoint send already in flight.** It reads the store through
-  a view opened when the send began, so it can deliver events evicted
-  after that. The window ends with that send, and the follower loses
-  those rows again when it catches up past the purge, from the log or
-  from a later checkpoint. Cancelling transfers was rejected.
-- **Free pages in the database file**, tracked separately
-  (`issue-...-turso-secure-delete-nqaf.md`).
-- **A narrow race with the checkpoint policy.** A policy build can
-  start between the step's read of openraft's state and its purge, if
-  enough entries commit in between. Its checkpoint is then at least
-  `every_entries` past the purge target, so the policy's own purge
-  lands at or past the target, unless `keep_entries` is larger than
-  `every_entries`. In that case a debug build fails the `debug_assert`;
-  a release build lowers the waiting purge, and the next step asks
-  again.
-
-Rejected: waking the step from `apply()` through a channel, which a
-restart loses; deleting chain members from staging directly, since
-staging has no chain columns; discarding staging whenever a purge
-completes, which would throw away a transfer that can still resume;
-and adding fields to `/metrics`.
 - **The completed total counts only progress events whose link to the
   request still exists.** If the request expires from `es.evict` while
   its purge is still running, the cascade removes the edges from every
@@ -191,3 +121,82 @@ and adding fields to `/metrics`.
   events plus ongoing purges, and the group db gained a core table. A
   db created before this change has an incomplete set of core tables,
   and `turso_db::open` refuses it.
+
+## Residual copies
+
+Added 2026-12. The `DELETE` removes a chain from `es_events`, but
+copies of it stayed on every member: in `es_raft_log`, until the checkpoint policy
+compacted it (every 5000 entries by default, keeping 1000), and in
+checkpoint staging that a follower abandoned. Each member now removes
+its own copies.
+
+1. **The entry that completes a purge is the compaction target.** When
+   a chunk stores `events.evict_completed`, the same `apply()` writes
+   that entry's log index to the state-machine meta key
+   `compact_through`, keeping the maximum. Every entry that carried an
+   evicted event comes before it.
+2. **Each member compacts its own log.** `PurgeManager::run`, which
+   runs on every member, also takes one cleanup step per tick, on
+   followers as well as the leader. Until the member's `purged` reaches
+   `compact_through`, the step asks openraft for a checkpoint while
+   none covers the target, and for `purge_log(compact_through)` once
+   one does. openraft 0.9.24 drops a checkpoint request while a build
+   runs, and drops the part of a purge past its checkpoint without
+   remembering it, so the step repeats until it is done. A manual purge
+   ignores `max_in_snapshot_log_to_keep`; on the leader it waits only
+   while a replication request reads those entries, and a follower
+   that falls behind the purge gets a checkpoint instead. A member
+   started with chain purges disabled runs no `PurgeManager`, so it
+   takes no step, and its log keeps those entries until the checkpoint
+   policy compacts them.
+3. **No manual purge while a checkpoint build may be running.** On a
+   leader, a build that finishes while a manual purge waits for
+   replication can lower the purge's target, which fails a
+   `debug_assert` in openraft (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
+   openraft does not report a running build, so the step infers one:
+   a build it asked for may run until openraft's checkpoint changes,
+   and a policy build may run while the policy's condition holds
+   (`committed` at least `every_entries` past the checkpoint). In that
+   case the step asks for a checkpoint instead of the purge.
+4. **Stale staging is discarded.** `Staged` records the `last_log_id`
+   from the checkpoint's header document. The same step discards
+   staging whose `last_log_id` is at or before the member's
+   `last_applied`, since openraft would refuse to install it. Staging
+   written by an older version has no `last_log_id` and is treated as
+   stale. The step skips staging that a receive or install holds.
+5. **Operators check each member.** `GET
+   /cluster/{group}/eviction-cleanup` returns `compact_through`,
+   `purged`, `staged_checkpoint` (`{ id, last_log_id }` or `null`) and
+   `done`: `purged >= compact_through` and no stale staging.
+   `compact_through` is the latest completion that this member has
+   applied, so a member that lags the leader reports `done: true`
+   against an older purge. An operator therefore checks that every
+   member reports `done: true` and a `purged` at or past the leader's
+   `compact_through`. Comparing `compact_through` across members does
+   not work, because a member that catches up by installing a
+   checkpoint does not receive it. The endpoint is separate from `/cluster/{group}/metrics`, which returns openraft's
+   `RaftMetrics` unchanged.
+
+What this leaves:
+
+- **A checkpoint send already in flight.** It reads the store through
+  a view opened when the send began, so it can deliver events evicted
+  after that. The window ends with that send. The follower deletes
+  those rows again when it catches up past the purge, from the log or
+  from a later checkpoint. Cancelling transfers was rejected.
+- **Free pages in the database file**, tracked separately
+  (`issues/issue-01a21b94-1d89-75e8-8413-c5e6794dab41-turso-secure-delete-nqaf.md`).
+- **A narrow race with the checkpoint policy.** A policy build can
+  start between the step's read of openraft's state and its purge, if
+  enough entries commit in between. Its checkpoint is then at least
+  `every_entries` past the purge target, so the policy's own purge
+  lands at or past the target, unless `keep_entries` is larger than
+  `every_entries`. In that case a debug build fails the `debug_assert`;
+  a release build lowers the waiting purge, and the next step asks
+  again.
+
+Rejected: waking the step from `apply()` through a channel, which a
+restart loses; deleting chain members from staging directly, since
+staging has no chain columns; discarding staging whenever a purge
+completes, which would throw away a transfer that can still resume;
+and adding fields to `/metrics`.

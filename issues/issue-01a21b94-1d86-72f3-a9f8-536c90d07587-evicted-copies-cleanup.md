@@ -58,9 +58,9 @@ not replace this work.
    checkpoint build is in progress: an automatic purge that finishes
    while a manual one is pending on the leader can lower the pending
    target, which fails a `debug_assert` in openraft
-   (`engine/handler/log_handler/mod.rs:66`).
+   (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
 3. **Discard stale staging.** Add `last_log_id` to `Staged`
-   (`storage/checkpoint.rs:333-339`), written from the header document
+   (`storage/checkpoint.rs:333-339@036fc5d`), written from the header document
    when staging. The same loop discards staging when
    `last_log_id <= last_applied` (openraft would refuse to install it).
    Staging without `last_log_id` (written before this change) is
@@ -72,19 +72,19 @@ not replace this work.
    operator checks that every node reports `done: true`. Not added to
    `/metrics`, which returns openraft's `RaftMetrics` unchanged.
 5. **Docs.** Fix the stale "stored checkpoint" text in
-   `CONTEXT.md:247-249`; describe the in-flight send window; add a
+   `CONTEXT.md:247-249@036fc5d`; describe the in-flight send window; add a
    residual-copies section to ADR 0008 (chain purge).
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/demux.rs` — `run_evict_chunk`.
+- `event-sorcerer-sdk/src/storage/demux.rs` — `run_evict_chunk`.
 - `event-sorcerer-sdk/src/storage/state_machine.rs` — meta keys,
   `discard_checkpoint`, `install_snapshot`.
 - `event-sorcerer-sdk/src/storage/checkpoint.rs` — `Staged`,
   `receive_with_idle`.
 - `event-sorcerer-sdk/src/node.rs` — raft `Config`, `metrics()`,
   `receive_checkpoint`.
-- `api/src/evict.rs` — `PurgeManager::run`.
+- `event-sorcerer-sdk/src/evict.rs` — `PurgeManager::run`.
 - `api/src/routes/admin.rs` — admin routes.
 - `CONTEXT.md`, `docs/adr/0008-chain-purge.md`.
 
@@ -92,7 +92,7 @@ not replace this work.
 
 ### 2026-12-01
 
-- Q: The stored snapshot blob no longer exists (PR #39 streams checkpoints from a read transaction on the live store). What is the scope now? — A: (a) compact the RAFT log past the evicted entries on every node; (b) clear stale follower checkpoint staging (`es_checkpoint_staging`) that holds evicted events; (c) fix the stale "stored checkpoint" text in `CONTEXT.md:247-249`. A checkpoint send already in flight keeps its MVCC view and can still deliver events evicted after it opened; accept that as a window limited to that send and document it, rather than cancel transfers. The follower deletes those rows when it applies the eviction from the log after installing the checkpoint.
-- Q: What triggers log compaction on each node? — A: When `run_evict_chunk` stores `events.evict_completed`, it also records that entry's log index in a state-machine meta key (`compact_through`, keep the max). The `PurgeManager` loop, which already runs on every member, compares it on each tick with the node's `RaftMetrics`: if no checkpoint covers `compact_through`, call `raft.trigger().snapshot()`; once one does, call `raft.trigger().purge_log(compact_through)`. It repeats each tick until `purged >= compact_through`, because openraft 0.9.24 drops a snapshot trigger while a build runs, and drops the part of a purge past the current snapshot without remembering it. Rejected: a channel or `Notify` from `apply()`, which a restart loses. Verified in openraft 0.9.24: manual `purge_log` ignores `max_in_snapshot_log_to_keep`; the leader delays it only while a replication request is reading those entries; a follower behind the purge gets a checkpoint. Quirk: an automatic purge that finishes while a manual purge is pending on the leader can lower the pending target, which fails a `debug_assert` (`engine/handler/log_handler/mod.rs:66`) in debug builds. Avoid by not issuing the manual purge while a checkpoint build is in progress.
-- Q: How is a follower's abandoned checkpoint staging cleaned up? — A: `Staged` persists only `{ id, through }` (`storage/checkpoint.rs:333-339`); the header's `last_log_id` lives only in memory. `node.rs:519` already discards staging after every `install_full_snapshot`, so the remaining gap is a stream that stops (crash, restart, or a new leader that catches the follower up from the log) with no later stream. Add `last_log_id` to `Staged`, written from the header when staging a new checkpoint. The `PurgeManager` loop discards staging when `last_log_id <= last_applied`, since openraft would refuse to install it. Staging written before this change has no `last_log_id` (deserializes as `None`) and is treated as stale. Rejected: deleting evicted chain members from staging directly, since staging has no chain columns and would need each row's headers parsed. Rejected: discarding staging whenever an eviction completes, which would throw away a transfer that can still resume.
+- Q: The stored snapshot blob no longer exists (PR #39 streams checkpoints from a read transaction on the live store). What is the scope now? — A: (a) compact the RAFT log past the evicted entries on every node; (b) clear stale follower checkpoint staging (`es_checkpoint_staging`) that holds evicted events; (c) fix the stale "stored checkpoint" text in `CONTEXT.md:247-249@036fc5d`. A checkpoint send already in flight keeps its MVCC view and can still deliver events evicted after it opened; accept that as a window limited to that send and document it, rather than cancel transfers. The follower deletes those rows when it applies the eviction from the log after installing the checkpoint.
+- Q: What triggers log compaction on each node? — A: When `run_evict_chunk` stores `events.evict_completed`, it also records that entry's log index in a state-machine meta key (`compact_through`, keep the max). The `PurgeManager` loop, which already runs on every member, compares it on each tick with the node's `RaftMetrics`: if no checkpoint covers `compact_through`, call `raft.trigger().snapshot()`; once one does, call `raft.trigger().purge_log(compact_through)`. It repeats each tick until `purged >= compact_through`, because openraft 0.9.24 drops a snapshot trigger while a build runs, and drops the part of a purge past the current snapshot without remembering it. Rejected: a channel or `Notify` from `apply()`, which a restart loses. Verified in openraft 0.9.24: manual `purge_log` ignores `max_in_snapshot_log_to_keep`; the leader delays it only while a replication request is reading those entries; a follower behind the purge gets a checkpoint. Quirk: an automatic purge that finishes while a manual purge is pending on the leader can lower the pending target, which fails a `debug_assert` (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`) in debug builds. Avoid by not issuing the manual purge while a checkpoint build is in progress.
+- Q: How is a follower's abandoned checkpoint staging cleaned up? — A: `Staged` persists only `{ id, through }` (`storage/checkpoint.rs:333-339@036fc5d`); the header's `last_log_id` lives only in memory. `node.rs:519@036fc5d` already discards staging after every `install_full_snapshot`, so the remaining gap is a stream that stops (crash, restart, or a new leader that catches the follower up from the log) with no later stream. Add `last_log_id` to `Staged`, written from the header when staging a new checkpoint. The `PurgeManager` loop discards staging when `last_log_id <= last_applied`, since openraft would refuse to install it. Staging written before this change has no `last_log_id` (deserializes as `None`) and is treated as stale. Rejected: deleting evicted chain members from staging directly, since staging has no chain columns and would need each row's headers parsed. Rejected: discarding staging whenever an eviction completes, which would throw away a transfer that can still resume.
 - Q: How does an operator confirm that every node has finished? — A: A per-node endpoint `GET /cluster/:group/eviction-cleanup` returning `compact_through`, `purged`, `staged_checkpoint` and `done`. Rejected: adding fields to `/metrics`, which returns openraft's `RaftMetrics` unchanged. The fix also corrects `CONTEXT.md`, documents the in-flight send window, and adds a residual-copies section to ADR 0008.

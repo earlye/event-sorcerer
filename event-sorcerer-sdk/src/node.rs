@@ -155,19 +155,26 @@ pub struct EventSorcererNode {
     /// Speculative pre-checks run on the leader before anything is proposed. Never
     /// authoritative; Gate 2 re-decides inside `apply()`.
     validators: Vec<Arc<dyn BundleValidator>>,
-    /// Set when [`Self::clean_up_evicted_copies`] asks openraft for a checkpoint: the checkpoint
-    /// openraft held then. While openraft still holds that one, the build may still be running.
-    snapshot_requested_at: std::sync::Mutex<Option<Option<LogId<NodeId>>>>,
+    /// `None` while no checkpoint request from [`Self::clean_up_evicted_copies`] is outstanding.
+    /// Otherwise the checkpoint openraft held when it asked; while openraft still holds that one,
+    /// the build may still be running.
+    snapshot_requested_at: std::sync::Mutex<Option<HeldWhenAsked>>,
 }
 
+/// The checkpoint openraft held when [`EventSorcererNode::clean_up_evicted_copies`] asked for a
+/// new one: `None` if it held none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldWhenAsked(Option<LogId<NodeId>>);
+
 /// One member's progress removing the copies of evicted events that survive the `DELETE`
-/// (`docs/adr/0008-chain-purge.md`, Residual copies). Every member reports its own.
+/// (`docs/adr/0008-chain-purge.md`, Residual copies). Every member reports its own, against the
+/// purges that it has applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EvictionCleanup {
-    /// The log index of the latest entry that completed a chain purge, or `None` if none has
-    /// on this member.
+    /// The log index of the latest entry that completed a chain purge, or `None` if this member
+    /// has applied no purge completion. A member that lags the leader reports an older value.
     pub compact_through: Option<u64>,
-    /// The last log index this member has purged.
+    /// The last log index this member has purged, or `None` if it has purged nothing.
     pub purged: Option<u64>,
     /// The checkpoint this member has staged, if any.
     pub staged_checkpoint: Option<StagedCheckpoint>,
@@ -175,6 +182,7 @@ pub struct EvictionCleanup {
     pub done: bool,
 }
 
+/// The staged checkpoint as `eviction-cleanup` reports it: [`Staged`] without `through`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct StagedCheckpoint {
     pub id: uuid::Uuid,
@@ -566,7 +574,7 @@ impl EventSorcererNode {
                 id: staged.id,
                 last_log_id: staged.last_log_id,
             }),
-            done: purged >= residue.compact_through && !residue.staging_is_stale(),
+            done: residue.is_clean(purged),
         })
     }
 
@@ -578,13 +586,15 @@ impl EventSorcererNode {
     /// Each call asks openraft for at most one thing, and repeating it is harmless:
     ///
     /// - while no checkpoint covers the target, a checkpoint. openraft drops the request while a
-    ///   build is running, so a later call asks again;
+    ///   build is running, so a later call asks again once openraft's checkpoint has changed from
+    ///   the one it held when this method last asked;
     /// - once one does, a purge through the target. openraft drops the part of a purge past its
     ///   checkpoint without remembering it, so a later call asks again.
     ///
     /// It never asks for the purge while a checkpoint build may be running. On a leader, a build
     /// that finishes while a manual purge waits for replication can lower the purge's target,
-    /// which fails a `debug_assert` in openraft 0.9.24 (`engine/handler/log_handler/mod.rs:66`).
+    /// which fails a `debug_assert` in openraft
+    /// (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
     /// openraft does not report whether a build is running, so this infers it:
     ///
     /// - a build that this method asked for may be running until openraft's checkpoint changes
@@ -592,7 +602,8 @@ impl EventSorcererNode {
     /// - a build that the checkpoint policy started may be running while the policy's own
     ///   condition holds, read from openraft's state: `committed` at least `every_entries` past
     ///   the checkpoint. On a leader that condition stays true for as long as such a build runs.
-    ///   When it holds, this asks for a checkpoint too, which ends it even on an idle group.
+    ///   When it holds, this asks for a checkpoint instead of the purge. The new checkpoint makes
+    ///   the condition false, even on a group where nothing else commits.
     ///
     /// A policy build can still start between that read and the purge, if enough entries commit
     /// in between. Its checkpoint is then at least `every_entries` past the purge target, so the
@@ -601,6 +612,7 @@ impl EventSorcererNode {
     pub async fn clean_up_evicted_copies(&self) -> anyhow::Result<()> {
         if let Some(staged) = self.state_machine.discard_stale_checkpoint().await? {
             tracing::info!(
+                group = %self.group_id,
                 checkpoint = %staged.id,
                 last_log_id = ?staged.last_log_id,
                 "discarded a stale staged checkpoint"
@@ -617,28 +629,21 @@ impl EventSorcererNode {
             .raft
             .with_raft_state(|state| (state.committed, state.snapshot_meta.last_log_id))
             .await?;
+        let held = HeldWhenAsked(snapshot);
+        let ask_for_snapshot =
+            policy_build_may_run(&self.raft.config().snapshot_policy, committed, snapshot)
+                || snapshot.map(|id| id.index) < Some(target);
         {
             let mut requested = self
                 .snapshot_requested_at
                 .lock()
                 .expect("a cleanup step panicked");
-            if *requested == Some(snapshot) {
+            if *requested == Some(held) {
                 return Ok(());
             }
-            *requested = None;
+            *requested = ask_for_snapshot.then_some(held);
         }
-        let policy_build = match self.raft.config().snapshot_policy {
-            SnapshotPolicy::LogsSinceLast(every) => {
-                committed > snapshot
-                    && committed.next_index() >= snapshot.next_index().saturating_add(every)
-            }
-            SnapshotPolicy::Never => false,
-        };
-        if policy_build || snapshot.map(|id| id.index) < Some(target) {
-            *self
-                .snapshot_requested_at
-                .lock()
-                .expect("a cleanup step panicked") = Some(snapshot);
+        if ask_for_snapshot {
             self.raft.trigger().snapshot().await?;
         } else {
             self.raft.trigger().purge_log(target).await?;
@@ -649,6 +654,22 @@ impl EventSorcererNode {
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         self.raft.shutdown().await?;
         Ok(())
+    }
+}
+
+/// Whether a checkpoint build that `policy` started may be running: the policy's own condition,
+/// `committed` at least `every_entries` past the checkpoint openraft holds.
+fn policy_build_may_run(
+    policy: &SnapshotPolicy,
+    committed: Option<LogId<NodeId>>,
+    snapshot: Option<LogId<NodeId>>,
+) -> bool {
+    match policy {
+        SnapshotPolicy::LogsSinceLast(every) => {
+            committed > snapshot
+                && committed.next_index() >= snapshot.next_index().saturating_add(*every)
+        }
+        SnapshotPolicy::Never => false,
     }
 }
 
@@ -690,6 +711,31 @@ mod tests {
             checkpoints: CheckpointPolicy::default(),
         })
         .await
+    }
+
+    /// The policy's condition holds once `committed` is `every_entries` entries past the
+    /// checkpoint, counting from the first entry when there is no checkpoint yet.
+    #[test]
+    fn a_policy_build_may_run_once_committed_is_every_entries_past_the_checkpoint() {
+        let log_id = |index| {
+            Some(LogId::new(
+                openraft::CommittedLeaderId::new(1, NodeId::nil()),
+                index,
+            ))
+        };
+        let every = SnapshotPolicy::LogsSinceLast(5);
+
+        assert!(policy_build_may_run(&every, log_id(15), log_id(10)));
+        assert!(!policy_build_may_run(&every, log_id(14), log_id(10)));
+        assert!(policy_build_may_run(&every, log_id(4), None));
+        assert!(!policy_build_may_run(&every, log_id(3), None));
+        assert!(!policy_build_may_run(&every, None, None));
+        assert!(!policy_build_may_run(&every, log_id(10), log_id(10)));
+        assert!(!policy_build_may_run(
+            &SnapshotPolicy::Never,
+            log_id(100),
+            None
+        ));
     }
 
     /// The error from opening a node with `raft_timeouts`, which must fail.

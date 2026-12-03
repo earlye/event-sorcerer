@@ -337,8 +337,8 @@ pub struct Staged {
     /// The last event staged, or `None` before the first batch commits.
     pub through: Option<Position>,
     /// The `last_log_id` from the checkpoint's header document. Once this member has applied it,
-    /// openraft would refuse the checkpoint, so its staging is stale. `None` in staging written
-    /// before this field existed, which is treated as stale too.
+    /// openraft would refuse the checkpoint, so its staging is stale. `None` when the header had
+    /// none, or in staging written by older versions; either way it is treated as stale.
     #[serde(default)]
     pub last_log_id: Option<LogId<NodeId>>,
 }
