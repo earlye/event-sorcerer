@@ -54,3 +54,13 @@ No WebSocket code exists in `api/src` today.
 - `api/src/routes/topics.rs` — existing `/topics/v1` read routes,
   where this route will live.
 - `vision.md` — "Subscribing: WebSocket, cursors, and filtering".
+
+## Resolution (2026-12-03)
+
+Superseded by `issues/resolved/resolved-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md`
+and `docs/adr/0012-one-multiplexed-websocket-per-client.md`. Subscribing moved to one
+multiplexed `GET /ws/v1` per client, carrying MIME documents instead of JSON text frames. The
+per-topic route is not built. The settled semantics above (`since`/`until`/`length`, group-log
+cursors, history then live tail, ack/nack as published events, `es-positions` and
+`es-hop-count` on delivered events) carry over. The live-tail question is answered there:
+watch `last_applied` in openraft metrics, then read the store from each cursor.

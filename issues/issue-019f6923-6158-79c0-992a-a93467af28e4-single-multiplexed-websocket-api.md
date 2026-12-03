@@ -20,6 +20,47 @@ group) a single browser client could hold open.
 > type directly. See
 > `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
+## Decided plan (grill of 2026-12-03)
+
+The 2026-11-29 note above is superseded where it gives a per-topic subscribe route. The decision
+and its reasons are in `docs/adr/0012-one-multiplexed-websocket-per-client.md`.
+
+**Build:**
+
+- `GET /ws/v1`, upgraded to a WebSocket (axum's `ws` feature). One connection per client per
+  instance, covering every group that the instance holds. A request for a group that the
+  instance doesn't hold is rejected with `error`; the connection stays open.
+- Wire format: each binary WebSocket message is one MIME document, byte-identical to an ADR 0011
+  document (`Content-Length` kept). No text frames. Control headers use the reserved `es-meta-`
+  prefix: `es-meta-op`, `es-meta-sub`, `es-meta-req`, `es-meta-group`, `es-meta-topic`,
+  `es-meta-since`, `es-meta-until`, `es-meta-length`.
+  - Client ops: `subscribe` (no `es-meta-topic` means the whole group), `unsubscribe`,
+    `publish` (body is the same `multipart/mixed` bundle as a POST body).
+  - Server ops: event documents (ADR 0011 event shape plus `es-meta-sub`; they carry
+    `es-positions` and `es-hop-count`), `published` (body is the same `multipart/mixed` response
+    as POST), `caught-up`, `end`, `error` (ends only the subscription or request it names).
+- Publishing goes through `Node::submit`, with `max_bundle_bytes` applied per message.
+- Subscriptions: cursors are group-log positions; `since`/`until`/`length` as settled in the
+  events-api grill (whichever bound is reached first wins; `length` counts delivered events).
+  History is read lazily; `caught-up` marks the start of the live tail; `end` closes a bounded
+  subscription; a subscription that falls more than N events behind gets `error` code `lagged`
+  with its last delivered position and is dropped.
+- Live tail: driven by openraft's metrics channel (`last_applied`), then a store read from each
+  subscription's cursor.
+- Fan-out: an internal per-subscription delivery-stage trait. Stages see committed events in
+  log order with the clock, and may pass, drop or hold events (advancing the cursor past dropped
+  ones), but never reorder or invent them. Built-in stages: one topic, and whole group. Include
+  the timer plumbing that a holding stage needs.
+- Integration tests in `api/tests` (CI runs them).
+- Docs: rewrite `vision.md`'s API surface, Subscribing, Client model and library layering
+  sections to match ADR 0012; remove the per-topic subscribe route from `vision.md` and from ADR
+  0010's route list (ADR 0010 keeps its text and gains a pointer to ADR 0012); update the
+  references in `client-sdk-crate` and `admin-ui-crate-scaffold`.
+
+**Out of scope:** authorization (none exists yet); forwarding to another instance; re-sending
+current rows to projection subscribers that fall behind; shared read-ahead; compaction stages
+(tracked separately); removing any existing route (retire-client-routes owns that).
+
 ## Relevant files
 
 - `vision.md` — "API surface" section: current `POST /events/v1/{group}` and `GET`/WebSocket
@@ -66,3 +107,35 @@ group) a single browser client could hold open.
   `caught-up` (history done, live tail begins), `end` (bounded subscription finished), `error`
   (ends only the subscription or request it names). Browser dev tools can show binary messages
   as UTF-8, so the headers stay readable.
+- Q: What happens when a client reads more slowly than events arrive? — A: History is read
+  lazily, as fast as the socket drains. Each subscription's live tail has a bounded buffer; past
+  N events behind (a server setting) the server sends `error` code `lagged` with the last
+  delivered position and drops only that subscription; the client resubscribes with `since`. No
+  protocol-level flow control beyond TCP; `max_bundle_bytes` limits each publish message. A
+  shared read-ahead buffer for many concurrent subscribers to one topic (the render-farm case)
+  is out of scope: turso's page cache and the OS file cache absorb repeated reads, the plain-HTTP
+  range reads can sit behind an ordinary HTTP cache, and such assets are likely referenced from
+  events (as in git and LFS) rather than carried in them. It would not change the wire format.
+- Q: How does the server learn that new events committed, to feed live tails? — A: openraft
+  only orders and applies log entries; it has no events or subscriptions. Watch openraft's
+  metrics channel for `last_applied` moving, then read the store from each subscription's
+  cursor. No new hook in `apply()`.
+- Q: What happens to `topic-subscribe-route` (`01a23a0e`), and what does this issue build? —
+  A: Fold it in and move it to `issues/resolved/` as superseded. Its settled parts carry over
+  (`since`/`until`/`length`, group-log cursors, history then live tail, ack/nack as published
+  events). Build list and out-of-scope list are in "Decided plan" above.
+- Q: Does connecting to `/ws/v1` deliver every published event? — A: No. Only events in topics
+  the client sent `subscribe` for, after each subscription's cursor, and only after commit and
+  apply. A publisher sees its own events only if it is subscribed. Added: a whole-group
+  subscription (a `subscribe` with no `es-meta-topic`) is in scope, for debugging and for
+  cases where per-topic routing isn't worth the effort. The fan-out must be pluggable.
+- Q: What does the pluggable fan-out trait look like? — A: A per-subscription delivery stage
+  that receives committed events in log order, with the clock, and may pass, drop (superseded),
+  or hold (timer, for debouncing) events, advancing the cursor past dropped ones. It may never
+  reorder or invent events; inventing events is a projector's job. Motivating case: delivery-time
+  compaction that each subscriber requests for itself, such as a phone wanting at most one
+  position per truck every 2s while a control room wants every update, with the log staying
+  complete. Only the topic and whole-group stages and the timer plumbing are built here. The
+  compaction stages are a separate issue
+  (`issue-01a23da3-...-delivery-time-subscription-compaction.md`). The trait is internal to the
+  api crate; a public plugin interface belongs with plugin-lifecycle.

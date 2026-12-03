@@ -42,6 +42,22 @@ We chose this over JSON text frames paired with binary payload frames, which the
 per-topic design used, because it keeps one format everywhere. Browser dev tools can still show
 the headers, because they can display a binary message as UTF-8.
 
+## Subscriptions are opt-in, and fan-out is a per-subscription stage
+
+Connecting delivers nothing. A client receives only events from the subscriptions it opened,
+after each one's cursor, and only after the event commits and is applied. A subscription names a
+group and either one topic or the whole group. The live tail is driven by `last_applied` moving
+in openraft's metrics; openraft only orders and applies log entries, so the server then reads
+the store from each subscription's cursor.
+
+Which events a subscription receives is decided by a delivery stage, internal to the api crate.
+A stage sees committed events in log order, with the clock, and may pass, drop or hold them,
+advancing the cursor past events that it drops. It never reorders or invents events: inventing
+events is a projector's job, and keeping that line keeps provenance clear. The stage boundary
+exists so that compaction requested by the subscriber (for example, at most one update per
+`es-id` every 2 seconds for a phone on a weak link) can be added later without changing the
+protocol's shape.
+
 ## Considered options
 
 - **One WebSocket per topic** (the earlier design). This is simpler, because frames need no
