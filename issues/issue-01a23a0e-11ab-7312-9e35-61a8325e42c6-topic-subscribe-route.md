@@ -8,7 +8,7 @@ WebSocket. ADR 0010
 this path.
 
 This was split out of the events-api issue
-(`issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md`)
+(`issues/resolved/resolved-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md`)
 during that issue's 2026-12-02 grill. That issue now ships only the
 write route (`POST /events/v1/{group}`), its `multipart/mixed`
 response, and the reverse-link routes.
@@ -45,7 +45,7 @@ No WebSocket code exists in `api/src` today.
 
 ## Relevant files
 
-- `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
+- `issues/resolved/resolved-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
   Grill Log entries for 2026-07-16 and 2026-09-03.
 - `docs/adr/0010-topics-and-projection-types-are-one-concept.md` —
   the route path.
