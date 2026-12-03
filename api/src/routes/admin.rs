@@ -197,7 +197,9 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 ///    different id is a 409. Neither adds the learner.
 /// 3. The learner is added, and the route waits up to `MEMBERSHIP_WAIT` for the leader to
 ///    replicate to it (see `EventSorcererNode::add_learner`). If that does not happen, the answer
-///    is a 504, and the learner stays added.
+///    is a 504, and the learner stays added. If this node stops being the leader during the
+///    wait, the answer is a 307 or 503 as in step 1, but the learner may already be added;
+///    repeating the request on the new leader resumes the wait.
 async fn add_learner(
     GroupNode(node): GroupNode,
     Json(req): Json<AddLearnerReq>,
@@ -231,29 +233,30 @@ async fn check_learner(
             tracing::warn!(operation, group = %group, error = %e, "request failed");
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         })?;
-    let failure = match crate::fetch_peer_metrics(&client, &metrics_url).await {
+    let (status, why) = match crate::fetch_peer_metrics(&client, &metrics_url).await {
         Ok(metrics) if metrics.id == id => return Ok(()),
-        Ok(metrics) => {
-            let text = format!(
-                "learner {id} was not added: {base_url} answered as node {}, not {id}; nothing \
-                 was changed",
-                metrics.id
-            );
-            tracing::info!(operation, group = %group, error = %text, "membership change refused");
-            return Err((StatusCode::CONFLICT, text));
-        }
-        Err(PeerMetricsError::Unanswered(failure)) => failure,
-        Err(PeerMetricsError::Undecodable(e)) => {
-            format!("its body has no member `id` (is {base_url} an event-sorcerer api?): {e}")
-        }
+        Ok(metrics) => (
+            StatusCode::CONFLICT,
+            format!("{base_url} answered as node {}, not {id}", metrics.id),
+        ),
+        Err(PeerMetricsError::Unanswered(failure)) => (
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "GET {metrics_url} gave no usable answer ({failure}; the limit is {} s)",
+                PREFLIGHT_TIMEOUT.as_secs()
+            ),
+        ),
+        Err(PeerMetricsError::Undecodable(e)) => (
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "{metrics_url} answered, but its body has no member `id`, `last_log_index` or \
+                 `vote` (is {base_url} an event-sorcerer api?): {e}"
+            ),
+        ),
     };
-    let text = format!(
-        "learner {id} was not added: GET {metrics_url} gave no usable answer within {} s \
-         ({failure}); nothing was changed",
-        PREFLIGHT_TIMEOUT.as_secs()
-    );
+    let text = format!("learner {id} was not added: {why}; nothing was changed");
     tracing::info!(operation, group = %group, error = %text, "membership change refused");
-    Err((StatusCode::BAD_GATEWAY, text))
+    Err((status, text))
 }
 
 /// Takes a JSON array of voter ids to remove, and responds with the voter set after the change.
@@ -497,6 +500,7 @@ mod tests {
             ReplicationNotStarted {
                 learner,
                 base_url: url::Url::parse("http://127.0.0.1:1/raft").expect("url"),
+                requested: None,
                 waited: Duration::from_secs(10),
             }
             .into(),

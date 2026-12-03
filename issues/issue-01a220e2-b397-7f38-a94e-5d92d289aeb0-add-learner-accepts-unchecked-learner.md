@@ -5,7 +5,7 @@
 Split out of
 `issue-01a21b8c-d7ae-7639-9797-435ebde20d3d-test-membership-admin-routes.md`.
 The test `add_learner_accepts_a_learner_that_cannot_be_reached` in
-`api/tests/cluster.rs` records the current behaviour.
+`api/tests/cluster.rs` recorded the behaviour before the fix.
 
 `/cluster/add-learner` answers 200 at once in two cases where the
 learner can never catch up:
@@ -27,7 +27,7 @@ learner as up to date once it is within `replication_lag_threshold`
 entries of the leader (5000 by default, and this project does not
 override it). A young group's whole log is shorter than that, so the
 call returns as soon as the leader's replication metrics list the
-learner, whether or not anything has been replicated. Worse, in
+learner, whether or not anything has been replicated. Also, in
 openraft 0.9.24 the blocking wait uses a 100-year timeout and its
 result is only logged: `add_learner` returns `Ok` regardless. So the
 fix needs its own checks; tuning openraft config is not enough.
@@ -53,8 +53,8 @@ fix needs its own checks; tuning openraft config is not enough.
    `Some` arrives only after a checkpoint transfer.
    - Still `None` at the deadline → **504**. Leave the learner
      registered (no rollback). The body says it stays registered, that a
-     retry resumes the wait, and how to remove it (confirm whether
-     `remove-voters` accepts a learner id; say what does if not).
+     retry resumes the wait, and that no admin route removes a learner
+     (`remove-voters` skips an id that is not a voter).
 
 ### `promote-learners`
 
@@ -75,7 +75,7 @@ commit is accepted.
   learner that has gone away.
 - Update the documented statuses in `dev-cluster/tmprocs.yml`.
 - A configurable wait belongs with
-  `issue-01a22ac8-…-raft-timeouts-as-group-configuration.md`.
+  `issues/issue-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`.
 
 ## Relevant files
 
@@ -85,7 +85,9 @@ commit is accepted.
 - `event-sorcerer-sdk/src/node.rs` — `EventSorcererNode::add_learner`,
   `promote_learners`.
 - `dev-cluster/tmprocs.yml` — operator runbook and statuses.
-- `api/tests/cluster.rs` — `add_learner_accepts_a_learner_that_cannot_be_reached`.
+- `api/tests/cluster.rs` — `add_learner_checks_that_it_can_reach_the_learner`
+  (formerly `add_learner_accepts_a_learner_that_cannot_be_reached`) and
+  `promote_learners_refuses_a_learner_that_has_gone_away`.
 
 ## Grill Log
 

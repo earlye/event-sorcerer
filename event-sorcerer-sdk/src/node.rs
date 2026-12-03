@@ -464,17 +464,27 @@ impl EventSorcererNode {
     /// `add_learner` returns `Ok` whatever the wait found.
     pub async fn add_learner(&self, id: NodeId, base_url: url::Url) -> anyhow::Result<()> {
         let peer = Node::new(base_url).map_err(|e| anyhow::anyhow!(e))?;
-        let base_url = peer.base_url().clone();
+        let requested = peer.base_url().clone();
         self.raft.add_learner(id, peer, false).await?;
-        let started = self
-            .wait_as_leader(|replication| matches!(replication.get(&id), Some(Some(_))))
+        let waited = self
+            .wait_as_leader(|replication| matched_index(replication, &id).is_some())
             .await?;
-        if started {
+        if waited.is_ok() {
             return Ok(());
         }
+        // A retry with another base_url does not replace the one recorded first, so name the
+        // URL that the leader actually uses.
+        let recorded = self
+            .metrics()
+            .membership_config
+            .membership()
+            .get_node(&id)
+            .map(|node| node.base_url().clone())
+            .unwrap_or_else(|| requested.clone());
         Err(ReplicationNotStarted {
             learner: id,
-            base_url,
+            requested: (recorded != requested).then_some(requested),
+            base_url: recorded,
             waited: MEMBERSHIP_WAIT,
         }
         .into())
@@ -523,18 +533,19 @@ impl EventSorcererNode {
         let check = metrics.state.is_leader()
             && !waiting.is_empty()
             && ids.iter().all(|id| membership.get_node(id).is_some());
-        if let Some(target) = metrics.last_log_index.filter(|_| check) {
-            let caught_up = |replication: &BTreeMap<NodeId, Option<LogId<NodeId>>>| {
+        let target = if check { metrics.last_log_index } else { None };
+        if let Some(target) = target {
+            let reached = |matched: Option<u64>| matched.is_some_and(|index| index >= target);
+            let caught_up = |replication: &Replication| {
                 waiting
                     .iter()
-                    .all(|id| matched_index(replication, id).is_some_and(|index| index >= target))
+                    .all(|id| reached(matched_index(replication, id)))
             };
-            if !self.wait_as_leader(caught_up).await? {
-                let replication = self.metrics().replication.unwrap_or_default();
+            if let Err(replication) = self.wait_as_leader(caught_up).await? {
                 let lagging = waiting
                     .iter()
                     .map(|id| (*id, matched_index(&replication, id)))
-                    .filter(|(_, matched)| !matched.is_some_and(|index| index >= target))
+                    .filter(|(_, matched)| !reached(*matched))
                     .collect();
                 return Err(LearnersBehind {
                     target_index: target,
@@ -548,20 +559,23 @@ impl EventSorcererNode {
     }
 
     /// Waits up to [`MEMBERSHIP_WAIT`] for the leader's replication metrics to satisfy `done`.
-    /// Returns `false` when the wait runs out, and openraft's `ForwardToLeader` when this node
-    /// stops being the leader meanwhile, so the caller can repeat the request on the new leader.
+    /// Returns `Ok(Err(last))` when the wait runs out, where `last` is the replication map that
+    /// `done` last refused, so the caller reports the same state that decided the outcome.
+    /// Returns openraft's `ForwardToLeader` when this node stops being the leader meanwhile, so
+    /// the caller can repeat the request on the new leader.
     async fn wait_as_leader(
         &self,
-        mut done: impl FnMut(&BTreeMap<NodeId, Option<LogId<NodeId>>>) -> bool,
-    ) -> anyhow::Result<bool> {
+        mut done: impl FnMut(&Replication) -> bool,
+    ) -> anyhow::Result<Result<(), Replication>> {
         let mut rx = self.raft.metrics();
+        let mut last = Replication::new();
         let waited = tokio::time::timeout(MEMBERSHIP_WAIT, async {
             loop {
                 {
                     let metrics = rx.borrow_and_update();
                     match &metrics.replication {
                         Some(replication) if done(replication) => return Ok(()),
-                        Some(_) => {}
+                        Some(replication) => last.clone_from(replication),
                         None => return Err(anyhow::Error::from(forward_to_leader(&metrics))),
                     }
                 }
@@ -572,8 +586,8 @@ impl EventSorcererNode {
         })
         .await;
         match waited {
-            Ok(result) => result.map(|()| true),
-            Err(_elapsed) => Ok(false),
+            Ok(result) => result.map(Ok),
+            Err(_elapsed) => Ok(Err(last)),
         }
     }
 
@@ -639,16 +653,24 @@ impl EventSorcererNode {
 }
 
 /// How long [`EventSorcererNode::add_learner`] waits for replication to a new learner to start,
-/// and [`EventSorcererNode::promote_learners`] waits for learners to catch up. Fixed for now;
-/// making it a group setting is tracked with the other RAFT timeouts.
+/// and [`EventSorcererNode::promote_learners`] waits for learners to catch up.
+/// `issues/issue-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`
+/// covers making it a group setting.
 pub const MEMBERSHIP_WAIT: Duration = Duration::from_secs(10);
+
+/// The leader's replication metrics: each member's highest log id that the leader knows it holds.
+type Replication = BTreeMap<NodeId, Option<LogId<NodeId>>>;
 
 /// [`EventSorcererNode::add_learner`] added the learner, but the leader did not replicate to it
 /// within the wait. The learner stays added.
 #[derive(Debug)]
 pub struct ReplicationNotStarted {
     pub learner: NodeId,
+    /// The base_url that the membership records for the learner, which the leader replicates to.
     pub base_url: url::Url,
+    /// The base_url that this request asked for, when it differs from the recorded one: a
+    /// repeated request does not replace the base_url recorded first.
+    pub requested: Option<url::Url>,
     pub waited: Duration,
 }
 
@@ -661,7 +683,15 @@ impl std::fmt::Display for ReplicationNotStarted {
             self.learner,
             self.base_url,
             self.waited.as_secs()
-        )
+        )?;
+        if let Some(requested) = &self.requested {
+            write!(
+                f,
+                ". This request asked for {requested}, but the learner keeps the base_url \
+                 recorded when it was first added"
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -721,10 +751,7 @@ fn forward_to_leader(
 }
 
 /// The highest log index that the leader knows `id` holds, from its replication metrics.
-fn matched_index(
-    replication: &BTreeMap<NodeId, Option<LogId<NodeId>>>,
-    id: &NodeId,
-) -> Option<u64> {
+fn matched_index(replication: &Replication, id: &NodeId) -> Option<u64> {
     replication
         .get(id)
         .copied()

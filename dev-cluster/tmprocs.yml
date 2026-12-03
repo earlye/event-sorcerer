@@ -37,11 +37,12 @@
 # being committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
 # `/cluster/{group}/metrics` shows two configs, and a retry completes the change. Promoting an id
 # that is not a learner, removing every voter, or sending an empty array gets a 400 and changes
-# nothing. A follower that knows the leader answers 307 to all three membership routes, with the
-# same route on the leader in `Location` (`curl -L` follows it); a node that knows no leader
-# answers 503. `current_leader` in
-# any member's `/cluster/{group}/metrics` names the leader. A former leader that removed its own id
-# is no longer the leader and may not know the new one, so ask a remaining member.
+# nothing. A follower that knows the leader answers 307, with the same route on the leader in
+# `Location` (`curl -L` follows it); a node that knows no leader answers 503. add-learner always
+# redirects from a follower. The two voter routes can still answer 400 or 500 there, because
+# openraft checks the change against that node's view of the membership first. `current_leader`
+# in any member's `/cluster/{group}/metrics` names the leader. A former leader that removed its
+# own id is no longer the leader and may not know the new one, so ask a remaining member.
 #
 # tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
 # is why this lives in its own subdirectory rather than the repo root alongside dev-single/.

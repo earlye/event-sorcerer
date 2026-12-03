@@ -149,8 +149,8 @@ impl PeerMetrics {
     }
 }
 
-/// Where a peer whose RAFT URL for `group` is `peer_url` serves `/cluster/{group}/metrics`. The
-/// admin routes share the peer's scheme, host and port, at their own path.
+/// The URL of `/cluster/{group}/metrics` on the peer whose RAFT URL is `peer_url`: the same
+/// scheme, host and port, with the path replaced.
 pub(crate) fn peer_metrics_url(peer_url: &url::Url, group: GroupId) -> url::Url {
     let mut metrics_url = peer_url.clone();
     metrics_url.set_path(&format!("/cluster/{group}/metrics"));
@@ -178,15 +178,36 @@ pub(crate) async fn fetch_peer_metrics(
         Ok(resp) if resp.status().is_success() => match resp.bytes().await {
             Ok(body) => serde_json::from_slice(&body).map_err(PeerMetricsError::Undecodable),
             Err(e) => Err(PeerMetricsError::Unanswered(format!(
-                "reading the metrics body failed: {e}"
+                "reading the metrics body failed: {}",
+                with_causes(&e)
             ))),
         },
         Ok(resp) => Err(PeerMetricsError::Unanswered(format!(
             "metrics answered {}",
             resp.status()
         ))),
-        Err(e) => Err(PeerMetricsError::Unanswered(format!("unreachable: {e}"))),
+        Err(e) if e.is_timeout() => Err(PeerMetricsError::Unanswered(format!(
+            "timed out: {}",
+            with_causes(&e)
+        ))),
+        Err(e) => Err(PeerMetricsError::Unanswered(format!(
+            "unreachable: {}",
+            with_causes(&e)
+        ))),
     }
+}
+
+/// `e` followed by each of its causes. `reqwest::Error`'s own text names only the kind of
+/// failure and the URL, so a refused connection, a failed DNS lookup and a timeout read the same
+/// without them.
+fn with_causes(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        text.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    text
 }
 
 /// Makes `just run` self-sufficient for one `--bootstrap-group`: creates `node`'s group with
