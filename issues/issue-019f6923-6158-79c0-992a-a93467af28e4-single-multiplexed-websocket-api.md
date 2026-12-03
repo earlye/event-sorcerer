@@ -27,3 +27,13 @@ group) a single browser client could hold open.
 - `vision.md` — "Client model" section: "Push + local projection" already assumes a WebSocket
   subscribe; this changes publish (currently POST) and possibly projection reads/writes to also
   ride the same connection.
+
+## Grill Log
+
+### 2026-12-03
+
+- Q: Does fixing this issue produce a design change only (vision.md + ADR), or the design plus a
+  working multiplexed WebSocket? — A: Design plus a working implementation; this issue takes over
+  the build work from `topic-subscribe-route` (`01a23a0e`). The motivation must be recorded and
+  challenged: the user recalls Chrome limiting connections and starving clients in early testing,
+  possibly in a related project at a prior employer rather than in event-sorcerer itself.
