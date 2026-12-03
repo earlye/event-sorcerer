@@ -202,6 +202,31 @@ What this leaves:
   a release build lowers the waiting purge, and the next step asks for
   it again.
 
+**Cost, and why it is accepted.** A review raised a concern: every
+completed purge makes every member take a checkpoint and delete its log
+up to the purge, so frequent purges could make members keep rebuilding
+and resending the whole event table. The assessment:
+
+- **Chain purges are expected to be rare.** `events.evict_immediately`
+  exists to remove data that must not be kept, such as leaked PII.
+  Routine expiry goes through TTL eviction (ADR 0005), which never
+  raises `compact_through`; only a completed chain purge does.
+- **Taking a checkpoint is cheap.** A checkpoint is streamed from a
+  read view of the live store (ADR 0011). Taking one reads only its
+  metadata; the event table is read only when a checkpoint is sent to
+  a follower.
+- **Only a follower that lags the purge pays.** The purge stops at the
+  entry that completed the chain purge and keeps every later entry. A
+  follower that has already applied that entry keeps catching up from
+  the log. A follower that has not gets a full checkpoint instead,
+  which is intended: replaying those entries would resend the evicted
+  data.
+
+So each chain purge costs at most one full checkpoint transfer for each
+follower that lags it at that moment. If chain purges ever become
+routine, limit how often the step compacts, for example to once per
+interval, rather than compacting after every purge.
+
 Rejected: waking the step from `apply()` through a channel, which a
 restart loses; deleting chain members from staging directly, since
 staging has no chain columns; discarding staging whenever a purge
