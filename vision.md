@@ -1872,10 +1872,10 @@ where history ends and the live tail begins. The live tail is driven by
 `last_applied` moving in openraft's metrics: openraft only orders and
 applies log entries, so the server then reads the store from each
 subscription's cursor. This is what "catch-up on reconnect" (Fog of
-war) actually is: a client remembers the last `log_index` it saw and
-subscribes again with that as `since` (and, to resume partway through
-a multi-part entry, the last `part` it saw as `es-meta-since-part`) —
-there's no protocol-level
+war) actually is: a client remembers the `es-meta-log-index` and
+`es-meta-part` of the last event it saw, and subscribes again with them
+as `es-meta-since` and `es-meta-since-part`. `since` alone skips the
+rest of that entry. There's no protocol-level
 automatic resume (unlike SSE's `Last-Event-ID`, which WebSocket has no
 equivalent of), so this bookkeeping is the client's own responsibility.
 
@@ -1895,13 +1895,17 @@ a subscription early with `unsubscribe`, which is also answered with
 **A slow subscriber is dropped, not buffered without bound.** Beyond
 TCP there is no flow control. A subscription that falls more than a
 configured number of events behind (`--subscription-lag-limit`) after
-`caught-up` gets an `error` with code `lagged`, which carries the
-position of the last event delivered (`es-meta-log-index` and
-`es-meta-part`), and only that subscription is dropped. The client
+`caught-up` gets an `error` with code `lagged`, and only that
+subscription is dropped. The error carries a position
+(`es-meta-log-index` and `es-meta-part`): that of the last event
+delivered or, if none was, where the subscription started. The client
 subscribes again with those values as `es-meta-since` and
 `es-meta-since-part`, because the last event delivered can be partway
-through a multi-part entry. Lag is measured only when a read returns a
-full page of 64 events, so a subscription fewer than 64 events behind
+through a multi-part entry. The position is absent only when the
+subscription started at the start of the log and delivered nothing; the
+client then subscribes again without a `since`. Lag is measured only
+when a read returns a full page of 64 events, so a subscription fewer
+than 64 events behind
 is never dropped, whatever the limit. A shared read-ahead
 for many subscribers to one topic is left out, because turso's page
 cache and the OS file cache already absorb repeated reads.

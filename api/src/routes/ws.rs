@@ -42,11 +42,11 @@
 //!   Nothing more is sent for it.
 //! - `error`, with `es-meta-code`, the `es-meta-sub` or `es-meta-req` that it is about (if the
 //!   request carried one), and a `text/plain` message as its body. It ends that subscription or
-//!   request only; the connection stays open. The codes are listed on [`code`].
+//!   request only; the connection stays open. The codes are listed on [`Code`].
 //!
 //! A message larger than `max_bundle_bytes` plus [`document::MAX_HEADER_BYTES`] closes the
 //! connection with close code 1009, because the WebSocket layer refuses it before any document is
-//! read.
+//! read. If the connection's publish task fails, the connection is closed with close code 1011.
 //!
 //! # Subscriptions
 //!
@@ -60,12 +60,15 @@
 //! The first bound reached ends the subscription with `end`: `until` (a log index, inclusive, or
 //! an RFC 3339 time, which ends the subscription at the first event ingested after it), or
 //! `length` events delivered. A subscription that falls more than `subscription_lag_limit` events
-//! behind after `caught-up` is sent `error` with code `lagged`, carrying the
-//! `es-meta-log-index` and `es-meta-part` of the last event delivered (absent if none was), and is
-//! dropped. The client resumes by subscribing with those values as `es-meta-since` and
-//! `es-meta-since-part`, because the last event delivered can be partway through an entry. Lag is
-//! measured only when a live read returns a full page of [`PAGE`] events, so a subscription fewer
-//! than [`PAGE`] events behind is never dropped, whatever the limit.
+//! behind after `caught-up` is sent `error` with code `lagged`, and is dropped. The error carries
+//! an `es-meta-log-index` and `es-meta-part`: those of the last event delivered or, if none was,
+//! where the subscription started (a `since` without `es-meta-since-part` gives part
+//! 4294967295, which means after the whole entry). Both are absent only when the subscription
+//! started at the start of the log and delivered nothing. The client resumes by subscribing with
+//! those values as `es-meta-since` and `es-meta-since-part`, because the last event delivered can
+//! be partway through an entry. Lag is measured only when a live read returns a full page of
+//! [`PAGE`] events, so a subscription fewer than [`PAGE`] events behind is never dropped, whatever
+//! the limit.
 //!
 //! A `subscribe` that reuses the id of a subscription still open ends both, with one `error` of
 //! code `sub-in-use`, so that an `error` always ends what it names.
@@ -75,6 +78,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::close_code;
 use axum::extract::ws::CloseFrame;
@@ -98,6 +102,8 @@ use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::EventSorcererNode;
+use futures::stream::SplitSink;
+use futures::stream::SplitStream;
 use futures::SinkExt;
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -135,36 +141,64 @@ const PAGE: u64 = 64;
 /// Publishes that may wait for the connection's publish task before the connection stops reading.
 const PUBLISH_QUEUE: usize = 16;
 
+/// How long a connection that the server closes waits for the client's close frame.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
 /// The `es-meta-code` values of an `error` document.
-mod code {
-    /// The message is not a document, is a text message, or lacks or misspells a header.
-    pub const MALFORMED: &str = "malformed";
+#[derive(Clone, Copy)]
+enum Code {
+    /// The message is not a document, is a text message, lacks a required header, or has a bad
+    /// value in one.
+    Malformed,
     /// This instance does not hold the group.
-    pub const UNKNOWN_GROUP: &str = "unknown-group";
+    UnknownGroup,
     /// The group is refused on this instance, this member is not its leader, or the group's raft
     /// has stopped.
-    pub const UNAVAILABLE: &str = "unavailable";
+    Unavailable,
     /// The bundle was refused before it was proposed, as `POST /events/v1/{group}` answers 400.
-    pub const REJECTED: &str = "rejected";
+    Rejected,
     /// The publish body is over `max_bundle_bytes`.
-    pub const TOO_LARGE: &str = "too-large";
+    TooLarge,
     /// A `subscribe` reused an open subscription's id; both have ended.
-    pub const SUB_IN_USE: &str = "sub-in-use";
+    SubInUse,
     /// An `unsubscribe` named no open subscription.
-    pub const UNKNOWN_SUB: &str = "unknown-sub";
+    UnknownSub,
     /// The subscription fell more than `subscription_lag_limit` events behind.
-    pub const LAGGED: &str = "lagged";
+    Lagged,
     /// The server failed.
-    pub const INTERNAL: &str = "internal";
+    Internal,
+}
+
+impl Code {
+    fn as_str(self) -> &'static str {
+        match self {
+            Code::Malformed => "malformed",
+            Code::UnknownGroup => "unknown-group",
+            Code::Unavailable => "unavailable",
+            Code::Rejected => "rejected",
+            Code::TooLarge => "too-large",
+            Code::SubInUse => "sub-in-use",
+            Code::UnknownSub => "unknown-sub",
+            Code::Lagged => "lagged",
+            Code::Internal => "internal",
+        }
+    }
+}
+
+/// The subscription or publish request that an `error` is about.
+#[derive(Clone, Copy)]
+enum About<'a> {
+    Sub(&'a str),
+    Req(&'a str),
 }
 
 /// The code for an error status from a route's shared function or from [`Groups::node`].
-fn code_for(status: StatusCode) -> &'static str {
+fn code_for(status: StatusCode) -> Code {
     match status {
-        StatusCode::NOT_FOUND => code::UNKNOWN_GROUP,
-        StatusCode::BAD_REQUEST => code::REJECTED,
-        StatusCode::SERVICE_UNAVAILABLE => code::UNAVAILABLE,
-        _ => code::INTERNAL,
+        StatusCode::NOT_FOUND => Code::UnknownGroup,
+        StatusCode::BAD_REQUEST => Code::Rejected,
+        StatusCode::SERVICE_UNAVAILABLE => Code::Unavailable,
+        _ => Code::Internal,
     }
 }
 
@@ -209,7 +243,8 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
     let (publish_tx, publish_rx) = mpsc::channel(PUBLISH_QUEUE);
     // Unbounded, so that the publish task never waits for the loop while the loop waits to queue a
     // publish. The loop sends every waiting reply before it reads more input, so no more replies
-    // wait here than there are publishes queued or being submitted: `PUBLISH_QUEUE` plus one.
+    // wait here than the publishes that were queued, in flight, or being queued when the loop last
+    // read input.
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
     let mut connection = Connection {
         publisher: tokio::spawn(publish_in_order(
@@ -230,17 +265,26 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
         let applied = connection.applied.clone();
         let out = tokio::select! {
             biased;
-            Some(reply) = replies.recv() => vec![reply],
+            reply = replies.recv() => match reply {
+                Some(reply) => vec![reply],
+                None => {
+                    tracing::error!("the connection's publish task has stopped");
+                    close(&mut sink, &mut incoming, close_code::ERROR, "the server failed").await;
+                    break;
+                }
+            },
             message = incoming.next() => match message {
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Err(e)) => {
                     tracing::debug!(error = %e, "WebSocket read failed");
                     if is_too_large(e) {
-                        let close = CloseFrame {
-                            code: close_code::SIZE,
-                            reason: "the message is over the size limit".into(),
-                        };
-                        let _ = sink.send(Message::Close(Some(close))).await;
+                        close(
+                            &mut sink,
+                            &mut incoming,
+                            close_code::SIZE,
+                            "the message is over the size limit",
+                        )
+                        .await;
                     }
                     break;
                 }
@@ -257,6 +301,34 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
             }
         }
     }
+}
+
+/// Sends a close frame, then discards input until the client's close frame arrives or
+/// [`CLOSE_GRACE`] passes. Dropping the socket with input unread can make the OS reset the
+/// connection, and the reset can lose the close frame. After a read error the stream yields
+/// nothing more, so the wait then lasts the whole grace period.
+async fn close(
+    sink: &mut SplitSink<WebSocket, Message>,
+    incoming: &mut SplitStream<WebSocket>,
+    code: u16,
+    reason: &'static str,
+) {
+    let frame = CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    if sink.send(Message::Close(Some(frame))).await.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(CLOSE_GRACE, async {
+        while let Some(message) = incoming.next().await {
+            if matches!(message, Ok(Message::Close(_))) {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    })
+    .await;
 }
 
 /// Whether a read failed because the message was over the size limit.
@@ -308,7 +380,7 @@ impl Connection {
         match message {
             Message::Binary(bytes) => self.handle(&bytes, publish_tx).await,
             Message::Text(_) => vec![error_document(
-                code::MALFORMED,
+                Code::Malformed,
                 None,
                 "text messages are not accepted; send each document as a binary message",
             )],
@@ -321,7 +393,7 @@ impl Connection {
             Ok(doc) => doc,
             Err(e) => {
                 return vec![error_document(
-                    code::MALFORMED,
+                    Code::Malformed,
                     None,
                     &format!("the message is not one MIME document: {e}"),
                 )]
@@ -332,12 +404,12 @@ impl Connection {
             Some("unsubscribe") => self.unsubscribe(&doc),
             Some("publish") => self.publish(&doc, publish_tx).await,
             Some(other) => Err(error_document(
-                code::MALFORMED,
+                Code::Malformed,
                 None,
                 &format!("unknown {OP} {other:?}"),
             )),
             None => Err(error_document(
-                code::MALFORMED,
+                Code::Malformed,
                 None,
                 &format!("the document has no {OP}"),
             )),
@@ -347,30 +419,30 @@ impl Connection {
 
     fn subscribe(&mut self, doc: &Document) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         let id = required(doc, SUB, None)?;
-        let tag = Some((SUB, id));
+        let about = Some(About::Sub(id));
         if let Some(open) = self.subs.iter().position(|sub| sub.id == id) {
             self.subs.remove(open);
             return Err(error_document(
-                code::SUB_IN_USE,
-                tag,
+                Code::SubInUse,
+                about,
                 &format!("subscription {id:?} was already open; both have ended"),
             ));
         }
-        let node = self.node(doc, tag)?;
+        let node = self.node(doc, about)?;
         let range = topics::parse_range(&topics::RangeQuery {
             since: doc.headers.get(SINCE).map(str::to_string),
             until: doc.headers.get(UNTIL).map(str::to_string),
             length: doc.headers.get(LENGTH).map(str::to_string),
         })
-        .map_err(|e| error_document(code::MALFORMED, tag, &format!("es-meta-{e}")))?;
+        .map_err(|e| error_document(Code::Malformed, about, &format!("es-meta-{e}")))?;
         let since_part = doc
             .headers
             .get(SINCE_PART)
             .map(|raw| {
                 raw.parse::<u32>().map_err(|_| {
                     error_document(
-                        code::MALFORMED,
-                        tag,
+                        Code::Malformed,
+                        about,
                         &format!("{SINCE_PART} {raw:?} is not a part number"),
                     )
                 })
@@ -381,8 +453,8 @@ impl Connection {
             (Some(since), None) => Some(end_of(since)),
             (None, Some(_)) => {
                 return Err(error_document(
-                    code::MALFORMED,
-                    tag,
+                    Code::Malformed,
+                    about,
                     &format!("{SINCE_PART} needs {SINCE}"),
                 ))
             }
@@ -403,7 +475,7 @@ impl Connection {
             until: range.until,
             remaining: range.length,
             cursor,
-            delivered: None,
+            resume_after: cursor,
             caught_up: false,
         });
         Ok(Vec::new())
@@ -417,8 +489,8 @@ impl Connection {
             .position(|sub| sub.id == id)
             .ok_or_else(|| {
                 error_document(
-                    code::UNKNOWN_SUB,
-                    Some((SUB, id)),
+                    Code::UnknownSub,
+                    Some(About::Sub(id)),
                     &format!("no subscription {id:?} is open"),
                 )
             })?;
@@ -432,13 +504,13 @@ impl Connection {
         publish_tx: &mpsc::Sender<Publish>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         let req = required(doc, REQ, None)?;
-        let tag = Some((REQ, req));
-        let node = self.node(doc, tag)?;
+        let about = Some(About::Req(req));
+        let node = self.node(doc, about)?;
         if let Some(max) = self.settings.max_bundle_bytes {
             if doc.body.len() > max {
                 return Err(error_document(
-                    code::TOO_LARGE,
-                    tag,
+                    Code::TooLarge,
+                    about,
                     &format!(
                         "the publish body is {} bytes, over the {max}-byte limit",
                         doc.body.len()
@@ -460,8 +532,8 @@ impl Connection {
         if publish_tx.send(publish).await.is_err() {
             tracing::error!(request = req, "the connection's publish task has stopped");
             return Err(error_document(
-                code::INTERNAL,
-                tag,
+                Code::Internal,
+                about,
                 "the connection's publish task has stopped",
             ));
         }
@@ -472,19 +544,19 @@ impl Connection {
     fn node(
         &self,
         doc: &Document,
-        tag: Option<(&str, &str)>,
+        about: Option<About>,
     ) -> Result<Arc<EventSorcererNode>, Vec<u8>> {
-        let raw = required(doc, GROUP, tag)?;
+        let raw = required(doc, GROUP, about)?;
         let group: GroupId = raw.parse().map_err(|_| {
             error_document(
-                code::UNKNOWN_GROUP,
-                tag,
+                Code::UnknownGroup,
+                about,
                 &format!("this instance does not hold group {raw:?}, which is not a uuid"),
             )
         })?;
         self.groups
             .node(group)
-            .map_err(|(status, message)| error_document(code_for(status), tag, &message))
+            .map_err(|(status, message)| error_document(code_for(status), about, &message))
     }
 
     /// Starts forwarding `last_applied` changes in `node`'s group, unless that is already done.
@@ -557,11 +629,12 @@ struct Subscription {
     /// How many more events `length` allows, if it was given. Never zero: a `length` of zero is
     /// answered with `end` at once, and the subscription ends when the count reaches zero.
     remaining: Option<u64>,
-    /// The last position offered to the stage, or the position that a read reached when it found
-    /// nothing more.
+    /// Where reads continue from: the start that `since` gave, the last position offered to the
+    /// stage, or the position a read reached when it found nothing more.
     cursor: Option<Position>,
-    /// The last position delivered.
-    delivered: Option<Position>,
+    /// Where a resubscribe continues from: the last position delivered or, before any event is,
+    /// the start that `since` gave.
+    resume_after: Option<Position>,
     caught_up: bool,
 }
 
@@ -604,7 +677,7 @@ impl Subscription {
         }
         if self.stopped() {
             let message = format!("group {} has stopped on this instance", self.node.group_id);
-            let error = error_document(code::UNAVAILABLE, Some((SUB, &self.id)), &message);
+            let error = error_document(Code::Unavailable, Some(About::Sub(&self.id)), &message);
             return (vec![error], true);
         }
         let applied = self.applied();
@@ -674,7 +747,7 @@ impl Subscription {
                     return true;
                 }
             }
-            self.delivered = Some(position);
+            self.resume_after = Some(position);
             if let Some(remaining) = self.remaining.as_mut() {
                 *remaining -= 1;
                 if *remaining == 0 {
@@ -689,23 +762,25 @@ impl Subscription {
     fn lagged(&self, lag_limit: u64) -> Vec<u8> {
         let mut meta = Headers::new();
         meta.push(OP, "error");
-        meta.push(CODE, code::LAGGED);
+        meta.push(CODE, Code::Lagged.as_str());
         meta.push(SUB, self.id.clone());
-        if let Some((index, part)) = self.delivered {
+        if let Some((index, part)) = self.resume_after {
             meta.push(checkpoint::LOG_INDEX, index.to_string());
             meta.push(checkpoint::PART, part.to_string());
         }
         let message = format!(
             "subscription {:?} fell more than {lag_limit} events behind; resubscribe with {SINCE} \
-             and {SINCE_PART} set to the position of the last event delivered",
-            self.id
+             and {SINCE_PART} set to this error's {} and {}, or without them if it has none",
+            self.id,
+            checkpoint::LOG_INDEX,
+            checkpoint::PART,
         );
         text_document(meta, &message)
     }
 
     fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
         tracing::warn!(subscription = %self.id, group = %self.node.group_id, error = %e, "subscription failed");
-        error_document(code::INTERNAL, Some((SUB, &self.id)), &e.to_string())
+        error_document(Code::Internal, Some(About::Sub(&self.id)), &e.to_string())
     }
 }
 
@@ -725,7 +800,9 @@ async fn publish_in_order(
         .await;
         let document = match parts {
             Ok(parts) => published_document(&req, node.group_id, &parts),
-            Err((status, message)) => error_document(code_for(status), Some((REQ, &req)), &message),
+            Err((status, message)) => {
+                error_document(code_for(status), Some(About::Req(&req)), &message)
+            }
         };
         if replies.send(document).is_err() {
             return;
@@ -733,15 +810,11 @@ async fn publish_in_order(
     }
 }
 
-/// The value of the document's `name` header, or an `error` naming `tag`.
-fn required<'d>(
-    doc: &'d Document,
-    name: &str,
-    tag: Option<(&str, &str)>,
-) -> Result<&'d str, Vec<u8>> {
+/// The value of the document's `name` header, or an `error` about `about`.
+fn required<'d>(doc: &'d Document, name: &str, about: Option<About>) -> Result<&'d str, Vec<u8>> {
     doc.headers.get(name).ok_or_else(|| {
         let op = doc.headers.get(OP).unwrap_or_default();
-        error_document(code::MALFORMED, tag, &format!("{op} needs {name}"))
+        error_document(Code::Malformed, about, &format!("{op} needs {name}"))
     })
 }
 
@@ -793,12 +866,14 @@ fn end_document(sub: &str) -> Vec<u8> {
     sub_document("end", sub)
 }
 
-fn error_document(code: &str, tag: Option<(&str, &str)>, message: &str) -> Vec<u8> {
+fn error_document(code: Code, about: Option<About>, message: &str) -> Vec<u8> {
     let mut meta = Headers::new();
     meta.push(OP, "error");
-    meta.push(CODE, code.to_string());
-    if let Some((name, value)) = tag {
-        meta.push(name.to_string(), value.to_string());
+    meta.push(CODE, code.as_str());
+    match about {
+        Some(About::Sub(sub)) => meta.push(SUB, sub.to_string()),
+        Some(About::Req(req)) => meta.push(REQ, req.to_string()),
+        None => {}
     }
     text_document(meta, message)
 }

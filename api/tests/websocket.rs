@@ -10,12 +10,14 @@ use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
+use event_sorcerer_sdk::bundle::document::MAX_HEADER_BYTES;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use futures::SinkExt;
 use futures::StreamExt;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -459,6 +461,63 @@ async fn until_and_length_end_a_subscription() {
     let end = receive(&mut socket).await;
     assert_eq!(op(&end), "end");
     assert_eq!(header(&end, "es-meta-sub"), "live-until");
+}
+
+/// A subscription with `length: 0` is answered with `end` at once, with no `caught-up` before it.
+#[tokio::test]
+async fn length_zero_ends_a_subscription_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    server
+        .publish("orders", &Uuid::now_v7().to_string(), "x")
+        .await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "none"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-length", "0"),
+        ],
+    )
+    .await;
+    let end = receive(&mut socket).await;
+    assert_eq!(op(&end), "end");
+    assert_eq!(header(&end, "es-meta-sub"), "none");
+
+    subscribe(
+        &mut socket,
+        &[("es-meta-sub", "probe"), ("es-meta-group", GROUP)],
+    )
+    .await;
+    let next = receive(&mut socket).await;
+    assert_eq!(header(&next, "es-meta-sub"), "probe");
+}
+
+/// A message over the WebSocket size limit closes the connection with close code 1009.
+#[tokio::test]
+async fn a_message_over_the_size_limit_closes_with_1009() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let (mut sink, mut stream) = server.connect().await.split();
+    let oversized = vec![b'x'; MAX_BUNDLE_BYTES + MAX_HEADER_BYTES + 1];
+    tokio::spawn(async move {
+        let _ = sink.send(Message::Binary(oversized)).await;
+    });
+    let close = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("a message within 10 s")
+            .expect("a close frame before the connection ends")
+            .expect("a message");
+        match message {
+            Message::Close(frame) => break frame.expect("a close code"),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected a close frame, got {other:?}"),
+        }
+    };
+    assert_eq!(close.code, CloseCode::Size);
 }
 
 /// A request naming a group that this instance does not hold gets an `error` naming that request,
