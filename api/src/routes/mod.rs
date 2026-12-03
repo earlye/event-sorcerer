@@ -157,10 +157,10 @@ impl FromRequestParts<Groups> for GroupNode {
 /// Three route groups with genuinely different needs, which is why this is not one router-wide
 /// layer:
 ///
-/// - **The publish route, `/events/v1/{group}`,** takes
-///   `max_bundle_bytes`, or no limit when it is `None`. The `api` binary always passes a value,
-///   because `--max-bundle-bytes` has a default. This is the ingress the limit is *about*. The
-///   WebSocket applies the same limit to the body of each `publish` document (see `ws`).
+/// - **The publish route, `/events/v1/{group}`,** takes `max_bundle_bytes`, or no limit when it
+///   is `None`. The `api` binary always passes a value, because `--max-bundle-bytes` has a
+///   default. This is the ingress the limit is *about*. The WebSocket applies the same limit to
+///   the body of each `publish` document (see `ws`).
 /// - **Admin routes** keep axum's 2 MB default, which also bounds a bootstrap bundle sent to
 ///   `/cluster/{group}/init`. They have nothing to do with ordinary publishing, so a router-wide
 ///   `disable()` would strip their only guard and let one unauthenticated request buffer

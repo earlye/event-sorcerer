@@ -1,11 +1,11 @@
-//! The publish path: `POST /events/v1/{group}`, and the shared function behind it and the
-//! WebSocket's `publish` documents (`super::ws`).
+//! The publish path: `POST /events/v1/{group}`, and [`publish`], the function that both it and
+//! the WebSocket's `publish` documents (`super::ws`) call.
 //!
 //! The route takes a bundle (the request's `es-*` headers and raw body), calls [`publish`], which
 //! applies the event-kind allow-list and the gates, and attaches the [`body_limit`] layer. It
 //! answers with `multipart/mixed`, one part per submitted part, in order, each with an empty body
-//! and these headers. A `published`
-//! document on the WebSocket carries the same parts ([`published_parts`]).
+//! and these headers. A `published` document on the WebSocket carries the same parts
+//! ([`published_parts`]).
 //!
 //! - `es-id`: the submitted part's id.
 //! - `es-outcome`: `applied`, `duplicate` or `rejected`.
@@ -317,8 +317,9 @@ fn rejected(op: &str, report: RejectionReport) -> Rejection {
 /// submits a bootstrap bundle.
 pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> Rejection {
     // A write landing on a non-leader is routine, expected traffic in a healthy multi-node
-    // cluster — not a server fault. Map it to 503 (retry elsewhere) rather than a general 500, so HTTP-status-based monitoring doesn't see ordinary follower traffic as
-    // a failure, and so callers get a status they can sensibly retry on.
+    // cluster — not a server fault. Map it to 503 (retry elsewhere) rather than a general 500, so
+    // HTTP-status-based monitoring doesn't see ordinary follower traffic as a failure, and so
+    // callers get a status they can sensibly retry on.
     if let Some(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) =
         e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()
     {

@@ -4,8 +4,8 @@
 //! peer traffic (AppendEntries/Vote/checkpoints) exercises the actual network layer, not
 //! just in-process Rust calls. The single-member test additionally drives bootstrap through real
 //! HTTP and its writes and reads through `/ws/v1` (not just in-process node method calls), and the
-//! 3-node test does the same for one of its writes, so the handlers in `api/src/routes/` get
-//! exercised end to end, not only the node methods they delegate to.
+//! 3-node test publishes and reads some of its events the same way, so the handlers in
+//! `api/src/routes/` get exercised end to end, not only the node methods they delegate to.
 
 use std::path::Path;
 use std::str::FromStr as _;
@@ -275,20 +275,15 @@ async fn three_node_convergence_and_leader_failover() {
     assert_eq!(converged[0][0].part, 0);
     assert_eq!(converged[0][0].body, b"hello");
 
-    // Exercise the real `/ws/v1` publish too (not just the in-process node method used above) —
-    // this is the one place a broken route path, header handling, or panicking handler would
-    // otherwise ship completely untested. An unwrapped single event: `es-*` headers at the top
-    // level, raw body, exactly what a publish of one event looks like.
-    let id = Uuid::now_v7().to_string();
-    let ws_write_index = common::publish(
+    // Also publish through `/ws/v1`, not only the in-process node method above, so that this test
+    // covers the route on a replicated group. An unwrapped single event: `es-*` headers at the
+    // top level and a raw body.
+    let ws_write_index = post_event(
         &nodes[leader_idx].addr,
-        GROUP,
-        &[
-            (bundle::ES_EVENT_KIND, "test.happened"),
-            (bundle::ES_ID, &id),
-            (bundle::ES_TOPIC, "cluster-test"),
-        ],
+        "test.happened",
+        "cluster-test",
         vec![1u8, 2, 3],
+        &[],
     )
     .await
     .expect("ws publish")
@@ -306,15 +301,16 @@ async fn three_node_convergence_and_leader_failover() {
         }
     })
     .await
-    .expect("http-submitted write did not converge");
+    .expect("the /ws/v1 write did not converge");
 
     let converged = read_all(&nodes).await;
     assert_eq!(converged[0][1].log_index, ws_write_index);
     assert_eq!(converged[0][1].body, vec![1u8, 2, 3]);
 
-    // Bundles far larger than a toy payload, replicated across all three nodes. Covers the
-    // body-limit wiring: before it, a router-wide layer applied ahead of `.nest(...)` left the
-    // RAFT peer routes on axum's default while the publish route was exempt.
+    // Bundles far larger than a toy payload, replicated across all three nodes. Covers the RAFT
+    // peer routes' body limit: a router-wide layer applied ahead of `.nest(...)` once left them on
+    // axum's 2 MB default, so a follower refused the 3 MiB entry. The publish route's own limit is
+    // covered by `a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed`.
     //
     // Also the regression test for large entries. When the peer RPC sent entries as JSON, a
     // bundle past roughly half a megabyte could not replicate within openraft's per-call time
@@ -323,18 +319,14 @@ async fn three_node_convergence_and_leader_failover() {
     // sizes here are well under `--max-bundle-bytes`'s default.
     for (i, size) in [1024 * 1024, 3 * 1024 * 1024].into_iter().enumerate() {
         let big = vec![b'x'; size];
-        let id = Uuid::now_v7().to_string();
         // A stall here must fail the test rather than hang it: if followers refuse the entry,
         // `client_write` never returns and `common::publish` times out waiting for the answer.
-        let big_index = common::publish(
+        let big_index = post_event(
             &nodes[leader_idx].addr,
-            GROUP,
-            &[
-                (bundle::ES_EVENT_KIND, "test.happened"),
-                (bundle::ES_ID, &id),
-                (bundle::ES_TOPIC, "cluster-test"),
-            ],
+            "test.happened",
+            "cluster-test",
             big.clone(),
+            &[],
         )
         .await
         .unwrap_or_else(|e| panic!("{size}-byte publish -> {e:?}"))
@@ -469,16 +461,12 @@ async fn single_member_mode_commits_immediately() {
     .await
     .expect("single node never became its own leader");
 
-    let id = Uuid::now_v7().to_string();
-    let log_index = common::publish(
+    let log_index = post_event(
         &node.addr,
-        GROUP,
-        &[
-            (bundle::ES_EVENT_KIND, "test.happened"),
-            (bundle::ES_ID, &id),
-            (bundle::ES_TOPIC, "cluster-test"),
-        ],
+        "test.happened",
+        "cluster-test",
         b"solo".to_vec(),
+        &[],
     )
     .await
     .expect("ws publish")
@@ -500,9 +488,9 @@ async fn single_member_mode_commits_immediately() {
     assert_eq!(applied[0].body, b"solo".to_vec());
 
     // A *multi-event* bundle over the same socket — the conventional multipart shape, with the
-    // boundary on the document's `content-type` and only delimiters in the body. Worth an
-    // integration test rather than only unit coverage: the publish handler has to compose the
-    // document's headers and body into one message, and nothing else exercises that end to end.
+    // boundary on the document's `content-type` and only delimiters in the body. The publish
+    // handler composes the document's headers and body into one message, and this checks that
+    // composition end to end.
     let body = format!(
         "--{b}\r\n{kind}: test.happened\r\n{id}: {id1}\r\n{topic}: cluster-test\r\n\r\nfirst\r\n\
 --{b}\r\n{kind}: test.happened\r\n{id}: {id2}\r\n{topic}: cluster-test\r\n\r\nsecond\r\n--{b}--\r\n",
@@ -1283,12 +1271,10 @@ async fn a_configured_but_unbuilt_projection_type_proposes_nothing() {
     assert!(node.node.read_events().await.expect("read").is_empty());
 }
 
-/// The per-part outcomes other than `applied` are newly reachable, and the publish answer is what
-/// clients see them through.
+/// Clients see the `duplicate` and `rejected` per-part outcomes through the publish answer.
 ///
-/// Before the demux existed both arms were dead code: `apply()` reported every part applied
-/// unconditionally. Worth stating once that a Gate 2 rejection is a *successful* publish
-/// carrying a per-part verdict — the `rejected` error is Gate 1's alone.
+/// A Gate 2 rejection is a *successful* publish carrying a per-part verdict; only Gate 1 produces
+/// the `rejected` error.
 #[tokio::test]
 async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1346,11 +1332,9 @@ async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
 
 /// `es-atomic: false` has to survive the WebSocket's publish path.
 ///
-/// The publish handler collects the document's `es-*` headers into the outer block, and an
-/// earlier version of the HTTP route's equivalent, `message_from_request`, collected and then
-/// discarded this one. That was a latent bug when the header did nothing; now it decides whether
-/// a rejected part takes its bundle-mates down, so dropping it silently converts a
-/// partial-success submission into a total rollback.
+/// The publish handler collects the document's `es-*` headers into the outer block. If it dropped
+/// this one, a rejected part would take its bundle-mates down, and a partial-success submission
+/// would silently become a total rollback.
 #[tokio::test]
 async fn es_atomic_false_survives_the_publish_path() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1399,7 +1383,7 @@ async fn es_atomic_false_survives_the_publish_path() {
         .expect("ws publish");
 
     assert!(
-        (0..response.parts.len()).all(|i| response.outcome(i) == "rejected"),
+        response.outcomes().all(|o| o == "rejected"),
         "an atomic bundle rolls back whole, so no part may still claim it applied: {response:?}"
     );
     assert_eq!(
@@ -1521,27 +1505,28 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
     .expect("single member did not become leader");
     let last_log_before = node.metrics().last_log_index;
 
-    let post = |size: usize| {
+    let ws_post =
+        |size: usize| post_event(&addr, "test.happened", "limit-test", vec![b'x'; size], &[]);
+    let http_post = |size: usize| {
         let addr = addr.clone();
         async move {
-            let id = Uuid::now_v7().to_string();
-            common::publish(
-                &addr,
-                GROUP,
-                &[
-                    (bundle::ES_EVENT_KIND, "test.happened"),
-                    (bundle::ES_ID, &id),
-                    (bundle::ES_TOPIC, "limit-test"),
-                ],
-                vec![b'x'; size],
-            )
-            .await
+            reqwest::Client::new()
+                .post(format!("http://{addr}/events/v1/{GROUP}"))
+                .header(bundle::ES_EVENT_KIND, "test.happened")
+                .header(bundle::ES_ID, Uuid::now_v7().to_string())
+                .header(bundle::ES_TOPIC, "limit-test")
+                .body(vec![b'x'; size])
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .expect("http publish")
         }
     };
 
-    // A body exactly at the limit passes the socket's own check, and the bundle composed from it
-    // (the body plus its headers) is over the limit, so Gate 1 refuses it.
-    let at_limit = post(limit).await.expect_err("Gate 1 must refuse it");
+    // A body exactly at the limit passes the transport's own check, and the bundle composed from
+    // it (the body plus its headers) is over the limit, so Gate 1 refuses it. Both transports are
+    // checked, because each sets its own body limit from `--max-bundle-bytes`.
+    let at_limit = ws_post(limit).await.expect_err("Gate 1 must refuse it");
     assert_eq!(at_limit.code, "rejected", "{at_limit:?}");
     assert!(
         at_limit
@@ -1549,12 +1534,20 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
             .contains(&format!("over the {limit}-byte limit")),
         "{at_limit:?}"
     );
+    let at_limit = http_post(limit).await;
+    assert_eq!(at_limit.status(), 400);
+    let text = at_limit.text().await.expect("body");
+    assert!(
+        text.contains(&format!("over the {limit}-byte limit")),
+        "{text}"
+    );
 
-    // A body over the limit is refused by the socket before Gate 1 sees it.
-    let over = post(limit + 1)
+    // A body over the limit is refused by the transport before Gate 1 sees it.
+    let over = ws_post(limit + 1)
         .await
         .expect_err("the socket must refuse it");
     assert_eq!(over.code, "too-large", "{over:?}");
+    assert_eq!(http_post(limit + 1).await.status(), 413);
 
     assert_eq!(
         node.metrics().last_log_index,
@@ -3650,8 +3643,8 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind() {
         id0 = Uuid::now_v7(),
         id1 = Uuid::now_v7(),
     );
-    let content_type = [("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")];
-    let refused = common::publish(&node.addr, GROUP, &content_type, body)
+    let content_type = ("content-type", "multipart/x-es-bundle; boundary=BOUNDARY");
+    let refused = common::publish(&node.addr, GROUP, &[content_type], body)
         .await
         .expect_err("the allow-list must refuse the whole bundle");
     assert_eq!(refused.code, "rejected", "{refused:?}");
@@ -3663,7 +3656,7 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind() {
     );
 
     // A body that does not decode is still `rejected` with the list installed, not `internal`.
-    let malformed = common::publish(&node.addr, GROUP, &content_type, "no boundary here")
+    let malformed = common::publish(&node.addr, GROUP, &[content_type], "no boundary here")
         .await
         .expect_err("a body that does not decode must be refused");
     assert_eq!(malformed.code, "rejected", "{malformed:?}");
@@ -3763,8 +3756,8 @@ async fn stored_kinds(node: &TestNode) -> Vec<String> {
 }
 
 /// The TTL and purge loops propose their chunks through `submit_bundle`, not through
-/// the publish routes, and `apply()` writes the purge's progress and completion events itself. So
-/// a list that refuses the internal kinds from clients leaves both loops working.
+/// `POST /events/v1/{group}` or `/ws/v1`, and `apply()` writes the purge's progress and completion
+/// events itself. So a list that refuses the internal kinds from clients leaves both loops working.
 #[tokio::test]
 async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     let dir = tempfile::tempdir().expect("tempdir");

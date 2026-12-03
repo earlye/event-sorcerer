@@ -23,13 +23,14 @@ use uuid::Uuid;
 
 mod common;
 
+use common::op;
+use common::receive;
+use common::Socket;
+
 const GROUP: &str = "019f6923-0000-7000-8000-0000000000e1";
 const OTHER_GROUP: &str = "019f6923-0000-7000-8000-0000000000e2";
 
 const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct Server {
     addr: String,
@@ -164,7 +165,7 @@ impl Server {
         .expect("publish");
         assert_eq!(published.parts.len(), count, "{published:?}");
         assert!(
-            (0..count).all(|i| published.outcome(i) == "applied"),
+            published.outcomes().all(|o| o == "applied"),
             "{published:?}"
         );
         (published.index(), ids)
@@ -195,32 +196,11 @@ async fn subscribe(socket: &mut Socket, meta: &[(&str, &str)]) {
     send(socket, document(&all, &[], b"")).await;
 }
 
-/// The next document the server sends, which must be a binary message.
-async fn receive(socket: &mut Socket) -> Document {
-    loop {
-        let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
-            .await
-            .expect("a document within 10 s")
-            .expect("the connection stays open")
-            .expect("a message");
-        match message {
-            Message::Binary(bytes) => return Document::parse(&bytes).expect("one document"),
-            Message::Ping(_) | Message::Pong(_) => continue,
-            other => panic!("expected a binary message, got {other:?}"),
-        }
-    }
-}
-
 fn header<'d>(document: &'d Document, name: &str) -> &'d str {
     document
         .headers
         .get(name)
         .unwrap_or_else(|| panic!("no {name} in {:?}", document.headers))
-}
-
-/// `es-meta-op`, or `event` for an event document, which has none.
-fn op(document: &Document) -> &str {
-    document.headers.get("es-meta-op").unwrap_or("event")
 }
 
 /// Asserts that `document` is the event `id` delivered to `sub`, and returns it.

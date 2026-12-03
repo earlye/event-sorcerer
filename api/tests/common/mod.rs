@@ -18,11 +18,11 @@ use futures::SinkExt;
 use futures::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
 
-/// How long to wait for each document from the server. Generous, because a large publish to a
-/// three-member group has to replicate before it is answered.
+/// How long to wait for the connection and for each document from the server. Generous, because
+/// a large publish to a three-member group has to replicate before it is answered.
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-type Socket =
+pub type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// An `error` document from the server: its `es-meta-code`, and its body.
@@ -53,24 +53,31 @@ impl Published {
             .map(|r| bundle::percent_decode(r).expect("percent-encoded reason"))
     }
 
-    /// The log index of the entry, from the first part that reports a position.
+    /// Every part's `es-outcome`, in order.
+    pub fn outcomes(&self) -> impl Iterator<Item = &str> + '_ {
+        (0..self.parts.len()).map(|i| self.outcome(i))
+    }
+
+    /// The log index of this publish's entry, from the first `applied` part that reports a
+    /// position. A `duplicate` part's position is skipped, because it names the stored copy,
+    /// which can sit in an earlier entry.
     pub fn index(&self) -> u64 {
         self.parts
             .iter()
+            .filter(|part| part.get(bundle::ES_OUTCOME) == Some("applied"))
             .find_map(|part| part.get(bundle::ES_POSITIONS))
             .map(|raw| {
                 let positions: Vec<PositionEntry> =
                     serde_json::from_str(raw).expect("es-positions");
                 positions[0].index
             })
-            .unwrap_or_else(|| panic!("no part reports a position: {self:?}"))
+            .unwrap_or_else(|| panic!("no applied part reports a position: {self:?}"))
     }
 }
 
 /// One event delivered by a whole-group subscription.
 #[derive(Debug)]
 pub struct Delivered {
-    pub headers: Headers<'static>,
     pub topic: String,
     pub log_index: u64,
     pub part: u32,
@@ -79,14 +86,18 @@ pub struct Delivered {
 }
 
 async fn connect(addr: &str) -> Socket {
-    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/v1"))
-        .await
-        .expect("connect to /ws/v1");
+    let (socket, _) = tokio::time::timeout(
+        RECEIVE_TIMEOUT,
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws/v1")),
+    )
+    .await
+    .expect("connect to /ws/v1 in time")
+    .expect("connect to /ws/v1");
     socket
 }
 
-/// The next document the server sends.
-async fn receive(socket: &mut Socket) -> Document {
+/// The next document the server sends, which must be a binary message.
+pub async fn receive(socket: &mut Socket) -> Document {
     loop {
         let message = tokio::time::timeout(RECEIVE_TIMEOUT, socket.next())
             .await
@@ -101,7 +112,8 @@ async fn receive(socket: &mut Socket) -> Document {
     }
 }
 
-fn op(document: &Document) -> &str {
+/// `es-meta-op`, or `event` for an event document, which has none.
+pub fn op(document: &Document) -> &str {
     document.headers.get("es-meta-op").unwrap_or("event")
 }
 
@@ -204,7 +216,6 @@ fn delivered(document: Document) -> Delivered {
         part: get(checkpoint::PART).parse().expect("part"),
         ingested_at: get(checkpoint::INGESTED_AT).parse().expect("ingested-at"),
         body: document.body.to_vec(),
-        headers: document.headers,
     }
 }
 

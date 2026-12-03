@@ -282,8 +282,9 @@ fn parse_kind_pattern(s: &str) -> Result<String, String> {
 }
 
 impl Cli {
-    /// The allow-list for the publish route and the WebSocket's publishes, or `None` when `--allowed-event-kinds` contains `*`,
-    /// so that the default skips the per-part check rather than running one that always passes.
+    /// The allow-list for the publish route and the WebSocket's publishes, or `None` when
+    /// `--allowed-event-kinds` contains `*`, so that the default skips the per-part check rather
+    /// than running one that always passes.
     pub fn event_kind_allow_list(&self) -> Option<routes::EventKindAllowList> {
         if self
             .allowed_event_kinds
