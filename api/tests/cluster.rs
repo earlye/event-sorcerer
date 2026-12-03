@@ -2251,14 +2251,15 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     let a = spawn_node(19171, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19172, &dir.path().join("b"), "/raft").await;
     let c = spawn_node(19173, &dir.path().join("c"), "/raft").await;
+    let d = spawn_node(19170, &dir.path().join("d"), "/raft").await;
     let leader = bootstrap_group(&[&a, &b, &c]).await;
     let before = voters(leader);
 
-    let learner = Uuid::now_v7();
+    let learner = d.id;
     let (status, body) = post_admin(
         &leader.addr,
         "add-learner",
-        &serde_json::json!({ "id": learner, "base_url": "http://127.0.0.1:19170/raft" }),
+        &serde_json::json!({ "id": learner, "base_url": d.base_url }),
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
@@ -2433,24 +2434,23 @@ async fn add_learner_without_a_known_leader_is_unavailable() {
     }
 }
 
-/// `add-learner` does not check that a learner can be reached, or that the node at its URL is
-/// the id it was given. It answers 200 at once in both cases and records the learner, and the
-/// learner can then be promoted to a voter.
+/// `add-learner` checks a learner before and after it records it:
 ///
-/// The handler asks openraft to block until the learner is up to date, but openraft counts a
-/// learner as up to date once it is within `replication_lag_threshold` entries of the leader
-/// (5000 by default). A young group's whole log is shorter than that, so the call returns as soon
-/// as the leader starts replicating to the learner, whether or not anything arrives.
-///
-/// This test pins the current behaviour, which is tracked as a bug in
-/// `issue-01a220e2-b397-7f38-a94e-5d92d289aeb0-add-learner-accepts-unchecked-learner.md`.
-/// Invert its assertions when that issue is fixed.
-///
-/// A `base_url` that is not http(s), or that carries a query or fragment, is the one case that
-/// the handler itself refuses, with a 400. A `base_url` that does not parse never reaches the
-/// handler: axum's `Json` extractor refuses it with a 422.
+/// - A `base_url` that is not http(s), or that carries a query or fragment, is refused by the
+///   handler with a 400. A `base_url` that does not parse never reaches the handler: axum's
+///   `Json` extractor refuses it with a 422.
+/// - Nothing listening at `base_url` is a 502, a listener that never answers is a 502 once the
+///   preflight's time limit runs out, and a node there that answers under a different id is a
+///   409. None of them records the learner.
+/// - A node whose `/cluster/{group}/metrics` answers with the right id, but whose RAFT routes are
+///   not at `base_url` (a mistyped RAFT prefix), passes that check, so the learner is recorded.
+///   The leader never manages to replicate to it, and after the route's wait the answer is a
+///   504 that says the learner stays recorded. The test checks that it is still a learner.
+/// - Repeating the request with the right `base_url` does not replace the recorded one, so it
+///   gets another 504, which names the recorded URL and the one that was asked for.
+/// - The id refused with 409 can then be added with a node that answers under it.
 #[tokio::test]
-async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
+async fn add_learner_checks_that_it_can_reach_the_learner() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19174, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19175, &dir.path().join("b"), "/raft").await;
@@ -2482,48 +2482,231 @@ async fn add_learner_accepts_a_learner_that_cannot_be_reached() {
     }
     assert_eq!(learners(leader), std::collections::BTreeSet::new());
 
-    // Nothing listens at this URL. The timeout fails the test if the route starts waiting for
-    // the learner.
-    let at_once = Duration::from_secs(5);
+    // Nothing listens at this URL.
     let nobody = Uuid::now_v7();
+    let (status, body) = post_admin(
+        &leader.addr,
+        "add-learner",
+        &serde_json::json!({ "id": nobody, "base_url": "http://127.0.0.1:19177/raft" }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{body}");
+    assert!(
+        body.contains(&format!("http://127.0.0.1:19177/cluster/{GROUP}/metrics"))
+            && body.contains("nothing was changed"),
+        "{body}"
+    );
+
+    // This listener accepts connections (the kernel completes them into its backlog) but never
+    // answers, so only the preflight's time limit ends the request.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let silent_url = format!("http://{}/raft", silent.local_addr().expect("addr"));
+    let started = std::time::Instant::now();
     let (status, body) = tokio::time::timeout(
-        at_once,
+        Duration::from_secs(8),
         post_admin(
             &leader.addr,
             "add-learner",
-            &serde_json::json!({ "id": nobody, "base_url": "http://127.0.0.1:19177/raft" }),
+            &serde_json::json!({ "id": Uuid::now_v7(), "base_url": silent_url }),
         ),
     )
     .await
-    .expect("add-learner now waits for an unreachable learner");
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    .expect("the preflight's time limit ends the request");
+    assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("timed out"), "{body}");
+    assert!(started.elapsed() >= Duration::from_secs(2), "{body}");
+    drop(silent);
 
-    // A live node listens at this URL, but under a different id, so it refuses every RAFT
+    // A live node listens at this URL, but under a different id, so it would refuse every RAFT
     // request for `mismatched` with 421 (covered by
     // `a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id`).
     let other = spawn_node(19178, &dir.path().join("other"), "/raft").await;
     let mismatched = Uuid::now_v7();
-    let (status, body) = tokio::time::timeout(
-        at_once,
-        post_admin(
+    let (status, body) = post_admin(
+        &leader.addr,
+        "add-learner",
+        &serde_json::json!({ "id": mismatched, "base_url": other.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.contains(&format!("answered as node {}, not {mismatched}", other.id)),
+        "{body}"
+    );
+
+    assert_eq!(
+        learners(leader),
+        std::collections::BTreeSet::new(),
+        "a refused learner must not be recorded"
+    );
+
+    // `other` answers its metrics under its own id, but its RAFT routes are under `/raft`, not
+    // `/rafts`, so every RAFT request from the leader gets a 404.
+    let mut wrong_prefix = other.base_url.clone();
+    wrong_prefix.set_path(&format!("/rafts/{GROUP}"));
+    let (status, body) = post_admin(
+        &leader.addr,
+        "add-learner",
+        &serde_json::json!({ "id": other.id, "base_url": wrong_prefix }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::GATEWAY_TIMEOUT, "{body}");
+    assert!(
+        body.contains(&other.id.to_string())
+            && body.contains("stays recorded")
+            && !body.contains("This request asked for"),
+        "{body}"
+    );
+    assert_eq!(learners(leader), [other.id].into_iter().collect());
+
+    // The right base_url does not replace the one recorded first.
+    let (status, body) = post_admin(
+        &leader.addr,
+        "add-learner",
+        &serde_json::json!({ "id": other.id, "base_url": other.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::GATEWAY_TIMEOUT, "{body}");
+    assert!(
+        body.contains(&format!("added at {wrong_prefix}"))
+            && body.contains(&format!("This request asked for {}", other.base_url)),
+        "{body}"
+    );
+    let recorded = leader
+        .node
+        .metrics()
+        .membership_config
+        .membership()
+        .get_node(&other.id)
+        .map(|node| node.base_url().clone());
+    assert_eq!(recorded, Some(wrong_prefix));
+
+    // The 409 left nothing behind: a node that does answer as `mismatched` can be added.
+    let right = spawn_node_as(mismatched, 19140, &dir.path().join("right"), "/raft")
+        .await
+        .expect("spawn a node as the refused id");
+    let (status, body) = post_admin(
+        &leader.addr,
+        "add-learner",
+        &serde_json::json!({ "id": mismatched, "base_url": right.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(
+        learners(leader),
+        [other.id, mismatched].into_iter().collect()
+    );
+}
+
+/// `promote-learners` refuses a learner that has fallen behind the leader, here because its node
+/// has stopped. The learner was added while it was running, so the leader had replicated to it.
+/// After it stops, the leader commits more entries, and the learner cannot reach the leader's
+/// last log index within the route's wait. The route answers 504, names the learner and how far
+/// it got, and promotes nothing, even though the voters could commit the change without it. A
+/// second learner in the same request that has caught up is not named, and is not promoted
+/// either.
+#[tokio::test]
+async fn promote_learners_refuses_a_learner_that_has_gone_away() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19141, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19142, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19143, &dir.path().join("c"), "/raft").await;
+    let d = spawn_node(19144, &dir.path().join("d"), "/raft").await;
+    let e = spawn_node(19145, &dir.path().join("e"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let before = voters(leader);
+
+    for learner in [&d, &e] {
+        let (status, body) = post_admin(
             &leader.addr,
             "add-learner",
-            &serde_json::json!({ "id": mismatched, "base_url": other.base_url }),
-        ),
-    )
-    .await
-    .expect("add-learner now waits for a learner whose node has a different id");
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            &serde_json::json!({ "id": learner.id, "base_url": learner.base_url }),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    }
 
-    assert_eq!(learners(leader), [nobody, mismatched].into_iter().collect());
+    d.kill().await;
+    for n in 0..3 {
+        leader
+            .node
+            .submit_bundle(one_event(format!("after the learner left {n}").as_bytes()))
+            .await
+            .expect("the voters commit without the learner");
+    }
 
-    // Promoting the unreachable learner also succeeds: the joint configuration and the new one
-    // each reach a majority without it. The group now has a voter that will never answer.
-    let mut with_nobody = voters(leader);
-    with_nobody.insert(nobody);
-    let after = post_voter_change(&leader.addr, "promote-learners", &[nobody]).await;
-    assert_eq!(after, with_nobody);
-    wait_for_voters(leader, &with_nobody).await;
+    let (status, body) = post_admin(&leader.addr, "promote-learners", &[d.id, e.id]).await;
+    assert_eq!(status, reqwest::StatusCode::GATEWAY_TIMEOUT, "{body}");
+    // The leader had replicated to `d` before it stopped, so its matched index is a number.
+    assert!(
+        body.contains(&format!("{} (matched index ", d.id))
+            && !body.contains(&format!("{} (matched index none)", d.id))
+            && body.contains("no learner was promoted"),
+        "{body}"
+    );
+    assert!(!body.contains(&e.id.to_string()), "{body}");
+    assert_eq!(voters(leader), before);
+    assert_eq!(learners(leader), [d.id, e.id].into_iter().collect());
+    assert_eq!(configs_over_http(&leader.addr).await, vec![before]);
+}
+
+/// `add-learner` stops waiting for replication when its node stops being the leader. The
+/// learner's RAFT prefix is wrong, so the route would otherwise wait the full 10 s and answer 504.
+/// Meanwhile the leader removes itself, and the route answers 307 or 503 well before its 10 s
+/// wait runs out, so the operator repeats the request on the new leader. The learner stays
+/// recorded.
+#[tokio::test]
+async fn add_learner_stops_waiting_when_its_node_stops_being_the_leader() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = spawn_node(19146, &dir.path().join("a"), "/raft").await;
+    let b = spawn_node(19147, &dir.path().join("b"), "/raft").await;
+    let c = spawn_node(19148, &dir.path().join("c"), "/raft").await;
+    let d = spawn_node(19149, &dir.path().join("d"), "/raft").await;
+    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let rest: Vec<&TestNode> = [&a, &b, &c]
+        .into_iter()
+        .filter(|n| n.id != leader.id)
+        .collect();
+
+    let mut wrong_prefix = d.base_url.clone();
+    wrong_prefix.set_path(&format!("/rafts/{GROUP}"));
+    let request = serde_json::json!({ "id": d.id, "base_url": wrong_prefix });
+    let started = std::time::Instant::now();
+    let adding = post_admin_response(&leader.addr, "add-learner", &request);
+    // The membership shows the learner once the leader appends its entry, before that entry is
+    // committed. Until then openraft refuses another change with a 500, so retry, as the
+    // runbook tells operators to.
+    let removing = tokio::time::timeout(Duration::from_secs(5), async {
+        while !learners(leader).contains(&d.id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            let (status, body) = post_admin(&leader.addr, "remove-voters", &[leader.id]).await;
+            match status {
+                reqwest::StatusCode::OK => break,
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => panic!("remove-voters: {status}: {body}"),
+            }
+        }
+    });
+    let (resp, removed) = tokio::join!(adding, removing);
+    removed.expect("the leader did not remove itself");
+    let status = resp.status();
+    let body = resp.text().await.expect("body");
+    assert!(
+        status == reqwest::StatusCode::TEMPORARY_REDIRECT
+            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "{status}: {body}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the route waited out its timer: {body}"
+    );
+
+    let new_leader = agreed_leader(&rest).await;
+    assert!(learners(new_leader).contains(&d.id));
 }
 
 /// `remove-voters` accepts the current leader's own id. The leader commits the change, steps
