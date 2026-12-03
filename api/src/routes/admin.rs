@@ -230,8 +230,13 @@ async fn check_learner(
         .timeout(PREFLIGHT_TIMEOUT)
         .build()
         .map_err(|e| {
-            tracing::warn!(operation, group = %group, error = %e, "request failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            let text = format!(
+                "learner {id} was not added: could not build the preflight's HTTP client: {}; \
+                 nothing was changed",
+                crate::with_causes(&e)
+            );
+            tracing::warn!(operation, group = %group, error = %text, "request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, text)
         })?;
     let (status, why) = match crate::fetch_peer_metrics(&client, &metrics_url).await {
         Ok(metrics) if metrics.id == id => return Ok(()),

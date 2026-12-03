@@ -653,9 +653,8 @@ impl EventSorcererNode {
 }
 
 /// How long [`EventSorcererNode::add_learner`] waits for replication to a new learner to start,
-/// and [`EventSorcererNode::promote_learners`] waits for learners to catch up.
-/// `issues/issue-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`
-/// covers making it a group setting.
+/// and [`EventSorcererNode::promote_learners`] waits for learners to catch up. The
+/// raft-timeouts-as-group-configuration issue covers making it a group setting.
 pub const MEMBERSHIP_WAIT: Duration = Duration::from_secs(10);
 
 /// The leader's replication metrics: each member's highest log id that the leader knows it holds.
@@ -694,10 +693,7 @@ impl std::fmt::Display for ReplicationNotStarted {
             self.waited.as_secs()
         )?;
         if let Some(requested) = &self.requested {
-            write!(
-                f,
-                ". This request asked for {requested}; the recorded base_url is kept"
-            )?;
+            write!(f, ". This request asked for {requested}")?;
         }
         Ok(())
     }

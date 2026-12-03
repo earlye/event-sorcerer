@@ -227,7 +227,7 @@ pub(crate) async fn fetch_peer_metrics(
 /// `e` followed by each of its causes. `reqwest::Error`'s own text names only the kind of
 /// failure and the URL, so a refused connection, a failed DNS lookup and a timeout read the same
 /// without them.
-fn with_causes(e: &reqwest::Error) -> String {
+pub(crate) fn with_causes(e: &reqwest::Error) -> String {
     let mut text = e.to_string();
     let mut source = std::error::Error::source(e);
     while let Some(cause) = source {

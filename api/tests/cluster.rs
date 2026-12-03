@@ -2448,6 +2448,7 @@ async fn add_learner_without_a_known_leader_is_unavailable() {
 ///   504 that says the learner stays recorded. The test checks that it is still a learner.
 /// - Repeating the request with the right `base_url` does not replace the recorded one, so it
 ///   gets another 504, which names the recorded URL and the one that was asked for.
+/// - The id refused with 409 can then be added with a node that answers under it.
 #[tokio::test]
 async fn add_learner_checks_that_it_can_reach_the_learner() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2579,6 +2580,22 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
         .get_node(&other.id)
         .map(|node| node.base_url().clone());
     assert_eq!(recorded, Some(wrong_prefix));
+
+    // The 409 left nothing behind: a node that does answer as `mismatched` can be added.
+    let right = spawn_node_as(mismatched, 19140, &dir.path().join("right"), "/raft")
+        .await
+        .expect("spawn a node as the refused id");
+    let (status, body) = post_admin(
+        &leader.addr,
+        "add-learner",
+        &serde_json::json!({ "id": mismatched, "base_url": right.base_url }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(
+        learners(leader),
+        [other.id, mismatched].into_iter().collect()
+    );
 }
 
 /// `promote-learners` refuses a learner that has fallen behind the leader, here because its node
