@@ -126,11 +126,30 @@ never appears in either route's result.
 
 ## Next steps
 
-Wire shape is fully settled (see Grill Log and the `vision.md`
-sections above); not yet broken into concrete implementation tasks
-(route handlers, `AppRequest` shape change, header parsing/validation,
-`multipart/mixed` encode/decode, WebSocket upgrade + cursor/live-tail
-logic).
+Scope was settled in the 2026-12-02 grill. Most of the publish path
+already exists behind `POST /client/{group}/write`: the bundle codec
+(`event-sorcerer-sdk/src/bundle/mod.rs`), Gate 1
+(`bundle/validate.rs`), Gate 2 dedup (`storage/demux.rs`), and
+`event_store::links_to`. The work for this issue is:
+
+1. Move the body of `client::write` into a shared function, and add
+   `POST /events/v1/{group}` beside `/client/{group}/write`, with the
+   same allow-list, body limit, and gates.
+2. Have `/events/v1` answer with the `multipart/mixed` response that
+   the 2026-12-02 log describes (`es-id`, `es-outcome`, `es-reason`,
+   `es-positions`, and the duplicate lookup with its
+   `es-get-duplicate-position: false` opt-out).
+3. Tighten Gate 1 so that it checks every `es-positions` element for
+   all six fields.
+4. Add a `links_to` method on the node, and the two reverse-link
+   routes under `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`.
+
+Out of scope:
+- Subscribe, tracked in
+  `issue-01a23a0e-11ab-7312-9e35-61a8325e42c6-topic-subscribe-route.md`.
+- Gate 2 topic-exists and authz checks, which wait on the
+  topic-registry and minimal-admin-scoped-authz issues.
+- Retiring `/client/*`, which gets its own cleanup issue.
 
 ## Grill Log
 
@@ -412,3 +431,11 @@ logic), not further design.
   alternatives: always skipping the duplicate lookup (it breaks
   convergence), and a JSON body for each part (it would give outcomes
   a different wire shape from events).
+- Q: The remaining scope edges? — A: The Gate 2 topic-exists and
+  authz checks are out of scope, because the topic-registry and
+  minimal-admin-scoped-authz issues are still open. The Gate 1
+  `es-positions` check is in scope: every element must have all six
+  fields. The reverse-link routes go at
+  `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`, which
+  confirms the spelling that was derived from ADR 0010. A follow-up
+  issue for retiring `/client/*` gets filed when this issue resolves.
