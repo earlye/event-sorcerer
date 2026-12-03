@@ -50,3 +50,19 @@ group) a single browser client could hold open.
   group (and subscribes name a topic). Ordering and cursors stay per group; nothing promises order
   between groups. A frame naming a group the instance doesn't hold gets that request rejected and
   the connection stays open. Forwarding to another instance is out of scope.
+- Q: Do `POST /events/v1/{group}` and the plain-HTTP `GET /topics/v1/...` reads stay? — A: Yes.
+  The socket is an additional channel for publishing and the only channel for subscribing.
+  Retiring existing routes belongs to the retire-client-routes issue, not this one. The
+  never-built per-topic `/topics/v1/{group}/{topic}/subscribe` route is removed from the docs.
+- Q: How are messages framed and tagged on the shared socket? — A: MIME document sequences in
+  both directions (the reuse that ADR 0011 anticipated), not JSON text frames. Each binary
+  WebSocket message is exactly one MIME document, byte-identical to an ADR 0011 document
+  (`Content-Length` kept). No text frames, because event bodies can be arbitrary bytes. Control
+  lives in reserved `es-meta-` headers: `es-meta-op`, `es-meta-sub` (client-chosen subscription
+  id), `es-meta-req` (client-chosen publish request id), `es-meta-group`, `es-meta-topic`, and
+  optional `es-meta-since` / `es-meta-until` / `es-meta-length`. Ops — client: `subscribe`,
+  `unsubscribe`, `publish` (body is the POST `multipart/mixed` bundle). Server: event documents
+  (ADR 0011 shape plus `es-meta-sub`), `published` (body is the POST `multipart/mixed` response),
+  `caught-up` (history done, live tail begins), `end` (bounded subscription finished), `error`
+  (ends only the subscription or request it names). Browser dev tools can show binary messages
+  as UTF-8, so the headers stay readable.

@@ -25,6 +25,23 @@ The reasons, strongest first:
 4. **The SDK already has this shape.** `client-sdk-crate` defines one `Connection` with many
    `Subscription`s on it.
 
+## Wire format: MIME documents in both directions
+
+Each binary WebSocket message holds exactly one MIME document, byte-identical to the documents of
+`0011-checkpoints-stream-as-mime-documents.md` (`Content-Length` included), so one parser reads
+checkpoints, socket traffic, and POST and GET bodies. The socket carries no text frames, because
+a text frame must be valid UTF-8 and event bodies can be arbitrary bytes. Control travels in
+headers under the reserved `es-meta-` prefix, which published parts may not carry:
+`es-meta-op` names the operation, `es-meta-sub` tags a subscription and `es-meta-req` tags a
+publish request (both ids are chosen by the client). A publish document's body is the same
+`multipart/mixed` bundle as a POST body, and its `published` reply carries the same body as the
+POST response. A `caught-up` document separates a subscription's history from its live tail,
+for the same reason that ADR 0011 needs an end document: a live stream never closes.
+
+We chose this over JSON text frames paired with binary payload frames, which the earlier
+per-topic design used, because it keeps one format everywhere. Browser dev tools can still show
+the headers, because they can display a binary message as UTF-8.
+
 ## Considered options
 
 - **One WebSocket per topic** (the earlier design). This is simpler, because frames need no
