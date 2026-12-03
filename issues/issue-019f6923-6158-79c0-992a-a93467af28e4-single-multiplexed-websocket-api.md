@@ -37,3 +37,11 @@ group) a single browser client could hold open.
   the build work from `topic-subscribe-route` (`01a23a0e`). The motivation must be recorded and
   challenged: the user recalls Chrome limiting connections and starving clients in early testing,
   possibly in a related project at a prior employer rather than in event-sorcerer itself.
+- Q: Keep multiplexing, and on which reasons? (Challenge: Chrome's ~6-per-host cap applies to
+  SSE and HTTP/1.1 long-poll, not to WebSockets, which have a separate ~255-per-profile cap.) —
+  A: Keep it, for all of these reasons: friction with proxies and networks at customer sites
+  (strongest; projects may have on-prem components), ordering across topics in group-log order,
+  fewer handshakes and authorization checks, and the SDK's `Connection`/`Subscription` shape. The
+  browser cap still counts as a supporting reason, because users keep dozens of tabs open, and
+  leaving the most room before the cap is a goal. Recorded in
+  `docs/adr/0012-one-multiplexed-websocket-per-client.md`.
