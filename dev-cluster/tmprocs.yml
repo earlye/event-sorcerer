@@ -19,17 +19,27 @@
 #      C running the group and refuses to serve it, which would also block step 4.
 #   4. Read the node's new id from its own `/cluster/{group}/metrics`, and POST
 #      `{"id": "<new id>", "base_url": "<its RAFT URL, e.g. http://127.0.0.1:9002/raft/{group}>"}`
-#      to the leader's `/cluster/{group}/add-learner`.
+#      to the leader's `/cluster/{group}/add-learner`. Before recording anything, the leader asks
+#      `/cluster/{group}/metrics` at base_url's host and port for the node's id: no usable answer
+#      within 3 s gets a 502, and a different id gets a 409, and neither records the learner.
+#      Otherwise the learner is recorded, and the route answers 200 once the leader has
+#      replicated to it. If that has not happened after 10 s (most likely a wrong RAFT path in
+#      base_url), it answers 504 and the learner stays recorded. A repeat of the request resumes
+#      the wait but keeps the base_url recorded first. No route removes a learner: remove-voters
+#      skips an id that is not a voter.
 #   5. POST `["<new id>"]` to the leader's `/cluster/{group}/promote-learners`, to make it a voter.
-#      The response lists the voters after the change.
+#      The response lists the voters after the change. The leader first waits up to 10 s for each
+#      learner named to reach its last log index as of the request; if any does not, it promotes
+#      none and answers 504, naming each lagging learner and its matched index.
 #
 # Both voter routes are safe to retry: an id that is already removed, or already a voter, is
 # skipped. A request (including a retry) that arrives while an earlier membership change is still
 # being committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
 # `/cluster/{group}/metrics` shows two configs, and a retry completes the change. Promoting an id
 # that is not a learner, removing every voter, or sending an empty array gets a 400 and changes
-# nothing. A follower that knows the leader answers 307 with the same route on the leader in
-# `Location` (`curl -L` follows it); a node that knows no leader answers 503. `current_leader` in
+# nothing. A follower that knows the leader answers 307 to all three membership routes, with the
+# same route on the leader in `Location` (`curl -L` follows it); a node that knows no leader
+# answers 503. `current_leader` in
 # any member's `/cluster/{group}/metrics` names the leader. A former leader that removed its own id
 # is no longer the leader and may not know the new one, so ask a remaining member.
 #

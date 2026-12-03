@@ -11,16 +11,20 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use bytes::Bytes;
 use futures::Stream;
+use openraft::error::ClientWriteError;
 use openraft::error::Fatal;
+use openraft::error::ForwardToLeader;
 use openraft::error::InitializeError;
 use openraft::error::RaftError;
 use openraft::raft::SnapshotResponse;
 use openraft::ChangeMembers;
 use openraft::Config;
+use openraft::LogId;
 use openraft::Raft;
 use openraft::RaftMetrics;
 use openraft::Snapshot;
@@ -434,10 +438,46 @@ impl EventSorcererNode {
         (self.id, self.base_url.clone())
     }
 
+    /// Refuses with openraft's own `ForwardToLeader`, the same error a membership change gets,
+    /// unless this node is the group's leader. A caller can then learn where to send the change
+    /// before it does any work of its own. openraft makes the same check when the change is
+    /// proposed; this only answers earlier.
+    pub fn require_leader(&self) -> anyhow::Result<()> {
+        let metrics = self.metrics();
+        if metrics.state.is_leader() {
+            return Ok(());
+        }
+        Err(forward_to_leader(&metrics).into())
+    }
+
+    /// Adds `id` at `base_url` as a learner, then waits up to [`MEMBERSHIP_WAIT`] for the leader
+    /// to replicate to it at least once ([`ReplicationNotStarted`] otherwise). That shows that
+    /// RAFT requests reach the learner; it does not mean that the learner has caught up. When the
+    /// leader no longer keeps the early entries, the first replication is a checkpoint transfer,
+    /// which has to finish within the wait.
+    ///
+    /// The learner stays added when the wait runs out. Adding an id that is already a member
+    /// leaves openraft's membership as it is, including the `base_url` recorded first, so a retry
+    /// resumes the wait.
+    ///
+    /// openraft's own blocking wait is not used: in 0.9.24 it has no effective time limit, and
+    /// `add_learner` returns `Ok` whatever the wait found.
     pub async fn add_learner(&self, id: NodeId, base_url: url::Url) -> anyhow::Result<()> {
         let peer = Node::new(base_url).map_err(|e| anyhow::anyhow!(e))?;
-        self.raft.add_learner(id, peer, true).await?;
-        Ok(())
+        let base_url = peer.base_url().clone();
+        self.raft.add_learner(id, peer, false).await?;
+        let started = self
+            .wait_as_leader(|replication| matches!(replication.get(&id), Some(Some(_))))
+            .await?;
+        if started {
+            return Ok(());
+        }
+        Err(ReplicationNotStarted {
+            learner: id,
+            base_url,
+            waited: MEMBERSHIP_WAIT,
+        }
+        .into())
     }
 
     /// Removes `ids` from the voters. A removed voter does not stay on as a learner. An id that
@@ -460,6 +500,14 @@ impl EventSorcererNode {
     /// retry after a lost reply succeeds again. An id that is neither a learner nor a voter is
     /// refused by openraft. Returns the voter set after the change.
     ///
+    /// On the leader, each learner in `ids` must first reach the leader's last log index as of
+    /// this call, within [`MEMBERSHIP_WAIT`]. If any does not, nothing is promoted and the error
+    /// is [`LearnersBehind`]. A learner can still fall behind between that check and the commit.
+    /// The check is skipped when `ids` names an id that is neither a learner nor a voter, which
+    /// openraft refuses anyway, and on a node that is not the leader, which openraft refuses or
+    /// redirects. A node that becomes the leader between that test and openraft's own check
+    /// promotes without waiting.
+    ///
     /// openraft refuses a request (including a retry) that arrives while an earlier membership
     /// change is still being committed; retry until it succeeds. If an earlier change was
     /// interrupted, the metrics show two configs, and a retry completes the change. Send every
@@ -468,7 +516,65 @@ impl EventSorcererNode {
         &self,
         ids: BTreeSet<NodeId>,
     ) -> anyhow::Result<BTreeSet<NodeId>> {
+        let metrics = self.metrics();
+        let membership = metrics.membership_config.membership();
+        let learners: BTreeSet<NodeId> = membership.learner_ids().collect();
+        let waiting: BTreeSet<NodeId> = ids.intersection(&learners).copied().collect();
+        let check = metrics.state.is_leader()
+            && !waiting.is_empty()
+            && ids.iter().all(|id| membership.get_node(id).is_some());
+        if let Some(target) = metrics.last_log_index.filter(|_| check) {
+            let caught_up = |replication: &BTreeMap<NodeId, Option<LogId<NodeId>>>| {
+                waiting
+                    .iter()
+                    .all(|id| matched_index(replication, id).is_some_and(|index| index >= target))
+            };
+            if !self.wait_as_leader(caught_up).await? {
+                let replication = self.metrics().replication.unwrap_or_default();
+                let lagging = waiting
+                    .iter()
+                    .map(|id| (*id, matched_index(&replication, id)))
+                    .filter(|(_, matched)| !matched.is_some_and(|index| index >= target))
+                    .collect();
+                return Err(LearnersBehind {
+                    target_index: target,
+                    lagging,
+                    waited: MEMBERSHIP_WAIT,
+                }
+                .into());
+            }
+        }
         self.change_voters(ChangeMembers::AddVoterIds(ids)).await
+    }
+
+    /// Waits up to [`MEMBERSHIP_WAIT`] for the leader's replication metrics to satisfy `done`.
+    /// Returns `false` when the wait runs out, and openraft's `ForwardToLeader` when this node
+    /// stops being the leader meanwhile, so the caller can repeat the request on the new leader.
+    async fn wait_as_leader(
+        &self,
+        mut done: impl FnMut(&BTreeMap<NodeId, Option<LogId<NodeId>>>) -> bool,
+    ) -> anyhow::Result<bool> {
+        let mut rx = self.raft.metrics();
+        let waited = tokio::time::timeout(MEMBERSHIP_WAIT, async {
+            loop {
+                {
+                    let metrics = rx.borrow_and_update();
+                    match &metrics.replication {
+                        Some(replication) if done(replication) => return Ok(()),
+                        Some(_) => {}
+                        None => return Err(anyhow::Error::from(forward_to_leader(&metrics))),
+                    }
+                }
+                rx.changed()
+                    .await
+                    .context("the RAFT core stopped while waiting for replication")?;
+            }
+        })
+        .await;
+        match waited {
+            Ok(result) => result.map(|()| true),
+            Err(_elapsed) => Ok(false),
+        }
     }
 
     async fn change_voters(
@@ -530,6 +636,100 @@ impl EventSorcererNode {
         self.raft.shutdown().await?;
         Ok(())
     }
+}
+
+/// How long [`EventSorcererNode::add_learner`] waits for replication to a new learner to start,
+/// and [`EventSorcererNode::promote_learners`] waits for learners to catch up. Fixed for now;
+/// making it a group setting is tracked with the other RAFT timeouts.
+pub const MEMBERSHIP_WAIT: Duration = Duration::from_secs(10);
+
+/// [`EventSorcererNode::add_learner`] added the learner, but the leader did not replicate to it
+/// within the wait. The learner stays added.
+#[derive(Debug)]
+pub struct ReplicationNotStarted {
+    pub learner: NodeId,
+    pub base_url: url::Url,
+    pub waited: Duration,
+}
+
+impl std::fmt::Display for ReplicationNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "learner {} was added at {}, but after {} s the leader has not replicated anything \
+             to it; check that the node at that URL is running and serves its RAFT routes there",
+            self.learner,
+            self.base_url,
+            self.waited.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for ReplicationNotStarted {}
+
+/// [`EventSorcererNode::promote_learners`] promoted nothing, because these learners did not reach
+/// the leader's last log index within the wait.
+#[derive(Debug)]
+pub struct LearnersBehind {
+    /// The leader's last log index when the request arrived.
+    pub target_index: u64,
+    /// Each lagging learner, and the highest log index that the leader knows it holds (`None`
+    /// when the leader has never replicated to it).
+    pub lagging: BTreeMap<NodeId, Option<u64>>,
+    pub waited: Duration,
+}
+
+impl std::fmt::Display for LearnersBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lagging: Vec<String> = self
+            .lagging
+            .iter()
+            .map(|(id, matched)| match matched {
+                Some(index) => format!("{id} (matched index {index})"),
+                None => format!("{id} (matched index none)"),
+            })
+            .collect();
+        write!(
+            f,
+            "no learner was promoted: after {} s, these learners had not reached the leader's \
+             last log index {} as of the request: {}",
+            self.waited.as_secs(),
+            self.target_index,
+            lagging.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for LearnersBehind {}
+
+/// openraft's own refusal for a membership change on a node that is not the leader, naming the
+/// leader that `metrics` knows, if any.
+fn forward_to_leader(
+    metrics: &RaftMetrics<NodeId, Node>,
+) -> RaftError<NodeId, ClientWriteError<NodeId, Node>> {
+    let leader_node = metrics.current_leader.and_then(|leader| {
+        metrics
+            .membership_config
+            .membership()
+            .get_node(&leader)
+            .cloned()
+    });
+    RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader {
+        leader_id: metrics.current_leader,
+        leader_node,
+    }))
+}
+
+/// The highest log index that the leader knows `id` holds, from its replication metrics.
+fn matched_index(
+    replication: &BTreeMap<NodeId, Option<LogId<NodeId>>>,
+    id: &NodeId,
+) -> Option<u64> {
+    replication
+        .get(id)
+        .copied()
+        .flatten()
+        .map(|log_id| log_id.index)
 }
 
 /// Milliseconds since the Unix epoch.
