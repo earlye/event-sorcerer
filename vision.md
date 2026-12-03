@@ -1483,11 +1483,15 @@ projection routes below were specified with.
   are both the leader's `es-ingested-at` stamp. A `rejected` part never
   does, including every part of an atomic bundle that rolled back. A
   `duplicate` part carries the *stored* copy's position, which the
-  server reads back after the commit, so that racing duplicate
-  submitters converge on one answer; the outer header
-  `es-get-duplicate-position: false` skips that read and omits it. The
-  status is 200 whenever the entry committed, even if some parts were
-  rejected; a Gate 1 refusal is a 400, and nothing reaches the log.
+  server reads back by id after the commit, so that racing duplicate
+  submitters converge on one answer. Dedup is by `es-id` alone, so the
+  stored copy may be in a different topic from the one the duplicate
+  named, and the position names the stored copy's topic. The outer
+  header `es-get-duplicate-position: false` skips that read and omits
+  the position, which is also absent if the stored copy was evicted
+  before the read. The status is 200 whenever the entry committed and
+  its response could be built, even if some parts were rejected; a
+  Gate 1 refusal is a 400, and nothing reaches the log.
 
 <a name="write-events-read-topics"></a>
 **You write events and read topics.** Writes are scoped to the group,
@@ -1523,10 +1527,12 @@ compete with a topic name or an id.
   published or already TTL-evicted.
 - **`GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`**
   — the events that link to `{id}` through `es-links`, under any key or
-  under `{key}` alone, as a `multipart/mixed` bundle in position order.
-  Each part is the linking event's full envelope plus `es-link-key`,
-  the key it matched under (percent-encoded, since a link key is free
-  text). The linking events may be in any topic. Zero results is an
+  under `{key}` alone, as a `multipart/mixed` bundle in position order,
+  with one part per link to that event: a source that links under two
+  keys appears twice, once with each `es-link-key`. Each part is the
+  linking event's full envelope plus `es-link-key`, the key it matched
+  under (percent-encoded, since a link key is free text). The linking
+  events may be in any topic. Zero results is an
   empty bundle; `404` if `{topic}` does not hold `{id}`, as for the
   point lookup.
 - **`GET`/`HEAD /topics/v1/{group}/{topic}`** (no `/entry/{id}`) — the

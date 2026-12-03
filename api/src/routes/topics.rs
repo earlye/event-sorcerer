@@ -11,9 +11,10 @@
 //!   published or has been evicted. An event past its `delete_after` is still returned until a
 //!   TTL chunk removes it.
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}/links` returns the events that link to
-//!   that event, under any link key, as a `multipart/mixed` bundle in position order. Each part
-//!   also carries `es-link-key`, the key it matched under, percent-encoded since a link key is
-//!   free text. `.../links/{key}` returns only those that link under `{key}`. Both answer 404 as
+//!   that event, under any link key, as a `multipart/mixed` bundle in position order. It returns
+//!   one part per link to that event: a source that links under two keys appears twice, once with
+//!   each `es-link-key`. That header carries the key the part matched under, percent-encoded
+//!   since a link key is free text. `.../links/{key}` returns only those that link under `{key}`. Both answer 404 as
 //!   the point lookup does when the topic does not hold `{id}`, and an empty bundle when it does
 //!   but nothing links to it. The linking events may be in any topic.
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}` returns the events in a range as a `multipart/mixed`

@@ -1,9 +1,9 @@
 //! The publish path: `POST /events/v1/{group}`, and the shared function behind it and the
 //! `/client/{group}/write` harness.
 //!
-//! Both routes take a **bundle**: the request's `es-*` headers and raw body. Both apply the same
-//! body limit, the same optional event-kind allow-list and the same two gates, because both call
-//! [`publish`]. They differ only in how they answer. `/client/{group}/write` answers with JSON,
+//! Both routes take a bundle (the request's `es-*` headers and raw body) and both call
+//! [`publish`], so they apply the same body limit, event-kind allow-list and gates. They differ
+//! only in how they answer. `/client/{group}/write` answers with JSON,
 //! which the tests in `api/tests/` read; `/events/v1/{group}` answers with `multipart/mixed`, one
 //! part per submitted part, in order, each with an empty body and these headers:
 //!
@@ -13,15 +13,19 @@
 //! - `es-positions`: a one-element array holding the part's position (`bundle::PositionEntry`).
 //!   On `applied`, it is where the part landed, and both timestamps are the leader's
 //!   `es-ingested-at` stamp. On `duplicate`, it is the position of the copy that was already
-//!   stored, read back after the commit, so that racing duplicate submitters all report the same
-//!   position. A caller that sends `es-get-duplicate-position: false` on the outer message skips
-//!   that read and gets no position on a duplicate. It is also absent when the stored copy has
-//!   gone by the time it is read, such as when it was evicted in between. Never on `rejected`,
-//!   including every part of an atomic bundle that rolled back.
+//!   stored, read back by id after the commit, so that racing duplicate submitters all report the
+//!   same position. Dedup is by `es-id` alone, so that copy may sit in a different topic from the
+//!   one the duplicate named; the position names the stored copy's own topic. A caller that sends
+//!   `es-get-duplicate-position: false` on the outer message skips that read and gets no position
+//!   on a duplicate. It is also absent when the stored copy has gone by the time it is read, such
+//!   as when it was evicted in between. Never on `rejected`, including every part of an atomic
+//!   bundle that rolled back.
 //!
-//! The status is 200 whenever the entry committed, even if parts were rejected at Gate 2. A
-//! refusal before anything is proposed (the limits, the allow-list, Gate 1) is a 400, and nothing
-//! reaches the RAFT log.
+//! The status is 200 whenever the entry committed and its response could be built, even if parts
+//! were rejected at Gate 2. If the response cannot be built after the commit, the status is 500
+//! and the body names the committed log index. A refusal before anything is proposed (the bundle
+//! limits, the allow-list, Gate 1) is a 400, or a 413 for a body over the transport limit, and
+//! nothing reaches the RAFT log. A member that is not the leader answers 503.
 //!
 //! `es-get-duplicate-position` stays in the replicated entry, as `es-atomic` does. It is an outer
 //! header, so no stored event carries it, and `apply()` ignores it.
@@ -83,10 +87,16 @@ pub(super) fn body_limit(max_bundle_bytes: Option<usize>) -> DefaultBodyLimit {
 /// A committed submission, with what the response needs to know about what was sent.
 pub(super) struct Published {
     pub response: AppResponse,
-    /// Each submitted part's `es-id` and `es-topic`, in part order.
-    pub submitted: Vec<(String, String)>,
+    /// Each submitted part, in part order.
+    pub submitted: Vec<Submitted>,
     /// The outer message's `es-get-duplicate-position`.
     pub gets_duplicate_position: bool,
+}
+
+/// What one submitted part named: its `es-id` and `es-topic`.
+pub(super) struct Submitted {
+    pub id: String,
+    pub topic: String,
 }
 
 /// Decodes the bundle once, checks it against `event_kinds` when there is one, and hands the
@@ -115,7 +125,10 @@ pub(super) async fn publish(
         .iter()
         .map(|part| {
             let header = |name| part.headers.get(name).unwrap_or_default().to_string();
-            (header(bundle::ES_ID), header(bundle::ES_TOPIC))
+            Submitted {
+                id: header(bundle::ES_ID),
+                topic: header(bundle::ES_TOPIC),
+            }
         })
         .collect();
     let gets_duplicate_position = bundle.gets_duplicate_position();
@@ -138,10 +151,11 @@ async fn write(
 ) -> Result<Response, Rejection> {
     const OP: &str = "events/write";
     let published = publish(&node, event_kinds, &headers, &body, OP).await?;
+    let index = published.response.index;
     let parts = outcome_parts(&node, published)
         .await
-        .map_err(|e| internal(OP, e))?;
-    mixed_response(&parts).map_err(|e| internal(OP, e))
+        .map_err(|e| unbuilt_response(OP, index, e))?;
+    mixed_response(&parts).map_err(|e| unbuilt_response(OP, index, e))
 }
 
 /// One response part per submitted part, in order. See the module doc for the headers.
@@ -154,9 +168,16 @@ async fn outcome_parts(
         submitted,
         gets_duplicate_position,
     } = published;
-    let group = node.group_id.to_string();
+    if submitted.len() != response.parts.len() {
+        anyhow::bail!(
+            "{} parts were submitted, but apply() reported {} outcomes",
+            submitted.len(),
+            response.parts.len()
+        );
+    }
+    let group = node.group_id;
     let mut parts = Vec::with_capacity(submitted.len());
-    for ((id, topic), outcome) in submitted.into_iter().zip(response.parts) {
+    for (Submitted { id, topic }, outcome) in submitted.into_iter().zip(response.parts) {
         let mut headers = Headers::new();
         headers.push(bundle::ES_ID, id.clone());
         let position = match outcome.outcome {
@@ -170,7 +191,7 @@ async fn outcome_parts(
                     )
                 })?;
                 Some(PositionEntry {
-                    group: group.clone(),
+                    group,
                     index: response.index,
                     part: outcome.part,
                     topic,
@@ -181,10 +202,11 @@ async fn outcome_parts(
             Outcome::Duplicate => {
                 headers.push(bundle::ES_OUTCOME, "duplicate");
                 if gets_duplicate_position {
-                    node.read_event(&topic, &id)
+                    // By id alone, as dedup is: the stored copy may be in another topic.
+                    node.read_event_by_id(&id)
                         .await?
                         .map(|stored| PositionEntry {
-                            group: group.clone(),
+                            group,
                             index: stored.log_index,
                             part: stored.part,
                             topic: stored.topic,
@@ -267,12 +289,21 @@ pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> Rejection {
         tracing::info!(operation = op, error = %e, "rejected at gate 1");
         return (StatusCode::BAD_REQUEST, e.to_string());
     }
-    tracing::warn!(operation = op, error = %e, "request failed");
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    internal(op, e)
 }
 
-/// The entry committed, but its response could not be built. The caller cannot tell what landed,
-/// so this is the server's fault: 500.
+/// The entry committed, but its response could not be built. The server's fault: 500, with a body
+/// that tells the caller the entry landed and that resubmitting is safe.
+fn unbuilt_response(op: &str, index: u64, e: impl std::fmt::Display) -> Rejection {
+    internal(
+        op,
+        format!(
+            "entry {index} committed, but building the publish response failed: {e}; \
+             resubmitting is safe and will report duplicates"
+        ),
+    )
+}
+
 fn internal(op: &str, e: impl std::fmt::Display) -> Rejection {
     tracing::warn!(operation = op, error = %e, "request failed");
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())

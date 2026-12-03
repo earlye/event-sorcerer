@@ -122,9 +122,15 @@ impl StateMachineStore {
         event_store::read_one(&conn, topic, id).map_err(anyhow::Error::from)
     }
 
+    /// The event with this id, in whatever topic it is stored, if this member has it.
+    pub async fn read_event_by_id(&self, id: &str) -> anyhow::Result<Option<StoredEvent>> {
+        let conn = self.db.read().await?;
+        event_store::read_by_id(&conn, id).map_err(anyhow::Error::from)
+    }
+
     /// The events that link to the event `target_id` in `topic`, each with the link key it
-    /// matched under, or `None` if `topic` holds no such event. One read, so the target and its
-    /// links are seen together.
+    /// matched under, or `None` if `topic` holds no such event. Both queries run under the same
+    /// `read()` lock, so no apply can land between them.
     pub async fn links_to(
         &self,
         topic: &str,

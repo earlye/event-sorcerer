@@ -61,32 +61,34 @@ pub fn apply_bundle(
         Err(e) => return Ok(unstamped(reject_all(1, format!("malformed bundle: {e}")))),
     };
 
+    let reject_whole = |reason: String| unstamped(reject_all(bundle.parts.len(), reason));
+
     // Re-derived rather than trusted: `structural_checks` is deliberately the
     // subset of Gate 1 that holds on the *stamped* bytes, so re-running it here
-    // can only reproduce Gate 1's verdict, never invent a new one. It is public
-    // for exactly this call.
+    // reproduces Gate 1's verdict for an entry this build proposed. It is public
+    // for exactly this call. It must also stay stable across builds: this runs
+    // on every entry already in the log, so a check added to it would reject,
+    // on replay, an older entry that an older build applied. New checks go in
+    // `gate_one` instead, which runs only before an entry is proposed.
     let structural = validate::structural_checks(&bundle);
     if !structural.is_empty() {
         let report = validate::RejectionReport::new(structural);
-        return Ok(unstamped(reject_all(
-            bundle.parts.len(),
-            report.to_string(),
-        )));
+        return Ok(reject_whole(report.to_string()));
     }
 
     let ingested_at = match outer_millis(&bundle, bundle::ES_INGESTED_AT) {
         Ok(Some(at)) => at,
         Ok(None) => {
-            return Ok(unstamped(reject_all(
-                bundle.parts.len(),
-                format!("{} is missing", bundle::ES_INGESTED_AT),
+            return Ok(reject_whole(format!(
+                "{} is missing",
+                bundle::ES_INGESTED_AT
             )))
         }
-        Err(reason) => return Ok(unstamped(reject_all(bundle.parts.len(), reason))),
+        Err(reason) => return Ok(reject_whole(reason)),
     };
     let governing_ttl = match outer_millis(&bundle, bundle::ES_GOVERNING_TTL) {
         Ok(ttl) => ttl,
-        Err(reason) => return Ok(unstamped(reject_all(bundle.parts.len(), reason))),
+        Err(reason) => return Ok(reject_whole(reason)),
     };
 
     let savepoint = tx.savepoint()?;
@@ -1312,6 +1314,26 @@ mod tests {
         };
         assert!(reason.contains(bundle::ES_TTL), "{reason}");
         assert!(stored(&db).is_empty());
+    }
+
+    /// An entry committed before Gate 1 checked each `es-positions` element, or
+    /// `es-get-duplicate-position`, still lands when it is replayed. Those checks are Gate 1 only,
+    /// so a member running a newer build applies the entry as the older build did.
+    #[test]
+    fn an_entry_that_predates_the_gate_one_only_checks_still_lands() {
+        let db = store();
+        let mut part = event(&id(1), "alpha", "x");
+        part.headers.push(bundle::ES_POSITIONS, "[{}]");
+        part.headers
+            .push(bundle::ES_GET_DUPLICATE_POSITION, "sometimes");
+        let mut outer = Headers::new();
+        outer.push(bundle::ES_GET_DUPLICATE_POSITION, "sometimes");
+        let message = stamped(Bundle::new(outer, vec![part]), None);
+
+        let result = apply(&db, 1, &message);
+
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert_eq!(stored(&db).len(), 1);
     }
 
     /// Two parts of one bundle sharing an `es-id`.

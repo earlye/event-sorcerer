@@ -281,7 +281,7 @@ async fn an_applied_event_reports_where_it_landed() {
     assert_eq!(
         part.position(),
         Some(PositionEntry {
-            group: GROUP.to_string(),
+            group: GROUP.parse().expect("group id"),
             index: stored[0].log_index,
             part: 0,
             topic: "orders".to_string(),
@@ -353,6 +353,49 @@ async fn a_duplicate_reports_the_stored_copy_s_position() {
         stored_at.index,
         "the duplicate's own entry is a later one"
     );
+}
+
+/// Dedup is by `es-id` alone, so an id resubmitted under another topic is still a duplicate, and
+/// its position names the topic that the stored copy is in.
+#[tokio::test]
+async fn a_duplicate_under_another_topic_reports_the_stored_copy_s_topic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let original = Event::new("orders", "original");
+    let id = original.id.clone();
+    let first = outcomes(server.publish_one(&original).await).await;
+    let stored_at = first[0].position().expect("position");
+
+    let resent = Event::new("invoices", "resent").with_id(&id);
+    let parts = outcomes(server.publish_one(&resent).await).await;
+
+    assert_eq!(parts[0].outcome(), "duplicate");
+    let position = parts[0].position().expect("position");
+    assert_eq!(position.topic, "orders");
+    assert_eq!(position, stored_at);
+}
+
+/// Two parts of one non-atomic bundle sharing an id: the second is a duplicate of the first, and
+/// its position is the first part's, read back after the entry that holds both committed.
+#[tokio::test]
+async fn a_duplicate_within_one_bundle_reports_the_earlier_part_s_position() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let first = Event::new("orders", "first");
+    let second = Event::new("orders", "second").with_id(&first.id);
+
+    let parts = outcomes(
+        server
+            .publish(&[first, second], &[(bundle::ES_ATOMIC, "false")])
+            .await,
+    )
+    .await;
+
+    assert_eq!(parts[0].outcome(), "applied");
+    assert_eq!(parts[1].outcome(), "duplicate");
+    let landed = parts[0].position().expect("position");
+    assert_eq!(landed.part, 0);
+    assert_eq!(parts[1].position(), Some(landed));
 }
 
 #[tokio::test]

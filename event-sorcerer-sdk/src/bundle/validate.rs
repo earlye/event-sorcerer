@@ -31,6 +31,7 @@ use super::ES_META_PREFIX;
 use super::ES_POSITIONS;
 use super::ES_TOPIC;
 use super::ES_TTL;
+use super::GATE_ONE_OUTER_ONLY_HEADERS;
 use super::OUTER_ONLY_HEADERS;
 use super::PART_ONLY_HEADERS;
 
@@ -209,10 +210,10 @@ pub trait BundleValidator: Send + Sync {
 /// report confusing secondary failures.
 ///
 /// Note what is *here* rather than in [`structural_checks`]: rejecting the caller-supplied
-/// server-assigned headers (`es-ingested-at`, `es-governing-ttl`), and the operator's part
-/// limit. None may reject an already-committed entry — the leader stamps both headers itself
-/// before replicating, and a limit is leader-local — so Gate 2 re-runs [`structural_checks`]
-/// alone. The byte limit is [`check_encoded_size`], kept separate so nothing encodes a bundle
+/// server-assigned headers (`es-ingested-at`, `es-governing-ttl`), the operator's part limit,
+/// and [`gate_one_only_checks`]. None may reject an already-committed entry — the leader stamps
+/// both headers itself before replicating, a limit is leader-local, and the newer checks would
+/// reject older entries on replay — so Gate 2 re-runs [`structural_checks`] alone. The byte limit is [`check_encoded_size`], kept separate so nothing encodes a bundle
 /// purely to measure it.
 pub fn gate_one(
     bundle: &Bundle,
@@ -220,6 +221,7 @@ pub fn gate_one(
     validators: &[&dyn BundleValidator],
 ) -> Result<(), RejectionReport> {
     let mut rejections = structural_checks(bundle);
+    rejections.extend(gate_one_only_checks(bundle));
     if let Some(max) = limits.max_parts {
         if bundle.parts.len() > max {
             rejections.push(Rejection::submission(format!(
@@ -320,10 +322,57 @@ fn header_problems(headers: &Headers) -> Vec<String> {
     out
 }
 
+/// `name` on the outer message must be `true` or `false` when present.
+fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
+    let value = bundle.headers.get(name)?.trim();
+    (!value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false"))
+        .then(|| Rejection::bundle(format!("{name} must be `true` or `false`, got {value:?}")))
+}
+
+/// Checks that only [`gate_one`] runs, because they were added after entries were already being
+/// committed: `es-get-duplicate-position`'s value and placement, and that every `es-positions`
+/// element is a complete [`PositionEntry`]. In [`structural_checks`] they would reject, on
+/// replay, an older entry that broke one of them, and so change what a replica applies.
+fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
+    let mut out = Vec::new();
+    out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
+
+    for (index, part) in bundle.parts.iter().enumerate() {
+        for name in GATE_ONE_OUTER_ONLY_HEADERS {
+            if part.headers.contains(name) {
+                out.push(Rejection::part(
+                    index,
+                    format!("{name} is only accepted on the outer message, not on a part"),
+                ));
+            }
+        }
+
+        // `structural_checks` has already rejected a value that is not a JSON array.
+        let Some(Ok(serde_json::Value::Array(entries))) = part
+            .headers
+            .get(ES_POSITIONS)
+            .map(serde_json::from_str::<serde_json::Value>)
+        else {
+            continue;
+        };
+        for (i, entry) in entries.into_iter().enumerate() {
+            if let Err(e) = serde_json::from_value::<PositionEntry>(entry) {
+                out.push(Rejection::part(
+                    index,
+                    format!("{ES_POSITIONS}[{i}] is not a complete position: {e}"),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Checks that hold for any well-formed bundle, whether freshly submitted or read back out of
 /// the log. Public because Gate 2 re-runs exactly these inside `apply()`; anything that would
 /// reject an already-committed entry — an operator limit, the server-assigned stamp — belongs in
-/// [`gate_one`] or [`check_encoded_size`] instead.
+/// [`gate_one`] or [`check_encoded_size`] instead. That includes any new check: tightening this
+/// function changes how existing log entries replay, so a new rule goes in
+/// [`gate_one_only_checks`].
 pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
 
@@ -337,16 +386,7 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
         out.push(Rejection::submission("bundle contains no events"));
     }
 
-    for name in [ES_ATOMIC, ES_GET_DUPLICATE_POSITION] {
-        if let Some(value) = bundle.headers.get(name) {
-            let value = value.trim();
-            if !value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false") {
-                out.push(Rejection::bundle(format!(
-                    "{name} must be `true` or `false`, got {value:?}"
-                )));
-            }
-        }
-    }
+    out.extend(boolean_problem(bundle, ES_ATOMIC));
 
     // Per-event headers on the outer message are rejected for the same reason outer-only
     // headers on a part are: a caller who sets `es-topic` once on the envelope expecting it to
@@ -429,16 +469,8 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
 
         if let Some(positions) = part.headers.get(ES_POSITIONS) {
             match serde_json::from_str::<serde_json::Value>(positions) {
-                Ok(serde_json::Value::Array(entries)) => {
-                    for (i, entry) in entries.into_iter().enumerate() {
-                        if let Err(e) = serde_json::from_value::<PositionEntry>(entry) {
-                            out.push(Rejection::part(
-                                index,
-                                format!("{ES_POSITIONS}[{i}] is not a complete position: {e}"),
-                            ));
-                        }
-                    }
-                }
+                // Each element's shape is checked by `gate_one_only_checks`, not here.
+                Ok(serde_json::Value::Array(_)) => {}
                 Ok(_) => out.push(Rejection::part(
                     index,
                     format!("{ES_POSITIONS} must be a JSON array"),
@@ -605,6 +637,7 @@ mod tests {
             ("index", serde_json::json!(-1)),
             ("part", serde_json::json!("0")),
             ("group", serde_json::json!(7)),
+            ("group", serde_json::json!("foo")),
             ("observed-at", serde_json::json!("2026-12-02T00:00:00Z")),
         ] {
             let mut entry = complete_position();
@@ -816,6 +849,23 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         assert!(report
             .to_string()
             .contains("only accepted on the outer message"));
+    }
+
+    /// The `es-positions` element check and the `es-get-duplicate-position` checks are Gate 1
+    /// only. `apply()` re-runs `structural_checks` on every entry, including entries committed
+    /// before these checks existed, so they must not appear there.
+    #[test]
+    fn structural_checks_do_not_run_the_gate_one_only_checks() {
+        let mut part = good_part();
+        part.headers.push(ES_POSITIONS, "[{}]");
+        part.headers.push(ES_GET_DUPLICATE_POSITION, "false");
+        let mut outer = Headers::new();
+        outer.push(ES_GET_DUPLICATE_POSITION, "sometimes");
+        let bundle = Bundle::new(outer, vec![part]);
+
+        assert!(structural_checks(&bundle).is_empty());
+        let report = check(&bundle).expect_err("gate 1 should reject");
+        assert_eq!(report.len(), 3, "{report}");
     }
 
     /// An unwrapped single event carries it beside the event's own headers; `decode` must sort
