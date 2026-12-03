@@ -1,9 +1,9 @@
 # Retire the toy /client routes
 
 > **Deferred 2026-12-03:** blocked on
-> `issues/issue-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md`.
+> `issues/resolved/resolved-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md`.
 > Once that lands, retire `/client/*` by reducing the tests to `/ws/v1`
-> (or whatever route that issue settles on), not to `/events/v1` and
+> (the route that issue settled on), not to `/events/v1` and
 > `/topics/v1`. The migration plan below predates this decision.
 
 ## Context
