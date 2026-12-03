@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::header::CONTENT_TYPE;
@@ -14,6 +15,8 @@ use axum::Json;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::node::EvictionCleanup;
+use event_sorcerer_sdk::node::LearnersBehind;
+use event_sorcerer_sdk::node::ReplicationNotStarted;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
@@ -32,6 +35,7 @@ use super::message_from_request;
 use super::GroupNode;
 use super::Groups;
 use super::WriteResponseBody;
+use crate::PeerMetricsError;
 
 /// The last path segment of the three membership routes, `/cluster/{group}/<action>`.
 const ADD_LEARNER: &str = "add-learner";
@@ -182,15 +186,78 @@ struct AddLearnerReq {
     base_url: url::Url,
 }
 
+/// How long `add-learner` waits for the learner's `/cluster/{group}/metrics` to answer.
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Adds `id` at `base_url` as a learner, and answers 200 once the leader has replicated to it.
+///
+/// 1. A `base_url` that is not http(s), or that carries a query or fragment, is a 400. A node
+///    that is not the leader answers 307 or 503, as `membership_refusal` describes.
+/// 2. Before anything is committed, the leader asks the learner's `/cluster/{group}/metrics`, at
+///    `base_url`'s scheme, host and port, for its member id (as `crate::spawn_bootstrap` asks its
+///    peers). No usable answer within `PREFLIGHT_TIMEOUT` is a 502, and an answer under a
+///    different id is a 409. Neither records the learner.
+/// 3. The learner is recorded, and the route waits up to `MEMBERSHIP_WAIT` for the leader to
+///    replicate to it (see `EventSorcererNode::add_learner`). If that does not happen, the answer
+///    is a 504, and the learner stays recorded. If this node stops being the leader during the
+///    wait, the answer is a 307 or 503 as in step 1, but the learner may already be recorded;
+///    repeating the request on the new leader resumes the wait.
 async fn add_learner(
     GroupNode(node): GroupNode,
     Json(req): Json<AddLearnerReq>,
 ) -> Result<Json<()>, Response> {
     let peer = Node::new(req.base_url).map_err(|e| (StatusCode::BAD_REQUEST, e).into_response())?;
+    node.require_leader()
+        .map_err(|e| membership_refusal(node.group_id, ADD_LEARNER, e))?;
+    check_learner(node.group_id, req.id, peer.base_url())
+        .await
+        .map_err(IntoResponse::into_response)?;
     node.add_learner(req.id, peer.into_base_url())
         .await
         .map(Json)
         .map_err(|e| membership_refusal(node.group_id, ADD_LEARNER, e))
+}
+
+/// `add-learner`'s preflight: does the node at `base_url` answer as member `id`? A 502 when it
+/// gives no usable answer, and a 409 when it answers under a different id.
+async fn check_learner(
+    group: GroupId,
+    id: NodeId,
+    base_url: &url::Url,
+) -> Result<(), (StatusCode, String)> {
+    let operation = format!("cluster/{ADD_LEARNER}");
+    let operation = operation.as_str();
+    let metrics_url = crate::peer_metrics_url(base_url, group);
+    let client = reqwest::Client::builder()
+        .timeout(PREFLIGHT_TIMEOUT)
+        .build()
+        .map_err(|e| {
+            let text = format!(
+                "learner {id} was not added: could not build the preflight's HTTP client: {}; \
+                 nothing was changed",
+                crate::with_causes(&e)
+            );
+            tracing::warn!(operation, group = %group, error = %text, "request failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, text)
+        })?;
+    let (status, why) = match crate::fetch_peer_metrics(&client, &metrics_url).await {
+        Ok(metrics) if metrics.id == id => return Ok(()),
+        Ok(metrics) => (
+            StatusCode::CONFLICT,
+            format!("{base_url} answered as node {}, not {id}", metrics.id),
+        ),
+        Err(PeerMetricsError::Unanswered(failure)) => (
+            StatusCode::BAD_GATEWAY,
+            format!("GET {metrics_url} gave no usable answer ({failure})"),
+        ),
+        Err(PeerMetricsError::Undecodable(e)) => (
+            StatusCode::BAD_GATEWAY,
+            crate::undecodable_metrics(&metrics_url, base_url, &e),
+        ),
+    };
+    let text = format!("learner {id} was not added: {why}; nothing was changed");
+    tracing::info!(operation, group = %group, error = %text, "membership change refused");
+    Err((status, text))
 }
 
 /// Takes a JSON array of voter ids to remove, and responds with the voter set after the change.
@@ -221,6 +288,11 @@ async fn remove_voters(
 /// change. An id that is already a voter is skipped, so a retry after a lost reply gets a 200
 /// again. An id that is neither a learner nor a voter fails the whole request with a 400. An
 /// empty array is a 400.
+///
+/// Before the change, the leader waits up to `MEMBERSHIP_WAIT` for each learner named to reach
+/// the leader's last log index as of the request. If any does not, nothing is promoted, and the
+/// answer is a 504 that names each lagging learner and the highest index the leader knows it
+/// holds (see `EventSorcererNode::promote_learners`).
 ///
 /// A request (including a retry) that arrives while an earlier membership change is still being
 /// committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
@@ -278,6 +350,9 @@ fn require_ids(ids: &BTreeSet<Uuid>) -> Result<(), (StatusCode, &'static str)> {
 ///   prefix, as `api` does. A node that knows no leader address answers 503, because the
 ///   request can succeed once there is one. Both bodies carry openraft's text, which names the
 ///   leader when there is one.
+/// - A learner that the leader did not replicate to in time ([`ReplicationNotStarted`]), or a
+///   learner that did not catch up in time ([`LearnersBehind`]), is a 504. The body says what
+///   was and was not changed, and what to do next.
 /// - Anything else, including a membership change that is still in progress, stays a 500.
 ///
 /// openraft checks the change against this node's own view of the membership before it
@@ -286,6 +361,25 @@ fn membership_refusal(group: GroupId, action: &str, e: anyhow::Error) -> Respons
     let operation = format!("cluster/{action}");
     let operation = operation.as_str();
     let route = format!("/cluster/{group}/{action}");
+    if let Some(err) = e.downcast_ref::<ReplicationNotStarted>() {
+        let text = format!(
+            "{err}. The learner stays recorded; it does not count toward the quorum. \
+             Repeating this request resumes the wait, but keeps the base_url recorded first, so \
+             it cannot correct a wrong one. No admin route removes a learner: \
+             /cluster/{group}/{REMOVE_VOTERS} skips an id that is not a voter. \
+             /cluster/{group}/{PROMOTE_LEARNERS} refuses the learner until it has caught up"
+        );
+        tracing::warn!(operation, group = %group, error = %text, "learner added, but not replicated to");
+        return (StatusCode::GATEWAY_TIMEOUT, text).into_response();
+    }
+    if let Some(err) = e.downcast_ref::<LearnersBehind>() {
+        let text = format!(
+            "{err}. Retry once each learner is running and reachable; `replication` in the \
+             leader's /cluster/{group}/metrics shows how far each one has got"
+        );
+        tracing::warn!(operation, group = %group, error = %text, "membership change refused");
+        return (StatusCode::GATEWAY_TIMEOUT, text).into_response();
+    }
     let text = e.to_string();
     if let Some(RaftError::APIError(err)) =
         e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()
@@ -403,6 +497,60 @@ mod tests {
             anyhow::anyhow!("storage broke"),
         );
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    #[tokio::test]
+    async fn a_learner_not_replicated_to_is_a_gateway_timeout_that_says_it_stays() {
+        let learner = Uuid::now_v7();
+        let resp = membership_refusal(
+            Uuid::now_v7(),
+            ADD_LEARNER,
+            ReplicationNotStarted {
+                learner,
+                base_url: url::Url::parse("http://127.0.0.1:1/raft").expect("url"),
+                requested: None,
+                waited: Duration::from_secs(10),
+            }
+            .into(),
+        );
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(&learner.to_string())
+                && body.contains("stays recorded")
+                && body.contains("No admin route removes a learner"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lagging_learners_are_a_gateway_timeout_that_names_each_one() {
+        let (behind, silent) = (Uuid::now_v7(), Uuid::now_v7());
+        let resp = membership_refusal(
+            Uuid::now_v7(),
+            PROMOTE_LEARNERS,
+            LearnersBehind {
+                target_index: 12,
+                lagging: BTreeMap::from([(behind, Some(7)), (silent, None)]),
+                waited: Duration::from_secs(10),
+            }
+            .into(),
+        );
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains(&format!("{behind} (matched index 7)"))
+                && body.contains(&format!("{silent} (matched index none)"))
+                && body.contains("no learner was promoted"),
+            "{body}"
+        );
     }
 
     #[test]

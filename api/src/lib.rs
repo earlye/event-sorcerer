@@ -132,8 +132,8 @@ pub(crate) fn bundle_not_submitted(group: GroupId) -> String {
 /// `RaftMetrics`: that peer's own member id, and the two facts that say whether it holds any
 /// state for the group.
 #[derive(serde::Deserialize)]
-struct PeerMetrics {
-    id: NodeId,
+pub(crate) struct PeerMetrics {
+    pub(crate) id: NodeId,
     last_log_index: Option<u64>,
     vote: openraft::Vote<NodeId>,
 }
@@ -147,6 +147,94 @@ impl PeerMetrics {
     fn reports_initialized(&self) -> bool {
         self.last_log_index.is_some() || self.vote != openraft::Vote::default()
     }
+}
+
+/// The URL of `/cluster/{group}/metrics` on the peer whose RAFT URL is `peer_url`: the same
+/// scheme, host and port, with the path replaced.
+pub(crate) fn peer_metrics_url(peer_url: &url::Url, group: GroupId) -> url::Url {
+    let mut metrics_url = peer_url.clone();
+    metrics_url.set_path(&format!("/cluster/{group}/metrics"));
+    metrics_url
+}
+
+/// Why [`fetch_peer_metrics`] got no metrics.
+pub(crate) enum PeerMetricsError {
+    /// No answer, an error status, or a body that could not be read. Asking again may succeed.
+    Unanswered(String),
+    /// The body arrived but lacks the fields of [`PeerMetrics`]: not an event-sorcerer api, or an
+    /// incompatible one. Asking again will not change that.
+    Undecodable(serde_json::Error),
+}
+
+/// The text for [`PeerMetricsError::Undecodable`]: `metrics_url` answered, but not as the metrics
+/// of an event-sorcerer api at `peer_url`.
+pub(crate) fn undecodable_metrics(
+    metrics_url: &url::Url,
+    peer_url: &url::Url,
+    e: &serde_json::Error,
+) -> String {
+    format!(
+        "{metrics_url} answered, but its body has no member `id`, `last_log_index` or `vote` (is \
+         `{peer_url}` an event-sorcerer api?): {e}"
+    )
+}
+
+/// One `GET` of `metrics_url`, decoded as [`PeerMetrics`].
+pub(crate) async fn fetch_peer_metrics(
+    client: &reqwest::Client,
+    metrics_url: &url::Url,
+) -> Result<PeerMetrics, PeerMetricsError> {
+    // reqwest reports a failed body read and a failed JSON decode as the same error kind
+    // (`reqwest@0.12.28:src/async_impl/response.rs:272,296`), so the body is read and decoded
+    // separately: a caller can retry the first, and not the second.
+    match client.get(metrics_url.clone()).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(body) => serde_json::from_slice(&body).map_err(PeerMetricsError::Undecodable),
+            Err(e) => Err(PeerMetricsError::Unanswered(format!(
+                "reading the metrics body failed: {}",
+                with_causes(&e)
+            ))),
+        },
+        Ok(resp) => {
+            // The body says why, for example that the node refuses the group.
+            let status = resp.status();
+            Err(PeerMetricsError::Unanswered(match resp.text().await {
+                Ok(body) => {
+                    let body: String = body.trim().chars().take(500).collect();
+                    if body.is_empty() {
+                        format!("metrics answered {status}")
+                    } else {
+                        format!("metrics answered {status}: {body}")
+                    }
+                }
+                Err(e) => format!(
+                    "metrics answered {status}, and reading its body failed: {}",
+                    with_causes(&e)
+                ),
+            }))
+        }
+        Err(e) if e.is_timeout() => Err(PeerMetricsError::Unanswered(format!(
+            "timed out: {}",
+            with_causes(&e)
+        ))),
+        Err(e) => Err(PeerMetricsError::Unanswered(format!(
+            "unreachable: {}",
+            with_causes(&e)
+        ))),
+    }
+}
+
+/// `e` followed by each of its causes. `reqwest::Error`'s own text names only the kind of
+/// failure and the URL, so a refused connection, a failed DNS lookup and a timeout read the same
+/// without them.
+pub(crate) fn with_causes(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        text.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    text
 }
 
 /// Makes `just run` self-sufficient for one `--bootstrap-group`: creates `node`'s group with
@@ -199,31 +287,16 @@ pub fn spawn_bootstrap(
         let client = reqwest::Client::new();
         for peer in &peers {
             let peer_url = peer.base_url();
-            // The admin routes share the peer's scheme, host and port, at their own path.
-            let mut metrics_url = peer_url.clone();
-            metrics_url.set_path(&format!("/cluster/{group}/metrics"));
+            let metrics_url = peer_metrics_url(peer_url, group);
             let mut attempts: u32 = 0;
             let metrics = loop {
-                // reqwest reports a failed body read and a failed JSON decode as the same error
-                // kind (`reqwest@0.12.28:src/async_impl/response.rs:272,296`), so the body is
-                // read and decoded separately: the first is retried, the second is not.
-                let failure = match client.get(metrics_url.clone()).send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                        Ok(body) => match serde_json::from_slice::<PeerMetrics>(&body) {
-                            Ok(metrics) => break metrics,
-                            // The body arrived but lacks the fields bootstrap reads: not an
-                            // event-sorcerer api, or an incompatible one. Waiting will not
-                            // change that.
-                            Err(e) => anyhow::bail!(
-                                "{metrics_url} answered, but its body has no member `id`, \
-                                 `last_log_index` or `vote` (is `{peer_url}` an event-sorcerer \
-                                 api?): {e}"
-                            ),
-                        },
-                        Err(e) => format!("reading the metrics body failed: {e}"),
-                    },
-                    Ok(resp) => format!("metrics answered {}", resp.status()),
-                    Err(e) => format!("unreachable: {e}"),
+                let failure = match fetch_peer_metrics(&client, &metrics_url).await {
+                    Ok(metrics) => break metrics,
+                    // Waiting will not change a body that lacks the fields bootstrap reads.
+                    Err(PeerMetricsError::Undecodable(e)) => {
+                        anyhow::bail!("{}", undecodable_metrics(&metrics_url, peer_url, &e))
+                    }
+                    Err(PeerMetricsError::Unanswered(failure)) => failure,
                 };
                 tracing::debug!(%group, peer = %peer_url, %failure, attempts, "peer not ready, retrying");
                 attempts += 1;
