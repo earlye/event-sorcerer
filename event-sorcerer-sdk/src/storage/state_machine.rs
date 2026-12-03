@@ -77,6 +77,31 @@ const META_LAST_APPLIED_LOG: &str = "last_applied_log";
 const META_LAST_MEMBERSHIP: &str = "last_membership";
 /// The [`Staged`] checkpoint that this member is receiving, if any.
 const META_STAGED_CHECKPOINT: &str = "staged_checkpoint";
+/// The log index of the latest entry that completed a chain purge. Every entry that carried an
+/// evicted event comes before it, so a member that purges its log through this index holds no
+/// log copy of any evicted event.
+const META_COMPACT_THROUGH: &str = "compact_through";
+
+/// What a member reads to decide whether copies of evicted events are left on it: the log index
+/// it must compact through, the checkpoint it has staged, and the last log id it has applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Residue {
+    pub(crate) compact_through: Option<u64>,
+    pub(crate) staged: Option<Staged>,
+    pub(crate) last_applied: Option<LogId<NodeId>>,
+}
+
+impl Residue {
+    /// Is the staged checkpoint one that openraft would refuse to install? A checkpoint that
+    /// ends at or before what this member has applied is. Staging without a `last_log_id`,
+    /// which older versions wrote, is treated the same way.
+    pub(crate) fn staging_is_stale(&self) -> bool {
+        self.staged.is_some_and(|staged| match staged.last_log_id {
+            None => true,
+            Some(last) => Some(last) <= self.last_applied,
+        })
+    }
+}
 
 /// One event that links to a target, and the link key it links under. A source that links to
 /// the same target under two keys is two `Link`s.
@@ -234,6 +259,42 @@ impl StateMachineStore {
         checkpoint::discard(&self.db, id).await
     }
 
+    /// The compaction target, the staged checkpoint and the last applied log id, read together.
+    pub(crate) async fn residue(&self) -> anyhow::Result<Residue> {
+        let conn = self.db.read().await?;
+        Ok(read_residue(&conn).map_err(unbox)?)
+    }
+
+    /// Records `staged` as this member's staging, without staging any events.
+    #[cfg(test)]
+    pub(crate) async fn write_staged_for_test(&self, staged: &Staged) {
+        let tx = self.db.begin().await.expect("begin");
+        write_staged(&tx, staged).map_err(unbox).expect("write");
+        tx.commit().expect("commit");
+    }
+
+    /// Discards the staged checkpoint if openraft would refuse it now
+    /// ([`Residue::staging_is_stale`]), and returns it. A stream that stopped with no later one
+    /// to resume or replace it leaves its staging behind, and that staging can hold events that
+    /// were evicted since.
+    ///
+    /// Does nothing while a receive or install holds the staging; that receive or install keeps or
+    /// discards it.
+    pub(crate) async fn discard_stale_checkpoint(&self) -> anyhow::Result<Option<Staged>> {
+        let Ok(_receiving) = self.receiving.clone().try_lock_owned() else {
+            return Ok(None);
+        };
+        let tx = self.db.begin().await?;
+        let residue = read_residue(&tx).map_err(unbox)?;
+        if !residue.staging_is_stale() {
+            return Ok(None);
+        }
+        event_store::clear_staging(&tx)?;
+        clear_staged(&tx).map_err(unbox)?;
+        tx.commit()?;
+        Ok(residue.staged)
+    }
+
     /// Opens a view and reads the checkpoint's meta inside it.
     fn open_source(&self) -> HelperResult<Source> {
         let view = self.db.view().map_err(to_read_io)?;
@@ -318,6 +379,23 @@ pub(super) fn read_staged(conn: &Conn) -> HelperResult<Option<Staged>> {
 
 pub(super) fn write_staged(conn: &Conn, staged: &Staged) -> HelperResult<()> {
     write_sm_meta(conn, META_STAGED_CHECKPOINT, staged)
+}
+
+/// Raises the compaction target to `index`, the entry that completed a chain purge. Never lowers
+/// it.
+pub(super) fn raise_compact_through(conn: &Conn, index: u64) -> HelperResult<()> {
+    if read_sm_meta::<u64>(conn, META_COMPACT_THROUGH)?.is_some_and(|current| current >= index) {
+        return Ok(());
+    }
+    write_sm_meta(conn, META_COMPACT_THROUGH, &index)
+}
+
+pub(super) fn read_residue(conn: &Conn) -> HelperResult<Residue> {
+    Ok(Residue {
+        compact_through: read_sm_meta(conn, META_COMPACT_THROUGH)?,
+        staged: read_staged(conn)?,
+        last_applied: read_sm_meta(conn, META_LAST_APPLIED_LOG)?,
+    })
 }
 
 pub(super) fn clear_staged(conn: &Conn) -> HelperResult<()> {
@@ -889,6 +967,112 @@ pub(crate) mod tests {
         assert_eq!(
             event_store::count(&conn, event_store::STAGING_TABLE).expect("count"),
             0
+        );
+    }
+
+    /// Staging that openraft would refuse to install, because this member has applied as far as
+    /// the checkpoint reaches, is discarded with its rows, which can hold events evicted since.
+    /// Staging that a resume could still complete is kept.
+    #[tokio::test]
+    async fn stale_staging_is_discarded_and_fresh_staging_is_kept() {
+        let mut source = open(&scratch_storage());
+        many_events(&mut source, 60).await;
+        let (meta, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+
+        let mut target = open(&scratch_storage());
+        target
+            .receive_checkpoint(arriving(&whole[..whole.len() / 2], true))
+            .await
+            .err()
+            .expect("a dropped connection");
+        let staged = target
+            .staged_checkpoint()
+            .await
+            .expect("staged")
+            .expect("the complete documents were staged");
+        assert_eq!(staged.last_log_id, meta.last_log_id);
+
+        assert_eq!(
+            target.discard_stale_checkpoint().await.expect("discard"),
+            None,
+            "the target has applied nothing, so a resume could still install it"
+        );
+        assert_eq!(
+            target.staged_checkpoint().await.expect("staged"),
+            Some(staged)
+        );
+
+        // The target catches up from the log instead, as far as the checkpoint reaches.
+        many_events(&mut target, 60).await;
+        assert_eq!(
+            target.discard_stale_checkpoint().await.expect("discard"),
+            Some(staged)
+        );
+        assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
+        let conn = target.db.read().await.expect("read");
+        assert_eq!(
+            event_store::count(&conn, event_store::STAGING_TABLE).expect("count"),
+            0
+        );
+        drop(conn);
+        assert_eq!(
+            target.read_events().await.expect("read target").len(),
+            60,
+            "the store itself is untouched"
+        );
+    }
+
+    /// Staging written before `Staged::last_log_id` existed cannot say how far its checkpoint
+    /// reaches, so it is treated as stale.
+    #[tokio::test]
+    async fn staging_without_a_last_log_id_is_discarded() {
+        let target = open(&scratch_storage());
+        let legacy = Staged {
+            id: uuid::Uuid::now_v7(),
+            through: Some((3, 0)),
+            last_log_id: None,
+        };
+        let tx = target.db.begin().await.expect("begin");
+        write_staged(&tx, &legacy).map_err(unbox).expect("write");
+        tx.commit().expect("commit");
+
+        let residue = target.residue().await.expect("residue");
+        assert!(residue.staging_is_stale());
+
+        let receiving = target.lock_receiving().await;
+        assert_eq!(
+            target.discard_stale_checkpoint().await.expect("discard"),
+            None,
+            "a receive or install that holds the staging keeps or discards it itself"
+        );
+        assert_eq!(
+            target.staged_checkpoint().await.expect("staged"),
+            Some(legacy)
+        );
+        drop(receiving);
+
+        assert_eq!(
+            target.discard_stale_checkpoint().await.expect("discard"),
+            Some(legacy)
+        );
+        assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
+    }
+
+    /// The handshake and the meta table hold `Staged` as JSON, and JSON written before
+    /// `last_log_id` existed must still read.
+    #[test]
+    fn staged_json_without_a_last_log_id_reads_as_none() {
+        let id = uuid::Uuid::now_v7();
+        let staged: Staged =
+            serde_json::from_str(&format!(r#"{{"id":"{id}","through":[3,0]}}"#)).expect("parse");
+        assert_eq!(
+            staged,
+            Staged {
+                id,
+                through: Some((3, 0)),
+                last_log_id: None,
+            }
         );
     }
 

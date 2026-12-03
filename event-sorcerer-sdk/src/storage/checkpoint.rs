@@ -336,6 +336,11 @@ pub struct Staged {
     pub id: Uuid,
     /// The last event staged, or `None` before the first batch commits.
     pub through: Option<Position>,
+    /// The `last_log_id` from the checkpoint's header document. Once this member has applied it,
+    /// openraft would refuse the checkpoint, so its staging is stale. `None` when the header had
+    /// none, or in staging written by older versions; either way it is treated as stale.
+    #[serde(default)]
+    pub last_log_id: Option<LogId<NodeId>>,
 }
 
 /// A checkpoint received in full: its events are staged, and the rest is here.
@@ -517,6 +522,7 @@ pub async fn discard(db: &Handle, id: Uuid) -> Result<(), ReceiveError> {
 struct Batch {
     id: Uuid,
     through: Option<Position>,
+    last_log_id: Option<LogId<NodeId>>,
     events: Vec<StoredEvent>,
     bytes: usize,
 }
@@ -539,6 +545,7 @@ impl Batch {
             &Staged {
                 id: self.id,
                 through: self.through,
+                last_log_id: self.last_log_id,
             },
         )
         .map_err(storage)?;
@@ -593,7 +600,15 @@ where
                     tracing::info!(dead = %dead.id, %id, "discarding a staged checkpoint");
                 }
                 event_store::clear_staging(&tx).map_err(storage)?;
-                state_machine::write_staged(&tx, &Staged { id, through: None }).map_err(storage)?;
+                state_machine::write_staged(
+                    &tx,
+                    &Staged {
+                        id,
+                        through: None,
+                        last_log_id: meta.last_log_id,
+                    },
+                )
+                .map_err(storage)?;
                 None
             }
         };
@@ -604,6 +619,7 @@ where
     let mut batch = Batch {
         id,
         through,
+        last_log_id: meta.last_log_id,
         events: Vec::new(),
         bytes: 0,
     };

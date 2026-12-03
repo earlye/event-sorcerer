@@ -10,6 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,11 +27,13 @@ use openraft::raft::SnapshotResponse;
 use openraft::ChangeMembers;
 use openraft::Config;
 use openraft::LogId;
+use openraft::LogIdOptionExt;
 use openraft::Raft;
 use openraft::RaftMetrics;
 use openraft::Snapshot;
 use openraft::SnapshotPolicy;
 use openraft::Vote;
+use serde::Serialize;
 
 use crate::bundle;
 use crate::bundle::validate::check_encoded_size;
@@ -157,6 +161,85 @@ pub struct EventSorcererNode {
     /// Speculative pre-checks run on the leader before anything is proposed. Never
     /// authoritative; Gate 2 re-decides inside `apply()`.
     validators: Vec<Arc<dyn BundleValidator>>,
+    cleanup_requests: std::sync::Mutex<CleanupRequests>,
+    /// How many [`crate::evict::PurgeManager::run`] loops are running on this node. While none
+    /// is, nothing takes the cleanup step here.
+    cleanup_loops: AtomicUsize,
+}
+
+/// Counts one running cleanup loop on a node until it is dropped, which happens when the loop's
+/// task ends or is aborted.
+pub(crate) struct CleanupLoop<'a>(&'a EventSorcererNode);
+
+impl Drop for CleanupLoop<'_> {
+    fn drop(&mut self) {
+        self.0.cleanup_loops.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// What [`EventSorcererNode::clean_up_evicted_copies`] has asked openraft for that may still be
+/// pending.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CleanupRequests {
+    /// `None` while no checkpoint request is outstanding. Otherwise the checkpoint openraft held
+    /// when the step asked; while openraft still holds that one, the build may still be running.
+    snapshot: Option<HeldWhenAsked>,
+    /// The log index the step last asked openraft to purge through. While this member's `purged`
+    /// is below it, that purge may still be waiting, on a leader, for a replication request that
+    /// reads those entries.
+    purge: Option<u64>,
+}
+
+/// The checkpoint openraft held when [`EventSorcererNode::clean_up_evicted_copies`] asked for a
+/// new one: `None` if it held none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldWhenAsked(Option<LogId<NodeId>>);
+
+/// One member's progress removing the copies of evicted events that survive the `DELETE`
+/// (`docs/adr/0008-chain-purge.md`, Residual copies). Every member reports its own state. It
+/// does not say whether a given purge's copies are gone: compare `purged_through` with the log
+/// index of that purge's `events.evict_completed` entry.
+///
+/// Only [`EventSorcererNode::eviction_cleanup`] builds one, so `staging_stale` always agrees with
+/// `staged_checkpoint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EvictionCleanup {
+    /// The log index of the latest purge completion that this member has applied, or `None` if
+    /// it has applied none. A member that lags the leader reports an older value, so this is not
+    /// a target to compare other members against.
+    compact_through: Option<u64>,
+    /// The last log index this member has purged, or `None` if it has purged nothing.
+    purged_through: Option<u64>,
+    /// The checkpoint this member has staged, if any.
+    staged_checkpoint: Option<StagedCheckpoint>,
+    /// A checkpoint is staged that openraft would refuse to install: its `last_log_id` is unknown
+    /// or at or before what this member has applied. The next cleanup step discards it.
+    staging_stale: bool,
+    /// A purge loop is running on this member, so it compacts its log for each purge on its own.
+    /// When `false`, only the checkpoint policy compacts it.
+    cleanup_enabled: bool,
+}
+
+/// The staged checkpoint as `eviction-cleanup` reports it: [`Staged`] without `through`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StagedCheckpoint {
+    /// The checkpoint being received.
+    id: uuid::Uuid,
+    /// How far the checkpoint reaches. `None` when the header had none or the staging is from an
+    /// older version; either way it counts as stale.
+    last_log_id: Option<LogId<NodeId>>,
+}
+
+/// What one cleanup step asks openraft for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanupStep {
+    /// Ask for nothing: a checkpoint or purge that
+    /// [`EventSorcererNode::clean_up_evicted_copies`] asked for may still be pending.
+    Wait,
+    /// Ask openraft for a checkpoint.
+    Snapshot,
+    /// Ask openraft to purge the log through this index.
+    Purge(u64),
 }
 
 /// What [`EventSorcererNode::bootstrap`] did.
@@ -220,6 +303,8 @@ impl EventSorcererNode {
             state_machine,
             limits: SubmissionLimits::default(),
             validators: Vec::new(),
+            cleanup_requests: std::sync::Mutex::default(),
+            cleanup_loops: AtomicUsize::new(0),
         })
     }
 
@@ -673,10 +758,204 @@ impl EventSorcererNode {
         self.raft.metrics().borrow().clone()
     }
 
+    /// This member's progress removing the copies of evicted events that survive the `DELETE`:
+    /// what `GET /cluster/{group}/eviction-cleanup` reports.
+    pub async fn eviction_cleanup(&self) -> anyhow::Result<EvictionCleanup> {
+        let residue = self.state_machine.residue().await?;
+        Ok(EvictionCleanup {
+            compact_through: residue.compact_through,
+            purged_through: self.metrics().purged.index(),
+            staged_checkpoint: residue.staged.map(|staged| StagedCheckpoint {
+                id: staged.id,
+                last_log_id: staged.last_log_id,
+            }),
+            staging_stale: residue.staging_is_stale(),
+            cleanup_enabled: self.cleanup_loops.load(Ordering::Relaxed) > 0,
+        })
+    }
+
+    /// Marks a cleanup loop as running on this node until the returned guard is dropped.
+    pub(crate) fn cleanup_loop(&self) -> CleanupLoop<'_> {
+        self.cleanup_loops.fetch_add(1, Ordering::Relaxed);
+        CleanupLoop(self)
+    }
+
+    /// One step toward removing this member's copies of evicted events: discard stale checkpoint
+    /// staging, then compact the log through the entry that completed the latest chain purge.
+    /// The purge loop calls this on every member, the followers included, on every tick
+    /// (`docs/adr/0008-chain-purge.md`, Residual copies).
+    ///
+    /// Each call asks openraft for at most one thing, and repeating it is harmless:
+    ///
+    /// - while no checkpoint covers the target, a checkpoint. openraft drops the request while a
+    ///   build is running, so a later call asks again once openraft's checkpoint has changed from
+    ///   the one it held when this method last asked;
+    /// - once one does, a purge through the target. A later call asks again until `purged`
+    ///   reaches the target, because a policy build can lower a purge that is still waiting (see
+    ///   the race below).
+    ///
+    /// A manual purge and a checkpoint build must not overlap. On a leader, a build that finishes
+    /// while a manual purge waits for replication can lower the purge's target, which fails a
+    /// `debug_assert` in openraft (`openraft@0.9.24:src/engine/handler/log_handler/mod.rs:66`).
+    /// So this never asks for a checkpoint while a purge it asked for has not landed, and never
+    /// asks for the purge while a build may be running. openraft does not report whether a build
+    /// is running, so this infers it:
+    ///
+    /// - a build that this method asked for may be running until openraft's checkpoint changes
+    ///   from the one it held when asked;
+    /// - a build that the checkpoint policy started may be running while the policy's own
+    ///   condition holds, read from openraft's state: `committed` at least `every_entries` past
+    ///   the checkpoint. On a leader that condition stays true for as long as such a build runs.
+    ///   When it holds, this asks for a checkpoint instead of the purge. The new checkpoint makes
+    ///   the condition false, even on a group where nothing else commits.
+    ///
+    /// A policy build can still start between that read and the purge; see "A narrow race with
+    /// the checkpoint policy" in the ADR.
+    pub async fn clean_up_evicted_copies(&self) -> anyhow::Result<()> {
+        if let Some(staged) = self
+            .state_machine
+            .discard_stale_checkpoint()
+            .await
+            .context("discarding stale checkpoint staging")?
+        {
+            tracing::info!(
+                group = %self.group_id,
+                checkpoint = %staged.id,
+                last_log_id = ?staged.last_log_id,
+                "discarded a stale staged checkpoint"
+            );
+        }
+        let Some(target) = self
+            .state_machine
+            .residue()
+            .await
+            .context("reading the compaction target")?
+            .compact_through
+        else {
+            return Ok(());
+        };
+        let purged = self.metrics().purged.index();
+        if purged >= Some(target) {
+            return Ok(());
+        }
+
+        let (committed, snapshot) = self
+            .raft
+            .with_raft_state(|state| (state.committed, state.snapshot_meta.last_log_id))
+            .await
+            .context("reading openraft's state")?;
+        let step = {
+            let mut requests = self
+                .cleanup_requests
+                .lock()
+                .expect("a cleanup step panicked");
+            let (step, next) = next_cleanup_step(
+                *requests,
+                &self.raft.config().snapshot_policy,
+                OpenraftState {
+                    committed,
+                    snapshot,
+                    purged,
+                },
+                target,
+            );
+            *requests = next;
+            step
+        };
+        match step {
+            CleanupStep::Wait => {}
+            CleanupStep::Snapshot => self
+                .raft
+                .trigger()
+                .snapshot()
+                .await
+                .context("asking openraft for a checkpoint")?,
+            CleanupStep::Purge(through) => self
+                .raft
+                .trigger()
+                .purge_log(through)
+                .await
+                .context("asking openraft to purge the log")?,
+        }
+        Ok(())
+    }
+
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         self.raft.shutdown().await?;
         Ok(())
     }
+}
+
+/// Whether a checkpoint build that `policy` started may be running: the policy's own condition,
+/// `committed` at least `every_entries` past the checkpoint openraft holds. Unlike openraft's
+/// check, this also requires `committed` past the checkpoint. That changes nothing when
+/// `every_entries` is at least 1; when it is 0, openraft's check is always true, and without the
+/// clause the step would never purge.
+fn policy_build_may_run(
+    policy: &SnapshotPolicy,
+    committed: Option<LogId<NodeId>>,
+    snapshot: Option<LogId<NodeId>>,
+) -> bool {
+    match policy {
+        SnapshotPolicy::LogsSinceLast(every) => {
+            committed > snapshot
+                && committed.next_index() >= snapshot.next_index().saturating_add(*every)
+        }
+        SnapshotPolicy::Never => false,
+    }
+}
+
+/// What a cleanup step reads from openraft.
+#[derive(Clone, Copy, Debug)]
+struct OpenraftState {
+    /// openraft's committed log id.
+    committed: Option<LogId<NodeId>>,
+    /// The `last_log_id` of the checkpoint openraft holds.
+    snapshot: Option<LogId<NodeId>>,
+    /// The last log index this member has purged.
+    purged: Option<u64>,
+}
+
+/// The step [`EventSorcererNode::clean_up_evicted_copies`] takes toward purging through `target`,
+/// given what it has asked for before (`requests`) and openraft's state, and the requests to
+/// remember afterwards. Never a purge while a checkpoint build may be running, and never a
+/// checkpoint while a purge it asked for has not landed.
+fn next_cleanup_step(
+    requests: CleanupRequests,
+    policy: &SnapshotPolicy,
+    state: OpenraftState,
+    target: u64,
+) -> (CleanupStep, CleanupRequests) {
+    let held = HeldWhenAsked(state.snapshot);
+    if requests.snapshot == Some(held) {
+        return (CleanupStep::Wait, requests);
+    }
+    let build_may_run = policy_build_may_run(policy, state.committed, state.snapshot);
+    let can_purge_through = |index: u64| !build_may_run && state.snapshot.index() >= Some(index);
+    let purge = |through| {
+        let next = CleanupRequests {
+            snapshot: None,
+            purge: Some(through),
+        };
+        (CleanupStep::Purge(through), next)
+    };
+    if can_purge_through(target) {
+        return purge(target);
+    }
+    // A purge this step asked for has not landed, so a checkpoint now could lower it. Ask for that
+    // purge again instead: if a policy build already lowered it, this restores it.
+    if let Some(pending) = requests.purge.filter(|&index| state.purged < Some(index)) {
+        return if can_purge_through(pending) {
+            purge(pending)
+        } else {
+            (CleanupStep::Wait, requests)
+        };
+    }
+    let next = CleanupRequests {
+        snapshot: Some(held),
+        ..requests
+    };
+    (CleanupStep::Snapshot, next)
 }
 
 /// How long [`EventSorcererNode::add_learner`] waits for replication to a new learner to start,
@@ -828,6 +1107,159 @@ mod tests {
             checkpoints: CheckpointPolicy::default(),
         })
         .await
+    }
+
+    /// The policy's condition holds once `committed` is `every_entries` entries past the
+    /// checkpoint, counting from the first entry when there is no checkpoint yet.
+    #[test]
+    fn a_policy_build_may_run_once_committed_is_every_entries_past_the_checkpoint() {
+        let every = SnapshotPolicy::LogsSinceLast(5);
+
+        assert!(policy_build_may_run(&every, log_id(15), log_id(10)));
+        assert!(!policy_build_may_run(&every, log_id(14), log_id(10)));
+        assert!(policy_build_may_run(&every, log_id(4), None));
+        assert!(!policy_build_may_run(&every, log_id(3), None));
+        assert!(!policy_build_may_run(&every, None, None));
+        assert!(!policy_build_may_run(&every, log_id(10), log_id(10)));
+        assert!(
+            !policy_build_may_run(&SnapshotPolicy::LogsSinceLast(0), log_id(10), log_id(10)),
+            "with every_entries 0, a checkpoint at committed still lets the step purge"
+        );
+        assert!(!policy_build_may_run(
+            &SnapshotPolicy::Never,
+            log_id(100),
+            None
+        ));
+    }
+
+    fn log_id(index: u64) -> Option<LogId<NodeId>> {
+        Some(LogId::new(
+            openraft::CommittedLeaderId::new(1, NodeId::nil()),
+            index,
+        ))
+    }
+
+    /// A cleanup step asks for a checkpoint while none covers the target or a policy build may be
+    /// running, waits while the checkpoint or purge it asked for is still pending, and purges
+    /// otherwise. The requests it returns are what the next step is given.
+    #[test]
+    fn a_cleanup_step_never_overlaps_a_purge_and_a_checkpoint_build() {
+        let every = SnapshotPolicy::LogsSinceLast(5);
+        let step = |requests, committed, snapshot, purged, target| {
+            next_cleanup_step(
+                requests,
+                &every,
+                OpenraftState {
+                    committed: log_id(committed),
+                    snapshot,
+                    purged,
+                },
+                target,
+            )
+        };
+        let none = CleanupRequests::default();
+
+        let (first, asked) = step(none, 12, log_id(8), None, 10);
+        assert_eq!(first, CleanupStep::Snapshot);
+        assert_eq!(
+            step(asked, 12, log_id(8), None, 10),
+            (CleanupStep::Wait, asked),
+            "the checkpoint asked for has not appeared yet"
+        );
+        let asked_with_none_held = step(none, 12, None, None, 10).1;
+        assert_eq!(
+            step(asked_with_none_held, 12, None, None, 10).0,
+            CleanupStep::Wait
+        );
+        assert_eq!(
+            step(none, 17, log_id(12), None, 10).0,
+            CleanupStep::Snapshot,
+            "a policy build may be running"
+        );
+
+        let (purge, purging) = step(asked, 16, log_id(12), None, 10);
+        assert_eq!(
+            purge,
+            CleanupStep::Purge(10),
+            "the checkpoint asked for has appeared"
+        );
+        assert_eq!(purging.purge, Some(10));
+
+        // A later purge completes at 20 while the purge through 10 has not landed: it may still
+        // wait for replication, or a policy build may have lowered it. A checkpoint now could
+        // lower it, so the step asks for that purge again, which restores it if it was lowered.
+        assert_eq!(
+            step(purging, 21, log_id(18), Some(5), 20),
+            (CleanupStep::Purge(10), purging),
+        );
+        assert_eq!(
+            step(purging, 24, log_id(18), Some(5), 20).0,
+            CleanupStep::Wait,
+            "a policy build may be running"
+        );
+        assert_eq!(
+            step(purging, 21, log_id(18), Some(10), 20).0,
+            CleanupStep::Snapshot,
+            "the purge through 10 has landed"
+        );
+    }
+
+    /// A cleanup step discards staging that openraft would refuse, before anything else, and the
+    /// report shows that staging until then.
+    #[tokio::test]
+    async fn a_cleanup_step_discards_stale_staging() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        let legacy = Staged {
+            id: uuid::Uuid::now_v7(),
+            through: None,
+            last_log_id: None,
+        };
+        node.state_machine.write_staged_for_test(&legacy).await;
+
+        let before = node.eviction_cleanup().await.expect("report");
+        assert_eq!(
+            before.staged_checkpoint,
+            Some(StagedCheckpoint {
+                id: legacy.id,
+                last_log_id: None,
+            })
+        );
+        assert!(before.staging_stale);
+
+        node.clean_up_evicted_copies().await.expect("cleanup step");
+        let after = node.eviction_cleanup().await.expect("report");
+        assert_eq!(after.staged_checkpoint, None);
+        assert!(!after.staging_stale);
+    }
+
+    /// The report says whether a purge loop is running on this node, and only while one is.
+    #[tokio::test]
+    async fn the_report_says_whether_a_cleanup_loop_is_running() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        assert!(
+            !node
+                .eviction_cleanup()
+                .await
+                .expect("report")
+                .cleanup_enabled
+        );
+
+        let running = node.cleanup_loop();
+        assert!(
+            node.eviction_cleanup()
+                .await
+                .expect("report")
+                .cleanup_enabled
+        );
+
+        drop(running);
+        assert!(
+            !node
+                .eviction_cleanup()
+                .await
+                .expect("report")
+                .cleanup_enabled
+        );
     }
 
     /// The error from opening a node with `raft_timeouts`, which must fail.
