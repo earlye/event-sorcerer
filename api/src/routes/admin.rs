@@ -354,7 +354,6 @@ fn membership_refusal(group: GroupId, action: &str, e: anyhow::Error) -> Respons
     let operation = format!("cluster/{action}");
     let operation = operation.as_str();
     let route = format!("/cluster/{group}/{action}");
-    let text = e.to_string();
     if let Some(err) = e.downcast_ref::<ReplicationNotStarted>() {
         let text = format!(
             "{err}. The learner stays recorded; it does not count toward the quorum. \
@@ -368,13 +367,13 @@ fn membership_refusal(group: GroupId, action: &str, e: anyhow::Error) -> Respons
     }
     if let Some(err) = e.downcast_ref::<LearnersBehind>() {
         let text = format!(
-            "{err}. The voters are unchanged. Retry once each learner is running and reachable; \
-             `replication` in the leader's /cluster/{group}/metrics shows how far each one has \
-             got"
+            "{err}. Retry once each learner is running and reachable; `replication` in the \
+             leader's /cluster/{group}/metrics shows how far each one has got"
         );
         tracing::warn!(operation, group = %group, error = %text, "membership change refused");
         return (StatusCode::GATEWAY_TIMEOUT, text).into_response();
     }
+    let text = e.to_string();
     if let Some(RaftError::APIError(err)) =
         e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>()
     {

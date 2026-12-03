@@ -54,7 +54,7 @@ fix needs its own checks; tuning openraft config is not enough.
    the learner has caught up. If the leader has purged early entries,
    `Some` arrives only after a checkpoint transfer.
    - Still `None` at the deadline → **504**. Leave the learner
-     registered (no rollback). The body says it stays registered, that a
+     recorded (no rollback). The body says it stays recorded, that a
      retry resumes the wait, and that no admin route removes a learner
      (`remove-voters` skips an id that is not a voter).
 

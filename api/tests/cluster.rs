@@ -2551,7 +2551,9 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     .await;
     assert_eq!(status, reqwest::StatusCode::GATEWAY_TIMEOUT, "{body}");
     assert!(
-        body.contains(&other.id.to_string()) && body.contains("stays recorded"),
+        body.contains(&other.id.to_string())
+            && body.contains("stays recorded")
+            && !body.contains("This request asked for"),
         "{body}"
     );
     assert_eq!(learners(leader), [other.id].into_iter().collect());
@@ -2619,13 +2621,10 @@ async fn promote_learners_refuses_a_learner_that_has_gone_away() {
     let (status, body) = post_admin(&leader.addr, "promote-learners", &[d.id, e.id]).await;
     assert_eq!(status, reqwest::StatusCode::GATEWAY_TIMEOUT, "{body}");
     // The leader had replicated to `d` before it stopped, so its matched index is a number.
-    let named = format!("{} (matched index ", d.id);
-    let matched = body
-        .split_once(&named)
-        .and_then(|(_, rest)| rest.split(')').next())
-        .and_then(|index| index.parse::<u64>().ok());
     assert!(
-        matched.is_some() && body.contains("no learner was promoted"),
+        body.contains(&format!("{} (matched index ", d.id))
+            && !body.contains(&format!("{} (matched index none)", d.id))
+            && body.contains("no learner was promoted"),
         "{body}"
     );
     assert!(!body.contains(&e.id.to_string()), "{body}");
@@ -2636,8 +2635,9 @@ async fn promote_learners_refuses_a_learner_that_has_gone_away() {
 
 /// `add-learner` stops waiting for replication when its node stops being the leader. The
 /// learner's RAFT prefix is wrong, so the route would otherwise wait the full 10 s and answer 504.
-/// Meanwhile the leader removes itself, and the route answers 307 or 503 at once instead, so the
-/// operator repeats the request on the new leader. The learner stays recorded.
+/// Meanwhile the leader removes itself, and the route answers 307 or 503 well before its 10 s
+/// wait runs out, so the operator repeats the request on the new leader. The learner stays
+/// recorded.
 #[tokio::test]
 async fn add_learner_stops_waiting_when_its_node_stops_being_the_leader() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2656,17 +2656,26 @@ async fn add_learner_stops_waiting_when_its_node_stops_being_the_leader() {
     let request = serde_json::json!({ "id": d.id, "base_url": wrong_prefix });
     let started = std::time::Instant::now();
     let adding = post_admin_response(&leader.addr, "add-learner", &request);
-    let removing = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !learners(leader).contains(&d.id) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+    // The membership shows the learner once the leader appends its entry, before that entry is
+    // committed. Until then openraft refuses another change with a 500, so retry, as the
+    // runbook tells operators to.
+    let removing = tokio::time::timeout(Duration::from_secs(5), async {
+        while !learners(leader).contains(&d.id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            let (status, body) = post_admin(&leader.addr, "remove-voters", &[leader.id]).await;
+            match status {
+                reqwest::StatusCode::OK => break,
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => panic!("remove-voters: {status}: {body}"),
             }
-        })
-        .await
-        .expect("add-learner never recorded the learner");
-        post_voter_change(&leader.addr, "remove-voters", &[leader.id]).await
-    };
-    let (resp, _) = tokio::join!(adding, removing);
+        }
+    });
+    let (resp, removed) = tokio::join!(adding, removing);
+    removed.expect("the leader did not remove itself");
     let status = resp.status();
     let body = resp.text().await.expect("body");
     assert!(

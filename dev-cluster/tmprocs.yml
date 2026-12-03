@@ -39,8 +39,9 @@
 # that is not a learner, removing every voter, or sending an empty array gets a 400 and changes
 # nothing. A follower that knows the leader answers 307, with the same route on the leader in
 # `Location` (`curl -L` follows it); a node that knows no leader answers 503. From a follower,
-# add-learner always answers 307 or 503. The two voter routes can still answer 400 or 500 there,
-# because openraft checks the change against that node's view of the membership first.
+# add-learner answers 307 or 503 to any request whose base_url is valid. The two voter routes can
+# still answer 400 or 500 there, because openraft checks the change against that node's view of
+# the membership first.
 # `current_leader` in any member's `/cluster/{group}/metrics` names the leader. A former leader
 # that removed its own id is no longer the leader and may not know the new one, so ask a
 # remaining member.

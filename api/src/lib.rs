@@ -198,12 +198,19 @@ pub(crate) async fn fetch_peer_metrics(
         Ok(resp) => {
             // The body says why, for example that the node refuses the group.
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            let body: String = body.trim().chars().take(500).collect();
-            Err(PeerMetricsError::Unanswered(if body.is_empty() {
-                format!("metrics answered {status}")
-            } else {
-                format!("metrics answered {status}: {body}")
+            Err(PeerMetricsError::Unanswered(match resp.text().await {
+                Ok(body) => {
+                    let body: String = body.trim().chars().take(500).collect();
+                    if body.is_empty() {
+                        format!("metrics answered {status}")
+                    } else {
+                        format!("metrics answered {status}: {body}")
+                    }
+                }
+                Err(e) => format!(
+                    "metrics answered {status}, and reading its body failed: {}",
+                    with_causes(&e)
+                ),
             }))
         }
         Err(e) if e.is_timeout() => Err(PeerMetricsError::Unanswered(format!(
