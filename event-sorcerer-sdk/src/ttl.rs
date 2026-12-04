@@ -29,6 +29,7 @@ use openraft::error::RaftError;
 use crate::bundle::{self, Bundle, Headers, Part};
 use crate::node::EventSorcererNode;
 use crate::storage::event_store::{self, Probe};
+use crate::topic::projection_table;
 use crate::types::{GroupId, Node, NodeId, Outcome};
 
 /// Evict from the event store.
@@ -125,11 +126,6 @@ impl TtlChunkBody {
     }
 }
 
-/// The table one projection type's entries live in.
-pub fn projection_table(projection_type: &str) -> String {
-    format!("{projection_type}_projections")
-}
-
 /// Build the one-event bundle that carries a chunk.
 ///
 /// It carries no cutoff of its own: the cutoff is the `es-ingested-at` the
@@ -183,10 +179,8 @@ impl TtlManager {
         self
     }
 
-    /// Also sweep this projection type's table.
-    ///
-    /// Named explicitly because nothing yet maintains a registry of projection
-    /// types — `{type}_projections` tables arrive with the projections API.
+    /// Also sweep this projection type's table. Every pass already sweeps the projection types
+    /// that the topic registry lists; this adds one that the registry does not list.
     pub fn with_projection_type(mut self, projection_type: impl Into<String>) -> Self {
         let projection_type = projection_type.into();
         if !self.projection_types.contains(&projection_type) {
@@ -213,12 +207,20 @@ impl TtlManager {
                 None,
             )
             .await?;
-        for projection_type in &self.projection_types {
+        // The registry is read from this member's own store, which is advisory in the same way
+        // as the probe: a type it does not list yet is swept on a later pass.
+        let mut projection_types = self.projection_types.clone();
+        for listed in self.node.projection_types().await? {
+            if !projection_types.iter().any(|name| name == listed.name()) {
+                projection_types.push(listed.name().to_string());
+            }
+        }
+        for projection_type in projection_types {
             proposed += self
                 .sweep(
                     PROJECTION_ENTRY_TTL_CHUNK,
-                    projection_table(projection_type),
-                    Some(projection_type.clone()),
+                    projection_table(&projection_type),
+                    Some(projection_type),
                 )
                 .await?;
         }

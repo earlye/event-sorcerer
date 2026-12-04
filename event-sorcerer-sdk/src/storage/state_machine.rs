@@ -41,12 +41,17 @@ use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
+use crate::storage::projection;
+use crate::storage::projection::ProjectionRow;
+use crate::storage::registry;
+use crate::storage::registry::TopicEntry;
 use crate::storage::turso_db::Conn;
 use crate::storage::turso_db::Handle;
 use crate::storage::turso_db::Sql;
 use crate::storage::turso_db::Tx;
 use crate::storage::unbox;
 use crate::storage::HelperResult;
+use crate::topic::ProjectionType;
 use crate::types::AppResponse;
 use crate::types::GroupId;
 use crate::types::Node;
@@ -247,6 +252,36 @@ impl StateMachineStore {
     pub async fn config_value(&self, key: &str) -> anyhow::Result<Option<String>> {
         let conn = self.db.read().await?;
         event_store::config_value(&conn, key).map_err(anyhow::Error::from)
+    }
+
+    /// `topic`'s registry entry as applied so far on this member, or `None` when the registry is
+    /// not loaded or has no row for it.
+    pub async fn lookup_topic(&self, topic: &str) -> anyhow::Result<Option<TopicEntry>> {
+        let conn = self.db.read().await?;
+        registry::lookup(&conn, topic).map_err(anyhow::Error::from)
+    }
+
+    /// Every projection type that the registry lists, as applied so far on this member.
+    pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {
+        let conn = self.db.read().await?;
+        registry::projection_types(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// Every row of `projection_type`, in id order, or `None` when its table does not exist.
+    pub async fn read_projection_rows(
+        &self,
+        projection_type: &ProjectionType,
+    ) -> anyhow::Result<Option<Vec<ProjectionRow>>> {
+        let conn = self.db.read().await?;
+        if !projection::table_exists_for(&conn, projection_type)? {
+            return Ok(None);
+        }
+        Ok(Some(projection::read_rows(
+            &conn,
+            projection_type,
+            None,
+            u64::MAX,
+        )?))
     }
 
     /// The checkpoint that this member has staged, which it reports in the handshake.

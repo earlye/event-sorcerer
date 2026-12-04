@@ -53,10 +53,12 @@ use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
+use crate::storage::registry::TopicEntry;
 use crate::storage::Link;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
 use crate::storage::StoredEvent;
+use crate::topic::ProjectionType;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
 use crate::types::GroupId;
@@ -452,6 +454,19 @@ impl EventSorcererNode {
     /// event. A local read, so a lagging follower may not have the latest value.
     pub async fn group_config(&self) -> anyhow::Result<BTreeMap<String, String>> {
         self.state_machine.read_config().await
+    }
+
+    /// `topic`'s registry entry: whether it is a projection type, its table, and its TTL. `None`
+    /// when the group has no registry or the registry has no row for `topic`. A local read, so a
+    /// lagging follower may not have the latest entry.
+    pub async fn lookup_topic(&self, topic: &str) -> anyhow::Result<Option<TopicEntry>> {
+        self.state_machine.lookup_topic(topic).await
+    }
+
+    /// Every projection type that the topic registry lists, the registry itself included. A
+    /// local read.
+    pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {
+        self.state_machine.projection_types().await
     }
 
     /// Every event this member has stored, in position order.
