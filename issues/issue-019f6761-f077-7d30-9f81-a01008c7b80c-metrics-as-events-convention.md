@@ -165,21 +165,28 @@ This closes out `metrics-as-events-convention`'s design work.
   that their thinking has moved on since that grill. Recorded in
   `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
 - Q: Which nodes emit metrics events, given that only the leader can
-  write through raft? — A: In the first version, only the current
-  leader emits, and it emits group-level values: members up/down from
-  its view of membership, per-member replication lag from openraft's
-  replication metrics, the leader id, the term, and `last_applied`.
-  The emitter runs on every node but writes only while its own node is
-  the leader, so a leader change needs no coordination. Per-node
-  values (memory, CPU, storage write rates) come from followers later,
-  through dependency inversion: `event-sorcerer-sdk-metrics` defines
-  an optional metrics-forwarder trait that sends a follower's sample
-  to the leader, and `api` provides a reference implementation over
-  HTTP. The metrics crate never depends on `api`. (Checked in the
-  code: `submit_bundle()` writes through openraft's `client_write()`,
+  write through raft? — A: Every node reports its own metrics.
+  `event-sorcerer-sdk-metrics` defines a metrics-forwarder trait; each
+  node's emitter hands its samples to it. On the leader the forwarder
+  can write locally; on a follower it sends the sample to the leader.
+  `api` provides the reference implementation over HTTP, which is new
+  code (for example, posting to the leader's `/events`). The metrics
+  crate never depends on `api`. Each sample is tagged with the
+  reporting node's id. Group-level values that only the leader knows
+  (per-member replication lag) come from the leader's own report. (The
+  user first agreed to a leader-only first version and then revised it
+  in the same session: since the forwarder makes followers able to
+  report, all nodes report from the start.) (Checked in the code: `submit_bundle()` writes through openraft's `client_write()`,
   which refuses on a follower with `ForwardToLeader`, so followers
   cannot write. `api` does not forward writes to the leader today:
   `/events` answers a follower's refusal with 503 and names the
   leader, and admin membership changes answer 307 to the leader. So
   the reference forwarder is new code, not a reuse of an existing
   forwarding path.)
+- Q: How does the health projector run and learn about new metrics
+  events? — A: It is an ordinary projector: it subscribes to the
+  `metrics` topic's events and emits health projection entries.
+  Reading from the topic means that it sees every node's samples, not
+  only its own node's. (Which node or nodes run it, and the
+  subscription mechanism given that the SDK has no subscription API
+  yet, are settled in the next entry.)
