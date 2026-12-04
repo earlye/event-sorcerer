@@ -287,7 +287,7 @@ impl EventRow {
 /// that duration, clamped by the governing TTL, and `unstored_ranges` lists those parts'
 /// ranges; the TTL chunk that passes `unstored_delete_after` overwrites them and clears both
 /// columns. The two columns are set together or not at all, as [`Unstored`]; `unstored` is
-/// `None` when nothing waits for that.
+/// `None` when the row keeps no unstored parts.
 ///
 /// A row is deleted once no `es_events` row points into it and its `unstored_delete_after` has
 /// passed or is unset.

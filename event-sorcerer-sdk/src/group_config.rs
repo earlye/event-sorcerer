@@ -28,8 +28,9 @@ pub const GROUP_CREATED: &str = "group.created";
 pub const GOVERNING_TTL_KEY: &str = "governing-ttl-millis";
 
 /// How long `apply()` keeps the bytes of a bundle's parts that never become events (control parts,
-/// rejected parts of a non-atomic bundle, duplicates), in milliseconds from the bundle's
-/// `es-ingested-at` as a decimal string, clamped by the bundle's governing TTL. Unset means that
+/// rejected parts of a non-atomic bundle, duplicates, and every part of an atomic bundle that a
+/// rejection rolled back), in milliseconds from the bundle's `es-ingested-at` as a decimal string,
+/// clamped by the bundle's governing TTL. Unset means that
 /// they are overwritten when the bundle is applied. Keeping them is useful for debugging. The
 /// value that `apply()` reads is the one in force when it applies the bundle, so every member
 /// decides the same way; see `crate::storage::event_store::BundleRow`.
