@@ -56,7 +56,11 @@ every member.
   bytes. SQL has no function that overwrites part of a blob, so the
   overwrite reads the row into memory, changes it, and writes it back.
   Shredding never touches `es_raft_log`: a follower that catches up
-  from the log must apply the bytes that the leader applied.
+  from the log must apply the bytes that the leader applied. A chunk
+  can delete an event stored earlier in its own entry, whose row
+  `apply()` has not written yet. `apply()` then overwrites that range
+  as it writes the row, whatever the retention for unstored parts
+  (below), which covers only parts that never became events.
 - **Parts that never become events** (control parts, parts rejected in
   a non-atomic bundle, duplicates) are governed by the group config key
   `unstored-part-retention-millis`, clamped by the bundle's governing

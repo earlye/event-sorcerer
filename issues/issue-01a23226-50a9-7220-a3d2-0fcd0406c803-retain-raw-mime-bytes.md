@@ -46,16 +46,20 @@ it. See the Grill Log for the reasoning behind each decision below.
    unset. Shredding never touches `es_raft_log`.
 6. **Parts that never become events** (control parts, rejected parts
    in a non-atomic bundle, skipped duplicates) are governed by a group
-   config duration, `unstored-part-retention-ms`, clamped by the
+   config duration, `unstored-part-retention-millis`, clamped by the
    governing TTL. Absent: their ranges are shredded at apply, and a
    bundle with no stored event gets no `es_bundles` row. Set:
    `es_bundles.unstored_delete_after` = `es-ingested-at` + duration,
-   and TTL eviction shreds every uncovered range once it passes.
+   and TTL eviction shreds every uncovered range once it passes. The
+   setting covers only these parts: a purge (5) always shreds the
+   purged event's range, even when the purge comes later in the same
+   entry as the event.
 7. **Checkpoints** stream one document per `es_bundles` row (body =
    stored bytes verbatim, shredded ranges included; `es-meta-` headers
-   for `log_index` and `unstored_delete_after`), each followed by
-   metadata-only documents for its events. The receiver rebuilds the
-   `headers` JSON by parsing the range. Staging gets a bundles table.
+   for `log_index`, `unstored_delete_after` and the unstored ranges,
+   `es-meta-unstored-ranges`), each followed by metadata-only
+   documents for its events. The receiver rebuilds the `headers` JSON
+   by parsing the range. Staging gets a bundles table.
 8. **Old databases are detected** by a layout probe for
    `es_events`/`es_bundles`, failing at open with the existing
    "delete the db" message.
@@ -74,14 +78,19 @@ CONTEXT.md "Chain purge" and the deferred `turso-secure-delete` issue).
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/node.rs` — `submit`, `submit_bundle`
-  (stamping, re-encoding).
+- `event-sorcerer-sdk/src/node.rs` — `decode_submission`,
+  `submit_decoded` (prepends the stamps to the client's bytes),
+  `submit_bundle` (encodes bundles that the cluster builds).
 - `event-sorcerer-sdk/src/bundle/mod.rs` — hand-written parser
-  (`decode`, `split_parts`); currently discards part spans.
+  (`decode_with_spans`, `split_parts`), which returns each part's
+  `PartSpan`; `prepend_headers`, `part_headers`.
+- `event-sorcerer-sdk/src/bundle/validate.rs` — `submission_checks`
+  (lowercase names, `content-length`).
 - `event-sorcerer-sdk/src/storage/demux.rs` — `apply_bundle`,
-  `store_event`.
+  `store_event`, `write_bundle`.
 - `event-sorcerer-sdk/src/storage/event_store.rs` — `StoredEvent`,
-  `es_events` schema, purge `chunk`/`chain_chunk`.
+  `BundleRow`, `es_bundles` and `es_events` schema, purges that shred
+  (`chunk`, `chain_chunk`).
 - `event-sorcerer-sdk/src/storage/checkpoint.rs` — checkpoint
   documents.
 - `event-sorcerer-sdk/src/storage/turso_db.rs` — open, layout probes.
