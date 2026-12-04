@@ -97,9 +97,9 @@ impl HttpForwarder {
             .chars()
             .take(500)
             .collect();
-        // `submission_error` answers 503 "not the leader" when that node no longer leads, and
-        // the group is electing a new one. Any other 503 (a group refused on that instance, a
-        // proxy) is a fault, not routine.
+        // `submission_error` answers 503 "not the leader" when that node no longer leads, so this
+        // node's view of the leader is out of date, which is routine during a leader change. Any
+        // other 503 (a group refused on that instance, a proxy) is a fault.
         if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
             && text.starts_with(crate::routes::NOT_THE_LEADER)
         {

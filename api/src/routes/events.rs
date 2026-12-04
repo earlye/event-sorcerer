@@ -314,12 +314,12 @@ fn rejected(op: &str, report: RejectionReport) -> Rejection {
     (StatusCode::BAD_REQUEST, report.to_string())
 }
 
-/// The status a failed submission answers with. Shared with `/cluster/{group}/init`, which
-/// submits a bootstrap bundle.
 /// How a 503 from [`submission_error`] for a write that reached a non-leader begins.
 /// `crate::metrics::HttpForwarder` matches it to tell a routine leader change from a fault.
 pub(crate) const NOT_THE_LEADER: &str = "not the leader";
 
+/// The status a failed submission answers with. Shared with `/cluster/{group}/init`, which
+/// submits a bootstrap bundle.
 pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> Rejection {
     // A write landing on a non-leader is routine, expected traffic in a healthy multi-node
     // cluster — not a server fault. Map it to 503 (retry elsewhere) rather than the general 500

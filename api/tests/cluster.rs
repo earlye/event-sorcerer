@@ -3909,7 +3909,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         nodes
             .iter()
             .map(|n| {
-                api::metrics::start(n.node.clone(), Duration::from_millis(200)).expect("start")
+                api::metrics::start(n.node.clone(), Duration::from_millis(500)).expect("start")
             })
             .collect()
     };
@@ -3953,8 +3953,9 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     .await
     .expect("every member's samples reach the leader, and every member is projected up");
 
-    // A restarted projector learns what was last written from the `health` topic, so while
-    // nothing changes it writes nothing new.
+    // A restarted projector learns what was last written from the `health` topic, so it does
+    // not write a record that is the same as the node's previous one. A real change in health
+    // during the window may still be written, so the check is per record, not a count.
     let health_records = || async {
         let leader = nodes[0].node.metrics().current_leader;
         let leader = nodes
@@ -3968,16 +3969,49 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
             .expect("read_events")
             .into_iter()
             .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
-            .count()
+            .map(|e| {
+                HealthRecord::decode(&e.body)
+                    .expect("health record decodes")
+                    .health
+            })
+            .collect::<Vec<_>>()
     };
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let before = health_records().await;
+    let before = health_records().await.len();
     drop(metrics);
     let _metrics = start_metrics();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        health_records().await,
-        before,
-        "a restarted health projector rewrote records that had not changed"
-    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut previous = std::collections::BTreeMap::new();
+    for (index, health) in health_records().await.into_iter().enumerate() {
+        if index >= before {
+            assert_ne!(
+                previous.get(&health.node_id),
+                Some(&health),
+                "a restarted health projector rewrote a record that had not changed"
+            );
+        }
+        previous.insert(health.node_id, health);
+    }
+
+    // And the restarted projector is live: a follower that stops is reported down.
+    let leader = nodes[0].node.metrics().current_leader;
+    let stopped = nodes
+        .iter()
+        .find(|n| Some(n.id) != leader)
+        .expect("a follower");
+    stopped.kill().await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let latest = health_records()
+                .await
+                .into_iter()
+                .rev()
+                .find(|health| health.node_id == stopped.id);
+            if latest.is_some_and(|health| health.status == Status::Down) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the restarted projector reports a stopped follower down");
 }
