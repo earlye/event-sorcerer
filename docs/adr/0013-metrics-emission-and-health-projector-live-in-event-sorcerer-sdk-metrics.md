@@ -44,3 +44,7 @@ The reasons:
   each group has its own store, so the emitter's first write creates the topic in each group.
   An operator who wants the topic in the topic registry puts its `topic.created` in their own
   bootstrap bundle (`0006-group-bootstrap-is-an-operator-supplied-bundle.md`).
+- **Follower-to-leader forwarding is a trait that `event-sorcerer-sdk-metrics` defines and
+  `api` implements.** Only the leader can write through raft, so a follower's per-node sample
+  has to reach the leader. The dependency points from `api` to the metrics crate, never the
+  other way.

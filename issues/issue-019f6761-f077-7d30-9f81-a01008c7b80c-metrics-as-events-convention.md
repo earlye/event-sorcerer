@@ -164,3 +164,22 @@ This closes out `metrics-as-events-convention`'s design work.
   2026-07-17 entry's "composed in `api`" placement; the user noted
   that their thinking has moved on since that grill. Recorded in
   `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
+- Q: Which nodes emit metrics events, given that only the leader can
+  write through raft? — A: In the first version, only the current
+  leader emits, and it emits group-level values: members up/down from
+  its view of membership, per-member replication lag from openraft's
+  replication metrics, the leader id, the term, and `last_applied`.
+  The emitter runs on every node but writes only while its own node is
+  the leader, so a leader change needs no coordination. Per-node
+  values (memory, CPU, storage write rates) come from followers later,
+  through dependency inversion: `event-sorcerer-sdk-metrics` defines
+  an optional metrics-forwarder trait that sends a follower's sample
+  to the leader, and `api` provides a reference implementation over
+  HTTP. The metrics crate never depends on `api`. (Checked in the
+  code: `submit_bundle()` writes through openraft's `client_write()`,
+  which refuses on a follower with `ForwardToLeader`, so followers
+  cannot write. `api` does not forward writes to the leader today:
+  `/events` answers a follower's refusal with 503 and names the
+  leader, and admin membership changes answer 307 to the leader. So
+  the reference forwarder is new code, not a reuse of an existing
+  forwarding path.)
