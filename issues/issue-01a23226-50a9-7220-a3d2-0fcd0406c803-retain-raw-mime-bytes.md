@@ -17,24 +17,75 @@ names and the body bytes, but loses the original whitespace and line
 folding. The user considers losing the raw bytes likely unintended:
 events should be able to hold arbitrary data and formatting.
 
-ADR 0011 streams checkpoints as rendered MIME documents and does not
-depend on this issue. If raw bytes are retained, a checkpoint could
-send them verbatim instead of rendering them.
+The grill (2026-12-04) found that the RAFT log does not hold the
+client's bytes either: the leader re-encodes the bundle when it stamps
+it. See the Grill Log for the reasoning behind each decision below.
 
-Open questions:
+## Decided design
 
-- Retain the raw bytes per part, per bundle, or both?
-- How does this interact with
-  `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
-  which proposes storing bundle bytes as files?
-- What does crypto-shredding or purge do to retained raw bytes?
+1. **Submit keeps the client's bytes.** `submit(message)` no longer
+   re-encodes. The leader prepends its stamp headers
+   (`es-ingested-at`, `es-governing-ttl`) to the outer header block of
+   the bytes that the client sent, appends that to its log, and seeks
+   quorum. Cluster-generated bundles (eviction chunks, bootstrap) still
+   enter through `submit_bundle` as parsed values and are encoded.
+2. **Submit rejects with 400:** a header name that is not lowercase
+   (outer or any part; values are not checked); a part whose
+   `content-length`, when present, differs from its body length
+   (`content-length` is not required); a client-supplied
+   `es-ingested-at` or `es-governing-ttl`.
+3. **`es_bundles` table**, keyed by `log_index`, holds the stamped
+   bundle bytes as logged, written by apply.
+4. **`es_events` points into it** with its part's byte range and body
+   offset, and drops its `body` column. The parsed `headers` JSON
+   stays.
+5. **Purge shreds.** A TTL or chain purge overwrites the event's range
+   with a fixed byte in the same transaction that deletes the row. An
+   `es_bundles` row is deleted once no live `es_events` row points
+   into it and its `unstored_delete_after` (below) has passed or is
+   unset. Shredding never touches `es_raft_log`.
+6. **Parts that never become events** (control parts, rejected parts
+   in a non-atomic bundle, skipped duplicates) are governed by a group
+   config duration, `unstored-part-retention-ms`, clamped by the
+   governing TTL. Absent: their ranges are shredded at apply, and a
+   bundle with no stored event gets no `es_bundles` row. Set:
+   `es_bundles.unstored_delete_after` = `es-ingested-at` + duration,
+   and TTL eviction shreds every uncovered range once it passes.
+7. **Checkpoints** stream one document per `es_bundles` row (body =
+   stored bytes verbatim, shredded ranges included; `es-meta-` headers
+   for `log_index` and `unstored_delete_after`), each followed by
+   metadata-only documents for its events. The receiver rebuilds the
+   `headers` JSON by parsing the range. Staging gets a bundles table.
+8. **Old databases are detected** by a layout probe for
+   `es_events`/`es_bundles`, failing at open with the existing
+   "delete the db" message.
+9. **HTTP and WebSocket reads** keep rendering filtered headers; only
+   the body source changes.
+10. **Docs:** a new ADR for `es_bundles` plus shredding; update
+    `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
+    whose rule that offsets never go in `es_events` no longer holds;
+    update the `state_machine.rs` module doc. Crypto-shredding is
+    tracked separately in
+    `issue-01a24292-fef2-775c-b32b-385617b7de26-crypto-shred-event-data.md`.
+
+Shredding has the same physical guarantee as `DELETE`: turso rewrites
+pages, so old bytes can survive in the WAL and free pages (see
+CONTEXT.md "Chain purge" and the deferred `turso-secure-delete` issue).
 
 ## Relevant files
 
+- `event-sorcerer-sdk/src/node.rs` — `submit`, `submit_bundle`
+  (stamping, re-encoding).
+- `event-sorcerer-sdk/src/bundle/mod.rs` — hand-written parser
+  (`decode`, `split_parts`); currently discards part spans.
 - `event-sorcerer-sdk/src/storage/demux.rs` — `apply_bundle`,
   `store_event`.
 - `event-sorcerer-sdk/src/storage/event_store.rs` — `StoredEvent`,
-  `es_events` schema.
+  `es_events` schema, purge `chunk`/`chain_chunk`.
+- `event-sorcerer-sdk/src/storage/checkpoint.rs` — checkpoint
+  documents.
+- `event-sorcerer-sdk/src/storage/turso_db.rs` — open, layout probes.
+- `api/src/routes/topics.rs`, `api/src/routes/ws.rs` — event reads.
 
 ## Grill Log
 
@@ -102,3 +153,8 @@ Open questions:
   has no live events and its `unstored_delete_after` has passed. The
   setting applies from the log index of the `group.configured` entry
   that sets it, so every member decides the same way.
+- Q: How do checkpoints carry the new state? — A: One document per
+  `es_bundles` row, body verbatim, then metadata-only documents for its
+  events; the receiver rebuilds `headers` JSON from the range. Also
+  agreed: a layout probe detects old databases, HTTP/WebSocket reads
+  keep rendering filtered headers, and the decision gets an ADR.
