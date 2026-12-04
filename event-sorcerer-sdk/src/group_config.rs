@@ -6,6 +6,9 @@
 //! The table is a `map<string,string>`, the minimal shape of the group-configuration projection;
 //! a fuller shape is not designed yet. A key's meaning belongs to whoever reads it. The SDK
 //! reads [`GOVERNING_TTL_KEY`] when it stamps a bundle, and nothing reads [`NAME_KEY`] yet.
+//!
+//! One key is not set by `group.configured`: `apply()` writes [`BOOTSTRAPPED_KEY`] itself, and
+//! [`check_value`] refuses it.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +28,13 @@ pub const GOVERNING_TTL_KEY: &str = "governing-ttl-millis";
 
 /// The group's human-readable name. Metadata, not an identifier.
 pub const NAME_KEY: &str = "name";
+
+/// Present once the group has applied its first application entry, with that entry's log index
+/// as a decimal string. `apply()` writes it at the end of that entry, whatever the entry
+/// contained, and the topic registry can be declared only while it is absent
+/// (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`). Reserved:
+/// a `group.configured` that sets it is rejected.
+pub const BOOTSTRAPPED_KEY: &str = "bootstrapped";
 
 /// A `group.configured` event's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,9 +93,14 @@ pub fn check_configured(group: GroupId, part: &Part<'_>) -> Result<GroupConfigur
 }
 
 /// Refuses a value that the SDK cannot read for `key`. Only a key the SDK reads is checked:
-/// [`GOVERNING_TTL_KEY`] must be a whole number of milliseconds. Every other key is accepted
-/// as is.
+/// [`GOVERNING_TTL_KEY`] must be a whole number of milliseconds, and [`BOOTSTRAPPED_KEY`] cannot
+/// be set at all, because only `apply()` writes it. Every other key is accepted as is.
 pub fn check_value(key: &str, value: &str) -> Result<(), String> {
+    if key == BOOTSTRAPPED_KEY {
+        return Err(format!(
+            "{BOOTSTRAPPED_KEY} is written by the group itself and cannot be configured"
+        ));
+    }
     if key == GOVERNING_TTL_KEY {
         parse_governing_ttl(value).map_err(|e| {
             format!(
@@ -169,6 +184,13 @@ mod tests {
         assert!(elsewhere.ends_with("not \"orders\""), "{elsewhere}");
         let missing = check_configured(group, &part(None)).unwrap_err();
         assert!(missing.contains("has no es-topic"), "{missing}");
+    }
+
+    #[test]
+    fn the_bootstrapped_key_cannot_be_configured() {
+        let refused = check_value(BOOTSTRAPPED_KEY, "1").unwrap_err();
+        assert!(refused.contains(BOOTSTRAPPED_KEY), "{refused}");
+        assert_eq!(check_value(NAME_KEY, "1"), Ok(()));
     }
 
     #[test]

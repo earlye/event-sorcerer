@@ -5,6 +5,7 @@ pub mod network;
 pub mod node;
 pub mod routes;
 pub mod storage;
+pub mod topic;
 pub mod ttl;
 pub mod types;
 

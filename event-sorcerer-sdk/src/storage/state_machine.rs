@@ -41,12 +41,18 @@ use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
+use crate::storage::projection;
+#[cfg(test)]
+use crate::storage::projection::ProjectionRow;
+use crate::storage::registry;
+use crate::storage::registry::TopicEntry;
 use crate::storage::turso_db::Conn;
 use crate::storage::turso_db::Handle;
 use crate::storage::turso_db::Sql;
 use crate::storage::turso_db::Tx;
 use crate::storage::unbox;
 use crate::storage::HelperResult;
+use crate::topic::ProjectionType;
 use crate::types::AppResponse;
 use crate::types::GroupId;
 use crate::types::Node;
@@ -143,7 +149,7 @@ impl StateMachineStore {
         self.receiving.clone().lock_owned().await
     }
 
-    /// Every stored event, in position order — what the client harness polls to confirm
+    /// Every stored event, in position order — what tests poll to confirm
     /// convergence, and the state a checkpoint carries.
     pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
         let conn = self.db.read().await?;
@@ -247,6 +253,37 @@ impl StateMachineStore {
     pub async fn config_value(&self, key: &str) -> anyhow::Result<Option<String>> {
         let conn = self.db.read().await?;
         event_store::config_value(&conn, key).map_err(anyhow::Error::from)
+    }
+
+    /// `topic`'s registry entry as applied so far on this member, or `None` when the registry is
+    /// not loaded or has no row for it.
+    pub async fn lookup_topic(&self, topic: &str) -> anyhow::Result<Option<TopicEntry>> {
+        let conn = self.db.read().await?;
+        registry::lookup(&conn, topic).map_err(anyhow::Error::from)
+    }
+
+    /// Every projection type that the registry lists, as applied so far on this member.
+    pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {
+        let conn = self.db.read().await?;
+        registry::projection_types(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// Every row of `projection_type`, in id order, or `None` when its table does not exist.
+    #[cfg(test)]
+    pub async fn read_projection_rows(
+        &self,
+        projection_type: &ProjectionType,
+    ) -> anyhow::Result<Option<Vec<ProjectionRow>>> {
+        let conn = self.db.read().await?;
+        if !projection::table_exists_for(&conn, projection_type)? {
+            return Ok(None);
+        }
+        Ok(Some(projection::read_rows(
+            &conn,
+            projection_type,
+            None,
+            u64::MAX,
+        )?))
     }
 
     /// The checkpoint that this member has staged, which it reports in the handshake.
@@ -396,6 +433,22 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> Helpe
     Ok(result)
 }
 
+/// Replaces this member's projection tables with a checkpoint's: drops every table that the local
+/// registry lists, the registry's own included, then creates each of `projection_types` and fills
+/// it with its staged rows.
+fn replace_projections(
+    conn: &Conn,
+    projection_types: &[ProjectionType],
+) -> Result<(), turso_core::LimboError> {
+    for local in registry::projection_types(conn)? {
+        projection::drop_table(conn, &local)?;
+    }
+    for projection_type in projection_types {
+        projection::install_from_staging(conn, projection_type)?;
+    }
+    Ok(())
+}
+
 pub(super) fn read_staged(conn: &Conn) -> HelperResult<Option<Staged>> {
     read_sm_meta(conn, META_STAGED_CHECKPOINT)
 }
@@ -487,7 +540,8 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         )))
     }
 
-    /// Swaps the staged events in, with the purges, config and meta, in one transaction.
+    /// Swaps the staged events and projection rows in, with the purges, config and meta, in one
+    /// transaction.
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<NodeId, Node>,
@@ -506,6 +560,8 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 received.id
             ))));
         }
+        // Before the events: replacing them empties both staging tables.
+        replace_projections(&tx, &received.projection_types).map_err(to_io)?;
         event_store::replace_all_from_staging(&tx).map_err(to_io)?;
         clear_staged(&tx).map_err(unbox)?;
         event_store::replace_purges(&tx, &received.purges).map_err(to_io)?;
@@ -768,7 +824,8 @@ pub(crate) mod tests {
         assert!(bytes.ends_with(
             format!(
                 "Content-Length: 0\r\nes-meta-checkpoint-id: {id}\r\n\
-                 es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-events: 3\r\n\r\n"
+                 es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-events: 3\r\n\
+                 es-meta-checkpoint-projection-rows: 0\r\n\r\n"
             )
             .as_bytes()
         ));
@@ -1352,9 +1409,47 @@ pub(crate) mod tests {
 
         assert_eq!(
             target.read_config().await.expect("read config"),
-            BTreeMap::from([("name".to_string(), "orders".to_string())])
+            BTreeMap::from([
+                (
+                    crate::group_config::BOOTSTRAPPED_KEY.to_string(),
+                    "1".to_string()
+                ),
+                ("name".to_string(), "orders".to_string()),
+            ])
         );
         assert_eq!(target.read_events().await.expect("read events"), vec![]);
+    }
+
+    /// The bootstrap fact travels in the checkpoint, so a member that installs one after the
+    /// group's first entry refuses a later declaration of the registry, as the source does.
+    #[tokio::test]
+    async fn the_bootstrap_fact_survives_a_checkpoint_install() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, leader_stamped(vec![event(1, "first")]))])
+            .await
+            .expect("apply");
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+        assert_eq!(
+            target
+                .read_config()
+                .await
+                .expect("read config")
+                .get(crate::group_config::BOOTSTRAPPED_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let late = declaring(&[]);
+        for store in [&mut source, &mut target] {
+            let responses = store.apply([entry(2, late.clone())]).await.expect("apply");
+            assert_eq!(
+                responses[0].parts[1].outcome,
+                Outcome::Rejected(crate::topic::registry_after_first_entry()),
+                "{responses:?}"
+            );
+        }
     }
 
     /// Reopening an existing store finds its schema, its rows and the last applied log id.
@@ -1413,5 +1508,247 @@ pub(crate) mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].body, b"source");
         assert_eq!(edges(&reopened).await, vec![]);
+    }
+
+    // --- projection tables in checkpoints ---
+
+    /// A part on the group-topic of [`open`]'s group, the nil group.
+    fn control(id: uuid::Uuid, kind: &'static str, body: serde_json::Value) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id.to_string());
+        headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        Part::new(headers, body.to_string().into_bytes())
+    }
+
+    /// A bootstrap bundle that declares the registry, and `projection_types` after it.
+    fn declaring(projection_types: &[&str]) -> Vec<u8> {
+        let mut parts = vec![
+            control(
+                uuid::Uuid::nil(),
+                crate::group_config::GROUP_CREATED,
+                serde_json::json!({}),
+            ),
+            control(
+                uuid::Uuid::from_bytes([100; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({ "name": crate::topic::REGISTRY_TYPE, "asProjection": true }),
+            ),
+        ];
+        for (n, name) in projection_types.iter().enumerate() {
+            parts.push(control(
+                uuid::Uuid::from_bytes([101 + n as u8; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({ "name": name, "asProjection": true, "ttlMillis": 60_000 }),
+            ));
+        }
+        leader_stamped(parts)
+    }
+
+    fn widget(n: u8, delete_after: Option<i64>) -> ProjectionRow {
+        let mut headers = Headers::new();
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        headers.push("x-widget", n.to_string());
+        ProjectionRow {
+            id: uuid::Uuid::from_bytes([n; 16]).to_string(),
+            source_index: u64::from(n) * 10,
+            headers: serde_json::to_vec(&headers).expect("headers"),
+            body: format!("{{\"widget\":{n}}}").into_bytes(),
+            delete_after,
+        }
+    }
+
+    /// Writes rows straight into a projection table, as a projection write would.
+    async fn put_rows(store: &StateMachineStore, projection_type: &ProjectionType, count: u8) {
+        let tx = store.db.begin().await.expect("begin");
+        for n in 1..=count {
+            let delete_after = (n % 2 == 0).then_some(2_000_000 + i64::from(n));
+            projection::put_row(&tx, projection_type, widget(n, delete_after)).expect("put");
+        }
+        tx.commit().expect("commit");
+    }
+
+    async fn rows_of(store: &StateMachineStore, name: &str) -> Option<Vec<ProjectionRow>> {
+        store
+            .read_projection_rows(&ProjectionType::new_or_registry(name).expect("name"))
+            .await
+            .expect("read rows")
+    }
+
+    /// A checkpoint carries every table that the registry lists, the registry's own included,
+    /// with each row's headers, body, source index and `delete_after`. Installing it drops the
+    /// projection tables that the target's registry listed and the checkpoint does not.
+    #[tokio::test]
+    async fn projection_tables_round_trip_through_a_checkpoint() {
+        let mut source = open(&scratch_storage());
+        let responses = source
+            .apply([
+                entry(1, declaring(&["widgets", "empty"])),
+                entry(2, leader_stamped(vec![event(7, "auto-creates a row")])),
+            ])
+            .await
+            .expect("apply");
+        assert!(
+            responses
+                .iter()
+                .flat_map(|r| &r.parts)
+                .all(|p| p.outcome == Outcome::Applied),
+            "{responses:?}"
+        );
+        let widgets = ProjectionType::new("widgets").expect("name");
+        put_rows(&source, &widgets, 5).await;
+        assert_eq!(
+            source.projection_types().await.expect("types"),
+            vec![
+                ProjectionType::new("empty").expect("name"),
+                ProjectionType::registry(),
+                widgets.clone(),
+            ]
+        );
+
+        let mut target = open(&scratch_storage());
+        target
+            .apply([entry(1, declaring(&["stale"]))])
+            .await
+            .expect("apply target");
+        assert!(rows_of(&target, "stale").await.is_some());
+
+        send(&mut source, &mut target).await;
+
+        for name in [crate::topic::REGISTRY_TYPE, "widgets", "empty"] {
+            assert_eq!(
+                rows_of(&target, name).await,
+                rows_of(&source, name).await,
+                "{name}"
+            );
+        }
+        assert_eq!(rows_of(&target, "widgets").await.map(|r| r.len()), Some(5));
+        assert_eq!(rows_of(&target, "empty").await, Some(vec![]));
+        assert_eq!(rows_of(&target, "stale").await, None);
+        assert_eq!(
+            target.lookup_topic("snapshot-test").await.expect("lookup"),
+            source.lookup_topic("snapshot-test").await.expect("lookup"),
+        );
+        assert_eq!(
+            target
+                .lookup_topic("widgets")
+                .await
+                .expect("lookup")
+                .and_then(|entry| entry.ttl_millis),
+            Some(60_000)
+        );
+        assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
+    }
+
+    /// The receiver refuses projection rows that do not match the header and end documents: a row
+    /// of an unlisted type, a wrong end count, a missing row document, and a header or end
+    /// document that lacks `projection_types` or a row count.
+    #[tokio::test]
+    async fn malformed_projection_rows_are_refused() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, declaring(&["widgets"]))])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        put_rows(&source, &widgets, 3).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = String::from_utf8(stream_bytes(&view, None).await).expect("text rows");
+
+        let row = "es-meta-projection-type: widgets";
+        let unlisted = whole.replacen(row, "es-meta-projection-type: gadgets", 1);
+
+        let count = "es-meta-checkpoint-projection-rows: ";
+        let at = whole.rfind(count).expect("an end document") + count.len();
+        let digits = whole[at..]
+            .find(|c: char| !c.is_ascii_digit())
+            .expect("a line end");
+        let rows: u64 = whole[at..at + digits].parse().expect("a count");
+        let miscounted = format!("{}{}{}", &whole[..at], rows + 1, &whole[at + digits..]);
+
+        let framing = "Content-Length: ";
+        let row_at = whole.find(row).expect("a row document");
+        let start = whole[..row_at].rfind(framing).expect("its framing");
+        let end = row_at + whole[row_at..].find(framing).expect("a later document");
+        let dropped = format!("{}{}", &whole[..start], &whole[end..]);
+
+        // Each edit keeps its document's length, so the framing still parses.
+        let no_types = whole.replacen("\"projection_types\"", "\"projection_typez\"", 1);
+        let renamed = "es-meta-checkpoint-projection-xxxx";
+        let no_header_count = whole.replacen(count.trim_end_matches(": "), renamed, 1);
+        let end_at = whole.rfind(count).expect("an end document");
+        let no_end_count = format!(
+            "{}{}{}",
+            &whole[..end_at],
+            renamed,
+            &whole[end_at + renamed.len()..]
+        );
+
+        for (case, tampered) in [
+            ("a row of an unlisted type", unlisted),
+            ("an end document with another row count", miscounted),
+            ("a missing row document", dropped),
+            ("a header document without projection_types", no_types),
+            ("a header document without a row count", no_header_count),
+            ("an end document without a row count", no_end_count),
+        ] {
+            // A fresh target per case: a failed receive leaves rows staged, and a later stream of
+            // the same checkpoint would resume from them.
+            let target = open(&scratch_storage());
+            let err = target
+                .receive_checkpoint(arriving(tampered.as_bytes(), false))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case} was accepted"));
+            assert!(matches!(err, ReceiveError::Malformed(_)), "{case}: {err}");
+        }
+    }
+
+    /// A stream cut off among the projection rows resumes after the staged events and sends every
+    /// row again; the rows that were already staged are replaced, not counted twice.
+    #[tokio::test]
+    async fn a_resumed_stream_sends_the_projection_rows_again() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([
+                entry(1, declaring(&["widgets"])),
+                entry(2, leader_stamped(vec![event(7, "an event")])),
+            ])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        put_rows(&source, &widgets, 80).await;
+        let (meta, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+
+        let marker = b"es-meta-projection-type: widgets";
+        let rows_at: Vec<usize> = whole
+            .windows(marker.len())
+            .enumerate()
+            .filter(|(_, w)| *w == marker)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(rows_at.len(), 80);
+        let cut = rows_at[40];
+
+        let mut target = open(&scratch_storage());
+        let err = target
+            .receive_checkpoint(arriving(&whole[..cut], true))
+            .await
+            .err()
+            .expect("a dropped connection");
+        assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
+
+        let through = resume_point(&target, &view).await;
+        assert!(through.is_some(), "the events were staged");
+        install(&mut target, &meta, &stream_bytes(&view, through).await).await;
+        assert_eq!(
+            rows_of(&target, "widgets").await,
+            rows_of(&source, "widgets").await
+        );
+        assert_eq!(
+            target.read_events().await.expect("read target"),
+            source.read_events().await.expect("read source")
+        );
     }
 }

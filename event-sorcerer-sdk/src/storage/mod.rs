@@ -2,6 +2,8 @@ pub mod checkpoint;
 mod demux;
 pub mod event_store;
 mod log;
+pub mod projection;
+pub mod registry;
 mod state_machine;
 mod turso_db;
 

@@ -1,6 +1,6 @@
 //! The plain-HTTP topic reads, `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` with its
 //! `/links` routes, and `GET`/`HEAD /topics/v1/{group}/{topic}`, driven over real HTTP against a
-//! single-member group whose events were published through `/client/{group}/write`.
+//! single-member group whose events were published through `/ws/v1`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,6 +15,8 @@ use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
 use uuid::Uuid;
+
+mod common;
 
 const GROUP: &str = "019f6760-0000-7000-8000-0000000000e1";
 
@@ -90,25 +92,17 @@ impl Server {
 
     /// Publishes one event and returns its log index.
     async fn publish(&self, topic: &str, id: &str, body: &str, extra: &[(&str, &str)]) -> u64 {
-        let mut request = self
-            .http
-            .post(self.url(&format!("/client/{GROUP}/write")))
-            .header(bundle::ES_EVENT_KIND, "test.happened")
-            .header(bundle::ES_ID, id)
-            .header(bundle::ES_TOPIC, topic)
-            .body(body.to_string());
-        for (name, value) in extra {
-            request = request.header(*name, *value);
-        }
-        let response: serde_json::Value = request
-            .send()
+        let mut headers = vec![
+            (bundle::ES_EVENT_KIND, "test.happened"),
+            (bundle::ES_ID, id),
+            (bundle::ES_TOPIC, topic),
+        ];
+        headers.extend_from_slice(extra);
+        let published = common::publish(&self.addr, GROUP, &headers, body)
             .await
-            .expect("write")
-            .json()
-            .await
-            .expect("write response");
-        assert_eq!(response["parts"][0]["outcome"], "applied", "{response}");
-        response["index"].as_u64().expect("index")
+            .expect("publish");
+        assert_eq!(published.outcome(0), "applied", "{published:?}");
+        published.index()
     }
 
     async fn get(&self, path: &str) -> reqwest::Response {
@@ -250,21 +244,16 @@ async fn only_envelope_headers_are_returned() {
     let boundary = bundle_type
         .strip_prefix(bundle::MIXED_MEDIA_TYPE)
         .expect("multipart/mixed");
-    let response: serde_json::Value = server
-        .http
-        .post(server.url(&format!("/client/{GROUP}/write")))
-        .header(
-            "content-type",
-            format!("{}{boundary}", bundle::ENVELOPE_MEDIA_TYPE),
-        )
-        .body(message)
-        .send()
-        .await
-        .expect("write")
-        .json()
-        .await
-        .expect("write response");
-    assert_eq!(response["parts"][0]["outcome"], "applied", "{response}");
+    let content_type = format!("{}{boundary}", bundle::ENVELOPE_MEDIA_TYPE);
+    let published = common::publish(
+        &server.addr,
+        GROUP,
+        &[("content-type", &content_type)],
+        message,
+    )
+    .await
+    .expect("publish");
+    assert_eq!(published.outcome(0), "applied", "{published:?}");
 
     let lookup = server
         .get(&format!("/topics/v1/{GROUP}/orders/entry/{id}"))

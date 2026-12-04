@@ -1,0 +1,20 @@
+Content-Type: multipart/x-es-bundle; boundary=es-dev-bootstrap
+
+The dev bootstrap bundle for group 9fc85f07-da03-4cc5-bbf3-e045043a1d0c. It creates the group and declares
+the topic registry (docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md).
+The es-id of group.created must be the group id. MIME discards this preamble.
+--es-dev-bootstrap
+es-event-kind: group.created
+es-id: 9fc85f07-da03-4cc5-bbf3-e045043a1d0c
+es-topic: 9fc85f07-da03-4cc5-bbf3-e045043a1d0c
+content-type: application/json
+
+{}
+--es-dev-bootstrap
+es-event-kind: topic.created
+es-id: 01a2f1c0-0000-7000-8000-000000000001
+es-topic: 9fc85f07-da03-4cc5-bbf3-e045043a1d0c
+content-type: application/json
+
+{"name":"es_topics","asProjection":true}
+--es-dev-bootstrap--

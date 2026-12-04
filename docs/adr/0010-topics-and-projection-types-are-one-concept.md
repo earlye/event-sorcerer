@@ -82,7 +82,8 @@ This ADR records how they were settled (grill of 2026-11-29).
    - Writes stay `POST /events/v1/{group}`, because a write is scoped
      to the group: one bundle can span topics.
    - `/projections/v1` is dropped. Topic metadata needs no route of its
-     own, because the `topics` registry is itself a projection type.
+     own, because the `es_topics` registry is itself a projection type
+     (ADR 0013).
 5. **The two TTLs stay independent.** Event-window TTL and projection
    TTL govern different tables (`vision.md#two-ttls`,
    `docs/adr/0005-log-driven-ttl-eviction.md`); unifying the concept
