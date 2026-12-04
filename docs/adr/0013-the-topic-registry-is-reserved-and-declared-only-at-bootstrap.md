@@ -10,7 +10,8 @@ the only projection type under that prefix. A
 only when an earlier part of the same bundle is an Applied
 `group.created`. Everywhere else it is Rejected. In practice, for a
 group whose bootstrap bundle carries `group.created`, only that bundle
-can declare the registry (see the last Consequence for other groups).
+can declare the registry (see the last two Consequences for the
+exceptions).
 
 We chose this over the earlier design, where the registry was an
 ordinary topic named `topics`. Under that design, any user could take
@@ -20,8 +21,9 @@ rows for every topic created before it, unless a backfill rebuilt
 them, and a backfill would be another long chunked job like TTL
 recalculation. Reserving the name stops users from squatting on it.
 Restricting the declaration to bootstrap means that, when the bootstrap
-bundle carries `group.created`, a group's registry either is declared
-in its first entry or is absent for the group's whole life. Parts of
+bundle carries `group.created` and it stays stored, a group's registry
+either is declared in its first entry or is absent for the group's
+whole life. Parts of
 the bootstrap bundle placed before the `es_topics` part are applied
 while no registry is loaded, so they get no row; the dev bootstrap
 bundles therefore declare the registry directly after `group.created`.
@@ -37,8 +39,9 @@ checkpointed.
 ## Consequences
 
 - The registry stays optional per group, but the choice is made at
-  bootstrap and is final. A group that bootstraps with `group.created`
-  but without the registry can never have projection types, because
+  bootstrap and is final while the bootstrap `group.created` stays
+  stored. A group that bootstraps with `group.created` but without the
+  registry can then never have projection types, because
   `asProjection: true` is Rejected when no registry is loaded.
 - This narrows ADR 0006 ("the bootstrap bundle is operator policy")
   for one event. The operator still decides whether the registry

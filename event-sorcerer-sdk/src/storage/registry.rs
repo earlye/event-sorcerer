@@ -9,7 +9,7 @@
 //! `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
 //!
 //! A row's id is the topic's name, and its body is the JSON document
-//! `{ "name", "asProjection", "ttlMillis" }` ([`RegistryRow`]).
+//! `{ "name", "asProjection", "ttlMillis" }` (`RegistryRow`).
 
 use serde::{Deserialize, Serialize};
 use turso_core::LimboError;

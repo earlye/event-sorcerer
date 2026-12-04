@@ -9,8 +9,8 @@
 //! A table meets the column contract of `event_store::chunk`: an `id` primary key and a nullable
 //! `delete_after`, indexed with `id` for the eviction chunk's order.
 //!
-//! Every function here takes a [`ProjectionType`], whose name has been checked, so the table
-//! name it interpolates is always a plain identifier.
+//! Every function that names a projection table takes a [`ProjectionType`], whose name has been
+//! checked, so the table name it interpolates is always a plain identifier.
 
 use turso_core::{LimboError, Value};
 

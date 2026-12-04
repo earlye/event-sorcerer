@@ -169,10 +169,10 @@ struct Entry {
 /// Is `part` a `group.created` of `group`: on the group-topic, with the group's id as its
 /// `es-id`? `api` refuses a bootstrap bundle whose `group.created` names another group.
 /// Requiring the id here too means that only the group's first `group.created` can allow the
-/// registry: a second one with the same id is a Duplicate, and one with another id is Applied
-/// but does not count. That first one is in the bootstrap bundle only when the operator put it
-/// there: a group bootstrapped without one accepts it later, on the ordinary write path (ADR
-/// 0013, Consequences).
+/// registry while it is stored: a second one with the same id is a Duplicate until a TTL evicts
+/// the first, and one with another id is Applied but does not count. That first one is in the
+/// bootstrap bundle only when the operator put it there: a group bootstrapped without one accepts
+/// it later, on the ordinary write path (ADR 0013, Consequences).
 fn is_group_created(group: GroupId, part: &Part) -> bool {
     let group = group.to_string();
     part.headers.get(bundle::ES_EVENT_KIND) == Some(group_config::GROUP_CREATED)
@@ -3017,6 +3017,25 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(left, vec!["2".to_string()]);
+    }
+
+    /// Registry rows never expire, and only `apply()`'s topic events change the registry, so a
+    /// projection TTL chunk may not name it.
+    #[test]
+    fn a_projection_chunk_for_the_registry_is_rejected() {
+        let db = store_with_registry();
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection(topic::REGISTRY_TYPE, 10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "500");
+        let result = apply(&db, 2, &bundle::encode(&chunk));
+        let Outcome::Rejected(reason) = &result[0].outcome else {
+            panic!("expected a rejection, got {:?}", result[0]);
+        };
+        assert!(reason.contains(topic::REGISTRY_TYPE), "{reason}");
+        assert!(registry_row(&db, topic::REGISTRY_TYPE).is_some());
     }
 
     /// `apply()` checks names itself, for an entry that never passed Gate 1.
