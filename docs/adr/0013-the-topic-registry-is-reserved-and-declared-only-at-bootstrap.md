@@ -4,7 +4,8 @@ The topic registry is the projection type that `topic.created` and
 `topic.changed` maintain. Its name is `es_topics`, and its table is
 `es_topics_projections`, which follows the same `{type}_projections`
 mapping as every other projection type. The `es_` prefix is reserved
-for core names, and `es_topics` is the one exception. A
+for core names, so no user projection type may use it; `es_topics` is
+the only projection type under that prefix. A
 `topic.created { name: "es_topics", asProjection: true }` is Applied
 only when an earlier part of the same bundle is an Applied
 `group.created`. Everywhere else it is Rejected. In practice, for a
@@ -50,3 +51,7 @@ checkpointed.
   declaration in one bundle declares the registry, and topics created
   before that get no row. Closing this gap needs a persistent fact that
   `apply()` can read; this ADR does not add one.
+- The rule also holds only while the bootstrap `group.created` stays
+  in the event store. Once a TTL evicts it, whether its own `es-ttl`
+  or the governing TTL, a resubmitted `group.created` is no longer a
+  Duplicate, and the same gap opens.

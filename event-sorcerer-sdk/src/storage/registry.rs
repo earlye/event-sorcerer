@@ -23,7 +23,7 @@ use crate::topic::{ProjectionType, REGISTRY_TABLE};
 /// A registry row's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RegistryRow {
+pub(crate) struct RegistryRow {
     pub name: String,
     pub as_projection: bool,
     /// `None` means the topic has no TTL of its own.
@@ -58,7 +58,7 @@ fn corrupt(name: &str, why: impl std::fmt::Display) -> LimboError {
 }
 
 /// The registry row for `name`, or `None` when the registry is not loaded or has no row for it.
-pub fn read(conn: &Conn, name: &str) -> Result<Option<RegistryRow>, LimboError> {
+pub(crate) fn read(conn: &Conn, name: &str) -> Result<Option<RegistryRow>, LimboError> {
     if !is_loaded(conn)? {
         return Ok(None);
     }

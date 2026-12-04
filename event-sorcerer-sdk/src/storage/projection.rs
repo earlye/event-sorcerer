@@ -14,6 +14,7 @@
 
 use turso_core::{LimboError, Value};
 
+use crate::bundle::{self, Headers};
 use crate::storage::event_store::{self, table_exists};
 use crate::storage::turso_db::{Conn, Sql};
 use crate::topic::ProjectionType;
@@ -56,12 +57,30 @@ fn delete_after_value(delete_after: Option<i64>) -> Value {
     delete_after.map_or(Value::Null, Value::from_i64)
 }
 
-/// Refuses a guarded write to the registry's table: only `apply()`'s `topic.created` and
-/// `topic.changed` may change the registry.
+/// Refuses a guarded write to the registry's table. Only `apply()` writes the registry, through
+/// `registry::write`.
 fn refuse_registry(projection_type: &ProjectionType) -> Result<(), LimboError> {
     if projection_type.is_registry() {
         return Err(LimboError::ConversionError(format!(
-            "{projection_type} is written only by topic.created and topic.changed"
+            "{projection_type} is written only by apply(), through the registry"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses headers that a checkpoint could not carry: bytes that are not JSON-encoded headers,
+/// or a header under the reserved `es-meta-` prefix, which the checkpoint stream refuses. Such a
+/// row would stop every later checkpoint, so it is refused when it is written.
+fn check_headers(headers: &[u8]) -> Result<(), LimboError> {
+    let decoded: Headers = serde_json::from_slice(headers)
+        .map_err(|e| LimboError::ConversionError(format!("row headers do not decode: {e}")))?;
+    if let Some((name, _)) = decoded.iter().find(|(name, _)| {
+        name.to_ascii_lowercase()
+            .starts_with(bundle::ES_META_PREFIX)
+    }) {
+        return Err(LimboError::ConversionError(format!(
+            "row header {name:?} is under the reserved {} prefix",
+            bundle::ES_META_PREFIX
         )));
     }
     Ok(())
@@ -145,13 +164,15 @@ pub(crate) fn put_row(
 ///
 /// The decision reads the stored row first rather than relying on a rows-changed count, so it
 /// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
-/// guard as Applied. The registry's own type is refused.
+/// guard as Applied. The registry's own type is refused, and so are headers that are not
+/// JSON-encoded headers or that use a reserved `es-meta-` name.
 pub fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,
 ) -> Result<bool, LimboError> {
     refuse_registry(projection_type)?;
+    check_headers(&row.headers)?;
     if stored_source_index(conn, projection_type, &row.id)?
         .is_some_and(|stored| stored >= row.source_index)
     {
@@ -433,8 +454,30 @@ mod tests {
         tx.commit().expect("commit");
     }
 
-    /// Only `topic.created` and `topic.changed` change the registry, so the guarded writers
-    /// refuse its type.
+    /// A row whose headers a checkpoint could not carry is refused when it is written.
+    #[test]
+    fn upsert_refuses_headers_a_checkpoint_cannot_carry() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        let mut reserved = Headers::new();
+        reserved.push("es-meta-log-index", "1");
+        for headers in [
+            b"not json".to_vec(),
+            serde_json::to_vec(&reserved).expect("encode"),
+        ] {
+            let bad = ProjectionRow {
+                headers,
+                ..row("a", 1, "{}")
+            };
+            assert!(upsert_row(&tx, &ty, bad).is_err());
+        }
+        assert_eq!(count_rows(&tx, &ty).expect("count"), 0);
+        tx.commit().expect("commit");
+    }
+
+    /// Only `apply()` writes the registry, so the guarded writers refuse its type.
     #[test]
     fn guarded_writes_refuse_the_registry() {
         let db = store();

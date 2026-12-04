@@ -42,7 +42,8 @@ pub fn projection_table(projection_type: &str) -> String {
 }
 
 /// Checks a projection-type name: it must match `^[a-z][a-z0-9_]{0,62}$`, and must not be `es`
-/// or start with `es_`, so that its table can never collide with a core table. [`REGISTRY_TYPE`]
+/// or start with `es_`, so that its table can never collide with a core table, and must not be
+/// `sqlite` or start with `sqlite_`, a prefix the storage engine reserves. [`REGISTRY_TYPE`]
 /// is refused here too; [`ProjectionType::registry`] is the only way to name it.
 pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
@@ -57,6 +58,13 @@ pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     if name == "es" || name.starts_with("es_") {
         return Err(format!(
             "projection type {name:?} is under the reserved es_ prefix"
+        ));
+    }
+    // The storage engine refuses to create a table under `sqlite_`, and a failure there would
+    // stop `apply()` rather than reject the part.
+    if name == "sqlite" || name.starts_with("sqlite_") {
+        return Err(format!(
+            "projection type {name:?} would name a table under SQLite's reserved sqlite_ prefix"
         ));
     }
     Ok(())
@@ -291,6 +299,8 @@ mod tests {
             "ordérs",
             &"a".repeat(64),
             "es",
+            "sqlite",
+            "sqlite_x",
             "es_",
             "es_foo",
             REGISTRY_TYPE,

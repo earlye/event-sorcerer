@@ -168,10 +168,11 @@ struct Entry {
 
 /// Is `part` a `group.created` of `group`: on the group-topic, with the group's id as its
 /// `es-id`? `api` refuses a bootstrap bundle whose `group.created` names another group.
-/// Requiring the id here too means that only the group's first `group.created` can be Applied:
-/// a second one with the same id is a duplicate. That first one is in the bootstrap bundle
-/// only when the operator put it there: a group bootstrapped without one accepts it later, on
-/// the ordinary write path (ADR 0013, Consequences).
+/// Requiring the id here too means that only the group's first `group.created` can allow the
+/// registry: a second one with the same id is a Duplicate, and one with another id is Applied
+/// but does not count. That first one is in the bootstrap bundle only when the operator put it
+/// there: a group bootstrapped without one accepts it later, on the ordinary write path (ADR
+/// 0013, Consequences).
 fn is_group_created(group: GroupId, part: &Part) -> bool {
     let group = group.to_string();
     part.headers.get(bundle::ES_EVENT_KIND) == Some(group_config::GROUP_CREATED)
@@ -243,7 +244,8 @@ fn apply_part(
                 ttl::PROJECTION_ENTRY_TTL_CHUNK
             ))));
         };
-        let projection_type = match ProjectionType::new_or_registry(projection_type) {
+        // Not the registry: its rows never expire, and only `apply()`'s topic events change it.
+        let projection_type = match ProjectionType::new(projection_type) {
             Ok(projection_type) => projection_type,
             Err(e) => return Ok(discarded(Outcome::Rejected(e))),
         };
@@ -520,8 +522,8 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
 /// Store a `topic.created` event, and declare its topic.
 ///
 /// Checks, in order: the body ([`TopicCreatedBody::decode`]); that the event is on the
-/// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried submission is a duplicate rather than a rejection; and
-/// the lifecycle rules:
+/// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried
+/// submission is a duplicate rather than a rejection; and the lifecycle rules:
 ///
 /// - [`topic::REGISTRY_TYPE`] is declared only after an Applied `group.created` earlier in the
 ///   entry, and only once;
@@ -2931,8 +2933,12 @@ mod tests {
                 None,
             ),
         );
-        let verdicts = verdicts(&outcomes);
-        assert!(verdicts.iter().all(rejected), "{verdicts:?}");
+        for outcome in verdicts(&outcomes) {
+            let Outcome::Rejected(reason) = &outcome else {
+                panic!("expected a rejection, got {outcome:?}");
+            };
+            assert!(reason.contains("exists without being declared"), "{reason}");
+        }
         assert!(registry_row(&db, &group_topic()).is_none());
         assert!(registry_row(&db, evict::EVICT_TOPIC).is_none());
     }
@@ -3027,6 +3033,8 @@ mod tests {
                     created(3, "es", true, None),
                     created(4, topic::REGISTRY_TYPE, false, None),
                     created(5, "Any Plain Name", false, None),
+                    created(6, "sqlite", true, None),
+                    created(7, "sqlite_stat", true, None),
                 ]),
                 None,
             ),
@@ -3034,6 +3042,7 @@ mod tests {
         let verdicts = verdicts(&outcomes);
         assert!(verdicts[..4].iter().all(rejected), "{verdicts:?}");
         assert_eq!(verdicts[4], Outcome::Applied);
+        assert!(verdicts[5..].iter().all(rejected), "{verdicts:?}");
         assert!(!has_table(&db, "es_widgets_projections"));
         assert!(registry_row(&db, "Any Plain Name").is_some());
     }

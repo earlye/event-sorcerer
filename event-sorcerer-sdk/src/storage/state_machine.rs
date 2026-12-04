@@ -1603,8 +1603,8 @@ pub(crate) mod tests {
     }
 
     /// The receiver refuses projection rows that do not match the header and end documents: a row
-    /// of a type the header document does not list, an end document whose row count differs, and
-    /// a stream with a row document missing.
+    /// of an unlisted type, a wrong end count, a missing row document, and a header or end
+    /// document that lacks `projection_types` or a row count.
     #[tokio::test]
     async fn malformed_projection_rows_are_refused() {
         let mut source = open(&scratch_storage());

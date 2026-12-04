@@ -116,7 +116,9 @@ has the reasons.
   - Rename and delete are out of scope.
 - **Names.** A projection type's name must match `^[a-z][a-z0-9_]{0,62}$`
   and must not be `es` or start with `es_`; `es_topics` is the only
-  exception. Plain topics accept any string. Gate 1 checks this, and
+  exception. It must not be `sqlite` or start with `sqlite_` either,
+  because the storage engine refuses tables under that prefix.
+  Plain topics accept any string. Gate 1 checks this, and
   `apply()` repeats the check. The topic-to-table mapping
   (`{name}_projections`) lives with the registry, and projections-api
   calls it.
