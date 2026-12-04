@@ -197,3 +197,18 @@ projection feature is built beyond TTL eviction from
   lose data, which is why partial writes stay out. `es-source-index`
   is required on every `projection-entry.*` write, and Gate 1 checks
   that it is a non-negative integer.
+- Q: What do projection reads return? — A: Routes stay as ADR 0010
+  decision 4 has them (`/projections/{type}/entries/{id}` was raised
+  and dropped in favour of the ADR). `GET /topics/v1/{group}/{topic}`
+  on a projection type lists rows in `es-id` order, paged with
+  `after={id}` and `length`; `since`/`until` and `?query=` are a 400.
+  This ordering is only the default: the grammar issue is expected to
+  add an SQL-style `order by`. `GET
+  /topics/v1/{group}/{topic}/entry/{id}` returns one row, or 404 if
+  absent or deleted. The full path matters: the same entity id can
+  have rows in several projection types. Each row is a
+  `multipart/mixed` part shaped like the `projection-entry.upserted`
+  that produced it (`es-id`, `es-topic`, `es-event-kind`,
+  `es-source-index`, stored body), so reads and live subscription
+  messages look alike. That format is the default; `Accept:` may
+  select others later.
