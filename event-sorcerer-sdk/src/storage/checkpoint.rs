@@ -137,8 +137,9 @@ pub const SOURCE_INDEX: &str = "es-meta-source-index";
 /// Events per item of the leader's stream, and per read of its view.
 const SEND_PAGE: u64 = 32;
 
-/// The follower commits its staging once it holds this many events, or this many body bytes.
-const STAGE_BATCH_EVENTS: usize = 256;
+/// The follower commits its staging once it holds this many events and projection rows together,
+/// or this many body bytes.
+const STAGE_BATCH_DOCUMENTS: usize = 256;
 const STAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// How long either side of a transfer waits for the stream to move before it treats the
@@ -360,13 +361,13 @@ fn stored_headers(json: &[u8], what: &str) -> Result<Headers<'static>, LimboErro
 /// taken mid-purge and lost the row would hold a different `es_evict_purges` from the others,
 /// and would never finish that purge as leader. The group configuration is carried for the same
 /// reason: it is projected from `group.configured` events, which may since have been evicted.
-/// `projection_types` names the tables that the install recreates; absent, from an older leader,
-/// it is empty.
+/// `projection_types` names the tables that the install recreates. It is required: a header
+/// document without it is malformed, rather than read as a group with no projection types,
+/// which would drop the follower's registry.
 #[derive(Serialize, Deserialize)]
 struct Contents {
     purges: Vec<OngoingPurge>,
     config: BTreeMap<String, String>,
-    #[serde(default)]
     projection_types: Vec<String>,
 }
 
@@ -390,6 +391,18 @@ pub fn documents(
         Projections(usize, Option<String>),
         Done,
     }
+    /// The next page of projection rows from `index` past `after`, or the end document when no
+    /// rows are left.
+    fn projections_or_end(
+        source: &mut Source,
+        index: usize,
+        after: Option<String>,
+    ) -> Result<(Vec<u8>, Next), LimboError> {
+        match source.projection_documents(index, after)? {
+            Some((docs, (index, last))) => Ok((docs, Next::Projections(index, last))),
+            None => source.end_document().map(|doc| (doc, Next::Done)),
+        }
+    }
     futures::stream::unfold(Next::Header, move |next| {
         let source = source.clone();
         async move {
@@ -400,24 +413,10 @@ pub fn documents(
                     .map(|doc| (doc, Next::Events(after))),
                 Next::Events(after) => match source.event_documents(after) {
                     Ok(Some((docs, last))) => Ok((docs, Next::Events(Some(last)))),
-                    Ok(None) => match source.projection_documents(0, None) {
-                        Ok(Some((docs, (index, last)))) => {
-                            Ok((docs, Next::Projections(index, last)))
-                        }
-                        Ok(None) => source.end_document().map(|doc| (doc, Next::Done)),
-                        Err(e) => Err(e),
-                    },
+                    Ok(None) => projections_or_end(&mut source, 0, None),
                     Err(e) => Err(e),
                 },
-                Next::Projections(index, after) => {
-                    match source.projection_documents(index, after) {
-                        Ok(Some((docs, (index, last)))) => {
-                            Ok((docs, Next::Projections(index, last)))
-                        }
-                        Ok(None) => source.end_document().map(|doc| (doc, Next::Done)),
-                        Err(e) => Err(e),
-                    }
-                }
+                Next::Projections(index, after) => projections_or_end(&mut source, index, after),
                 Next::Done => return None,
             };
             Some(match produced {
@@ -522,14 +521,6 @@ impl Document {
             .map_err(|e| malformed(format!("{name} does not parse: {e}")))
     }
 
-    /// The projection-row count, 0 when absent, as it is from a leader that sends no rows.
-    fn projection_rows(&self) -> Result<u64, ReceiveError> {
-        match self.headers.get(PROJECTION_ROWS) {
-            None => Ok(0),
-            Some(_) => self.parsed(PROJECTION_ROWS),
-        }
-    }
-
     /// The projection row this document carries, and its type, which must be one of `types`.
     /// Its stored headers are found as [`Self::event`] finds an event's.
     fn projection_row(
@@ -630,7 +621,8 @@ struct Batch {
 
 impl Batch {
     fn is_full(&self) -> bool {
-        self.events.len() + self.rows.len() >= STAGE_BATCH_EVENTS || self.bytes >= STAGE_BATCH_BYTES
+        self.events.len() + self.rows.len() >= STAGE_BATCH_DOCUMENTS
+            || self.bytes >= STAGE_BATCH_BYTES
     }
 
     async fn commit(&mut self, db: &Handle) -> Result<(), ReceiveError> {
@@ -695,7 +687,7 @@ where
         last_membership: header.json(MEMBERSHIP)?,
         snapshot_id: id.to_string(),
     };
-    let rows: u64 = header.projection_rows()?;
+    let rows: u64 = header.parsed(PROJECTION_ROWS)?;
     let contents: Contents = serde_json::from_slice(&header.body)
         .map_err(|e| malformed(format!("the header document's body does not parse: {e}")))?;
     let projection_types = contents
@@ -767,7 +759,7 @@ where
         if doc.headers.contains(END_ID) {
             let end_id: Uuid = doc.parsed(END_ID)?;
             let end_events: u64 = doc.parsed(EVENTS)?;
-            let end_rows = doc.projection_rows()?;
+            let end_rows: u64 = doc.parsed(PROJECTION_ROWS)?;
             batch.commit(db).await?;
             let (staged, staged_rows) = {
                 let conn = db.read().await.map_err(storage)?;

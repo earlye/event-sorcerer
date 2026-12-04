@@ -401,7 +401,7 @@ fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboErr
     })
 }
 
-/// How many rows `table` holds: [`EVENTS_TABLE`] or [`STAGING_TABLE`].
+/// How many rows `table` holds.
 pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM {table}"))?)?;
     let mut count = 0;

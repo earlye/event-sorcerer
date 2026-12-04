@@ -237,14 +237,17 @@ fn apply_part(
             Ok(body) => body,
             Err(e) => return Ok(discarded(Outcome::Rejected(e))),
         };
-        let Some(projection_type) = body.projection_type.as_deref() else {
+        let Some(projection_type) = body.projection_type else {
             return Ok(discarded(Outcome::Rejected(format!(
                 "{} needs a projection_type",
                 ttl::PROJECTION_ENTRY_TTL_CHUNK
             ))));
         };
-        let table = topic::projection_table(projection_type);
-        return run_chunk(conn, &part, table, entry.ingested_at).map(discarded);
+        let projection_type = match ProjectionType::new_or_registry(projection_type) {
+            Ok(projection_type) => projection_type,
+            Err(e) => return Ok(discarded(Outcome::Rejected(e))),
+        };
+        return run_chunk(conn, &part, projection_type.table(), entry.ingested_at).map(discarded);
     }
 
     store_event(conn, entry, index, part).map(kept)
@@ -532,15 +535,7 @@ fn apply_topic_created(
     if event_store::contains(conn, part.headers.get(bundle::ES_ID).unwrap_or_default())? {
         return Ok(Outcome::Duplicate);
     }
-    // `decode` has checked the name of every projection type, so this cannot fail.
-    let projection_type = match body
-        .as_projection
-        .then(|| ProjectionType::new_or_registry(body.name.as_str()))
-        .transpose()
-    {
-        Ok(projection_type) => projection_type,
-        Err(e) => return Ok(Outcome::Rejected(e)),
-    };
+    let projection_type = body.projection_type;
 
     let loaded = registry::is_loaded(conn)?;
     if projection_type
@@ -556,7 +551,7 @@ fn apply_topic_created(
                 topic::REGISTRY_TYPE
             )));
         }
-    } else if body.as_projection && !loaded {
+    } else if projection_type.is_some() && !loaded {
         return Ok(Outcome::Rejected(format!(
             "{:?} cannot be a projection type: this group has no topic registry, which only its \
              bootstrap bundle can declare",
@@ -581,7 +576,7 @@ fn apply_topic_created(
             conn,
             &RegistryRow {
                 name: body.name,
-                as_projection: body.as_projection,
+                as_projection: projection_type.is_some(),
                 ttl_millis: body.ttl_millis,
             },
             entry.log_index,
@@ -1524,7 +1519,7 @@ mod tests {
         let Outcome::Rejected(reason) = &result[0].outcome else {
             panic!("expected a rejection, got {:?}", result[0]);
         };
-        assert!(reason.contains("not a valid table name"), "{reason}");
+        assert!(reason.contains("must match"), "{reason}");
         assert_eq!(stored(&db).len(), 1, "the event store must be intact");
     }
 
@@ -2883,6 +2878,102 @@ mod tests {
         assert_eq!(outcomes[0].outcome, Outcome::Duplicate);
         assert!(rejected(&outcomes[1].outcome), "{outcomes:?}");
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
+    }
+
+    /// Gate 1 does not check the topic of a topic control event, so `apply()` is the only guard
+    /// against one published on an ordinary topic.
+    #[test]
+    fn topic_control_events_off_the_group_topic_are_rejected() {
+        let db = store_with_registry();
+        let mut create = created(1, "x", true, None);
+        create.headers.set(bundle::ES_TOPIC, "orders");
+        let mut change = changed(2, topic::REGISTRY_TYPE, Some(1));
+        change.headers.set(bundle::ES_TOPIC, "orders");
+        let outcomes = apply(&db, 2, &stamped(non_atomic(vec![create, change]), None));
+        let verdicts = verdicts(&outcomes);
+        assert!(verdicts.iter().all(rejected), "{verdicts:?}");
+        assert!(!has_table(&db, "x_projections"));
+        assert!(registry_row(&db, "x").is_none());
+        assert_eq!(
+            registry_row(&db, topic::REGISTRY_TYPE).map(|row| row.ttl_millis),
+            Some(None)
+        );
+    }
+
+    /// The common way a topic gets a row first: a publish auto-creates it as a plain topic, and
+    /// a later `topic.created` cannot turn it into a projection type.
+    #[test]
+    fn an_auto_created_topic_cannot_be_created_again_as_a_projection_type() {
+        let db = store_with_registry();
+        apply(
+            &db,
+            2,
+            &stamped(Bundle::single(event(&id(1), "orders", "first")), None),
+        );
+        assert_eq!(
+            registry_row(&db, "orders").map(|row| row.as_projection),
+            Some(false)
+        );
+
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(Bundle::single(created(2, "orders", true, None)), None),
+        );
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+        assert!(!has_table(&db, "orders_projections"));
+        assert_eq!(
+            registry_row(&db, "orders").map(|row| row.as_projection),
+            Some(false)
+        );
+        assert_eq!(registry_source_index(&db, "orders"), Some(2));
+    }
+
+    /// A table that `topic.created { asProjection: true }` creates meets the column contract of
+    /// the projection TTL chunk: the chunk removes its expired rows and keeps the rest.
+    #[test]
+    fn a_projection_chunk_evicts_rows_of_a_declared_projection_type() {
+        let db = store_with_registry();
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(Bundle::single(created(1, "widgets", true, None)), None),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        let widgets = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        for (n, delete_after) in [(1u64, 10), (2, 900)] {
+            projection::put_row(
+                &tx,
+                &widgets,
+                projection::ProjectionRow {
+                    id: n.to_string(),
+                    source_index: n,
+                    headers: b"[]".to_vec(),
+                    body: b"{}".to_vec(),
+                    delete_after: Some(delete_after),
+                },
+            )
+            .expect("put");
+        }
+        tx.commit().expect("commit");
+
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection("widgets", 10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "500");
+        let result = apply(&db, 3, &bundle::encode(&chunk));
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+
+        let conn = db.blocking_read().expect("read guard");
+        let left: Vec<String> = projection::read_rows(&conn, &widgets, None, 10)
+            .expect("read rows")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(left, vec!["2".to_string()]);
     }
 
     /// `apply()` checks names itself, for an entry that never passed Gate 1.

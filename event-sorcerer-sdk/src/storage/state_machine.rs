@@ -1600,6 +1600,53 @@ pub(crate) mod tests {
         assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
     }
 
+    /// The receiver refuses projection rows that do not match the header and end documents: a row
+    /// of a type the header document does not list, an end document whose row count differs, and
+    /// a stream with a row document missing.
+    #[tokio::test]
+    async fn malformed_projection_rows_are_refused() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, declaring(&["widgets"]))])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        put_rows(&source, &widgets, 3).await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = String::from_utf8(stream_bytes(&view, None).await).expect("text rows");
+
+        let row = "es-meta-projection-type: widgets";
+        let unlisted = whole.replacen(row, "es-meta-projection-type: gadgets", 1);
+
+        let count = "es-meta-checkpoint-projection-rows: ";
+        let at = whole.rfind(count).expect("an end document") + count.len();
+        let digits = whole[at..]
+            .find(|c: char| !c.is_ascii_digit())
+            .expect("a line end");
+        let rows: u64 = whole[at..at + digits].parse().expect("a count");
+        let miscounted = format!("{}{}{}", &whole[..at], rows + 1, &whole[at + digits..]);
+
+        let framing = "Content-Length: ";
+        let row_at = whole.find(row).expect("a row document");
+        let start = whole[..row_at].rfind(framing).expect("its framing");
+        let end = row_at + whole[row_at..].find(framing).expect("a later document");
+        let dropped = format!("{}{}", &whole[..start], &whole[end..]);
+
+        let target = open(&scratch_storage());
+        for (case, tampered) in [
+            ("a row of an unlisted type", unlisted),
+            ("an end document with another row count", miscounted),
+            ("a missing row document", dropped),
+        ] {
+            let err = target
+                .receive_checkpoint(arriving(tampered.as_bytes(), false))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case} was accepted"));
+            assert!(matches!(err, ReceiveError::Malformed(_)), "{case}: {err}");
+        }
+    }
+
     /// A stream cut off among the projection rows resumes after the staged events and sends every
     /// row again; the rows that were already staged are replaced, not counted twice.
     #[tokio::test]

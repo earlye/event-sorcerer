@@ -137,20 +137,35 @@ impl TopicCreatedBody {
     ///
     /// Whether [`REGISTRY_TYPE`] may be declared here depends on the rest of the bundle, so it
     /// is not checked here.
-    pub fn decode(body: &[u8]) -> Result<Self, String> {
+    pub fn decode(body: &[u8]) -> Result<TopicCreated, String> {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CREATED} body: {e}"))?;
         check_topic_name(&body.name)?;
         check_ttl_millis(body.ttl_millis)?;
-        if body.as_projection {
-            ProjectionType::new_or_registry(body.name.as_str())?;
+        let projection_type = if body.as_projection {
+            Some(ProjectionType::new_or_registry(body.name.as_str())?)
         } else if body.name == REGISTRY_TYPE {
             return Err(format!(
                 "{REGISTRY_TYPE} is reserved for the topic registry, which is a projection type"
             ));
-        }
-        Ok(body)
+        } else {
+            None
+        };
+        Ok(TopicCreated {
+            name: body.name,
+            projection_type,
+            ttl_millis: body.ttl_millis,
+        })
     }
+}
+
+/// A `topic.created` body that [`TopicCreatedBody::decode`] has checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicCreated {
+    pub name: String,
+    /// The topic's projection type, when the body has `asProjection: true`.
+    pub projection_type: Option<ProjectionType>,
+    pub ttl_millis: Option<i64>,
 }
 
 /// A `topic.changed` event's body. `ttl_millis` is required; `None` clears the TTL.
@@ -217,7 +232,13 @@ pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
         match part.headers.get(bundle::ES_EVENT_KIND) {
             Some(GROUP_CREATED) => group_created = true,
             Some(TOPIC_CREATED) => match TopicCreatedBody::decode(&part.body) {
-                Ok(body) if body.name == REGISTRY_TYPE && !group_created => {
+                Ok(body)
+                    if body
+                        .projection_type
+                        .as_ref()
+                        .is_some_and(ProjectionType::is_registry)
+                        && !group_created =>
+                {
                     out.push(Rejection::part(index, registry_needs_group_created()));
                 }
                 Ok(_) => {}
@@ -293,17 +314,17 @@ mod tests {
     fn topic_created_bodies_are_checked() {
         assert_eq!(
             TopicCreatedBody::decode(br#"{"name":"any string at all"}"#),
-            Ok(TopicCreatedBody {
+            Ok(TopicCreated {
                 name: "any string at all".to_string(),
-                as_projection: false,
+                projection_type: None,
                 ttl_millis: None,
             })
         );
         assert_eq!(
             TopicCreatedBody::decode(br#"{"name":"orders","asProjection":true,"ttlMillis":5}"#),
-            Ok(TopicCreatedBody {
+            Ok(TopicCreated {
                 name: "orders".to_string(),
-                as_projection: true,
+                projection_type: Some(ProjectionType::new("orders").expect("valid")),
                 ttl_millis: Some(5),
             })
         );

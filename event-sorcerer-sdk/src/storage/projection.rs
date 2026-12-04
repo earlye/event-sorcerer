@@ -14,7 +14,7 @@
 
 use turso_core::{LimboError, Value};
 
-use crate::storage::event_store::table_exists;
+use crate::storage::event_store::{self, table_exists};
 use crate::storage::turso_db::{Conn, Sql};
 use crate::topic::ProjectionType;
 
@@ -41,8 +41,14 @@ fn position(index: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(index).expect("bind positions are 1-based")
 }
 
-fn source_index_value(source_index: u64) -> Value {
-    Value::from_i64(i64::try_from(source_index).unwrap_or(i64::MAX))
+/// `source_index` as SQLite stores it. An index above `i64::MAX` is an error rather than a
+/// clamped value, because a clamped value would let later writes past the ordering guard.
+fn source_index_value(source_index: u64) -> Result<Value, LimboError> {
+    i64::try_from(source_index)
+        .map(Value::from_i64)
+        .map_err(|_| {
+            LimboError::ConversionError(format!("source index {source_index} exceeds i64::MAX"))
+        })
 }
 
 /// The SQL that creates `table` and its eviction index, if they do not exist.
@@ -98,8 +104,7 @@ fn stored_source_index(
 
 /// Writes `row` in place of any stored row with its id, without the ordering guard.
 ///
-/// For writes that are already in order: the registry's writes inside `apply()`, and a
-/// checkpoint install.
+/// For writes that are already in order: the registry's writes inside `apply()`.
 pub fn put_row(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -111,7 +116,7 @@ pub fn put_row(
         projection_type.table()
     ))?)?;
     stmt.bind_at(position(1), Value::build_text(row.id))?;
-    stmt.bind_at(position(2), source_index_value(row.source_index))?;
+    stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
     stmt.bind_at(position(3), Value::Blob(row.headers))?;
     stmt.bind_at(position(4), Value::Blob(row.body))?;
     stmt.bind_at(
@@ -244,16 +249,7 @@ pub fn read_rows(
 
 /// How many rows `projection_type`'s table holds.
 pub fn count_rows(conn: &Conn, projection_type: &ProjectionType) -> Result<u64, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT count(*) FROM {}",
-        projection_type.table()
-    ))?)?;
-    let mut count = 0;
-    stmt.run_with_row_callback(|row| {
-        count = row.get::<i64>(0)? as u64;
-        Ok(())
-    })?;
-    Ok(count)
+    event_store::count(conn, &projection_type.table())
 }
 
 /// Creates the staging table if it does not exist.
@@ -289,7 +285,7 @@ pub fn stage(
         Value::build_text(projection_type.name().to_string()),
     )?;
     stmt.bind_at(position(2), Value::build_text(row.id))?;
-    stmt.bind_at(position(3), source_index_value(row.source_index))?;
+    stmt.bind_at(position(3), source_index_value(row.source_index)?)?;
     stmt.bind_at(position(4), Value::Blob(row.headers))?;
     stmt.bind_at(position(5), Value::Blob(row.body))?;
     stmt.bind_at(
@@ -307,13 +303,7 @@ pub fn count_staged(conn: &Conn) -> Result<u64, LimboError> {
     if !table_exists(conn, STAGING_TABLE)? {
         return Ok(0);
     }
-    let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM {STAGING_TABLE}"))?)?;
-    let mut count = 0;
-    stmt.run_with_row_callback(|row| {
-        count = row.get::<i64>(0)? as u64;
-        Ok(())
-    })?;
-    Ok(count)
+    event_store::count(conn, STAGING_TABLE)
 }
 
 /// Discards every staged projection row.

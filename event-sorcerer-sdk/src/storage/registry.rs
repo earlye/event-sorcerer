@@ -42,10 +42,6 @@ pub struct TopicEntry {
 }
 
 impl TopicEntry {
-    pub fn is_projection_type(&self) -> bool {
-        self.projection_type.is_some()
-    }
-
     /// The table that holds the projection type's rows, when the topic is a projection type.
     pub fn table(&self) -> Option<String> {
         self.projection_type.as_ref().map(ProjectionType::table)
