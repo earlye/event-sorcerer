@@ -62,6 +62,11 @@ pub fn read(conn: &Conn, name: &str) -> Result<Option<RegistryRow>, LimboError> 
     if !is_loaded(conn)? {
         return Ok(None);
     }
+    read_loaded(conn, name)
+}
+
+/// [`read`], for a caller that has already found the registry loaded.
+pub(crate) fn read_loaded(conn: &Conn, name: &str) -> Result<Option<RegistryRow>, LimboError> {
     let Some(row) = projection::read_row(conn, &ProjectionType::registry(), name)? else {
         return Ok(None);
     };
@@ -91,8 +96,9 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
 ///
 /// Writes without the ordering guard. `apply()` makes every registry write, in log order, and a
 /// guard on the log index would turn the second of two writes in one entry, such as a
-/// `topic.created` and a `topic.changed` in one bundle, into a no-op.
-pub fn write(conn: &Conn, row: &RegistryRow, source_index: u64) -> Result<(), LimboError> {
+/// `topic.created` and a `topic.changed` in one bundle, into a no-op. Crate-private, because
+/// `apply()` is the registry's only writer.
+pub(crate) fn write(conn: &Conn, row: &RegistryRow, source_index: u64) -> Result<(), LimboError> {
     let mut headers = Headers::new();
     headers.push(bundle::CONTENT_TYPE, "application/json");
     let headers = serde_json::to_vec(&headers)

@@ -209,19 +209,21 @@ impl TtlManager {
             .await?;
         // The registry is read from this member's own store, which is advisory in the same way
         // as the probe: a type it does not list yet is swept on a later pass.
-        let mut projection_types = self.projection_types.clone();
+        // Each entry is a type's name and its table. A type named with `with_projection_type`
+        // is not checked here; `apply()` rejects a chunk whose name is not a projection type.
+        let mut tables: Vec<(String, String)> = self
+            .projection_types
+            .iter()
+            .map(|name| (name.clone(), projection_table(name)))
+            .collect();
         for listed in self.node.projection_types().await? {
-            if !projection_types.iter().any(|name| name == listed.name()) {
-                projection_types.push(listed.name().to_string());
+            if !tables.iter().any(|(name, _)| name == listed.name()) {
+                tables.push((listed.name().to_string(), listed.table()));
             }
         }
-        for projection_type in projection_types {
+        for (name, table) in tables {
             proposed += self
-                .sweep(
-                    PROJECTION_ENTRY_TTL_CHUNK,
-                    projection_table(&projection_type),
-                    Some(projection_type),
-                )
+                .sweep(PROJECTION_ENTRY_TTL_CHUNK, table, Some(name))
                 .await?;
         }
         Ok(proposed)

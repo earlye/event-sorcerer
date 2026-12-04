@@ -537,7 +537,8 @@ pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
 /// Replace the whole store with the staged checkpoint's events, and empty both staging tables.
 /// A checkpoint install copies the staged projection rows first.
 ///
-/// A checkpoint carries events only; `es_link_edges` is rebuilt from their stored `es-links`.
+/// A checkpoint carries no link edges; `es_link_edges` is rebuilt from the events' stored
+/// `es-links`.
 /// Events are restored in position order, each followed by its own edges, so the skip rule in
 /// [`insert_links`] sees what `apply()` saw: an edge whose target sits at a later position was
 /// skipped when its source was applied, and is skipped here too.

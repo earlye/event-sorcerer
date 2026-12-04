@@ -58,8 +58,10 @@ by being published to. **As registry metadata** it is a row in the
 `topic.created` and `topic.changed` maintain. The row carries the
 topic's name, whether it is a projection type, and its TTL. The first
 sense needs no bootstrap. The second does: only the group-bootstrap
-bundle can declare the registry, and a group that bootstraps without
-one never has registry rows (ADR 0013). A third case is a control submission that
+bundle can declare the registry, and a group whose bootstrap bundle
+carries `group.created` but no registry never has registry rows (ADR
+0013, which also covers groups bootstrapped without `group.created`).
+A third case is a control submission that
 names a real topic but is never stored in it. A TTL chunk is today's
 only instance: its `es-topic` is the group-topic, a real stream, but
 the chunk is applied and discarded before it reaches the event store.

@@ -51,6 +51,22 @@ fn source_index_value(source_index: u64) -> Result<Value, LimboError> {
         })
 }
 
+/// `delete_after` as SQLite stores it: `NULL` for never.
+fn delete_after_value(delete_after: Option<i64>) -> Value {
+    delete_after.map_or(Value::Null, Value::from_i64)
+}
+
+/// Refuses a guarded write to the registry's table: only `apply()`'s `topic.created` and
+/// `topic.changed` may change the registry.
+fn refuse_registry(projection_type: &ProjectionType) -> Result<(), LimboError> {
+    if projection_type.is_registry() {
+        return Err(LimboError::ConversionError(format!(
+            "{projection_type} is written only by topic.created and topic.changed"
+        )));
+    }
+    Ok(())
+}
+
 /// The SQL that creates `table` and its eviction index, if they do not exist.
 fn create_sql(table: &str) -> String {
     format!(
@@ -105,7 +121,7 @@ fn stored_source_index(
 /// Writes `row` in place of any stored row with its id, without the ordering guard.
 ///
 /// For writes that are already in order: the registry's writes inside `apply()`.
-pub fn put_row(
+pub(crate) fn put_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,
@@ -119,13 +135,7 @@ pub fn put_row(
     stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
     stmt.bind_at(position(3), Value::Blob(row.headers))?;
     stmt.bind_at(position(4), Value::Blob(row.body))?;
-    stmt.bind_at(
-        position(5),
-        match row.delete_after {
-            Some(at) => Value::from_i64(at),
-            None => Value::Null,
-        },
-    )?;
+    stmt.bind_at(position(5), delete_after_value(row.delete_after))?;
     stmt.run_ignore_rows()
 }
 
@@ -135,12 +145,13 @@ pub fn put_row(
 ///
 /// The decision reads the stored row first rather than relying on a rows-changed count, so it
 /// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
-/// guard as Applied.
+/// guard as Applied. The registry's own type is refused.
 pub fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,
 ) -> Result<bool, LimboError> {
+    refuse_registry(projection_type)?;
     if stored_source_index(conn, projection_type, &row.id)?
         .is_some_and(|stored| stored >= row.source_index)
     {
@@ -152,13 +163,15 @@ pub fn upsert_row(
 
 /// Deletes row `id` under the ordering guard: only if its stored source index is below
 /// `source_index`. Returns whether a row was deleted. A delete leaves no record, so a later
-/// write with a lower source index than the delete's is not refused.
+/// write with a lower source index than the delete's is not refused. The registry's own type is
+/// refused.
 pub fn delete_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     id: &str,
     source_index: u64,
 ) -> Result<bool, LimboError> {
+    refuse_registry(projection_type)?;
     match stored_source_index(conn, projection_type, id)? {
         Some(stored) if stored < source_index => {}
         _ => return Ok(false),
@@ -288,13 +301,7 @@ pub fn stage(
     stmt.bind_at(position(3), source_index_value(row.source_index)?)?;
     stmt.bind_at(position(4), Value::Blob(row.headers))?;
     stmt.bind_at(position(5), Value::Blob(row.body))?;
-    stmt.bind_at(
-        position(6),
-        match row.delete_after {
-            Some(at) => Value::from_i64(at),
-            None => Value::Null,
-        },
-    )?;
+    stmt.bind_at(position(6), delete_after_value(row.delete_after))?;
     stmt.run_ignore_rows()
 }
 
@@ -405,6 +412,38 @@ mod tests {
         assert_eq!(ids(read_rows(&tx, &ty, None, 2).expect("page")), ["a", "b"]);
         assert_eq!(ids(read_rows(&tx, &ty, Some("b"), 2).expect("page")), ["c"]);
         assert_eq!(count_rows(&tx, &ty).expect("count"), 3);
+        tx.commit().expect("commit");
+    }
+
+    /// A clamped source index would let later writes past the guard, so it is an error.
+    #[test]
+    fn a_source_index_above_i64_max_is_an_error() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        put_row(&tx, &ty, row("a", 5, "five")).expect("put");
+        let too_big = i64::MAX as u64 + 1;
+        assert!(put_row(&tx, &ty, row("a", too_big, "big")).is_err());
+        assert!(upsert_row(&tx, &ty, row("a", too_big, "big")).is_err());
+        assert_eq!(
+            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
+            Some(b"five".to_vec())
+        );
+        tx.commit().expect("commit");
+    }
+
+    /// Only `topic.created` and `topic.changed` change the registry, so the guarded writers
+    /// refuse its type.
+    #[test]
+    fn guarded_writes_refuse_the_registry() {
+        let db = store();
+        let registry = ProjectionType::registry();
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &registry).expect("create");
+        assert!(upsert_row(&tx, &registry, row("orders", 1, "{}")).is_err());
+        assert!(delete_row(&tx, &registry, "orders", 1).is_err());
+        assert_eq!(count_rows(&tx, &registry).expect("count"), 0);
         tx.commit().expect("commit");
     }
 }

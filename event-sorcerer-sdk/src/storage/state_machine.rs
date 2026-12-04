@@ -42,6 +42,7 @@ use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
 use crate::storage::projection;
+#[cfg(test)]
 use crate::storage::projection::ProjectionRow;
 use crate::storage::registry;
 use crate::storage::registry::TopicEntry;
@@ -268,6 +269,7 @@ impl StateMachineStore {
     }
 
     /// Every row of `projection_type`, in id order, or `None` when its table does not exist.
+    #[cfg(test)]
     pub async fn read_projection_rows(
         &self,
         projection_type: &ProjectionType,
@@ -1632,12 +1634,29 @@ pub(crate) mod tests {
         let end = row_at + whole[row_at..].find(framing).expect("a later document");
         let dropped = format!("{}{}", &whole[..start], &whole[end..]);
 
-        let target = open(&scratch_storage());
+        // Each edit keeps its document's length, so the framing still parses.
+        let no_types = whole.replacen("\"projection_types\"", "\"projection_typez\"", 1);
+        let renamed = "es-meta-checkpoint-projection-xxxx";
+        let no_header_count = whole.replacen(count.trim_end_matches(": "), renamed, 1);
+        let end_at = whole.rfind(count).expect("an end document");
+        let no_end_count = format!(
+            "{}{}{}",
+            &whole[..end_at],
+            renamed,
+            &whole[end_at + renamed.len()..]
+        );
+
         for (case, tampered) in [
             ("a row of an unlisted type", unlisted),
             ("an end document with another row count", miscounted),
             ("a missing row document", dropped),
+            ("a header document without projection_types", no_types),
+            ("a header document without a row count", no_header_count),
+            ("an end document without a row count", no_end_count),
         ] {
+            // A fresh target per case: a failed receive leaves rows staged, and a later stream of
+            // the same checkpoint would resume from them.
+            let target = open(&scratch_storage());
             let err = target
                 .receive_checkpoint(arriving(tampered.as_bytes(), false))
                 .await

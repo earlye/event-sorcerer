@@ -167,9 +167,9 @@ struct Entry {
 }
 
 /// Is `part` a `group.created` of `group`: on the group-topic, with the group's id as its
-/// `es-id`? `api` refuses a bootstrap bundle whose `group.created` names another group, and
-/// requiring the id here too means that only the group's first `group.created` can be Applied,
-/// since a second one with the same id is a duplicate. That first one is in the bootstrap bundle
+/// `es-id`? `api` refuses a bootstrap bundle whose `group.created` names another group.
+/// Requiring the id here too means that only the group's first `group.created` can be Applied:
+/// a second one with the same id is a duplicate. That first one is in the bootstrap bundle
 /// only when the operator put it there: a group bootstrapped without one accepts it later, on
 /// the ordinary write path (ADR 0013, Consequences).
 fn is_group_created(group: GroupId, part: &Part) -> bool {
@@ -320,7 +320,12 @@ fn store_event(
     //
     // The topic's TTL is read from its registry row, which is apply-visible, so a `topic.changed`
     // in an earlier part of this same bundle already applies here.
-    let registry_row = registry::read(conn, &topic)?;
+    let loaded = registry::is_loaded(conn)?;
+    let registry_row = if loaded {
+        registry::read_loaded(conn, &topic)?
+    } else {
+        None
+    };
     let topic_ttl = registry_row.as_ref().and_then(|row| row.ttl_millis);
     let delete_after = effective_ttl(effective_ttl(requested_ttl, topic_ttl), governing_ttl)
         .map(|ttl| ingested_at.saturating_add(ttl));
@@ -335,7 +340,9 @@ fn store_event(
     };
     let links = event_store::links_in(&part.headers);
     let source_id = id.clone();
-    let auto_create = registry_row.is_none() && auto_creates(conn, entry, &topic)?;
+    // A stored event in a topic with no row creates one, while the registry is loaded.
+    let auto_create =
+        loaded && registry_row.is_none() && !undeclared_core_topic(entry.group, &topic);
     event_store::insert(
         conn,
         StoredEvent {
@@ -367,14 +374,10 @@ fn store_event(
     Ok(Outcome::Applied)
 }
 
-/// Does storing an event in `topic`, which has no registry row, create one? Only when the
-/// registry is loaded, and `topic` is neither the group-topic nor the evict topic
-/// (`evict::EVICT_TOPIC`), which exist without being declared.
-fn auto_creates(conn: &Conn, entry: Entry, topic: &str) -> Result<bool, LimboError> {
-    if topic == entry.group.to_string() || topic == evict::EVICT_TOPIC {
-        return Ok(false);
-    }
-    registry::is_loaded(conn)
+/// Is `topic` the group-topic or the evict topic (`evict::EVICT_TOPIC`)? Both exist without being
+/// declared: they never get a registry row, so they never get a topic TTL.
+fn undeclared_core_topic(group: GroupId, topic: &str) -> bool {
+    topic == group.to_string() || topic == evict::EVICT_TOPIC
 }
 
 /// The group's governing TTL is a **ceiling**, not a flat override:
@@ -494,21 +497,30 @@ fn apply_group_configured(
     Ok(outcome)
 }
 
-/// Refuses a topic control event that is not on the group-topic.
-fn on_group_topic(group: GroupId, part: &Part, kind: &str) -> Result<(), String> {
+/// Refuses a topic control event that is not on the group-topic, or that names the group-topic or
+/// the evict topic, which are never declared.
+fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result<(), String> {
     let group_topic = group.to_string();
     match part.headers.get(bundle::ES_TOPIC) {
-        Some(topic) if topic == group_topic => Ok(()),
-        topic => Err(format!(
-            "{kind} must be on the group-topic {group_topic}, not {topic:?}"
-        )),
+        Some(topic) if topic == group_topic => {}
+        topic => {
+            return Err(format!(
+                "{kind} must be on the group-topic {group_topic}, not {topic:?}"
+            ))
+        }
     }
+    if undeclared_core_topic(group, name) {
+        return Err(format!(
+            "{kind} cannot name {name:?}, which exists without being declared"
+        ));
+    }
+    Ok(())
 }
 
 /// Store a `topic.created` event, and declare its topic.
 ///
 /// Checks, in order: the body ([`TopicCreatedBody::decode`]); that the event is on the
-/// group-topic; dedup, so that a retried submission is a duplicate rather than a rejection; and
+/// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried submission is a duplicate rather than a rejection; and
 /// the lifecycle rules:
 ///
 /// - [`topic::REGISTRY_TYPE`] is declared only after an Applied `group.created` earlier in the
@@ -529,7 +541,7 @@ fn apply_topic_created(
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    if let Err(e) = on_group_topic(entry.group, &part, topic::TOPIC_CREATED) {
+    if let Err(e) = on_group_topic(entry.group, &part, topic::TOPIC_CREATED, &body.name) {
         return Ok(Outcome::Rejected(e));
     }
     if event_store::contains(conn, part.headers.get(bundle::ES_ID).unwrap_or_default())? {
@@ -587,9 +599,10 @@ fn apply_topic_created(
 
 /// Store a `topic.changed` event, and set its topic's TTL in the registry.
 ///
-/// Rejected when the body does not decode, the event is not on the group-topic, the registry is
-/// not loaded, or the topic has no registry row. The new TTL applies to events stored after this
-/// part, including later parts of the same entry; it does not change events already stored.
+/// Rejected when the body does not decode, the event is not on the group-topic or names the
+/// group-topic or the evict topic, the registry is not loaded, or the topic has no registry row.
+/// The new TTL applies to events stored after this part, including later parts of the same entry;
+/// it does not change events already stored.
 fn apply_topic_changed(
     conn: &Conn,
     entry: Entry,
@@ -600,7 +613,7 @@ fn apply_topic_changed(
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    if let Err(e) = on_group_topic(entry.group, &part, topic::TOPIC_CHANGED) {
+    if let Err(e) = on_group_topic(entry.group, &part, topic::TOPIC_CHANGED, &body.name) {
         return Ok(Outcome::Rejected(e));
     }
     if event_store::contains(conn, part.headers.get(bundle::ES_ID).unwrap_or_default())? {
@@ -2898,6 +2911,30 @@ mod tests {
             registry_row(&db, topic::REGISTRY_TYPE).map(|row| row.ttl_millis),
             Some(None)
         );
+    }
+
+    /// The group-topic and the evict topic are never declared, so neither can be given a row or a
+    /// TTL that would expire the control events and purge requests stored in them.
+    #[test]
+    fn the_group_topic_and_the_evict_topic_cannot_be_declared() {
+        let db = store_with_registry();
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![
+                    created(1, &group_topic(), false, Some(1)),
+                    created(2, evict::EVICT_TOPIC, false, Some(1)),
+                    changed(3, &group_topic(), Some(1)),
+                    changed(4, evict::EVICT_TOPIC, Some(1)),
+                ]),
+                None,
+            ),
+        );
+        let verdicts = verdicts(&outcomes);
+        assert!(verdicts.iter().all(rejected), "{verdicts:?}");
+        assert!(registry_row(&db, &group_topic()).is_none());
+        assert!(registry_row(&db, evict::EVICT_TOPIC).is_none());
     }
 
     /// The common way a topic gets a row first: a publish auto-creates it as a plain topic, and

@@ -388,18 +388,17 @@ pub fn documents(
     enum Next {
         Header,
         Events(Option<Position>),
-        Projections(usize, Option<String>),
+        Projections(RowCursor),
         Done,
     }
-    /// The next page of projection rows from `index` past `after`, or the end document when no
+    /// The next page of projection rows from the cursor, or the end document when no
     /// rows are left.
     fn projections_or_end(
         source: &mut Source,
-        index: usize,
-        after: Option<String>,
+        (index, after): RowCursor,
     ) -> Result<(Vec<u8>, Next), LimboError> {
         match source.projection_documents(index, after)? {
-            Some((docs, (index, last))) => Ok((docs, Next::Projections(index, last))),
+            Some((docs, next)) => Ok((docs, Next::Projections(next))),
             None => source.end_document().map(|doc| (doc, Next::Done)),
         }
     }
@@ -413,10 +412,10 @@ pub fn documents(
                     .map(|doc| (doc, Next::Events(after))),
                 Next::Events(after) => match source.event_documents(after) {
                     Ok(Some((docs, last))) => Ok((docs, Next::Events(Some(last)))),
-                    Ok(None) => projections_or_end(&mut source, 0, None),
+                    Ok(None) => projections_or_end(&mut source, (0, None)),
                     Err(e) => Err(e),
                 },
-                Next::Projections(index, after) => projections_or_end(&mut source, index, after),
+                Next::Projections(cursor) => projections_or_end(&mut source, cursor),
                 Next::Done => return None,
             };
             Some(match produced {
@@ -521,6 +520,17 @@ impl Document {
             .map_err(|e| malformed(format!("{name} does not parse: {e}")))
     }
 
+    /// The document's stored headers: every content header except the `es-meta-*` bookkeeping.
+    fn stored_headers(&self) -> Headers<'static> {
+        let mut stored = Headers::new();
+        for (name, value) in self.content() {
+            if !name.starts_with(bundle::ES_META_PREFIX) {
+                stored.push(name.to_string(), value.to_string());
+            }
+        }
+        stored
+    }
+
     /// The projection row this document carries, and its type, which must be one of `types`.
     /// Its stored headers are found as [`Self::event`] finds an event's.
     fn projection_row(
@@ -537,12 +547,7 @@ impl Document {
                     "a row of projection type {named:?}, which the header document does not list"
                 ))
             })?;
-        let mut stored = Headers::new();
-        for (name, value) in self.content() {
-            if !name.starts_with(bundle::ES_META_PREFIX) {
-                stored.push(name.to_string(), value.to_string());
-            }
-        }
+        let stored = self.stored_headers();
         let row = ProjectionRow {
             id: self.meta(PROJECTION_ID)?.to_string(),
             source_index: self.parsed(SOURCE_INDEX)?,
@@ -559,12 +564,7 @@ impl Document {
     /// The event this document carries. Its stored headers are every header except the framing
     /// `Content-Length`, which comes first, and the `es-meta-*` bookkeeping.
     fn event(self) -> Result<StoredEvent, ReceiveError> {
-        let mut stored = Headers::new();
-        for (name, value) in self.content() {
-            if !name.starts_with(bundle::ES_META_PREFIX) {
-                stored.push(name.to_string(), value.to_string());
-            }
-        }
+        let stored = self.stored_headers();
         let field = |name: &str| {
             stored.get(name).map(str::to_string).ok_or_else(|| {
                 malformed(format!(

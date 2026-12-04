@@ -26,6 +26,6 @@ fails the whole submission (`VerdictScope` in `event-sorcerer-sdk/src/bundle/val
 - Where the verdict runs. "Is this topic new?" depends on apply-visible
   state, so a Gate 1 check can only be advisory.
 - How a plugin sees the actor, since no authz exists yet
-  (`issue-019f6762-...-minimal-admin-scoped-authz.md`).
+  (`issues/issue-019f6762-413a-7493-9bfc-371804f6053a-minimal-admin-scoped-authz.md`).
 - What happens in a group that has no registry. Without a registry,
   nothing records whether a topic is new.

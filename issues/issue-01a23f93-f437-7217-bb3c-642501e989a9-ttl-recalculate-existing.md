@@ -25,7 +25,7 @@ Constraints that are already settled:
 
 - Every `delete_after` change derives from the log, never from
   `now()` (`docs/adr/0005-log-driven-ttl-eviction.md`,
-  `issues/resolved/resolved-01a09fd3-...-ttl-eviction-determinism.md`).
+  `issues/resolved/resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`).
 - Recalculation is chunked and self-paced. Each chunk is proposed as a
   log entry, with a bounded size and a deterministic boundary.
 - An `UPDATE` chunk does not shrink its own work set the way an
