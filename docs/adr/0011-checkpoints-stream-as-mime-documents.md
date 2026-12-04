@@ -22,7 +22,7 @@ JSON wrote them as arrays of decimal numbers (about 4x), and the
 persisted copy, `StoredSnapshot`, was JSON-encoded a second time. The
 whole store was held in memory, then sent in openraft's 3 MiB chunks,
 each cancelled after 200 ms. The binary frame in `network/frame.rs`,
-which ADR `0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`
+which ADR `0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`
 introduced for `append`, also carried those chunks. It changed how a
 chunk travelled, not what a checkpoint contains.
 

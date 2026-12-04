@@ -45,6 +45,9 @@
 #                the full history, so CI checks out with `fetch-depth: 0`.
 #   fence        a markdown code fence that is never closed. A fence closes
 #                only on a line that holds nothing but the fence characters.
+#   adr-number   two files in docs/adr/ that share a 4-digit number prefix.
+#                Each of them is reported at line 1 with the names of the
+#                others, so that a plain `ADR NNNN` citation names one ADR.
 #
 # Exits 0 when clean, 1 when it finds problems, and 2 when awk lacks ERE
 # interval support. Any other non-zero status means the script itself failed.
@@ -236,6 +239,22 @@ END { if (fence != "") printf "FENCE\t%s\t\t\n", fence_at }' > "$work/raw"
 
 files | tr '\0' '\n' | grep '\.md$' > "$work/mdfiles"
 
+# ADR numbers that more than one file in docs/adr/ uses.
+files | tr '\0' '\n' | awk '
+match($0, /^docs\/adr\/[0-9]{4}-[^\/]*$/) {
+    n = substr($0, 10, 4); c[n]++; f[n, c[n]] = $0
+}
+END {
+    for (n in c) {
+        if (c[n] < 2) continue
+        for (i = 1; i <= c[n]; i++) {
+            others = ""
+            for (j = 1; j <= c[n]; j++) if (j != i) others = others (others == "" ? "" : ", ") f[n, j]
+            print f[n, i] ":1: adr-number: " n " is also the number of " others
+        }
+    }
+}' > "$work/adr"
+
 # Resolve shas in one git call. --batch-check prints one line per input line,
 # in order, and its second field is the object type, or "missing" or
 # "ambiguous". Anything other than a commit is a bad sha.
@@ -300,7 +319,7 @@ END {
             else if (st == 1) print r[2] ": anchor: " r[3] "#" r[4] " has no name=\"" r[4] "\" in the target"
         }
     }
-}' "$work/mdfiles" "$work/badshas" "$work/raw" | sort -t: -k1,1 -k2,2n > "$work/out"
+}' "$work/mdfiles" "$work/badshas" "$work/raw" | cat - "$work/adr" | sort -t: -k1,1 -k2,2n > "$work/out"
 
 if [[ -s "$work/out" ]]; then
     cat "$work/out"

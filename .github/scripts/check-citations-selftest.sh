@@ -165,6 +165,14 @@ bad a-open.md '```rust' 'fence: the fence opened at line 2 is never closed'
 printf '%s\n' 'x.rs:1' >> a-open.md
 bad zz-open.md '```' 'fence: the fence opened at line 1 is never closed'
 
+# Two ADRs that share a number. Each is reported at line 1 with the other's name.
+printf '%s\n' 'text' > docs/adr/0001-another-decision.md
+printf '%s:1: %s\n' docs/adr/0001-another-decision.md \
+    'adr-number: 0001 is also the number of docs/adr/0001-some-decision.md' >> "$tmp/expected"
+printf '%s:1: %s\n' docs/adr/0001-some-decision.md \
+    'adr-number: 0001 is also the number of docs/adr/0001-another-decision.md' >> "$tmp/expected"
+cases=$((cases + 1))
+
 # Rust: `//` comments only.
 rs=src/bad.rs
 bad $rs '// See foo.rs:12.' "$(nosha 'foo.rs:12')"
@@ -201,7 +209,7 @@ if ! diff -u "$tmp/expected.sorted" "$tmp/actual" >&2; then
 fi
 
 # 2. With the bad fixtures removed, the rest is clean.
-rm -f bad.md src/bad.rs naïve.md a-open.md zz-open.md
+rm -f bad.md src/bad.rs naïve.md a-open.md zz-open.md docs/adr/0001-another-decision.md
 mv bad.md.clean ok.md
 mv src/bad.rs.clean src/ok.rs
 status=0
