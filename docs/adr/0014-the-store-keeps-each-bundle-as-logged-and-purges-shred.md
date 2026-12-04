@@ -12,7 +12,7 @@ once no event is stored in it and its retention for unstored parts has
 passed or is unset.
 
 Settled while grilling
-`issue-01a23226-50a9-7220-a3d2-0fcd0406c803-retain-raw-mime-bytes.md`
+`issues/resolved/resolved-01a23226-50a9-7220-a3d2-0fcd0406c803-retain-raw-mime-bytes.md`
 (2026-12-04).
 
 ## Context

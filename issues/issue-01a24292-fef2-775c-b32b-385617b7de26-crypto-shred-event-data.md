@@ -3,7 +3,7 @@
 ## Context
 
 Raised on 2026-12-04 while grilling
-`issue-01a23226-50a9-7220-a3d2-0fcd0406c803-retain-raw-mime-bytes.md`.
+`resolved/resolved-01a23226-50a9-7220-a3d2-0fcd0406c803-retain-raw-mime-bytes.md`.
 
 Crypto-shredding is not needed in the foreseeable future. It will
 matter if medical-record use cases materialize.
