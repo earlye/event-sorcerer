@@ -2,9 +2,9 @@
 //! section): a 3-member RAFT group converges and survives a leader kill, and single-member
 //! mode commits immediately with no peers. Each node runs a real axum HTTP server so RAFT's
 //! peer traffic (AppendEntries/Vote/checkpoints) exercises the actual network layer, not
-//! just in-process Rust calls. The single-member test additionally drives bootstrap/write/read
-//! through real HTTP requests (not just in-process node method calls), and the 3-node test
-//! does the same for one of its writes, so the actual JSON request/response handlers in
+//! just in-process Rust calls. The single-member test additionally drives bootstrap through real
+//! HTTP and its writes and reads through `/ws/v1` (not just in-process node method calls), and the
+//! 3-node test publishes and reads some of its events the same way, so the handlers in
 //! `api/src/routes/` get exercised end to end, not only the node methods they delegate to.
 
 use std::path::Path;
@@ -39,6 +39,8 @@ use event_sorcerer_sdk::RaftTimeouts;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 use uuid::Uuid;
+
+mod common;
 
 /// The group every test node joins, unless a test says otherwise.
 const GROUP: Uuid = Uuid::from_u128(0x019f6760_0000_7000_8000_0000000000c1);
@@ -135,7 +137,7 @@ async fn spawn_node_as(
     .await
 }
 
-/// [`spawn_node_as`], with an event-kind allow-list in front of `/client/{group}/write`, and a
+/// [`spawn_node_as`], with an event-kind allow-list in front of publishing, and a
 /// checkpoint policy.
 async fn spawn_node_as_with(
     id: Uuid,
@@ -273,54 +275,42 @@ async fn three_node_convergence_and_leader_failover() {
     assert_eq!(converged[0][0].part, 0);
     assert_eq!(converged[0][0].body, b"hello");
 
-    // Exercise the real HTTP `/client/{group}/write` handler too (not just the in-process node
-    // method used above) — this is the one place a broken route path, header handling, or
-    // panicking handler would otherwise ship completely untested. An unwrapped single event: `es-*`
-    // headers at the top level, raw body, exactly what a plain `POST` of one event looks like.
-    let http_client = reqwest::Client::new();
-    let write_resp: serde_json::Value = http_client
-        .post(format!(
-            "http://{}/client/{GROUP}/write",
-            nodes[leader_idx].addr
-        ))
-        .header(bundle::ES_EVENT_KIND, "test.happened")
-        .header(bundle::ES_ID, Uuid::now_v7().to_string())
-        .header(bundle::ES_TOPIC, "cluster-test")
-        .body(vec![1u8, 2, 3])
-        .send()
-        .await
-        .expect("http write")
-        .json()
-        .await
-        .expect("decode write response");
-    let http_write_index = write_resp["index"].as_u64().expect("index in response");
+    // Also publish through `/ws/v1`, not only the in-process node method above, so that this test
+    // covers the route on a replicated group. An unwrapped single event: `es-*` headers at the
+    // top level and a raw body.
+    let ws_write_index = post_event(
+        &nodes[leader_idx].addr,
+        "test.happened",
+        "cluster-test",
+        vec![1u8, 2, 3],
+        &[],
+    )
+    .await
+    .expect("ws publish")
+    .index();
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let read_resp: serde_json::Value = http_client
-                .get(format!("http://{}/client/{GROUP}/read", nodes[0].addr))
-                .send()
+            let served = common::read_group(&nodes[0].addr, GROUP)
                 .await
-                .expect("http read")
-                .json()
-                .await
-                .expect("decode read response");
-            if read_resp.as_array().map(|a| a.len()) == Some(2) {
+                .expect("ws read");
+            if served.len() == 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("http-submitted write did not converge");
+    .expect("the /ws/v1 write did not converge");
 
     let converged = read_all(&nodes).await;
-    assert_eq!(converged[0][1].log_index, http_write_index);
+    assert_eq!(converged[0][1].log_index, ws_write_index);
     assert_eq!(converged[0][1].body, vec![1u8, 2, 3]);
 
-    // Bundles far larger than a toy payload, replicated across all three nodes. Covers the
-    // body-limit wiring: before it, a router-wide layer applied ahead of `.nest(...)` left the
-    // RAFT peer routes on axum's default while `/client/{group}/write` was exempt.
+    // Bundles far larger than a toy payload, replicated across all three nodes. Covers the RAFT
+    // peer routes' body limit: a router-wide layer applied ahead of `.nest(...)` once left them on
+    // axum's 2 MB default, so a follower refused the 3 MiB entry. The publish route's own limit is
+    // covered by `a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed`.
     //
     // Also the regression test for large entries. When the peer RPC sent entries as JSON, a
     // bundle past roughly half a megabyte could not replicate within openraft's per-call time
@@ -329,27 +319,18 @@ async fn three_node_convergence_and_leader_failover() {
     // sizes here are well under `--max-bundle-bytes`'s default.
     for (i, size) in [1024 * 1024, 3 * 1024 * 1024].into_iter().enumerate() {
         let big = vec![b'x'; size];
-        let big_resp = http_client
-            .post(format!(
-                "http://{}/client/{GROUP}/write",
-                nodes[leader_idx].addr
-            ))
-            .header(bundle::ES_EVENT_KIND, "test.happened")
-            .header(bundle::ES_ID, Uuid::now_v7().to_string())
-            .header(bundle::ES_TOPIC, "cluster-test")
-            .body(big.clone())
-            // A stall here must fail the test rather than hang it: if followers refuse the
-            // entry, `client_write` never returns and the response never comes.
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .expect("http write");
-        let status = big_resp.status();
-        let text = big_resp.text().await.expect("body");
-        assert!(status.is_success(), "{size}-byte write -> {status}: {text}");
-        let big_resp: serde_json::Value =
-            serde_json::from_str(&text).expect("decode write response");
-        let big_index = big_resp["index"].as_u64().expect("index in response");
+        // A stall here must fail the test rather than hang it: if followers refuse the entry,
+        // `client_write` never returns and `common::publish` times out waiting for the answer.
+        let big_index = post_event(
+            &nodes[leader_idx].addr,
+            "test.happened",
+            "cluster-test",
+            big.clone(),
+            &[],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{size}-byte publish -> {e:?}"))
+        .index();
 
         let expected_len = 3 + i;
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -480,35 +461,24 @@ async fn single_member_mode_commits_immediately() {
     .await
     .expect("single node never became its own leader");
 
-    let write_resp: serde_json::Value = http_client
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header(bundle::ES_EVENT_KIND, "test.happened")
-        .header(bundle::ES_ID, Uuid::now_v7().to_string())
-        .header(bundle::ES_TOPIC, "cluster-test")
-        .body(b"solo".to_vec())
-        .send()
-        .await
-        .expect("http write")
-        .json()
-        .await
-        .expect("decode write response");
-    let log_index = write_resp["index"].as_u64().expect("index in response");
+    let log_index = post_event(
+        &node.addr,
+        "test.happened",
+        "cluster-test",
+        b"solo".to_vec(),
+        &[],
+    )
+    .await
+    .expect("ws publish")
+    .index();
 
-    let read_resp: serde_json::Value = http_client
-        .get(format!("http://{}/client/{GROUP}/read", node.addr))
-        .send()
+    let applied = common::read_group(&node.addr, GROUP)
         .await
-        .expect("http read")
-        .json()
-        .await
-        .expect("decode read response");
-    let applied = read_resp.as_array().expect("read response is an array");
+        .expect("ws read");
     assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0]["log_index"].as_u64().unwrap(), log_index);
-    assert_eq!(applied[0]["topic"], "cluster-test");
-    let body: Vec<u8> =
-        serde_json::from_value(applied[0]["body"].clone()).expect("decode body bytes");
-    assert_eq!(body, b"solo".to_vec());
+    assert_eq!(applied[0].log_index, log_index);
+    assert_eq!(applied[0].topic, "cluster-test");
+    assert_eq!(applied[0].body, b"solo".to_vec());
 
     // Cross-check against the in-process view too, since that's what the rest of this
     // codebase (and the 3-node test) relies on for convergence assertions.
@@ -517,11 +487,10 @@ async fn single_member_mode_commits_immediately() {
     assert_eq!(applied[0].log_index, log_index);
     assert_eq!(applied[0].body, b"solo".to_vec());
 
-    // A *multi-event* bundle over the same route — the conventional multipart shape, with the
-    // boundary on the request header and only delimiters in the body. Worth an integration test
-    // rather than only unit coverage: this path was unreachable over HTTP until the handler
-    // composed request headers and body into one message, and nothing else exercises it end to
-    // end.
+    // A *multi-event* bundle through `/ws/v1` — the conventional multipart shape, with the
+    // boundary on the document's `content-type` and only delimiters in the body. The publish
+    // handler composes the document's headers and body into one message, and this checks that
+    // composition end to end.
     let body = format!(
         "--{b}\r\n{kind}: test.happened\r\n{id}: {id1}\r\n{topic}: cluster-test\r\n\r\nfirst\r\n\
 --{b}\r\n{kind}: test.happened\r\n{id}: {id2}\r\n{topic}: cluster-test\r\n\r\nsecond\r\n--{b}--\r\n",
@@ -532,21 +501,22 @@ async fn single_member_mode_commits_immediately() {
         id1 = Uuid::now_v7(),
         id2 = Uuid::now_v7(),
     );
-    let write_resp: serde_json::Value = http_client
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
-        .body(body)
-        .send()
-        .await
-        .expect("http write")
-        .json()
-        .await
-        .expect("decode write response");
+    let published = common::publish(
+        &node.addr,
+        GROUP,
+        &[("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")],
+        body,
+    )
+    .await
+    .expect("ws publish");
 
-    let parts = write_resp["parts"].as_array().expect("parts in response");
-    assert_eq!(parts.len(), 2, "both events must be reported: {write_resp}");
-    assert_eq!(parts[0]["outcome"], "applied");
-    assert_eq!(parts[1]["outcome"], "applied");
+    assert_eq!(
+        published.parts.len(),
+        2,
+        "both events must be reported: {published:?}"
+    );
+    assert_eq!(published.outcome(0), "applied");
+    assert_eq!(published.outcome(1), "applied");
 
     // Three rows now, not two entries: the demux lands one row per part, so this bundle's two
     // events join the earlier "solo" one. They share a log index and are distinguished by
@@ -1137,7 +1107,7 @@ async fn spawn_single_member(
     spawn_single_member_with(port, storage_root, governing_ttl, None).await
 }
 
-/// [`spawn_single_member`], with an event-kind allow-list in front of `/client/{group}/write`.
+/// [`spawn_single_member`], with an event-kind allow-list in front of publishing.
 async fn spawn_single_member_with(
     port: u16,
     storage_root: &Path,
@@ -1301,89 +1271,75 @@ async fn a_configured_but_unbuilt_projection_type_proposes_nothing() {
     assert!(node.node.read_events().await.expect("read").is_empty());
 }
 
-/// The per-part outcomes other than `applied` are newly reachable, and the HTTP layer is what
-/// clients see them through.
+/// Clients see the `duplicate` and `rejected` per-part outcomes through the publish answer.
 ///
-/// Before the demux existed both arms were dead code: `apply()` reported every part applied
-/// unconditionally. Worth stating once that a Gate 2 rejection is a *successful* HTTP call
-/// carrying a per-part verdict — the 400 path is Gate 1's alone.
+/// A Gate 2 rejection is a *successful* publish carrying a per-part verdict. The `rejected` error
+/// comes only from the checks that run before anything is proposed: the limits, the decoder, the
+/// allow-list and Gate 1.
 #[tokio::test]
-async fn the_http_layer_reports_duplicate_and_rejected_outcomes() {
+async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19705, &dir.path().join("a"), None).await;
-    let http = reqwest::Client::new();
     let event_id = Uuid::now_v7().to_string();
 
-    let post = |id: String, body: &'static [u8]| {
-        let http = http.clone();
+    let post = |kind: &'static str, id: String, body: Vec<u8>| {
         let addr = node.addr.clone();
         async move {
-            http.post(format!("http://{addr}/client/{GROUP}/write"))
-                .header(bundle::ES_EVENT_KIND, "test.happened")
-                .header(bundle::ES_ID, id)
-                .header(bundle::ES_TOPIC, "http-test")
-                .body(body)
-                .send()
-                .await
-                .expect("http write")
+            common::publish(
+                &addr,
+                GROUP,
+                &[
+                    (bundle::ES_EVENT_KIND, kind),
+                    (bundle::ES_ID, &id),
+                    (bundle::ES_TOPIC, "http-test"),
+                ],
+                body,
+            )
+            .await
         }
     };
 
-    let first = post(event_id.clone(), b"original").await;
-    assert!(first.status().is_success());
-    let first: serde_json::Value = first.json().await.expect("decode");
-    assert_eq!(first["parts"][0]["outcome"], "applied");
+    let first = post("test.happened", event_id.clone(), b"original".to_vec())
+        .await
+        .expect("publish");
+    assert_eq!(first.outcome(0), "applied");
 
-    let second = post(event_id, b"resent").await;
-    assert_eq!(
-        second.status(),
-        200,
-        "a duplicate is a no-op, not an error status"
-    );
-    let second: serde_json::Value = second.json().await.expect("decode");
-    assert_eq!(second["parts"][0]["outcome"], "duplicate");
-    assert!(second["parts"][0]["reason"].is_null());
+    let second = post("test.happened", event_id, b"resent".to_vec())
+        .await
+        .expect("a duplicate is a no-op, not an error");
+    assert_eq!(second.outcome(0), "duplicate");
+    assert_eq!(second.reason(0), None);
 
     // A Gate 2 rejection: a projection chunk naming a type whose table does not exist.
     let chunk = TtlChunkBody::projection("nonexistent", 10);
-    let rejected = http
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header(bundle::ES_EVENT_KIND, PROJECTION_ENTRY_TTL_CHUNK)
-        .header(bundle::ES_ID, Uuid::now_v7().to_string())
-        .header(bundle::ES_TOPIC, "http-test")
-        .body(chunk.encode())
-        .send()
-        .await
-        .expect("http write");
-    assert_eq!(
-        rejected.status(),
-        200,
-        "a Gate 2 rejection commits an entry and reports per-part; only Gate 1 is a 400"
-    );
-    let rejected: serde_json::Value = rejected.json().await.expect("decode");
-    assert_eq!(rejected["parts"][0]["outcome"], "rejected");
+    let rejected = post(
+        PROJECTION_ENTRY_TTL_CHUNK,
+        Uuid::now_v7().to_string(),
+        chunk.encode(),
+    )
+    .await
+    .expect("a Gate 2 rejection is not an error");
+    assert_eq!(rejected.outcome(0), "rejected");
     assert!(
-        rejected["parts"][0]["reason"]
-            .as_str()
+        rejected
+            .reason(0)
             .is_some_and(|r| r.contains("nonexistent_projections")),
-        "the rejection must carry the reason the demux built: {rejected}"
+        "the rejection must carry the reason the demux built: {rejected:?}"
     );
 
     // Only the one real event landed; neither the duplicate nor the chunk added a row.
     assert_eq!(node.node.read_events().await.expect("read").len(), 1);
 }
 
-/// `es-atomic: false` has to survive the HTTP path.
+/// `es-atomic: false` has to survive the WebSocket's publish path.
 ///
-/// `message_from_request` collects the request's `es-*` headers into the outer block, and an
-/// earlier version of it collected and then discarded this one. That was a latent bug when the
-/// header did nothing; now it decides whether a rejected part takes its bundle-mates down, so
-/// dropping it silently converts a partial-success submission into a total rollback.
+/// The publish handler collects the document's `es-*` headers into the outer block. If it dropped
+/// this one, a rejected part would take its bundle-mates down, and a partial-success submission
+/// would silently become a total rollback.
 #[tokio::test]
-async fn es_atomic_false_survives_the_http_path() {
+async fn es_atomic_false_survives_the_publish_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19706, &dir.path().join("a"), None).await;
-    let http = reqwest::Client::new();
 
     let chunk = String::from_utf8(TtlChunkBody::projection("nonexistent", 10).encode())
         .expect("chunk body is utf-8");
@@ -1401,23 +1357,20 @@ async fn es_atomic_false_survives_the_http_path() {
         id2 = Uuid::now_v7(),
     );
 
-    let response: serde_json::Value = http
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
-        .header(bundle::ES_ATOMIC, "false")
-        .body(body.clone())
-        .send()
-        .await
-        .expect("http write")
-        .json()
-        .await
-        .expect("decode");
+    let content_type = ("content-type", "multipart/x-es-bundle; boundary=BOUNDARY");
+    let response = common::publish(
+        &node.addr,
+        GROUP,
+        &[content_type, (bundle::ES_ATOMIC, "false")],
+        body.clone(),
+    )
+    .await
+    .expect("ws publish");
 
-    let parts = response["parts"].as_array().expect("parts");
-    assert_eq!(parts.len(), 3, "{response}");
-    assert_eq!(parts[0]["outcome"], "applied");
-    assert_eq!(parts[1]["outcome"], "rejected");
-    assert_eq!(parts[2]["outcome"], "applied");
+    assert_eq!(response.parts.len(), 3, "{response:?}");
+    assert_eq!(response.outcome(0), "applied");
+    assert_eq!(response.outcome(1), "rejected");
+    assert_eq!(response.outcome(2), "applied");
 
     let rows = node.node.read_events().await.expect("read");
     assert_eq!(rows.len(), 2, "the two sound events must have committed");
@@ -1426,21 +1379,13 @@ async fn es_atomic_false_survives_the_http_path() {
     // The control: the identical submission *without* the header is atomic by default and lands
     // nothing. If the header were being dropped, both halves would look like this one.
     let body = body.replace("atomic-test", "atomic-control");
-    let response: serde_json::Value = http
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
-        .body(body)
-        .send()
+    let response = common::publish(&node.addr, GROUP, &[content_type], body)
         .await
-        .expect("http write")
-        .json()
-        .await
-        .expect("decode");
+        .expect("ws publish");
 
-    let parts = response["parts"].as_array().expect("parts");
     assert!(
-        parts.iter().all(|p| p["outcome"] == "rejected"),
-        "an atomic bundle rolls back whole, so no part may still claim it applied: {response}"
+        response.outcomes().all(|o| o == "rejected"),
+        "an atomic bundle rolls back whole, so no part may still claim it applied: {response:?}"
     );
     assert_eq!(
         node.node.read_events().await.expect("read").len(),
@@ -1454,8 +1399,9 @@ async fn es_atomic_false_survives_the_http_path() {
 /// The ceiling is stamped as a decimal string and read back as an `i64` at Gate 2. Reading it as
 /// `u64` makes a *negative* ceiling unusable, which is what it is for — but it also admits
 /// values above `i64::MAX`, and those parse-fail at Gate 2 and reject **every bundle the group
-/// accepts**, on every member, permanently, while the node starts normally and
-/// `/client/{group}/write` keeps answering 200. Clamping is what keeps the round trip total.
+/// accepts**, on every member, permanently, while the node starts normally and each publish is
+/// answered without an error but with every part `rejected`. Clamping is what keeps the round
+/// trip total.
 #[tokio::test]
 async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the_group() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1561,11 +1507,13 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
     .expect("single member did not become leader");
     let last_log_before = node.metrics().last_log_index;
 
-    let post = |size: usize| {
+    let ws_post =
+        |size: usize| post_event(&addr, "test.happened", "limit-test", vec![b'x'; size], &[]);
+    let http_post = |size: usize| {
         let addr = addr.clone();
         async move {
             reqwest::Client::new()
-                .post(format!("http://{addr}/client/{GROUP}/write"))
+                .post(format!("http://{addr}/events/v1/{GROUP}"))
                 .header(bundle::ES_EVENT_KIND, "test.happened")
                 .header(bundle::ES_ID, Uuid::now_v7().to_string())
                 .header(bundle::ES_TOPIC, "limit-test")
@@ -1573,13 +1521,25 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
                 .timeout(Duration::from_secs(30))
                 .send()
                 .await
-                .expect("http write")
+                .expect("http publish")
         }
     };
 
-    // A body exactly at the limit passes the transport, and the bundle composed from it (the body
-    // plus its headers) is over the limit, so Gate 1 refuses it.
-    let at_limit = post(limit).await;
+    // A body exactly at the limit passes the transport's own check, and the bundle composed from
+    // it (the body plus its headers) is over the limit, so the decoder's size check refuses it
+    // before Gate 1 runs. Both transports are checked, because each sets its own body limit from
+    // `--max-bundle-bytes`.
+    let at_limit = ws_post(limit)
+        .await
+        .expect_err("the size check must refuse it");
+    assert_eq!(at_limit.code, "rejected", "{at_limit:?}");
+    assert!(
+        at_limit
+            .message
+            .contains(&format!("over the {limit}-byte limit")),
+        "{at_limit:?}"
+    );
+    let at_limit = http_post(limit).await;
     assert_eq!(at_limit.status(), 400);
     let text = at_limit.text().await.expect("body");
     assert!(
@@ -1587,8 +1547,12 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         "{text}"
     );
 
-    // A body over the limit is refused by the transport before Gate 1 sees it.
-    assert_eq!(post(limit + 1).await.status(), 413);
+    // A body over the limit is refused by the transport before the decoder sees it.
+    let over = ws_post(limit + 1)
+        .await
+        .expect_err("the socket must refuse it");
+    assert_eq!(over.code, "too-large", "{over:?}");
+    assert_eq!(http_post(limit + 1).await.status(), 413);
 
     assert_eq!(
         node.metrics().last_log_index,
@@ -2246,7 +2210,7 @@ async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<
 /// 3. `add-learner` with the new id, then `promote-learners` with the new id.
 ///
 /// The recovered member must hold the events written before the wipe and while it was out, must
-/// serve them over `/client/{group}/read`, and must count toward the quorum.
+/// serve them over `/ws/v1`, and must count toward the quorum.
 #[tokio::test]
 async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2335,8 +2299,8 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
         .await
         .expect("submit after the promotion");
 
-    // The recovered member serves every event over HTTP, including the ones written before it
-    // existed.
+    // The recovered member serves every event over `/ws/v1`, including the ones written before
+    // it existed.
     let expected: Vec<&[u8]> = vec![
         b"before the wipe",
         b"while it was out",
@@ -2344,13 +2308,9 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     ];
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let served: Vec<StoredEvent> =
-                reqwest::get(format!("http://{}/client/{GROUP}/read", fresh.addr))
-                    .await
-                    .expect("http read")
-                    .json()
-                    .await
-                    .expect("decode read response");
+            let served = common::read_group(&fresh.addr, GROUP)
+                .await
+                .expect("ws read");
             if served.iter().map(|e| e.body.as_slice()).collect::<Vec<_>>() == expected {
                 break;
             }
@@ -2968,6 +2928,7 @@ async fn init_with_a_bootstrap_bundle_submits_it_once() {
     assert_eq!(status, 200, "{body}");
     let response: serde_json::Value = serde_json::from_str(&body).expect("json");
     assert_eq!(response["initialized"], true, "{response}");
+    assert!(response["bundle"]["index"].is_u64(), "{response}");
     let outcomes: Vec<_> = response["bundle"]["parts"]
         .as_array()
         .expect("bundle outcomes")
@@ -3280,16 +3241,19 @@ async fn two_groups_on_one_server_are_routed_independently() {
     }
 
     let id = Uuid::now_v7().to_string();
-    let write = http
-        .post(format!("http://{addr}/client/{one}/write"))
-        .header(bundle::ES_EVENT_KIND, "test.happened")
-        .header(bundle::ES_ID, &id)
-        .header(bundle::ES_TOPIC, "orders")
-        .body("x")
-        .send()
-        .await
-        .expect("http write");
-    assert_eq!(write.status(), 200);
+    let write = common::publish(
+        addr,
+        one,
+        &[
+            (bundle::ES_EVENT_KIND, "test.happened"),
+            (bundle::ES_ID, &id),
+            (bundle::ES_TOPIC, "orders"),
+        ],
+        "x",
+    )
+    .await
+    .expect("ws publish");
+    assert_eq!(write.outcome(0), "applied");
 
     let status_of = |path: String| {
         let http = http.clone();
@@ -3333,12 +3297,15 @@ async fn two_groups_on_one_server_are_routed_independently() {
     let unknown = Uuid::now_v7();
     for path in [
         format!("/cluster/{unknown}/metrics"),
-        format!("/client/{unknown}/read"),
         format!("/topics/v1/{unknown}/orders"),
         "/cluster/not-a-group/metrics".to_string(),
     ] {
         assert_eq!(status_of(path.clone()).await, 404, "{path}");
     }
+    let unknown_read = common::read_group(addr, unknown)
+        .await
+        .expect_err("an unknown group has nothing to read");
+    assert_eq!(unknown_read.code, "unknown-group", "{unknown_read:?}");
     let vote = http
         .post(format!("http://{addr}/raft/{unknown}/vote"))
         .send()
@@ -3590,7 +3557,10 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
         metrics.text().await.expect("body").contains("refused"),
         "the refusal says why"
     );
-    assert_eq!(get(format!("/client/{GROUP}/read")).await.status(), 503);
+    let refused_read = common::read_group(addr, GROUP)
+        .await
+        .expect_err("a refused group serves no reads");
+    assert_eq!(refused_read.code, "unavailable", "{refused_read:?}");
     let vote = http
         .post(format!("http://{addr}/raft/{GROUP}/vote"))
         .header(
@@ -3610,32 +3580,33 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
         "the refused group's RAFT routes are closed too"
     );
     assert_eq!(get(format!("/cluster/{other}/metrics")).await.status(), 200);
-    assert_eq!(get(format!("/client/{other}/read")).await.status(), 200);
+    common::read_group(addr, other)
+        .await
+        .expect("the other group still serves reads");
 }
 
-/// Posts one event to `/client/{GROUP}/write`, with its `es-*` headers on the request.
+/// Publishes one event to `GROUP` through `/ws/v1`, with `extra` beside its `es-*` headers.
 async fn post_event(
     addr: &str,
     kind: &str,
     topic: &str,
     body: Vec<u8>,
     extra: &[(&str, &str)],
-) -> reqwest::Response {
-    let mut request = reqwest::Client::new()
-        .post(format!("http://{addr}/client/{GROUP}/write"))
-        .header(bundle::ES_EVENT_KIND, kind)
-        .header(bundle::ES_ID, Uuid::now_v7().to_string())
-        .header(bundle::ES_TOPIC, topic);
-    for (name, value) in extra {
-        request = request.header(*name, *value);
-    }
-    request.body(body).send().await.expect("http write")
+) -> Result<common::Published, common::WsError> {
+    let id = Uuid::now_v7().to_string();
+    let mut headers = vec![
+        (bundle::ES_EVENT_KIND, kind),
+        (bundle::ES_ID, id.as_str()),
+        (bundle::ES_TOPIC, topic),
+    ];
+    headers.extend_from_slice(extra);
+    common::publish(addr, GROUP, &headers, body).await
 }
 
 /// A narrowed allow-list refuses a bundle with a kind it does not match, whole, before anything
 /// is proposed: a single event, and a multipart bundle where only one part is disallowed.
 #[tokio::test]
-async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
+async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member_with(
         19721,
@@ -3645,8 +3616,10 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
     )
     .await;
 
-    let allowed = post_event(&node.addr, "order.placed", "orders", b"x".to_vec(), &[]).await;
-    assert_eq!(allowed.status(), 200);
+    let allowed = post_event(&node.addr, "order.placed", "orders", b"x".to_vec(), &[])
+        .await
+        .expect("publish");
+    assert_eq!(allowed.outcome(0), "applied");
     let last_log_before = node.node.metrics().last_log_index;
 
     let refused = post_event(
@@ -3656,12 +3629,14 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
         b"{}".to_vec(),
         &[],
     )
-    .await;
-    assert_eq!(refused.status(), 400);
-    let text = refused.text().await.expect("body");
+    .await
+    .expect_err("the allow-list must refuse it");
+    assert_eq!(refused.code, "rejected", "{refused:?}");
     assert!(
-        text.contains(r#"event kind "events.evict_progress" is not allowed"#),
-        "{text}"
+        refused
+            .message
+            .contains(r#"event kind "events.evict_progress" is not allowed"#),
+        "{refused:?}"
     );
 
     let body = format!(
@@ -3674,31 +3649,27 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind_with_a_400() {
         id0 = Uuid::now_v7(),
         id1 = Uuid::now_v7(),
     );
-    let refused = reqwest::Client::new()
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
-        .body(body)
-        .send()
+    let content_type = ("content-type", "multipart/x-es-bundle; boundary=BOUNDARY");
+    let refused = common::publish(&node.addr, GROUP, &[content_type], body)
         .await
-        .expect("http write");
-    assert_eq!(refused.status(), 400);
-    let text = refused.text().await.expect("body");
+        .expect_err("the allow-list must refuse the whole bundle");
+    assert_eq!(refused.code, "rejected", "{refused:?}");
     assert!(
-        text.contains(r#"part 1: event kind "user.signed_up" is not allowed"#),
-        "{text}"
+        refused
+            .message
+            .contains(r#"part 1: event kind "user.signed_up" is not allowed"#),
+        "{refused:?}"
     );
 
-    // A body that does not decode is still a 400 with the list installed, not a 500.
-    let malformed = reqwest::Client::new()
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header("content-type", "multipart/x-es-bundle; boundary=BOUNDARY")
-        .body("no boundary here")
-        .send()
+    // A body that does not decode is still `rejected` with the list installed, not `internal`.
+    let malformed = common::publish(&node.addr, GROUP, &[content_type], "no boundary here")
         .await
-        .expect("http write");
-    assert_eq!(malformed.status(), 400);
-    let text = malformed.text().await.expect("body");
-    assert!(text.contains("malformed bundle"), "{text}");
+        .expect_err("a body that does not decode must be refused");
+    assert_eq!(malformed.code, "rejected", "{malformed:?}");
+    assert!(
+        malformed.message.contains("malformed bundle"),
+        "{malformed:?}"
+    );
 
     assert_eq!(
         node.node.metrics().last_log_index,
@@ -3724,19 +3695,21 @@ async fn a_part_with_no_kind_passes_the_allow_list_and_is_refused_by_gate_1() {
     )
     .await;
 
-    let refused = reqwest::Client::new()
-        .post(format!("http://{}/client/{GROUP}/write", node.addr))
-        .header(bundle::ES_ID, Uuid::now_v7().to_string())
-        .header(bundle::ES_TOPIC, "orders")
-        .body("x")
-        .send()
-        .await
-        .expect("http write");
-    assert_eq!(refused.status(), 400);
-    let text = refused.text().await.expect("body");
+    let id = Uuid::now_v7().to_string();
+    let refused = common::publish(
+        &node.addr,
+        GROUP,
+        &[(bundle::ES_ID, &id), (bundle::ES_TOPIC, "orders")],
+        "x",
+    )
+    .await
+    .expect_err("Gate 1 must refuse it");
+    assert_eq!(refused.code, "rejected", "{refused:?}");
     assert!(
-        text.contains(&format!("missing required {}", bundle::ES_EVENT_KIND)),
-        "{text}"
+        refused
+            .message
+            .contains(&format!("missing required {}", bundle::ES_EVENT_KIND)),
+        "{refused:?}"
     );
     assert!(stored_kinds(&node).await.is_empty());
 }
@@ -3755,19 +3728,21 @@ async fn an_allow_all_kind_list_allows_everything() {
     )
     .await;
 
-    let ordinary = post_event(&node.addr, "order.placed", "orders", b"x".to_vec(), &[]).await;
-    assert_eq!(ordinary.status(), 200);
+    let ordinary = post_event(&node.addr, "order.placed", "orders", b"x".to_vec(), &[])
+        .await
+        .expect("publish");
+    assert_eq!(ordinary.outcome(0), "applied");
 
     let request = evict::EvictRequestBody::new(Uuid::now_v7().to_string(), "physical");
-    let reserved = post_event(
+    post_event(
         &node.addr,
         evict::EVENTS_EVICT_IMMEDIATELY,
         evict::EVICT_TOPIC,
         request.encode(),
         &[("content-type", "application/json")],
     )
-    .await;
-    assert_eq!(reserved.status(), 200);
+    .await
+    .expect("publish");
 
     assert_eq!(
         stored_kinds(&node).await,
@@ -3787,8 +3762,8 @@ async fn stored_kinds(node: &TestNode) -> Vec<String> {
 }
 
 /// The TTL and purge loops propose their chunks through `submit_bundle`, not through
-/// `/client/{group}/write`, and `apply()` writes the purge's progress and completion events itself. So
-/// a list that refuses the internal kinds from clients leaves both loops working.
+/// `POST /events/v1/{group}` or `/ws/v1`, and `apply()` writes the purge's progress and completion
+/// events itself. So a list that refuses the internal kinds from clients leaves both loops working.
 #[tokio::test]
 async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3810,27 +3785,25 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
         b"{}".to_vec(),
         &[],
     )
-    .await;
-    assert_eq!(
-        refused.status(),
-        400,
-        "the allow-list should refuse events.ttl_chunk from a client"
-    );
-    let text = refused.text().await.expect("body");
+    .await
+    .expect_err("the allow-list should refuse events.ttl_chunk from a client");
+    assert_eq!(refused.code, "rejected", "{refused:?}");
     assert!(
-        text.contains(r#"event kind "events.ttl_chunk" is not allowed"#),
-        "{text}"
+        refused
+            .message
+            .contains(r#"event kind "events.ttl_chunk" is not allowed"#),
+        "{refused:?}"
     );
 
-    let expiring = post_event(
+    post_event(
         &node.addr,
         "test.happened",
         "ttl-test",
         b"x".to_vec(),
         &[(bundle::ES_TTL, "1")],
     )
-    .await;
-    assert_eq!(expiring.status(), 200);
+    .await
+    .expect("publish");
     tokio::time::sleep(Duration::from_millis(5)).await;
     let proposed = TtlManager::new(node.node.clone())
         .run_once()
@@ -3845,15 +3818,15 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
         .await
         .expect("submit root");
     let request = evict::EvictRequestBody::new(root.to_string(), "physical");
-    let requested = post_event(
+    post_event(
         &node.addr,
         evict::EVENTS_EVICT_IMMEDIATELY,
         evict::EVICT_TOPIC,
         request.encode(),
         &[("content-type", "application/json")],
     )
-    .await;
-    assert_eq!(requested.status(), 200);
+    .await
+    .expect("publish");
 
     PurgeManager::new(node.node.clone())
         .run_once()

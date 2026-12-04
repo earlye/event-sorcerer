@@ -143,7 +143,7 @@ impl StateMachineStore {
         self.receiving.clone().lock_owned().await
     }
 
-    /// Every stored event, in position order — what the client harness polls to confirm
+    /// Every stored event, in position order — what tests poll to confirm
     /// convergence, and the state a checkpoint carries.
     pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
         let conn = self.db.read().await?;
