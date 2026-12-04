@@ -35,3 +35,26 @@ Open questions:
   `store_event`.
 - `event-sorcerer-sdk/src/storage/event_store.rs` — `StoredEvent`,
   `es_events` schema.
+
+## Grill Log
+
+### 2026-12-04
+
+- Finding: the RAFT log does not hold the client's bytes either.
+  `submit_bundle` (`node.rs:406–431`) decodes the submission, stamps
+  `es-ingested-at`/`es-governing-ttl`, and re-encodes it with
+  `bundle::encode`: names lowercased, values trimmed, folds joined,
+  preamble/epilogue dropped, a fresh boundary, and an unwrapped event
+  wrapped. Part bodies survive byte-identical.
+- Q: Where are the raw bytes preserved first? — A: The leader stops
+  re-encoding. It only prepends its own generated headers to the bytes
+  that the client sent, appends that to its log immediately, and then
+  seeks quorum. The submit path rejects with 400 Bad Request any
+  header name that is not lowercase, and any incorrect
+  `content-length`, so that prepending is enough to keep the bytes
+  byte-identical. The current re-encoding keeps header intent, so it
+  was not wrong, only lossy.
+- Q: Crypto-shredding of the retained bytes? — A: Not needed in the
+  foreseeable future, but medical-record use cases would need it.
+  Tracked as `issue-01a24292-fef2-775c-b32b-385617b7de26-crypto-shred-event-data.md`,
+  committed in this PR.
