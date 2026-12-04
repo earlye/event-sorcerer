@@ -188,3 +188,12 @@ projection feature is built beyond TTL eviction from
   which a peer session is grilling and implementing; the two sessions
   are coordinating on who builds the shared pieces (the upsert path and
   checkpoint support, if the registry is itself a projection type).
+- Q: What happens to a `projection-entry.*` write whose
+  `es-source-index` doesn't outrank the stored row's? — A: It is a
+  silent no-op recorded as **Applied**, not Rejected: it is a normal
+  race between projector replicas. That holds only because every
+  `projection-entry.upserted` is a full-entity replace (settled
+  2026-07-16, no PATCH); a column-level write that lost a race would
+  lose data, which is why partial writes stay out. `es-source-index`
+  is required on every `projection-entry.*` write, and Gate 1 checks
+  that it is a non-negative integer.
