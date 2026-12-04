@@ -66,6 +66,15 @@ use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
+/// A client's MIME message that [`EventSorcererNode::decode_submission`] has checked and decoded,
+/// ready for [`EventSorcererNode::submit_decoded`]. It keeps the message, because the message as
+/// sent is what the leader proposes.
+pub struct Submission<'a> {
+    message: &'a [u8],
+    /// The decoded message, which borrows from it.
+    pub bundle: Bundle<'a>,
+}
+
 /// What [`EventSorcererNode::new`] takes: one instance's membership in one group. An instance in
 /// several groups runs one node per group.
 ///
@@ -326,9 +335,9 @@ impl EventSorcererNode {
         self
     }
 
-    /// Publishes a bundle supplied as an encoded MIME message — the raw `POST` body, or a
-    /// WebSocket frame's payload. Decodes it with [`Self::decode_submission`] and delegates to
-    /// [`Self::submit_bundle`].
+    /// Publishes a bundle supplied as a MIME message — the raw `POST` body, or a WebSocket
+    /// frame's payload. Checks it with [`Self::decode_submission`] and proposes it with
+    /// [`Self::submit_decoded`].
     ///
     /// Failures are real [`RejectionReport`]s, not look-alike strings, so a transport can
     /// classify them by downcast and answer 400 rather than 500.
@@ -336,15 +345,19 @@ impl EventSorcererNode {
     /// Like [`Self::submit_bundle`], this does not refuse cluster-internal event kinds; its docs
     /// list them.
     pub async fn submit(&self, message: Vec<u8>) -> anyhow::Result<AppResponse> {
-        let bundle = self.decode_submission(&message)?;
-        self.submit_bundle(bundle).await
+        let submission = self.decode_submission(&message)?;
+        self.submit_decoded(submission).await
     }
 
-    /// Applies this node's byte and part limits to an encoded MIME message, then decodes it.
+    /// Applies this node's byte and part limits to a client's MIME message, decodes it, and runs
+    /// the checks that need the bytes as sent ([`bundle::validate::submission_checks`]).
     ///
     /// This is the first half of [`Self::submit`], for a caller that needs to inspect the
-    /// decoded bundle before handing it to [`Self::submit_bundle`] without decoding twice.
-    pub fn decode_submission<'a>(&self, message: &'a [u8]) -> Result<Bundle<'a>, RejectionReport> {
+    /// decoded bundle before handing it to [`Self::submit_decoded`] without decoding twice.
+    pub fn decode_submission<'a>(
+        &self,
+        message: &'a [u8],
+    ) -> Result<Submission<'a>, RejectionReport> {
         // Both limits are checked before `decode` allocates anything, because both bound work
         // `decode` would otherwise already have done.
         //
@@ -368,12 +381,43 @@ impl EventSorcererNode {
             }
         }
 
-        bundle::decode(message).map_err(|e| {
+        let (bundle, spans) = bundle::decode_with_spans(message).map_err(|e| {
             RejectionReport::single(Rejection::submission(format!("malformed bundle: {e}")))
-        })
+        })?;
+        let rejections = bundle::validate::submission_checks(message, &spans);
+        if !rejections.is_empty() {
+            return Err(RejectionReport::new(rejections));
+        }
+        Ok(Submission { message, bundle })
+    }
+
+    /// Runs Gate 1 on a client's checked submission, stamps it, and proposes it as one RAFT log
+    /// entry.
+    ///
+    /// The message is not re-encoded. The stamp headers are prepended to the bytes that the
+    /// client sent ([`bundle::prepend_headers`]), so the log entry holds those bytes exactly, and
+    /// `apply()` stores them in `es_bundles`. Decoding the stamped message gives the bundle that
+    /// Gate 1 judged, plus the stamps on its outer headers: prepending adds header lines to the
+    /// outer block and changes nothing after it. An unwrapped single event has only one header
+    /// block, so the stamps join the event's own lines there, and `decode` sorts them back to the
+    /// outer headers. [`Self::decode_submission`]'s checks are what make the client's bytes safe
+    /// to keep as they are.
+    ///
+    /// See [`Self::submit_bundle`] for why Gate 1 runs before the stamps are added, and for the
+    /// event kinds that neither path refuses.
+    pub async fn submit_decoded(&self, submission: Submission<'_>) -> anyhow::Result<AppResponse> {
+        let Submission { message, bundle } = submission;
+        self.gate_one(&bundle)?;
+        let stamps = self.stamps().await?;
+        self.propose(bundle::prepend_headers(&stamps, message))
+            .await
     }
 
     /// Runs Gate 1, stamps the bundle, and proposes it as one RAFT log entry.
+    ///
+    /// This is the path for bundles that the cluster builds itself (TTL and evict chunks,
+    /// bootstrap bundles): they have no client bytes to keep, so the bundle is encoded. A
+    /// client's message goes through [`Self::submit_decoded`] instead.
     ///
     /// Ordering matters and is not incidental:
     ///
@@ -383,15 +427,13 @@ impl EventSorcererNode {
     ///    entry, never `now()` re-read in `apply()`; replicas reading their own clocks would
     ///    compute different `delete_after` values and diverge.
     /// 3. **Then encode, once**, and check the byte limit against that — the entry actually
-    ///    replicated, which is the thing worth bounding. An earlier version encoded a second
-    ///    time purely to measure the pre-stamp form, doubling transient allocation on the publish
-    ///    path to avoid counting a ~40-byte header.
+    ///    replicated, which is the thing worth bounding.
     ///
-    /// The stamped `Bundle` is therefore a faithful parse of the replicated message, so a
-    /// leader may reuse it for its own apply instead of re-parsing. The invariant that makes
-    /// that sound is `decode(encode(b)).parts == b.parts`, with outer headers preserved except
-    /// for `Content-Type`, which [`bundle::encode`] owns — see its docs, and the codec's
-    /// round-trip tests.
+    /// Gate 1 judged the bundle before it was encoded, and every member applies the encoded
+    /// form, so the two must hold the same parts. The invariant that makes that sound is
+    /// `decode(encode(b)).parts == b.parts`, with outer headers preserved except for
+    /// `Content-Type`, which [`bundle::encode`] owns — see its docs, and the codec's round-trip
+    /// tests.
     ///
     /// Neither this nor [`Self::submit`] refuses cluster-internal event kinds:
     /// `events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
@@ -403,26 +445,37 @@ impl EventSorcererNode {
     /// `events.evict_immediately` is not on this list: clients may publish it, and the SDK does
     /// not check roles.
     pub async fn submit_bundle(&self, mut bundle: Bundle<'_>) -> anyhow::Result<AppResponse> {
+        self.gate_one(&bundle)?;
+        for (name, value) in self.stamps().await?.iter() {
+            bundle.headers.set(name.to_string(), value.to_string());
+        }
+        self.propose(bundle::encode(&bundle)).await
+    }
+
+    fn gate_one(&self, bundle: &Bundle) -> Result<(), RejectionReport> {
         let validators: Vec<&dyn BundleValidator> =
             self.validators.iter().map(AsRef::as_ref).collect();
-        gate_one(&bundle, &self.limits, &validators)?;
+        gate_one(bundle, &self.limits, &validators)
+    }
 
-        bundle
-            .headers
-            .set(bundle::ES_INGESTED_AT, now_millis().to_string());
+    /// The leader's stamp headers: `es-ingested-at`, and `es-governing-ttl` when the group has a
+    /// ceiling. An unset ceiling stamps nothing rather than stamping a sentinel: absence already
+    /// means unlimited at Gate 2, and a sentinel would be a second spelling of the same fact.
+    async fn stamps(&self) -> anyhow::Result<bundle::Headers<'static>> {
+        let mut stamps = bundle::Headers::new();
+        stamps.push(bundle::ES_INGESTED_AT, now_millis().to_string());
         if let Some(governing_ttl) = self.governing_ttl().await? {
-            bundle
-                .headers
-                .set(bundle::ES_GOVERNING_TTL, governing_ttl.to_string());
+            stamps.push(bundle::ES_GOVERNING_TTL, governing_ttl.to_string());
         }
-        // An unset ceiling stamps nothing rather than stamping a sentinel: absence already means
-        // unlimited at Gate 2, and a sentinel would be a second spelling of the same fact.
-        let message = bundle::encode(&bundle);
+        Ok(stamps)
+    }
 
+    /// Checks the byte limit against the stamped message, the entry actually replicated, and
+    /// proposes it.
+    async fn propose(&self, message: Vec<u8>) -> anyhow::Result<AppResponse> {
         if let Some(rejection) = check_encoded_size(message.len(), &self.limits) {
             return Err(RejectionReport::single(rejection).into());
         }
-
         let resp = self
             .raft
             .client_write(AppRequest {
@@ -1242,6 +1295,55 @@ mod tests {
             CleanupStep::Snapshot,
             "the purge through 10 has landed"
         );
+    }
+
+    /// The leader proposes the client's bytes as sent, with only its stamp headers prepended, so
+    /// the bundle that `apply()` stores is the client's message byte for byte after the stamps.
+    /// Header order, spacing and the body framing all survive, where an encode would rewrite
+    /// them.
+    #[tokio::test]
+    async fn a_submission_is_logged_as_sent_with_the_stamps_in_front() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        node.bootstrap(BTreeMap::from([node.self_as_member()]))
+            .await
+            .expect("bootstrap");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while node.metrics().current_leader.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("single member did not become leader");
+
+        let id = uuid::Uuid::now_v7();
+        let message = format!(
+            "es-topic: orders\r\nx-client-note: first\r\nes-event-kind: test.happened\r\n\
+             es-id: {id}\r\nx-client-spacing:   kept\r\n\r\nthe body, as sent"
+        )
+        .into_bytes();
+
+        node.submit(message.clone()).await.expect("submit");
+
+        let bundles = node.state_machine.bundles_for_test().await;
+        let logged = bundles
+            .iter()
+            .find(|row| row.bytes.ends_with(&message))
+            .expect("the client's bytes, unchanged, at the end of a stored bundle");
+        let stamps = std::str::from_utf8(&logged.bytes[..logged.bytes.len() - message.len()])
+            .expect("the stamps are text");
+        assert!(stamps.starts_with("es-ingested-at: "), "{stamps:?}");
+        for line in stamps.split_terminator("\r\n") {
+            assert!(
+                line.starts_with("es-ingested-at: ") || line.starts_with("es-governing-ttl: "),
+                "{line:?}"
+            );
+        }
+        let event = node
+            .read_event("orders", &id.to_string())
+            .await
+            .expect("read")
+            .expect("stored");
+        assert_eq!(event.body, b"the body, as sent");
     }
 
     /// A cleanup step discards staging that openraft would refuse, before anything else, and the
