@@ -73,8 +73,19 @@ asProjection: true }`, so there is nothing to write into until that
 lands. The design is settled (see the 2026-12-03 Grill Log); what
 remains is implementation.
 
-Work division agreed with the registry session (tentative until its
-own grill confirms it):
+Work division agreed with the registry session, confirmed by its
+grill (2026-12-03). Facts from that grill that shape this work: the
+registry is the reserved projection type `es_topics` (table
+`es_topics_projections`), declared only in the bootstrap bundle; a
+group without it has no projection types (`asProjection: true` is
+Rejected). Projection-type names match `^[a-z][a-z0-9_]{0,62}$` and
+are never `es`/`es_*` (except `es_topics`). `asProjection` cannot
+change after `topic.created`. Each `{name}_projections` table has `id`
+PK, source index, headers BLOB, body BLOB, nullable `delete_after`;
+entities are unstructured MIME documents (indexed/unique fields moved
+to `issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`).
+The registry does not announce applied writes, so the live feed for
+subscriptions is built here.
 
 - **Registry builds:** topic-name validation and the topic-to-table
   mapping (including rejecting names that would collide with the
@@ -82,10 +93,7 @@ own grill confirms it):
   directly); creating `{type}_projections` when `topic.created {
   asProjection: true }` is applied; a shared helper that upserts or
   deletes a row under the `es-source-index` guard; a lookup that says
-  whether a topic is a projection type. Checkpoint support for
-  `*_projections` must ship with whichever issue lands first —
-  probably the registry, since this one is blocked on it; not yet
-  confirmed.
+  whether a topic is a projection type.
 - **This issue builds:**
   1. `projection-entry.upserted` / `.deleted` and `es-source-index`
      constants; Gate 1 requires the header on every
@@ -102,13 +110,16 @@ own grill confirms it):
   4. `/ws/v1` subscriptions to a projection type: buffer the live feed
      of applied projection writes, send current rows, drain, continue;
      resend current rows if the buffer overflows.
-  5. Checkpoint support, if the registry did not take it.
+  5. Checkpoint support: checkpoints carry, and snapshot install
+     restores, every table the registry lists as a projection type
+     (including `es_topics_projections`).
 
 Out of scope, tracked elsewhere: `?query=` filtering, `order by`, and
 `left-view` (`issue-019f6c0c-...-query-filter-grammar.md`); per-type
 `consensus: bypass`
 (`issue-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`);
-indexed or unique projected fields (registry `fields`).
+indexed or unique projected fields
+(`issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`).
 
 ## Grill Log
 
