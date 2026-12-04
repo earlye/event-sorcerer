@@ -1,0 +1,31 @@
+# TTL expiry of projection rows is not announced to subscribers
+
+## Context
+
+Filed on behalf of the projections-api session after PR #48 merged. PR #48 implemented ADR 0010 projection types. The design history is in `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md` (Grill Logs 2026-12-03 and 2026-12-04), and `api/src/routes/ws.rs`'s module docs list the known gaps.
+
+TTL eviction (`projection-entry.ttl_chunk`) removes expired projection
+rows and expired tombstones (per-type `tombstoneTtlMillis`; unset means
+tombstones are kept forever). It sends no `projection-entry.deleted` on
+the live feed, so `/ws/v1` subscribers keep the expired rows in their
+copy.
+
+## Open questions
+
+- Which `es-source-index` should an expiry carry? Writes are ordered
+  by the `es-source-index` guard, so the value decides whether a client
+  applies the delete.
+- Should expiry of a tombstone be announced at all, or only expiry of a
+  live row?
+
+## Related
+
+- `issue-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md` — if a resend can replace the client's rows, a lagging
+  subscriber's expired rows are cleared on resend. Subscribers that never
+  lag still need this issue.
+
+## Relevant files
+
+- `api/src/routes/ws.rs` — the live feed and its module docs.
+- `docs/adr/0005-log-driven-ttl-eviction.md` — eviction derives from the
+  log, never from `now()`.
