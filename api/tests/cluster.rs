@@ -3996,7 +3996,8 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     let leader = nodes[0].node.metrics().current_leader;
     let stopped = nodes
         .iter()
-        .find(|n| Some(n.id) != leader)
+        // Not `nodes[0]`, which `health_records` asks for the leader.
+        .find(|n| Some(n.id) != leader && n.id != nodes[0].id)
         .expect("a follower");
     stopped.kill().await;
     tokio::time::timeout(Duration::from_secs(20), async {
