@@ -179,3 +179,12 @@ projection feature is built beyond TTL eviction from
   reuse the existing `/ws/v1` feed, because that feed pages through
   `es_events` and ADR 0010 decision 2 keeps upserts out of it; it needs
   a live feed of applied projection writes.
+- Q: How does a topic become a projection type before the topic
+  registry exists — create `{type}_projections` on the first
+  `projection-entry.*` write? — A: No. A topic becomes a projection
+  type only through the registry (`topic.created { asProjection: true
+  }`). Creating the table on the first write was rejected. This issue
+  is blocked on `issue-01a214ba-...-4f90a17e2679-topic-registry-and-ttl-recalculation.md`,
+  which a peer session is grilling and implementing; the two sessions
+  are coordinating on who builds the shared pieces (the upsert path and
+  checkpoint support, if the registry is itself a projection type).
