@@ -527,12 +527,15 @@ pub fn stage(conn: &Conn, event: StoredEvent) -> Result<(), LimboError> {
     stmt.run_ignore_rows()
 }
 
-/// Discard the checkpoint being received.
+/// Discard the checkpoint being received: its events, and its projection rows
+/// (`crate::storage::projection::STAGING_TABLE`).
 pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
-    conn.execute(Sql::new("DELETE FROM es_checkpoint_staging")?)
+    conn.execute(Sql::new("DELETE FROM es_checkpoint_staging")?)?;
+    crate::storage::projection::clear_staging(conn)
 }
 
-/// Replace the whole store with the staged checkpoint's events, and empty the staging table.
+/// Replace the whole store with the staged checkpoint's events, and empty both staging tables.
+/// A checkpoint install copies the staged projection rows first.
 ///
 /// A checkpoint carries events only; `es_link_edges` is rebuilt from their stored `es-links`.
 /// Events are restored in position order, each followed by its own edges, so the skip rule in
@@ -721,11 +724,10 @@ impl std::fmt::Display for ChunkError {
 /// # The target's column contract
 ///
 /// Every eviction target must carry an `id` primary key and a nullable `delete_after`. The event
-/// store does by construction; a `{type}_projections` table is the projections API's to create,
-/// and this is the contract it has to meet. A target missing either column makes this statement
-/// fail, and that failure would escape `apply()` *deterministically on every member* — a poison
-/// pill rather than a local fault, which is the one outcome this module cannot absorb. Nothing
-/// builds those tables yet, so the constraint is recorded here rather than enforced.
+/// store does by construction, and so does a `{type}_projections` table, which
+/// `crate::storage::projection::create_table` creates. A target missing either column makes this
+/// statement fail, and that failure would escape `apply()` *deterministically on every member* —
+/// a poison pill rather than a local fault, which is the one outcome this module cannot absorb.
 pub fn chunk(
     conn: &Conn,
     table: &str,
