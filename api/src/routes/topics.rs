@@ -150,6 +150,16 @@ async fn links_response(
     id: &str,
     link_key: Option<&str>,
 ) -> Result<Response, Rejection> {
+    let projection_type = node
+        .projection_type_of(topic)
+        .await
+        .map_err(|e| internal("topics/read_links", topic, e))?;
+    if projection_type.is_some() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("topic {topic:?} is a projection type, whose rows have no links"),
+        ));
+    }
     let links = node
         .links_to(topic, id, link_key)
         .await
@@ -340,7 +350,8 @@ pub(super) fn envelope_headers(event: &StoredEvent) -> anyhow::Result<Headers<'s
     Ok(out)
 }
 
-/// The headers that every projection entry starts with: [`event_sorcerer_sdk::topic::REBUILT_HEADERS`].
+/// The headers that every projection entry starts with:
+/// [`event_sorcerer_sdk::topic::REBUILT_HEADERS`].
 pub(super) fn projection_entry_headers(
     projection_type: &ProjectionType,
     kind: &'static str,

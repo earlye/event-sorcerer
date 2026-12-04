@@ -22,8 +22,7 @@ dropped. The Grill Log below uses the older kind names
 `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
 The write path, the reads and the subscriptions are built; see Next
-steps. The admin
-UI's "group topology with member health/metrics graphs" view is
+steps. The admin UI's "group topology with member health/metrics graphs" view is
 described in vision.md's Observability section as "a live view over a
 metrics topic plus a 'current health' projection built from it, exactly
 like any other projection" — it needs this API (and a projection
@@ -70,6 +69,10 @@ Items 1 to 4 below are built. Open, for the user to decide:
 - Whether a delete leaves a record. Today it does not, so a later
   upsert with a lower `es-source-index` than the delete's writes the
   row again.
+- Whether a subscription to a topic that the serving member does not
+  yet know as a projection type should end with an error once it
+  learns. Today it stays an ordinary topic subscription, which sends
+  `caught-up` and then none of the type's rows.
 - Whether `es-ttl` on a projection write is rejected at Gate 1 or
   dropped. Today it is accepted, has no effect (a row expires by its
   type's TTL), and is kept in the stored headers that reads return.
@@ -113,16 +116,19 @@ go on it too.
   3. Reads on `/topics/v1/{group}/{topic}[/entry/{id}]` for projection
      types: `es-id` order, `after`/`length` paging, 400 for
      `since`/`until`/`?query=`, rows shaped as `multipart/mixed` parts.
-  4. `/ws/v1` subscriptions to a projection type: buffer the live feed
-     of applied projection writes, send current rows, drain, continue;
-     resend current rows if the buffer overflows.
+  4. `/ws/v1` subscriptions to a projection type: attach to the live
+     feed of applied projection writes, then send the current rows a
+     page at a time. After each page, send the feed's writes to rows
+     already sent and drop those to rows still to come, which a later
+     page reads. Then `caught-up`, then live writes. Resend the current
+     rows if the feed overflows between two reads of it.
   5. Checkpoint support: built with the registry. Checkpoints carry
      every table that the registry lists as a projection type.
 
 Registry API that this builds on:
 
-- `topic::projection_table(&str) -> String` (replaces
-  `ttl::projection_table`), `topic::check_projection_type_name`, and
+- `topic::projection_table(&str) -> String`,
+  `topic::check_projection_type_name`, and
   `topic::ProjectionType` (checked name; `.table()`, `.name()`,
   `.is_registry()`).
 - `storage::projection::{create_table, upsert_row, delete_row,

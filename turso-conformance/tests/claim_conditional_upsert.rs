@@ -119,9 +119,9 @@ fn the_guard_applies_per_row() {
     assert_eq!(rows(&conn), vec![row("a", 5, "a5"), row("b", 2, "b2")]);
 }
 
-/// Inside an open transaction, as a batch of writes would run it: a stale write in the
-/// middle of a batch neither errors nor aborts the transaction, and the batch's
-/// other writes commit.
+/// Inside an open transaction, as a batch of writes would run it: a stale write
+/// in the middle of a batch neither errors nor aborts the transaction, and the
+/// batch's other writes commit.
 #[test]
 fn a_stale_write_does_not_abort_its_transaction() {
     let (_scratch, conn) = setup("conditional-upsert-transaction");

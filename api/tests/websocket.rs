@@ -1161,64 +1161,75 @@ async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
     assert_eq!(header(&error, "es-meta-sub"), "rows");
 }
 
-/// Writes made while the current rows are being sent all reach the subscriber: one to a row in
-/// the first page, one to a row in the last page, a new row, and a delete. A client that applies
-/// each document in arrival order, skipping an upsert with a lower source index, ends with the
-/// current state.
+/// A subscriber's copy of a projection type's rows: each row's source index and body.
+type Rows = BTreeMap<String, (u64, Vec<u8>)>;
+
+/// Applies `document` as the module doc of `ws.rs` tells a client to: in arrival order, skipping
+/// an upsert whose source index is lower than the row's.
+fn apply_entry(rows: &mut Rows, document: &Document) {
+    let id = header(document, bundle::ES_ID).to_string();
+    let index: u64 = header(document, bundle::ES_SOURCE_INDEX)
+        .parse()
+        .expect("index");
+    if header(document, bundle::ES_EVENT_KIND) == PROJECTION_ENTRY_DELETED {
+        rows.remove(&id);
+    } else if rows.get(&id).is_none_or(|(held, _)| *held <= index) {
+        rows.insert(id, (index, document.body.to_vec()));
+    }
+}
+
+/// Writes made after subscribing reach the subscriber, whether they arrive before or after
+/// `caught-up`: to the first row, to the last row of each full page, to the last row, a new row,
+/// and a delete. A client that applies each document in arrival order ends with the current
+/// state.
+///
+/// The rows are large, so that the server most likely blocks partway through sending them while
+/// the test is not reading, and the writes commit while the current rows are still being sent.
+/// That is the case in which the server drops a write to a row still to come; `row_sent`'s unit
+/// tests pin the rule itself.
 #[tokio::test]
-async fn writes_during_the_current_rows_reach_the_subscriber() {
+async fn writes_after_subscribing_reach_the_subscriber() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let ids = sorted_ids(201);
     let (new, ids) = (&ids[200], &ids[..200]);
-    let parts: Vec<_> = ids.iter().map(|id| upserted(id, 1, "old")).collect();
-    common::post_applied(&server.addr, GROUP, &parts).await;
+    let large = "x".repeat(48 * 1024);
+    for chunk in ids.chunks(16) {
+        let parts: Vec<_> = chunk.iter().map(|id| upserted(id, 1, &large)).collect();
+        common::post_applied(&server.addr, GROUP, &parts).await;
+    }
 
     let mut socket = server.connect().await;
     subscribe(&mut socket, &widgets_subscription("rows")).await;
-    let mut rows: BTreeMap<String, (u64, Vec<u8>)> = BTreeMap::new();
-    let mut apply = |document: &Document| {
-        let id = header(document, bundle::ES_ID).to_string();
-        let index: u64 = header(document, bundle::ES_SOURCE_INDEX)
-            .parse()
-            .expect("index");
-        if header(document, bundle::ES_EVENT_KIND) == PROJECTION_ENTRY_DELETED {
-            rows.remove(&id);
-        } else if rows.get(&id).is_none_or(|(held, _)| *held <= index) {
-            rows.insert(id, (index, document.body.to_vec()));
-        }
-        rows.clone()
-    };
-    apply(&receive(&mut socket).await);
-    common::post_applied(
-        &server.addr,
-        GROUP,
-        &[
-            upserted(&ids[0], 2, "first"),
-            upserted(&ids[199], 2, "last"),
-            upserted(new, 1, "new"),
-            deleted(&ids[100], 2),
-        ],
-    )
-    .await;
+    let mut rows = Rows::new();
+    apply_entry(&mut rows, &receive(&mut socket).await);
+    let changed = [0, 63, 127, 199];
+    let mut parts: Vec<_> = changed
+        .iter()
+        .map(|&row| upserted(&ids[row], 2, "changed"))
+        .collect();
+    parts.push(upserted(new, 1, "new"));
+    parts.push(deleted(&ids[100], 2));
+    common::post_applied(&server.addr, GROUP, &parts).await;
 
-    let expected = |rows: &BTreeMap<String, (u64, Vec<u8>)>| {
+    let body = |rows: &Rows, id: &String| rows.get(id).map(|(_, body)| body.clone());
+    let expected = |rows: &Rows| {
         rows.len() == 200
-            && rows[&ids[0]].1 == b"first"
-            && rows[&ids[199]].1 == b"last"
-            && rows[new].1 == b"new"
+            && changed
+                .iter()
+                .all(|&row| body(rows, &ids[row]).as_deref() == Some(b"changed".as_slice()))
+            && body(rows, new).as_deref() == Some(b"new".as_slice())
             && !rows.contains_key(&ids[100])
     };
     let mut caught_up = false;
-    let mut current = BTreeMap::new();
-    while !(caught_up && expected(&current)) {
+    while !(caught_up && expected(&rows)) {
         let document = receive(&mut socket).await;
         if op(&document) == "caught-up" {
             assert!(!caught_up, "one caught-up");
             caught_up = true;
         } else {
-            current = apply(&document);
+            apply_entry(&mut rows, &document);
         }
     }
 }

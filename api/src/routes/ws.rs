@@ -79,23 +79,28 @@
 //! to the group's live feed of applied projection writes first, then sends the current rows in
 //! `es-id` order, a page at a time. After each page it sends the writes that the feed holds for
 //! rows already sent, and drops those for rows still to come, which a later page reads. Then it
-//! sends `caught-up`, then each write as it is applied. A row or an upsert is sent as a document shaped like the
-//! `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a delete as
-//! `es-id`, `es-topic`, `es-event-kind: projection-entry.deleted` and `es-source-index` with no
-//! body; each carries `es-meta-sub`. A row can arrive more than once, from the current rows and
-//! from the feed. The client applies each document in the order it arrives, and skips an upsert
-//! whose `es-source-index` is lower than that of the row it holds; a write of equal index is
-//! applied. The registry type, `es_topics`, works the same way: each `topic.created`,
-//! `topic.changed` and topic auto-create is sent as an upsert of the topic's row, at the index of
-//! the entry that made it, so two such writes in one entry share an index.
+//! sends `caught-up`, then each write as it is applied. A row or an upsert is sent as a document
+//! shaped like the `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a
+//! delete as `es-id`, `es-topic`, `es-event-kind: projection-entry.deleted` and
+//! `es-source-index` with no body; each carries `es-meta-sub`. A row can arrive more than once,
+//! from the current rows and from the feed. The client applies each document in the order it
+//! arrives, and skips an upsert whose `es-source-index` is lower than that of the row it holds; a
+//! write of equal index is applied. The registry type, `es_topics`, works the same way: each
+//! `topic.created`, `topic.changed` and topic auto-create is sent as an upsert of the topic's row,
+//! at the index of the entry that made it, so two such writes in one entry share an index.
 //!
 //! Rows that TTL eviction deletes are not sent: a subscriber keeps an expired row until it
 //! subscribes again or is sent the current rows again.
 //!
-//! The feed carries the group's projection writes of every type. A subscription that falls more
-//! than `PROJECTION_FEED_CAPACITY` of them behind between two of its steps, or whose member
-//! installs a checkpoint, is sent the current rows again, then `caught-up` again. There is no upsert history to replay instead
-//! (ADR 0010 decision 2).
+//! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
+//! that serves it. A member that has not yet applied the type's `topic.created` sets up an
+//! ordinary topic subscription, which sends `caught-up` and then none of the type's rows.
+//!
+//! The feed carries the group's projection writes of every type. The server reads it after each
+//! page of current rows, and then as writes arrive. A subscription that falls more than
+//! `PROJECTION_FEED_CAPACITY` of them behind between two of those reads, or whose member
+//! installs a checkpoint, is sent the current rows again, then `caught-up` again. There is no
+//! upsert history to replay instead (ADR 0010 decision 2).
 //!
 //! A `subscribe` that reuses the id of a subscription still open ends both, with one `error` of
 //! code `sub-in-use`, so that an `error` always ends what it names.
@@ -466,7 +471,13 @@ impl Connection {
         let node = self.node(doc, about)?;
         if let Some(topic) = doc.headers.get(TOPIC) {
             let projection_type = node.projection_type_of(topic).await.map_err(|e| {
-                tracing::warn!(subscription = id, group = %node.group_id, topic, error = %e, "subscribe could not look up its topic");
+                tracing::warn!(
+                    subscription = id,
+                    group = %node.group_id,
+                    topic,
+                    error = %e,
+                    "subscribe could not look up its topic"
+                );
                 error_document(Code::Internal, about, &format!("looking up {topic:?}: {e}"))
             })?;
             if let Some(projection_type) = projection_type {
@@ -962,9 +973,10 @@ impl RowSubscription {
     /// instead.
     ///
     /// While the current rows are being sent, a write to a row after the last one sent is
-    /// dropped: a later page reads that row, and since the write was announced only after it
-    /// committed, and a page is read through the connection that `apply()` commits through, that
-    /// page reflects the write. The feed therefore has to hold only the writes of one step.
+    /// dropped ([`row_sent`]), because a later page reads that row. That page shows the write: the
+    /// write was announced only after it committed, and the page is read after this step
+    /// received the write. So a page must be a fresh read of the table, not a snapshot taken
+    /// earlier. The feed then has to hold only the writes made between two reads of it.
     fn drain(&mut self, out: &mut Vec<Vec<u8>>) -> anyhow::Result<()> {
         loop {
             let write = match self.writes.try_recv() {
@@ -985,14 +997,14 @@ impl RowSubscription {
                 ProjectionWrite::Upserted {
                     projection_type,
                     row,
-                } if *projection_type == self.projection_type && self.row_sent(&row.id) => {
+                } if *projection_type == self.projection_type && row_sent(&self.phase, &row.id) => {
                     out.push(upserted_document(&self.id, projection_type, row)?);
                 }
                 ProjectionWrite::Deleted {
                     projection_type,
                     id,
                     source_index,
-                } if *projection_type == self.projection_type && self.row_sent(id) => {
+                } if *projection_type == self.projection_type && row_sent(&self.phase, id) => {
                     let headers = topics::projection_entry_headers(
                         projection_type,
                         PROJECTION_ENTRY_DELETED,
@@ -1015,15 +1027,6 @@ impl RowSubscription {
         }
     }
 
-    /// Has row `id` been sent, or is it before the last current row sent? Every row has, once the
-    /// current rows are all sent.
-    fn row_sent(&self, id: &str) -> bool {
-        match &self.phase {
-            RowPhase::Live => true,
-            RowPhase::Rows { after } => after.as_deref().is_some_and(|after| id <= after),
-        }
-    }
-
     /// Attaches to the feed afresh, discarding what it held, and starts the current rows again.
     /// The fresh attachment comes first, so that it holds every write the rows might miss.
     fn send_rows_again(&mut self) {
@@ -1033,6 +1036,18 @@ impl RowSubscription {
 
     fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
         internal_error(&self.id, &self.node, e)
+    }
+}
+
+/// Has row `id` been sent, or does it sort before the last current row sent? Every row has, once
+/// the current rows are all sent.
+///
+/// `<=` on `str` compares bytes, the order of `read_rows`' `ORDER BY id` under the column's
+/// default BINARY collation. The two must agree, or a write that `drain` drops is never sent.
+fn row_sent(phase: &RowPhase, id: &str) -> bool {
+    match phase {
+        RowPhase::Live => true,
+        RowPhase::Rows { after } => after.as_deref().is_some_and(|after| id <= after),
     }
 }
 
@@ -1182,4 +1197,28 @@ fn text_document(meta: Headers, message: &str) -> Vec<u8> {
     let mut out = Vec::new();
     write_document(&mut out, &headers, &meta, message.as_bytes());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows_after(after: Option<&str>) -> RowPhase {
+        RowPhase::Rows {
+            after: after.map(str::to_string),
+        }
+    }
+
+    /// Before the first page, no row has been sent; after a page, every row up to and including
+    /// its last has been, and none after it; once live, every row has.
+    #[test]
+    fn row_sent_follows_the_last_row_sent() {
+        assert!(!row_sent(&rows_after(None), "a"));
+        let after_m = rows_after(Some("m"));
+        assert!(row_sent(&after_m, "a"));
+        assert!(row_sent(&after_m, "m"));
+        assert!(!row_sent(&after_m, "m0"));
+        assert!(!row_sent(&after_m, "z"));
+        assert!(row_sent(&RowPhase::Live, "z"));
+    }
 }

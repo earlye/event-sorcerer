@@ -410,9 +410,9 @@ fn store_event(
 /// replaces the whole entity.
 ///
 /// An upserted row keeps the part's headers other than [`topic::REBUILT_HEADERS`], which every
-/// read writes again, and expires at the entry's
-/// ingestion stamp plus the topic's TTL, if it has one. The group's governing TTL is the
-/// event-window ceiling and does not apply (`vision.md#two-ttls`).
+/// read writes again, and expires at the entry's ingestion stamp plus the topic's TTL, if it has
+/// one. The group's governing TTL is the event-window ceiling and does not apply
+/// (`vision.md#two-ttls`).
 fn apply_projection_entry(
     conn: &Conn,
     entry: Entry,

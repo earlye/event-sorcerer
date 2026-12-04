@@ -65,9 +65,9 @@ pub const ES_HOP_COUNT: &str = "es-hop-count";
 /// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`].
 pub const ES_TTL: &str = "es-ttl";
 /// Per-event, required on every `projection-entry.upserted` and `projection-entry.deleted` part:
-/// the position of the source event that the write was derived from, a non-negative integer. It orders writes to one entity: a write
-/// whose source index does not exceed the stored row's is a no-op
-/// (`crate::storage::projection`).
+/// the position of the source event that the write was derived from, a non-negative integer. It
+/// orders writes to one entity: a write whose source index does not exceed the stored row's is a
+/// no-op (`crate::storage::projection`).
 pub const ES_SOURCE_INDEX: &str = "es-source-index";
 
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or

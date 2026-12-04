@@ -334,9 +334,9 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// `es-get-duplicate-position`'s value and placement, that every `es-positions` element is a
 /// complete [`PositionEntry`], the topic control events' bodies
 /// ([`crate::topic::gate_one_checks`]), and that every projection write
-/// ([`crate::topic::is_projection_entry`]) carries a valid
-/// [`super::ES_SOURCE_INDEX`]. Adding a check here cannot change how an existing log
-/// entry replays. A new check goes here, not in [`structural_checks`].
+/// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`]. Adding a
+/// check here cannot change how an existing log entry replays. A new check goes here, not in
+/// [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
