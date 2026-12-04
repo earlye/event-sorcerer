@@ -119,7 +119,8 @@ pub fn check_value(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A whole number of milliseconds, as [`GOVERNING_TTL_KEY`] and [`UNSTORED_PART_RETENTION_KEY`] take.
+/// A whole number of milliseconds, as [`GOVERNING_TTL_KEY`] and [`UNSTORED_PART_RETENTION_KEY`]
+/// take.
 fn parse_millis(value: &str) -> Result<u64, std::num::ParseIntError> {
     value.trim().parse()
 }
@@ -156,11 +157,24 @@ pub fn governing_ttl(value: Option<&str>) -> Option<u64> {
 /// `None` meaning unset.
 ///
 /// Gate 2 stores only values that [`check_value`] accepts, and `apply()` reads this, so an
-/// unparseable value cannot fail it: it reads as unset, which every member decides alike.
-/// Clamped to [`MAX_TTL_MILLIS`], so that adding it to `es-ingested-at` cannot overflow.
+/// unparseable value cannot fail it: it reads as unset, with a warning, which every member
+/// decides alike. Clamped to [`MAX_TTL_MILLIS`], so that adding it to `es-ingested-at` cannot
+/// overflow.
 pub fn unstored_part_retention(value: Option<&str>) -> Option<i64> {
-    let ttl = parse_millis(value?).ok()?;
-    Some(ttl.min(MAX_TTL_MILLIS as u64) as i64)
+    let value = value?;
+    match parse_millis(value) {
+        Ok(ttl) => Some(ttl.min(MAX_TTL_MILLIS as u64) as i64),
+        Err(e) => {
+            tracing::warn!(
+                key = UNSTORED_PART_RETENTION_KEY,
+                value,
+                error = %e,
+                "group configuration value is not a whole number of milliseconds; treating the \
+                 unstored part retention as unset"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

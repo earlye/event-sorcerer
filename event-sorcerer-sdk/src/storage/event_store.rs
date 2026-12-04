@@ -254,6 +254,24 @@ impl From<StoredEvent> for EventRow {
     }
 }
 
+impl EventRow {
+    /// The [`StoredEvent`] that this row describes, with `body` read from its bundle.
+    pub fn with_body(self, body: Vec<u8>) -> StoredEvent {
+        StoredEvent {
+            id: self.id,
+            log_index: self.log_index,
+            part: self.part,
+            topic: self.topic,
+            event_kind: self.event_kind,
+            headers: self.headers,
+            span: self.span,
+            body,
+            ingested_at: self.ingested_at,
+            delete_after: self.delete_after,
+        }
+    }
+}
+
 /// One `es_bundles` row: a bundle's bytes as they were logged, keyed by its log index.
 ///
 /// `apply()` writes the row from the entry's message, in the entry's own transaction. The bytes
@@ -261,7 +279,8 @@ impl From<StoredEvent> for EventRow {
 /// chunk's progress and completion events), which have no bytes of their own in the entry.
 ///
 /// A part that does not become an event (a control part, a rejected part of a non-atomic
-/// bundle, a duplicate) is governed by the group configuration key
+/// bundle, a duplicate, or any part of an atomic bundle that a rejection rolled back) is
+/// governed by the group configuration key
 /// [`crate::group_config::UNSTORED_PART_RETENTION_KEY`], read when the entry is applied. Unset,
 /// such parts are overwritten with [`SHRED_BYTE`] before the row is written, and an entry in
 /// which no event was stored gets no row. Set, `unstored_delete_after` is `es-ingested-at` plus
@@ -279,13 +298,15 @@ pub struct BundleRow {
     pub unstored: Option<Unstored>,
 }
 
+/// `(start, end)` byte ranges into a bundle's stored bytes.
+pub type Ranges = Vec<(usize, usize)>;
+
 /// The unstored parts of a bundle that are kept until `delete_after`: the `unstored_delete_after`
 /// and `unstored_ranges` columns of its `es_bundles` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unstored {
     pub delete_after: i64,
-    /// `(start, end)` byte ranges into the bundle's bytes.
-    pub ranges: Vec<(usize, usize)>,
+    pub ranges: Ranges,
 }
 
 fn position(index: usize) -> std::num::NonZeroUsize {
@@ -405,7 +426,7 @@ pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), Lim
 fn bundle_at(row: &turso_core::Row) -> Result<BundleRow, LimboError> {
     let log_index: i64 = row.get(0)?;
     let ranges: &Value = row.get(3)?;
-    let ranges: Option<Vec<(usize, usize)>> = match ranges {
+    let ranges: Option<Ranges> = match ranges {
         Value::Null => None,
         other => {
             let text = other.to_text().ok_or_else(|| {
@@ -514,7 +535,7 @@ pub fn shred_bytes(bytes: &mut [u8], ranges: &[(usize, usize)]) {
 }
 
 /// The `(start, end)` ranges of the events stored at `log_index`.
-pub fn event_ranges_at(conn: &Conn, log_index: u64) -> Result<Vec<(usize, usize)>, LimboError> {
+pub fn event_ranges_at(conn: &Conn, log_index: u64) -> Result<Ranges, LimboError> {
     let mut stmt = conn.prepare(Sql::new(
         "SELECT part_start, part_end FROM es_events WHERE log_index = ?",
     )?)?;
@@ -550,10 +571,8 @@ fn delete_unreferenced_bundles(
 
 /// The `(log_index, part_start, part_end)` of every event that `select`, a statement over
 /// `es_events` returning `log_index, part_start, part_end`, finds, grouped by log index.
-fn ranges_by_bundle(
-    stmt: &mut Prepared<'_>,
-) -> Result<BTreeMap<u64, Vec<(usize, usize)>>, LimboError> {
-    let mut out: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
+fn ranges_by_bundle(stmt: &mut Prepared<'_>) -> Result<BTreeMap<u64, Ranges>, LimboError> {
+    let mut out: BTreeMap<u64, Ranges> = BTreeMap::new();
     stmt.run_with_row_callback(|row| {
         let log_index = row.get::<i64>(0)? as u64;
         let range = (row.get::<i64>(1)? as usize, row.get::<i64>(2)? as usize);
@@ -563,16 +582,13 @@ fn ranges_by_bundle(
     Ok(out)
 }
 
-/// `(start, end)` byte ranges into a bundle's stored bytes.
-type Ranges = Vec<(usize, usize)>;
-
 /// Shred the bundle ranges of the events that are about to be deleted, which `doomed` lists
 /// by bundle, except those of `applying`, the entry being applied, whose row is not written yet.
 /// Returns those, for `apply()` to shred as it writes the row, and the log indexes of the other
 /// bundles.
 fn shred_doomed(
     conn: &Conn,
-    doomed: BTreeMap<u64, Vec<(usize, usize)>>,
+    doomed: BTreeMap<u64, Ranges>,
     applying: u64,
 ) -> Result<(Ranges, Vec<u64>), LimboError> {
     let mut own = Vec::new();
@@ -742,23 +758,13 @@ const SELECT_EVENTS: &str = "SELECT e.id, e.log_index, e.part, e.topic, e.event_
 /// The columns of [`SELECT_EVENTS`], in its order, starting at column `first`.
 fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
     let event = row_at(row, first)?;
-    Ok(StoredEvent {
-        body: blob_at(row, first + 11).map_err(|e| {
-            LimboError::ConversionError(format!(
-                "event {} has no body in bundle {}: {e}",
-                event.id, event.log_index
-            ))
-        })?,
-        id: event.id,
-        log_index: event.log_index,
-        part: event.part,
-        topic: event.topic,
-        event_kind: event.event_kind,
-        headers: event.headers,
-        span: event.span,
-        ingested_at: event.ingested_at,
-        delete_after: event.delete_after,
-    })
+    let body = blob_at(row, first + 11).map_err(|e| {
+        LimboError::ConversionError(format!(
+            "event {} has no body in bundle {}: {e}",
+            event.id, event.log_index
+        ))
+    })?;
+    Ok(event.with_body(body))
 }
 
 /// An [`EventRow`] from [`EVENT_COLUMNS`] starting at column `first`.
@@ -1162,7 +1168,7 @@ pub fn chunk(
     cutoff: i64,
     max_events: u64,
     applying: u64,
-) -> Result<Result<Vec<(usize, usize)>, ChunkError>, LimboError> {
+) -> Result<Result<Ranges, ChunkError>, LimboError> {
     if !is_plain_identifier(table) {
         return Ok(Err(ChunkError::BadTarget(table.to_string())));
     }
@@ -1211,13 +1217,8 @@ fn evict_unstored(conn: &Conn, cutoff: i64, max_bundles: u64) -> Result<(), Limb
         Ok(())
     })?;
     drop(stmt);
+    let log_indexes: Vec<u64> = due.iter().map(|row| row.log_index).collect();
     for mut row in due {
-        if event_ranges_at(conn, row.log_index)?.is_empty() {
-            let mut stmt = conn.prepare(Sql::new("DELETE FROM es_bundles WHERE log_index = ?")?)?;
-            stmt.bind_at(position(1), Value::from_i64(row.log_index as i64))?;
-            stmt.run_ignore_rows()?;
-            continue;
-        }
         if let Some(unstored) = &row.unstored {
             shred_bytes(&mut row.bytes, &unstored.ranges);
         }
@@ -1230,7 +1231,7 @@ fn evict_unstored(conn: &Conn, cutoff: i64, max_bundles: u64) -> Result<(), Limb
         stmt.bind_at(position(2), Value::from_i64(row.log_index as i64))?;
         stmt.run_ignore_rows()?;
     }
-    Ok(())
+    delete_unreferenced_bundles(conn, log_indexes, cutoff)
 }
 
 /// What a probe found.
@@ -1501,7 +1502,7 @@ pub fn chain_chunk(
     max_events: u64,
     now: i64,
     applying: u64,
-) -> Result<Vec<(usize, usize)>, LimboError> {
+) -> Result<Ranges, LimboError> {
     const DOOMED: &str = "SELECT id FROM es_events WHERE id IN (SELECT id FROM chain) \
                           ORDER BY log_index DESC, part DESC LIMIT ?3";
     let bind = |stmt: &mut Prepared<'_>| -> Result<(), LimboError> {
@@ -1728,6 +1729,22 @@ mod tests {
             ),
             vec!["7.0"]
         );
+    }
+
+    /// An event stored at a log index with no `es_bundles` row has nowhere to be shredded, so a
+    /// purge of it fails with a storage error rather than deleting it unshredded.
+    #[test]
+    fn a_purge_of_an_event_whose_bundle_row_is_missing_is_a_storage_error() {
+        let db = store_with(&[(1, 0, 0)]);
+        let tx = db.blocking_begin().expect("begin");
+        tx.execute(Sql::new("DELETE FROM es_bundles WHERE log_index = 1").expect("sql"))
+            .expect("delete the bundle row");
+
+        let err = chain_chunk(&tx, "1.0", "actor", 10, 0, 2)
+            .expect_err("a purge with no row to shred in must fail");
+
+        assert!(err.to_string().contains("has no es_bundles row"), "{err}");
+        tx.rollback().expect("rollback");
     }
 
     #[test]

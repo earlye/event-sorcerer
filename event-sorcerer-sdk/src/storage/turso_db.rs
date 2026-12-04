@@ -142,13 +142,7 @@ pub fn open(
         // whose core set was different. When a probe fails on it, it is an older layout of ours,
         // and the operator is told so rather than that the db is someone else's.
         let ours = tables.iter().any(|table| found.contains(*table));
-        let mut probe_error = None;
-        for probe in layout_probes {
-            if let Err(e) = tx.prepare(Sql::new(*probe)?) {
-                probe_error = Some(e);
-                break;
-            }
-        }
+        let probe_error = first_probe_error(&tx, layout_probes)?;
         // A rollback failure is logged and poisons; the refusal is the error to return.
         let _ = tx.rollback();
         return Err(match probe_error {
@@ -157,12 +151,9 @@ pub fn open(
         });
     };
     if freshness == Freshness::Opened {
-        for probe in layout_probes {
-            let probed = tx.prepare(Sql::new(*probe)?).map(drop);
-            if let Err(e) = probed {
-                let _ = tx.rollback();
-                return Err(older_layout(e));
-            }
+        if let Some(e) = first_probe_error(&tx, layout_probes)? {
+            let _ = tx.rollback();
+            return Err(older_layout(e));
         }
     }
     if freshness == Freshness::Created {
@@ -183,6 +174,19 @@ pub fn open(
     }
     tx.commit().with_context(context)?;
     Ok((db, freshness))
+}
+
+/// The error from preparing the first of `probes` that does not prepare on `conn`, if any.
+fn first_probe_error(
+    conn: &Conn,
+    probes: &[&str],
+) -> Result<Option<LimboError>, ForbiddenStatement> {
+    for probe in probes {
+        if let Err(e) = conn.prepare(Sql::new(*probe)?) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
 }
 
 /// Reads from the db named by `storage` without creating its schema: `None` if it holds no

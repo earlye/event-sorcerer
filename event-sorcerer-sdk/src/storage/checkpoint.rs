@@ -947,15 +947,13 @@ where
         }
         if doc.headers.contains(BUNDLE_LOG_INDEX) {
             let bundle = doc.bundle()?;
-            if let Some(before) = current
-                .as_ref()
-                .map(|current| current.log_index)
-                .filter(|&before| bundle.log_index <= before)
-            {
-                return Err(malformed(format!(
-                    "bundle {} is not past bundle {before}",
-                    bundle.log_index
-                )));
+            if let Some(before) = &current {
+                if bundle.log_index <= before.log_index {
+                    return Err(malformed(format!(
+                        "bundle {} is not past bundle {}",
+                        bundle.log_index, before.log_index
+                    )));
+                }
             }
             batch.bytes += bundle.bytes.len();
             batch.bundles.push(bundle.clone());

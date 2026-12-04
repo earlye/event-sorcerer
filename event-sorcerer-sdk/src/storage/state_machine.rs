@@ -1331,12 +1331,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// One text event per entry, so that a stream can be edited as text.
+    /// One text event per entry, and a second in the last entry, so that a stream can be edited
+    /// as text and holds a bundle of two events.
     async fn text_events(store: &mut StateMachineStore, count: u8) {
         let entries = (1..=count)
             .map(|n| {
                 let body = format!("body {n}");
-                entry(u64::from(n), leader_stamped(vec![event(n, &body)]))
+                let mut parts = vec![event(n, &body)];
+                if n == count {
+                    parts.push(event(n + 100, "another body"));
+                }
+                entry(u64::from(n), leader_stamped(parts))
             })
             .collect::<Vec<_>>();
         store.apply(entries).await.expect("apply");
@@ -1361,9 +1366,9 @@ pub(crate) mod tests {
                 second.replace(&id, &other),
             ),
             (
-                "an event that is not past the one before",
-                "es-meta-log-index: 2\r\n".to_string(),
-                "es-meta-log-index: 1\r\n".to_string(),
+                "an event that is not past the one before in its bundle",
+                "es-meta-log-index: 3\r\nes-meta-part: 1\r\n".to_string(),
+                "es-meta-log-index: 3\r\nes-meta-part: 0\r\n".to_string(),
             ),
             (
                 "an end document naming another checkpoint",
@@ -1392,8 +1397,8 @@ pub(crate) mod tests {
             ),
             (
                 "an end document that miscounts the bundles",
-                "es-meta-checkpoint-bundles: 3".to_string(),
-                "es-meta-checkpoint-bundles: 4".to_string(),
+                format!("es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-bundles: 3"),
+                format!("es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-bundles: 4"),
             ),
             (
                 "a bundle that is not past the one before",

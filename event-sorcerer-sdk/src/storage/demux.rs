@@ -29,7 +29,7 @@ use turso_core::LimboError;
 use crate::bundle::{self, validate, Bundle, Headers, Part, PartSpan};
 use crate::evict;
 use crate::group_config;
-use crate::storage::event_store::{self, BundleRow, EventRow, OngoingPurge, Unstored};
+use crate::storage::event_store::{self, BundleRow, EventRow, OngoingPurge, Ranges, Unstored};
 use crate::storage::projection;
 use crate::storage::registry::{self, RegistryRow};
 use crate::storage::state_machine;
@@ -173,21 +173,21 @@ fn demux_bundle(
     })
 }
 
-/// What `apply()` adds to, or takes from, the entry's `es_bundles` row while it applies the
-/// entry, before the row is written.
+/// What `apply()` adds to the entry's `es_bundles` row, or must shred in it, while it applies
+/// the entry, before the row is written.
 ///
 /// It adds the events that it writes itself (a chain purge chunk's progress and completion
 /// events), which have no bytes of their own in the entry. Their bytes follow the logged message
-/// in the row. It takes the ranges of events that a later part of the same entry purged: the
-/// purge found no row to shred them in, so [`write_bundle`] shreds them.
+/// in the row. It also records the ranges of events that a later part of the same entry purged:
+/// the purge found no row to shred them in, so [`write_bundle`] shreds them.
 struct Written {
     /// Where these bytes start in the row: the logged message's length.
     offset: usize,
     bytes: Vec<u8>,
     /// Each written event's `(start, end)` in the row.
-    ranges: Vec<(usize, usize)>,
+    ranges: Ranges,
     /// The `(start, end)` in the row of each event of this entry that a purge deleted.
-    purged: Vec<(usize, usize)>,
+    purged: Ranges,
 }
 
 impl Written {
@@ -234,7 +234,7 @@ fn write_bundle(
     written: Written,
 ) -> Result<(), LimboError> {
     let live = event_store::event_ranges_at(conn, entry.log_index)?;
-    let unstored: Vec<(usize, usize)> = spans
+    let unstored: Ranges = spans
         .iter()
         .map(|span| (span.start(), span.end()))
         .chain(written.ranges.iter().copied())
