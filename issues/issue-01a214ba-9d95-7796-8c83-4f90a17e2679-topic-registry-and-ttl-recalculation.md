@@ -1,4 +1,4 @@
-# Topic registry, `topic.created`, and `topic.changed { ttl, recalculateExisting }`
+# Topic registry, `topic.created`, and `topic.changed { ttl }`
 
 ## Context
 
@@ -84,38 +84,107 @@ topics" falls back to `SELECT DISTINCT topic FROM events`, which is fine
 for a small deployment and slow at scale, and a topic stops existing
 when its last event is evicted.
 
-## Open
+## Scope after the 2026-12-03 grill
 
-- The event kind and body shape for a recalculation chunk, and which
-  component proposes it (the `ttl-manager` loop, or a sibling of it).
-- Where a topic's TTL configuration lives when no registry is loaded,
-  since `topic.changed { ttl }` needs somewhere to record it for future
-  ingestions.
-- The ordering key for a recalculation chunk. `(delete_after, id)` is
-  unsuitable, because the chunk changes `delete_after`; something like
-  `(topic, id)` with a cursor may be needed.
+The grill split this issue. The sections above remain the background
+design. This section is what this issue builds; the Grill Log below
+has the reasons.
+
+**In scope:**
+
+- **The topic registry.** It is the projection type `es_topics`, stored
+  in `es_topics_projections`. Its name is reserved, and a
+  `topic.created { name: "es_topics", asProjection: true }` is Applied
+  only when an earlier part of the same bundle is an Applied
+  `group.created`
+  (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
+  Gate 1 checks the bundle as an advisory early rejection. `apply()`
+  decides, using a flag that lasts for one entry.
+- **The registry is loaded** exactly when `es_topics` has been declared.
+  Without it:
+  - `topic.created { asProjection: true }` is Rejected (part-scoped).
+  - `topic.changed` is Rejected.
+  - A plain `topic.created` or an auto-create stores the event and
+    writes no row.
+- **Event shapes.** Both are published on the group-topic, with camelCase bodies:
+  - `topic.created { name, asProjection?, ttlMillis? }`
+  - `topic.changed { name, ttlMillis }`, where `null` clears the TTL.
+- **Lifecycle rules:**
+  - `topic.created` for a topic that already has a row is Rejected.
+  - `asProjection` cannot be changed after creation.
+  - `topic.changed` for a topic with no row is Rejected.
+  - Rename and delete are out of scope.
+- **Names.** A projection type's name must match `^[a-z][a-z0-9_]{0,62}$`
+  and must not be `es` or start with `es_`; `es_topics` is the only
+  exception. Plain topics accept any string. Gate 1 checks this, and
+  `apply()` repeats the check. The topic-to-table mapping
+  (`{name}_projections`) lives with the registry, and projections-api
+  calls it.
+- **Table creation.** Applying `topic.created { asProjection: true }`
+  creates `{name}_projections`. Its columns are `id` PK, the source
+  index, headers and body BLOBs, and nullable `delete_after`. Projected
+  entities are unstructured MIME documents; there is no `fields` map.
+- **Shared projection helper.** It creates, upserts and deletes rows,
+  with the ordering guard settled in projections-api:
+  - A write whose source index does not outrank the stored one is a
+    silent no-op, recorded as Applied.
+  - Registry writes made inside `apply()` use the triggering event's
+    log index as the source index.
+- **Registry rows.** Each row in `es_topics_projections` is a JSON MIME
+  document `{ name, asProjection, ttlMillis }`.
+- **Auto-create.** When a registry is loaded and a stored event names a
+  topic with no row, `apply()` writes a row with `asProjection: false`
+  and no TTL. The group-topic and `es.evict` are skipped.
+- **Topic TTL for future ingestions.** It is stored only in the
+  registry row, and `apply()` reads it.
+  `effective = min(es-ttl, topic ttl, governing)`, where an absent
+  value counts as infinity.
+- **Lookup API.** It returns a topic's registry entry (whether it is a
+  projection type, its table name and its TTL), or None. projections-api
+  uses it to route reads and subscriptions.
+- **Checkpoints** carry every table that the registry lists as a
+  projection type.
+- **A dev bootstrap bundle** that declares the registry, wired into
+  `dev-single` and `dev-cluster`.
+
+**Split out into their own issues:**
+
+- `issues/issue-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md`
+  covers `recalculateExisting`, together with the former open questions
+  (a) and (c).
+- `issues/issue-01a23f93-f43a-728b-9424-2a8b172a7482-topic-auto-create-plugin-verdicts.md`
+  covers plugin verdicts on auto-create.
+- `issues/issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`
+  covers declared fields, indexes and unique keys.
+- `issues/issue-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`
+  (filed by projections-api) covers the per-type `consensus: bypass`
+  opt-out.
 
 ## Relevant files
 
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
-  — the source design and its grill log.
-- `issues/resolved/resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`
-  and `docs/adr/0005-log-driven-ttl-eviction.md` — why a cutoff, and so
-  any `delete_after` change, must come from the log.
-- `issues/resolved/resolved-019f80ab-b8db-7821-91e9-bbeb5f196b1e-events-evict-immediately.md`
-  — the causal-chain-scoped sibling of topic-scoped recalculation.
-- `issues/resolved/resolved-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
-  — topics and projection types as one concept, settled in
-  `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
-- `event-sorcerer-sdk/src/storage/event_store.rs` (`chunk`) and
-  `event-sorcerer-sdk/src/storage/demux.rs` (`effective_ttl`,
-  `run_chunk`) — the existing chunk shape and TTL ceiling.
+  is the source design and its grill log.
+- `docs/adr/0005-log-driven-ttl-eviction.md` explains why any
+  `delete_after` change must come from the log.
+- `docs/adr/0010-topics-and-projection-types-are-one-concept.md` and
+  `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
+- `event-sorcerer-sdk/src/storage/demux.rs`: `apply_part` dispatch,
+  `store_event`, `effective_ttl`.
+- `event-sorcerer-sdk/src/storage/event_store.rs`: the schema and the
+  config accessors.
+- `event-sorcerer-sdk/src/storage/group_config.rs`: a model for a
+  control event that writes state.
+- `event-sorcerer-sdk/src/checkpoint.rs` and
+  `event-sorcerer-sdk/src/state_machine.rs`: what checkpoints carry.
+- `event-sorcerer-sdk/src/ttl.rs:128`: `projection_table`, which the
+  registry's mapping replaces.
+- `event-sorcerer-sdk/src/bundle/validate.rs`: Gate 1.
+- `api/src/lib.rs:72-95`: `bootstrap_bundle`.
 
 ## Next steps
 
-Grill the open questions above, then implement `topic.created`, the
-registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
-`apply()`.
+Implement the in-scope list above. The projections-api issue (branch
+`earlye/d46212111129/projections-api`) is waiting for it.
 
 ## Grill Log
 
@@ -146,3 +215,8 @@ registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
   - For now, projected entities are stored as unstructured MIME documents. Eventually they will optionally be marshalled to and from regular SQL tables.
   - So `topic.created` carries no `fields` map in this issue, and the generic admin-UI projection view has no schema to introspect yet.
 - Q: Who adds checkpoint support for `*_projections`? — A: This issue. Checkpoints carry every table that the registry lists as a projection type, not only `topics_projections`. Without it, a member that installs a snapshot would lose the registry and compute different `delete_after` values. projections-api gets it for free.
+- Q: Event shapes, projection-type names, duplicates and changes, auto-create, and registry row contents. — A: As recommended (see "Scope after the 2026-12-03 grill"), with one change to names: the registry is reserved.
+  - The registry is the projection type `es_topics`, and its table is `es_topics_projections`, so that the table follows the same mapping as every projection.
+  - `es_topics` is the one exception to the `es`/`es_*` name ban. It may be declared only in a bundle where an earlier part is an Applied `group.created`. Gate 1 checks the bundle as an advisory early rejection, and `apply()` decides, with a flag that lasts for one entry. There is no persistent flag in the validator.
+  - This reverses part of the Q2 answer: a group that bootstraps without the registry can never declare it later, so backfill does not arise.
+  - Recorded in `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.

@@ -1,0 +1,31 @@
+# Plugin verdicts on topic auto-create
+
+## Context
+
+Split out of
+`issues/resolved/resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+by its 2026-12-03 grill.
+
+Publishing to an unknown topic creates the topic. When the group has a
+topic registry (`es_topics`, table `es_topics_projections`), `apply()`
+writes a registry row for it. The settled design says that the
+safeguard is a plugin verdict, not a requirement to declare the topic
+first. For example, an RBAC plugin may say "this actor may not create
+topics". That verdict is part-scoped when it covers one part's topic,
+and submission-scoped when the actor may create no topics at all. A
+bundle's parts apply in order, so a part may publish into a topic that
+an earlier part of the same bundle created.
+
+Gate 2 has no plugin, topic or authz verdicts yet
+(`event-sorcerer-sdk/src/types.rs:131`). Gate 1's `BundleValidator` is
+leader-local and advisory, and a part-scoped verdict at Gate 1 still
+fails the whole submission (`bundle/validate.rs:47-56`).
+
+## Open
+
+- Where the verdict runs. "Is this topic new?" depends on apply-visible
+  state, so a Gate 1 check can only be advisory.
+- How a plugin sees the actor, since no authz exists yet
+  (`issue-019f6762-...-minimal-admin-scoped-authz.md`).
+- What happens in a group that has no registry. Without a registry,
+  nothing records whether a topic is new.
