@@ -122,8 +122,16 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let event_kinds = args.event_kind_allow_list();
-    if event_kinds.is_some() {
+    if let Some(allowed) = &event_kinds {
         tracing::info!(allowed_event_kinds = ?args.allowed_event_kinds, "publish routes: event-kind allow-list installed");
+        if args.metrics_interval_secs > 0
+            && !allowed.allows(event_sorcerer_sdk_metrics::METRICS_SAMPLED)
+        {
+            tracing::warn!(
+                "--allowed-event-kinds does not include metrics.sampled, so the leader refuses \
+                 followers' metrics samples and the health projection reports followers down"
+            );
+        }
     } else {
         tracing::warn!(
             "the publish routes accept every event kind, including the cluster-internal ones; narrow \

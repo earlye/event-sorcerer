@@ -35,7 +35,7 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// How the emitter samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmitterConfig {
-    /// The period of the timer. A zero period is raised to [`MIN_INTERVAL`].
+    /// The period of the timer. A period shorter than [`MIN_INTERVAL`] is raised to it.
     pub interval: Duration,
     /// How long a member may stay behind the leader's log without its matched index advancing
     /// before the leader reports it down (see [`LeaderView`]).
@@ -44,7 +44,9 @@ pub struct EmitterConfig {
 
 impl EmitterConfig {
     /// Samples every `interval`, and reports a stalled member down after three intervals.
+    /// An interval shorter than [`MIN_INTERVAL`] is raised to it first.
     pub fn every(interval: Duration) -> Self {
+        let interval = interval.max(MIN_INTERVAL);
         Self {
             interval,
             down_after: interval * 3,

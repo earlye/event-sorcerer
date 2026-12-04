@@ -1377,10 +1377,7 @@ already has, with no new backend mechanism required:
   has a subscription API, it watches `last_applied` on
   `node.raft.metrics()` and pages with `read_after`) — so `event-sorcerer-sdk` embedders who don't want
   metrics collection at all (avoiding its own measurement overhead)
-  never pay for it (emission itself follows the same rule: the SDK
-  exposes only its public API, and the separate `event-sorcerer-sdk-metrics`
-  crate implements emission; see
-  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`), and this becomes the reference implementation for
+  never pay for it, and this becomes the reference implementation for
   external-but-embedded native projectors generally (In-process
   projectors).
 
@@ -1446,7 +1443,7 @@ admin UI) displays.** This is exactly the Library layering split
 already established — ~~metrics generation belongs where the raft/
 storage state actually lives (`event-sorcerer-sdk`)~~ **superseded,
 while re-grilling `metrics-as-events-convention`: `event-sorcerer-sdk`
-exposes the hooks into the raft/storage state, and the separate
+exposes the raft/storage state through its public API, and the separate
 `event-sorcerer-sdk-metrics` crate implements emission, so embedders
 that don't depend on it pay nothing at run time (see
 `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)** — and the admin UI is

@@ -3877,6 +3877,7 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
 async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     use event_sorcerer_sdk_metrics::HealthRecord;
     use event_sorcerer_sdk_metrics::Sample;
+    use event_sorcerer_sdk_metrics::Status;
     use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
     use event_sorcerer_sdk_metrics::HEALTH_UPDATED;
     use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
@@ -3920,17 +3921,21 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                     .filter(|e| e.topic == METRICS_TOPIC && e.event_kind == METRICS_SAMPLED)
                     .map(|e| Sample::decode(&e.body).expect("sample decodes").node_id)
                     .collect();
-                let projected: std::collections::BTreeSet<Uuid> = events
+                // Events come back in log order, so the last record for a node is its current
+                // health.
+                let mut projected = std::collections::BTreeMap::new();
+                for e in events
                     .iter()
                     .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
-                    .map(|e| {
-                        HealthRecord::decode(&e.body)
-                            .expect("health record decodes")
-                            .health
-                            .node_id
-                    })
-                    .collect();
-                if reporters == members && projected == members {
+                {
+                    let record = HealthRecord::decode(&e.body).expect("health record decodes");
+                    projected.insert(record.health.node_id, record.health.status);
+                }
+                let all_up = projected.len() == members.len()
+                    && members
+                        .iter()
+                        .all(|member| projected.get(member) == Some(&Status::Up));
+                if reporters == members && all_up {
                     break;
                 }
             }
@@ -3938,5 +3943,5 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         }
     })
     .await
-    .expect("every member's samples and health records reach the leader");
+    .expect("every member's samples reach the leader, and every member is projected up");
 }

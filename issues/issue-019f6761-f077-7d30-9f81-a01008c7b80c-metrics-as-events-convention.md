@@ -48,8 +48,10 @@ an `api`-composed projector are superseded.
   the leader; otherwise post to the leader's `/events/v1/{group}`) and
   wires things up. For each hosted group it starts the emitter and the
   health projector, with the projector active only while that node
-  leads. The health projection is read through `api`'s ordinary
-  routes.
+  leads. The emitter uses the HTTP forwarder; the projector uses the
+  crate's local-only forwarder, so that a write from a node that has
+  just lost leadership fails instead of reaching the new leader. The
+  health projection is read through `api`'s ordinary routes.
 - **The SDK has no subscription API yet**, so the health projector
   uses the same workaround as `api/src/routes/ws.rs`: wait for
   `last_applied` to change on `node.raft.metrics()`, then call
@@ -85,13 +87,13 @@ an `api`-composed projector are superseded.
 
 ## Next steps
 
-Design work is done (see Grill Log). The remaining work is
-implementation:
+Design work is done (see Grill Log). Implemented in
+`event-sorcerer-sdk-metrics` and `api/src/metrics.rs`:
 
 1. Add the `event-sorcerer-sdk-metrics` crate: the metrics event
    shape, the emitter, the `MetricsForwarder` trait with a local
    implementation, and the health projector.
-2. In `api`: the HTTP forwarder, the CLI flags, and starting the
+2. In `api`: the HTTP forwarder, the `--metrics-interval-secs` flag, and starting the
    emitter and the leader-only health projector for each hosted group.
 3. Unit tests for the event shape, transition detection and health
    folding.

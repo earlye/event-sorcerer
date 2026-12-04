@@ -1,7 +1,7 @@
 //! Delivering a bundle to the group's leader.
 //!
 //! Only the leader can write through raft, but every node reports its own metrics, so a
-//! follower's sample has to reach the leader somehow. How it gets there is the embedder's
+//! follower's sample has to reach the leader. How it gets there is the embedder's
 //! choice: this crate defines [`MetricsForwarder`] and a [`LocalForwarder`] that only works on
 //! the leader, and an embedder with a network transport supplies one that sends the bundle to the
 //! leader (`api` posts it to the leader's `/events/v1/{group}`).

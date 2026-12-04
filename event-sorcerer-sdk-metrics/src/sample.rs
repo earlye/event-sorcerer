@@ -136,7 +136,8 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// A sample of `metrics`, the reporting node's own raft metrics in `group_id`.
+    /// A sample of `metrics`, the reporting node's own raft metrics in `group_id`. `leader_view`
+    /// is kept only when `metrics` is a leader's.
     pub fn from_metrics(
         group_id: GroupId,
         metrics: &RaftMetrics<NodeId, Node>,
@@ -155,7 +156,7 @@ impl Sample {
             last_applied: metrics.last_applied.map(|log_id| log_id.index),
             last_log_index: metrics.last_log_index,
             membership: membership_of(metrics),
-            leader_view,
+            leader_view: leader_view.filter(|_| metrics.state.is_leader()),
         }
     }
 
@@ -262,6 +263,19 @@ pub(crate) mod tests {
             Some(2)
         );
         assert!(body["leader_view"].is_null());
+    }
+
+    #[test]
+    fn a_leader_view_is_kept_only_in_a_leaders_sample() {
+        let group = GroupId::from_u128(9);
+        let mut metrics = leader_metrics(&[1, 2]);
+        let view = || Some(LeaderView::default());
+        let leader = Sample::from_metrics(group, &metrics, 1_000, Trigger::Interval, view());
+        assert!(leader.leader_view.is_some());
+
+        metrics.state = ServerState::Follower;
+        let follower = Sample::from_metrics(group, &metrics, 1_000, Trigger::Interval, view());
+        assert!(follower.leader_view.is_none());
     }
 
     #[test]

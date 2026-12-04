@@ -35,7 +35,7 @@ The reasons:
   every embedder would carry the code, and embedders that don't want metrics would have to know
   to turn it off.
 - **A cargo feature flag in `event-sorcerer-sdk`.** This also costs nothing at run time when the
-  flag is off. It was not chosen: the project preferred a separate crate.
+  flag is off. Either would work; the separate crate was chosen.
 
 ## Consequences
 
@@ -50,4 +50,6 @@ The reasons:
 - **The `metrics` topic grows with every sample.** Each node adds one log entry per interval, and
   nothing evicts samples unless a governing TTL is configured for the topic. Each time a node
   becomes leader, its health projector re-reads the whole `metrics` and `health` topics. An
-  operator who runs metrics for long should configure a TTL for both topics.
+  operator who runs metrics for long should configure a TTL for the `metrics` topic. Not for
+  `health`: a health record is written only when a node's health changes, so a TTL would evict
+  the only record of a node that stays healthy.

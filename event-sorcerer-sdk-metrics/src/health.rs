@@ -25,9 +25,10 @@
 //! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]; `api` runs it on every node
 //! with [`while_leader`], so that normally only the leader writes.
 //!
-//! Each time it becomes active it rebuilds from the topic's history: it reads the `health` topic
-//! to learn what was last written for each node, then folds the whole `metrics` topic. Its
-//! cursor is kept in memory only.
+//! Each time it becomes active it rebuilds from the topics' history: it reads the `health` topic
+//! to learn what was last written for each node, then folds the whole `metrics` topic. On every
+//! later change it reads both topics past its cursors, so that a record from an earlier leader
+//! that this node applies late still counts as written. Its cursors are kept in memory only.
 //!
 //! The SDK has no subscription API yet, so the projector learns about new events the way
 //! `api`'s WebSocket does: it waits for `last_applied` to change on `node.raft.metrics()`, then
@@ -136,7 +137,10 @@ pub struct HealthConfig {
 
 impl HealthConfig {
     /// For an emitter that samples every `interval`: a sample is stale after three intervals.
+    /// An interval shorter than [`crate::emitter::MIN_INTERVAL`] counts as that minimum, as it
+    /// does in the emitter.
     pub fn for_interval(interval: Duration) -> Self {
+        let interval = interval.max(crate::emitter::MIN_INTERVAL);
         Self {
             stale_after: interval * 3,
             lagging_after: DEFAULT_LAGGING_ENTRIES,
@@ -341,27 +345,14 @@ async fn run(
         if !is_active {
             follow = None;
         } else {
-            let current = match follow.take() {
-                Some(current) => Ok(current),
-                None => Follow::start(&node, config).await,
-            };
-            follow = match current {
-                Ok(mut current) if current.applied != Some(applied) => {
-                    current.applied = Some(applied);
-                    match current.catch_up(&node, forwarder.as_ref()).await {
-                        Ok(()) => Some(current),
-                        Err(e) => {
-                            tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "health projector failed to read; it will rebuild");
-                            None
-                        }
-                    }
+            let current = follow.get_or_insert_with(|| Follow::new(node.group_id, config));
+            if current.applied != Some(applied) {
+                current.applied = Some(applied);
+                if let Err(e) = current.catch_up(&node, forwarder.as_ref()).await {
+                    tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "health projector failed to read; it will rebuild");
+                    follow = None;
                 }
-                Ok(current) => Some(current),
-                Err(e) => {
-                    tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "health projector failed to rebuild; it will try again");
-                    None
-                }
-            };
+            }
         }
         if watch.changed().await.is_err() {
             tracing::info!(group = %node.group_id, "health projector stopping: raft stopped");
@@ -370,22 +361,44 @@ async fn run(
     }
 }
 
-/// The projector's state while it is active.
+/// The projector's state while it is active. It starts empty and reads both topics from the
+/// beginning on its first catch-up.
 struct Follow {
     fold: HealthFold,
     /// The position of the last `metrics` event read.
-    cursor: Option<Position>,
-    /// What was last written for each node, so that only changes are written.
+    metrics_cursor: Option<Position>,
+    /// The position of the last `health` event read.
+    health_cursor: Option<Position>,
+    /// The newest record in the `health` topic for each node, or what this projector has just
+    /// written there, so that only changes are written.
     written: BTreeMap<NodeId, NodeHealth>,
-    /// `last_applied` when the topic was last read; `Some(None)` for an empty log.
+    /// `last_applied` when the topics were last read; `Some(None)` for an empty log, `None`
+    /// before the first read.
     applied: Option<Option<u64>>,
 }
 
 impl Follow {
-    /// Reads the `health` topic to learn what was last written for each node.
-    async fn start(node: &EventSorcererNode, config: HealthConfig) -> anyhow::Result<Self> {
-        let mut written = BTreeMap::new();
-        read_all(node, HEALTH_TOPIC, None, |event| {
+    fn new(group_id: GroupId, config: HealthConfig) -> Self {
+        Self {
+            fold: HealthFold::new(group_id, config),
+            metrics_cursor: None,
+            health_cursor: None,
+            written: BTreeMap::new(),
+            applied: None,
+        }
+    }
+
+    /// Reads the `health` topic past its cursor, so that `written` holds the newest record for
+    /// each node, including one from an earlier leader that this node applied only after it
+    /// became active. Then folds every `metrics` event past its cursor and writes the records
+    /// that changed.
+    async fn catch_up(
+        &mut self,
+        node: &EventSorcererNode,
+        forwarder: &dyn MetricsForwarder,
+    ) -> anyhow::Result<()> {
+        let written = &mut self.written;
+        self.health_cursor = read_all(node, HEALTH_TOPIC, self.health_cursor, |event| {
             if event.event_kind != HEALTH_UPDATED {
                 return;
             }
@@ -398,22 +411,9 @@ impl Follow {
             }
         })
         .await?;
-        Ok(Self {
-            fold: HealthFold::new(node.group_id, config),
-            cursor: None,
-            written,
-            applied: None,
-        })
-    }
 
-    /// Folds every `metrics` event past the cursor, then writes the records that changed.
-    async fn catch_up(
-        &mut self,
-        node: &EventSorcererNode,
-        forwarder: &dyn MetricsForwarder,
-    ) -> anyhow::Result<()> {
         let fold = &mut self.fold;
-        self.cursor = read_all(node, METRICS_TOPIC, self.cursor, |event| {
+        self.metrics_cursor = read_all(node, METRICS_TOPIC, self.metrics_cursor, |event| {
             if event.event_kind != METRICS_SAMPLED {
                 return;
             }

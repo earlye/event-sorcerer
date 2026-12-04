@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Bundle;
+use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk_metrics::spawn_emitter;
 use event_sorcerer_sdk_metrics::spawn_health_projector;
@@ -74,11 +75,20 @@ impl HttpForwarder {
         let response = request.body(body.to_vec()).send().await?;
         let status = response.status();
         if status.is_success() {
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let body = response.bytes().await?;
+            let rejected = rejections(&content_type, &body)?;
+            anyhow::ensure!(
+                rejected.is_empty(),
+                "{url} rejected {}",
+                rejected.join("; ")
+            );
             return Ok(());
-        }
-        // A 503 means the node no longer leads (`submission_error`); a new leader is on its way.
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Err(NoLeader.into());
         }
         let text: String = response
             .text()
@@ -88,8 +98,44 @@ impl HttpForwarder {
             .chars()
             .take(500)
             .collect();
+        // `submission_error` answers 503 "not the leader" when that node no longer leads, and
+        // the group is electing a new one. Any other 503 (a group refused on that instance, a
+        // proxy) is a fault, not routine.
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && text.starts_with("not the leader")
+        {
+            return Err(NoLeader.into());
+        }
         anyhow::bail!("{url} answered {status}: {text}")
     }
+}
+
+/// The `es-reason` of every rejected part in a publish route's `multipart/mixed` response.
+fn rejections(content_type: &str, body: &[u8]) -> anyhow::Result<Vec<String>> {
+    let boundary = content_type
+        .strip_prefix(bundle::MIXED_MEDIA_TYPE)
+        .and_then(|rest| rest.strip_prefix("; boundary="))
+        .ok_or_else(|| anyhow::anyhow!("the response is not multipart/mixed: {content_type:?}"))?;
+    let mut outer = Headers::new();
+    outer.push(
+        bundle::CONTENT_TYPE,
+        format!("{}; boundary={boundary}", bundle::ENVELOPE_MEDIA_TYPE),
+    );
+    let message = bundle::compose_message(&outer, body);
+    let response = bundle::decode(&message)?;
+    Ok(response
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| part.headers.get(bundle::ES_OUTCOME) == Some("rejected"))
+        .map(|(index, part)| {
+            let reason = part
+                .headers
+                .get(bundle::ES_REASON)
+                .map(|reason| bundle::percent_decode(reason).unwrap_or_else(|_| reason.into()))
+                .unwrap_or_default();
+            format!("part {index}: {reason}")
+        })
+        .collect())
 }
 
 impl MetricsForwarder for HttpForwarder {
@@ -156,7 +202,6 @@ pub fn start(node: Arc<EventSorcererNode>, interval: Duration) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use event_sorcerer_sdk::bundle::Headers;
     use event_sorcerer_sdk::bundle::Part;
 
     use super::*;
@@ -178,5 +223,31 @@ mod tests {
         let recomposed = bundle::compose_message(&outer, body);
         let decoded = bundle::decode(&recomposed).expect("decodes");
         assert_eq!(decoded.parts, original.parts);
+    }
+
+    #[test]
+    fn a_rejected_part_in_a_publish_response_is_reported_with_its_reason() {
+        let part = |outcome: &str, reason: Option<&str>| {
+            let mut headers = Headers::new();
+            headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+            headers.push(bundle::ES_OUTCOME, outcome.to_string());
+            if let Some(reason) = reason {
+                headers.push(bundle::ES_REASON, bundle::percent_encode(reason));
+            }
+            Part::new(headers, Vec::new())
+        };
+        let (content_type, body) = bundle::encode_mixed(&[
+            part("applied", None),
+            part("rejected", Some("bad ttl; too large")),
+        ]);
+        assert_eq!(
+            rejections(&content_type, &body).expect("decodes"),
+            vec!["part 1: bad ttl; too large".to_string()]
+        );
+
+        let (content_type, body) = bundle::encode_mixed(&[part("applied", None)]);
+        assert!(rejections(&content_type, &body)
+            .expect("decodes")
+            .is_empty());
     }
 }
