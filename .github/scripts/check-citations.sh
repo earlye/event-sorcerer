@@ -45,7 +45,7 @@
 #                the full history, so CI checks out with `fetch-depth: 0`.
 #   fence        a markdown code fence that is never closed. A fence closes
 #                only on a line that holds nothing but the fence characters.
-#   adr-number   two files in docs/adr/ that share a 4-digit number prefix.
+#   adr-number   two .md files in docs/adr/ that share a 4-digit number prefix.
 #                Each of them is reported at line 1 with the names of the
 #                others, so that a plain `ADR NNNN` citation names one ADR.
 #

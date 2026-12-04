@@ -55,9 +55,9 @@ printf '%s\n' '<a name="real-anchor"></a>' 'text' \
 printf '%s\n' '<a name="ri-anchor"></a>' 'text' \
     > issues/resolved/resolved-89abcdef-0123-7456-89ab-cdef01234567-retire-instance-flag.md
 printf '%s\n' '<a name="adr-anchor"></a>' 'text' > docs/adr/0001-some-decision.md
-# Files outside the docs/adr/NNNN-*.md pattern never share an ADR number.
+# Not ADRs: phase 2 fails if adr-number groups these with 0001-some-decision.md.
 mkdir -p docs/adr/archive
-printf '%s\n' 'text' > docs/adr/README.md
+printf '%s\n' 'text' > docs/adr/0001.md
 printf '%s\n' 'text' > docs/adr/archive/0001-old.md
 printf '%s\n' '<a name="std-anchor"></a>' 'See x.rs:12 and ~line 4 and `#not-defined-std`.' > standards.md
 
@@ -179,6 +179,7 @@ bad docs/adr/0001-third-decision.md 'text' \
 # write this expected line.
 printf '%s:1: %s\n' docs/adr/0001-some-decision.md \
     'adr-number: 0001 is also the number of docs/adr/0001-another-decision.md, docs/adr/0001-third-decision.md' >> "$tmp/expected"
+cases=$((cases + 1))
 
 # Rust: `//` comments only.
 rs=src/bad.rs
