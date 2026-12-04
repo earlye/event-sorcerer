@@ -90,7 +90,8 @@
 //! at the index of the entry that made it, so two such writes in one entry share an index.
 //!
 //! Rows that TTL eviction deletes are not sent: a subscriber keeps an expired row until it
-//! subscribes again or is sent the current rows again.
+//! starts a new subscription with an empty copy. Being sent the current rows again does not
+//! remove it, because nothing marks where a resend starts.
 //!
 //! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
 //! that serves it. A member that has not yet applied the type's `topic.created` sets up an
