@@ -240,20 +240,20 @@ END { if (fence != "") printf "FENCE\t%s\t\t\n", fence_at }' > "$work/raw"
 files | tr '\0' '\n' | grep '\.md$' > "$work/mdfiles"
 
 # ADR numbers that more than one file in docs/adr/ uses.
-files | tr '\0' '\n' | awk '
-match($0, /^docs\/adr\/[0-9]{4}-[^\/]*$/) {
-    n = substr($0, 10, 4); c[n]++; f[n, c[n]] = $0
+awk '
+/^docs\/adr\/[0-9]{4}-[^\/]*$/ {
+    n = substr($0, length("docs/adr/") + 1, 4); c[n]++; f[n, c[n]] = $0
 }
 END {
     for (n in c) {
         if (c[n] < 2) continue
         for (i = 1; i <= c[n]; i++) {
-            others = ""
-            for (j = 1; j <= c[n]; j++) if (j != i) others = others (others == "" ? "" : ", ") f[n, j]
+            others = ""; sep = ""
+            for (j = 1; j <= c[n]; j++) if (j != i) { others = others sep f[n, j]; sep = ", " }
             print f[n, i] ":1: adr-number: " n " is also the number of " others
         }
     }
-}' > "$work/adr"
+}' "$work/mdfiles" > "$work/adr"
 
 # Resolve shas in one git call. --batch-check prints one line per input line,
 # in order, and its second field is the object type, or "missing" or
@@ -319,7 +319,7 @@ END {
             else if (st == 1) print r[2] ": anchor: " r[3] "#" r[4] " has no name=\"" r[4] "\" in the target"
         }
     }
-}' "$work/mdfiles" "$work/badshas" "$work/raw" | cat - "$work/adr" | sort -t: -k1,1 -k2,2n > "$work/out"
+}' "$work/mdfiles" "$work/badshas" "$work/raw" | sort -t: -k1,1 -k2,2n - "$work/adr" > "$work/out"
 
 if [[ -s "$work/out" ]]; then
     cat "$work/out"
