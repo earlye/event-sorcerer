@@ -278,8 +278,10 @@ concept, differing only in demux behavior — confirmed while grilling
 by an `{entity}.created` event (Causal tracing), both get an
 Atomic-tier metadata projection (name, RBAC) — a topic *is* a
 projection type, registered via the same `topic.created` event with an
-`asProjection: true` field and a `fields: map<string, type>` schema
-declaration, not a parallel `projection-type.created` event kind (see
+`asProjection: true` field, not a parallel `projection-type.created`
+event kind. A per-type `fields` declaration for indexed or unique
+projected fields is tracked in
+`issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md` (see
 Consistency and replication for the bootstrap-time self-registration
 this implies). <a name="projection-writes-are-events"></a>
 

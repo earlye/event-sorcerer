@@ -21,12 +21,14 @@ dropped. The Grill Log below uses the older kind names
 `es-event-kind: projection` / `projection-delete`. See
 `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
-None of this exists in the codebase today — there is no projection
-store, no projector-facing write path, and no read path. (Checked
-2026-12-03: only TTL eviction from `{type}_projections` exists, and
-nothing creates those tables. A `projection-entry.upserted` part
-posted today is stored as an ordinary row in `es_events`, which ADR
-0010 decision 2 forbids. `GET /topics/v1/...` serves only events.) The admin
+When this issue was scoped, none of this existed: there was no
+projection store, no projector-facing write path, and no read path.
+(Checked 2026-12-03: only TTL eviction from `{type}_projections`
+existed, and nothing created those tables. A
+`projection-entry.upserted` part was stored as an ordinary row in
+`es_events`, which ADR 0010 decision 2 forbids. `GET /topics/v1/...`
+served only events.) The write path, the reads and the subscriptions
+are now built; see Next steps. The admin
 UI's "group topology with member health/metrics graphs" view is
 described in vision.md's Observability section as "a live view over a
 metrics topic plus a 'current health' projection built from it, exactly
@@ -66,12 +68,11 @@ continues.
 
 ## Next steps
 
-**Blocked on the topic registry,**
-`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
-A topic becomes a projection type only through `topic.created {
-asProjection: true }`, so there is nothing to write into until that
-lands. The design is settled (see the 2026-12-03 Grill Log); what
-remains is implementation.
+**Built on the topic registry,**
+`issues/resolved/resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`,
+which has landed. A topic becomes a projection type only through
+`topic.created { asProjection: true }`. The design is settled (see
+the 2026-12-03 Grill Log), and items 1 to 4 below are implemented.
 
 Work division agreed with the registry session, confirmed by its
 grill (2026-12-03). Facts from that grill that shape this work: the
@@ -250,7 +251,7 @@ projection feature is built beyond TTL eviction from
   `projection-entry.*` write? — A: No. A topic becomes a projection
   type only through the registry (`topic.created { asProjection: true
   }`). Creating the table on the first write was rejected. This issue
-  is blocked on `issue-01a214ba-...-4f90a17e2679-topic-registry-and-ttl-recalculation.md`,
+  is blocked on `issues/resolved/resolved-01a214ba-...-4f90a17e2679-topic-registry-and-ttl-recalculation.md`,
   which a peer session is grilling and implementing; the two sessions
   are coordinating on who builds the shared pieces (the upsert path and
   checkpoint support, if the registry is itself a projection type).

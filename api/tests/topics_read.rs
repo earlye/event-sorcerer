@@ -10,6 +10,10 @@ use std::time::Duration;
 use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
+use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
+use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
+use event_sorcerer_sdk::topic::REGISTRY_TYPE;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use reqwest::header::HeaderMap;
@@ -635,5 +639,226 @@ async fn the_links_routes_are_empty_for_an_unlinked_entry_and_404_for_a_missing_
             StatusCode::NOT_FOUND,
             "{path}"
         );
+    }
+}
+
+// --- projection types ---
+
+const WIDGETS: &str = "widgets";
+
+impl Server {
+    /// Publishes `parts` in one bundle through `POST /events/v1/{group}`, and asserts that each
+    /// part is applied.
+    async fn post_applied(&self, parts: &[Part<'_>]) {
+        let published = common::post_bundle(&self.addr, GROUP, parts).await;
+        assert!(
+            published.outcomes().all(|o| o == "applied"),
+            "{published:?}"
+        );
+    }
+}
+
+fn upserted(id: &str, source_index: u64, body: &str) -> Part<'static> {
+    common::projection_entry(PROJECTION_ENTRY_UPSERTED, WIDGETS, id, source_index, body)
+}
+
+fn deleted(id: &str, source_index: u64) -> Part<'static> {
+    common::projection_entry(PROJECTION_ENTRY_DELETED, WIDGETS, id, source_index, "")
+}
+
+/// `count` new entity ids, in the order the rows are listed.
+fn sorted_ids(count: usize) -> Vec<String> {
+    let mut ids: Vec<String> = (0..count).map(|_| Uuid::now_v7().to_string()).collect();
+    ids.sort();
+    ids
+}
+
+/// A projection type lists its rows in `es-id` order, each shaped like the upsert that wrote
+/// it, and pages them with `after` and `length`. A stale write and a delete are reflected, and
+/// no projection write appears among the group's events.
+#[tokio::test]
+async fn a_projection_type_lists_its_rows_in_id_order_and_pages_with_after_and_length() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let ids = sorted_ids(4);
+    server
+        .post_applied(&[
+            upserted(&ids[2], 1, "c"),
+            upserted(&ids[0], 1, "a"),
+            upserted(&ids[1], 1, "b"),
+            upserted(&ids[3], 1, "d"),
+        ])
+        .await;
+    server
+        .post_applied(&[
+            upserted(&ids[0], 2, "a2"),
+            upserted(&ids[1], 1, "stale"),
+            deleted(&ids[3], 2),
+        ])
+        .await;
+
+    let parts = parts_in(server.get(&format!("/topics/v1/{GROUP}/{WIDGETS}")).await).await;
+    let listed: Vec<_> = parts
+        .iter()
+        .map(|(headers, body)| {
+            (
+                headers.get(bundle::ES_ID).expect("es-id").to_string(),
+                headers
+                    .get(bundle::ES_SOURCE_INDEX)
+                    .expect("es-source-index")
+                    .to_string(),
+                String::from_utf8(body.clone()).expect("utf8"),
+            )
+        })
+        .collect();
+    let expected =
+        |id: &str, index: &str, body: &str| (id.to_string(), index.to_string(), body.to_string());
+    assert_eq!(
+        listed,
+        vec![
+            expected(&ids[0], "2", "a2"),
+            expected(&ids[1], "1", "b"),
+            expected(&ids[2], "1", "c"),
+        ]
+    );
+    let (headers, _) = &parts[0];
+    assert_eq!(headers.get(bundle::ES_TOPIC), Some(WIDGETS));
+    assert_eq!(
+        headers.get(bundle::ES_EVENT_KIND),
+        Some(PROJECTION_ENTRY_UPSERTED)
+    );
+    assert_eq!(headers.get(bundle::CONTENT_TYPE), Some("text/plain"));
+
+    assert_eq!(
+        server
+            .ids_at(&format!("/topics/v1/{GROUP}/{WIDGETS}?length=2"))
+            .await,
+        ids[..2]
+    );
+    assert_eq!(
+        server
+            .ids_at(&format!(
+                "/topics/v1/{GROUP}/{WIDGETS}?after={}&length=5",
+                ids[0]
+            ))
+            .await,
+        ids[1..3]
+    );
+    assert_eq!(
+        server
+            .ids_at(&format!("/topics/v1/{GROUP}/{WIDGETS}?after={}", ids[2]))
+            .await,
+        Vec::<String>::new()
+    );
+
+    let events = common::read_group(&server.addr, GROUP)
+        .await
+        .expect("read the group");
+    assert!(
+        events.iter().all(|event| event.topic != WIDGETS),
+        "a projection write reached the event store"
+    );
+}
+
+/// A point lookup of a projection type returns the row as its envelope, or 404 when it is absent
+/// or deleted. The id need not be a UUID: the registry's rows use topic names.
+#[tokio::test]
+async fn a_projection_point_lookup_returns_the_row_or_404() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let ids = sorted_ids(2);
+    server
+        .post_applied(&[upserted(&ids[0], 7, "kept"), upserted(&ids[1], 1, "gone")])
+        .await;
+    server.post_applied(&[deleted(&ids[1], 2)]).await;
+
+    let response = server
+        .get(&format!("/topics/v1/{GROUP}/{WIDGETS}/entry/{}", ids[0]))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+    assert_eq!(
+        envelope_headers(response.headers()),
+        vec![
+            pair("content-type", "text/plain"),
+            pair(bundle::ES_EVENT_KIND, PROJECTION_ENTRY_UPSERTED),
+            pair(bundle::ES_ID, &ids[0]),
+            pair(bundle::ES_SOURCE_INDEX, "7"),
+            pair(bundle::ES_TOPIC, WIDGETS),
+        ]
+    );
+    assert_eq!(response.text().await.expect("body"), "kept");
+
+    for missing in [ids[1].clone(), Uuid::now_v7().to_string()] {
+        let path = format!("/topics/v1/{GROUP}/{WIDGETS}/entry/{missing}");
+        assert_eq!(
+            server.get(&path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+
+    let response = server
+        .get(&format!(
+            "/topics/v1/{GROUP}/{REGISTRY_TYPE}/entry/{WIDGETS}"
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[bundle::ES_ID].to_str().expect("ascii"),
+        WIDGETS
+    );
+    let body: serde_json::Value = response.json().await.expect("json");
+    assert_eq!(body["asProjection"], true);
+}
+
+/// A projection type's rows have no log position, so `since` and `until` are a 400, and
+/// `?query=` is a 400 on any topic. `after` is a 400 on an ordinary topic.
+#[tokio::test]
+async fn the_bounds_of_the_other_kind_of_topic_are_a_400() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    server
+        .publish("orders", &Uuid::now_v7().to_string(), "x", &[])
+        .await;
+
+    for path in [
+        format!("/topics/v1/{GROUP}/{WIDGETS}?since=1"),
+        format!("/topics/v1/{GROUP}/{WIDGETS}?until=1"),
+        format!("/topics/v1/{GROUP}/{WIDGETS}?query=x"),
+        format!("/topics/v1/{GROUP}/{WIDGETS}?length=many"),
+        format!("/topics/v1/{GROUP}/orders?after=x"),
+        format!("/topics/v1/{GROUP}/orders?query=x"),
+    ] {
+        assert_eq!(
+            server.get(&path).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+}
+
+/// A projection type takes only projection writes, and a projection write needs a projection
+/// type.
+#[tokio::test]
+async fn writes_of_the_wrong_kind_for_their_topic_are_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+
+    let mut ordinary = Headers::new();
+    ordinary.push(bundle::ES_EVENT_KIND, "test.happened");
+    ordinary.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    ordinary.push(bundle::ES_TOPIC, WIDGETS);
+    let id = Uuid::now_v7().to_string();
+    for part in [
+        Part::new(ordinary, b"x".to_vec()),
+        common::projection_entry(PROJECTION_ENTRY_UPSERTED, "orders", &id, 1, "x"),
+    ] {
+        let published = common::post_bundle(&server.addr, GROUP, &[part]).await;
+        assert_eq!(published.outcome(0), "rejected", "{published:?}");
     }
 }

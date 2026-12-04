@@ -12,8 +12,10 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::Headers;
+use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::bundle::PositionEntry;
 use event_sorcerer_sdk::storage::checkpoint;
+use event_sorcerer_sdk::topic;
 use futures::SinkExt;
 use futures::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
@@ -171,6 +173,82 @@ pub async fn publish(
             reply.headers
         ),
     }
+}
+
+/// Publishes `parts` as one bundle through `POST /events/v1/{group}`, and returns the parts of
+/// its 200 response.
+pub async fn post_bundle(addr: &str, group: impl Display, parts: &[Part<'_>]) -> Published {
+    let (content_type, body) = bundle::encode_mixed(parts);
+    let content_type =
+        content_type.replacen(bundle::MIXED_MEDIA_TYPE, bundle::ENVELOPE_MEDIA_TYPE, 1);
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/events/v1/{group}"))
+        .header(bundle::CONTENT_TYPE, content_type)
+        .body(body)
+        .send()
+        .await
+        .expect("post the bundle");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(bundle::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = response.bytes().await.expect("response body");
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    Published {
+        parts: parts_of(&content_type, &body),
+    }
+}
+
+/// Declares the topic registry and the projection type `name` in `group`. Only the group's first
+/// application entry may declare the registry, so this must be the first publish to the group.
+pub async fn declare_projection_type(addr: &str, group: impl Display, name: &str) {
+    let group = group.to_string();
+    let created = |body: serde_json::Value| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
+        headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, group.clone());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(headers, body.to_string().into_bytes())
+    };
+    let published = post_bundle(
+        addr,
+        &group,
+        &[
+            created(serde_json::json!({ "name": topic::REGISTRY_TYPE, "asProjection": true })),
+            created(serde_json::json!({ "name": name, "asProjection": true })),
+        ],
+    )
+    .await;
+    assert!(
+        published.outcomes().all(|o| o == "applied"),
+        "{published:?}"
+    );
+}
+
+/// A projection write of `kind` to entity `id` of `projection_type`, with a `text/plain` body.
+pub fn projection_entry(
+    kind: &'static str,
+    projection_type: &str,
+    id: &str,
+    source_index: u64,
+    body: &str,
+) -> Part<'static> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, kind);
+    headers.push(bundle::ES_ID, id.to_string());
+    headers.push(bundle::ES_TOPIC, projection_type.to_string());
+    headers.push(bundle::ES_SOURCE_INDEX, source_index.to_string());
+    headers.push(bundle::CONTENT_TYPE, "text/plain");
+    Part::new(headers, body.as_bytes().to_vec())
 }
 
 /// Every event stored in `group`, in log order: a subscription with no topic, read until

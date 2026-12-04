@@ -13,6 +13,8 @@ use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::document::MAX_HEADER_BYTES;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
+use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use futures::SinkExt;
@@ -889,4 +891,174 @@ async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {
     assert_eq!(op(&error), "error");
     assert_eq!(header(&error, "es-meta-code"), "unavailable");
     assert_eq!(header(&error, "es-meta-sub"), "s1");
+}
+
+// --- projection types ---
+
+const WIDGETS: &str = "widgets";
+
+impl Server {
+    /// Publishes `parts` in one bundle through `POST /events/v1/{group}`, and asserts that each
+    /// part is applied.
+    async fn post_applied(&self, parts: &[Part<'_>]) {
+        let published = common::post_bundle(&self.addr, GROUP, parts).await;
+        assert!(
+            published.outcomes().all(|o| o == "applied"),
+            "{published:?}"
+        );
+    }
+}
+
+fn upserted(id: &str, source_index: u64, body: &str) -> Part<'static> {
+    common::projection_entry(PROJECTION_ENTRY_UPSERTED, WIDGETS, id, source_index, body)
+}
+
+fn deleted(id: &str, source_index: u64) -> Part<'static> {
+    common::projection_entry(PROJECTION_ENTRY_DELETED, WIDGETS, id, source_index, "")
+}
+
+/// Asserts that `document` is a projection entry of `kind` for row `id` at `source_index`,
+/// sent to `sub`, and returns its body.
+fn assert_entry(
+    document: &Document,
+    sub: &str,
+    kind: &str,
+    id: &str,
+    source_index: u64,
+) -> Vec<u8> {
+    assert_eq!(op(document), "event", "{:?}", document.headers);
+    assert_eq!(header(document, "es-meta-sub"), sub);
+    assert_eq!(header(document, bundle::ES_EVENT_KIND), kind);
+    assert_eq!(header(document, bundle::ES_TOPIC), WIDGETS);
+    assert_eq!(header(document, bundle::ES_ID), id);
+    assert_eq!(
+        header(document, bundle::ES_SOURCE_INDEX),
+        source_index.to_string()
+    );
+    document.body.to_vec()
+}
+
+/// A subscription to a projection type sends the current rows in `es-id` order, then
+/// `caught-up`, then each applied upsert and delete. A write to another topic, and a write that
+/// loses the ordering guard, send nothing.
+#[tokio::test]
+async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let mut ids: Vec<String> = (0..3).map(|_| Uuid::now_v7().to_string()).collect();
+    ids.sort();
+    server
+        .post_applied(&[upserted(&ids[1], 1, "b"), upserted(&ids[0], 1, "a")])
+        .await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", WIDGETS),
+        ],
+    )
+    .await;
+    let first = receive(&mut socket).await;
+    assert_eq!(
+        assert_entry(&first, "rows", PROJECTION_ENTRY_UPSERTED, &ids[0], 1),
+        b"a"
+    );
+    assert_eq!(header(&first, bundle::CONTENT_TYPE), "text/plain");
+    assert_eq!(
+        assert_entry(
+            &receive(&mut socket).await,
+            "rows",
+            PROJECTION_ENTRY_UPSERTED,
+            &ids[1],
+            1
+        ),
+        b"b"
+    );
+    let caught_up = receive(&mut socket).await;
+    assert_eq!(op(&caught_up), "caught-up");
+    assert_eq!(header(&caught_up, "es-meta-sub"), "rows");
+
+    server
+        .publish("orders", &Uuid::now_v7().to_string(), "x")
+        .await;
+    server.post_applied(&[upserted(&ids[0], 1, "stale")]).await;
+    server
+        .post_applied(&[
+            upserted(&ids[0], 2, "a2"),
+            deleted(&ids[1], 2),
+            upserted(&ids[2], 1, "c"),
+        ])
+        .await;
+    assert_eq!(
+        assert_entry(
+            &receive(&mut socket).await,
+            "rows",
+            PROJECTION_ENTRY_UPSERTED,
+            &ids[0],
+            2
+        ),
+        b"a2"
+    );
+    assert_eq!(
+        assert_entry(
+            &receive(&mut socket).await,
+            "rows",
+            PROJECTION_ENTRY_DELETED,
+            &ids[1],
+            2
+        ),
+        b""
+    );
+    assert_eq!(
+        assert_entry(
+            &receive(&mut socket).await,
+            "rows",
+            PROJECTION_ENTRY_UPSERTED,
+            &ids[2],
+            1
+        ),
+        b"c"
+    );
+
+    send(
+        &mut socket,
+        document(
+            &[("es-meta-op", "unsubscribe"), ("es-meta-sub", "rows")],
+            &[],
+            b"",
+        ),
+    )
+    .await;
+    let end = receive(&mut socket).await;
+    assert_eq!(op(&end), "end");
+    assert_eq!(header(&end, "es-meta-sub"), "rows");
+}
+
+/// A projection type's rows have no log position, so a subscription to one takes no bounds.
+#[tokio::test]
+async fn a_projection_subscription_takes_no_bounds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let mut socket = server.connect().await;
+    for bound in ["es-meta-since", "es-meta-until", "es-meta-length"] {
+        subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", "rows"),
+                ("es-meta-group", GROUP),
+                ("es-meta-topic", WIDGETS),
+                (bound, "1"),
+            ],
+        )
+        .await;
+        let error = receive(&mut socket).await;
+        assert_eq!(op(&error), "error");
+        assert_eq!(header(&error, "es-meta-code"), "malformed", "{bound}");
+        assert_eq!(header(&error, "es-meta-sub"), "rows");
+    }
 }
