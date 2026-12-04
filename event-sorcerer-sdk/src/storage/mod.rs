@@ -11,6 +11,7 @@ pub use event_store::StoredEvent;
 pub use log::LogStore;
 pub use state_machine::Link;
 pub use state_machine::StateMachineStore;
+pub use state_machine::PROJECTION_FEED_CAPACITY;
 pub use turso_db::Freshness;
 pub use turso_db::Storage;
 

@@ -6,6 +6,12 @@
 //! whose source index does not exceed the stored row's is a no-op ([`upsert_row`],
 //! [`delete_row`]). That is safe only because every write replaces the whole entity.
 //!
+//! A delete leaves a **tombstone**: a row whose `deleted_by` is set, which keeps the delete's
+//! source index so that the guard refuses a stale upsert that arrives after it. A newer upsert
+//! replaces the tombstone, which is how an entity is undeleted. Readers never see a tombstone
+//! ([`read_row`], [`read_rows`], [`count_rows`]). Checkpoints carry them, because they are state
+//! ([`read_stored_rows`], [`count_stored_rows`]).
+//!
 //! A table meets the column contract of `event_store::chunk`: an `id` primary key and a nullable
 //! `delete_after`, indexed with `id` for the eviction chunk's order.
 //!
@@ -36,6 +42,34 @@ pub struct ProjectionRow {
     pub body: Vec<u8>,
     /// `None` means never evict.
     pub delete_after: Option<i64>,
+    /// Set only on a tombstone: the `es-deleted-by` of the delete that left it. A tombstone's
+    /// headers are an empty list and its body is empty.
+    pub deleted_by: Option<String>,
+}
+
+/// A change to the projection tables, as the state machine announces it to live subscribers once
+/// the transaction that made it commits: by `apply()`, or by a checkpoint install (`Replaced`).
+/// A write that lost the ordering guard changed nothing, so it is not announced. Rows that TTL
+/// eviction deletes are not announced either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionWrite {
+    /// A `projection-entry.upserted`, or a registry write by a topic control event or a topic
+    /// auto-create, wrote `row`.
+    Upserted {
+        projection_type: ProjectionType,
+        row: ProjectionRow,
+    },
+    /// A `projection-entry.deleted` left a tombstone for row `id`, whether or not a live row was
+    /// there before it.
+    Deleted {
+        projection_type: ProjectionType,
+        id: String,
+        source_index: u64,
+        deleted_by: String,
+    },
+    /// A checkpoint install replaced every projection table, so a subscriber must read the
+    /// current rows again.
+    Replaced,
 }
 
 fn position(index: usize) -> std::num::NonZeroUsize {
@@ -55,6 +89,11 @@ fn source_index_value(source_index: u64) -> Result<Value, LimboError> {
 /// `delete_after` as SQLite stores it: `NULL` for never.
 fn delete_after_value(delete_after: Option<i64>) -> Value {
     delete_after.map_or(Value::Null, Value::from_i64)
+}
+
+/// `deleted_by` as SQLite stores it: `NULL` for a live row.
+fn deleted_by_value(deleted_by: Option<String>) -> Value {
+    deleted_by.map_or(Value::Null, Value::build_text)
 }
 
 /// Refuses a guarded write to the registry's table. Only `apply()` writes the registry, through
@@ -94,7 +133,8 @@ fn create_sql(table: &str) -> String {
              source_index INTEGER NOT NULL, \
              headers BLOB NOT NULL, \
              body BLOB NOT NULL, \
-             delete_after INTEGER \
+             delete_after INTEGER, \
+             deleted_by TEXT \
          ); \
          CREATE INDEX IF NOT EXISTS {table}_delete_after_id ON {table} (delete_after, id);"
     )
@@ -118,7 +158,7 @@ pub fn table_exists_for(conn: &Conn, projection_type: &ProjectionType) -> Result
     table_exists(conn, &projection_type.table())
 }
 
-/// The stored source index of row `id`, if there is one.
+/// The stored source index of row `id`, live or a tombstone, if there is one.
 fn stored_source_index(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -146,8 +186,7 @@ pub(crate) fn put_row(
     row: ProjectionRow,
 ) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT OR REPLACE INTO {} (id, source_index, headers, body, delete_after) \
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO {} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?)",
         projection_type.table()
     ))?)?;
     stmt.bind_at(position(1), Value::build_text(row.id))?;
@@ -155,12 +194,13 @@ pub(crate) fn put_row(
     stmt.bind_at(position(3), Value::Blob(row.headers))?;
     stmt.bind_at(position(4), Value::Blob(row.body))?;
     stmt.bind_at(position(5), delete_after_value(row.delete_after))?;
+    stmt.bind_at(position(6), deleted_by_value(row.deleted_by))?;
     stmt.run_ignore_rows()
 }
 
 /// Writes `row` in place of the stored row with its id, under the ordering guard: if a stored
-/// row has a source index at or above `row.source_index`, nothing is written. Returns whether
-/// the row was written.
+/// row, live or a tombstone, has a source index at or above `row.source_index`, nothing is
+/// written. Returns whether the row was written. A row that replaces a tombstone is live again.
 ///
 /// The decision reads the stored row first rather than relying on a rows-changed count, so it
 /// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
@@ -182,31 +222,43 @@ pub fn upsert_row(
     Ok(true)
 }
 
-/// Deletes row `id` under the ordering guard: only if its stored source index is below
-/// `source_index`. Returns whether a row was deleted. A delete leaves no record, so a later
-/// write with a lower source index than the delete's is not refused. The registry's own type is
-/// refused.
+/// Replaces row `id` with a tombstone that records `source_index` and `deleted_by` and expires
+/// at `delete_after`, under the ordering guard: if a stored row, live or a tombstone, has a
+/// source index at or above `source_index`, nothing is written. Returns whether the tombstone
+/// was written. An id with no stored row gets a tombstone too, so that a stale upsert that
+/// arrives later is refused. The registry's own type is refused.
 pub fn delete_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     id: &str,
     source_index: u64,
+    deleted_by: &str,
+    delete_after: Option<i64>,
 ) -> Result<bool, LimboError> {
     refuse_registry(projection_type)?;
-    match stored_source_index(conn, projection_type, id)? {
-        Some(stored) if stored < source_index => {}
-        _ => return Ok(false),
+    if stored_source_index(conn, projection_type, id)?.is_some_and(|stored| stored >= source_index)
+    {
+        return Ok(false);
     }
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "DELETE FROM {} WHERE id = ?",
-        projection_type.table()
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
-    stmt.run_ignore_rows()?;
+    put_row(
+        conn,
+        projection_type,
+        ProjectionRow {
+            id: id.to_string(),
+            source_index,
+            headers: b"[]".to_vec(),
+            body: Vec::new(),
+            delete_after,
+            deleted_by: Some(deleted_by.to_string()),
+        },
+    )?;
     Ok(true)
 }
 
-const ROW_COLUMNS: &str = "id, source_index, headers, body, delete_after";
+const ROW_COLUMNS: &str = "id, source_index, headers, body, delete_after, deleted_by";
+
+/// The condition that leaves tombstones out.
+const LIVE: &str = "deleted_by IS NULL";
 
 fn row_at(row: &turso_core::Row, first: usize) -> Result<ProjectionRow, LimboError> {
     let blob = |index: usize| -> Result<Vec<u8>, LimboError> {
@@ -226,23 +278,33 @@ fn row_at(row: &turso_core::Row, first: usize) -> Result<ProjectionRow, LimboErr
             )))
         }
     };
+    let deleted_by = match row.get::<&Value>(first + 5)? {
+        Value::Null => None,
+        Value::Text(text) => Some(text.as_str().to_string()),
+        other => {
+            return Err(LimboError::ConversionError(format!(
+                "deleted_by is {other:?}, expected text or null"
+            )))
+        }
+    };
     Ok(ProjectionRow {
         id: row.get::<String>(first)?,
         source_index: row.get::<i64>(first + 1)? as u64,
         headers: blob(first + 2)?,
         body: blob(first + 3)?,
         delete_after,
+        deleted_by,
     })
 }
 
-/// Row `id` of `projection_type`, if it is stored.
+/// Row `id` of `projection_type`, if it is stored and is not a tombstone.
 pub fn read_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     id: &str,
 ) -> Result<Option<ProjectionRow>, LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {ROW_COLUMNS} FROM {} WHERE id = ?",
+        "SELECT {ROW_COLUMNS} FROM {} WHERE id = ? AND {LIVE}",
         projection_type.table()
     ))?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
@@ -254,14 +316,43 @@ pub fn read_row(
     Ok(found)
 }
 
-/// At most `limit` rows of `projection_type` with an id after `after`, in id order.
+/// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving out
+/// tombstones. A tombstone does not count towards `limit`, and `after` may name one.
 pub fn read_rows(
     conn: &Conn,
     projection_type: &ProjectionType,
     after: Option<&str>,
     limit: u64,
 ) -> Result<Vec<ProjectionRow>, LimboError> {
-    let filter = if after.is_some() { "WHERE id > ?2" } else { "" };
+    read_page(conn, projection_type, after, limit, true)
+}
+
+/// [`read_rows`] with tombstones included, for a checkpoint.
+pub fn read_stored_rows(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    after: Option<&str>,
+    limit: u64,
+) -> Result<Vec<ProjectionRow>, LimboError> {
+    read_page(conn, projection_type, after, limit, false)
+}
+
+fn read_page(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    after: Option<&str>,
+    limit: u64,
+    live_only: bool,
+) -> Result<Vec<ProjectionRow>, LimboError> {
+    let conditions: Vec<&str> = [after.map(|_| "id > ?2"), live_only.then_some(LIVE)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conditions.join(" AND "))
+    };
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT {ROW_COLUMNS} FROM {} {filter} ORDER BY id LIMIT ?1",
         projection_type.table()
@@ -281,8 +372,22 @@ pub fn read_rows(
     Ok(out)
 }
 
-/// How many rows `projection_type`'s table holds.
+/// How many rows `projection_type`'s table holds, leaving out tombstones.
 pub fn count_rows(conn: &Conn, projection_type: &ProjectionType) -> Result<u64, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT count(*) FROM {} WHERE {LIVE}",
+        projection_type.table()
+    ))?)?;
+    let mut count = 0;
+    stmt.run_with_row_callback(|row| {
+        count = row.get::<i64>(0)? as u64;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// How many rows `projection_type`'s table holds, tombstones included.
+pub fn count_stored_rows(conn: &Conn, projection_type: &ProjectionType) -> Result<u64, LimboError> {
     event_store::count(conn, &projection_type.table())
 }
 
@@ -296,6 +401,7 @@ pub fn create_staging(conn: &Conn) -> Result<(), LimboError> {
              headers BLOB NOT NULL, \
              body BLOB NOT NULL, \
              delete_after INTEGER, \
+             deleted_by TEXT, \
              PRIMARY KEY (projection_type, id) \
          )"
     ))?)
@@ -311,8 +417,8 @@ pub fn stage(
 ) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
         "INSERT OR REPLACE INTO {STAGING_TABLE} \
-             (projection_type, id, source_index, headers, body, delete_after) \
-         VALUES (?, ?, ?, ?, ?, ?)"
+             (projection_type, {ROW_COLUMNS}) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)"
     ))?)?;
     stmt.bind_at(
         position(1),
@@ -323,6 +429,7 @@ pub fn stage(
     stmt.bind_at(position(4), Value::Blob(row.headers))?;
     stmt.bind_at(position(5), Value::Blob(row.body))?;
     stmt.bind_at(position(6), delete_after_value(row.delete_after))?;
+    stmt.bind_at(position(7), deleted_by_value(row.deleted_by))?;
     stmt.run_ignore_rows()
 }
 
@@ -389,8 +496,11 @@ mod tests {
             headers: b"[]".to_vec(),
             body: body.as_bytes().to_vec(),
             delete_after: None,
+            deleted_by: None,
         }
     }
+
+    const DELETED_BY: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 
     #[test]
     fn the_guard_refuses_writes_that_do_not_outrank_the_stored_row() {
@@ -413,10 +523,75 @@ mod tests {
             Some(b"six".to_vec())
         );
 
-        assert!(!delete_row(&tx, &ty, "a", 6).expect("equal delete"));
-        assert!(!delete_row(&tx, &ty, "missing", 9).expect("missing delete"));
-        assert!(delete_row(&tx, &ty, "a", 7).expect("newer delete"));
+        assert!(!delete_row(&tx, &ty, "a", 6, DELETED_BY, None).expect("equal delete"));
+        assert!(!delete_row(&tx, &ty, "a", 5, DELETED_BY, None).expect("older delete"));
+        assert_eq!(
+            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
+            Some(b"six".to_vec())
+        );
+        assert!(delete_row(&tx, &ty, "a", 7, DELETED_BY, None).expect("newer delete"));
         assert_eq!(read_row(&tx, &ty, "a").expect("read"), None);
+        tx.commit().expect("commit");
+    }
+
+    /// A delete leaves a tombstone with its source index, so the guard refuses a stale upsert
+    /// after it and lets a newer one bring the row back. A delete of an id with no row leaves one
+    /// too.
+    #[test]
+    fn a_tombstone_keeps_the_deletes_source_index() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+
+        assert!(upsert_row(&tx, &ty, row("a", 5, "five")).expect("write"));
+        assert!(delete_row(&tx, &ty, "a", 7, DELETED_BY, Some(99)).expect("delete"));
+        let tombstone = &read_stored_rows(&tx, &ty, None, 10).expect("stored")[0];
+        assert_eq!(tombstone.source_index, 7);
+        assert_eq!(tombstone.deleted_by.as_deref(), Some(DELETED_BY));
+        assert_eq!(tombstone.delete_after, Some(99));
+        assert!(tombstone.body.is_empty());
+
+        assert!(!upsert_row(&tx, &ty, row("a", 6, "stale")).expect("stale"));
+        assert!(!upsert_row(&tx, &ty, row("a", 7, "equal")).expect("equal"));
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), None);
+        assert!(upsert_row(&tx, &ty, row("a", 8, "eight")).expect("newer"));
+        let live = read_row(&tx, &ty, "a").expect("read").expect("live again");
+        assert_eq!(live.body, b"eight");
+        assert_eq!(live.deleted_by, None);
+
+        assert!(delete_row(&tx, &ty, "missing", 9, DELETED_BY, None).expect("missing delete"));
+        assert!(!upsert_row(&tx, &ty, row("missing", 3, "stale")).expect("stale"));
+        assert_eq!(read_row(&tx, &ty, "missing").expect("read"), None);
+        tx.commit().expect("commit");
+    }
+
+    /// Reads and counts leave tombstones out, and paging past them still returns full pages.
+    #[test]
+    fn reads_leave_tombstones_out() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        for id in ["a", "b", "c", "d", "e"] {
+            put_row(&tx, &ty, row(id, 1, id)).expect("put");
+        }
+        for id in ["b", "c"] {
+            assert!(delete_row(&tx, &ty, id, 2, DELETED_BY, None).expect("delete"));
+        }
+        let ids = |rows: Vec<ProjectionRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(read_rows(&tx, &ty, None, 2).expect("page")), ["a", "d"]);
+        assert_eq!(
+            ids(read_rows(&tx, &ty, Some("b"), 2).expect("page")),
+            ["d", "e"]
+        );
+        assert_eq!(ids(read_rows(&tx, &ty, Some("d"), 2).expect("page")), ["e"]);
+        assert_eq!(count_rows(&tx, &ty).expect("count"), 3);
+        assert_eq!(
+            ids(read_stored_rows(&tx, &ty, Some("a"), 2).expect("page")),
+            ["b", "c"]
+        );
+        assert_eq!(count_stored_rows(&tx, &ty).expect("count"), 5);
         tx.commit().expect("commit");
     }
 
@@ -485,7 +660,7 @@ mod tests {
         let tx = db.blocking_begin().expect("begin");
         create_table(&tx, &registry).expect("create");
         assert!(upsert_row(&tx, &registry, row("orders", 1, "{}")).is_err());
-        assert!(delete_row(&tx, &registry, "orders", 1).is_err());
+        assert!(delete_row(&tx, &registry, "orders", 1, DELETED_BY, None).is_err());
         assert_eq!(count_rows(&tx, &registry).expect("count"), 0);
         tx.commit().expect("commit");
     }

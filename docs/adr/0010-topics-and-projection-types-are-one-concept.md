@@ -10,7 +10,8 @@ the shared event store, `es_events`
 (`docs/adr/0004-one-shared-event-store-table-per-group.md`), subject to
 event-window TTL. A `projection-entry.upserted` into a projection type
 replaces the row for its `es-id` in `{type}_projections`, and a
-`projection-entry.deleted` removes it.
+`projection-entry.deleted` replaces it with a tombstone that readers
+never see (`vision.md#projection-tombstones`).
 
 A projection write is therefore an ordinary event, submitted the same
 way as any other (`POST /events/v1/{group}`, including `multipart/mixed`
@@ -35,8 +36,9 @@ This ADR records how they were settled (grill of 2026-11-29).
    every other projection write (`vision.md#conditional-ordering-guard`),
    and turso's row-granular MVCC means that concurrent bypassed writes
    to different entities of one type do not contend. Nothing
-   implements the opt-out yet, because no projection write path
-   exists. A per-write opt-out is a separate question, tracked in
+   implements the opt-out yet
+   (`issue-01a23f8a-...-per-type-consensus-bypass.md`). A per-write
+   opt-out is a separate question, tracked in
    `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
 2. **An applied `projection-entry.upserted` writes only to
    `{type}_projections`, never to `es_events`.** `es_events` is the
@@ -143,6 +145,14 @@ This ADR records how they were settled (grill of 2026-11-29).
 - `docs/adr/0004-one-shared-event-store-table-per-group.md` described
   External-tier projection writes as "skipping consensus entirely".
   That is now true only of a projection type that opts out.
-- Nothing in decisions 1 to 3 is built yet: there is no projection
-  write path, no bypass, and no subscribe route. This ADR fixes the
-  design they are built to.
+- Decisions 2 and 3, and the projection reads of decision 4, are
+  built: `apply()` writes `projection-entry.upserted` and
+  `projection-entry.deleted` to `{type}_projections` only, under the
+  `es-source-index` guard; `GET /topics/v1/{group}/{topic}[/entry/{id}]`
+  reads a projection type's rows; and a `/ws/v1` subscription to a
+  projection type sends its current rows and then its live writes. Not
+  built: the `consensus: bypass` opt-out of decision 1
+  (`issue-01a23f8a-...-per-type-consensus-bypass.md`), and `?query=`
+  filtering with `projection-entry.left-view` from decision 3
+  (`issue-019f6c0c-...-query-filter-grammar.md`). Every projection write
+  goes through consensus.
