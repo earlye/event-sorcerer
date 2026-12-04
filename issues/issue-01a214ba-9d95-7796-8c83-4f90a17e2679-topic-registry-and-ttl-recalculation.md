@@ -130,3 +130,10 @@ registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
   - That is safe only because every write replaces the full entity. There is no column-level or PATCH write, and a partial write that lost a race would lose data.
   - `es-source-index` is required on every `projection-entry.*` write, and Gate 1 checks that it is a non-negative integer.
   - For registry writes made inside `apply()`, the triggering event's own log index serves as the source index.
+- Q: What does "a registry is loaded" mean, and what happens without one? — A:
+  - The registry is loaded exactly when a `topic.created { name: "topics", asProjection: true }` has been applied. Applying that event creates `topics_projections` and writes its own row into it. This is apply-visible state, so every member agrees on it at every log index.
+  - Without a registry, `topic.created { asProjection: true }` for any other topic is Rejected (part-scoped), because the type would have nowhere to be recorded.
+  - Without a registry, a plain `topic.created` or an auto-create on publish stores the event and writes no row.
+  - Declaring the registry later does not backfill rows for topics created earlier. They stay visible through the `SELECT DISTINCT topic FROM events` fallback for as long as their events exist.
+  - A dev bootstrap bundle that declares the registry ships in the repo, wired into `dev-single` and `dev-cluster`.
+  - The user expects to iterate on this during testing.
