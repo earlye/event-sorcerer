@@ -32,6 +32,7 @@ use common::receive;
 use common::sorted_ids;
 use common::upserted;
 use common::Socket;
+use common::DELETED_BY;
 use common::WIDGETS;
 
 const GROUP: &str = "019f6923-0000-7000-8000-0000000000e1";
@@ -992,16 +993,12 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
         ),
         b"a2"
     );
+    let delete = receive(&mut socket).await;
     assert_eq!(
-        assert_entry(
-            &receive(&mut socket).await,
-            "rows",
-            PROJECTION_ENTRY_DELETED,
-            &ids[1],
-            2
-        ),
+        assert_entry(&delete, "rows", PROJECTION_ENTRY_DELETED, &ids[1], 2),
         b""
     );
+    assert_eq!(header(&delete, bundle::ES_DELETED_BY), DELETED_BY);
     assert_eq!(
         assert_entry(
             &receive(&mut socket).await,
@@ -1025,6 +1022,48 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
     let end = receive(&mut socket).await;
     assert_eq!(op(&end), "end");
     assert_eq!(header(&end, "es-meta-sub"), "rows");
+}
+
+/// The current rows leave out the tombstones that deletes leave, whether a row was deleted or
+/// the delete named an id with no row.
+#[tokio::test]
+async fn a_projection_subscription_leaves_tombstones_out_of_the_current_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let ids = sorted_ids(4);
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[
+            upserted(&ids[0], 1, "a"),
+            upserted(&ids[1], 1, "b"),
+            upserted(&ids[2], 1, "c"),
+        ],
+    )
+    .await;
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[deleted(&ids[1], 2), deleted(&ids[3], 2)],
+    )
+    .await;
+
+    let mut socket = server.connect().await;
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
+    for (id, body) in [(&ids[0], b"a"), (&ids[2], b"c")] {
+        assert_eq!(
+            assert_entry(
+                &receive(&mut socket).await,
+                "rows",
+                PROJECTION_ENTRY_UPSERTED,
+                id,
+                1
+            ),
+            body
+        );
+    }
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
 }
 
 /// A projection type's rows have no log position, so a subscription to one takes no bounds.

@@ -291,7 +291,7 @@ impl StateMachineStore {
         registry::projection_types(&conn).map_err(anyhow::Error::from)
     }
 
-    /// Row `id` of `projection_type`, if it is stored.
+    /// Row `id` of `projection_type`, if it is stored and is not a tombstone.
     pub async fn read_projection_row(
         &self,
         projection_type: &ProjectionType,
@@ -301,7 +301,8 @@ impl StateMachineStore {
         projection::read_row(&conn, projection_type, id).map_err(anyhow::Error::from)
     }
 
-    /// At most `limit` rows of `projection_type` with an id after `after`, in id order.
+    /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
+    /// out tombstones.
     pub async fn read_projection_page(
         &self,
         projection_type: &ProjectionType,
@@ -312,7 +313,8 @@ impl StateMachineStore {
         projection::read_rows(&conn, projection_type, after, limit).map_err(anyhow::Error::from)
     }
 
-    /// Every row of `projection_type`, in id order, or `None` when its table does not exist.
+    /// Every row of `projection_type`, tombstones included, in id order, or `None` when its table
+    /// does not exist.
     #[cfg(test)]
     pub async fn read_projection_rows(
         &self,
@@ -322,7 +324,7 @@ impl StateMachineStore {
         if !projection::table_exists_for(&conn, projection_type)? {
             return Ok(None);
         }
-        Ok(Some(projection::read_rows(
+        Ok(Some(projection::read_stored_rows(
             &conn,
             projection_type,
             None,
@@ -1625,6 +1627,7 @@ pub(crate) mod tests {
         leader_stamped(parts)
     }
 
+    /// Widget `n`, a tombstone when `n` is 5.
     fn widget(n: u8, delete_after: Option<i64>) -> ProjectionRow {
         let mut headers = Headers::new();
         headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -1635,6 +1638,7 @@ pub(crate) mod tests {
             headers: serde_json::to_vec(&headers).expect("headers"),
             body: format!("{{\"widget\":{n}}}").into_bytes(),
             delete_after,
+            deleted_by: (n == 5).then(|| uuid::Uuid::from_bytes([n; 16]).to_string()),
         }
     }
 
@@ -1656,7 +1660,7 @@ pub(crate) mod tests {
     }
 
     /// A checkpoint carries every table that the registry lists, the registry's own included,
-    /// with each row's headers, body, source index and `delete_after`. Installing it drops the
+    /// with each row's headers, body, source index, `delete_after` and tombstone. Installing it drops the
     /// projection tables that the target's registry listed and the checkpoint does not.
     #[tokio::test]
     async fn projection_tables_round_trip_through_a_checkpoint() {
@@ -1703,6 +1707,9 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(rows_of(&target, "widgets").await.map(|r| r.len()), Some(5));
+        assert!(rows_of(&target, "widgets").await.expect("widgets")[4]
+            .deleted_by
+            .is_some());
         assert_eq!(rows_of(&target, "empty").await, Some(vec![]));
         assert_eq!(rows_of(&target, "stale").await, None);
         assert_eq!(

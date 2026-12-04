@@ -35,8 +35,13 @@
 //!   bundle. `?after={id}` starts after that id, and `?length=` caps the count. `since` and
 //!   `until` are a 400, because a row has no log position.
 //! - `GET /topics/v1/{group}/{topic}/entry/{id}` returns one row as its envelope, as a point
-//!   lookup of an event does, or 404 when there is no such row. `{id}` need not be a UUID: the
-//!   registry's own rows use topic names as ids.
+//!   lookup of an event does, or 404 when there is no such row or the row was deleted. `{id}`
+//!   need not be a UUID: the registry's own rows use topic names as ids.
+//!
+//! A `projection-entry.deleted` leaves a tombstone, which keeps the delete's `es-source-index` so
+//! that a stale upsert after it is refused (`event_sorcerer_sdk::storage::projection`). Neither
+//! read returns a tombstone: a collection read leaves it out, and it does not count towards
+//! `length`, and `after` may name one.
 //! - `GET /topics/v1/{group}/{topic}/entry/{id}/links` is a 404: a projection write stores no
 //!   link edges (ADR 0010 decision 2).
 //!

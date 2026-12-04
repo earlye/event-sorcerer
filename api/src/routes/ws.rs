@@ -81,17 +81,24 @@
 //! rows already sent, and drops those for rows still to come, which a later page reads. Then it
 //! sends `caught-up`, then each write as it is applied. A row or an upsert is sent as a document
 //! shaped like the `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a
-//! delete as `es-id`, `es-topic`, `es-event-kind: projection-entry.deleted` and
-//! `es-source-index` with no body; each carries `es-meta-sub`. A row can arrive more than once,
+//! delete as `es-id`, `es-topic`, `es-event-kind: projection-entry.deleted`, `es-source-index`
+//! and `es-deleted-by` with no body; each carries `es-meta-sub`. A row can arrive more than once,
 //! from the current rows and from the feed. The client applies each document in the order it
 //! arrives, and skips an upsert whose `es-source-index` is lower than that of the row it holds; a
 //! write of equal index is applied. The registry type, `es_topics`, works the same way: each
 //! `topic.created`, `topic.changed` and topic auto-create is sent as an upsert of the topic's row,
 //! at the index of the entry that made it, so two such writes in one entry share an index.
 //!
-//! Rows that TTL eviction deletes are not sent: a subscriber keeps an expired row until it
-//! starts a new subscription with an empty copy. Being sent the current rows again does not
-//! remove it, because nothing marks where a resend starts.
+//! A delete leaves a tombstone in the type's table, which keeps the delete's `es-source-index`,
+//! so the server refuses a stale upsert that arrives after it. The current rows, and every resend
+//! of them, leave tombstones out, so a subscriber hears of a delete only from the feed. A delete
+//! is sent even for an entity that the subscriber never received, because a delete of an id with
+//! no row leaves a tombstone too.
+//!
+//! Rows that TTL eviction deletes, tombstones included, are not sent: a subscriber keeps an
+//! expired row until it starts a new subscription with an empty copy. Being sent the current rows
+//! again does not remove it, because nothing marks where a resend starts. For the same reason, a
+//! subscriber that misses a delete because the feed overflowed keeps the deleted row.
 //!
 //! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
 //! that serves it. A member that has not yet applied the type's `topic.created` sets up an
@@ -1005,13 +1012,15 @@ impl RowSubscription {
                     projection_type,
                     id,
                     source_index,
+                    deleted_by,
                 } if *projection_type == self.projection_type && row_sent(&self.phase, id) => {
-                    let headers = topics::projection_entry_headers(
+                    let mut headers = topics::projection_entry_headers(
                         projection_type,
                         PROJECTION_ENTRY_DELETED,
                         id,
                         *source_index,
                     );
+                    headers.push(bundle::ES_DELETED_BY, deleted_by.clone());
                     out.push(entry_document(&self.id, &headers, &[]));
                 }
                 ProjectionWrite::Replaced => {

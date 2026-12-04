@@ -13,20 +13,23 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::bundle::validate::{Rejection, MAX_TTL_MILLIS};
 use crate::bundle::{self, Bundle};
 
-/// Declares a topic: `{ name, asProjection?, ttlMillis? }`, published on the group-topic.
+/// Declares a topic: `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis? }`, published on
+/// the group-topic. `tombstoneTtlMillis` is allowed only with `asProjection: true`.
 pub const TOPIC_CREATED: &str = "topic.created";
 
-/// Changes a declared topic's TTL: `{ name, ttlMillis }`, published on the group-topic. A
-/// `null` `ttlMillis` clears the TTL.
+/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the
+/// group-topic. A `null` `ttlMillis` clears the TTL. An absent `tombstoneTtlMillis` keeps the
+/// tombstone TTL and a `null` one clears it; it is allowed only on a projection type.
 pub const TOPIC_CHANGED: &str = "topic.changed";
 
 /// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
 /// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its headers and body are the entity.
 pub const PROJECTION_ENTRY_UPSERTED: &str = "projection-entry.upserted";
 
-/// Deletes the row for its `es-id` from its `es-topic`'s projection table, under the
-/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored. A delete leaves no record, so
-/// a later upsert whose source index is lower than the delete's writes the row again.
+/// Replaces the row for its `es-id` in its `es-topic`'s projection table with a tombstone, under
+/// the [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored, and it needs
+/// [`bundle::ES_DELETED_BY`]. The tombstone keeps the delete's source index, so a later upsert
+/// with a lower one is a no-op, and readers never see it.
 pub const PROJECTION_ENTRY_DELETED: &str = "projection-entry.deleted";
 
 /// The headers that a stored projection row leaves out, because every read of the row writes
@@ -60,6 +63,20 @@ pub fn source_index(headers: &bundle::Headers) -> Result<u64, String> {
             i64::MAX
         )),
     }
+}
+
+/// A `projection-entry.deleted` part's [`bundle::ES_DELETED_BY`], as a hyphenated lowercase
+/// UUID; the error is a rejection reason.
+pub fn deleted_by(headers: &bundle::Headers) -> Result<String, String> {
+    let Some(value) = headers.get(bundle::ES_DELETED_BY) else {
+        return Err(format!(
+            "a {PROJECTION_ENTRY_DELETED} part needs {}",
+            bundle::ES_DELETED_BY
+        ));
+    };
+    uuid::Uuid::parse_str(value.trim())
+        .map(|id| id.to_string())
+        .map_err(|_| format!("{} must be a UUID, got {value:?}", bundle::ES_DELETED_BY))
 }
 
 /// The topic registry's projection type. Its name is reserved: it is the one projection-type
@@ -169,6 +186,10 @@ pub struct TopicCreatedBody {
     /// The topic's TTL in milliseconds. Absent or `null` means no TTL.
     #[serde(default)]
     pub ttl_millis: Option<i64>,
+    /// How long a tombstone of the projection type is kept, in milliseconds from its delete's
+    /// ingestion. Absent or `null` means forever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone_ttl_millis: Option<i64>,
 }
 
 impl TopicCreatedBody {
@@ -178,9 +199,11 @@ impl TopicCreatedBody {
 
     /// Parses and checks a body; the error is a rejection reason. Refuses:
     ///
-    /// - a body that is not `{ name, asProjection?, ttlMillis? }`, or has other fields;
+    /// - a body that is not `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis? }`, or has
+    ///   other fields;
     /// - an empty name;
-    /// - a `ttlMillis` outside `0..=MAX_TTL_MILLIS`;
+    /// - a `ttlMillis` or `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`;
+    /// - a `tombstoneTtlMillis` without `asProjection: true`;
     /// - with `asProjection: true`, a name that [`ProjectionType::new_or_registry`] refuses;
     /// - [`REGISTRY_TYPE`] without `asProjection: true`.
     ///
@@ -190,7 +213,11 @@ impl TopicCreatedBody {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CREATED} body: {e}"))?;
         check_topic_name(&body.name)?;
-        check_ttl_millis(body.ttl_millis)?;
+        check_ttl_millis("ttlMillis", body.ttl_millis)?;
+        check_ttl_millis("tombstoneTtlMillis", body.tombstone_ttl_millis)?;
+        if body.tombstone_ttl_millis.is_some() && !body.as_projection {
+            return Err(not_a_projection_type(&body.name));
+        }
         let projection_type = if body.as_projection {
             Some(ProjectionType::new_or_registry(body.name.as_str())?)
         } else if body.name == REGISTRY_TYPE {
@@ -204,6 +231,7 @@ impl TopicCreatedBody {
             name: body.name,
             projection_type,
             ttl_millis: body.ttl_millis,
+            tombstone_ttl_millis: body.tombstone_ttl_millis,
         })
     }
 }
@@ -215,9 +243,11 @@ pub struct TopicCreated {
     /// The topic's projection type, when the body has `asProjection: true`.
     pub projection_type: Option<ProjectionType>,
     pub ttl_millis: Option<i64>,
+    pub tombstone_ttl_millis: Option<i64>,
 }
 
 /// A `topic.changed` event's body. `ttl_millis` is required; `None` clears the TTL.
+/// `tombstone_ttl_millis` is optional: `None` keeps the tombstone TTL, and `Some(None)` clears it.
 ///
 /// There is no `asProjection` field: it cannot change after `topic.created`, and a body that
 /// carries one is refused rather than ignored.
@@ -227,6 +257,12 @@ pub struct TopicChangedBody {
     pub name: String,
     #[serde(deserialize_with = "required_nullable")]
     pub ttl_millis: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "present_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tombstone_ttl_millis: Option<Option<i64>>,
 }
 
 /// Makes a field required while still accepting `null`: serde treats a missing `Option` field as
@@ -235,20 +271,34 @@ fn required_nullable<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::
     Option::<i64>::deserialize(d)
 }
 
+/// Tells a present `null` from an absent field: with `default`, an absent field is `None`, and a
+/// present one, `null` included, is `Some`.
+fn present_nullable<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(d).map(Some)
+}
+
 impl TopicChangedBody {
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a topic body is always serializable")
     }
 
     /// Parses and checks a body; the error is a rejection reason. Refuses a body that is not
-    /// `{ name, ttlMillis }`, an empty name, and a `ttlMillis` outside `0..=MAX_TTL_MILLIS`.
+    /// `{ name, ttlMillis, tombstoneTtlMillis? }`, an empty name, and a `ttlMillis` or
+    /// `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`. Whether the topic is a projection type,
+    /// which `tombstoneTtlMillis` needs, is the registry's to say, so `apply()` checks it.
     pub fn decode(body: &[u8]) -> Result<Self, String> {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CHANGED} body: {e}"))?;
         check_topic_name(&body.name)?;
-        check_ttl_millis(body.ttl_millis)?;
+        check_ttl_millis("ttlMillis", body.ttl_millis)?;
+        check_ttl_millis("tombstoneTtlMillis", body.tombstone_ttl_millis.flatten())?;
         Ok(body)
     }
+}
+
+/// The reason for refusing a `tombstoneTtlMillis` on a topic that is not a projection type.
+pub fn not_a_projection_type(name: &str) -> String {
+    format!("tombstoneTtlMillis needs a projection type, and topic {name:?} is not one")
 }
 
 /// A plain topic's name may be any non-empty string.
@@ -259,10 +309,10 @@ fn check_topic_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_ttl_millis(ttl: Option<i64>) -> Result<(), String> {
+fn check_ttl_millis(field: &str, ttl: Option<i64>) -> Result<(), String> {
     match ttl {
         Some(ttl) if !(0..=MAX_TTL_MILLIS).contains(&ttl) => Err(format!(
-            "ttlMillis must be a non-negative integer of at most {MAX_TTL_MILLIS}, got {ttl}"
+            "{field} must be a non-negative integer of at most {MAX_TTL_MILLIS}, got {ttl}"
         )),
         _ => Ok(()),
     }
@@ -355,14 +405,18 @@ mod tests {
                 name: "any string at all".to_string(),
                 projection_type: None,
                 ttl_millis: None,
+                tombstone_ttl_millis: None,
             })
         );
         assert_eq!(
-            TopicCreatedBody::decode(br#"{"name":"orders","asProjection":true,"ttlMillis":5}"#),
+            TopicCreatedBody::decode(
+                br#"{"name":"orders","asProjection":true,"ttlMillis":5,"tombstoneTtlMillis":7}"#
+            ),
             Ok(TopicCreated {
                 name: "orders".to_string(),
                 projection_type: Some(ProjectionType::new("orders").expect("valid")),
                 ttl_millis: Some(5),
+                tombstone_ttl_millis: Some(7),
             })
         );
         assert!(TopicCreatedBody::decode(br#"{"name":"es_topics","asProjection":true}"#).is_ok());
@@ -372,6 +426,9 @@ mod tests {
             br#"{"name":"es_x","asProjection":true}"#,
             br#"{"name":"es_topics"}"#,
             br#"{"name":"orders","ttlMillis":-1}"#,
+            br#"{"name":"orders","asProjection":true,"tombstoneTtlMillis":-1}"#,
+            br#"{"name":"orders","tombstoneTtlMillis":5}"#,
+            br#"{"name":"orders","asProjection":false,"tombstoneTtlMillis":5}"#,
             br#"{"name":"orders","fields":{}}"#,
             b"not json",
         ] {
@@ -390,8 +447,26 @@ mod tests {
             Ok(TopicChangedBody {
                 name: "orders".to_string(),
                 ttl_millis: None,
+                tombstone_ttl_millis: None,
             })
         );
+        for (body, tombstone_ttl_millis) in [
+            (
+                &br#"{"name":"orders","ttlMillis":null,"tombstoneTtlMillis":null}"#[..],
+                Some(None),
+            ),
+            (
+                br#"{"name":"orders","ttlMillis":null,"tombstoneTtlMillis":9}"#,
+                Some(Some(9)),
+            ),
+        ] {
+            assert_eq!(
+                TopicChangedBody::decode(body).map(|b| b.tombstone_ttl_millis),
+                Ok(tombstone_ttl_millis),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
         assert_eq!(
             TopicChangedBody::decode(br#"{"name":"orders","ttlMillis":60000}"#)
                 .map(|b| b.ttl_millis),
@@ -401,6 +476,7 @@ mod tests {
             &br#"{"name":"orders"}"#[..],
             br#"{"name":"orders","ttlMillis":1,"asProjection":true}"#,
             br#"{"name":"orders","ttlMillis":-5}"#,
+            br#"{"name":"orders","ttlMillis":null,"tombstoneTtlMillis":-5}"#,
         ] {
             assert!(
                 TopicChangedBody::decode(bad).is_err(),

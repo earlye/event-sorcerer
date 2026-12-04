@@ -482,8 +482,8 @@ impl EventSorcererNode {
         self.state_machine.projection_types().await
     }
 
-    /// Row `id` of `projection_type`, if this member has it stored. A local read, like
-    /// [`Self::read_event`].
+    /// Row `id` of `projection_type`, if this member has it stored and it is not a tombstone. A
+    /// local read, like [`Self::read_event`].
     pub async fn read_projection_row(
         &self,
         projection_type: &ProjectionType,
@@ -494,8 +494,8 @@ impl EventSorcererNode {
             .await
     }
 
-    /// At most `limit` rows of `projection_type` with an id after `after`, in id order. A local
-    /// read, like [`Self::read_event`].
+    /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
+    /// out tombstones. A local read, like [`Self::read_event`].
     pub async fn read_projection_page(
         &self,
         projection_type: &ProjectionType,

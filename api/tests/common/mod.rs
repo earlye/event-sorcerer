@@ -286,9 +286,15 @@ pub fn projection_entry(
     headers.push(bundle::ES_ID, id.to_string());
     headers.push(bundle::ES_TOPIC, projection_type.to_string());
     headers.push(bundle::ES_SOURCE_INDEX, source_index.to_string());
+    if kind == topic::PROJECTION_ENTRY_DELETED {
+        headers.push(bundle::ES_DELETED_BY, DELETED_BY);
+    }
     headers.push(bundle::CONTENT_TYPE, "text/plain");
     Part::new(headers, body.as_bytes().to_vec())
 }
+
+/// The `es-deleted-by` of every delete that [`projection_entry`] makes.
+pub const DELETED_BY: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 
 /// Every event stored in `group`, in log order: a subscription with no topic, read until
 /// `caught-up`.

@@ -742,6 +742,61 @@ async fn a_projection_type_lists_its_rows_in_id_order_and_pages_with_after_and_l
     );
 }
 
+/// The tombstones that deletes leave are not rows to a reader: a collection read leaves them out
+/// and pages past them, a point lookup of one is a 404, and a stale upsert after a delete does not
+/// bring the row back.
+#[tokio::test]
+async fn reads_of_a_projection_type_leave_tombstones_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let ids = sorted_ids(6);
+    let parts: Vec<_> = ids[..5].iter().map(|id| upserted(id, 1, "x")).collect();
+    common::post_applied(&server.addr, GROUP, &parts).await;
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[
+            deleted(&ids[1], 3),
+            deleted(&ids[2], 3),
+            deleted(&ids[5], 3),
+        ],
+    )
+    .await;
+    common::post_applied(&server.addr, GROUP, &[upserted(&ids[1], 2, "stale")]).await;
+
+    let live = vec![ids[0].clone(), ids[3].clone(), ids[4].clone()];
+    assert_eq!(
+        server
+            .ids_at(&format!("/topics/v1/{GROUP}/{WIDGETS}"))
+            .await,
+        live
+    );
+    assert_eq!(
+        server
+            .ids_at(&format!("/topics/v1/{GROUP}/{WIDGETS}?length=2"))
+            .await,
+        live[..2]
+    );
+    assert_eq!(
+        server
+            .ids_at(&format!(
+                "/topics/v1/{GROUP}/{WIDGETS}?after={}&length=1",
+                ids[1]
+            ))
+            .await,
+        live[1..2]
+    );
+    for id in [&ids[1], &ids[2], &ids[5]] {
+        let path = format!("/topics/v1/{GROUP}/{WIDGETS}/entry/{id}");
+        assert_eq!(
+            server.get(&path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
 /// A point lookup of a projection type returns the row as its envelope, or 404 when it is absent
 /// or deleted. The id need not be a UUID: the registry's rows use topic names.
 #[tokio::test]
