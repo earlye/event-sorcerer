@@ -212,3 +212,14 @@ projection feature is built beyond TTL eviction from
   `es-source-index`, stored body), so reads and live subscription
   messages look alike. That format is the default; `Accept:` may
   select others later.
+- Q: Must projection entity ids be UUIDs? — A: Yes, as Gate 1 already
+  requires of `es-id`. For a projection write `es-id` names the entity,
+  so every write to one entity necessarily repeats it; projection
+  writes therefore skip the `es_events` duplicate check (a retry is a
+  full replace with the same `es-source-index`, which the ordering
+  guard turns into a no-op). A projector reuses its source entity's
+  UUID, or derives one with UUIDv5. Looking an entity up by a natural
+  key (an email address, `account-1`) is a different need: declaring
+  some projected fields indexed and/or unique. That belongs with the
+  registry's per-type `fields` declaration and the query grammar, not
+  here.
