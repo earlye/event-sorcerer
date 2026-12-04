@@ -1375,7 +1375,8 @@ already has, with no new backend mechanism required:
   `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).**
   It runs in-process rather than looping back over HTTP (until the SDK
   has a subscription API, it watches `last_applied` on
-  `node.raft.metrics()` and pages with `read_after`) — so `event-sorcerer-sdk` embedders who don't want
+  `node.raft.metrics()` and pages with `read_after`). Because it lives
+  in a separate crate, `event-sorcerer-sdk` embedders who don't want
   metrics collection at all (avoiding its own measurement overhead)
   never pay for it, and this becomes the reference implementation for
   external-but-embedded native projectors generally (In-process

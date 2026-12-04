@@ -176,8 +176,9 @@ impl HealthFold {
     }
 
     /// Folds one sample, in log order, with the `ingested_at` of its event. A sample for another
-    /// group is ignored. A leader view from an older term than the one held is ignored too: a
-    /// deposed leader's last sample can still reach the new leader.
+    /// group is ignored. A leader view counts only in a sample whose role is leader, and one
+    /// from an older term than the one held is ignored: a deposed leader's last sample can still
+    /// reach the new leader.
     pub fn fold(&mut self, sample: Sample, ingested_at: i64) {
         if sample.group_id != self.group_id {
             return;
@@ -188,6 +189,7 @@ impl HealthFold {
             ingested_at,
         };
         if folded.sample.leader_view.is_some()
+            && folded.sample.role == Role::Leader
             && self
                 .leader
                 .as_ref()
@@ -605,6 +607,17 @@ mod tests {
         feed(&mut fold, leader_sample(1_000, &[], &[(2, 100), (3, 101)]));
         assert_eq!(fold.health()[&id(2)].status, Status::Up);
         assert_eq!(fold.health()[&id(3)].status, Status::Lagging);
+    }
+
+    #[test]
+    fn a_leader_view_in_a_sample_whose_role_is_not_leader_is_ignored() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, leader_sample(1_000, &[], &[(2, 0), (3, 0)]));
+        let mut impostor = leader_sample(1_500, &[2, 3], &[]);
+        impostor.node_id = id(2);
+        impostor.role = Role::Follower;
+        feed(&mut fold, impostor);
+        assert_eq!(fold.health()[&id(3)].status, Status::Up);
     }
 
     #[test]

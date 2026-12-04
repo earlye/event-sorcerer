@@ -10,6 +10,7 @@
 //! retries and never treats the failure as fatal. A lost sample is replaced by the next one.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::types::AppResponse;
@@ -28,8 +29,14 @@ pub trait MetricsForwarder: Send + Sync {
     fn forward(&self, bundle: Bundle<'static>) -> BoxFuture<'_, anyhow::Result<()>>;
 }
 
+/// How long [`LocalForwarder`] waits for a write to commit. A leader that has lost its quorum can
+/// hold a write until it learns of a newer term; this bounds that wait.
+pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Submits through the node's own [`EventSorcererNode::submit_bundle`]. Works on the leader; on a
-/// follower every delivery fails with openraft's `ForwardToLeader`.
+/// follower every delivery fails with openraft's `ForwardToLeader`. A write that has not
+/// committed within [`LOCAL_TIMEOUT`] fails; every event carries its own `es-id`, so one that
+/// commits later anyway is harmless.
 pub struct LocalForwarder {
     node: Arc<EventSorcererNode>,
 }
@@ -43,7 +50,11 @@ impl LocalForwarder {
 impl MetricsForwarder for LocalForwarder {
     fn forward(&self, bundle: Bundle<'static>) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            let response = self.node.submit_bundle(bundle).await?;
+            let response = tokio::time::timeout(LOCAL_TIMEOUT, self.node.submit_bundle(bundle))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("the local write did not commit within {LOCAL_TIMEOUT:?}")
+                })??;
             check_outcomes(&response)
         })
     }

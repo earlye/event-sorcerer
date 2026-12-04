@@ -129,7 +129,8 @@ async fn main() -> anyhow::Result<()> {
         {
             tracing::warn!(
                 "--allowed-event-kinds does not include metrics.sampled, so the leader refuses \
-                 followers' metrics samples and the health projection reports followers down"
+                 followers' metrics samples; their health then comes only from the leader's \
+                 replication view, with no role or term"
             );
         }
     } else {

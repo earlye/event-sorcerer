@@ -3905,10 +3905,15 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         .await
         .expect("bootstrap");
 
-    let _metrics: Vec<_> = nodes
-        .iter()
-        .map(|n| api::metrics::start(n.node.clone(), Duration::from_millis(200)).expect("start"))
-        .collect();
+    let start_metrics = || -> Vec<_> {
+        nodes
+            .iter()
+            .map(|n| {
+                api::metrics::start(n.node.clone(), Duration::from_millis(200)).expect("start")
+            })
+            .collect()
+    };
+    let metrics = start_metrics();
     let members: std::collections::BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
 
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -3929,12 +3934,15 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                     .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
                 {
                     let record = HealthRecord::decode(&e.body).expect("health record decodes");
-                    projected.insert(record.health.node_id, record.health.status);
+                    projected.insert(record.health.node_id, record.health);
                 }
+                // Up, and with the node's own sample folded in, so that the record is final.
                 let all_up = projected.len() == members.len()
-                    && members
-                        .iter()
-                        .all(|member| projected.get(member) == Some(&Status::Up));
+                    && members.iter().all(|member| {
+                        projected.get(member).is_some_and(|health| {
+                            health.status == Status::Up && health.role.is_some()
+                        })
+                    });
                 if reporters == members && all_up {
                     break;
                 }
@@ -3944,4 +3952,32 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     })
     .await
     .expect("every member's samples reach the leader, and every member is projected up");
+
+    // A restarted projector learns what was last written from the `health` topic, so while
+    // nothing changes it writes nothing new.
+    let health_records = || async {
+        let leader = nodes[0].node.metrics().current_leader;
+        let leader = nodes
+            .iter()
+            .find(|n| Some(n.id) == leader)
+            .expect("a leader");
+        leader
+            .node
+            .read_events()
+            .await
+            .expect("read_events")
+            .into_iter()
+            .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
+            .count()
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = health_records().await;
+    drop(metrics);
+    let _metrics = start_metrics();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        health_records().await,
+        before,
+        "a restarted health projector rewrote records that had not changed"
+    );
 }

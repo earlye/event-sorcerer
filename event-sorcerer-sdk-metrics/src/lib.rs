@@ -29,6 +29,7 @@ pub use forwarder::is_routine;
 pub use forwarder::LocalForwarder;
 pub use forwarder::MetricsForwarder;
 pub use forwarder::NoLeader;
+pub use forwarder::LOCAL_TIMEOUT;
 pub use health::always;
 pub use health::spawn_health_projector;
 pub use health::while_leader;

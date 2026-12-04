@@ -7,6 +7,7 @@ mod ws;
 
 pub use event_kinds::EventKindAllowList;
 pub use event_kinds::ALLOW_ALL;
+pub(crate) use events::NOT_THE_LEADER;
 pub use ws::DEFAULT_SUBSCRIPTION_LAG_LIMIT;
 
 use std::collections::BTreeMap;

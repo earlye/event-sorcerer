@@ -11,14 +11,14 @@ piece. It stays External tier. Our `api` only starts both pieces for each group 
 serves the projection through its ordinary routes.
 
 The first version needs no new hook in the SDK: `node.raft` (openraft's metrics watch channel),
-`node.metrics()`, `node.submit_bundle()` and `node.read_after()` are public. A hook trait is
+`node.submit_bundle()` and `node.read_after()` are public. A hook trait is
 added only for values that the public API cannot see, such as storage write rates.
 
 The reasons:
 
 1. **Embedders that don't want metrics pay nothing at run time.** An embedder that does not
    depend on the crate runs no sampling task, writes no metrics events and runs no health
-   projector. Its only cost is knowing the interface, at compile time.
+   projector. It compiles none of the crate's code.
 2. **An alternative `api` keeps metrics and the health projection.** The split between
    `event-sorcerer-sdk` and `api` exists so that someone can provide an alternative `api`. If
    the emitter or the health projector lived in `api`, a replacement would lose them or have to
@@ -35,7 +35,7 @@ The reasons:
   every embedder would carry the code, and embedders that don't want metrics would have to know
   to turn it off.
 - **A cargo feature flag in `event-sorcerer-sdk`.** This also costs nothing at run time when the
-  flag is off. Either would work; the separate crate was chosen.
+  flag is off. The separate crate was chosen.
 
 ## Consequences
 
@@ -47,9 +47,10 @@ The reasons:
   `api` implements.** Only the leader can write through raft, so a follower's per-node sample
   has to reach the leader. The dependency points from `api` to the metrics crate, never the
   other way.
-- **The `metrics` topic grows with every sample.** Each node adds one log entry per interval, and
-  nothing evicts samples unless a governing TTL is configured for the topic. Each time a node
-  becomes leader, its health projector re-reads the whole `metrics` and `health` topics. An
-  operator who runs metrics for long should configure a TTL for the `metrics` topic. Not for
-  `health`: a health record is written only when a node's health changes, so a TTL would evict
-  the only record of a node that stays healthy.
+- **The `metrics` topic grows with every sample.** Each node adds one log entry per interval.
+  Samples carry no `es-ttl`, and there is no per-topic TTL, so samples are evicted only by the
+  group's governing TTL. That TTL also evicts health records, and a health record is written
+  only when a node's health changes, so it would evict the only record of a node that stays
+  healthy. Each time a node becomes leader, its health projector re-reads the whole `metrics`
+  and `health` topics. Bounding the retention of samples alone (for example, by stamping
+  `es-ttl` on each sample) is left open.

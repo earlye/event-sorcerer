@@ -52,16 +52,15 @@ impl HttpForwarder {
 
     async fn post_to_leader(&self, bundle: Bundle<'static>) -> anyhow::Result<()> {
         let metrics = self.node.metrics();
+        let leader_id = metrics.current_leader.ok_or(NoLeader)?;
         let leader = metrics
-            .current_leader
-            .and_then(|leader| {
-                metrics
-                    .membership_config
-                    .membership()
-                    .get_node(&leader)
-                    .cloned()
-            })
-            .ok_or(NoLeader)?;
+            .membership_config
+            .membership()
+            .get_node(&leader_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!("leader {leader_id} is not in this node's membership")
+            })?;
         let url = leader
             .base_url()
             .join(&format!("/events/v1/{}", self.node.group_id))?;
@@ -101,7 +100,8 @@ impl HttpForwarder {
         // `submission_error` answers 503 "not the leader" when that node no longer leads, and
         // the group is electing a new one. Any other 503 (a group refused on that instance, a
         // proxy) is a fault, not routine.
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && text.starts_with("not the leader")
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && text.starts_with(crate::routes::NOT_THE_LEADER)
         {
             return Err(NoLeader.into());
         }
@@ -183,10 +183,10 @@ pub struct GroupMetrics {
 /// which is active only while this node leads.
 ///
 /// The emitter writes through an [`HttpForwarder`], so that a follower's samples reach the
-/// leader. The projector writes through a [`LocalForwarder`]: it is active only on the leader,
-/// and if the node loses leadership mid-write, the write must fail (as routine
-/// `ForwardToLeader`) rather than reach the new leader, whose projector would never correct a
-/// stale record that arrived after it rebuilt.
+/// leader. The projector writes through a [`LocalForwarder`]: only the leader's projector should
+/// write health records, so if this node loses leadership mid-write, the write fails as routine
+/// `ForwardToLeader` instead of being relayed to the new leader as a record that its projector
+/// did not decide on.
 pub fn start(node: Arc<EventSorcererNode>, interval: Duration) -> anyhow::Result<GroupMetrics> {
     let forwarder: Arc<dyn MetricsForwarder> = Arc::new(HttpForwarder::new(node.clone())?);
     Ok(GroupMetrics {

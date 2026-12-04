@@ -142,7 +142,7 @@ impl TransitionKey {
     }
 }
 
-/// On the leader, when each member's matched index last advanced, so that a member that stops
+/// On the leader, when each member's matched index last changed, so that a member that stops
 /// can be told apart from one that is merely behind for a moment.
 pub(crate) struct ReplicationTracker {
     down_after: Duration,
