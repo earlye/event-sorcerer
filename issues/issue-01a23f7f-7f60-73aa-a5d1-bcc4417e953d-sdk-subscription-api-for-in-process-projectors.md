@@ -70,5 +70,5 @@ Questions to settle:
   paging.
 - `event-sorcerer-sdk-metrics` — the health projector's follow loop.
 - `vision.md` — "In-process projectors" and "Library layering".
-- `issues/issue-019f6761-f077-7d30-9f81-a01008c7b80c-metrics-as-events-convention.md`
+- `issues/resolved/resolved-019f6761-f077-7d30-9f81-a01008c7b80c-metrics-as-events-convention.md`
   — the grill log entry that deferred this.
