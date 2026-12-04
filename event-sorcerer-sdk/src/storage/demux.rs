@@ -198,8 +198,8 @@ fn discarded(outcome: Outcome) -> (Outcome, bool) {
     (outcome, false)
 }
 
-/// One part's verdict and its effect, and whether the part is now in the event store. A
-/// projection write that changed a row is appended to `writes`.
+/// One part's verdict and its effect, and whether the part is now in the event store. Each
+/// projection row that the part changed, the registry's included, is appended to `writes`.
 fn apply_part(
     conn: &Conn,
     entry: Entry,
@@ -219,19 +219,19 @@ fn apply_part(
     // A chain purge request is stored like any event, and records its ongoing purge in the same
     // `apply()` (Atomic tier). A chunk is applied and discarded like a TTL chunk.
     if kind == evict::EVENTS_EVICT_IMMEDIATELY {
-        return apply_evict_request(conn, entry, index, part).map(kept);
+        return apply_evict_request(conn, entry, index, part, writes).map(kept);
     }
     if kind == evict::EVENTS_EVICT_CHUNK {
-        return run_evict_chunk(conn, entry, index, &part).map(discarded);
+        return run_evict_chunk(conn, entry, index, &part, writes).map(discarded);
     }
     if kind == group_config::GROUP_CONFIGURED {
-        return apply_group_configured(conn, entry, index, part).map(kept);
+        return apply_group_configured(conn, entry, index, part, writes).map(kept);
     }
     if kind == topic::TOPIC_CREATED {
-        return apply_topic_created(conn, entry, index, part).map(kept);
+        return apply_topic_created(conn, entry, index, part, writes).map(kept);
     }
     if kind == topic::TOPIC_CHANGED {
-        return apply_topic_changed(conn, entry, index, part).map(kept);
+        return apply_topic_changed(conn, entry, index, part, writes).map(kept);
     }
 
     // A TTL chunk is an ordinary event whose handler fires a local action rather
@@ -267,7 +267,7 @@ fn apply_part(
         return run_chunk(conn, &part, projection_type.table(), entry.ingested_at).map(discarded);
     }
 
-    store_event(conn, entry, index, part).map(kept)
+    store_event(conn, entry, index, part, writes).map(kept)
 }
 
 /// Land one part in the event store.
@@ -281,6 +281,7 @@ fn store_event(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
     let Entry {
         log_index,
@@ -393,6 +394,7 @@ fn store_event(
                 ttl_millis: None,
             },
             log_index,
+            writes,
         )?;
     }
     Ok(Outcome::Applied)
@@ -459,14 +461,9 @@ fn apply_projection_entry(
 
     let mut kept = Headers::new();
     for (name, value) in part.headers.iter() {
-        let rebuilt = [
-            bundle::ES_ID,
-            bundle::ES_TOPIC,
-            bundle::ES_EVENT_KIND,
-            bundle::ES_SOURCE_INDEX,
-        ]
-        .iter()
-        .any(|rebuilt| name.eq_ignore_ascii_case(rebuilt));
+        let rebuilt = topic::REBUILT_HEADERS
+            .iter()
+            .any(|rebuilt| name.eq_ignore_ascii_case(rebuilt));
         if !rebuilt {
             kept.push(name.to_string(), value.to_string());
         }
@@ -551,6 +548,7 @@ fn apply_evict_request(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
     if part.headers.contains(bundle::ES_LINKS) {
         return Ok(Outcome::Rejected(format!(
@@ -575,7 +573,7 @@ fn apply_evict_request(
         )));
     }
 
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, writes)?;
     if outcome == Outcome::Applied {
         event_store::insert_purge(
             conn,
@@ -602,12 +600,13 @@ fn apply_group_configured(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
     let body = match group_config::check_configured(entry.group, &part) {
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, writes)?;
     if outcome == Outcome::Applied {
         event_store::set_config(conn, &body.key, &body.value)?;
     }
@@ -653,6 +652,7 @@ fn apply_topic_created(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
     let body = match TopicCreatedBody::decode(&part.body) {
         Ok(body) => body,
@@ -693,7 +693,7 @@ fn apply_topic_created(
         )));
     }
 
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, writes)?;
     if outcome != Outcome::Applied {
         return Ok(outcome);
     }
@@ -709,6 +709,7 @@ fn apply_topic_created(
                 ttl_millis: body.ttl_millis,
             },
             entry.log_index,
+            writes,
         )?;
     }
     Ok(Outcome::Applied)
@@ -725,6 +726,7 @@ fn apply_topic_changed(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
     let body = match TopicChangedBody::decode(&part.body) {
         Ok(body) => body,
@@ -749,7 +751,7 @@ fn apply_topic_changed(
         )));
     };
 
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, writes)?;
     if outcome == Outcome::Applied {
         registry::write(
             conn,
@@ -758,6 +760,7 @@ fn apply_topic_changed(
                 ..row
             },
             entry.log_index,
+            writes,
         )?;
     }
     Ok(outcome)
@@ -787,6 +790,7 @@ fn run_evict_chunk(
     entry: Entry,
     index: usize,
     part: &Part,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
     let body = match evict::EvictChunkBody::decode(&part.body) {
         Ok(body) => body,
@@ -833,6 +837,7 @@ fn run_evict_chunk(
             evict::EVENTS_EVICT_PROGRESS,
             &purge.request_id,
             deleted,
+            writes,
         )?;
     }
     if deleted == before {
@@ -845,6 +850,7 @@ fn run_evict_chunk(
             evict::EVENTS_EVICT_COMPLETED,
             &purge.request_id,
             total,
+            writes,
         )?;
         // Every entry that carried an event of this chain comes before this one, so each node
         // compacts its log through here (`docs/adr/0008-chain-purge.md`, Residual copies).
@@ -879,6 +885,7 @@ fn store_tally(
     event_kind: &'static str,
     request: &str,
     deleted: u64,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<(), LimboError> {
     let id = evict::synthesized_id(entry.log_index, position);
     let mut headers = Headers::new();
@@ -891,7 +898,13 @@ fn store_tally(
     );
     headers.push(bundle::CONTENT_TYPE, "application/json");
     let body = evict::EvictTallyBody::new(request, deleted).encode();
-    let outcome = store_event(conn, entry, position as usize, Part::new(headers, body))?;
+    let outcome = store_event(
+        conn,
+        entry,
+        position as usize,
+        Part::new(headers, body),
+        writes,
+    )?;
     if outcome != Outcome::Applied {
         tracing::warn!(
             request,
@@ -3625,15 +3638,27 @@ mod tests {
         assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
     }
 
-    /// Gate 1 requires `es-source-index`, but `apply()` must still map its absence to a verdict.
+    /// Gate 1 requires a valid `es-source-index`, but `apply()` must still map a missing or
+    /// malformed one to a verdict.
     #[test]
-    fn a_projection_write_without_a_source_index_is_rejected() {
+    fn a_projection_write_with_a_missing_or_malformed_source_index_is_rejected() {
         let db = store_with_widgets(None);
-        let mut part = upserted(10, 1, "{}");
-        part.headers.set(bundle::ES_SOURCE_INDEX, "-1");
-        let (outcomes, _) = apply_parts(&db, 2, vec![part]);
-        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
-        assert_eq!(widget(&db, 10), None);
+        for source_index in [None, Some("-1")] {
+            let mut part = upserted(10, 1, "{}");
+            let mut headers = Headers::new();
+            for (name, value) in part.headers.iter() {
+                if name != bundle::ES_SOURCE_INDEX {
+                    headers.push(name.to_string(), value.to_string());
+                }
+            }
+            if let Some(value) = source_index {
+                headers.push(bundle::ES_SOURCE_INDEX, value);
+            }
+            part.headers = headers;
+            let (outcomes, _) = apply_parts(&db, 2, vec![part]);
+            assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+            assert_eq!(widget(&db, 10), None);
+        }
     }
 
     /// A projection type takes only projection writes; an ordinary event to it is not stored.
@@ -3684,5 +3709,43 @@ mod tests {
         );
         assert_eq!(writes, vec![]);
         assert_eq!(widget(&db, 10), None);
+    }
+
+    /// The registry is a projection type, so its writes are announced too: `topic.created`,
+    /// `topic.changed`, and the row that a publish to an unknown topic creates.
+    #[test]
+    fn registry_writes_are_announced() {
+        let db = store_with_registry();
+        let (outcomes, writes) = apply_parts(
+            &db,
+            2,
+            vec![
+                created(1, "widgets", true, None),
+                changed(2, "widgets", Some(5_000)),
+                event(&id(3), "orders", "first"),
+            ],
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 3]);
+        let announced: Vec<(String, u64)> = writes
+            .iter()
+            .map(|write| match write {
+                ProjectionWrite::Upserted {
+                    projection_type,
+                    row,
+                } => {
+                    assert!(projection_type.is_registry(), "{write:?}");
+                    (row.id.clone(), row.source_index)
+                }
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            vec![
+                ("widgets".to_string(), 2),
+                ("widgets".to_string(), 2),
+                ("orders".to_string(), 2),
+            ]
+        );
     }
 }

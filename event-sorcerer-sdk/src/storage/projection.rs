@@ -38,12 +38,14 @@ pub struct ProjectionRow {
     pub delete_after: Option<i64>,
 }
 
-/// A change to the projection tables that a committed `apply()` made, as the state machine
-/// announces it to live subscribers. A write that lost the ordering guard changed nothing, so it
-/// is not announced.
+/// A change to the projection tables, as the state machine announces it to live subscribers once
+/// the transaction that made it commits: by `apply()`, or by a checkpoint install (`Replaced`).
+/// A write that lost the ordering guard changed nothing, so it is not announced. Rows that TTL
+/// eviction deletes are not announced either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectionWrite {
-    /// A `projection-entry.upserted` wrote `row`.
+    /// A `projection-entry.upserted`, or a registry write by a topic control event or a topic
+    /// auto-create, wrote `row`.
     Upserted {
         projection_type: ProjectionType,
         row: ProjectionRow,

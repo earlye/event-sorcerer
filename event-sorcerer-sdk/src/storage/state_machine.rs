@@ -133,9 +133,10 @@ pub struct StateMachineStore {
     /// There is one staging table, and a second leader's stream would otherwise discard the
     /// staging that a first one's install is about to swap in.
     receiving: Arc<tokio::sync::Mutex<()>>,
-    /// The live feed of projection writes, sent to only after the transaction that made them
-    /// commits. A subscriber that falls more than [`PROJECTION_FEED_CAPACITY`] writes behind
-    /// misses some, and reads the current rows again.
+    /// The live feed of projection writes to every type in the group, sent to only after the
+    /// transaction that made them commits. A subscriber that falls more than
+    /// [`PROJECTION_FEED_CAPACITY`] writes behind, counting writes to every type, misses some,
+    /// and reads the current rows again.
     projection_writes: broadcast::Sender<Arc<ProjectionWrite>>,
 }
 
@@ -950,6 +951,30 @@ pub(crate) mod tests {
         let rows = target.read_events().await.expect("read target");
         assert_eq!(rows.len(), 1, "the pre-existing row must not survive");
         assert_eq!(rows[0].body, b"from the checkpoint");
+    }
+
+    /// A checkpoint install replaces every projection table, so it tells the live feed's
+    /// subscribers to read the current rows again.
+    #[tokio::test]
+    async fn installing_a_checkpoint_announces_that_the_rows_were_replaced() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(
+                1,
+                leader_stamped(vec![event(1, "from the checkpoint")]),
+            )])
+            .await
+            .expect("apply source");
+        let mut target = open(&scratch_storage());
+        let mut feed = target.projection_writes();
+
+        send(&mut source, &mut target).await;
+
+        assert_eq!(
+            feed.try_recv().expect("an announcement").as_ref(),
+            &ProjectionWrite::Replaced
+        );
+        assert!(feed.try_recv().is_err(), "only one announcement");
     }
 
     /// One binary event per entry, so that a stream spans several pages.

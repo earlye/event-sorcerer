@@ -28,6 +28,15 @@ pub const PROJECTION_ENTRY_UPSERTED: &str = "projection-entry.upserted";
 /// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored.
 pub const PROJECTION_ENTRY_DELETED: &str = "projection-entry.deleted";
 
+/// The headers that a stored projection row leaves out, because every read of the row writes
+/// them again from the row itself (`api`'s `topics::projection_entry_headers`).
+pub const REBUILT_HEADERS: [&str; 4] = [
+    bundle::ES_ID,
+    bundle::ES_TOPIC,
+    bundle::ES_EVENT_KIND,
+    bundle::ES_SOURCE_INDEX,
+];
+
 /// Is `kind` a projection write?
 pub fn is_projection_entry(kind: &str) -> bool {
     kind == PROJECTION_ENTRY_UPSERTED || kind == PROJECTION_ENTRY_DELETED

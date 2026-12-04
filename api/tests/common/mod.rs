@@ -219,7 +219,7 @@ pub async fn declare_projection_type(addr: &str, group: impl Display, name: &str
         headers.push(bundle::CONTENT_TYPE, "application/json");
         Part::new(headers, body.to_string().into_bytes())
     };
-    let published = post_bundle(
+    post_applied(
         addr,
         &group,
         &[
@@ -228,10 +228,49 @@ pub async fn declare_projection_type(addr: &str, group: impl Display, name: &str
         ],
     )
     .await;
+}
+
+/// [`post_bundle`], asserting that each part is applied.
+pub async fn post_applied(addr: &str, group: impl Display, parts: &[Part<'_>]) {
+    let published = post_bundle(addr, group, parts).await;
     assert!(
         published.outcomes().all(|o| o == "applied"),
         "{published:?}"
     );
+}
+
+/// The projection type that the projection tests declare and write.
+pub const WIDGETS: &str = "widgets";
+
+/// A `projection-entry.upserted` of entity `id` of [`WIDGETS`].
+pub fn upserted(id: &str, source_index: u64, body: &str) -> Part<'static> {
+    projection_entry(
+        topic::PROJECTION_ENTRY_UPSERTED,
+        WIDGETS,
+        id,
+        source_index,
+        body,
+    )
+}
+
+/// A `projection-entry.deleted` of entity `id` of [`WIDGETS`].
+pub fn deleted(id: &str, source_index: u64) -> Part<'static> {
+    projection_entry(
+        topic::PROJECTION_ENTRY_DELETED,
+        WIDGETS,
+        id,
+        source_index,
+        "",
+    )
+}
+
+/// `count` new entity ids, in the order that a projection type lists their rows.
+pub fn sorted_ids(count: usize) -> Vec<String> {
+    let mut ids: Vec<String> = (0..count)
+        .map(|_| uuid::Uuid::now_v7().to_string())
+        .collect();
+    ids.sort();
+    ids
 }
 
 /// A projection write of `kind` to entity `id` of `projection_type`, with a `text/plain` body.

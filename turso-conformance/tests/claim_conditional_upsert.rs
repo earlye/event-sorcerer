@@ -5,7 +5,7 @@
 //! This is the conditional upsert that orders projection writes
 //! (`vision.md#conditional-ordering-guard`): a write replaces the stored entity
 //! only when its `es-source-index` outranks the stored one's, so a stale or
-//! out-of-order write is a silent no-op. `apply()` today decides the guard by
+//! out-of-order write is a silent no-op. `apply()` decides the guard by
 //! reading the stored row first and then writing
 //! (`event-sorcerer-sdk/src/storage/projection.rs`), which needs nothing beyond
 //! plain `INSERT OR REPLACE`. A write that skips consensus

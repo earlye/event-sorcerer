@@ -11,7 +11,6 @@ use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
-use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::topic::REGISTRY_TYPE;
 use event_sorcerer_sdk::types::Node;
@@ -21,6 +20,11 @@ use reqwest::StatusCode;
 use uuid::Uuid;
 
 mod common;
+
+use common::deleted;
+use common::sorted_ids;
+use common::upserted;
+use common::WIDGETS;
 
 const GROUP: &str = "019f6760-0000-7000-8000-0000000000e1";
 
@@ -644,35 +648,6 @@ async fn the_links_routes_are_empty_for_an_unlinked_entry_and_404_for_a_missing_
 
 // --- projection types ---
 
-const WIDGETS: &str = "widgets";
-
-impl Server {
-    /// Publishes `parts` in one bundle through `POST /events/v1/{group}`, and asserts that each
-    /// part is applied.
-    async fn post_applied(&self, parts: &[Part<'_>]) {
-        let published = common::post_bundle(&self.addr, GROUP, parts).await;
-        assert!(
-            published.outcomes().all(|o| o == "applied"),
-            "{published:?}"
-        );
-    }
-}
-
-fn upserted(id: &str, source_index: u64, body: &str) -> Part<'static> {
-    common::projection_entry(PROJECTION_ENTRY_UPSERTED, WIDGETS, id, source_index, body)
-}
-
-fn deleted(id: &str, source_index: u64) -> Part<'static> {
-    common::projection_entry(PROJECTION_ENTRY_DELETED, WIDGETS, id, source_index, "")
-}
-
-/// `count` new entity ids, in the order the rows are listed.
-fn sorted_ids(count: usize) -> Vec<String> {
-    let mut ids: Vec<String> = (0..count).map(|_| Uuid::now_v7().to_string()).collect();
-    ids.sort();
-    ids
-}
-
 /// A projection type lists its rows in `es-id` order, each shaped like the upsert that wrote
 /// it, and pages them with `after` and `length`. A stale write and a delete are reflected, and
 /// no projection write appears among the group's events.
@@ -682,21 +657,27 @@ async fn a_projection_type_lists_its_rows_in_id_order_and_pages_with_after_and_l
     let server = serve(dir.path()).await;
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let ids = sorted_ids(4);
-    server
-        .post_applied(&[
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[
             upserted(&ids[2], 1, "c"),
             upserted(&ids[0], 1, "a"),
             upserted(&ids[1], 1, "b"),
             upserted(&ids[3], 1, "d"),
-        ])
-        .await;
-    server
-        .post_applied(&[
+        ],
+    )
+    .await;
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[
             upserted(&ids[0], 2, "a2"),
             upserted(&ids[1], 1, "stale"),
             deleted(&ids[3], 2),
-        ])
-        .await;
+        ],
+    )
+    .await;
 
     let parts = parts_in(server.get(&format!("/topics/v1/{GROUP}/{WIDGETS}")).await).await;
     let listed: Vec<_> = parts
@@ -769,10 +750,13 @@ async fn a_projection_point_lookup_returns_the_row_or_404() {
     let server = serve(dir.path()).await;
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let ids = sorted_ids(2);
-    server
-        .post_applied(&[upserted(&ids[0], 7, "kept"), upserted(&ids[1], 1, "gone")])
-        .await;
-    server.post_applied(&[deleted(&ids[1], 2)]).await;
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[upserted(&ids[0], 7, "kept"), upserted(&ids[1], 1, "gone")],
+    )
+    .await;
+    common::post_applied(&server.addr, GROUP, &[deleted(&ids[1], 2)]).await;
 
     let response = server
         .get(&format!("/topics/v1/{GROUP}/{WIDGETS}/entry/{}", ids[0]))

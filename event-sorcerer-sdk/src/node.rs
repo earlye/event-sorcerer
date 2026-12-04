@@ -467,6 +467,15 @@ impl EventSorcererNode {
         self.state_machine.lookup_topic(topic).await
     }
 
+    /// `topic`'s projection type, or `None` when the registry does not list it as one. A local
+    /// read, like [`Self::lookup_topic`].
+    pub async fn projection_type_of(&self, topic: &str) -> anyhow::Result<Option<ProjectionType>> {
+        Ok(self
+            .lookup_topic(topic)
+            .await?
+            .and_then(|entry| entry.projection_type))
+    }
+
     /// Every projection type that the topic registry lists, the registry itself included. A
     /// local read.
     pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {

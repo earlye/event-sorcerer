@@ -15,6 +15,7 @@ use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
+use event_sorcerer_sdk::topic::REGISTRY_TYPE;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use futures::SinkExt;
@@ -25,9 +26,13 @@ use uuid::Uuid;
 
 mod common;
 
+use common::deleted;
 use common::op;
 use common::receive;
+use common::sorted_ids;
+use common::upserted;
 use common::Socket;
+use common::WIDGETS;
 
 const GROUP: &str = "019f6923-0000-7000-8000-0000000000e1";
 const OTHER_GROUP: &str = "019f6923-0000-7000-8000-0000000000e2";
@@ -895,28 +900,6 @@ async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {
 
 // --- projection types ---
 
-const WIDGETS: &str = "widgets";
-
-impl Server {
-    /// Publishes `parts` in one bundle through `POST /events/v1/{group}`, and asserts that each
-    /// part is applied.
-    async fn post_applied(&self, parts: &[Part<'_>]) {
-        let published = common::post_bundle(&self.addr, GROUP, parts).await;
-        assert!(
-            published.outcomes().all(|o| o == "applied"),
-            "{published:?}"
-        );
-    }
-}
-
-fn upserted(id: &str, source_index: u64, body: &str) -> Part<'static> {
-    common::projection_entry(PROJECTION_ENTRY_UPSERTED, WIDGETS, id, source_index, body)
-}
-
-fn deleted(id: &str, source_index: u64) -> Part<'static> {
-    common::projection_entry(PROJECTION_ENTRY_DELETED, WIDGETS, id, source_index, "")
-}
-
 /// Asserts that `document` is a projection entry of `kind` for row `id` at `source_index`,
 /// sent to `sub`, and returns its body.
 fn assert_entry(
@@ -946,11 +929,13 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
-    let mut ids: Vec<String> = (0..3).map(|_| Uuid::now_v7().to_string()).collect();
-    ids.sort();
-    server
-        .post_applied(&[upserted(&ids[1], 1, "b"), upserted(&ids[0], 1, "a")])
-        .await;
+    let ids = sorted_ids(3);
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[upserted(&ids[1], 1, "b"), upserted(&ids[0], 1, "a")],
+    )
+    .await;
 
     let mut socket = server.connect().await;
     subscribe(
@@ -985,14 +970,17 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
     server
         .publish("orders", &Uuid::now_v7().to_string(), "x")
         .await;
-    server.post_applied(&[upserted(&ids[0], 1, "stale")]).await;
-    server
-        .post_applied(&[
+    common::post_applied(&server.addr, GROUP, &[upserted(&ids[0], 1, "stale")]).await;
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[
             upserted(&ids[0], 2, "a2"),
             deleted(&ids[1], 2),
             upserted(&ids[2], 1, "c"),
-        ])
-        .await;
+        ],
+    )
+    .await;
     assert_eq!(
         assert_entry(
             &receive(&mut socket).await,
@@ -1061,4 +1049,76 @@ async fn a_projection_subscription_takes_no_bounds() {
         assert_eq!(header(&error, "es-meta-code"), "malformed", "{bound}");
         assert_eq!(header(&error, "es-meta-sub"), "rows");
     }
+}
+
+/// More than one page of current rows: each row arrives once, in `es-id` order, and then one
+/// `caught-up`. Two full pages and the empty read after them.
+#[tokio::test]
+async fn a_projection_subscription_sends_every_page_of_current_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let ids = sorted_ids(128);
+    let parts: Vec<_> = ids.iter().map(|id| upserted(id, 1, "x")).collect();
+    common::post_applied(&server.addr, GROUP, &parts).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", WIDGETS),
+        ],
+    )
+    .await;
+    for id in &ids {
+        assert_entry(
+            &receive(&mut socket).await,
+            "rows",
+            PROJECTION_ENTRY_UPSERTED,
+            id,
+            1,
+        );
+    }
+    let caught_up = receive(&mut socket).await;
+    assert_eq!(op(&caught_up), "caught-up", "{:?}", caught_up.headers);
+}
+
+/// The registry is a projection type, so a subscription to it sends its rows and then each topic
+/// that is declared, here by publishing to a topic that has no row yet.
+#[tokio::test]
+async fn a_registry_subscription_sends_each_new_topic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "topics"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", REGISTRY_TYPE),
+        ],
+    )
+    .await;
+    let registry_row = |document: &Document| {
+        assert_eq!(op(document), "event", "{:?}", document.headers);
+        assert_eq!(header(document, "es-meta-sub"), "topics");
+        assert_eq!(
+            header(document, bundle::ES_EVENT_KIND),
+            PROJECTION_ENTRY_UPSERTED
+        );
+        assert_eq!(header(document, bundle::ES_TOPIC), REGISTRY_TYPE);
+        header(document, bundle::ES_ID).to_string()
+    };
+    assert_eq!(registry_row(&receive(&mut socket).await), REGISTRY_TYPE);
+    assert_eq!(registry_row(&receive(&mut socket).await), WIDGETS);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    server
+        .publish("orders", &Uuid::now_v7().to_string(), "x")
+        .await;
+    assert_eq!(registry_row(&receive(&mut socket).await), "orders");
 }

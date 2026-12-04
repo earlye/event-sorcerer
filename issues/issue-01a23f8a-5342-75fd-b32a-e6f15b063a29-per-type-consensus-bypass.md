@@ -11,9 +11,9 @@ ordered only by the `es-source-index` conditional upsert.
 The grill of `issue-019f6761-...-projections-api.md` (2026-12-03) left
 this opt-out out of that issue's scope. The setting is per-type
 configuration, and per-type configuration lives in the topic registry
-(`issue-01a214ba-...-4f90a17e2679-topic-registry-and-ttl-recalculation.md`),
-which did not exist yet. Until this issue lands, every projection
-write goes through consensus.
+(`issues/resolved/resolved-01a214ba-...-4f90a17e2679-topic-registry-and-ttl-recalculation.md`).
+Until this issue lands, every projection write goes through
+consensus.
 
 Things to work through:
 
@@ -38,10 +38,9 @@ The per-write variant is a separate question, tracked in
   decision 1.
 - `issues/issue-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md`
   — the projection write path and ordering guard.
-- `issues/issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+- `issues/resolved/resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
   — where per-type configuration lives.
 
 ## Next steps
 
-Needs a grill. Blocked on the topic registry and the projections-api
-write path.
+Needs a grill.

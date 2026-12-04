@@ -279,11 +279,10 @@ by an `{entity}.created` event (Causal tracing), both get an
 Atomic-tier metadata projection (name, RBAC) — a topic *is* a
 projection type, registered via the same `topic.created` event with an
 `asProjection: true` field, not a parallel `projection-type.created`
-event kind. A per-type `fields` declaration for indexed or unique
-projected fields is tracked in
-`issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md` (see
-Consistency and replication for the bootstrap-time self-registration
-this implies). <a name="projection-writes-are-events"></a>
+event kind (see Consistency and replication for the bootstrap-time
+self-registration this implies). A per-type `fields` declaration for
+indexed or unique projected fields is tracked in
+`issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`. <a name="projection-writes-are-events"></a>
 
 A projection write is just an ordinary event too:
 `es-event-kind: projection-entry.upserted`, reusing `es-topic` for

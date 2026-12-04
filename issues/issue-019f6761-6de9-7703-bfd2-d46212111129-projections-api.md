@@ -74,8 +74,8 @@ which has landed. A topic becomes a projection type only through
 `topic.created { asProjection: true }`. The design is settled (see
 the 2026-12-03 Grill Log), and items 1 to 4 below are implemented.
 
-Work division agreed with the registry session, confirmed by its
-grill (2026-12-03). Facts from that grill that shape this work: the
+Work division with the topic registry issue, confirmed by its grill
+(2026-12-03). Facts from that grill that shape this work: the
 registry is the reserved projection type `es_topics` (table
 `es_topics_projections`), declared only in the bootstrap bundle; a
 group without it has no projection types (`asProjection: true` is
@@ -85,8 +85,8 @@ change after `topic.created`. Each `{name}_projections` table has `id`
 PK, source index, headers BLOB, body BLOB, nullable `delete_after`;
 entities are unstructured MIME documents (indexed/unique fields moved
 to `issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`).
-The registry does not announce applied writes, so the live feed for
-subscriptions is built here.
+The registry did not announce its writes. This issue builds the live
+feed for subscriptions, and registry writes go on it too.
 
 - **Registry builds:** topic-name validation and the topic-to-table
   mapping (including rejecting names that would collide with the
@@ -111,12 +111,10 @@ subscriptions is built here.
   4. `/ws/v1` subscriptions to a projection type: buffer the live feed
      of applied projection writes, send current rows, drain, continue;
      resend current rows if the buffer overflows.
-  5. ~~Checkpoint support~~ — done in the registry branch after all:
-     checkpoints carry every table the registry lists as a projection
-     type.
+  5. Checkpoint support: built with the registry. Checkpoints carry
+     every table that the registry lists as a projection type.
 
-Registry API to build on (from the registry session, 2026-12-04; may
-change in its self-review, so check the merged code):
+Registry API that this builds on:
 
 - `topic::projection_table(&str) -> String` (replaces
   `ttl::projection_table`), `topic::check_projection_type_name`, and
@@ -127,7 +125,7 @@ change in its self-review, so check the merged code):
   { id, source_index, headers, body, delete_after }`. `upsert_row` and
   `delete_row` return `false` when the guard makes the write a no-op.
 - `storage::registry::lookup(conn, topic) -> Option<TopicEntry>`
-  (`.is_projection_type()`, `.table()`), wrapped as
+  (`.projection_type`, `.table()`), wrapped as
   `EventSorcererNode::lookup_topic`.
 - Registry rows use the topic name as `id`, not a UUID, so the read
   route `/topics/v1/{group}/es_topics/entry/{name}` must not require a

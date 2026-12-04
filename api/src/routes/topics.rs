@@ -75,7 +75,6 @@ use event_sorcerer_sdk::storage::event_store::EventRange;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::projection::ProjectionRow;
 use event_sorcerer_sdk::storage::StoredEvent;
-use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
@@ -102,7 +101,11 @@ async fn read_one(
     Path((_group, topic, id)): Path<(String, String, String)>,
 ) -> Result<Response, Rejection> {
     const OP: &str = "topics/read_one";
-    if let Some(projection_type) = projection_type(&node, &topic, OP).await? {
+    let projection_type = node
+        .projection_type_of(&topic)
+        .await
+        .map_err(|e| internal(OP, &topic, e))?;
+    if let Some(projection_type) = projection_type {
         let row = node
             .read_projection_row(&projection_type, &id)
             .await
@@ -119,19 +122,6 @@ async fn read_one(
         .ok_or_else(|| not_found(&topic, &id))?;
     let headers = envelope_headers(&event).map_err(|e| internal(OP, &topic, e))?;
     envelope_response(&event.id, headers, event.body).map_err(|e| internal(OP, &topic, e))
-}
-
-/// `topic`'s projection type, or `None` when it is an ordinary topic.
-async fn projection_type(
-    node: &EventSorcererNode,
-    topic: &str,
-    op: &str,
-) -> Result<Option<ProjectionType>, Rejection> {
-    let entry = node
-        .lookup_topic(topic)
-        .await
-        .map_err(|e| internal(op, topic, e))?;
-    Ok(entry.and_then(|entry| entry.projection_type))
 }
 
 async fn read_links(
@@ -234,7 +224,11 @@ async fn read_range(
 ) -> Result<Response, Rejection> {
     const OP: &str = "topics/read_range";
     let bad_request = |e: String| (StatusCode::BAD_REQUEST, e);
-    if let Some(projection_type) = projection_type(&node, &topic, OP).await? {
+    let projection_type = node
+        .projection_type_of(&topic)
+        .await
+        .map_err(|e| internal(OP, &topic, e))?;
+    if let Some(projection_type) = projection_type {
         if query.since.is_some() || query.until.is_some() {
             return Err(bad_request(format!(
                 "topic {topic:?} is a projection type, whose rows are paged with after and \
@@ -341,7 +335,7 @@ pub(super) fn envelope_headers(event: &StoredEvent) -> anyhow::Result<Headers<'s
     Ok(out)
 }
 
-/// The headers that every projection entry starts with, in the order a projector writes them.
+/// The headers that every projection entry starts with: [`event_sorcerer_sdk::topic::REBUILT_HEADERS`].
 pub(super) fn projection_entry_headers(
     topic: &str,
     kind: &'static str,
