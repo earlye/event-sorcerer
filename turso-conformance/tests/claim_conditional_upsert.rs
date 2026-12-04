@@ -15,7 +15,7 @@
 //!
 //! Turso's `COMPAT.md` confirms general upsert support but does not call out
 //! the `DO UPDATE ... WHERE` form, which is why this is pinned rather than
-//! assumed. See `issues/issue-019f6761-...-projections-api.md`, Grill Log
+//! assumed. See `issues/resolved/resolved-019f6761-...-projections-api.md`, Grill Log
 //! 2026-07-16.
 
 use std::sync::Arc;

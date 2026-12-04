@@ -36,7 +36,7 @@ The per-write variant is a separate question, tracked in
 
 - `docs/adr/0010-topics-and-projection-types-are-one-concept.md` —
   decision 1.
-- `issues/issue-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md`
+- `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md`
   — the projection write path and ordering guard.
 - `issues/resolved/resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
   — where per-type configuration lives.

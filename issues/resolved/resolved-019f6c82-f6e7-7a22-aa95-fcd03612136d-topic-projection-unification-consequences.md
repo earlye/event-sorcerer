@@ -117,7 +117,7 @@ ordinary-topic events go to the group's shared `es_events` table
 
 - `vision.md` (Core model > Projections section — the unification
   paragraph just added).
-- `issues/issue-019f6761-...-projections-api.md` — where this
+- `issues/resolved/resolved-019f6761-...-projections-api.md` — where this
   surfaced.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md`
 - `issues/resolved/resolved-019f6bef-...-event-point-lookup-api.md`

@@ -30,7 +30,7 @@ Revisit once a projection write path exists.
 
 - `issues/resolved/resolved-019f6c82-f6e7-7a22-aa95-fcd03612136d-topic-projection-unification-consequences.md`
   — the grill log entry for consequence #1.
-- `issues/issue-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md`
+- `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md`
   — `es-source-index` conditional upsert.
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   — Durability tiers axes.
