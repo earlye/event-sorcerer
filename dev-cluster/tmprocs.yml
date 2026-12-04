@@ -2,7 +2,9 @@
 # each node reads its member id from its own storage, or mints one when that storage is fresh, and
 # node A discovers B's and C's ids from their `/cluster/{group}/metrics`. Node A has
 # `--bootstrap-group` — it creates the group once B and C are reachable and none of them reports
-# it already initialized, so `just run` needs no manual bootstrap step. Each peer URL is that
+# it already initialized, so `just run` needs no manual bootstrap step. It then submits
+# ./bootstrap.bundle, which creates the group and declares the topic registry, es_topics, which
+# only a bootstrap bundle can declare. Each peer URL is that
 # node's RAFT base mount; the server appends `/{group}`.
 #
 # `rm -rf data` is the normal reset: every node comes back fresh with a new id, and A bootstraps a
@@ -54,7 +56,7 @@ procs:
       --storage-root ./data/a
       --http-addr 127.0.0.1:9001
       --group 2ed425bb-1165-4059-8188-37560e9bc427:http://127.0.0.1:9002/raft,http://127.0.0.1:9003/raft
-      --bootstrap-group 2ed425bb-1165-4059-8188-37560e9bc427
+      --bootstrap-group 2ed425bb-1165-4059-8188-37560e9bc427=./bootstrap.bundle
   node-b:
     shell: >-
       cargo run --manifest-path ../Cargo.toml -p api --
