@@ -224,13 +224,14 @@ This closes out `metrics-as-events-convention`'s design work.
   (per-member replication lag) come from the leader's own report. (The
   user first agreed to a leader-only first version and then revised it
   in the same session: since the forwarder makes followers able to
-  report, all nodes report from the start.) (Checked in the code: `submit_bundle()` writes through openraft's `client_write()`,
-  which refuses on a follower with `ForwardToLeader`, so followers
-  cannot write. `api` does not forward writes to the leader today:
+  report, all nodes report from the start.) Checked in the code:
+  `submit_bundle()` writes through openraft's `client_write()`, which
+  refuses on a follower with `ForwardToLeader`, so followers cannot
+  write. `api` does not forward writes to the leader today:
   `/events` answers a follower's refusal with 503 and names the
   leader, and admin membership changes answer 307 to the leader. So
   the reference forwarder is new code, not a reuse of an existing
-  forwarding path.)
+  forwarding path.
 - Q: How does the health projector run and learn about new metrics
   events? — A: It is an ordinary projector: it subscribes to the
   `metrics` topic's events and emits health projection entries.
@@ -241,7 +242,7 @@ This closes out `metrics-as-events-convention`'s design work.
 - Q: Which node runs the health projector, and how does it subscribe?
   — A: Not a design decision for the metrics crate. The projector
   just turns observed metrics events into state as of that moment, so
-  it can run on a totally separate node or embedded in the leader
+  it can run on a separate node or embedded in the leader
   instance; where to run it depends on the consistency needs of the
   `event-sorcerer-sdk` user. `event-sorcerer-sdk-metrics` provides it
   as a component that the embedder places. Our `api`'s default

@@ -3869,3 +3869,74 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
         "the root is purged, and the loop records its progress and completion"
     );
 }
+
+/// `api::metrics::start` on every member of a three-node group, as `main` runs it: each
+/// follower's samples reach the leader over the real `POST /events/v1/{group}` route, and the
+/// leader's health projector writes a `health.updated` record for every member.
+#[tokio::test]
+async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
+    use event_sorcerer_sdk_metrics::HealthRecord;
+    use event_sorcerer_sdk_metrics::Sample;
+    use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
+    use event_sorcerer_sdk_metrics::HEALTH_UPDATED;
+    use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
+    use event_sorcerer_sdk_metrics::METRICS_TOPIC;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = [
+        spawn_node(19401, &dir.path().join("a"), "/raft").await,
+        spawn_node(19402, &dir.path().join("b"), "/internal/raft").await,
+        spawn_node(19403, &dir.path().join("c"), "/x").await,
+    ];
+    nodes[0]
+        .node
+        .bootstrap(
+            nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.id,
+                        EsNode::new(n.base_url.clone()).expect("valid RAFT URL"),
+                    )
+                })
+                .collect(),
+        )
+        .await
+        .expect("bootstrap");
+
+    let _metrics: Vec<_> = nodes
+        .iter()
+        .map(|n| api::metrics::start(n.node.clone(), Duration::from_millis(200)).expect("start"))
+        .collect();
+    let members: std::collections::BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let leader = nodes[0].node.metrics().current_leader;
+            if let Some(leader) = nodes.iter().find(|n| Some(n.id) == leader) {
+                let events = leader.node.read_events().await.expect("read_events");
+                let reporters: std::collections::BTreeSet<Uuid> = events
+                    .iter()
+                    .filter(|e| e.topic == METRICS_TOPIC && e.event_kind == METRICS_SAMPLED)
+                    .map(|e| Sample::decode(&e.body).expect("sample decodes").node_id)
+                    .collect();
+                let projected: std::collections::BTreeSet<Uuid> = events
+                    .iter()
+                    .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
+                    .map(|e| {
+                        HealthRecord::decode(&e.body)
+                            .expect("health record decodes")
+                            .health
+                            .node_id
+                    })
+                    .collect();
+                if reporters == members && projected == members {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("every member's samples and health records reach the leader");
+}

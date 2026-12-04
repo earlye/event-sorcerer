@@ -23,7 +23,7 @@
 //! The projector is External tier: it turns the metrics events it has observed into state as of
 //! that moment, so it can run anywhere that can read the group. Where it runs is the embedder's
 //! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]; `api` runs it on every node
-//! with [`while_leader`], so that exactly one node (the leader) writes.
+//! with [`while_leader`], so that normally only the leader writes.
 //!
 //! Each time it becomes active it rebuilds from the topic's history: it reads the `health` topic
 //! to learn what was last written for each node, then folds the whole `metrics` topic. Its
@@ -31,7 +31,7 @@
 //!
 //! The SDK has no subscription API yet, so the projector learns about new events the way
 //! `api`'s WebSocket does: it waits for `last_applied` to change on `node.raft.metrics()`, then
-//! pages with `read_after` (`issue-01a23f7f-...-sdk-subscription-api-for-in-process-projectors.md`).
+//! pages with `read_after`. Replace this loop once the SDK has an in-process subscription API.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -101,7 +101,8 @@ pub struct HealthRecord {
     #[serde(flatten)]
     pub health: NodeHealth,
     pub group_id: GroupId,
-    /// The newest `sampled_at` among the samples folded when this record was written.
+    /// The newest `ingested_at` among the samples folded when this record was written: the
+    /// leader's clock, in milliseconds since the Unix epoch.
     pub observed_at: i64,
 }
 
@@ -125,8 +126,9 @@ impl HealthRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HealthConfig {
     /// A sample older than this, measured against the newest sample folded, no longer counts.
-    /// Measured against sample times rather than the projector's clock, so that a rebuild from
-    /// history reaches the same verdicts.
+    /// Ages use each event's `ingested_at`, which the leader stamps: not the projector's clock,
+    /// so that a rebuild from history reaches the same verdicts, and not the reporting nodes'
+    /// own clocks, so that one node whose clock runs ahead cannot make the others look stale.
     pub stale_after: Duration,
     /// A member more than this many log entries behind the leader is [`Status::Lagging`].
     pub lagging_after: u64,
@@ -142,13 +144,20 @@ impl HealthConfig {
     }
 }
 
+/// One folded sample and the `ingested_at` of the event that carried it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folded {
+    pub sample: Sample,
+    pub ingested_at: i64,
+}
+
 /// The samples folded so far: each node's latest, and the latest leader view.
 pub struct HealthFold {
     group_id: GroupId,
     config: HealthConfig,
-    latest: BTreeMap<NodeId, Sample>,
-    leader: Option<Sample>,
-    newest_at: i64,
+    latest: BTreeMap<NodeId, Folded>,
+    leader: Option<Folded>,
+    newest_at: Option<i64>,
 }
 
 impl HealthFold {
@@ -158,41 +167,48 @@ impl HealthFold {
             config,
             latest: BTreeMap::new(),
             leader: None,
-            newest_at: i64::MIN,
+            newest_at: None,
         }
     }
 
-    /// Folds one sample, in log order. A sample for another group is ignored. A leader view
-    /// from an older term than the one held is ignored too: a deposed leader's last sample can
-    /// still reach the new leader.
-    pub fn fold(&mut self, sample: Sample) {
+    /// Folds one sample, in log order, with the `ingested_at` of its event. A sample for another
+    /// group is ignored. A leader view from an older term than the one held is ignored too: a
+    /// deposed leader's last sample can still reach the new leader.
+    pub fn fold(&mut self, sample: Sample, ingested_at: i64) {
         if sample.group_id != self.group_id {
             return;
         }
-        self.newest_at = self.newest_at.max(sample.sampled_at);
-        if sample.leader_view.is_some()
+        self.newest_at = Some(self.newest_at.map_or(ingested_at, |at| at.max(ingested_at)));
+        let folded = Folded {
+            sample,
+            ingested_at,
+        };
+        if folded.sample.leader_view.is_some()
             && self
                 .leader
                 .as_ref()
-                .is_none_or(|leader| sample.term >= leader.term)
+                .is_none_or(|leader| folded.sample.term >= leader.sample.term)
         {
-            self.leader = Some(sample.clone());
+            self.leader = Some(folded.clone());
         }
-        self.latest.insert(sample.node_id, sample);
+        self.latest.insert(folded.sample.node_id, folded);
     }
 
     /// Each node's latest own sample.
-    pub fn latest(&self) -> &BTreeMap<NodeId, Sample> {
+    pub fn latest(&self) -> &BTreeMap<NodeId, Folded> {
         &self.latest
     }
 
-    /// The newest `sampled_at` folded.
-    pub fn newest_at(&self) -> i64 {
+    /// The newest `ingested_at` folded, or `None` before the first sample.
+    pub fn newest_at(&self) -> Option<i64> {
         self.newest_at
     }
 
-    fn fresh(&self, sample: &Sample) -> bool {
-        let age = self.newest_at.saturating_sub(sample.sampled_at);
+    fn fresh(&self, folded: &Folded) -> bool {
+        let age = self
+            .newest_at
+            .unwrap_or(folded.ingested_at)
+            .saturating_sub(folded.ingested_at);
         age <= self.config.stale_after.as_millis() as i64
     }
 
@@ -208,7 +224,10 @@ impl HealthFold {
             .leader
             .as_ref()
             .filter(|leader| self.fresh(leader))
-            .and_then(|leader| Some((leader, leader.leader_view.as_ref()?)));
+            .and_then(|leader| {
+                let leader = &leader.sample;
+                Some((leader, leader.leader_view.as_ref()?))
+            });
         let mut nodes: BTreeSet<NodeId> = self.latest.keys().copied().collect();
         if let Some((leader, _)) = leader {
             nodes.extend(leader.membership.voters.iter().copied());
@@ -218,7 +237,8 @@ impl HealthFold {
             .into_iter()
             .map(|node_id| {
                 let own = self.latest.get(&node_id);
-                let fresh = own.is_some_and(|sample| self.fresh(sample));
+                let fresh = own.is_some_and(|folded| self.fresh(folded));
+                let own = own.map(|folded| &folded.sample);
                 let own_verdict = if fresh { Status::Up } else { Status::Down };
                 let status = match leader {
                     None => own_verdict,
@@ -315,6 +335,7 @@ async fn run(
             )
         };
         if stopped {
+            tracing::info!(group = %node.group_id, "health projector stopping: raft stopped");
             return;
         }
         if !is_active {
@@ -343,6 +364,7 @@ async fn run(
             };
         }
         if watch.changed().await.is_err() {
+            tracing::info!(group = %node.group_id, "health projector stopping: raft stopped");
             return;
         }
     }
@@ -372,7 +394,7 @@ impl Follow {
                     written.insert(record.health.node_id, record.health);
                 }
                 Ok(_) => {}
-                Err(e) => tracing::debug!(id = event.id, error = %e, "skipping an undecodable health record"),
+                Err(e) => tracing::warn!(group = %node.group_id, id = event.id, error = %e, "skipping an undecodable health record"),
             }
         })
         .await?;
@@ -396,13 +418,16 @@ impl Follow {
                 return;
             }
             match Sample::decode(&event.body) {
-                Ok(sample) => fold.fold(sample),
-                Err(e) => tracing::debug!(id = event.id, error = %e, "skipping an undecodable metrics sample"),
+                Ok(sample) => fold.fold(sample, event.ingested_at),
+                Err(e) => tracing::warn!(group = %node.group_id, id = event.id, error = %e, "skipping an undecodable metrics sample; its node's health may read as down"),
             }
         })
         .await?;
 
-        let changed: Vec<NodeHealth> = changes(&self.written, self.fold.health());
+        let changed = changes(&self.written, self.fold.health());
+        let Some(observed_at) = self.fold.newest_at() else {
+            return Ok(());
+        };
         if changed.is_empty() {
             return Ok(());
         }
@@ -412,7 +437,7 @@ impl Follow {
                 HealthRecord {
                     health: health.clone(),
                     group_id: node.group_id,
-                    observed_at: self.fold.newest_at(),
+                    observed_at,
                 }
                 .to_part()
             })
@@ -511,7 +536,6 @@ mod tests {
                     node_id: id(*n),
                     matched_index: Some(10 - lag.min(&10)),
                     lag: Some(*lag),
-                    up: !down.contains(&id(*n)),
                 })
                 .collect(),
             members_up: [1, 2, 3]
@@ -531,12 +555,72 @@ mod tests {
             .collect()
     }
 
+    /// Folds `sample` as if the leader ingested it at the reporting node's own `sampled_at`.
+    fn feed(fold: &mut HealthFold, sample: Sample) {
+        let at = sample.sampled_at;
+        fold.fold(sample, at);
+    }
+
+    #[test]
+    fn a_node_whose_clock_runs_ahead_does_not_make_the_others_stale() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, leader_sample(1_000, &[], &[(2, 0), (3, 0)]));
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        // Node 3's clock is ten minutes ahead, but the leader ingested its sample at 1.1 s.
+        fold.fold(sample(3, 601_000, Role::Follower), 1_100);
+
+        assert_eq!(
+            statuses(&fold),
+            vec![
+                (id(1), Status::Up),
+                (id(2), Status::Up),
+                (id(3), Status::Up)
+            ]
+        );
+        assert_eq!(fold.newest_at(), Some(1_100));
+    }
+
+    #[test]
+    fn a_later_leader_view_in_the_same_or_a_newer_term_replaces_the_held_one() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, leader_sample(1_000, &[], &[(2, 0), (3, 0)]));
+        feed(&mut fold, leader_sample(2_000, &[3], &[(2, 0)]));
+        assert_eq!(fold.health()[&id(3)].status, Status::Down);
+
+        let mut successor = leader_sample(3_000, &[], &[(1, 0), (3, 0)]);
+        successor.node_id = id(2);
+        successor.term = 3;
+        feed(&mut fold, successor);
+        assert_eq!(fold.health()[&id(3)].status, Status::Up);
+    }
+
+    #[test]
+    fn a_sample_exactly_stale_after_old_is_fresh_and_a_lag_of_exactly_lagging_after_is_up() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        feed(&mut fold, sample(3, 31_000, Role::Follower));
+        assert_eq!(fold.health()[&id(2)].status, Status::Up);
+
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, leader_sample(1_000, &[], &[(2, 100), (3, 101)]));
+        assert_eq!(fold.health()[&id(2)].status, Status::Up);
+        assert_eq!(fold.health()[&id(3)].status, Status::Lagging);
+    }
+
+    #[test]
+    fn a_node_that_a_fresh_leader_view_reports_up_is_up_even_with_a_stale_own_sample() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        feed(&mut fold, leader_sample(60_000, &[], &[(2, 0), (3, 0)]));
+        assert_eq!(fold.health()[&id(2)].status, Status::Up);
+    }
+
     #[test]
     fn the_leader_view_decides_up_down_and_lagging() {
         let mut fold = HealthFold::new(GROUP, config());
-        fold.fold(sample(2, 1_000, Role::Follower));
-        fold.fold(sample(3, 1_000, Role::Follower));
-        fold.fold(leader_sample(1_000, &[3], &[(2, 500), (3, 0)]));
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        feed(&mut fold, sample(3, 1_000, Role::Follower));
+        feed(&mut fold, leader_sample(1_000, &[3], &[(2, 500), (3, 0)]));
 
         assert_eq!(
             statuses(&fold),
@@ -554,9 +638,9 @@ mod tests {
     #[test]
     fn without_a_fresh_leader_view_a_stale_sample_means_down() {
         let mut fold = HealthFold::new(GROUP, config());
-        fold.fold(leader_sample(1_000, &[], &[(2, 0), (3, 0)]));
-        fold.fold(sample(2, 1_000, Role::Follower));
-        fold.fold(sample(3, 60_000, Role::Candidate));
+        feed(&mut fold, leader_sample(1_000, &[], &[(2, 0), (3, 0)]));
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        feed(&mut fold, sample(3, 60_000, Role::Candidate));
 
         // The leader's view and node 2's sample are now more than 30 s older than node 3's.
         assert_eq!(
@@ -572,8 +656,8 @@ mod tests {
     #[test]
     fn a_node_outside_the_leaders_membership_is_removed() {
         let mut fold = HealthFold::new(GROUP, config());
-        fold.fold(sample(4, 1_000, Role::Learner));
-        fold.fold(leader_sample(1_000, &[], &[]));
+        feed(&mut fold, sample(4, 1_000, Role::Learner));
+        feed(&mut fold, leader_sample(1_000, &[], &[]));
         assert_eq!(fold.health()[&id(4)].status, Status::Removed);
         // A member that the leader names but that has never reported still gets a record.
         assert_eq!(fold.health()[&id(3)].role, None);
@@ -584,14 +668,14 @@ mod tests {
         let mut fold = HealthFold::new(GROUP, config());
         let mut current = leader_sample(1_000, &[], &[(2, 0), (3, 0)]);
         current.term = 5;
-        fold.fold(current);
+        feed(&mut fold, current);
         let mut deposed = leader_sample(1_500, &[2, 3], &[]);
         deposed.node_id = id(2);
         deposed.term = 4;
-        fold.fold(deposed);
+        feed(&mut fold, deposed);
         let mut elsewhere = sample(3, 1_500, Role::Follower);
         elsewhere.group_id = GroupId::from_u128(10);
-        fold.fold(elsewhere);
+        feed(&mut fold, elsewhere);
 
         assert_eq!(fold.health()[&id(3)].status, Status::Up);
         assert!(fold.latest().get(&id(3)).is_none());
@@ -600,12 +684,12 @@ mod tests {
     #[test]
     fn only_changed_records_are_written() {
         let mut fold = HealthFold::new(GROUP, config());
-        fold.fold(sample(2, 1_000, Role::Follower));
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
         let written = fold.health();
-        fold.fold(sample(2, 2_000, Role::Follower));
+        feed(&mut fold, sample(2, 2_000, Role::Follower));
         assert!(changes(&written, fold.health()).is_empty());
 
-        fold.fold(sample(2, 3_000, Role::Candidate));
+        feed(&mut fold, sample(2, 3_000, Role::Candidate));
         let changed = changes(&written, fold.health());
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].role, Some(Role::Candidate));

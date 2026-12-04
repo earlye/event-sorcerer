@@ -256,8 +256,8 @@ pub struct Cli {
     /// samples to the leader's `/events/v1/{group}`. While this node leads a group, it also runs
     /// that group's health projector, which writes a `health.updated` event to the `health` topic
     /// whenever a node's health changes. Both are best-effort: a sample that cannot be delivered
-    /// is logged and dropped. A narrowed `--allowed-event-kinds` must include both kinds, or the
-    /// leader refuses followers' samples.
+    /// is logged and dropped. A narrowed `--allowed-event-kinds` must include `metrics.sampled`,
+    /// or the leader refuses followers' samples; health records never pass through that check.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_INTERVAL_SECS",

@@ -1,19 +1,18 @@
 # Metrics emission and the health projector live in `event-sorcerer-sdk-metrics`
 
-`event-sorcerer-sdk` provides only the ability to emit metrics: hooks or traits, or the ability
-to wrap a layer with a reporter. The emitter itself, the code that samples values and writes
+`event-sorcerer-sdk` does not emit metrics; its public API exposes what an emitter needs to
+read. The emitter itself, the code that samples values and writes
 metrics events to `es-topic: metrics` in each group, lives in a new crate,
 `event-sorcerer-sdk-metrics`. An embedder turns metrics on by depending on that crate and
-starting it; nothing starts it automatically (grill of `metrics-as-events-convention`,
-2026-12-03).
+starting it; nothing starts it automatically.
 
 The "current health" projector lives in the same crate, beside the emitter, as a second opt-in
 piece. It stays External tier. Our `api` only starts both pieces for each group it hosts and
 serves the projection through its ordinary routes.
 
-A first version may need no new hook in the SDK. `node.raft` is public (openraft's metrics watch
-channel), and so are `node.metrics()` and `node.submit_bundle()`. A hook trait is needed only for
-values that the public API cannot see, such as storage write rates.
+The first version needs no new hook in the SDK: `node.raft` (openraft's metrics watch channel),
+`node.metrics()`, `node.submit_bundle()` and `node.read_after()` are public. A hook trait is
+added only for values that the public API cannot see, such as storage write rates.
 
 The reasons:
 
@@ -29,14 +28,14 @@ The reasons:
 ## Considered Options
 
 - **The emitter in `api`.** Rejected for reason 2.
-- **The health projector composed in `api`** (the 2026-07-17 grill's placement). Rejected for
+- **The health projector composed in `api`** (the earlier placement in `vision.md`). Rejected for
   reason 2.
-- **The emitter started automatically inside `event-sorcerer-sdk`, with an opt-out** (the
-  2026-07-17 grill had the SDK spawn it from `new()`/`bootstrap()`). Rejected for reason 1:
+- **The emitter started automatically inside `event-sorcerer-sdk`, with an opt-out** (an earlier
+  plan had the SDK spawn it from `new()`/`bootstrap()`). Rejected for reason 1:
   every embedder would carry the code, and embedders that don't want metrics would have to know
   to turn it off.
 - **A cargo feature flag in `event-sorcerer-sdk`.** This also costs nothing at run time when the
-  flag is off. It was not chosen; the user chose a separate crate.
+  flag is off. It was not chosen: the project preferred a separate crate.
 
 ## Consequences
 
@@ -48,3 +47,7 @@ The reasons:
   `api` implements.** Only the leader can write through raft, so a follower's per-node sample
   has to reach the leader. The dependency points from `api` to the metrics crate, never the
   other way.
+- **The `metrics` topic grows with every sample.** Each node adds one log entry per interval, and
+  nothing evicts samples unless a governing TTL is configured for the topic. Each time a node
+  becomes leader, its health projector re-reads the whole `metrics` and `health` topics. An
+  operator who runs metrics for long should configure a TTL for both topics.

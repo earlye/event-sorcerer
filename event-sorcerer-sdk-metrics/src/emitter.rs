@@ -2,7 +2,7 @@
 //! [`MetricsForwarder`].
 //!
 //! It samples on a periodic timer, and also right away when openraft's metrics watch channel
-//! shows a discrete transition: a change of role, of leader, or of applied membership. The watch
+//! shows a discrete transition: a change of role, of leader, or of effective membership. The watch
 //! channel changes for many other reasons (every applied entry, every heartbeat ack); those do
 //! not cause a sample.
 
@@ -29,10 +29,13 @@ use crate::sample::Sample;
 use crate::sample::Trigger;
 use crate::MetricsForwarder;
 
+/// The shortest timer period the emitter uses; `tokio::time::interval` panics on zero.
+pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
+
 /// How the emitter samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmitterConfig {
-    /// The period of the timer.
+    /// The period of the timer. A zero period is raised to [`MIN_INTERVAL`].
     pub interval: Duration,
     /// How long a member may stay behind the leader's log without its matched index advancing
     /// before the leader reports it down (see [`LeaderView`]).
@@ -86,13 +89,14 @@ async fn run(
     let mut watch = node.raft.metrics();
     let mut last = TransitionKey::of(&watch.borrow_and_update());
     let mut tracker = ReplicationTracker::new(config.down_after);
-    let mut ticker = tokio::time::interval(config.interval);
+    let mut ticker = tokio::time::interval(config.interval.max(MIN_INTERVAL));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         let trigger = tokio::select! {
             _ = ticker.tick() => Trigger::Interval,
             changed = watch.changed() => {
                 if changed.is_err() {
+                    tracing::info!(group = %node.group_id, "metrics emitter stopping: raft stopped");
                     return;
                 }
                 let metrics = watch.borrow_and_update().clone();
@@ -106,7 +110,8 @@ async fn run(
             }
         };
         let metrics = watch.borrow().clone();
-        if metrics.running_state.is_err() {
+        if let Err(e) = &metrics.running_state {
+            tracing::info!(group = %node.group_id, error = %e, "metrics emitter stopping: raft stopped");
             return;
         }
         tracker.observe(Instant::now(), &metrics);
@@ -211,7 +216,6 @@ impl ReplicationTracker {
                 node_id: *member,
                 matched_index: *matched,
                 lag,
-                up,
             });
         }
         Some(view)

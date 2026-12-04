@@ -607,8 +607,10 @@ describing External with native execution. ~~`api`'s own~~ The "current
 health" projector (Observability) **(superseded, while re-grilling
 `metrics-as-events-convention`: it lives in `event-sorcerer-sdk-metrics`,
 not `api`; see
-`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)**, embedded and using this same direct
-callback API rather than looping back over HTTP to itself, is the
+`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)**, embedded in-process rather than looping
+back over HTTP to itself (until the SDK has a subscription API, it
+watches `last_applied` on `node.raft.metrics()` and pages with
+`read_after`), is the
 first concrete instance of this pattern and doubles as the reference
 implementation for how any other `event-sorcerer-sdk` consumer hooks
 in an external-but-embedded, native, in-process projector.
@@ -1371,11 +1373,12 @@ already has, with no new backend mechanism required:
   it; our `api` only starts it for each group it hosts and serves the
   projection through its ordinary routes (see
   `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).**
-  It uses the SDK's direct in-process callback API rather than looping
-  back over HTTP — so `event-sorcerer-sdk` embedders who don't want
+  It runs in-process rather than looping back over HTTP (until the SDK
+  has a subscription API, it watches `last_applied` on
+  `node.raft.metrics()` and pages with `read_after`) — so `event-sorcerer-sdk` embedders who don't want
   metrics collection at all (avoiding its own measurement overhead)
   never pay for it (emission itself follows the same rule: the SDK
-  exposes only the hooks, and the separate `event-sorcerer-sdk-metrics`
+  exposes only its public API, and the separate `event-sorcerer-sdk-metrics`
   crate implements emission; see
   `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`), and this becomes the reference implementation for
   external-but-embedded native projectors generally (In-process

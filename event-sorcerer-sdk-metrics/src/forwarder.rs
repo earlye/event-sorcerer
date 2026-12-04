@@ -59,24 +59,24 @@ pub fn check_outcomes(response: &AppResponse) -> anyhow::Result<()> {
             Outcome::Applied | Outcome::Duplicate => None,
         })
         .collect();
-    if rejected.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "entry {} rejected {}",
-            response.index,
-            rejected.join("; ")
-        ))
-    }
+    anyhow::ensure!(
+        rejected.is_empty(),
+        "entry {} rejected {}",
+        response.index,
+        rejected.join("; ")
+    );
+    Ok(())
 }
 
-/// The group has no leader that this node knows of, so there is nowhere to deliver to.
+/// The group has no leader to deliver to right now: this node knows of none, or the node it took
+/// for the leader answered that it no longer leads. A forwarder that reaches the leader over a
+/// network returns this for the second case too, so that it is logged as routine.
 #[derive(Debug)]
 pub struct NoLeader;
 
 impl std::fmt::Display for NoLeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the group has no known leader")
+        f.write_str("the group has no reachable leader")
     }
 }
 

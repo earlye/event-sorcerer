@@ -7,7 +7,6 @@ use std::time::Duration;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::EventSorcererNode;
-use event_sorcerer_sdk_metrics::check_outcomes;
 use event_sorcerer_sdk_metrics::spawn_emitter;
 use event_sorcerer_sdk_metrics::spawn_health_projector;
 use event_sorcerer_sdk_metrics::while_leader;
@@ -15,6 +14,7 @@ use event_sorcerer_sdk_metrics::EmitterConfig;
 use event_sorcerer_sdk_metrics::EmitterHandle;
 use event_sorcerer_sdk_metrics::HealthConfig;
 use event_sorcerer_sdk_metrics::HealthProjectorHandle;
+use event_sorcerer_sdk_metrics::LocalForwarder;
 use event_sorcerer_sdk_metrics::MetricsForwarder;
 use event_sorcerer_sdk_metrics::NoLeader;
 use futures::future::BoxFuture;
@@ -30,9 +30,10 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// that the leader serves `api`'s routes at that scheme, host and port, with no path prefix.
 ///
 /// The leader's publish route applies `--allowed-event-kinds`, so a narrowed list must include
-/// `metrics.sampled` and `health.updated` for followers' samples to land.
+/// `metrics.sampled` for followers' samples to land.
 pub struct HttpForwarder {
     node: Arc<EventSorcererNode>,
+    local: LocalForwarder,
     client: reqwest::Client,
 }
 
@@ -41,7 +42,11 @@ impl HttpForwarder {
         let client = reqwest::Client::builder()
             .timeout(FORWARD_TIMEOUT)
             .build()?;
-        Ok(Self { node, client })
+        Ok(Self {
+            local: LocalForwarder::new(node.clone()),
+            node,
+            client,
+        })
     }
 
     async fn post_to_leader(&self, bundle: Bundle<'static>) -> anyhow::Result<()> {
@@ -71,10 +76,14 @@ impl HttpForwarder {
         if status.is_success() {
             return Ok(());
         }
+        // A 503 means the node no longer leads (`submission_error`); a new leader is on its way.
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(NoLeader.into());
+        }
         let text: String = response
             .text()
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|e| format!("<body unreadable: {e}>"))
             .trim()
             .chars()
             .take(500)
@@ -87,8 +96,7 @@ impl MetricsForwarder for HttpForwarder {
     fn forward(&self, bundle: Bundle<'static>) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
             if self.node.metrics().state.is_leader() {
-                let response = self.node.submit_bundle(bundle).await?;
-                check_outcomes(&response)
+                self.local.forward(bundle).await
             } else {
                 self.post_to_leader(bundle).await
             }
@@ -126,18 +134,20 @@ pub struct GroupMetrics {
 }
 
 /// Starts, for `node`'s group, the emitter (sampling every `interval`) and the health projector,
-/// which is active only while this node leads. Both write through an [`HttpForwarder`].
+/// which is active only while this node leads.
+///
+/// The emitter writes through an [`HttpForwarder`], so that a follower's samples reach the
+/// leader. The projector writes through a [`LocalForwarder`]: it is active only on the leader,
+/// and if the node loses leadership mid-write, the write must fail (as routine
+/// `ForwardToLeader`) rather than reach the new leader, whose projector would never correct a
+/// stale record that arrived after it rebuilt.
 pub fn start(node: Arc<EventSorcererNode>, interval: Duration) -> anyhow::Result<GroupMetrics> {
     let forwarder: Arc<dyn MetricsForwarder> = Arc::new(HttpForwarder::new(node.clone())?);
     Ok(GroupMetrics {
-        _emitter: spawn_emitter(
-            node.clone(),
-            forwarder.clone(),
-            EmitterConfig::every(interval),
-        ),
+        _emitter: spawn_emitter(node.clone(), forwarder, EmitterConfig::every(interval)),
         _health: spawn_health_projector(
-            node,
-            forwarder,
+            node.clone(),
+            Arc::new(LocalForwarder::new(node)),
             HealthConfig::for_interval(interval),
             while_leader(),
         ),

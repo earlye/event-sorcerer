@@ -11,13 +11,13 @@
 //!   "current_leader": "019f…", "last_applied": 812, "last_log_index": 812,
 //!   "membership": { "voters": ["019f…", "019f…"], "learners": [] },
 //!   "leader_view": {
-//!     "replication": [ { "node_id": "019f…", "matched_index": 810, "lag": 2, "up": true } ],
+//!     "replication": [ { "node_id": "019f…", "matched_index": 810, "lag": 2 } ],
 //!     "members_up": ["019f…", "019f…"], "members_down": []
 //!   }
 //! }
 //! ```
 //!
-//! `leader_view` is present only in a sample from the node that was the leader when it sampled,
+//! `leader_view` is `null` except in a sample from the node that was the leader when it sampled,
 //! because only the leader knows how far each member has replicated. Every other field is the
 //! reporting node's own view, which may be stale on a follower.
 //!
@@ -76,7 +76,8 @@ pub enum Trigger {
     Transition,
 }
 
-/// The group's membership as the reporting node has applied it.
+/// The group's effective membership as the reporting node sees it: the latest membership in its
+/// log, which may not be committed yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Membership {
     pub voters: BTreeSet<NodeId>,
@@ -98,8 +99,6 @@ pub struct MemberReplication {
     pub matched_index: Option<u64>,
     /// The leader's last log index minus `matched_index`. `None` when either is unknown.
     pub lag: Option<u64>,
-    /// Whether the leader considers the member up; see [`LeaderView`].
-    pub up: bool,
 }
 
 /// What only the leader knows: per-member replication and which members are up.
@@ -122,7 +121,8 @@ pub struct Sample {
     /// The reporting node's member id in this group.
     pub node_id: NodeId,
     pub group_id: GroupId,
-    /// The reporting node's clock, in milliseconds since the Unix epoch.
+    /// The reporting node's clock, in milliseconds since the Unix epoch. Informational: the
+    /// health projector judges staleness by the leader's `ingested_at`, not by this.
     pub sampled_at: i64,
     pub trigger: Trigger,
     pub role: Role,
@@ -180,7 +180,7 @@ impl Sample {
     }
 }
 
-/// The voters and learners in `metrics`' applied membership.
+/// The voters and learners in `metrics`' effective membership (see [`Membership`]).
 pub fn membership_of(metrics: &RaftMetrics<NodeId, Node>) -> Membership {
     let membership = metrics.membership_config.membership();
     Membership {
