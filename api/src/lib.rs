@@ -71,9 +71,9 @@ pub fn member_id(storage: &Storage) -> anyhow::Result<NodeId> {
 ///   (`group_config::check_configured`). Otherwise Gate 2 would reject it only after the group
 ///   was created, leaving the group without the configuration the file meant to record;
 /// - every `topic.created` and `topic.changed` part must be on the group-topic and pass the
-///   SDK's Gate 1 checks (`topic::gate_one_checks`), which include that a declaration of the
-///   topic registry comes after `group.created`. A rejected declaration could not be repeated
-///   later, because only a bootstrap bundle can declare the registry.
+///   SDK's Gate 1 checks (`topic::gate_one_checks`). A rejected declaration of the topic
+///   registry could not be repeated later, because only the group's first application entry
+///   can declare it.
 pub fn bootstrap_bundle(message: &[u8], group: GroupId) -> anyhow::Result<Bundle<'_>> {
     let bundle =
         bundle::decode(message).map_err(|e| anyhow::anyhow!("malformed bootstrap bundle: {e}"))?;
@@ -477,10 +477,11 @@ mod tests {
         }
     }
 
-    /// A bootstrap bundle that declares the registry before `group.created`, or puts a topic
-    /// event off the group-topic, is refused before the group is created.
+    /// A bootstrap bundle may declare the registry anywhere in it, since the whole bundle is the
+    /// group's first entry, but a topic event off the group-topic is refused before the group is
+    /// created.
     #[test]
-    fn a_bootstrap_bundle_must_declare_the_registry_after_group_created() {
+    fn a_bootstrap_bundle_must_declare_the_registry_on_the_group_topic() {
         let group = GroupId::now_v7();
         let part = |kind: &'static str, id: String, topic: String, body: &str| {
             let mut headers = bundle::Headers::new();
@@ -499,23 +500,20 @@ mod tests {
             )
         };
 
-        let in_order = bundle::encode(&Bundle::new(
-            bundle::Headers::new(),
-            vec![created(), registry(group.to_string())],
-        ));
-        bootstrap_bundle(&in_order, group).expect("in order");
-
         for parts in [
+            vec![created(), registry(group.to_string())],
             vec![registry(group.to_string()), created()],
-            vec![created(), registry("elsewhere".to_string())],
+            vec![registry(group.to_string())],
         ] {
             let message = bundle::encode(&Bundle::new(bundle::Headers::new(), parts));
-            let err = bootstrap_bundle(&message, group).expect_err("refused");
-            assert!(
-                err.to_string().contains(topic::TOPIC_CREATED)
-                    || err.to_string().contains(topic::REGISTRY_TYPE),
-                "{err}"
-            );
+            bootstrap_bundle(&message, group).expect("accepted");
         }
+
+        let message = bundle::encode(&Bundle::new(
+            bundle::Headers::new(),
+            vec![created(), registry("elsewhere".to_string())],
+        ));
+        let err = bootstrap_bundle(&message, group).expect_err("refused");
+        assert!(err.to_string().contains(topic::TOPIC_CREATED), "{err}");
     }
 }

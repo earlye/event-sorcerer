@@ -5,14 +5,13 @@
 //!
 //! The registry state that these events maintain is in `crate::storage::registry`, and the
 //! projection tables are in `crate::storage::projection`. The registry is the projection type
-//! [`REGISTRY_TYPE`], which only a group's bootstrap bundle can declare
-//! (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
+//! [`REGISTRY_TYPE`], which only a group's first application entry, normally its bootstrap
+//! bundle, can declare (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::bundle::validate::{Rejection, MAX_TTL_MILLIS};
 use crate::bundle::{self, Bundle};
-use crate::group_config::GROUP_CREATED;
 
 /// Declares a topic: `{ name, asProjection?, ttlMillis? }`, published on the group-topic.
 pub const TOPIC_CREATED: &str = "topic.created";
@@ -228,46 +227,32 @@ fn check_ttl_millis(ttl: Option<i64>) -> Result<(), String> {
 }
 
 /// Gate 1's checks on the topic control events in `bundle`: each `topic.created` and
-/// `topic.changed` body must decode, and a `topic.created` of [`REGISTRY_TYPE`] must come after
-/// a `group.created` part in the same bundle.
+/// `topic.changed` body must decode.
 ///
-/// Advisory, like the rest of Gate 1: `apply()` repeats every check against apply-visible
-/// state, and only `apply()` knows whether that `group.created` was Applied.
+/// Whether a `topic.created` of [`REGISTRY_TYPE`] may be declared is not checked here. It
+/// depends on whether the entry will be the group's first application entry, which only
+/// `apply()` knows: the leader cannot tell which entries are ahead of this one in the log.
 pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
-    let mut group_created = false;
     for (index, part) in bundle.parts.iter().enumerate() {
-        match part.headers.get(bundle::ES_EVENT_KIND) {
-            Some(GROUP_CREATED) => group_created = true,
-            Some(TOPIC_CREATED) => match TopicCreatedBody::decode(&part.body) {
-                Ok(body)
-                    if body
-                        .projection_type
-                        .as_ref()
-                        .is_some_and(ProjectionType::is_registry)
-                        && !group_created =>
-                {
-                    out.push(Rejection::part(index, registry_needs_group_created()));
-                }
-                Ok(_) => {}
-                Err(e) => out.push(Rejection::part(index, e)),
-            },
-            Some(TOPIC_CHANGED) => {
-                if let Err(e) = TopicChangedBody::decode(&part.body) {
-                    out.push(Rejection::part(index, e));
-                }
-            }
-            _ => {}
+        let decoded = match part.headers.get(bundle::ES_EVENT_KIND) {
+            Some(TOPIC_CREATED) => TopicCreatedBody::decode(&part.body).map(drop),
+            Some(TOPIC_CHANGED) => TopicChangedBody::decode(&part.body).map(drop),
+            _ => Ok(()),
+        };
+        if let Err(e) = decoded {
+            out.push(Rejection::part(index, e));
         }
     }
     out
 }
 
-/// The reason for refusing a declaration of the registry outside a bootstrap bundle.
-pub fn registry_needs_group_created() -> String {
+/// The reason for refusing a declaration of the registry after the group's first application
+/// entry.
+pub fn registry_after_first_entry() -> String {
     format!(
-        "{REGISTRY_TYPE} may be declared only after an applied {GROUP_CREATED} in the same \
-         bundle, that is, in the group's bootstrap bundle"
+        "{REGISTRY_TYPE} may be declared only in the group's first entry, which is normally its \
+         bootstrap bundle"
     )
 }
 
@@ -392,25 +377,11 @@ mod tests {
     }
 
     #[test]
-    fn gate_one_wants_group_created_before_the_registry() {
+    fn gate_one_checks_the_bodies_and_leaves_the_registry_to_apply() {
+        // Only `apply()` knows whether this will be the group's first entry.
         let registry = br#"{"name":"es_topics","asProjection":true}"#;
         let alone = Bundle::new(Headers::new(), vec![part(TOPIC_CREATED, registry)]);
-        assert_eq!(
-            gate_one_checks(&alone),
-            vec![Rejection::part(0, registry_needs_group_created())]
-        );
-
-        let after = Bundle::new(
-            Headers::new(),
-            vec![part(GROUP_CREATED, b"{}"), part(TOPIC_CREATED, registry)],
-        );
-        assert_eq!(gate_one_checks(&after), vec![]);
-
-        let before = Bundle::new(
-            Headers::new(),
-            vec![part(TOPIC_CREATED, registry), part(GROUP_CREATED, b"{}")],
-        );
-        assert_eq!(gate_one_checks(&before).len(), 1);
+        assert_eq!(gate_one_checks(&alone), vec![]);
 
         let bad = Bundle::new(
             Headers::new(),

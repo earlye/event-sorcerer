@@ -2944,12 +2944,17 @@ async fn init_with_a_bootstrap_bundle_submits_it_once() {
         kinds(node.node.read_events().await.expect("read")),
         [group_config::GROUP_CREATED, group_config::GROUP_CONFIGURED]
     );
+    // The bootstrap bundle is the group's first application entry, so its index is the fact.
+    let index = response["bundle"]["index"].as_u64().expect("index");
     assert_eq!(
         node.node.group_config().await.expect("config"),
-        std::collections::BTreeMap::from([(
-            group_config::NAME_KEY.to_string(),
-            "orders".to_string()
-        )])
+        std::collections::BTreeMap::from([
+            (
+                group_config::BOOTSTRAPPED_KEY.to_string(),
+                index.to_string()
+            ),
+            (group_config::NAME_KEY.to_string(), "orders".to_string()),
+        ])
     );
 
     let again = bootstrap_document(GROUP, &GROUP.to_string(), "renamed");

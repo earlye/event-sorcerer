@@ -1409,9 +1409,47 @@ pub(crate) mod tests {
 
         assert_eq!(
             target.read_config().await.expect("read config"),
-            BTreeMap::from([("name".to_string(), "orders".to_string())])
+            BTreeMap::from([
+                (
+                    crate::group_config::BOOTSTRAPPED_KEY.to_string(),
+                    "1".to_string()
+                ),
+                ("name".to_string(), "orders".to_string()),
+            ])
         );
         assert_eq!(target.read_events().await.expect("read events"), vec![]);
+    }
+
+    /// The bootstrap fact travels in the checkpoint, so a member that installs one after the
+    /// group's first entry refuses a later declaration of the registry, as the source does.
+    #[tokio::test]
+    async fn the_bootstrap_fact_survives_a_checkpoint_install() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, leader_stamped(vec![event(1, "first")]))])
+            .await
+            .expect("apply");
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+        assert_eq!(
+            target
+                .read_config()
+                .await
+                .expect("read config")
+                .get(crate::group_config::BOOTSTRAPPED_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let late = declaring(&[]);
+        for store in [&mut source, &mut target] {
+            let responses = store.apply([entry(2, late.clone())]).await.expect("apply");
+            assert_eq!(
+                responses[0].parts[1].outcome,
+                Outcome::Rejected(crate::topic::registry_after_first_entry()),
+                "{responses:?}"
+            );
+        }
     }
 
     /// Reopening an existing store finds its schema, its rows and the last applied log id.

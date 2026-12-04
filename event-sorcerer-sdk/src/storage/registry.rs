@@ -2,10 +2,10 @@
 //! holds one row per declared topic. `topic.created`, `topic.changed` and auto-create on publish
 //! write it, inside `apply()` (`crate::storage::demux`).
 //!
-//! The registry is **loaded** exactly when its table exists. Applying the bootstrap bundle's
-//! `topic.created { name: "es_topics", asProjection: true }` creates the table and writes the
-//! registry's own row in the same `apply()`, so every member agrees on whether it is loaded at
-//! every log index. See
+//! The registry is **loaded** exactly when its table exists. Applying
+//! `topic.created { name: "es_topics", asProjection: true }`, which only the group's first
+//! application entry may carry, creates the table and writes the registry's own row in the same
+//! `apply()`, so every member agrees on whether it is loaded at every log index. See
 //! `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
 //!
 //! A row's id is the topic's name, and its body is the JSON document

@@ -451,7 +451,8 @@ impl EventSorcererNode {
     }
 
     /// The group configuration this member has applied: every key set by a `group.configured`
-    /// event. A local read, so a lagging follower may not have the latest value.
+    /// event, and `group_config::BOOTSTRAPPED_KEY` once the group has applied its first
+    /// application entry. A local read, so a lagging follower may not have the latest value.
     pub async fn group_config(&self) -> anyhow::Result<BTreeMap<String, String>> {
         self.state_machine.read_config().await
     }

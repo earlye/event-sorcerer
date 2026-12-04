@@ -46,10 +46,35 @@ use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
 /// batch of entries in one transaction. The savepoint's `SAVEPOINT` /
 /// `ROLLBACK TO` / `RELEASE` are pinned by
 /// `turso-conformance/tests/claim_savepoint_rollback_to.rs`.
+///
+/// `apply()` calls this for every application entry, and for no other entry. The first time, it
+/// also writes [`group_config::BOOTSTRAPPED_KEY`], with this entry's log index, after the bundle
+/// and outside its savepoint. So the fact is written whatever became of the parts, even when the
+/// bundle does not decode or an atomic rejection rolls it back, and it commits with the rest of
+/// the batch. While the fact is absent, this entry may declare the topic registry; once it is
+/// written, no later entry may (ADR 0013). On replay the fact is already present unless this is
+/// the entry that wrote it, and writing the same value again changes nothing.
 pub fn apply_bundle(
     tx: &mut Tx,
     group: GroupId,
     log_index: u64,
+    message: &[u8],
+) -> Result<AppResponse, LimboError> {
+    let first_entry = event_store::config_value(tx, group_config::BOOTSTRAPPED_KEY)?.is_none();
+    let response = demux_bundle(tx, group, log_index, first_entry, message)?;
+    if first_entry {
+        event_store::set_config(tx, group_config::BOOTSTRAPPED_KEY, &log_index.to_string())?;
+    }
+    Ok(response)
+}
+
+/// [`apply_bundle`] without the bootstrap fact. `first_entry` is whether this is the group's
+/// first application entry, so whether it may declare the registry.
+fn demux_bundle(
+    tx: &mut Tx,
+    group: GroupId,
+    log_index: u64,
+    first_entry: bool,
     message: &[u8],
 ) -> Result<AppResponse, LimboError> {
     let unstamped = |parts| AppResponse {
@@ -101,27 +126,16 @@ pub fn apply_bundle(
     let parts = bundle.parts.len();
     let mut outcomes = Vec::with_capacity(parts);
     let mut first_rejection = None;
-    // Lasts for this entry only: the registry may be declared only after an Applied
-    // `group.created` earlier in the same bundle (ADR 0013).
-    let mut group_created = false;
+    let entry = Entry {
+        group,
+        log_index,
+        parts,
+        ingested_at,
+        governing_ttl,
+        first_entry,
+    };
     for (index, part) in bundle.parts.into_iter().enumerate() {
-        let creates_group = is_group_created(group, &part);
-        let (outcome, stored) = apply_part(
-            &savepoint,
-            Entry {
-                group,
-                log_index,
-                parts,
-                ingested_at,
-                governing_ttl,
-                group_created,
-            },
-            index,
-            part,
-        )?;
-        if creates_group && outcome == Outcome::Applied {
-            group_created = true;
-        }
+        let (outcome, stored) = apply_part(&savepoint, entry, index, part)?;
         if let Outcome::Rejected(reason) = &outcome {
             first_rejection.get_or_insert((index, reason.clone()));
         }
@@ -154,8 +168,8 @@ pub fn apply_bundle(
 }
 
 /// What every part of one entry shares: its group, its log index, its part count, and the
-/// leader's stamps. `group_created` is whether an earlier part of the entry was an Applied
-/// `group.created` of this group.
+/// leader's stamps. `first_entry` is whether the entry is the group's first application entry
+/// (see [`apply_bundle`]).
 #[derive(Clone, Copy)]
 struct Entry {
     group: GroupId,
@@ -163,21 +177,7 @@ struct Entry {
     parts: usize,
     ingested_at: i64,
     governing_ttl: Option<i64>,
-    group_created: bool,
-}
-
-/// Is `part` a `group.created` of `group`: on the group-topic, with the group's id as its
-/// `es-id`? `api` refuses a bootstrap bundle whose `group.created` names another group.
-/// Requiring the id here too means that only the group's first `group.created` can allow the
-/// registry while it is stored: a second one with the same id is a Duplicate until a TTL evicts
-/// the first, and one with another id is Applied but does not count. That first one is in the
-/// bootstrap bundle only when the operator put it there: a group bootstrapped without one accepts
-/// it later, on the ordinary write path (ADR 0013, Consequences).
-fn is_group_created(group: GroupId, part: &Part) -> bool {
-    let group = group.to_string();
-    part.headers.get(bundle::ES_EVENT_KIND) == Some(group_config::GROUP_CREATED)
-        && part.headers.get(bundle::ES_TOPIC) == Some(group.as_str())
-        && part.headers.get(bundle::ES_ID) == Some(group.as_str())
+    first_entry: bool,
 }
 
 /// A part that lands in the event store when it is applied.
@@ -525,8 +525,8 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
 /// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried
 /// submission is a duplicate rather than a rejection; and the lifecycle rules:
 ///
-/// - [`topic::REGISTRY_TYPE`] is declared only after an Applied `group.created` earlier in the
-///   entry, and only once;
+/// - [`topic::REGISTRY_TYPE`] is declared only in the group's first application entry, and only
+///   once;
 /// - `asProjection: true` needs a loaded registry;
 /// - a topic that already has a registry row cannot be created again.
 ///
@@ -556,8 +556,8 @@ fn apply_topic_created(
         .as_ref()
         .is_some_and(ProjectionType::is_registry)
     {
-        if !entry.group_created {
-            return Ok(Outcome::Rejected(topic::registry_needs_group_created()));
+        if !entry.first_entry {
+            return Ok(Outcome::Rejected(topic::registry_after_first_entry()));
         }
         if loaded {
             return Ok(Outcome::Rejected(format!(
@@ -568,7 +568,7 @@ fn apply_topic_created(
     } else if projection_type.is_some() && !loaded {
         return Ok(Outcome::Rejected(format!(
             "{:?} cannot be a projection type: this group has no topic registry, which only its \
-             bootstrap bundle can declare",
+             first entry can declare",
             body.name
         )));
     } else if loaded && registry::read(conn, &body.name)?.is_some() {
@@ -2468,11 +2468,22 @@ mod tests {
         )
     }
 
+    /// The keys that `group.configured` events set: every key but the bootstrap fact.
     fn config(db: &Handle) -> Vec<(String, String)> {
         event_store::read_config(&db.blocking_read().expect("read guard"))
             .expect("read config")
             .into_iter()
+            .filter(|(key, _)| key != group_config::BOOTSTRAPPED_KEY)
             .collect()
+    }
+
+    /// The bootstrap fact: the log index of the group's first application entry.
+    fn bootstrapped(db: &Handle) -> Option<String> {
+        event_store::config_value(
+            &db.blocking_read().expect("read guard"),
+            group_config::BOOTSTRAPPED_KEY,
+        )
+        .expect("read config")
     }
 
     #[test]
@@ -2746,40 +2757,120 @@ mod tests {
         matches!(outcome, Outcome::Rejected(_))
     }
 
-    #[test]
-    fn the_registry_is_declared_only_after_group_created_in_the_same_bundle() {
-        let db = store();
+    /// Removes every stored event, as a TTL would once it ran out.
+    fn evict_everything(db: &Handle) {
+        let tx = db.blocking_begin().expect("begin");
+        tx.execute(Sql::new("DELETE FROM es_events").expect("checked"))
+            .expect("delete");
+        tx.commit().expect("commit");
+    }
 
-        let alone = apply(
+    /// The first application entry may declare the registry, with or without `group.created`,
+    /// and it records the bootstrap fact with its own log index.
+    #[test]
+    fn a_declaration_in_the_first_entry_is_applied() {
+        for parts in [
+            bootstrap(),
+            vec![created(1, topic::REGISTRY_TYPE, true, None)],
+        ] {
+            let db = store();
+            assert_eq!(bootstrapped(&db), None);
+            let outcomes = apply(&db, 3, &stamped(non_atomic(parts), None));
+            assert!(
+                outcomes.iter().all(|o| o.outcome == Outcome::Applied),
+                "{outcomes:?}"
+            );
+            assert!(has_table(&db, topic::REGISTRY_TABLE));
+            assert_eq!(bootstrapped(&db), Some("3".to_string()));
+        }
+    }
+
+    /// A later entry cannot declare the registry, even when it carries a `group.created` that is
+    /// Applied: the group was bootstrapped without one, or its bootstrap `group.created` was
+    /// evicted.
+    #[test]
+    fn a_declaration_in_the_second_entry_is_rejected_even_after_a_fresh_group_created() {
+        let db = store();
+        apply(
+            &db,
+            1,
+            &stamped(non_atomic(vec![event(&id(1), "orders", "first")]), None),
+        );
+        let outcomes = apply(&db, 2, &stamped(non_atomic(bootstrap()), None));
+        assert_eq!(
+            verdicts(&outcomes),
+            vec![
+                Outcome::Applied,
+                Outcome::Rejected(topic::registry_after_first_entry())
+            ]
+        );
+        assert!(!has_table(&db, topic::REGISTRY_TABLE));
+        assert_eq!(bootstrapped(&db), Some("1".to_string()));
+
+        // The same after the first group.created is evicted, so that a resubmitted one lands.
+        let db = store();
+        let first = apply(&db, 1, &stamped(non_atomic(vec![group_created()]), None));
+        assert_eq!(verdicts(&first), vec![Outcome::Applied]);
+        evict_everything(&db);
+        let outcomes = apply(&db, 2, &stamped(non_atomic(bootstrap()), None));
+        assert_eq!(outcomes[0].outcome, Outcome::Applied);
+        assert!(rejected(&outcomes[1].outcome), "{outcomes:?}");
+        assert!(!has_table(&db, topic::REGISTRY_TABLE));
+    }
+
+    /// The fact is written at the end of the first entry whatever became of its parts: a first
+    /// entry whose every part is rejected, or that does not decode, still closes the declaration.
+    #[test]
+    fn a_first_entry_without_the_registry_closes_the_declaration() {
+        let mut rolled_back = bootstrap();
+        rolled_back.push(rejectable_part());
+        let first_entries = [
+            stamped(non_atomic(vec![group_created()]), None),
+            stamped(Bundle::new(Headers::new(), rolled_back), None),
+            b"not a bundle".to_vec(),
+        ];
+        for first in first_entries {
+            let db = store();
+            apply(&db, 1, &first);
+            assert!(!has_table(&db, topic::REGISTRY_TABLE));
+            assert_eq!(bootstrapped(&db), Some("1".to_string()));
+
+            let later = apply(
+                &db,
+                2,
+                &stamped(
+                    non_atomic(vec![created(1, topic::REGISTRY_TYPE, true, None)]),
+                    None,
+                ),
+            );
+            assert_eq!(
+                verdicts(&later),
+                vec![Outcome::Rejected(topic::registry_after_first_entry())]
+            );
+            assert!(!has_table(&db, topic::REGISTRY_TABLE));
+            // The fact keeps the index of the first entry.
+            assert_eq!(bootstrapped(&db), Some("1".to_string()));
+        }
+    }
+
+    /// A client cannot set or overwrite the fact through `group.configured`.
+    #[test]
+    fn group_configured_cannot_set_the_bootstrap_fact() {
+        let db = store();
+        let outcomes = apply(
             &db,
             1,
             &stamped(
-                non_atomic(vec![created(1, topic::REGISTRY_TYPE, true, None)]),
-                None,
-            ),
-        );
-        assert!(rejected(&alone[0].outcome), "{alone:?}");
-        let before = apply(
-            &db,
-            2,
-            &stamped(
                 non_atomic(vec![
+                    configured(&id(1), group_config::BOOTSTRAPPED_KEY, "99"),
                     created(2, topic::REGISTRY_TYPE, true, None),
-                    group_created(),
                 ]),
                 None,
             ),
         );
-        assert!(rejected(&before[0].outcome), "{before:?}");
-        assert_eq!(before[1].outcome, Outcome::Applied);
-        assert!(!has_table(&db, topic::REGISTRY_TABLE));
-
-        // The group was created at index 2, so a second group.created is a duplicate and does not
-        // allow the registry either.
-        let again = apply(&db, 3, &stamped(non_atomic(bootstrap()), None));
-        assert_eq!(again[0].outcome, Outcome::Duplicate);
-        assert!(rejected(&again[1].outcome), "{again:?}");
-        assert!(!has_table(&db, topic::REGISTRY_TABLE));
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+        assert_eq!(outcomes[1].outcome, Outcome::Applied);
+        assert_eq!(bootstrapped(&db), Some("1".to_string()));
     }
 
     #[test]
@@ -2807,24 +2898,6 @@ mod tests {
             ),
         );
         assert!(rejected(&twice[0].outcome), "{twice:?}");
-    }
-
-    /// A `group.created` of another group does not allow the registry.
-    #[test]
-    fn group_created_must_name_this_group() {
-        let db = store();
-        let mut other = group_created();
-        other.headers.set(bundle::ES_ID, id(7));
-        let outcomes = apply(
-            &db,
-            1,
-            &stamped(
-                non_atomic(vec![other, created(1, topic::REGISTRY_TYPE, true, None)]),
-                None,
-            ),
-        );
-        assert_eq!(outcomes[0].outcome, Outcome::Applied);
-        assert!(rejected(&outcomes[1].outcome), "{outcomes:?}");
     }
 
     #[test]
