@@ -62,7 +62,8 @@ every member.
   as it writes the row, whatever the retention for unstored parts
   (below), which covers only parts that never became events.
 - **Parts that never become events** (control parts, parts rejected in
-  a non-atomic bundle, duplicates) are governed by the group config key
+  a non-atomic bundle, duplicates, and every part of an atomic bundle
+  that a rejection rolled back) are governed by the group config key
   `unstored-part-retention-millis`, clamped by the bundle's governing
   TTL. When it is unset, `apply()` shreds their ranges as it writes the
   row, and a bundle in which no part was stored gets no row at all.

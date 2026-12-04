@@ -45,7 +45,8 @@ it. See the Grill Log for the reasoning behind each decision below.
    into it and its `unstored_delete_after` (below) has passed or is
    unset. Shredding never touches `es_raft_log`.
 6. **Parts that never become events** (control parts, rejected parts
-   in a non-atomic bundle, skipped duplicates) are governed by a group
+   in a non-atomic bundle, skipped duplicates, and every part of an
+   atomic bundle that a rejection rolled back) are governed by a group
    config duration, `unstored-part-retention-millis`, clamped by the
    governing TTL. Absent: their ranges are shredded at apply, and a
    bundle with no stored event gets no `es_bundles` row. Set:

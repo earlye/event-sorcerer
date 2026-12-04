@@ -44,6 +44,7 @@ objection has an answer".
   `es_events` schema, and the purges that shred (`chunk`,
   `chain_chunk`).
 - `docs/adr/0014-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
-- `event-sorcerer-sdk/src/node.rs` — `submit_bundle`, where the
-  leader stamps the bundle.
+- `event-sorcerer-sdk/src/node.rs` — `submit_decoded`, where the
+  leader prepends its stamps to a client's bytes, and
+  `submit_bundle`, for bundles that the cluster builds.
 - `docs/adr/0008-chain-purge.md` — "Residual copies".

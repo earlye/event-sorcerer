@@ -280,16 +280,15 @@ pub fn check_encoded_size(encoded_len: usize, limits: &SubmissionLimits) -> Opti
 /// has one, equals its body's length. `spans` are the parts' spans from
 /// [`super::decode_with_spans`] of `message`.
 ///
-/// Both exist because the leader no longer re-encodes a client's message: it only prepends its
-/// stamp headers, and the bytes that the client sent are what the log, the store and every reader
-/// get. Lowercasing a name was one of the things re-encoding did, and the parsed headers that
-/// `apply()` stores are lowercase, so a name in any other case would make the stored bytes and the
-/// stored headers disagree. A wrong `content-length` would travel in those bytes into the streams
-/// that `Content-Length` delimits (checkpoints and the WebSocket). `content-length` is not
-/// required: a part is delimited by the boundary. Header values are not checked here.
+/// The leader logs a client's message as sent, with only its stamp headers prepended, and those
+/// bytes are what the log, the store and every reader get. The parsed headers that `apply()`
+/// stores are lowercase, so a name in any other case would make the stored bytes and the stored
+/// headers disagree. A wrong `content-length` would travel in those bytes into the streams that
+/// `Content-Length` delimits (checkpoints and the WebSocket). `content-length` is not required:
+/// a part is delimited by the boundary. Header values are not checked here.
 ///
-/// Like [`gate_one`], these must never run on a logged entry: a bundle that the cluster encodes
-/// itself carries no client bytes, and an older entry was proposed without them.
+/// Like [`gate_one`], these never run on a logged entry, because a bundle that the cluster
+/// encodes itself carries no client bytes.
 pub fn submission_checks(message: &[u8], spans: &[super::PartSpan]) -> Vec<Rejection> {
     let mut out = Vec::new();
     let unwrapped = matches!(spans, [only] if only.start == 0);
