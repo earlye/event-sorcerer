@@ -34,6 +34,7 @@ use openraft::Snapshot;
 use openraft::SnapshotPolicy;
 use openraft::Vote;
 use serde::Serialize;
+use tokio::sync::broadcast;
 
 use crate::bundle;
 use crate::bundle::validate::check_encoded_size;
@@ -53,6 +54,8 @@ use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
+use crate::storage::projection::ProjectionRow;
+use crate::storage::projection::ProjectionWrite;
 use crate::storage::registry::TopicEntry;
 use crate::storage::Link;
 use crate::storage::StateMachineStore;
@@ -468,6 +471,38 @@ impl EventSorcererNode {
     /// local read.
     pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {
         self.state_machine.projection_types().await
+    }
+
+    /// Row `id` of `projection_type`, if this member has it stored. A local read, like
+    /// [`Self::read_event`].
+    pub async fn read_projection_row(
+        &self,
+        projection_type: &ProjectionType,
+        id: &str,
+    ) -> anyhow::Result<Option<ProjectionRow>> {
+        self.state_machine
+            .read_projection_row(projection_type, id)
+            .await
+    }
+
+    /// At most `limit` rows of `projection_type` with an id after `after`, in id order. A local
+    /// read, like [`Self::read_event`].
+    pub async fn read_projection_page(
+        &self,
+        projection_type: &ProjectionType,
+        after: Option<&str>,
+        limit: u64,
+    ) -> anyhow::Result<Vec<ProjectionRow>> {
+        self.state_machine
+            .read_projection_page(projection_type, after, limit)
+            .await
+    }
+
+    /// A receiver of the projection writes that this member applies from now on, each sent once
+    /// the entry that made it has committed. A receiver that falls more than
+    /// [`crate::storage::PROJECTION_FEED_CAPACITY`] writes behind is told that it lagged.
+    pub fn projection_writes(&self) -> broadcast::Receiver<Arc<ProjectionWrite>> {
+        self.state_machine.projection_writes()
     }
 
     /// Every event this member has stored, in position order.

@@ -38,6 +38,27 @@ pub struct ProjectionRow {
     pub delete_after: Option<i64>,
 }
 
+/// A change to the projection tables that a committed `apply()` made, as the state machine
+/// announces it to live subscribers. A write that lost the ordering guard changed nothing, so it
+/// is not announced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionWrite {
+    /// A `projection-entry.upserted` wrote `row`.
+    Upserted {
+        projection_type: ProjectionType,
+        row: ProjectionRow,
+    },
+    /// A `projection-entry.deleted` removed row `id`.
+    Deleted {
+        projection_type: ProjectionType,
+        id: String,
+        source_index: u64,
+    },
+    /// A checkpoint install replaced every projection table, so a subscriber must read the
+    /// current rows again.
+    Replaced,
+}
+
 fn position(index: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(index).expect("bind positions are 1-based")
 }

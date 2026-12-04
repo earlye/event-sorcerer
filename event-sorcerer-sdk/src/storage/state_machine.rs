@@ -27,6 +27,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::Stream;
 use serde::Serialize;
+use tokio::sync::broadcast;
 
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
@@ -42,8 +43,8 @@ use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
 use crate::storage::projection;
-#[cfg(test)]
 use crate::storage::projection::ProjectionRow;
+use crate::storage::projection::ProjectionWrite;
 use crate::storage::registry;
 use crate::storage::registry::TopicEntry;
 use crate::storage::turso_db::Conn;
@@ -132,7 +133,14 @@ pub struct StateMachineStore {
     /// There is one staging table, and a second leader's stream would otherwise discard the
     /// staging that a first one's install is about to swap in.
     receiving: Arc<tokio::sync::Mutex<()>>,
+    /// The live feed of projection writes, sent to only after the transaction that made them
+    /// commits. A subscriber that falls more than [`PROJECTION_FEED_CAPACITY`] writes behind
+    /// misses some, and reads the current rows again.
+    projection_writes: broadcast::Sender<Arc<ProjectionWrite>>,
 }
+
+/// How many projection writes the live feed holds for its slowest subscriber.
+pub const PROJECTION_FEED_CAPACITY: usize = 1024;
 
 impl StateMachineStore {
     pub fn new(db: Handle, group: GroupId) -> Self {
@@ -140,6 +148,20 @@ impl StateMachineStore {
             db,
             group,
             receiving: Arc::default(),
+            projection_writes: broadcast::channel(PROJECTION_FEED_CAPACITY).0,
+        }
+    }
+
+    /// A receiver of the projection writes that commit from now on.
+    pub fn projection_writes(&self) -> broadcast::Receiver<Arc<ProjectionWrite>> {
+        self.projection_writes.subscribe()
+    }
+
+    /// Sends `writes`, which have committed, to the live feed. Having no subscriber is not an
+    /// error.
+    fn announce(&self, writes: Vec<ProjectionWrite>) {
+        for write in writes {
+            let _ = self.projection_writes.send(Arc::new(write));
         }
     }
 
@@ -266,6 +288,27 @@ impl StateMachineStore {
     pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {
         let conn = self.db.read().await?;
         registry::projection_types(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// Row `id` of `projection_type`, if it is stored.
+    pub async fn read_projection_row(
+        &self,
+        projection_type: &ProjectionType,
+        id: &str,
+    ) -> anyhow::Result<Option<ProjectionRow>> {
+        let conn = self.db.read().await?;
+        projection::read_row(&conn, projection_type, id).map_err(anyhow::Error::from)
+    }
+
+    /// At most `limit` rows of `projection_type` with an id after `after`, in id order.
+    pub async fn read_projection_page(
+        &self,
+        projection_type: &ProjectionType,
+        after: Option<&str>,
+        limit: u64,
+    ) -> anyhow::Result<Vec<ProjectionRow>> {
+        let conn = self.db.read().await?;
+        projection::read_rows(&conn, projection_type, after, limit).map_err(anyhow::Error::from)
     }
 
     /// Every row of `projection_type`, in id order, or `None` when its table does not exist.
@@ -520,8 +563,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
         let mut tx = self.db.begin().await.map_err(to_io)?;
-        let responses = apply_entries(&mut tx, self.group, entries).map_err(unbox)?;
+        let mut writes = Vec::new();
+        let responses = apply_entries(&mut tx, self.group, entries, &mut writes).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
+        self.announce(writes);
         Ok(responses)
     }
 
@@ -570,7 +615,9 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
         write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership).map_err(unbox)?;
-        tx.commit().map_err(to_io)
+        tx.commit().map_err(to_io)?;
+        self.announce(vec![ProjectionWrite::Replaced]);
+        Ok(())
     }
 
     /// The store as it is now, through a view of its own. Opening one reads only the meta, which
@@ -596,7 +643,15 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 /// written before `last_applied_log` is recorded for the same entry, purely for read-order
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
-fn apply_entries<I>(tx: &mut Tx, group: GroupId, entries: I) -> HelperResult<Vec<AppResponse>>
+///
+/// Appends to `writes` the projection writes that the entries made, for the caller to announce
+/// once the transaction commits.
+fn apply_entries<I>(
+    tx: &mut Tx,
+    group: GroupId,
+    entries: I,
+    writes: &mut Vec<ProjectionWrite>,
+) -> HelperResult<Vec<AppResponse>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
@@ -622,7 +677,7 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?
+                demux::apply_bundle(tx, group, log_id.index, &req.message, writes).map_err(to_io)?
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);

@@ -20,6 +20,38 @@ pub const TOPIC_CREATED: &str = "topic.created";
 /// `null` `ttlMillis` clears the TTL.
 pub const TOPIC_CHANGED: &str = "topic.changed";
 
+/// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
+/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its headers and body are the entity.
+pub const PROJECTION_ENTRY_UPSERTED: &str = "projection-entry.upserted";
+
+/// Deletes the row for its `es-id` from its `es-topic`'s projection table, under the
+/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored.
+pub const PROJECTION_ENTRY_DELETED: &str = "projection-entry.deleted";
+
+/// Is `kind` a projection write?
+pub fn is_projection_entry(kind: &str) -> bool {
+    kind == PROJECTION_ENTRY_UPSERTED || kind == PROJECTION_ENTRY_DELETED
+}
+
+/// A part's [`bundle::ES_SOURCE_INDEX`]; the error is a rejection reason. The largest accepted
+/// value is `i64::MAX`, the largest that a projection table stores.
+pub fn source_index(headers: &bundle::Headers) -> Result<u64, String> {
+    let Some(value) = headers.get(bundle::ES_SOURCE_INDEX) else {
+        return Err(format!(
+            "a projection-entry.* part needs {}",
+            bundle::ES_SOURCE_INDEX
+        ));
+    };
+    match value.trim().parse::<i64>() {
+        Ok(index) if index >= 0 => Ok(index as u64),
+        _ => Err(format!(
+            "{} must be a non-negative integer of at most {}, got {value:?}",
+            bundle::ES_SOURCE_INDEX,
+            i64::MAX
+        )),
+    }
+}
+
 /// The topic registry's projection type. Its name is reserved: it is the one projection-type
 /// name under the `es_` prefix.
 pub const REGISTRY_TYPE: &str = "es_topics";

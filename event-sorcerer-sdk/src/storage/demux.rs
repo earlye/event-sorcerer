@@ -30,7 +30,7 @@ use crate::bundle::{self, validate, Bundle, Headers, Part};
 use crate::evict;
 use crate::group_config;
 use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
-use crate::storage::projection;
+use crate::storage::projection::{self, ProjectionRow, ProjectionWrite};
 use crate::storage::registry::{self, RegistryRow};
 use crate::storage::state_machine;
 use crate::storage::turso_db::{Conn, Tx};
@@ -54,14 +54,18 @@ use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
 /// the batch. While the fact is absent, this entry may declare the topic registry; once it is
 /// written, no later entry may (ADR 0013). On replay the fact is already present unless this is
 /// the entry that wrote it, and writing the same value again changes nothing.
+///
+/// Appends to `writes` the projection writes that the entry made and kept, in order, for the
+/// caller to announce once the batch commits.
 pub fn apply_bundle(
     tx: &mut Tx,
     group: GroupId,
     log_index: u64,
     message: &[u8],
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<AppResponse, LimboError> {
     let first_entry = event_store::config_value(tx, group_config::BOOTSTRAPPED_KEY)?.is_none();
-    let response = demux_bundle(tx, group, log_index, first_entry, message)?;
+    let response = demux_bundle(tx, group, log_index, first_entry, message, writes)?;
     if first_entry {
         event_store::set_config(tx, group_config::BOOTSTRAPPED_KEY, &log_index.to_string())?;
     }
@@ -76,6 +80,7 @@ fn demux_bundle(
     log_index: u64,
     first_entry: bool,
     message: &[u8],
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<AppResponse, LimboError> {
     let unstamped = |parts| AppResponse {
         index: log_index,
@@ -126,6 +131,7 @@ fn demux_bundle(
     let parts = bundle.parts.len();
     let mut outcomes = Vec::with_capacity(parts);
     let mut first_rejection = None;
+    let mut entry_writes = Vec::new();
     let entry = Entry {
         group,
         log_index,
@@ -135,7 +141,7 @@ fn demux_bundle(
         first_entry,
     };
     for (index, part) in bundle.parts.into_iter().enumerate() {
-        let (outcome, stored) = apply_part(&savepoint, entry, index, part)?;
+        let (outcome, stored) = apply_part(&savepoint, entry, index, part, &mut entry_writes)?;
         if let Outcome::Rejected(reason) = &outcome {
             first_rejection.get_or_insert((index, reason.clone()));
         }
@@ -157,6 +163,7 @@ fn demux_bundle(
         }
         _ => {
             savepoint.release()?;
+            writes.append(&mut entry_writes);
             outcomes
         }
     };
@@ -191,15 +198,23 @@ fn discarded(outcome: Outcome) -> (Outcome, bool) {
     (outcome, false)
 }
 
-/// One part's verdict and its effect, and whether the part is now in the event store.
+/// One part's verdict and its effect, and whether the part is now in the event store. A
+/// projection write that changed a row is appended to `writes`.
 fn apply_part(
     conn: &Conn,
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    writes: &mut Vec<ProjectionWrite>,
 ) -> Result<(Outcome, bool), LimboError> {
     // Present and non-empty: `structural_checks` already required it.
     let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
+
+    // ADR 0010 decision 2: a projection write goes only to its type's table, never to the event
+    // store, so it has no dedup and no link edges.
+    if topic::is_projection_entry(kind) {
+        return apply_projection_entry(conn, entry, part, writes).map(discarded);
+    }
 
     // A chain purge request is stored like any event, and records its ongoing purge in the same
     // `apply()` (Atomic tier). A chunk is applied and discarded like a TTL chunk.
@@ -328,6 +343,13 @@ fn store_event(
     } else {
         None
     };
+    if registry_row.as_ref().is_some_and(|row| row.as_projection) {
+        return Ok(Outcome::Rejected(format!(
+            "topic {topic:?} is a projection type, which takes only {} and {}",
+            topic::PROJECTION_ENTRY_UPSERTED,
+            topic::PROJECTION_ENTRY_DELETED
+        )));
+    }
     let topic_ttl = registry_row.as_ref().and_then(|row| row.ttl_millis);
     let delete_after = effective_ttl(effective_ttl(requested_ttl, topic_ttl), governing_ttl)
         .map(|ttl| ingested_at.saturating_add(ttl));
@@ -372,6 +394,99 @@ fn store_event(
             },
             log_index,
         )?;
+    }
+    Ok(Outcome::Applied)
+}
+
+/// Apply a `projection-entry.upserted` or `projection-entry.deleted` to its topic's projection
+/// table, under the ordering guard, and append the change to `writes` if it made one.
+///
+/// Rejected when [`bundle::ES_SOURCE_INDEX`] is missing or malformed, which Gate 1 already
+/// refuses, when the topic is not a projection type, and when it is the registry, which only
+/// the topic control events write. A write that loses the guard is Applied and changes nothing:
+/// it is the ordinary race between projector replicas, and harmless because every upsert
+/// replaces the whole entity.
+///
+/// An upserted row keeps the part's headers other than the four that a read rebuilds
+/// (`es-id`, `es-topic`, `es-event-kind`, `es-source-index`), and expires at the entry's
+/// ingestion stamp plus the topic's TTL, if it has one. The group's governing TTL is the
+/// event-window ceiling and does not apply (`vision.md#two-ttls`).
+fn apply_projection_entry(
+    conn: &Conn,
+    entry: Entry,
+    part: Part<'_>,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<Outcome, LimboError> {
+    let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
+    let source_index = match topic::source_index(&part.headers) {
+        Ok(source_index) => source_index,
+        Err(e) => return Ok(Outcome::Rejected(e)),
+    };
+    let topic = part.headers.get(bundle::ES_TOPIC).unwrap_or_default();
+    let Some(registry::TopicEntry {
+        projection_type: Some(projection_type),
+        ttl_millis,
+        ..
+    }) = registry::lookup(conn, topic)?
+    else {
+        return Ok(Outcome::Rejected(format!(
+            "{kind} needs a projection type, and topic {topic:?} is not one"
+        )));
+    };
+    if projection_type.is_registry() {
+        return Ok(Outcome::Rejected(format!(
+            "{projection_type} is written only by {} and {}",
+            topic::TOPIC_CREATED,
+            topic::TOPIC_CHANGED
+        )));
+    }
+    let id = part
+        .headers
+        .get(bundle::ES_ID)
+        .unwrap_or_default()
+        .to_string();
+
+    if kind == topic::PROJECTION_ENTRY_DELETED {
+        if projection::delete_row(conn, &projection_type, &id, source_index)? {
+            writes.push(ProjectionWrite::Deleted {
+                projection_type,
+                id,
+                source_index,
+            });
+        }
+        return Ok(Outcome::Applied);
+    }
+
+    let mut kept = Headers::new();
+    for (name, value) in part.headers.iter() {
+        let rebuilt = [
+            bundle::ES_ID,
+            bundle::ES_TOPIC,
+            bundle::ES_EVENT_KIND,
+            bundle::ES_SOURCE_INDEX,
+        ]
+        .iter()
+        .any(|rebuilt| name.eq_ignore_ascii_case(rebuilt));
+        if !rebuilt {
+            kept.push(name.to_string(), value.to_string());
+        }
+    }
+    let headers = match serde_json::to_vec(&kept) {
+        Ok(headers) => headers,
+        Err(e) => return Ok(Outcome::Rejected(format!("headers are not encodable: {e}"))),
+    };
+    let row = ProjectionRow {
+        id,
+        source_index,
+        headers,
+        body: part.body.into_owned(),
+        delete_after: ttl_millis.map(|ttl| entry.ingested_at.saturating_add(ttl)),
+    };
+    if projection::upsert_row(conn, &projection_type, row.clone())? {
+        writes.push(ProjectionWrite::Upserted {
+            projection_type,
+            row,
+        });
     }
     Ok(Outcome::Applied)
 }
@@ -935,12 +1050,22 @@ mod tests {
 
     /// Apply one entry inside its own batch transaction, as `apply()` does.
     fn apply(db: &Handle, log_index: u64, message: &[u8]) -> Vec<PartOutcome> {
+        apply_announcing(db, log_index, message).0
+    }
+
+    /// [`apply`], with the projection writes that the entry announces.
+    fn apply_announcing(
+        db: &Handle,
+        log_index: u64,
+        message: &[u8],
+    ) -> (Vec<PartOutcome>, Vec<ProjectionWrite>) {
         let mut tx = db.blocking_begin().expect("begin");
-        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message)
+        let mut writes = Vec::new();
+        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message, &mut writes)
             .expect("demux")
             .parts;
         tx.commit().expect("commit");
-        outcomes
+        (outcomes, writes)
     }
 
     fn verdicts(outcomes: &[PartOutcome]) -> Vec<Outcome> {
@@ -1137,8 +1262,8 @@ mod tests {
         // One transaction, two entries — the shape `apply()` actually gets from openraft, and
         // the reason the rollback is a savepoint rather than a `ROLLBACK`.
         let mut tx = db.blocking_begin().expect("begin");
-        apply_bundle(&mut tx, GroupId::nil(), 1, &good).expect("demux good");
-        apply_bundle(&mut tx, GroupId::nil(), 2, &bad).expect("demux bad");
+        apply_bundle(&mut tx, GroupId::nil(), 1, &good, &mut Vec::new()).expect("demux good");
+        apply_bundle(&mut tx, GroupId::nil(), 2, &bad, &mut Vec::new()).expect("demux bad");
         tx.commit().expect("commit");
 
         let rows = stored(&db);
@@ -3305,5 +3430,259 @@ mod tests {
         assert!(!has_table(&db, topic::REGISTRY_TABLE));
         assert!(!has_table(&db, "orders_projections"));
         assert!(stored(&db).is_empty());
+    }
+
+    // --- projection writes ---
+
+    fn projection_entry(
+        kind: &'static str,
+        topic: &str,
+        entity: u8,
+        source_index: u64,
+        body: &str,
+    ) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id(entity));
+        headers.push(bundle::ES_TOPIC, topic.to_string());
+        headers.push(bundle::ES_SOURCE_INDEX, source_index.to_string());
+        headers.push(bundle::CONTENT_TYPE, "text/plain");
+        Part::new(headers, body.as_bytes().to_vec())
+    }
+
+    fn upserted(entity: u8, source_index: u64, body: &str) -> Part<'static> {
+        projection_entry(
+            topic::PROJECTION_ENTRY_UPSERTED,
+            "widgets",
+            entity,
+            source_index,
+            body,
+        )
+    }
+
+    fn deleted(entity: u8, source_index: u64) -> Part<'static> {
+        projection_entry(
+            topic::PROJECTION_ENTRY_DELETED,
+            "widgets",
+            entity,
+            source_index,
+            "",
+        )
+    }
+
+    fn widgets() -> ProjectionType {
+        ProjectionType::new("widgets").expect("name")
+    }
+
+    /// A store with the registry, the projection type `widgets` with `ttl`, and the plain topic
+    /// `orders`, all declared at log index 1.
+    fn store_with_widgets(ttl: Option<i64>) -> Handle {
+        let db = store();
+        let mut parts = bootstrap();
+        parts.push(created(1, "widgets", true, ttl));
+        parts.push(created(2, "orders", false, None));
+        let outcomes = apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 4]);
+        db
+    }
+
+    fn widget(db: &Handle, entity: u8) -> Option<ProjectionRow> {
+        projection::read_row(
+            &db.blocking_read().expect("read guard"),
+            &widgets(),
+            &id(entity),
+        )
+        .expect("read row")
+    }
+
+    /// Applies `parts` as one non-atomic entry at `log_index`.
+    fn apply_parts(
+        db: &Handle,
+        log_index: u64,
+        parts: Vec<Part>,
+    ) -> (Vec<PartOutcome>, Vec<ProjectionWrite>) {
+        apply_announcing(db, log_index, &stamped(non_atomic(parts), None))
+    }
+
+    /// An upsert writes the row, keeping the headers other than the four a read rebuilds, and
+    /// announces it. Nothing reaches the event store: no row, no edge, and a part that reports
+    /// itself not stored.
+    #[test]
+    fn an_upsert_writes_its_row_and_nothing_to_the_event_store() {
+        let db = store_with_widgets(None);
+        let events_before = stored(&db);
+        let target = &events_before[0].id;
+
+        let part = with_link(upserted(10, 5, "five"), "cause", target);
+        let (outcomes, writes) = apply_parts(&db, 2, vec![part]);
+
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert!(!outcomes[0].stored, "{outcomes:?}");
+        assert_eq!(stored(&db), events_before);
+        assert_eq!(edge_count(&db), 0);
+
+        let row = widget(&db, 10).expect("the row");
+        assert_eq!(row.source_index, 5);
+        assert_eq!(row.body, b"five");
+        assert_eq!(row.delete_after, None);
+        let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
+        assert_eq!(headers.get(bundle::CONTENT_TYPE), Some("text/plain"));
+        assert!(headers.contains(bundle::ES_LINKS));
+        for rebuilt in [
+            bundle::ES_ID,
+            bundle::ES_TOPIC,
+            bundle::ES_EVENT_KIND,
+            bundle::ES_SOURCE_INDEX,
+        ] {
+            assert!(!headers.contains(rebuilt), "{rebuilt}");
+        }
+        assert_eq!(
+            writes,
+            vec![ProjectionWrite::Upserted {
+                projection_type: widgets(),
+                row,
+            }]
+        );
+    }
+
+    /// A write to an entity is never a Duplicate, because every write to it repeats its `es-id`.
+    /// One whose source index does not outrank the stored row's is Applied and changes nothing.
+    #[test]
+    fn an_upsert_that_does_not_outrank_the_stored_row_is_applied_and_changes_nothing() {
+        let db = store_with_widgets(None);
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+
+        for (log_index, source_index) in [(3, 5), (4, 4)] {
+            let (outcomes, writes) =
+                apply_parts(&db, log_index, vec![upserted(10, source_index, "stale")]);
+            assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+            assert_eq!(writes, vec![]);
+            assert_eq!(widget(&db, 10).expect("row").body, b"five");
+        }
+
+        let (outcomes, writes) = apply_parts(&db, 5, vec![upserted(10, 6, "six")]);
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(widget(&db, 10).expect("row").body, b"six");
+    }
+
+    /// A delete removes the row under the same guard: one that does not outrank the stored row,
+    /// or that names no row, is Applied and changes nothing.
+    #[test]
+    fn a_delete_removes_the_row_only_when_it_outranks_it() {
+        let db = store_with_widgets(None);
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        let events_before = stored(&db);
+
+        for (log_index, part) in [
+            (3, deleted(10, 5)),
+            (4, deleted(10, 4)),
+            (5, deleted(11, 9)),
+        ] {
+            let (outcomes, writes) = apply_parts(&db, log_index, vec![part]);
+            assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+            assert_eq!(writes, vec![]);
+        }
+        assert!(widget(&db, 10).is_some());
+
+        let (outcomes, writes) = apply_parts(&db, 6, vec![deleted(10, 6)]);
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert!(!outcomes[0].stored);
+        assert_eq!(widget(&db, 10), None);
+        assert_eq!(
+            writes,
+            vec![ProjectionWrite::Deleted {
+                projection_type: widgets(),
+                id: id(10),
+                source_index: 6,
+            }]
+        );
+        assert_eq!(stored(&db), events_before);
+    }
+
+    /// A projection write needs a topic that is a projection type other than the registry.
+    #[test]
+    fn a_projection_write_to_a_topic_that_is_not_a_projection_type_is_rejected() {
+        let db = store_with_widgets(None);
+        let events_before = stored(&db);
+        for topic in ["orders", "undeclared", topic::REGISTRY_TYPE] {
+            for kind in [
+                topic::PROJECTION_ENTRY_UPSERTED,
+                topic::PROJECTION_ENTRY_DELETED,
+            ] {
+                let (outcomes, writes) =
+                    apply_parts(&db, 2, vec![projection_entry(kind, topic, 10, 1, "{}")]);
+                assert!(rejected(&outcomes[0].outcome), "{topic} {kind}");
+                assert_eq!(writes, vec![]);
+            }
+        }
+        assert_eq!(stored(&db), events_before);
+        assert_eq!(registry_row(&db, "undeclared"), None);
+
+        // Without a registry, no topic is a projection type.
+        let db = store();
+        let (outcomes, _) = apply_parts(&db, 1, vec![upserted(10, 1, "{}")]);
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+    }
+
+    /// Gate 1 requires `es-source-index`, but `apply()` must still map its absence to a verdict.
+    #[test]
+    fn a_projection_write_without_a_source_index_is_rejected() {
+        let db = store_with_widgets(None);
+        let mut part = upserted(10, 1, "{}");
+        part.headers.set(bundle::ES_SOURCE_INDEX, "-1");
+        let (outcomes, _) = apply_parts(&db, 2, vec![part]);
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+        assert_eq!(widget(&db, 10), None);
+    }
+
+    /// A projection type takes only projection writes; an ordinary event to it is not stored.
+    #[test]
+    fn an_ordinary_event_to_a_projection_type_is_rejected() {
+        let db = store_with_widgets(None);
+        let events_before = stored(&db);
+        let (outcomes, _) = apply_parts(&db, 2, vec![event(&id(10), "widgets", "plain")]);
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+        assert_eq!(stored(&db), events_before);
+        assert_eq!(widget(&db, 10), None);
+    }
+
+    /// The row expires at the entry's ingestion stamp plus the type's TTL. The governing TTL is
+    /// the event window's, and does not apply.
+    #[test]
+    fn an_upserted_row_takes_its_types_ttl() {
+        let db = store_with_widgets(Some(60_000));
+        apply_announcing(
+            &db,
+            2,
+            &stamped(non_atomic(vec![upserted(10, 1, "{}")]), Some(1_000)),
+        );
+        assert_eq!(
+            widget(&db, 10).expect("row").delete_after,
+            Some(INGESTED_AT + 60_000)
+        );
+    }
+
+    /// An atomic rollback takes the row with it, and announces nothing.
+    #[test]
+    fn an_atomic_rollback_undoes_and_does_not_announce_projection_writes() {
+        let db = store_with_widgets(None);
+        let (outcomes, writes) = apply_announcing(
+            &db,
+            2,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![upserted(10, 1, "{}"), rejectable_part()],
+                ),
+                None,
+            ),
+        );
+        assert!(
+            outcomes.iter().all(|o| rejected(&o.outcome)),
+            "{outcomes:?}"
+        );
+        assert_eq!(writes, vec![]);
+        assert_eq!(widget(&db, 10), None);
     }
 }
