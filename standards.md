@@ -231,6 +231,8 @@ It fails on:
   file. For another file, name it (`vision.md#two-ttls`).
 - a sha that is not a commit in this repository.
 - a code fence that is never closed.
+- two ADRs in `docs/adr/` that share a 4-digit number, so that a plain
+  `ADR NNNN` citation names one ADR.
 
 It runs as the `citations` job in CI. A failure turns the PR red and
 should be treated as blocking, although GitHub does not enforce it on

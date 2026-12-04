@@ -181,6 +181,14 @@ printf '%s:1: %s\n' docs/adr/0001-some-decision.md \
     'adr-number: 0001 is also the number of docs/adr/0001-another-decision.md, docs/adr/0001-third-decision.md' >> "$tmp/expected"
 cases=$((cases + 1))
 
+# Exactly two ADRs that share a number, which is how the real collisions occur.
+printf '%s\n' 'text' > docs/adr/0002-first-pair.md
+bad docs/adr/0002-second-pair.md 'text' \
+    'adr-number: 0002 is also the number of docs/adr/0002-first-pair.md'
+printf '%s:1: %s\n' docs/adr/0002-first-pair.md \
+    'adr-number: 0002 is also the number of docs/adr/0002-second-pair.md' >> "$tmp/expected"
+cases=$((cases + 1))
+
 # Rust: `//` comments only.
 rs=src/bad.rs
 bad $rs '// See foo.rs:12.' "$(nosha 'foo.rs:12')"
@@ -218,7 +226,7 @@ fi
 
 # 2. With the bad fixtures removed, the rest is clean.
 rm -f bad.md src/bad.rs naïve.md a-open.md zz-open.md docs/adr/0001-another-decision.md \
-    docs/adr/0001-third-decision.md
+    docs/adr/0001-third-decision.md docs/adr/0002-first-pair.md docs/adr/0002-second-pair.md
 mv bad.md.clean ok.md
 mv src/bad.rs.clean src/ok.rs
 status=0
