@@ -110,9 +110,27 @@ subscriptions is built here.
   4. `/ws/v1` subscriptions to a projection type: buffer the live feed
      of applied projection writes, send current rows, drain, continue;
      resend current rows if the buffer overflows.
-  5. Checkpoint support: checkpoints carry, and snapshot install
-     restores, every table the registry lists as a projection type
-     (including `es_topics_projections`).
+  5. ~~Checkpoint support~~ — done in the registry branch after all:
+     checkpoints carry every table the registry lists as a projection
+     type.
+
+Registry API to build on (from the registry session, 2026-12-04; may
+change in its self-review, so check the merged code):
+
+- `topic::projection_table(&str) -> String` (replaces
+  `ttl::projection_table`), `topic::check_projection_type_name`, and
+  `topic::ProjectionType` (checked name; `.table()`, `.name()`,
+  `.is_registry()`).
+- `storage::projection::{create_table, upsert_row, delete_row,
+  read_row, read_rows(after, limit), count_rows}` and `ProjectionRow
+  { id, source_index, headers, body, delete_after }`. `upsert_row` and
+  `delete_row` return `false` when the guard makes the write a no-op.
+- `storage::registry::lookup(conn, topic) -> Option<TopicEntry>`
+  (`.is_projection_type()`, `.table()`), wrapped as
+  `EventSorcererNode::lookup_topic`.
+- Registry rows use the topic name as `id`, not a UUID, so the read
+  route `/topics/v1/{group}/es_topics/entry/{name}` must not require a
+  UUID `{id}`.
 
 Out of scope, tracked elsewhere: `?query=` filtering, `order by`, and
 `left-view` (`issue-019f6c0c-...-query-filter-grammar.md`); per-type
