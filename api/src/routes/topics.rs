@@ -395,6 +395,17 @@ fn internal(op: &str, topic: &str, e: impl std::fmt::Display) -> Rejection {
 mod tests {
     use super::*;
 
+    /// A stored row leaves out [`event_sorcerer_sdk::topic::REBUILT_HEADERS`], so every read
+    /// must write those headers again, and only those.
+    #[test]
+    fn a_read_rebuilds_exactly_the_headers_that_a_row_leaves_out() {
+        let projection_type = ProjectionType::new("widgets").expect("name");
+        let headers =
+            projection_entry_headers(&projection_type, PROJECTION_ENTRY_UPSERTED, "id", 1);
+        let names: Vec<&str> = headers.iter().map(|(name, _)| name).collect();
+        assert_eq!(names, event_sorcerer_sdk::topic::REBUILT_HEADERS);
+    }
+
     fn query(since: Option<&str>, until: Option<&str>, length: Option<&str>) -> RangeQuery {
         RangeQuery {
             since: since.map(str::to_string),

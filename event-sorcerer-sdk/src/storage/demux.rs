@@ -409,8 +409,8 @@ fn store_event(
 /// it is the ordinary race between projector replicas, and harmless because every upsert
 /// replaces the whole entity.
 ///
-/// An upserted row keeps the part's headers other than the four that a read rebuilds
-/// (`es-id`, `es-topic`, `es-event-kind`, `es-source-index`), and expires at the entry's
+/// An upserted row keeps the part's headers other than [`topic::REBUILT_HEADERS`], which every
+/// read writes again, and expires at the entry's
 /// ingestion stamp plus the topic's TTL, if it has one. The group's governing TTL is the
 /// event-window ceiling and does not apply (`vision.md#two-ttls`).
 fn apply_projection_entry(
@@ -3541,12 +3541,7 @@ mod tests {
         let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
         assert_eq!(headers.get(bundle::CONTENT_TYPE), Some("text/plain"));
         assert!(headers.contains(bundle::ES_LINKS));
-        for rebuilt in [
-            bundle::ES_ID,
-            bundle::ES_TOPIC,
-            bundle::ES_EVENT_KIND,
-            bundle::ES_SOURCE_INDEX,
-        ] {
+        for rebuilt in topic::REBUILT_HEADERS {
             assert!(!headers.contains(rebuilt), "{rebuilt}");
         }
         assert_eq!(

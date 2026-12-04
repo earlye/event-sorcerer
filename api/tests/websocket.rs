@@ -900,6 +900,15 @@ async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {
 
 // --- projection types ---
 
+/// The headers of a `subscribe` to [`WIDGETS`] with id `sub`.
+fn widgets_subscription(sub: &str) -> [(&str, &str); 3] {
+    [
+        ("es-meta-sub", sub),
+        ("es-meta-group", GROUP),
+        ("es-meta-topic", WIDGETS),
+    ]
+}
+
 /// Asserts that `document` is a projection entry of `kind` for row `id` at `source_index`,
 /// sent to `sub`, and returns its body.
 fn assert_entry(
@@ -938,15 +947,7 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
     .await;
 
     let mut socket = server.connect().await;
-    subscribe(
-        &mut socket,
-        &[
-            ("es-meta-sub", "rows"),
-            ("es-meta-group", GROUP),
-            ("es-meta-topic", WIDGETS),
-        ],
-    )
-    .await;
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
     let first = receive(&mut socket).await;
     assert_eq!(
         assert_entry(&first, "rows", PROJECTION_ENTRY_UPSERTED, &ids[0], 1),
@@ -1039,16 +1040,8 @@ async fn a_projection_subscription_takes_no_bounds() {
         "es-meta-until",
         "es-meta-length",
     ] {
-        subscribe(
-            &mut socket,
-            &[
-                ("es-meta-sub", "rows"),
-                ("es-meta-group", GROUP),
-                ("es-meta-topic", WIDGETS),
-                (bound, "1"),
-            ],
-        )
-        .await;
+        let [sub, group, topic] = widgets_subscription("rows");
+        subscribe(&mut socket, &[sub, group, topic, (bound, "1")]).await;
         let error = receive(&mut socket).await;
         assert_eq!(op(&error), "error");
         assert_eq!(header(&error, "es-meta-code"), "malformed", "{bound}");
@@ -1068,15 +1061,7 @@ async fn a_projection_subscription_sends_every_page_of_current_rows() {
     common::post_applied(&server.addr, GROUP, &parts).await;
 
     let mut socket = server.connect().await;
-    subscribe(
-        &mut socket,
-        &[
-            ("es-meta-sub", "rows"),
-            ("es-meta-group", GROUP),
-            ("es-meta-topic", WIDGETS),
-        ],
-    )
-    .await;
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
     for id in &ids {
         assert_entry(
             &receive(&mut socket).await,
@@ -1128,14 +1113,6 @@ async fn a_registry_subscription_sends_each_new_topic() {
     assert_eq!(registry_row(&receive(&mut socket).await), "orders");
 }
 
-fn widgets_subscription(sub: &str) -> [(&str, &str); 3] {
-    [
-        ("es-meta-sub", sub),
-        ("es-meta-group", GROUP),
-        ("es-meta-topic", WIDGETS),
-    ]
-}
-
 /// A `subscribe` that reuses the id of an open row subscription ends both with one
 /// `sub-in-use` error, and nothing more is sent for that id.
 #[tokio::test]
@@ -1153,7 +1130,9 @@ async fn a_reused_row_subscription_id_ends_both() {
     assert_eq!(header(&error, "es-meta-sub"), "dup");
 
     subscribe(&mut socket, &widgets_subscription("probe")).await;
-    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    let caught_up = receive(&mut socket).await;
+    assert_eq!(op(&caught_up), "caught-up");
+    assert_eq!(header(&caught_up, "es-meta-sub"), "probe");
     let id = Uuid::now_v7().to_string();
     common::post_applied(&server.addr, GROUP, &[upserted(&id, 1, "x")]).await;
     assert_entry(
@@ -1180,4 +1159,66 @@ async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
     assert_eq!(op(&error), "error");
     assert_eq!(header(&error, "es-meta-code"), "unavailable");
     assert_eq!(header(&error, "es-meta-sub"), "rows");
+}
+
+/// Writes made while the current rows are being sent all reach the subscriber: one to a row in
+/// the first page, one to a row in the last page, a new row, and a delete. A client that applies
+/// each document in arrival order, skipping an upsert with a lower source index, ends with the
+/// current state.
+#[tokio::test]
+async fn writes_during_the_current_rows_reach_the_subscriber() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let ids = sorted_ids(201);
+    let (new, ids) = (&ids[200], &ids[..200]);
+    let parts: Vec<_> = ids.iter().map(|id| upserted(id, 1, "old")).collect();
+    common::post_applied(&server.addr, GROUP, &parts).await;
+
+    let mut socket = server.connect().await;
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
+    let mut rows: BTreeMap<String, (u64, Vec<u8>)> = BTreeMap::new();
+    let mut apply = |document: &Document| {
+        let id = header(document, bundle::ES_ID).to_string();
+        let index: u64 = header(document, bundle::ES_SOURCE_INDEX)
+            .parse()
+            .expect("index");
+        if header(document, bundle::ES_EVENT_KIND) == PROJECTION_ENTRY_DELETED {
+            rows.remove(&id);
+        } else if rows.get(&id).is_none_or(|(held, _)| *held <= index) {
+            rows.insert(id, (index, document.body.to_vec()));
+        }
+        rows.clone()
+    };
+    apply(&receive(&mut socket).await);
+    common::post_applied(
+        &server.addr,
+        GROUP,
+        &[
+            upserted(&ids[0], 2, "first"),
+            upserted(&ids[199], 2, "last"),
+            upserted(new, 1, "new"),
+            deleted(&ids[100], 2),
+        ],
+    )
+    .await;
+
+    let expected = |rows: &BTreeMap<String, (u64, Vec<u8>)>| {
+        rows.len() == 200
+            && rows[&ids[0]].1 == b"first"
+            && rows[&ids[199]].1 == b"last"
+            && rows[new].1 == b"new"
+            && !rows.contains_key(&ids[100])
+    };
+    let mut caught_up = false;
+    let mut current = BTreeMap::new();
+    while !(caught_up && expected(&current)) {
+        let document = receive(&mut socket).await;
+        if op(&document) == "caught-up" {
+            assert!(!caught_up, "one caught-up");
+            caught_up = true;
+        } else {
+            current = apply(&document);
+        }
+    }
 }

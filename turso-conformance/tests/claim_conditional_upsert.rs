@@ -119,7 +119,7 @@ fn the_guard_applies_per_row() {
     assert_eq!(rows(&conn), vec![row("a", 5, "a5"), row("b", 2, "b2")]);
 }
 
-/// Inside an open transaction, as `apply()` would run it: a stale write in the
+/// Inside an open transaction, as a batch of writes would run it: a stale write in the
 /// middle of a batch neither errors nor aborts the transaction, and the batch's
 /// other writes commit.
 #[test]

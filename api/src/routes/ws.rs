@@ -13,7 +13,8 @@
 //!   chooses both.
 //! - `es-meta-group` is the group that a request is for.
 //! - `es-meta-topic` is the topic that a subscription is for. Without it, the subscription covers
-//!   every topic in the group.
+//!   the events of every topic in the group. A projection type's rows come only from a
+//!   subscription that names the type.
 //! - `es-meta-since`, `es-meta-until` and `es-meta-length` bound a subscription, with the values
 //!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
 //! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
@@ -75,9 +76,10 @@
 //! A `subscribe` whose `es-meta-topic` the registry lists as a projection type sets up a
 //! subscription to the type's rows instead (ADR 0010 decision 3). It takes no bounds: `since`,
 //! `since-part`, `until` or `length` on it is `malformed`. The server attaches the subscription
-//! to the group's live feed of applied projection writes first, holding what arrives, then sends
-//! the current rows in `es-id` order, then what the feed held, then `caught-up`, then each write
-//! as it is applied. A row or an upsert is sent as a document shaped like the
+//! to the group's live feed of applied projection writes first, then sends the current rows in
+//! `es-id` order, a page at a time. After each page it sends the writes that the feed holds for
+//! rows already sent, and drops those for rows still to come, which a later page reads. Then it
+//! sends `caught-up`, then each write as it is applied. A row or an upsert is sent as a document shaped like the
 //! `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a delete as
 //! `es-id`, `es-topic`, `es-event-kind: projection-entry.deleted` and `es-source-index` with no
 //! body; each carries `es-meta-sub`. A row can arrive more than once, from the current rows and
@@ -91,8 +93,8 @@
 //! subscribes again or is sent the current rows again.
 //!
 //! The feed carries the group's projection writes of every type. A subscription that falls more
-//! than `PROJECTION_FEED_CAPACITY` of them behind, or whose member installs a checkpoint, is sent
-//! the current rows again, then `caught-up` again. There is no upsert history to replay instead
+//! than `PROJECTION_FEED_CAPACITY` of them behind between two of its steps, or whose member
+//! installs a checkpoint, is sent the current rows again, then `caught-up` again. There is no upsert history to replay instead
 //! (ADR 0010 decision 2).
 //!
 //! A `subscribe` that reuses the id of a subscription still open ends both, with one `error` of
@@ -884,8 +886,8 @@ struct RowSubscription {
     id: String,
     node: Arc<EventSorcererNode>,
     projection_type: ProjectionType,
-    /// The live feed, attached before the current rows are read, so that it holds every write
-    /// that commits while they are being sent.
+    /// The live feed, attached before the current rows are read, so that no write that commits
+    /// while they are being sent is missed.
     writes: broadcast::Receiver<Arc<ProjectionWrite>>,
     phase: RowPhase,
 }
@@ -908,9 +910,9 @@ impl RowSubscription {
         matches!(self.phase, RowPhase::Rows { .. }) || !self.writes.is_empty() || self.stopped()
     }
 
-    /// Sends the next page of current rows, or, once they are all sent, what the feed holds.
-    /// Returns the documents to send, and whether the subscription has ended. Cancel-safe: the
-    /// await comes first.
+    /// Sends the next page of current rows, if they are not all sent yet, then what the feed
+    /// holds ([`Self::drain`]). Returns the documents to send, and whether the subscription has
+    /// ended. Cancel-safe: the await comes first.
     async fn step(&mut self) -> (Vec<Vec<u8>>, bool) {
         if self.stopped() {
             return (vec![stopped_error(&self.id, &self.node)], true);
@@ -939,10 +941,10 @@ impl RowSubscription {
                 self.phase = RowPhase::Rows {
                     after: page.last().map(|row| row.id.clone()),
                 };
-                return (out, false);
+            } else {
+                self.phase = RowPhase::Live;
+                finished_rows = true;
             }
-            self.phase = RowPhase::Live;
-            finished_rows = true;
         }
         if let Err(e) = self.drain(&mut out) {
             out.push(self.internal(e));
@@ -958,6 +960,11 @@ impl RowSubscription {
     /// Appends a document for each write to this type that the feed holds. If the feed
     /// overflowed, or a checkpoint replaced the tables, it starts sending the current rows again
     /// instead.
+    ///
+    /// While the current rows are being sent, a write to a row after the last one sent is
+    /// dropped: a later page reads that row, and since the write was announced only after it
+    /// committed, and a page is read through the connection that `apply()` commits through, that
+    /// page reflects the write. The feed therefore has to hold only the writes of one step.
     fn drain(&mut self, out: &mut Vec<Vec<u8>>) -> anyhow::Result<()> {
         loop {
             let write = match self.writes.try_recv() {
@@ -978,14 +985,14 @@ impl RowSubscription {
                 ProjectionWrite::Upserted {
                     projection_type,
                     row,
-                } if *projection_type == self.projection_type => {
+                } if *projection_type == self.projection_type && self.row_sent(&row.id) => {
                     out.push(upserted_document(&self.id, projection_type, row)?);
                 }
                 ProjectionWrite::Deleted {
                     projection_type,
                     id,
                     source_index,
-                } if *projection_type == self.projection_type => {
+                } if *projection_type == self.projection_type && self.row_sent(id) => {
                     let headers = topics::projection_entry_headers(
                         projection_type,
                         PROJECTION_ENTRY_DELETED,
@@ -1005,6 +1012,15 @@ impl RowSubscription {
                 }
                 ProjectionWrite::Upserted { .. } | ProjectionWrite::Deleted { .. } => {}
             }
+        }
+    }
+
+    /// Has row `id` been sent, or is it before the last current row sent? Every row has, once the
+    /// current rows are all sent.
+    fn row_sent(&self, id: &str) -> bool {
+        match &self.phase {
+            RowPhase::Live => true,
+            RowPhase::Rows { after } => after.as_deref().is_some_and(|after| id <= after),
         }
     }
 

@@ -48,7 +48,7 @@ pub fn is_projection_entry(kind: &str) -> bool {
 pub fn source_index(headers: &bundle::Headers) -> Result<u64, String> {
     let Some(value) = headers.get(bundle::ES_SOURCE_INDEX) else {
         return Err(format!(
-            "a projection-entry.* part needs {}",
+            "a {PROJECTION_ENTRY_UPSERTED} or {PROJECTION_ENTRY_DELETED} part needs {}",
             bundle::ES_SOURCE_INDEX
         ));
     };

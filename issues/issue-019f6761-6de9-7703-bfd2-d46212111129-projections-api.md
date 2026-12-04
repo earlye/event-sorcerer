@@ -62,11 +62,23 @@ continues.
 
 ## Next steps
 
+Items 1 to 4 below are built. Open, for the user to decide:
+
+- Whether TTL eviction of a projection row is announced to live
+  subscribers. Today it is not: a subscriber keeps an expired row
+  until it is sent the current rows again.
+- Whether a delete leaves a record. Today it does not, so a later
+  upsert with a lower `es-source-index` than the delete's writes the
+  row again.
+- Whether `es-ttl` on a projection write is rejected at Gate 1 or
+  dropped. Today it is accepted, has no effect (a row expires by its
+  type's TTL), and is kept in the stored headers that reads return.
+
 **Built on the topic registry,**
-`issues/resolved/resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`,
-which has landed. A topic becomes a projection type only through
-`topic.created { asProjection: true }`. The design is settled (see
-the 2026-12-03 Grill Log), and items 1 to 4 below are implemented.
+`issues/resolved/resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
+A topic becomes a projection type only through `topic.created {
+asProjection: true }`. The design is settled (see the 2026-12-03 Grill
+Log).
 
 Work division with the topic registry issue, confirmed by its grill
 (2026-12-03). Facts from that grill that shape this work: the
@@ -84,15 +96,14 @@ go on it too.
 
 - **Registry builds:** topic-name validation and the topic-to-table
   mapping (including rejecting names that would collide with the
-  reserved `es_` table prefix — call this, not `ttl::projection_table`
-  directly); creating `{type}_projections` when `topic.created {
+  reserved `es_` table prefix); creating `{type}_projections` when `topic.created {
   asProjection: true }` is applied; a shared helper that upserts or
   deletes a row under the `es-source-index` guard; a lookup that says
   whether a topic is a projection type.
 - **This issue builds:**
   1. `projection-entry.upserted` / `.deleted` and `es-source-index`
      constants; Gate 1 requires the header on every
-     `projection-entry.*` part and checks that it is a non-negative
+     `projection-entry.upserted` and `.deleted` part and checks that it is a non-negative
      integer.
   2. An `apply_part` branch that calls the registry's helper, writes
      nothing to `es_events` (no duplicate check, no link edges), and

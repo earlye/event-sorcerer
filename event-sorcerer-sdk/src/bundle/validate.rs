@@ -333,7 +333,8 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// Checks that only [`gate_one`] runs, so that `apply()` never re-runs them on a logged entry:
 /// `es-get-duplicate-position`'s value and placement, that every `es-positions` element is a
 /// complete [`PositionEntry`], the topic control events' bodies
-/// ([`crate::topic::gate_one_checks`]), and that every `projection-entry.*` part carries a valid
+/// ([`crate::topic::gate_one_checks`]), and that every projection write
+/// ([`crate::topic::is_projection_entry`]) carries a valid
 /// [`super::ES_SOURCE_INDEX`]. Adding a check here cannot change how an existing log
 /// entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
@@ -1103,7 +1104,8 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         }
     }
 
-    /// Only Gate 1 requires it: `apply()` re-runs `structural_checks` on every logged entry.
+    /// Only Gate 1 requires `es-source-index`. `apply()` runs `structural_checks` again on every
+    /// logged entry, so requiring it there would change how an existing log applies.
     #[test]
     fn structural_checks_do_not_require_a_source_index() {
         let bundle = Bundle::single(projection_entry(
