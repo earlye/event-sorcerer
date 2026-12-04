@@ -40,6 +40,16 @@ appears in no design document and does not survive increment two.
 
 The two remaining copies are the ones this issue is about.
 
+> **Updated 2026-12-04 (retain-raw-mime-bytes):** the store now keeps
+> the bundle once. The leader no longer re-encodes a submission, so the
+> log entry is the client's bytes with the stamps prepended, and
+> `apply()` writes those bytes to an `es_bundles` table keyed by log
+> index. `es_events` dropped its `body` column and points into the
+> bundle by byte range. A member therefore holds two copies again, one
+> in the log and one in `es_bundles`, with the same two lifetimes as
+> before. See
+> `docs/adr/0014-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
+
 ## The proposal
 
 > **Updated 2026-09-25 (single-turso-db-per-group grill Q12):** if
@@ -138,6 +148,16 @@ records for TTL eviction, arriving by a different route. It is worth
 treating as a standing rule for this table rather than a property of
 this design.
 
+> **Updated 2026-12-04 (retain-raw-mime-bytes):** offsets are now in
+> `es_events`: each row holds its part's start, its body's start and
+> its end as offsets into its `es_bundles` row. The rule above no
+> longer holds as written. It still holds in substance, because every
+> member stores the same bytes in one shape, so the offsets are the
+> same on every member and are replicated state like any other column.
+> If this proposal is taken up and members may differ in shape, those
+> columns must move out of `es_events` again, or the shapes must agree
+> on offsets.
+
 ## What this changes about the rejected pointer design
 
 `resolved-019f8c19-...#pointer-design-rejected` rejected event rows as
@@ -180,6 +200,12 @@ and CockroachDB send SST file sets between peers and ingest them
 atomically; etcd's snapshot is a file. The pattern is well-trodden
 rather than novel, and treating turso as the only available storage
 medium is a stronger constraint than the design actually has.
+
+> **Updated 2026-12-04 (retain-raw-mime-bytes):** the turso-backed
+> store does scrub in place: a purge overwrites the evicted event's
+> range in its `es_bundles` row. That store is a SQL table rather than
+> an immutable file set, so the paragraph below still describes this
+> proposal, not the current store.
 
 The corollary is that in-place byte scrubbing is *not* wanted even
 where the filesystem would permit it. Reclaiming space inside a
