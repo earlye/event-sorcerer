@@ -125,3 +125,8 @@ registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
   - This issue does `topic.created`, with the registry as projection type `topics` (name validation, mapping, lookup), the shared projection helper, checkpoint support for `*_projections`, and `topic.changed { ttl }` for future ingestions.
   - `recalculateExisting` moves to its own issue, together with open questions (a) and (c). Those questions are left for that issue's grill.
   - Plugin verdicts on auto-create also move to their own issue. Here, auto-create only writes a registry row when a publish names an unknown topic.
+- Settled in the projections-api grill (issue d46212111129, Grill Log 2026-12-03), and implemented by this issue's shared helper: the ordering guard for projection writes.
+  - A write whose `es-source-index` does not outrank the stored row's value is a silent no-op, recorded as Applied.
+  - That is safe only because every write replaces the full entity. There is no column-level or PATCH write, and a partial write that lost a race would lose data.
+  - `es-source-index` is required on every `projection-entry.*` write, and Gate 1 checks that it is a non-negative integer.
+  - For registry writes made inside `apply()`, the triggering event's own log index serves as the source index.
