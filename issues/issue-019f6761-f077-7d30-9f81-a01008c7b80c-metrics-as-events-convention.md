@@ -5,51 +5,99 @@
 Blocker identified while grilling the "Implement admin UI" issue
 (`resolved-019f3da9-...-implement-admin-ui.md`). vision.md's Observability
 section resolves `e982`: metrics are per-RAFT-group timeseries events
-— `{ topic: "metrics", raft-group-id, members-up, members-down, lag,
-... }` — with each group publishing into its *own* metrics topic
-rather than a single shared one (avoiding a fleet-wide bottleneck /
-single point of failure). The admin UI's "group topology with member
-health/metrics graphs" view depends on this convention actually being
-implemented and emitted by `event-sorcerer-sdk`.
+(`{ topic: "metrics", raft-group-id, members-up, members-down, lag,
+... }`), and each group publishes into its *own* metrics topic rather
+than into one shared topic, which would be a fleet-wide bottleneck and
+a single point of failure. The admin UI's "group topology with member
+health/metrics graphs" view, admin-ui-generic-projection-view and
+minimal-admin-scoped-authz depend on these events and on a "current
+health" projection built from them.
 
-Today, the only "metrics" that exist are `api/src/routes/admin.rs`'s
-`GET /cluster/metrics`, which returns raw `openraft::RaftMetrics`
-directly — not events published into a per-group metrics topic, and
-not consumable the way the vision describes (`event-sorcerer-sdk`
-emits, any `client-sdk` consumer displays).
+Today the only metrics are `api/src/routes/admin.rs`'s
+`GET /cluster/{group}/metrics`, which returns raw `openraft::RaftMetrics`.
+That route stays.
 
-Depends on the groups/topics data model and events API (sibling
-blocker issues) existing first, since a metrics topic is a per-group
-topic like any other.
+The design, as re-grilled on 2026-12-03. The 2026-07-17 entries about
+`topic.created`, the group bootstrap bundle, SDK-spawned emission and
+an `api`-composed projector are superseded.
 
-This is one of several sibling blocker issues spun out from the
-admin-UI grill (groups/topics, events API, causal-tracing parent map,
-projections API, `client-sdk` crate, metrics-as-events convention,
-minimal admin-scoped authz) — these may get consolidated as that grill
-continues.
+- **No dependency on the topic registry or on group bootstrap.** A
+  topic is created by its first write (`CONTEXT.md`, Topic). The
+  emitter writes to `es-topic: metrics` in each group, and each group
+  has its own store, so the topic is per group automatically. Nobody
+  emits `topic.created` for it. An operator who wants it in the
+  registry puts that event in their own bootstrap bundle
+  (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`).
+- **A new crate, `event-sorcerer-sdk-metrics`**, holds three pieces
+  (`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`):
+  - the **emitter**, opt-in and run on every node. It samples its
+    node on a timer, and also right away on discrete transitions
+    (a role, leader or membership change).
+  - the **metrics-forwarder trait**, which delivers a node's sample
+    to its group's leader, since only the leader can write through
+    raft. Delivery is best-effort: a failure is logged and dropped.
+  - the **health projector**, an External-tier projector that reads
+    the `metrics` topic and writes "current health" entries through
+    the forwarder. The embedder decides where it runs.
+- **`event-sorcerer-sdk` gains no new hook for the first version.**
+  The public `node.raft` metrics watch channel, `node.metrics()`,
+  `node.submit_bundle()` and `node.read_after()` are enough. A hook is
+  added only for values that the public API cannot see (for example,
+  storage write rates).
+- **`api` supplies the reference HTTP forwarder** (submit locally on
+  the leader; otherwise post to the leader's `/events/v1/{group}`) and
+  wires things up. For each hosted group it starts the emitter and the
+  health projector, with the projector active only while that node
+  leads. The health projection is read through `api`'s ordinary
+  routes.
+- **The SDK has no subscription API yet**, so the health projector
+  uses the same workaround as `api/src/routes/ws.rs`: wait for
+  `last_applied` to change on `node.raft.metrics()`, then call
+  `read_after`. A proper in-process subscription API is the follow-up
+  `issues/issue-01a23f7f-7f60-73aa-a5d1-bcc4417e953d-sdk-subscription-api-for-in-process-projectors.md`.
+- The "poor man's Datadog" central viewer is out of scope.
 
 ## Relevant files
 
 - `vision.md` (Observability section) — the metrics-as-events model,
-  per-group topic rationale, and the "poor man's Datadog" central-viewer
-  pattern.
-- `vision.md` (Consistency and replication section) — the "group
-  bootstrap is an atomic event bundle" pattern this issue's metrics-
-  topic creation is one instance of.
-- `api/src/routes/admin.rs` — current `GET /cluster/metrics` (raw
-  `openraft::RaftMetrics`, not the target model).
-- `event-sorcerer-sdk/src/node.rs` — current `submit()`/`metrics()`
-  methods the emission mechanism builds on.
-- `issues/issue-019f6760-...-multi-group-instantiation-routing.md` —
-  owns group bootstrap generally; this issue's `topic.created` for
-  metrics is just one event in that bundle, not a separate mechanism.
+  the per-group topic rationale, and the central-viewer pattern (out
+  of scope here).
+- `vision.md` (In-process projectors section) — the External tier
+  that the health projector runs in.
+- `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
+  — where the emitter and the projector live, and why.
+- `docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md` —
+  why nothing creates the metrics topic explicitly.
+- `CONTEXT.md` (Topic, Projection, Group).
+- `event-sorcerer-sdk/src/node.rs` — `raft`, `metrics()`,
+  `submit_bundle()` and `read_after()`: the public API that the new
+  crate uses.
+- `api/src/routes/ws.rs` — `Connection::watch` and the subscription's
+  `read_after` paging: the watch-`last_applied`-then-read pattern.
+- `api/src/routes/events.rs` — `submission_error`, the 503 that names
+  the leader on a follower. `POST /events/v1/{group}` is what the HTTP
+  forwarder posts to.
+- `api/src/routes/admin.rs` — `GET /cluster/{group}/metrics` (kept)
+  and `leader_url`.
+- `api/src/main.rs`, `api/src/cli.rs` — where each hosted group's
+  node is started and where flags are parsed.
+- `issues/issue-01a23f7f-7f60-73aa-a5d1-bcc4417e953d-sdk-subscription-api-for-in-process-projectors.md` — the follow-up for a real subscription API.
 
 ## Next steps
 
-Design work is done (see Grill Log) — remaining work is
-implementation, not further grilling. Central-viewer aggregation is
-explicitly out of scope for this issue (may become its own issue
-later, when actually needed).
+Design work is done (see Grill Log). The remaining work is
+implementation:
+
+1. Add the `event-sorcerer-sdk-metrics` crate: the metrics event
+   shape, the emitter, the `MetricsForwarder` trait with a local
+   implementation, and the health projector.
+2. In `api`: the HTTP forwarder, the CLI flags, and starting the
+   emitter and the leader-only health projector for each hosted group.
+3. Unit tests for the event shape, transition detection and health
+   folding.
+
+Central-viewer aggregation stays out of scope. It may become its own
+issue when it is needed.
 
 ## Grill Log
 
@@ -190,3 +238,17 @@ This closes out `metrics-as-events-convention`'s design work.
   only its own node's. (Which node or nodes run it, and the
   subscription mechanism given that the SDK has no subscription API
   yet, are settled in the next entry.)
+- Q: Which node runs the health projector, and how does it subscribe?
+  — A: Not a design decision for the metrics crate. The projector
+  just turns observed metrics events into state as of that moment, so
+  it can run on a totally separate node or embedded in the leader
+  instance; where to run it depends on the consistency needs of the
+  `event-sorcerer-sdk` user. `event-sorcerer-sdk-metrics` provides it
+  as a component that the embedder places. Our `api`'s default
+  (proposed by the agent and approved by the user): embed it on every
+  node, active only while that node is the leader, writing through the
+  forwarder. Until the SDK has a subscription API, it finds new events
+  the way `api/src/routes/ws.rs` does (wait for `last_applied` to
+  change on `node.raft.metrics()`, then `read_after`); a subscription
+  API for in-process projectors is a follow-up issue
+  (`issues/issue-01a23f7f-7f60-73aa-a5d1-bcc4417e953d-sdk-subscription-api-for-in-process-projectors.md`).
