@@ -116,3 +116,12 @@ when its last event is evicted.
 Grill the open questions above, then implement `topic.created`, the
 registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
 `apply()`.
+
+## Grill Log
+
+### 2026-12-03
+
+- Q: Scope. With the projections-api handoff, this issue covers six things. Should it be split? (Issue d46212111129 hands this issue the creation of `{type}_projections`, topic-name validation, the topic-to-table mapping, a shared create/upsert/delete helper with the source-index guard, and a lookup API.) — A: Split.
+  - This issue does `topic.created`, with the registry as projection type `topics` (name validation, mapping, lookup), the shared projection helper, checkpoint support for `*_projections`, and `topic.changed { ttl }` for future ingestions.
+  - `recalculateExisting` moves to its own issue, together with open questions (a) and (c). Those questions are left for that issue's grill.
+  - Plugin verdicts on auto-create also move to their own issue. Here, auto-create only writes a registry row when a publish names an unknown topic.
