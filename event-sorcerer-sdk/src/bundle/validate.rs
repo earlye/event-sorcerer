@@ -331,12 +331,14 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 }
 
 /// Checks that only [`gate_one`] runs, so that `apply()` never re-runs them on a logged entry:
-/// `es-get-duplicate-position`'s value and placement, and that every `es-positions` element is a
-/// complete [`PositionEntry`]. Adding a check here cannot change how an existing log entry
-/// replays. A new check goes here, not in [`structural_checks`].
+/// `es-get-duplicate-position`'s value and placement, that every `es-positions` element is a
+/// complete [`PositionEntry`], and the topic control events' bodies
+/// ([`crate::topic::gate_one_checks`]). Adding a check here cannot change how an existing log
+/// entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
+    out.extend(crate::topic::gate_one_checks(bundle));
 
     for (index, part) in bundle.parts.iter().enumerate() {
         for name in GATE_ONE_OUTER_ONLY_HEADERS {

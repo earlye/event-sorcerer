@@ -52,9 +52,9 @@ The reasons:
   replication traffic, forever in a group with no governing TTL. The emitter therefore stamps
   an `es-ttl` on every sample: 14 days unless configured otherwise (`EmitterConfig::sample_ttl`,
   and `--metrics-ttl-secs` in `api`, where 0 stamps none). A group whose governing TTL is
-  shorter still evicts sooner, since the stored retention is the shorter of the two. A per-topic
-  TTL on `metrics` can replace the per-sample header once the topic registry has
-  `topic.changed { ttl }`.
+  shorter still evicts sooner, since the stored retention is the shorter of the two. In a
+  group with a topic registry, a per-topic TTL on `metrics` also applies, and the stored
+  retention is the shortest of the three.
 - **Health records keep the group's policy.** They carry no `es-ttl`. A health record is
   written only when a node's health changes, so a short TTL could delete the only record of a
   node that stays healthy.
@@ -63,3 +63,15 @@ The reasons:
   depend only on each node's latest sample and on samples from the last few intervals, so
   samples older than 14 days do not change them. A node with no sample left is simply not
   re-judged, and its last health record stands.
+
+## Follow-ups
+
+- Now that `topic.changed { ttlMillis }` exists
+  (`0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`), decide whether a
+  14-day per-topic TTL on `metrics` should replace the `es-ttl` that the emitter stamps on every
+  sample. A per-topic TTL needs the group's registry, which only the group's first application
+  entry can declare, so the per-sample header would still be needed in groups without one.
+- In a new group, a sample from the emitter can commit before the bootstrap bundle does. The
+  sample then becomes the group's first application entry, and the bundle's declaration of the
+  registry is Rejected for the group's whole life (ADR 0013, Consequences). Decide whether the
+  emitter and the health projector should wait until the group's `bootstrapped` fact exists.

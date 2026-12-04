@@ -29,7 +29,7 @@ an `api`-composed projector are superseded.
   registry puts that event in their own bootstrap bundle
   (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`).
 - **A new crate, `event-sorcerer-sdk-metrics`**, holds three pieces
-  (`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`):
+  (`docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`):
   - the **emitter**, opt-in and run on every node. It samples its
     node on a timer, and also right away on discrete transitions
     (a role, leader or membership change).
@@ -66,7 +66,7 @@ an `api`-composed projector are superseded.
   of scope here).
 - `vision.md` (In-process projectors section) — the External tier
   that the health projector runs in.
-- `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
+- `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
   — where the emitter and the projector live, and why.
 - `docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md` —
   why nothing creates the metrics topic explicitly.
@@ -100,6 +100,19 @@ Design work is done (see Grill Log). Implemented in
 
 Central-viewer aggregation stays out of scope. It may become its own
 issue when it is needed.
+
+Follow-ups, after the topic registry merged
+(`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
+Both are also listed under "Follow-ups" in ADR 0014:
+
+- Decide whether a 14-day per-topic TTL on `metrics`
+  (`topic.changed { name: "metrics", ttlMillis }`) should replace the
+  per-sample `es-ttl`. A per-topic TTL needs the group's registry, so
+  the header would still be needed in groups without one.
+- Decide whether the emitter and the health projector should wait for
+  the group's `bootstrapped` fact, so that a sample cannot become a new
+  group's first application entry and cause the bootstrap bundle's
+  declaration of the registry to be Rejected.
 
 ## Grill Log
 
@@ -200,7 +213,7 @@ This closes out `metrics-as-events-convention`'s design work.
   needed only for values that the public API cannot see (for example,
   storage write rates). This supersedes the 2026-07-17 entry saying
   that the SDK spawns the task from `new()`/`bootstrap()`. Recorded in
-  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
+  `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
 - Q: Where does the "current health" projector live? (`vision.md`'s
   Observability section and the 2026-07-17 entry put it in `api`.) —
   A: In `event-sorcerer-sdk-metrics`, beside the emitter, as a second
@@ -213,7 +226,7 @@ This closes out `metrics-as-events-convention`'s design work.
   its ordinary routes. It stays External tier. This supersedes the
   2026-07-17 entry's "composed in `api`" placement; the user noted
   that their thinking has moved on since that grill. Recorded in
-  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
+  `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
 - Q: Which nodes emit metrics events, given that only the leader can
   write through raft? — A: Every node reports its own metrics.
   `event-sorcerer-sdk-metrics` defines a metrics-forwarder trait; each

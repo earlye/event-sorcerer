@@ -1,0 +1,492 @@
+//! Projection tables: one `{type}_projections` table per projection type, and the helpers that
+//! create it and write its rows.
+//!
+//! A row is one entity, stored as an unstructured MIME document: its headers (JSON-encoded, as
+//! `es_events` stores them) and its body. `source_index` orders writes to one entity: a write
+//! whose source index does not exceed the stored row's is a no-op ([`upsert_row`],
+//! [`delete_row`]). That is safe only because every write replaces the whole entity.
+//!
+//! A table meets the column contract of `event_store::chunk`: an `id` primary key and a nullable
+//! `delete_after`, indexed with `id` for the eviction chunk's order.
+//!
+//! Every function that names a projection table takes a [`ProjectionType`], whose name has been
+//! checked, so the table name it interpolates is always a plain identifier.
+
+use turso_core::{LimboError, Value};
+
+use crate::bundle::{self, Headers};
+use crate::storage::event_store::{self, table_exists};
+use crate::storage::turso_db::{Conn, Sql};
+use crate::topic::ProjectionType;
+
+/// The rows of a checkpoint's projection tables that this member is receiving, until a checkpoint
+/// install copies them into their tables. Created when the first row is staged, so a db that
+/// never received one has no such table.
+pub const STAGING_TABLE: &str = "es_checkpoint_projection_staging";
+
+/// One row of a projection table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionRow {
+    /// The entity's id.
+    pub id: String,
+    /// The position that the write came from; see the module docs.
+    pub source_index: u64,
+    /// The entity's headers, JSON-encoded.
+    pub headers: Vec<u8>,
+    pub body: Vec<u8>,
+    /// `None` means never evict.
+    pub delete_after: Option<i64>,
+}
+
+fn position(index: usize) -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(index).expect("bind positions are 1-based")
+}
+
+/// `source_index` as SQLite stores it. An index above `i64::MAX` is an error rather than a
+/// clamped value, because a clamped value would let later writes past the ordering guard.
+fn source_index_value(source_index: u64) -> Result<Value, LimboError> {
+    i64::try_from(source_index)
+        .map(Value::from_i64)
+        .map_err(|_| {
+            LimboError::ConversionError(format!("source index {source_index} exceeds i64::MAX"))
+        })
+}
+
+/// `delete_after` as SQLite stores it: `NULL` for never.
+fn delete_after_value(delete_after: Option<i64>) -> Value {
+    delete_after.map_or(Value::Null, Value::from_i64)
+}
+
+/// Refuses a guarded write to the registry's table. Only `apply()` writes the registry, through
+/// `registry::write`.
+fn refuse_registry(projection_type: &ProjectionType) -> Result<(), LimboError> {
+    if projection_type.is_registry() {
+        return Err(LimboError::ConversionError(format!(
+            "{projection_type} is written only by apply(), through the registry"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses headers that a checkpoint could not carry: bytes that are not JSON-encoded headers,
+/// or a header under the reserved `es-meta-` prefix, which the checkpoint stream refuses. Such a
+/// row would stop every later checkpoint, so it is refused when it is written.
+fn check_headers(headers: &[u8]) -> Result<(), LimboError> {
+    let decoded: Headers = serde_json::from_slice(headers)
+        .map_err(|e| LimboError::ConversionError(format!("row headers do not decode: {e}")))?;
+    if let Some((name, _)) = decoded.iter().find(|(name, _)| {
+        name.to_ascii_lowercase()
+            .starts_with(bundle::ES_META_PREFIX)
+    }) {
+        return Err(LimboError::ConversionError(format!(
+            "row header {name:?} is under the reserved {} prefix",
+            bundle::ES_META_PREFIX
+        )));
+    }
+    Ok(())
+}
+
+/// The SQL that creates `table` and its eviction index, if they do not exist.
+fn create_sql(table: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {table} ( \
+             id TEXT PRIMARY KEY, \
+             source_index INTEGER NOT NULL, \
+             headers BLOB NOT NULL, \
+             body BLOB NOT NULL, \
+             delete_after INTEGER \
+         ); \
+         CREATE INDEX IF NOT EXISTS {table}_delete_after_id ON {table} (delete_after, id);"
+    )
+}
+
+/// Creates `projection_type`'s table if it does not exist.
+pub fn create_table(conn: &Conn, projection_type: &ProjectionType) -> Result<(), LimboError> {
+    conn.execute(Sql::new(create_sql(&projection_type.table()))?)
+}
+
+/// Drops `projection_type`'s table, and its rows, if it exists.
+pub fn drop_table(conn: &Conn, projection_type: &ProjectionType) -> Result<(), LimboError> {
+    conn.execute(Sql::new(format!(
+        "DROP TABLE IF EXISTS {}",
+        projection_type.table()
+    ))?)
+}
+
+/// Does `projection_type`'s table exist?
+pub fn table_exists_for(conn: &Conn, projection_type: &ProjectionType) -> Result<bool, LimboError> {
+    table_exists(conn, &projection_type.table())
+}
+
+/// The stored source index of row `id`, if there is one.
+fn stored_source_index(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    id: &str,
+) -> Result<Option<u64>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT source_index FROM {} WHERE id = ?",
+        projection_type.table()
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
+    let mut found = None;
+    stmt.run_with_row_callback(|row| {
+        found = Some(row.get::<i64>(0)? as u64);
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Writes `row` in place of any stored row with its id, without the ordering guard.
+///
+/// For writes that are already in order: the registry's writes inside `apply()`.
+pub(crate) fn put_row(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    row: ProjectionRow,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT OR REPLACE INTO {} (id, source_index, headers, body, delete_after) \
+         VALUES (?, ?, ?, ?, ?)",
+        projection_type.table()
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(row.id))?;
+    stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
+    stmt.bind_at(position(3), Value::Blob(row.headers))?;
+    stmt.bind_at(position(4), Value::Blob(row.body))?;
+    stmt.bind_at(position(5), delete_after_value(row.delete_after))?;
+    stmt.run_ignore_rows()
+}
+
+/// Writes `row` in place of the stored row with its id, under the ordering guard: if a stored
+/// row has a source index at or above `row.source_index`, nothing is written. Returns whether
+/// the row was written.
+///
+/// The decision reads the stored row first rather than relying on a rows-changed count, so it
+/// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
+/// guard as Applied. The registry's own type is refused, and so are headers that are not
+/// JSON-encoded headers or that use a reserved `es-meta-` name.
+pub fn upsert_row(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    row: ProjectionRow,
+) -> Result<bool, LimboError> {
+    refuse_registry(projection_type)?;
+    check_headers(&row.headers)?;
+    if stored_source_index(conn, projection_type, &row.id)?
+        .is_some_and(|stored| stored >= row.source_index)
+    {
+        return Ok(false);
+    }
+    put_row(conn, projection_type, row)?;
+    Ok(true)
+}
+
+/// Deletes row `id` under the ordering guard: only if its stored source index is below
+/// `source_index`. Returns whether a row was deleted. A delete leaves no record, so a later
+/// write with a lower source index than the delete's is not refused. The registry's own type is
+/// refused.
+pub fn delete_row(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    id: &str,
+    source_index: u64,
+) -> Result<bool, LimboError> {
+    refuse_registry(projection_type)?;
+    match stored_source_index(conn, projection_type, id)? {
+        Some(stored) if stored < source_index => {}
+        _ => return Ok(false),
+    }
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "DELETE FROM {} WHERE id = ?",
+        projection_type.table()
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
+    stmt.run_ignore_rows()?;
+    Ok(true)
+}
+
+const ROW_COLUMNS: &str = "id, source_index, headers, body, delete_after";
+
+fn row_at(row: &turso_core::Row, first: usize) -> Result<ProjectionRow, LimboError> {
+    let blob = |index: usize| -> Result<Vec<u8>, LimboError> {
+        match row.get::<&Value>(index)? {
+            Value::Blob(bytes) => Ok(bytes.clone()),
+            other => Err(LimboError::ConversionError(format!(
+                "column {index} is {other:?}, expected a blob"
+            ))),
+        }
+    };
+    let delete_after = match row.get::<&Value>(first + 4)? {
+        Value::Null => None,
+        Value::Numeric(turso_core::Numeric::Integer(n)) => Some(*n),
+        other => {
+            return Err(LimboError::ConversionError(format!(
+                "delete_after is {other:?}, expected an integer or null"
+            )))
+        }
+    };
+    Ok(ProjectionRow {
+        id: row.get::<String>(first)?,
+        source_index: row.get::<i64>(first + 1)? as u64,
+        headers: blob(first + 2)?,
+        body: blob(first + 3)?,
+        delete_after,
+    })
+}
+
+/// Row `id` of `projection_type`, if it is stored.
+pub fn read_row(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    id: &str,
+) -> Result<Option<ProjectionRow>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT {ROW_COLUMNS} FROM {} WHERE id = ?",
+        projection_type.table()
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
+    let mut found = None;
+    stmt.run_with_row_callback(|row| {
+        found = Some(row_at(row, 0)?);
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// At most `limit` rows of `projection_type` with an id after `after`, in id order.
+pub fn read_rows(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    after: Option<&str>,
+    limit: u64,
+) -> Result<Vec<ProjectionRow>, LimboError> {
+    let filter = if after.is_some() { "WHERE id > ?2" } else { "" };
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT {ROW_COLUMNS} FROM {} {filter} ORDER BY id LIMIT ?1",
+        projection_type.table()
+    ))?)?;
+    stmt.bind_at(
+        position(1),
+        Value::from_i64(i64::try_from(limit).unwrap_or(i64::MAX)),
+    )?;
+    if let Some(after) = after {
+        stmt.bind_at(position(2), Value::build_text(after.to_string()))?;
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(row_at(row, 0)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// How many rows `projection_type`'s table holds.
+pub fn count_rows(conn: &Conn, projection_type: &ProjectionType) -> Result<u64, LimboError> {
+    event_store::count(conn, &projection_type.table())
+}
+
+/// Creates the staging table if it does not exist.
+pub fn create_staging(conn: &Conn) -> Result<(), LimboError> {
+    conn.execute(Sql::new(format!(
+        "CREATE TABLE IF NOT EXISTS {STAGING_TABLE} ( \
+             projection_type TEXT NOT NULL, \
+             id TEXT NOT NULL, \
+             source_index INTEGER NOT NULL, \
+             headers BLOB NOT NULL, \
+             body BLOB NOT NULL, \
+             delete_after INTEGER, \
+             PRIMARY KEY (projection_type, id) \
+         )"
+    ))?)
+}
+
+/// Adds one row of a checkpoint being received to the staging table, which
+/// [`create_staging`] must have created. A row that is already staged is replaced, because a
+/// resumed stream sends every projection row again.
+pub fn stage(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    row: ProjectionRow,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT OR REPLACE INTO {STAGING_TABLE} \
+             (projection_type, id, source_index, headers, body, delete_after) \
+         VALUES (?, ?, ?, ?, ?, ?)"
+    ))?)?;
+    stmt.bind_at(
+        position(1),
+        Value::build_text(projection_type.name().to_string()),
+    )?;
+    stmt.bind_at(position(2), Value::build_text(row.id))?;
+    stmt.bind_at(position(3), source_index_value(row.source_index)?)?;
+    stmt.bind_at(position(4), Value::Blob(row.headers))?;
+    stmt.bind_at(position(5), Value::Blob(row.body))?;
+    stmt.bind_at(position(6), delete_after_value(row.delete_after))?;
+    stmt.run_ignore_rows()
+}
+
+/// How many projection rows are staged.
+pub fn count_staged(conn: &Conn) -> Result<u64, LimboError> {
+    if !table_exists(conn, STAGING_TABLE)? {
+        return Ok(0);
+    }
+    event_store::count(conn, STAGING_TABLE)
+}
+
+/// Discards every staged projection row.
+pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
+    if !table_exists(conn, STAGING_TABLE)? {
+        return Ok(());
+    }
+    conn.execute(Sql::new(format!("DELETE FROM {STAGING_TABLE}"))?)
+}
+
+/// Creates `projection_type`'s table, empty, and copies its staged rows into it.
+pub fn install_from_staging(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+) -> Result<(), LimboError> {
+    let table = projection_type.table();
+    create_table(conn, projection_type)?;
+    conn.execute(Sql::new(format!("DELETE FROM {table}"))?)?;
+    if !table_exists(conn, STAGING_TABLE)? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT INTO {table} ({ROW_COLUMNS}) \
+         SELECT {ROW_COLUMNS} FROM {STAGING_TABLE} WHERE projection_type = ?"
+    ))?)?;
+    stmt.bind_at(
+        position(1),
+        Value::build_text(projection_type.name().to_string()),
+    )?;
+    stmt.run_ignore_rows()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::state_machine;
+    use crate::storage::turso_db::{self, scratch_storage, Handle};
+
+    fn store() -> Handle {
+        let (db, _) = turso_db::open(
+            &scratch_storage(),
+            state_machine::TABLES,
+            &state_machine::init_sql(),
+            &[],
+            |_, _| Ok(()),
+        )
+        .expect("open");
+        db.handle("test")
+    }
+
+    fn row(id: &str, source_index: u64, body: &str) -> ProjectionRow {
+        ProjectionRow {
+            id: id.to_string(),
+            source_index,
+            headers: b"[]".to_vec(),
+            body: body.as_bytes().to_vec(),
+            delete_after: None,
+        }
+    }
+
+    #[test]
+    fn the_guard_refuses_writes_that_do_not_outrank_the_stored_row() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        assert!(table_exists_for(&tx, &ty).expect("exists"));
+
+        assert!(upsert_row(&tx, &ty, row("a", 5, "five")).expect("first write"));
+        assert!(!upsert_row(&tx, &ty, row("a", 5, "same index")).expect("equal"));
+        assert!(!upsert_row(&tx, &ty, row("a", 4, "older")).expect("older"));
+        assert_eq!(
+            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
+            Some(b"five".to_vec())
+        );
+        assert!(upsert_row(&tx, &ty, row("a", 6, "six")).expect("newer"));
+        assert_eq!(
+            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
+            Some(b"six".to_vec())
+        );
+
+        assert!(!delete_row(&tx, &ty, "a", 6).expect("equal delete"));
+        assert!(!delete_row(&tx, &ty, "missing", 9).expect("missing delete"));
+        assert!(delete_row(&tx, &ty, "a", 7).expect("newer delete"));
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), None);
+        tx.commit().expect("commit");
+    }
+
+    #[test]
+    fn rows_page_in_id_order() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        for id in ["c", "a", "b"] {
+            put_row(&tx, &ty, row(id, 1, id)).expect("put");
+        }
+        let ids = |rows: Vec<ProjectionRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(read_rows(&tx, &ty, None, 2).expect("page")), ["a", "b"]);
+        assert_eq!(ids(read_rows(&tx, &ty, Some("b"), 2).expect("page")), ["c"]);
+        assert_eq!(count_rows(&tx, &ty).expect("count"), 3);
+        tx.commit().expect("commit");
+    }
+
+    /// A clamped source index would let later writes past the guard, so it is an error.
+    #[test]
+    fn a_source_index_above_i64_max_is_an_error() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        put_row(&tx, &ty, row("a", 5, "five")).expect("put");
+        let too_big = i64::MAX as u64 + 1;
+        assert!(put_row(&tx, &ty, row("a", too_big, "big")).is_err());
+        assert!(upsert_row(&tx, &ty, row("a", too_big, "big")).is_err());
+        assert_eq!(
+            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
+            Some(b"five".to_vec())
+        );
+        tx.commit().expect("commit");
+    }
+
+    /// A row whose headers a checkpoint could not carry is refused when it is written.
+    #[test]
+    fn upsert_refuses_headers_a_checkpoint_cannot_carry() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        let mut reserved = Headers::new();
+        reserved.push("es-meta-log-index", "1");
+        for headers in [
+            b"not json".to_vec(),
+            serde_json::to_vec(&reserved).expect("encode"),
+        ] {
+            let bad = ProjectionRow {
+                headers,
+                ..row("a", 1, "{}")
+            };
+            assert!(upsert_row(&tx, &ty, bad).is_err());
+        }
+        assert_eq!(count_rows(&tx, &ty).expect("count"), 0);
+        tx.commit().expect("commit");
+    }
+
+    /// Only `apply()` writes the registry, so the guarded writers refuse its type.
+    #[test]
+    fn guarded_writes_refuse_the_registry() {
+        let db = store();
+        let registry = ProjectionType::registry();
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &registry).expect("create");
+        assert!(upsert_row(&tx, &registry, row("orders", 1, "{}")).is_err());
+        assert!(delete_row(&tx, &registry, "orders", 1).is_err());
+        assert_eq!(count_rows(&tx, &registry).expect("count"), 0);
+        tx.commit().expect("commit");
+    }
+}

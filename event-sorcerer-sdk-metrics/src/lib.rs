@@ -2,7 +2,7 @@
 //!
 //! An embedder that wants metrics depends on this crate and starts its pieces for each group it
 //! hosts; one that does not pays nothing at run time
-//! (`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).
+//! (`docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).
 //! The crate uses only the SDK's public API: `node.raft.metrics()`, `node.submit_bundle()` and
 //! `node.read_after()`.
 //!

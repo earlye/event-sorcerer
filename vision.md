@@ -607,7 +607,7 @@ describing External with native execution. ~~`api`'s own~~ The "current
 health" projector (Observability) **(superseded, while re-grilling
 `metrics-as-events-convention`: it lives in `event-sorcerer-sdk-metrics`,
 not `api`; see
-`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)**, embedded in-process rather than looping
+`docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)**, embedded in-process rather than looping
 back over HTTP to itself (until the SDK has a subscription API, it
 watches `last_applied` on `node.raft.metrics()` and pages with
 `read_after`), is the
@@ -812,10 +812,12 @@ are structurally required by RAFT and event-sourcing directly (a RAFT
 group needs a log; event-sourcing needs an event stream); nothing else
 gets that status just for being foundational-*feeling*. In particular,
 the topic-metadata registry itself (what `topic.created` populates)
-isn't assumed to exist either — it self-registers in the same
-bootstrap bundle, `topic.created { name: "topics", asProjection: true,
-fields: ..., rbac: ... }`, the same way any other `asProjection: true`
-topic would (Core model > Projections).
+isn't assumed to exist either. It self-registers in the same
+bootstrap bundle with `topic.created { name: "es_topics",
+asProjection: true }`, the way any other `asProjection: true` topic
+would (Core model > Projections). It is special in one way: its name
+is reserved, and only the bootstrap bundle can declare it
+(`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
 **Learners are intended to be fully supported, not deferred — but not
 yet designed.** A learner replicates a group's log and checkpoints
@@ -1372,7 +1374,7 @@ already has, with no new backend mechanism required:
   as a second opt-in piece, so that an alternative `api` still gets
   it; our `api` only starts it for each group it hosts and serves the
   projection through its ordinary routes (see
-  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).**
+  `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).**
   It runs in-process rather than looping back over HTTP (until the SDK
   has a subscription API, it watches `last_applied` on
   `node.raft.metrics()` and pages with `read_after`). Because it lives
@@ -1447,7 +1449,7 @@ while re-grilling `metrics-as-events-convention`: `event-sorcerer-sdk`
 exposes the raft/storage state through its public API, and the separate
 `event-sorcerer-sdk-metrics` crate implements emission, so embedders
 that don't depend on it pay nothing at run time (see
-`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)** — and the admin UI is
+`docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)** — and the admin UI is
 just an ordinary, admin-scoped consumer of the public surface, the
 same way the replicator is just an ordinary consumer of it. No
 backdoor into the core needed. Admin-only visibility into group

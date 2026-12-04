@@ -76,6 +76,15 @@ pub enum Freshness {
 /// `apply()` creates, say — is not ours to police.
 const CORE_PREFIX: &str = "es_";
 
+/// Tables under [`CORE_PREFIX`] that `apply()` or a checkpoint receive creates when it first needs
+/// them, so a db may or may not hold them: the topic registry's table, and the staging table for
+/// a checkpoint's projection rows. A user projection type can never name a table under the
+/// prefix (`crate::topic::check_projection_type_name`).
+const OPTIONAL_CORE_TABLES: &[&str] = &[
+    crate::topic::REGISTRY_TABLE,
+    crate::storage::projection::STAGING_TABLE,
+];
+
 /// Opens the db named by `storage`, creating the core `tables` with `init_sql` if the db holds no
 /// tables at all. See [`classify_schema`] for what counts as ours.
 ///
@@ -221,7 +230,8 @@ fn refusal(storage: &Storage, found: &BTreeSet<String>, tables: &[&str]) -> anyh
 /// The freshness rule: what schema `open` accepts, and as what. `None` refuses the db.
 ///
 /// - No tables at all is [`Freshness::Created`].
-/// - Every `core` table present, and no other [`CORE_PREFIX`] table, is [`Freshness::Opened`].
+/// - Every `core` table present, and no other [`CORE_PREFIX`] table except the
+///   [`OPTIONAL_CORE_TABLES`], is [`Freshness::Opened`].
 ///   Tables without the prefix are allowed, so projection tables `apply()` creates do not lock a
 ///   member out of its own db.
 /// - Anything else is refused: some but not all of the core tables (init is one transaction, so
@@ -237,9 +247,11 @@ fn classify_schema(found: &BTreeSet<String>, core: &[&str]) -> Option<Freshness>
         return Some(Freshness::Created);
     }
     let has_every_core_table = core.iter().all(|table| found.contains(*table));
-    let has_unknown_core_table = found
-        .iter()
-        .any(|table| table.starts_with(CORE_PREFIX) && !core.contains(&table.as_str()));
+    let has_unknown_core_table = found.iter().any(|table| {
+        table.starts_with(CORE_PREFIX)
+            && !core.contains(&table.as_str())
+            && !OPTIONAL_CORE_TABLES.contains(&table.as_str())
+    });
     (has_every_core_table && !has_unknown_core_table).then_some(Freshness::Opened)
 }
 
@@ -1184,6 +1196,19 @@ mod tests {
 
         let err = open_group(&storage).expect_err("an unknown es_ table must not open");
         assert!(err.to_string().contains("es_foo"), "{err}");
+    }
+
+    /// The registry's table and the projection staging table are created after the core tables,
+    /// and a db that holds them opens.
+    #[test]
+    fn a_db_holding_the_optional_core_tables_is_opened() {
+        let storage = scratch_storage();
+        open_group(&storage).expect("create");
+        for table in OPTIONAL_CORE_TABLES {
+            prepopulate(&storage, &format!("CREATE TABLE {table} (x)"));
+        }
+
+        assert_eq!(open_group(&storage).expect("reopen"), Freshness::Opened);
     }
 
     /// Tables without the prefix are not ours to police: projection tables live beside the core.
