@@ -71,3 +71,21 @@ Open questions:
   overwriting, so a client copy would survive as a duplicate.
   Cluster-generated bundles (eviction chunks, bootstrap) still enter
   through `submit_bundle` as parsed values and are still encoded.
+- Q: What does the store keep once the log is compacted? — A: The whole
+  stamped bundle, in a new `es_bundles` table keyed by `log_index`,
+  written by apply. Each `es_events` row points into it with its
+  part's byte range. A purge (TTL or chain) overwrites that range with
+  a fixed byte in the same transaction that deletes the row, and the
+  `es_bundles` row is deleted once no `es_events` row points into it.
+  Every member applies the same purges, so no member makes a local
+  choice. Rejected alternative: per-event `raw_headers` column, which
+  loses the bundle-level bytes (outer headers, preamble, epilogue).
+  Shredding cannot happen in `es_raft_log` itself, because a follower
+  that catches up by replication would apply different bytes. Turso
+  rewrites pages, so the overwrite leaves the same residual copies
+  (WAL, free pages) as a `DELETE`; crypto-shredding is still the only
+  route that covers the log before compaction and checkpoint sends
+  already running.
+- Q: Does `es_events` keep its `body` column? — A: No. It drops
+  `body` and reads the body from its range in `es_bundles`, so the
+  bytes are stored once.
