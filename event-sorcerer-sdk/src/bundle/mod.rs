@@ -69,6 +69,16 @@ pub const ES_HOP_COUNT: &str = "es-hop-count";
 /// Per-event: the retention this event asks for, in milliseconds from ingestion. Absent means
 /// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`].
 pub const ES_TTL: &str = "es-ttl";
+/// Per-event, required on every `projection-entry.upserted` and `projection-entry.deleted` part:
+/// the position of the source event that the write was derived from, a non-negative integer. It
+/// orders writes to one entity: a write whose source index does not exceed the stored row's is a
+/// no-op (`crate::storage::projection`).
+pub const ES_SOURCE_INDEX: &str = "es-source-index";
+/// Per-event, required on every `projection-entry.deleted` part: the id of the source event that
+/// triggered the delete, a UUID. The projector supplies it, and the delete's tombstone keeps it
+/// (`crate::storage::projection`). It is not an `es-links` entry, because a link names a local
+/// event (ADR 0001). Other kinds ignore it.
+pub const ES_DELETED_BY: &str = "es-deleted-by";
 
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
 /// `rejected`.

@@ -44,6 +44,7 @@
 //! es-meta-projection-id: <id>
 //! es-meta-source-index: <n>
 //! es-meta-delete-after: <ms>                           absent when the row is never evicted
+//! es-meta-projection-deleted-by: <uuid>                present only on a tombstone
 //!
 //! <the row's body, verbatim>
 //! Content-Length: 0                                    the end document
@@ -63,7 +64,9 @@
 //!
 //! `projection_types` lists every projection type that the topic registry lists, the registry
 //! itself included (`crate::storage::registry`). The install recreates exactly those tables, even
-//! an empty one, and fills them with the rows.
+//! an empty one, and fills them with the rows. The rows include tombstones, which are state: a
+//! member without them would let a stale upsert recreate a deleted entity. The row counts count
+//! them too.
 //!
 //! # Transfer and resume
 //!
@@ -158,6 +161,7 @@ pub const PROJECTION_ROWS: &str = "es-meta-checkpoint-projection-rows";
 pub const PROJECTION_TYPE: &str = "es-meta-projection-type";
 pub const PROJECTION_ID: &str = "es-meta-projection-id";
 pub const SOURCE_INDEX: &str = "es-meta-source-index";
+pub const DELETED_BY: &str = "es-meta-projection-deleted-by";
 
 /// Bundles, with their events, per item of the leader's stream, and per read of its view; and
 /// projection rows per item.
@@ -251,7 +255,7 @@ impl Source {
             let types = registry::projection_types(&self.view)?;
             let mut rows = 0;
             for projection_type in &types {
-                rows += projection::count_rows(&self.view, projection_type)?;
+                rows += projection::count_stored_rows(&self.view, projection_type)?;
             }
             self.projections = Some((types, rows));
         }
@@ -373,8 +377,12 @@ impl Source {
             let Some(projection_type) = types.get(type_index) else {
                 return Ok(None);
             };
-            let page =
-                projection::read_rows(&self.view, projection_type, after.as_deref(), SEND_PAGE)?;
+            let page = projection::read_stored_rows(
+                &self.view,
+                projection_type,
+                after.as_deref(),
+                SEND_PAGE,
+            )?;
             let Some(last) = page.last() else {
                 type_index += 1;
                 after = None;
@@ -392,6 +400,9 @@ impl Source {
                 meta.push(SOURCE_INDEX, row.source_index.to_string());
                 if let Some(delete_after) = row.delete_after {
                     meta.push(DELETE_AFTER, delete_after.to_string());
+                }
+                if let Some(deleted_by) = row.deleted_by {
+                    meta.push(DELETED_BY, deleted_by);
                 }
                 write_document(&mut out, &stored, &meta, &row.body);
             }
@@ -625,6 +636,7 @@ impl Document {
                 None => None,
                 Some(_) => Some(self.parsed(DELETE_AFTER)?),
             },
+            deleted_by: self.headers.get(DELETED_BY).map(str::to_string),
         };
         Ok((projection_type, row))
     }

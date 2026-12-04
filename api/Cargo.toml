@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 event-sorcerer-sdk = { path = "../event-sorcerer-sdk" }
+event-sorcerer-sdk-metrics = { path = "../event-sorcerer-sdk-metrics" }
 openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
 axum = { version = "0.7", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }

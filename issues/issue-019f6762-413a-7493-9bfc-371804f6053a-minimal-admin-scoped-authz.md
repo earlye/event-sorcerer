@@ -96,8 +96,8 @@ implementation, not further grilling.
   wraps the roles (not a bare `Vec<Role>` directly) specifically so the
   type isn't married to that shape once something richer is needed.
   This is a third instance of the pluggable native-callback pattern
-  already used for in-process projectors and `api`'s own current-health
-  projector.
+  already used for in-process projectors and the current-health
+  projector (which lives in `event-sorcerer-sdk-metrics`, not `api`).
 - Q: What's the minimal topic-level RBAC check shape? — A: A topic's
   RBAC (already established as entity data in its own Atomic-tier
   metadata) is a flat set of opaque accepted-role strings per action

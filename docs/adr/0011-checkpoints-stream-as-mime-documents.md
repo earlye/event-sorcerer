@@ -14,7 +14,7 @@ Settled while grilling
 `resolved-01a21b92-...-snapshot-contents-format.md` (2026-11-30 and
 2026-12-01).
 
-Amended by `0014-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`:
+Amended by `0015-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`:
 the store now keeps each bundle as logged, so the stream sends one
 document per bundle, followed by a metadata-only document for each
 event stored in it, rather than one document per event with its

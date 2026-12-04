@@ -278,10 +278,11 @@ concept, differing only in demux behavior — confirmed while grilling
 by an `{entity}.created` event (Causal tracing), both get an
 Atomic-tier metadata projection (name, RBAC) — a topic *is* a
 projection type, registered via the same `topic.created` event with an
-`asProjection: true` field and a `fields: map<string, type>` schema
-declaration, not a parallel `projection-type.created` event kind (see
-Consistency and replication for the bootstrap-time self-registration
-this implies). <a name="projection-writes-are-events"></a>
+`asProjection: true` field, not a parallel `projection-type.created`
+event kind (see Consistency and replication for the bootstrap-time
+self-registration this implies). A per-type `fields` declaration for
+indexed or unique projected fields is tracked in
+`issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`. <a name="projection-writes-are-events"></a>
 
 A projection write is just an ordinary event too:
 `es-event-kind: projection-entry.upserted`, reusing `es-topic` for
@@ -301,7 +302,10 @@ row, so there is no durable upsert history beyond the RAFT log, which
 keeps it until compaction. Explicit
 deletion follows the same shape: a distinct reserved kind,
 `es-event-kind: projection-entry.deleted`, reusing `es-topic`/`es-id`,
-no body needed. <a name="conditional-ordering-guard"></a>
+no body needed, plus a required `es-deleted-by`: the id of the source
+event that triggered the delete, a UUID that the projector supplies
+(not an `es-links` entry, because ADR 0001 keeps `es-links` to local
+event ids). <a name="conditional-ordering-guard"></a>
 
 Both the upsert and delete demux paths apply the same
 conditional-ordering guard (only apply if the incoming write's source
@@ -310,6 +314,21 @@ out-of-order write can't clobber a newer one in either direction —
 this is complementary to TTL, not a replacement for it: TTL is ambient
 expiry for state nobody's touched in a while, explicit delete is for
 an entity's lifecycle ending before that window would ever close.
+
+<a name="projection-tombstones"></a>
+A delete does not remove the row: it replaces it with a **tombstone**
+that keeps the delete's `es-source-index` and `es-deleted-by`, so the
+guard still has something to compare against. A stale upsert that
+arrives after the delete loses the guard and changes nothing, rather
+than recreating the entity. A newer upsert outranks the tombstone and
+makes the row live again, which is how an entity is undeleted. A
+delete of an id with no row leaves a tombstone too. Readers never see
+a tombstone: point lookups answer 404, collection reads and the rows a
+subscription starts with leave it out, and only checkpoints carry it,
+because it is state. A tombstone expires by its type's own
+`tombstoneTtlMillis` (set by `topic.created`, changed by
+`topic.changed`), counted from the delete's ingestion and independent
+of the type's `ttlMillis`; without one it is kept forever.
 
 <a name="projection-writes-default-to-consensus"></a>
 **Projection writes go through RAFT consensus by default**, External
@@ -603,9 +622,14 @@ new**: it's just an application using the callback API
 `event-sorcerer-sdk` already needs for local/mobile consumers (Library
 layering) — which is exactly why the mobile "native-code-via-SDK"
 story from an earlier draft of this section was already, unknowingly,
-describing External with native execution. `api`'s own "current
-health" projector (Observability), embedded and using this same direct
-callback API rather than looping back over HTTP to itself, is the
+describing External with native execution. ~~`api`'s own~~ The "current
+health" projector (Observability) **(superseded, while re-grilling
+`metrics-as-events-convention`: it lives in `event-sorcerer-sdk-metrics`,
+not `api`; see
+`docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)**, embedded in-process rather than looping
+back over HTTP to itself (until the SDK has a subscription API, it
+watches `last_applied` on `node.raft.metrics()` and pages with
+`read_after`), is the
 first concrete instance of this pattern and doubles as the reference
 implementation for how any other `event-sorcerer-sdk` consumer hooks
 in an external-but-embedded, native, in-process projector.
@@ -763,10 +787,13 @@ wire), so the very next thing that happens is submitting one atomic
 bundle into it: ~~`group.created {id: group-id, name, rbac}` followed
 by `topic.created` for whatever topics every group should always have
 (e.g. its own metrics topic — see `metrics-as-events-convention`)~~, all
-via the `atomic` bundle policy specifically, not `lenient` — a group
+via the `atomic` bundle policy specifically, not `lenient` — ~~a group
 existing with some of its standard topics missing would be a genuinely
 broken, half-initialized state, not a case to tolerate partial
-success on. `group.created` is the same `{entity}.created` pattern
+success on~~ **superseded, while re-grilling
+`metrics-as-events-convention`: there are no standard topics a group
+must have; the metrics topic is created by the emitter's first write
+in each group**. `group.created` is the same `{entity}.created` pattern
 already established for topics and projection types (its own id is the
 group's own id; it gets its own Atomic-tier metadata projection for
 name/RBAC) — a third instance of the same mechanism, not a new one.
@@ -1360,9 +1387,17 @@ already has, with no new backend mechanism required:
   history even if a projector's own local state is lost; and no
   operator response to a health signal (scaling in a learner replica,
   say) happens on a timescale where microseconds-vs-milliseconds could
-  possibly matter. Composed in `api` (not `event-sorcerer-sdk` itself),
-  using the SDK's direct in-process callback API rather than looping
-  back over HTTP — so `event-sorcerer-sdk` embedders who don't want
+  possibly matter. ~~Composed in `api` (not `event-sorcerer-sdk` itself),~~
+  **Superseded, while re-grilling `metrics-as-events-convention`: the
+  projector lives in `event-sorcerer-sdk-metrics`, beside the emitter,
+  as a second opt-in piece, so that an alternative `api` still gets
+  it; our `api` only starts it for each group it hosts and serves the
+  projection through its ordinary routes (see
+  `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).**
+  It runs in-process rather than looping back over HTTP (until the SDK
+  has a subscription API, it watches `last_applied` on
+  `node.raft.metrics()` and pages with `read_after`). Because it lives
+  in a separate crate, `event-sorcerer-sdk` embedders who don't want
   metrics collection at all (avoiding its own measurement overhead)
   never pay for it, and this becomes the reference implementation for
   external-but-embedded native projectors generally (In-process
@@ -1425,10 +1460,15 @@ be perfectly fine, just disconnected) — connectivity-from-the-viewer's-
 vantage-point and a peer's own internal health are two separate
 signals, both useful, neither a substitute for the other.
 
-**`event-sorcerer-sdk` emits, any `client-sdk` consumer (including the
+**~~`event-sorcerer-sdk`~~ `event-sorcerer-sdk-metrics` emits, any `client-sdk` consumer (including the
 admin UI) displays.** This is exactly the Library layering split
-already established — metrics generation belongs where the raft/
-storage state actually lives (`event-sorcerer-sdk`), and the admin UI is
+already established — ~~metrics generation belongs where the raft/
+storage state actually lives (`event-sorcerer-sdk`)~~ **superseded,
+while re-grilling `metrics-as-events-convention`: `event-sorcerer-sdk`
+exposes the raft/storage state through its public API, and the separate
+`event-sorcerer-sdk-metrics` crate implements emission, so embedders
+that don't depend on it pay nothing at run time (see
+`docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)** — and the admin UI is
 just an ordinary, admin-scoped consumer of the public surface, the
 same way the replicator is just an ordinary consumer of it. No
 backdoor into the core needed. Admin-only visibility into group

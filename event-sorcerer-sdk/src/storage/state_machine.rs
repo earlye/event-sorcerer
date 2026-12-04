@@ -10,7 +10,7 @@
 //! evicted event's range in the same transaction that deletes its row. The parts that never
 //! became events are overwritten when the entry is applied, unless the group sets a retention
 //! for them, in which case they stay until a TTL chunk passes that retention; see
-//! `docs/adr/0014-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
+//! `docs/adr/0015-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
 //!
 //! A checkpoint is the event store itself, read through a view and streamed; nothing persists
 //! one. See `crate::storage::checkpoint`.
@@ -32,6 +32,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::Stream;
 use serde::Serialize;
+use tokio::sync::broadcast;
 
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
@@ -47,8 +48,8 @@ use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
 use crate::storage::projection;
-#[cfg(test)]
 use crate::storage::projection::ProjectionRow;
+use crate::storage::projection::ProjectionWrite;
 use crate::storage::registry;
 use crate::storage::registry::TopicEntry;
 use crate::storage::turso_db::Conn;
@@ -139,7 +140,15 @@ pub struct StateMachineStore {
     /// There is one staging table, and a second leader's stream would otherwise discard the
     /// staging that a first one's install is about to swap in.
     receiving: Arc<tokio::sync::Mutex<()>>,
+    /// The live feed of projection writes to every type in the group, sent to only after the
+    /// transaction that made them commits. A subscriber that falls more than
+    /// [`PROJECTION_FEED_CAPACITY`] writes behind, counting writes to every type, misses some,
+    /// and reads the current rows again.
+    projection_writes: broadcast::Sender<Arc<ProjectionWrite>>,
 }
+
+/// How many projection writes the live feed holds for its slowest subscriber.
+pub const PROJECTION_FEED_CAPACITY: usize = 1024;
 
 impl StateMachineStore {
     pub fn new(db: Handle, group: GroupId) -> Self {
@@ -147,6 +156,20 @@ impl StateMachineStore {
             db,
             group,
             receiving: Arc::default(),
+            projection_writes: broadcast::channel(PROJECTION_FEED_CAPACITY).0,
+        }
+    }
+
+    /// A receiver of the projection writes that commit from now on.
+    pub fn projection_writes(&self) -> broadcast::Receiver<Arc<ProjectionWrite>> {
+        self.projection_writes.subscribe()
+    }
+
+    /// Sends `writes`, which have committed, to the live feed. Having no subscriber is not an
+    /// error.
+    fn announce(&self, writes: Vec<ProjectionWrite>) {
+        for write in writes {
+            let _ = self.projection_writes.send(Arc::new(write));
         }
     }
 
@@ -275,7 +298,30 @@ impl StateMachineStore {
         registry::projection_types(&conn).map_err(anyhow::Error::from)
     }
 
-    /// Every row of `projection_type`, in id order, or `None` when its table does not exist.
+    /// Row `id` of `projection_type`, if it is stored and is not a tombstone.
+    pub async fn read_projection_row(
+        &self,
+        projection_type: &ProjectionType,
+        id: &str,
+    ) -> anyhow::Result<Option<ProjectionRow>> {
+        let conn = self.db.read().await?;
+        projection::read_row(&conn, projection_type, id).map_err(anyhow::Error::from)
+    }
+
+    /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
+    /// out tombstones.
+    pub async fn read_projection_page(
+        &self,
+        projection_type: &ProjectionType,
+        after: Option<&str>,
+        limit: u64,
+    ) -> anyhow::Result<Vec<ProjectionRow>> {
+        let conn = self.db.read().await?;
+        projection::read_rows(&conn, projection_type, after, limit).map_err(anyhow::Error::from)
+    }
+
+    /// Every row of `projection_type`, tombstones included, in id order, or `None` when its table
+    /// does not exist.
     #[cfg(test)]
     pub async fn read_projection_rows(
         &self,
@@ -285,7 +331,7 @@ impl StateMachineStore {
         if !projection::table_exists_for(&conn, projection_type)? {
             return Ok(None);
         }
-        Ok(Some(projection::read_rows(
+        Ok(Some(projection::read_stored_rows(
             &conn,
             projection_type,
             None,
@@ -535,8 +581,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
         let mut tx = self.db.begin().await.map_err(to_io)?;
-        let responses = apply_entries(&mut tx, self.group, entries).map_err(unbox)?;
+        let mut writes = Vec::new();
+        let responses = apply_entries(&mut tx, self.group, entries, &mut writes).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
+        self.announce(writes);
         Ok(responses)
     }
 
@@ -585,7 +633,9 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
         write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership).map_err(unbox)?;
-        tx.commit().map_err(to_io)
+        tx.commit().map_err(to_io)?;
+        self.announce(vec![ProjectionWrite::Replaced]);
+        Ok(())
     }
 
     /// The store as it is now, through a view of its own. Opening one reads only the meta, which
@@ -611,7 +661,15 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 /// written before `last_applied_log` is recorded for the same entry, purely for read-order
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
-fn apply_entries<I>(tx: &mut Tx, group: GroupId, entries: I) -> HelperResult<Vec<AppResponse>>
+///
+/// Appends to `writes` the projection writes that the entries made, for the caller to announce
+/// once the transaction commits.
+fn apply_entries<I>(
+    tx: &mut Tx,
+    group: GroupId,
+    entries: I,
+    writes: &mut Vec<ProjectionWrite>,
+) -> HelperResult<Vec<AppResponse>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
 {
@@ -636,7 +694,7 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                demux::apply_bundle(tx, group, log_id.index, &req.message).map_err(to_io)?
+                demux::apply_bundle(tx, group, log_id.index, &req.message, writes).map_err(to_io)?
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);
@@ -927,6 +985,30 @@ pub(crate) mod tests {
         let rows = target.read_events().await.expect("read target");
         assert_eq!(rows.len(), 1, "the pre-existing row must not survive");
         assert_eq!(rows[0].body, b"from the checkpoint");
+    }
+
+    /// A checkpoint install replaces every projection table, so it tells the live feed's
+    /// subscribers to read the current rows again.
+    #[tokio::test]
+    async fn installing_a_checkpoint_announces_that_the_rows_were_replaced() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(
+                1,
+                leader_stamped(vec![event(1, "from the checkpoint")]),
+            )])
+            .await
+            .expect("apply source");
+        let mut target = open(&scratch_storage());
+        let mut feed = target.projection_writes();
+
+        send(&mut source, &mut target).await;
+
+        assert_eq!(
+            feed.try_recv().expect("an announcement").as_ref(),
+            &ProjectionWrite::Replaced
+        );
+        assert!(feed.try_recv().is_err(), "only one announcement");
     }
 
     /// One binary event per entry, so that a stream spans several pages.
@@ -1752,6 +1834,7 @@ pub(crate) mod tests {
         leader_stamped(parts)
     }
 
+    /// Widget `n`, a tombstone when `n` is 5.
     fn widget(n: u8, delete_after: Option<i64>) -> ProjectionRow {
         let mut headers = Headers::new();
         headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -1762,6 +1845,7 @@ pub(crate) mod tests {
             headers: serde_json::to_vec(&headers).expect("headers"),
             body: format!("{{\"widget\":{n}}}").into_bytes(),
             delete_after,
+            deleted_by: (n == 5).then(|| uuid::Uuid::from_bytes([n; 16]).to_string()),
         }
     }
 
@@ -1783,7 +1867,7 @@ pub(crate) mod tests {
     }
 
     /// A checkpoint carries every table that the registry lists, the registry's own included,
-    /// with each row's headers, body, source index and `delete_after`. Installing it drops the
+    /// with each row's headers, body, source index, `delete_after` and tombstone. Installing it drops the
     /// projection tables that the target's registry listed and the checkpoint does not.
     #[tokio::test]
     async fn projection_tables_round_trip_through_a_checkpoint() {
@@ -1830,6 +1914,9 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(rows_of(&target, "widgets").await.map(|r| r.len()), Some(5));
+        assert!(rows_of(&target, "widgets").await.expect("widgets")[4]
+            .deleted_by
+            .is_some());
         assert_eq!(rows_of(&target, "empty").await, Some(vec![]));
         assert_eq!(rows_of(&target, "stale").await, None);
         assert_eq!(

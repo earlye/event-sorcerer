@@ -48,7 +48,7 @@ The two remaining copies are the ones this issue is about.
 > bundle by byte range. A member therefore holds two copies again, one
 > in the log and one in `es_bundles`, with the same two lifetimes as
 > before. See
-> `docs/adr/0014-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
+> `docs/adr/0015-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
 
 ## The proposal
 
