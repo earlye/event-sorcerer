@@ -1,11 +1,14 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config` and
-//! `es_checkpoint_staging` tables of the group db (`turso_db`).
+//! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config`,
+//! `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the group db
+//! (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
-//! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
-//! message past that point — the RAFT log already holds the stamped bundle, under
-//! compaction's lifetime rather than the store's.
+//! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
+//! logged in `es_bundles`, and each event points into them by byte range, so the bytes outlive
+//! the log's compaction for as long as an event stored in them lives. A purge overwrites an
+//! evicted event's range in the same transaction that deletes its row; see
+//! `docs/adr/0014-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
 //!
 //! A checkpoint is the event store itself, read through a view and streamed; nothing persists
 //! one. See `crate::storage::checkpoint`.
@@ -62,11 +65,13 @@ use crate::types::TypeConfig;
 /// The tables this store writes, and nothing else does.
 pub const TABLES: &[&str] = &[
     "es_raft_state_machine_meta",
+    event_store::BUNDLES_TABLE,
     event_store::EVENTS_TABLE,
     event_store::LINK_EDGES_TABLE,
     event_store::PURGES_TABLE,
     event_store::GROUP_CONFIG_TABLE,
     event_store::STAGING_TABLE,
+    event_store::STAGING_BUNDLES_TABLE,
 ];
 
 const SM_META_SQL: &str = "\
@@ -331,6 +336,14 @@ impl StateMachineStore {
         let tx = self.db.begin().await.expect("begin");
         write_staged(&tx, staged).map_err(unbox).expect("write");
         tx.commit().expect("commit");
+    }
+
+    /// Every row of `es_bundles`, in log index order.
+    #[cfg(test)]
+    pub(crate) async fn bundles_for_test(&self) -> Vec<event_store::BundleRow> {
+        let conn = self.db.read().await.expect("read");
+        event_store::read_bundles(&conn, event_store::BUNDLES_TABLE, 0, u64::MAX)
+            .expect("read bundles")
     }
 
     /// Discards the staged checkpoint if openraft would refuse it now
@@ -613,10 +626,9 @@ where
         let response = match entry.payload {
             EntryPayload::Blank => empty,
             EntryPayload::Normal(req) => {
-                // Gate 2. The bundle's parts are demuxed into the event store here and the raw
-                // message is not retained: the RAFT log already holds the stamped bundle — every
-                // event the client sent — and a second copy here would put those bytes
-                // under `delete_after`'s reach as well as compaction's.
+                // Gate 2. The bundle's parts are demuxed into the event store here, and the
+                // message itself is kept in `es_bundles`, where each stored event's range lives
+                // under its own `delete_after` rather than the log's compaction.
                 //
                 // The only errors that escape are member-local storage faults. Everything
                 // derived from the entry's own bytes becomes a per-part rejection instead,
@@ -806,26 +818,41 @@ pub(crate) mod tests {
         assert_eq!(expected.len(), 3);
         assert_eq!(expected[2].delete_after, Some(1_005_000));
 
-        // The stream is MIME documents: the header document first, then one per event, each with
-        // its stored headers before its bookkeeping, then its body verbatim, then the end.
+        // The stream is MIME documents: the header document first, then one per bundle, with the
+        // bundle's stored bytes verbatim as its body, each followed by one bookkeeping document
+        // per event stored in it, then the end.
         let (_, view) = checkpoint_of(&mut source).await;
         let bytes = stream_bytes(&view, None).await;
         let id = view.lock().unwrap().id();
+        let bundles = source.bundles_for_test().await;
+        assert_eq!(bundles.len(), 2);
         assert!(bytes.starts_with(b"Content-Length: "));
-        let first_event = format!(
-            "content-length: 3\r\nes-meta-checkpoint-id: {id}\r\nes-meta-log-index: 1\r\n\
-             es-meta-part: 0\r\nes-meta-ingested-at: 1000000\r\n\r\n"
+        let first_bundle = format!(
+            "Content-Length: {}\r\nes-meta-checkpoint-id: {id}\r\nes-meta-bundle-log-index: 1\r\n\
+             \r\n",
+            bundles[0].bytes.len()
         );
         let at = bytes
-            .windows(first_event.len())
-            .position(|w| w == first_event.as_bytes())
-            .expect("the first event's document");
-        assert!(bytes[at + first_event.len()..].starts_with(&expected[0].body));
+            .windows(first_bundle.len())
+            .position(|w| w == first_bundle.as_bytes())
+            .expect("the first bundle's document");
+        let after = &bytes[at + first_bundle.len()..];
+        assert!(after.starts_with(&bundles[0].bytes));
+        let span = expected[0].span;
+        assert!(after[bundles[0].bytes.len()..].starts_with(
+            format!(
+                "Content-Length: 0\r\nes-meta-checkpoint-id: {id}\r\nes-meta-log-index: 1\r\n\
+                 es-meta-part: 0\r\nes-meta-part-start: {}\r\nes-meta-body-start: {}\r\n\
+                 es-meta-part-end: {}\r\nes-meta-ingested-at: 1000000\r\n\r\n",
+                span.start, span.body_start, span.end
+            )
+            .as_bytes()
+        ));
         assert!(bytes.ends_with(
             format!(
                 "Content-Length: 0\r\nes-meta-checkpoint-id: {id}\r\n\
-                 es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-events: 3\r\n\
-                 es-meta-checkpoint-projection-rows: 0\r\n\r\n"
+                 es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-bundles: 2\r\n\
+                 es-meta-checkpoint-events: 3\r\nes-meta-checkpoint-projection-rows: 0\r\n\r\n"
             )
             .as_bytes()
         ));
@@ -834,6 +861,7 @@ pub(crate) mod tests {
         send(&mut source, &mut target).await;
 
         assert_eq!(target.read_events().await.expect("read target"), expected);
+        assert_eq!(target.bundles_for_test().await, bundles);
         assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
         let (last_applied, _) = target.applied_state().await.expect("applied state");
         assert_eq!(
@@ -1195,7 +1223,16 @@ pub(crate) mod tests {
                 format!("es-meta-checkpoint-end-id: {id}"),
                 format!("es-meta-checkpoint-end-id: {other}"),
             ),
-            ("an event with no es-id", second_es_id, String::new()),
+            (
+                "an event whose headers in its bundle have no es-id",
+                second_es_id.clone(),
+                second_es_id.replacen(bundle::ES_ID, "es-xx", 1),
+            ),
+            (
+                "an event whose range lies outside its bundle",
+                "es-meta-part-end: ".to_string(),
+                "es-meta-part-end: 9".to_string(),
+            ),
             (
                 "a Content-Length that does not parse",
                 "Content-Length: ".to_string(),
@@ -1240,32 +1277,6 @@ pub(crate) mod tests {
         .expect("a stalled stream");
         assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
         assert!(resume_point(&target, &view).await.is_some());
-    }
-
-    /// An event stored with a header under the reserved prefix, from before ingest refused them,
-    /// fails the leader's stream rather than reaching a follower that would read it as
-    /// bookkeeping.
-    #[tokio::test]
-    async fn a_stored_reserved_header_fails_the_stream() {
-        let mut source = open(&scratch_storage());
-        text_events(&mut source, 1).await;
-        let stored = source.read_events().await.expect("read source");
-        let mut headers: Headers = serde_json::from_slice(&stored[0].headers).expect("headers");
-        headers.push("es-meta-log-index", "99");
-        let hex: String = serde_json::to_vec(&headers)
-            .expect("encode")
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let tx = source.db.begin().await.expect("begin");
-        tx.execute(Sql::new(format!("UPDATE es_events SET headers = X'{hex}'")).expect("checked"))
-            .expect("update");
-        tx.commit().expect("commit");
-
-        let (_, view) = checkpoint_of(&mut source).await;
-        let items: Vec<_> = checkpoint::documents(view, None).collect().await;
-        assert!(items[0].is_ok(), "the header document");
-        assert!(items.last().expect("an item").is_err(), "the event page");
     }
 
     fn linking(n: u8, body: &str, key: &str, target: u8) -> Part<'static> {

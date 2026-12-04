@@ -5,7 +5,8 @@
 //!
 //! The table is a `map<string,string>`, the minimal shape of the group-configuration projection;
 //! a fuller shape is not designed yet. A key's meaning belongs to whoever reads it. The SDK
-//! reads [`GOVERNING_TTL_KEY`] when it stamps a bundle, and nothing reads [`NAME_KEY`] yet.
+//! reads [`GOVERNING_TTL_KEY`] when it stamps a bundle, `apply()` reads
+//! [`UNSTORED_PART_RETENTION_KEY`] when it stores a bundle, and nothing reads [`NAME_KEY`] yet.
 //!
 //! One key is not set by `group.configured`: `apply()` writes [`BOOTSTRAPPED_KEY`] itself, and
 //! [`check_value`] refuses it.
@@ -25,6 +26,14 @@ pub const GROUP_CREATED: &str = "group.created";
 
 /// The group's governing TTL ceiling, in milliseconds as a decimal string. Unset means unlimited.
 pub const GOVERNING_TTL_KEY: &str = "governing-ttl-millis";
+
+/// How long `apply()` keeps the bytes of a bundle's parts that never become events (control parts,
+/// rejected parts of a non-atomic bundle, duplicates), in milliseconds from the bundle's
+/// `es-ingested-at` as a decimal string, clamped by the bundle's governing TTL. Unset means that
+/// they are overwritten when the bundle is applied. Keeping them is useful for debugging. The
+/// value that `apply()` reads is the one in force when it applies the bundle, so every member
+/// decides the same way; see `crate::storage::event_store::BundleRow`.
+pub const UNSTORED_PART_RETENTION_KEY: &str = "unstored-part-retention-millis";
 
 /// The group's human-readable name. Metadata, not an identifier.
 pub const NAME_KEY: &str = "name";
@@ -93,19 +102,18 @@ pub fn check_configured(group: GroupId, part: &Part<'_>) -> Result<GroupConfigur
 }
 
 /// Refuses a value that the SDK cannot read for `key`. Only a key the SDK reads is checked:
-/// [`GOVERNING_TTL_KEY`] must be a whole number of milliseconds, and [`BOOTSTRAPPED_KEY`] cannot
-/// be set at all, because only `apply()` writes it. Every other key is accepted as is.
+/// [`GOVERNING_TTL_KEY`] and [`UNSTORED_PART_RETENTION_KEY`] must be whole numbers of
+/// milliseconds, and [`BOOTSTRAPPED_KEY`] cannot be set at all, because only `apply()` writes it.
+/// Every other key is accepted as is.
 pub fn check_value(key: &str, value: &str) -> Result<(), String> {
     if key == BOOTSTRAPPED_KEY {
         return Err(format!(
             "{BOOTSTRAPPED_KEY} is written by the group itself and cannot be configured"
         ));
     }
-    if key == GOVERNING_TTL_KEY {
+    if key == GOVERNING_TTL_KEY || key == UNSTORED_PART_RETENTION_KEY {
         parse_governing_ttl(value).map_err(|e| {
-            format!(
-                "{GOVERNING_TTL_KEY} must be a whole number of milliseconds, got {value:?}: {e}"
-            )
+            format!("{key} must be a whole number of milliseconds, got {value:?}: {e}")
         })?;
     }
     Ok(())
@@ -143,9 +151,33 @@ pub fn governing_ttl(value: Option<&str>) -> Option<u64> {
     }
 }
 
+/// The retention that a stored [`UNSTORED_PART_RETENTION_KEY`] value gives, in milliseconds,
+/// `None` meaning unset.
+///
+/// Gate 2 stores only values that [`check_value`] accepts, and `apply()` reads this, so an
+/// unparseable value cannot fail it: it reads as unset, which every member decides alike.
+/// Clamped to [`MAX_TTL_MILLIS`], so that adding it to `es-ingested-at` cannot overflow.
+pub fn unstored_part_retention(value: Option<&str>) -> Option<i64> {
+    let ttl = parse_governing_ttl(value?).ok()?;
+    Some(ttl.min(MAX_TTL_MILLIS as u64) as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unstored_part_retention_is_unset_parsed_clamped_or_ignored() {
+        assert_eq!(unstored_part_retention(None), None);
+        assert_eq!(unstored_part_retention(Some("60000")), Some(60_000));
+        assert_eq!(
+            unstored_part_retention(Some(&u64::MAX.to_string())),
+            Some(MAX_TTL_MILLIS)
+        );
+        assert_eq!(unstored_part_retention(Some("an hour")), None);
+        assert!(check_value(UNSTORED_PART_RETENTION_KEY, "an hour").is_err());
+        assert!(check_value(UNSTORED_PART_RETENTION_KEY, "0").is_ok());
+    }
 
     #[test]
     fn a_governing_ttl_is_unset_parsed_clamped_or_ignored() {

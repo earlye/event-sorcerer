@@ -26,10 +26,10 @@
 
 use turso_core::LimboError;
 
-use crate::bundle::{self, validate, Bundle, Headers, Part};
+use crate::bundle::{self, validate, Bundle, Headers, Part, PartSpan};
 use crate::evict;
 use crate::group_config;
-use crate::storage::event_store::{self, OngoingPurge, StoredEvent};
+use crate::storage::event_store::{self, BundleRow, EventRow, OngoingPurge};
 use crate::storage::projection;
 use crate::storage::registry::{self, RegistryRow};
 use crate::storage::state_machine;
@@ -46,6 +46,9 @@ use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
 /// batch of entries in one transaction. The savepoint's `SAVEPOINT` /
 /// `ROLLBACK TO` / `RELEASE` are pinned by
 /// `turso-conformance/tests/claim_savepoint_rollback_to.rs`.
+///
+/// After the savepoint, it writes the entry's `es_bundles` row (see [`write_bundle`]), which
+/// every stored event of the entry points into.
 ///
 /// `apply()` calls this for every application entry, and for no other entry. The first time, it
 /// also writes [`group_config::BOOTSTRAPPED_KEY`], with this entry's log index, after the bundle
@@ -82,8 +85,8 @@ fn demux_bundle(
         ingested_at: None,
         parts,
     };
-    let bundle = match bundle::decode(message) {
-        Ok(bundle) => bundle,
+    let (bundle, spans) = match bundle::decode_with_spans(message) {
+        Ok(decoded) => decoded,
         // Gate 1 parsed this same message before proposing it, so reaching here
         // means the log holds something Gate 1 never saw. Rejecting says so
         // identically on every member.
@@ -134,8 +137,9 @@ fn demux_bundle(
         governing_ttl,
         first_entry,
     };
-    for (index, part) in bundle.parts.into_iter().enumerate() {
-        let (outcome, stored) = apply_part(&savepoint, entry, index, part)?;
+    let mut written = Written::after(message.len());
+    for ((index, part), span) in bundle.parts.into_iter().enumerate().zip(&spans) {
+        let (outcome, stored) = apply_part(&savepoint, entry, index, part, *span, &mut written)?;
         if let Outcome::Rejected(reason) = &outcome {
             first_rejection.get_or_insert((index, reason.clone()));
         }
@@ -153,6 +157,7 @@ fn demux_bundle(
     let parts = match first_rejection {
         Some((index, reason)) if atomic => {
             savepoint.rollback()?;
+            written = Written::after(message.len());
             rolled_back(outcomes, index, &reason)
         }
         _ => {
@@ -160,11 +165,108 @@ fn demux_bundle(
             outcomes
         }
     };
+    write_bundle(tx, entry, message, &spans, written)?;
     Ok(AppResponse {
         index: log_index,
         ingested_at: Some(ingested_at),
         parts,
     })
+}
+
+/// The events that `apply()` writes itself while it applies one entry (a chain purge chunk's
+/// progress and completion events), which have no bytes of their own in the entry. Their bytes
+/// follow the logged message in the entry's `es_bundles` row.
+struct Written {
+    /// Where these bytes start in the row: the logged message's length.
+    offset: usize,
+    bytes: Vec<u8>,
+    /// Each written event's `(start, end)` in the row.
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Written {
+    fn after(offset: usize) -> Self {
+        Self {
+            offset,
+            bytes: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+
+    /// Appends `part`, and returns its span in the row.
+    fn append(&mut self, part: &Part) -> PartSpan {
+        let span = bundle::append_part(&mut self.bytes, part);
+        let span = PartSpan {
+            start: self.offset + span.start,
+            body_start: self.offset + span.body_start,
+            end: self.offset + span.end,
+        };
+        self.ranges.push((span.start, span.end));
+        span
+    }
+
+    /// Takes back the part that [`Self::append`] appended last, whose event was not stored.
+    fn unappend(&mut self) {
+        if let Some((start, _)) = self.ranges.pop() {
+            self.bytes.truncate(start - self.offset);
+        }
+    }
+}
+
+/// Write the entry's `es_bundles` row, as `event_store::BundleRow` describes: the logged
+/// `message`, then the bytes in `written`.
+///
+/// Which parts became events is read back from `es_events` rather than from the outcomes,
+/// because a later part of the same entry can purge an event that an earlier part stored (a
+/// chain purge chunk), and such an event's range has nobody else to overwrite it: the purge
+/// found no row to overwrite it in. A part, or a written event, whose range no stored event
+/// covers is unstored, and [`group_config::UNSTORED_PART_RETENTION_KEY`] decides what becomes of
+/// its bytes. The key is read here, after every part has applied, so a `group.configured` that
+/// sets it applies to its own entry.
+fn write_bundle(
+    conn: &Conn,
+    entry: Entry,
+    message: &[u8],
+    spans: &[PartSpan],
+    written: Written,
+) -> Result<(), LimboError> {
+    let live = event_store::event_ranges_at(conn, entry.log_index)?;
+    let unstored: Vec<(usize, usize)> = spans
+        .iter()
+        .map(|span| (span.start, span.end))
+        .chain(written.ranges.iter().copied())
+        .filter(|range| !live.contains(range))
+        .collect();
+    let retention = group_config::unstored_part_retention(
+        event_store::config_value(conn, group_config::UNSTORED_PART_RETENTION_KEY)?.as_deref(),
+    )
+    .map(|retention| match entry.governing_ttl {
+        Some(governing) => retention.min(governing),
+        None => retention,
+    });
+
+    let mut bytes = Vec::with_capacity(message.len() + written.bytes.len());
+    bytes.extend_from_slice(message);
+    bytes.extend_from_slice(&written.bytes);
+    let row = |bytes, unstored_delete_after, unstored_ranges| BundleRow {
+        log_index: entry.log_index,
+        bytes,
+        unstored_delete_after,
+        unstored_ranges,
+    };
+    let row = match retention {
+        Some(retention) if !unstored.is_empty() => row(
+            bytes,
+            Some(entry.ingested_at.saturating_add(retention)),
+            Some(unstored),
+        ),
+        _ if live.is_empty() => return Ok(()),
+        _ => {
+            event_store::shred_bytes(&mut bytes, &unstored);
+            row(bytes, None, None)
+        }
+    };
+    event_store::insert_bundle(conn, event_store::BUNDLES_TABLE, row)
 }
 
 /// What every part of one entry shares: its group, its log index, its part count, and the
@@ -197,6 +299,8 @@ fn apply_part(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    span: PartSpan,
+    written: &mut Written,
 ) -> Result<(Outcome, bool), LimboError> {
     // Present and non-empty: `structural_checks` already required it.
     let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
@@ -204,19 +308,19 @@ fn apply_part(
     // A chain purge request is stored like any event, and records its ongoing purge in the same
     // `apply()` (Atomic tier). A chunk is applied and discarded like a TTL chunk.
     if kind == evict::EVENTS_EVICT_IMMEDIATELY {
-        return apply_evict_request(conn, entry, index, part).map(kept);
+        return apply_evict_request(conn, entry, index, part, span).map(kept);
     }
     if kind == evict::EVENTS_EVICT_CHUNK {
-        return run_evict_chunk(conn, entry, index, &part).map(discarded);
+        return run_evict_chunk(conn, entry, index, &part, written).map(discarded);
     }
     if kind == group_config::GROUP_CONFIGURED {
-        return apply_group_configured(conn, entry, index, part).map(kept);
+        return apply_group_configured(conn, entry, index, part, span).map(kept);
     }
     if kind == topic::TOPIC_CREATED {
-        return apply_topic_created(conn, entry, index, part).map(kept);
+        return apply_topic_created(conn, entry, index, part, span).map(kept);
     }
     if kind == topic::TOPIC_CHANGED {
-        return apply_topic_changed(conn, entry, index, part).map(kept);
+        return apply_topic_changed(conn, entry, index, part, span).map(kept);
     }
 
     // A TTL chunk is an ordinary event whose handler fires a local action rather
@@ -252,20 +356,19 @@ fn apply_part(
         return run_chunk(conn, &part, projection_type.table(), entry.ingested_at).map(discarded);
     }
 
-    store_event(conn, entry, index, part).map(kept)
+    store_event(conn, entry, index, part, span).map(kept)
 }
 
 /// Land one part in the event store.
 ///
-/// A part decoded from the log entry borrows its body from that entry, so `into_owned` copies
-/// the body here, once, into the `Vec` that turso's `Value::Blob` requires. This is the only
-/// copy of the body in our code on the apply path; turso copies the bound blob again internally
-/// (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in earlye/nqaf).
+/// The row records `span`, where the part lies in the entry's `es_bundles` row, and not the body:
+/// [`write_bundle`] stores the bundle's bytes once, after every part has applied.
 fn store_event(
     conn: &Conn,
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    span: PartSpan,
 ) -> Result<Outcome, LimboError> {
     let Entry {
         log_index,
@@ -333,9 +436,8 @@ fn store_event(
         .map(|ttl| ingested_at.saturating_add(ttl));
 
     // Not `unwrap_or_default()`: an empty blob satisfies `headers BLOB NOT NULL`, so the event
-    // would land, report `Applied`, and permanently carry no headers — and since `apply()` no
-    // longer retains the raw message, this blob is the only surviving copy of the part's
-    // `es-links`, `es-positions` and content type once the log compacts past the entry.
+    // would land, report `Applied`, and permanently carry no headers — and every read filters
+    // and renders the part's `es-links`, `es-positions` and content type from this blob.
     let headers = match serde_json::to_vec(&part.headers) {
         Ok(headers) => headers,
         Err(e) => return Ok(Outcome::Rejected(format!("headers are not encodable: {e}"))),
@@ -347,14 +449,14 @@ fn store_event(
         loaded && registry_row.is_none() && !undeclared_core_topic(entry.group, &topic);
     event_store::insert(
         conn,
-        StoredEvent {
+        EventRow {
             id,
             log_index,
             part: index as u32,
             topic: topic.clone(),
             event_kind,
             headers,
-            body: part.body.into_owned(),
+            span,
             ingested_at,
             delete_after,
         },
@@ -436,6 +538,7 @@ fn apply_evict_request(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    span: PartSpan,
 ) -> Result<Outcome, LimboError> {
     if part.headers.contains(bundle::ES_LINKS) {
         return Ok(Outcome::Rejected(format!(
@@ -460,7 +563,7 @@ fn apply_evict_request(
         )));
     }
 
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, span)?;
     if outcome == Outcome::Applied {
         event_store::insert_purge(
             conn,
@@ -487,12 +590,13 @@ fn apply_group_configured(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    span: PartSpan,
 ) -> Result<Outcome, LimboError> {
     let body = match group_config::check_configured(entry.group, &part) {
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, span)?;
     if outcome == Outcome::Applied {
         event_store::set_config(conn, &body.key, &body.value)?;
     }
@@ -538,6 +642,7 @@ fn apply_topic_created(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    span: PartSpan,
 ) -> Result<Outcome, LimboError> {
     let body = match TopicCreatedBody::decode(&part.body) {
         Ok(body) => body,
@@ -578,7 +683,7 @@ fn apply_topic_created(
         )));
     }
 
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, span)?;
     if outcome != Outcome::Applied {
         return Ok(outcome);
     }
@@ -610,6 +715,7 @@ fn apply_topic_changed(
     entry: Entry,
     index: usize,
     part: Part<'_>,
+    span: PartSpan,
 ) -> Result<Outcome, LimboError> {
     let body = match TopicChangedBody::decode(&part.body) {
         Ok(body) => body,
@@ -634,7 +740,7 @@ fn apply_topic_changed(
         )));
     };
 
-    let outcome = store_event(conn, entry, index, part)?;
+    let outcome = store_event(conn, entry, index, part, span)?;
     if outcome == Outcome::Applied {
         registry::write(
             conn,
@@ -672,6 +778,7 @@ fn run_evict_chunk(
     entry: Entry,
     index: usize,
     part: &Part,
+    written: &mut Written,
 ) -> Result<Outcome, LimboError> {
     let body = match evict::EvictChunkBody::decode(&part.body) {
         Ok(body) => body,
@@ -702,7 +809,7 @@ fn run_evict_chunk(
     let root = &purge.start_of_chain;
     let key = &purge.link_key;
     let before = event_store::chain_count(conn, root, key)?;
-    event_store::chain_chunk(conn, root, key, body.max_events)?;
+    event_store::chain_chunk(conn, root, key, body.max_events, entry.ingested_at)?;
     let deleted = before.min(body.max_events);
     debug_assert_eq!(
         event_store::chain_count(conn, root, key)?,
@@ -714,6 +821,7 @@ fn run_evict_chunk(
         store_tally(
             conn,
             entry,
+            written,
             progress_part,
             evict::EVENTS_EVICT_PROGRESS,
             &purge.request_id,
@@ -726,6 +834,7 @@ fn run_evict_chunk(
         store_tally(
             conn,
             entry,
+            written,
             completed_part,
             evict::EVENTS_EVICT_COMPLETED,
             &purge.request_id,
@@ -756,10 +865,12 @@ fn tally_parts(parts: usize, index: usize) -> Option<(u32, u32)> {
 /// own stamps exactly as a client event's would: `ingested_at` is the chunk entry's, and with no
 /// `es-ttl` of its own its `delete_after` is the governing ceiling's. Its id is a function of its
 /// position. If a client already published an event with that id, the tally is dropped as a
-/// duplicate, the same on every member, and each member logs a warning.
+/// duplicate, the same on every member, and each member logs a warning. Its bytes go in `written`,
+/// since the entry has none for it.
 fn store_tally(
     conn: &Conn,
     entry: Entry,
+    written: &mut Written,
     position: u32,
     event_kind: &'static str,
     request: &str,
@@ -776,8 +887,11 @@ fn store_tally(
     );
     headers.push(bundle::CONTENT_TYPE, "application/json");
     let body = evict::EvictTallyBody::new(request, deleted).encode();
-    let outcome = store_event(conn, entry, position as usize, Part::new(headers, body))?;
+    let part = Part::new(headers, body);
+    let span = written.append(&part);
+    let outcome = store_event(conn, entry, position as usize, part, span)?;
     if outcome != Outcome::Applied {
+        written.unappend();
         tracing::warn!(
             request,
             id,
@@ -879,6 +993,7 @@ fn outer_millis(bundle: &Bundle, name: &str) -> Result<Option<i64>, String> {
 mod tests {
     use super::*;
     use crate::bundle::Headers;
+    use crate::storage::event_store::StoredEvent;
     use crate::storage::turso_db::{self, scratch_storage, Handle, Sql};
 
     const INGESTED_AT: i64 = 1_000_000;
@@ -1757,8 +1872,13 @@ mod tests {
         events.reverse();
 
         let tx = db.blocking_begin().expect("begin");
+        let bundle = event_store::read_bundle(&tx, 1)
+            .expect("read")
+            .expect("a bundle");
+        event_store::insert_bundle(&tx, event_store::STAGING_BUNDLES_TABLE, bundle)
+            .expect("stage bundle");
         for event in events {
-            event_store::stage(&tx, event).expect("stage");
+            event_store::stage(&tx, event.into()).expect("stage");
         }
         event_store::replace_all_from_staging(&tx).expect("replace");
         tx.commit().expect("commit");
@@ -3305,5 +3425,245 @@ mod tests {
         assert!(!has_table(&db, topic::REGISTRY_TABLE));
         assert!(!has_table(&db, "orders_projections"));
         assert!(stored(&db).is_empty());
+    }
+
+    fn bundle_row(db: &Handle, log_index: u64) -> Option<event_store::BundleRow> {
+        event_store::read_bundle(&db.blocking_read().expect("read guard"), log_index)
+            .expect("read bundle")
+    }
+
+    fn spans(message: &[u8]) -> Vec<PartSpan> {
+        bundle::decode_with_spans(message).expect("decode").1
+    }
+
+    fn shredded(bytes: &[u8]) -> bool {
+        bytes.iter().all(|&b| b == event_store::SHRED_BYTE)
+    }
+
+    /// An events TTL chunk whose carried stamp is `cutoff`.
+    fn ttl_chunk(db: &Handle, log_index: u64, cutoff: i64) {
+        let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, cutoff.to_string());
+        assert_eq!(
+            verdicts(&apply(db, log_index, &bundle::encode(&chunk))),
+            vec![Outcome::Applied]
+        );
+    }
+
+    /// The bundle row holds the entry's bytes as they were logged, and each event's body is a
+    /// range of them rather than a copy.
+    #[test]
+    fn the_bundle_row_holds_the_message_as_logged() {
+        let db = store();
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    event(&id(1), "alpha", "first"),
+                    event(&id(2), "alpha", "second"),
+                ],
+            ),
+            None,
+        );
+
+        apply(&db, 7, &message);
+
+        let row = bundle_row(&db, 7).expect("a row for a bundle with stored events");
+        assert_eq!(row.bytes, message);
+        assert_eq!(row.unstored_delete_after, None);
+        assert_eq!(row.unstored_ranges, None);
+        let rows = stored(&db);
+        assert_eq!(
+            rows.iter().map(|e| e.span).collect::<Vec<_>>(),
+            spans(&message)
+        );
+        for event in rows {
+            assert_eq!(
+                message[event.span.body_start..event.span.end],
+                event.body[..]
+            );
+        }
+    }
+
+    /// A TTL purge overwrites each evicted event's part in its bundle, and drops the bundle row
+    /// once no event is stored in it.
+    #[test]
+    fn a_ttl_purge_shreds_each_evicted_part_and_drops_the_emptied_bundle() {
+        let db = store();
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    with_ttl(event(&id(1), "alpha", "early"), 1_000),
+                    with_ttl(event(&id(2), "alpha", "late"), 2_000),
+                ],
+            ),
+            None,
+        );
+        apply(&db, 1, &message);
+        let [early, late] = spans(&message)[..] else {
+            panic!("two parts");
+        };
+
+        ttl_chunk(&db, 2, INGESTED_AT + 1_500);
+
+        let row = bundle_row(&db, 1).expect("the late event is still stored");
+        assert!(shredded(&row.bytes[early.range()]));
+        assert_eq!(row.bytes[..early.start], message[..early.start]);
+        assert_eq!(row.bytes[late.range()], message[late.range()]);
+        assert_eq!(stored(&db)[0].body, b"late");
+        assert!(
+            bundle_row(&db, 2).is_none(),
+            "a chunk stores nothing, so its entry has no row"
+        );
+
+        ttl_chunk(&db, 3, INGESTED_AT + 2_500);
+
+        assert!(stored(&db).is_empty());
+        assert!(bundle_row(&db, 1).is_none());
+    }
+
+    /// A chain purge shreds what it deletes too: a bundle with a survivor keeps its row with the
+    /// deleted part overwritten, and a bundle left empty loses its row.
+    #[test]
+    fn a_chain_purge_shreds_each_deleted_part() {
+        let db = store();
+        chain_fixture(&db);
+        let before = bundle_row(&db, 4).expect("C and X").bytes;
+        let [c, x] = spans(&before)[..] else {
+            panic!("two parts");
+        };
+        let request = id(50);
+        apply(&db, 7, &evict_request(&request, &id(2), "physical"));
+
+        // D at 5, then C at 4.
+        evict_chunk(&db, 8, &request, &id(2), "physical", 2);
+
+        assert!(bundle_row(&db, 5).is_none(), "D was the only event at 5");
+        let row = bundle_row(&db, 4).expect("X is still stored");
+        assert!(shredded(&row.bytes[c.range()]));
+        assert_eq!(row.bytes[x.range()], before[x.range()]);
+        // The chunk entry's row holds its progress tally, written after the logged bytes, and
+        // the chunk part itself, which is not stored, is shredded.
+        let logged = stamped(
+            evict::chunk_bundle(&evict::EvictChunkBody {
+                request: request.clone(),
+                start_of_chain: id(2),
+                events_caused_via_link: "physical".to_string(),
+                max_events: 2,
+            }),
+            None,
+        );
+        let chunk = bundle_row(&db, 8).expect("the tally is stored");
+        let [chunk_part] = spans(&logged)[..] else {
+            panic!("one logged part");
+        };
+        assert!(shredded(&chunk.bytes[chunk_part.range()]));
+        let tally = &tallies(&db)[0];
+        assert_eq!(tally.1, (8, 1));
+        let tally_event = stored(&db)
+            .into_iter()
+            .find(|e| (e.log_index, e.part) == (8, 1))
+            .expect("the tally");
+        assert_eq!(tally_event.span.start, logged.len());
+        assert_eq!(
+            chunk.bytes[tally_event.span.body_start..tally_event.span.end],
+            tally_event.body[..]
+        );
+    }
+
+    /// Without the retention setting, the parts that do not become events are overwritten when
+    /// the bundle is applied, and a bundle with no stored event gets no row at all.
+    #[test]
+    fn without_retention_unstored_parts_are_shredded_at_apply() {
+        let db = store();
+        let message = stamped(
+            non_atomic(vec![event(&id(1), "alpha", "kept"), rejectable_part()]),
+            None,
+        );
+        apply(&db, 1, &message);
+        let [kept, rejected] = spans(&message)[..] else {
+            panic!("two parts");
+        };
+
+        let row = bundle_row(&db, 1).expect("the kept event is stored");
+        assert_eq!(row.bytes[kept.range()], message[kept.range()]);
+        assert!(shredded(&row.bytes[rejected.range()]));
+        assert_eq!(row.unstored_delete_after, None);
+        assert_eq!(row.unstored_ranges, None);
+
+        apply(&db, 2, &stamped(non_atomic(vec![rejectable_part()]), None));
+        assert!(bundle_row(&db, 2).is_none());
+    }
+
+    /// With the retention setting, unstored parts stay readable until `es-ingested-at` plus the
+    /// retention, clamped by the governing TTL; then a TTL chunk overwrites them, or deletes the
+    /// row when no event is stored in it.
+    #[test]
+    fn with_retention_unstored_parts_are_kept_until_their_deadline() {
+        let db = store();
+        apply(
+            &db,
+            1,
+            &stamped(
+                Bundle::single(configured(
+                    &id(1),
+                    group_config::UNSTORED_PART_RETENTION_KEY,
+                    "10000",
+                )),
+                None,
+            ),
+        );
+        let message = stamped(
+            non_atomic(vec![event(&id(2), "alpha", "kept"), rejectable_part()]),
+            None,
+        );
+        apply(&db, 2, &message);
+        let [kept, rejected] = spans(&message)[..] else {
+            panic!("two parts");
+        };
+        let only_rejected = stamped(non_atomic(vec![rejectable_part()]), Some(4_000));
+        apply(&db, 3, &only_rejected);
+
+        let row = bundle_row(&db, 2).expect("a row");
+        assert_eq!(row.bytes, message);
+        assert_eq!(row.unstored_delete_after, Some(INGESTED_AT + 10_000));
+        assert_eq!(
+            row.unstored_ranges,
+            Some(vec![(rejected.start, rejected.end)])
+        );
+        let row = bundle_row(&db, 3).expect("a row, though no event is stored");
+        assert_eq!(row.bytes, only_rejected);
+        assert_eq!(
+            row.unstored_delete_after,
+            Some(INGESTED_AT + 4_000),
+            "the governing TTL clamps the retention"
+        );
+
+        assert_eq!(
+            probe(&db, event_store::EVENTS_TABLE, INGESTED_AT + 4_000),
+            event_store::Probe::Quiet
+        );
+        assert_eq!(
+            probe(&db, event_store::EVENTS_TABLE, INGESTED_AT + 4_001),
+            event_store::Probe::Expired
+        );
+        ttl_chunk(&db, 4, INGESTED_AT + 4_001);
+        assert!(bundle_row(&db, 3).is_none());
+        assert_eq!(bundle_row(&db, 2).expect("a row").bytes, message);
+
+        ttl_chunk(&db, 5, INGESTED_AT + 10_001);
+        let row = bundle_row(&db, 2).expect("the kept event is still stored");
+        assert_eq!(row.bytes[kept.range()], message[kept.range()]);
+        assert!(shredded(&row.bytes[rejected.range()]));
+        assert_eq!(row.unstored_delete_after, None);
+        assert_eq!(row.unstored_ranges, None);
+        assert_eq!(stored(&db).iter().filter(|e| e.log_index == 2).count(), 1);
     }
 }

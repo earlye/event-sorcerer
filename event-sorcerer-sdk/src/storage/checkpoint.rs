@@ -3,28 +3,40 @@
 //!
 //! # Wire format
 //!
-//! A checkpoint is a series of MIME documents (`crate::bundle::document`). A part may carry a
-//! `content-length` of its own, which is stored with its other headers, so a later one in an
-//! event's document belongs to the event. Every document carries `es-meta-checkpoint-id`.
+//! A checkpoint is a series of MIME documents (`crate::bundle::document`). Every document carries
+//! `es-meta-checkpoint-id`. The events travel as their bundles (`event_store::BundleRow`): one
+//! document per `es_bundles` row, whose body is the row's bytes verbatim, overwritten ranges
+//! included, each followed by one document per event stored in it, which carries only the
+//! event's bookkeeping. The follower rebuilds each event's stored headers by parsing its range
+//! of the bundle's bytes (`bundle::part_headers`).
 //!
 //! ```text
 //! Content-Length: <n>                                  the header document
 //! es-meta-checkpoint-id: <uuid>
 //! es-meta-checkpoint-last-log-id: <LogId, JSON>
 //! es-meta-checkpoint-membership: <StoredMembership, JSON>
+//! es-meta-checkpoint-bundles: <count>
 //! es-meta-checkpoint-events: <count>
 //! es-meta-checkpoint-projection-rows: <count>
 //!
 //! {"purges":[...],"config":{...},"projection_types":[...]}
-//! Content-Length: <n>                                  one per event, in (log_index, part) order
-//! <the event's stored headers, in stored order>
+//! Content-Length: <n>                                  one per bundle, in log_index order
+//! es-meta-checkpoint-id: <uuid>
+//! es-meta-bundle-log-index: <n>
+//! es-meta-unstored-delete-after: <ms>                  absent when unset
+//! es-meta-unstored-ranges: <[[start, end], ...], JSON> absent when unset
+//!
+//! <the bundle's stored bytes, verbatim>
+//! Content-Length: 0                                    one per event of that bundle, by part
 //! es-meta-checkpoint-id: <uuid>
 //! es-meta-log-index: <n>
 //! es-meta-part: <n>
+//! es-meta-part-start: <offset>
+//! es-meta-body-start: <offset>
+//! es-meta-part-end: <offset>
 //! es-meta-ingested-at: <ms>
 //! es-meta-delete-after: <ms>                           absent when the event is never evicted
 //!
-//! <the event's body, verbatim>
 //! Content-Length: <n>                                  one per projection row, by type, then id
 //! <the row's stored headers, in stored order>
 //! es-meta-checkpoint-id: <uuid>
@@ -37,6 +49,7 @@
 //! Content-Length: 0                                    the end document
 //! es-meta-checkpoint-id: <uuid>
 //! es-meta-checkpoint-end-id: <uuid>
+//! es-meta-checkpoint-bundles: <count>
 //! es-meta-checkpoint-events: <count>
 //! es-meta-checkpoint-projection-rows: <count>
 //!
@@ -44,7 +57,7 @@
 //!
 //! The end document, not the end of the stream, is what says the checkpoint is complete: a
 //! checkpoint is often the start of a subscription, which goes on after it. Its counts must match
-//! the events and projection rows received. `es-meta-` is reserved
+//! the bundles, events and projection rows received. `es-meta-` is reserved
 //! (`crate::bundle::ES_META_PREFIX`), so a follower tells the store's bookkeeping from an event's
 //! own headers by name.
 //!
@@ -62,7 +75,9 @@
 //! 1. `GET`, the handshake. The follower answers with the [`Staged`] checkpoint it holds: its id
 //!    and the position of the last event staged, or `null`.
 //! 2. `POST`, whose body is the stream. If the follower holds this source's checkpoint, the
-//!    leader sends the header document and then only the events past the staged position.
+//!    leader sends the header document and then only the events past the staged position, with
+//!    their bundles. The bundle at the staged position's log index is sent again, and the
+//!    follower replaces the copy that it staged.
 //!    Otherwise it sends the whole checkpoint, and a header document with an id other than the
 //!    staged one is what tells the follower that its staged checkpoint is dead: it discards the
 //!    staging and starts again.
@@ -103,10 +118,12 @@ use crate::bundle::document::write_document;
 use crate::bundle::document::Document;
 use crate::bundle::document::DocumentReader;
 use crate::bundle::Headers;
+use crate::bundle::PartSpan;
 use crate::storage::event_store;
+use crate::storage::event_store::BundleRow;
+use crate::storage::event_store::EventRow;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Position;
-use crate::storage::event_store::StoredEvent;
 use crate::storage::projection;
 use crate::storage::projection::ProjectionRow;
 use crate::storage::registry;
@@ -123,6 +140,13 @@ pub const MEDIA_TYPE: &str = "application/x-es-checkpoint";
 pub const CHECKPOINT_ID: &str = "es-meta-checkpoint-id";
 pub const LAST_LOG_ID: &str = "es-meta-checkpoint-last-log-id";
 pub const MEMBERSHIP: &str = "es-meta-checkpoint-membership";
+pub const BUNDLES: &str = "es-meta-checkpoint-bundles";
+pub const BUNDLE_LOG_INDEX: &str = "es-meta-bundle-log-index";
+pub const UNSTORED_DELETE_AFTER: &str = "es-meta-unstored-delete-after";
+pub const UNSTORED_RANGES: &str = "es-meta-unstored-ranges";
+pub const PART_START: &str = "es-meta-part-start";
+pub const BODY_START: &str = "es-meta-body-start";
+pub const PART_END: &str = "es-meta-part-end";
 pub const EVENTS: &str = "es-meta-checkpoint-events";
 pub const END_ID: &str = "es-meta-checkpoint-end-id";
 pub const LOG_INDEX: &str = "es-meta-log-index";
@@ -134,7 +158,8 @@ pub const PROJECTION_TYPE: &str = "es-meta-projection-type";
 pub const PROJECTION_ID: &str = "es-meta-projection-id";
 pub const SOURCE_INDEX: &str = "es-meta-source-index";
 
-/// Events per item of the leader's stream, and per read of its view.
+/// Bundles, with their events, per item of the leader's stream, and per read of its view; and
+/// projection rows per item.
 const SEND_PAGE: u64 = 32;
 
 /// The follower commits its staging once it holds this many events and projection rows together,
@@ -161,9 +186,10 @@ pub struct Source {
     id: Uuid,
     meta: SnapshotMeta<NodeId, Node>,
     view: View,
-    /// Counted on first use rather than when the view opens: `get_current_snapshot`, which opens
-    /// it, runs on the task that applies entries, and a count reads every row.
-    events: Option<u64>,
+    /// The bundle and event counts, counted on first use rather than when the view opens:
+    /// `get_current_snapshot`, which opens it, runs on the task that applies entries, and a count
+    /// reads every row.
+    counts: Option<(u64, u64)>,
     /// The projection types the registry lists, and their total row count, read on first use
     /// like `events`.
     projections: Option<(Vec<ProjectionType>, u64)>,
@@ -185,7 +211,7 @@ impl Source {
                 snapshot_id: id.to_string(),
             },
             view,
-            events: None,
+            counts: None,
             projections: None,
         }
     }
@@ -198,13 +224,25 @@ impl Source {
         &self.meta
     }
 
-    fn events(&mut self) -> Result<u64, LimboError> {
-        if let Some(events) = self.events {
-            return Ok(events);
+    /// How many bundles and events the checkpoint carries.
+    fn counts(&mut self) -> Result<(u64, u64), LimboError> {
+        if let Some(counts) = self.counts {
+            return Ok(counts);
         }
-        let events = event_store::count(&self.view, event_store::EVENTS_TABLE)?;
-        self.events = Some(events);
-        Ok(events)
+        let counts = (
+            event_store::count(&self.view, event_store::BUNDLES_TABLE)?,
+            event_store::count(&self.view, event_store::EVENTS_TABLE)?,
+        );
+        self.counts = Some(counts);
+        Ok(counts)
+    }
+
+    /// Adds the bundle and event counts to `headers`.
+    fn push_counts(&mut self, headers: &mut Headers) -> Result<(), LimboError> {
+        let (bundles, events) = self.counts()?;
+        headers.push(BUNDLES, bundles.to_string());
+        headers.push(EVENTS, events.to_string());
+        Ok(())
     }
 
     fn projections(&mut self) -> Result<&(Vec<ProjectionType>, u64), LimboError> {
@@ -246,7 +284,7 @@ impl Source {
             MEMBERSHIP,
             serde_json::to_string(&self.meta.last_membership).map_err(json_error)?,
         );
-        headers.push(EVENTS, self.events()?.to_string());
+        self.push_counts(&mut headers)?;
         headers.push(PROJECTION_ROWS, self.projection_rows()?.to_string());
         let mut out = Vec::new();
         write_document(&mut out, &Headers::new(), &headers, &body);
@@ -257,36 +295,67 @@ impl Source {
         let mut headers = Headers::new();
         headers.push(CHECKPOINT_ID, self.id.to_string());
         headers.push(END_ID, self.id.to_string());
-        headers.push(EVENTS, self.events()?.to_string());
+        self.push_counts(&mut headers)?;
         headers.push(PROJECTION_ROWS, self.projection_rows()?.to_string());
         let mut out = Vec::new();
         write_document(&mut out, &Headers::new(), &headers, &[]);
         Ok(out)
     }
 
-    /// The next page of event documents past `after`, and the position of the last one, or
-    /// `None` once there are no more.
+    /// The next page of bundle documents, each followed by its events' documents, for the events
+    /// past `after`; and the position past the last bundle sent, or `None` once there are no more.
+    ///
+    /// A page starts at the bundle at `after`'s log index, which is sent again with only its
+    /// events past `after`, unless `after` is already past every part of it.
     fn event_documents(
         &self,
         after: Option<Position>,
     ) -> Result<Option<(Vec<u8>, Position)>, LimboError> {
-        let page = event_store::read_page(&self.view, event_store::EVENTS_TABLE, after, SEND_PAGE)?;
+        let from = match after {
+            None => 0,
+            Some((index, u32::MAX)) => index.saturating_add(1),
+            Some((index, _)) => index,
+        };
+        let page =
+            event_store::read_bundles(&self.view, event_store::BUNDLES_TABLE, from, SEND_PAGE)?;
         let Some(last) = page.last() else {
             return Ok(None);
         };
-        let last = (last.log_index, last.part);
+        let last = event_store::end_of(last.log_index);
         let mut out = Vec::new();
-        for event in page {
-            let stored = stored_headers(&event.headers, &format!("event {}", event.id))?;
+        for bundle in page {
+            let after_part = match after {
+                Some((index, part)) if index == bundle.log_index => Some(part),
+                _ => None,
+            };
+            let events = event_store::rows_at(&self.view, bundle.log_index, after_part)?;
             let mut meta = Headers::new();
             meta.push(CHECKPOINT_ID, self.id.to_string());
-            meta.push(LOG_INDEX, event.log_index.to_string());
-            meta.push(PART, event.part.to_string());
-            meta.push(INGESTED_AT, event.ingested_at.to_string());
-            if let Some(delete_after) = event.delete_after {
-                meta.push(DELETE_AFTER, delete_after.to_string());
+            meta.push(BUNDLE_LOG_INDEX, bundle.log_index.to_string());
+            if let Some(at) = bundle.unstored_delete_after {
+                meta.push(UNSTORED_DELETE_AFTER, at.to_string());
             }
-            write_document(&mut out, &stored, &meta, &event.body);
+            if let Some(ranges) = &bundle.unstored_ranges {
+                meta.push(
+                    UNSTORED_RANGES,
+                    serde_json::to_string(ranges).map_err(json_error)?,
+                );
+            }
+            write_document(&mut out, &Headers::new(), &meta, &bundle.bytes);
+            for event in events {
+                let mut meta = Headers::new();
+                meta.push(CHECKPOINT_ID, self.id.to_string());
+                meta.push(LOG_INDEX, event.log_index.to_string());
+                meta.push(PART, event.part.to_string());
+                meta.push(PART_START, event.span.start.to_string());
+                meta.push(BODY_START, event.span.body_start.to_string());
+                meta.push(PART_END, event.span.end.to_string());
+                meta.push(INGESTED_AT, event.ingested_at.to_string());
+                if let Some(delete_after) = event.delete_after {
+                    meta.push(DELETE_AFTER, delete_after.to_string());
+                }
+                write_document(&mut out, &Headers::new(), &meta, &[]);
+            }
         }
         Ok(Some((out, last)))
     }
@@ -561,26 +630,64 @@ impl Document {
         Ok((projection_type, row))
     }
 
-    /// The event this document carries. Its stored headers are every header except the framing
-    /// `Content-Length`, which comes first, and the `es-meta-*` bookkeeping.
-    fn event(self) -> Result<StoredEvent, ReceiveError> {
-        let stored = self.stored_headers();
+    /// The bundle this document carries: its body is the bundle's stored bytes.
+    fn bundle(self) -> Result<BundleRow, ReceiveError> {
+        Ok(BundleRow {
+            log_index: self.parsed(BUNDLE_LOG_INDEX)?,
+            unstored_delete_after: match self.headers.get(UNSTORED_DELETE_AFTER) {
+                None => None,
+                Some(_) => Some(self.parsed(UNSTORED_DELETE_AFTER)?),
+            },
+            unstored_ranges: match self.headers.get(UNSTORED_RANGES) {
+                None => None,
+                Some(_) => Some(self.json(UNSTORED_RANGES)?),
+            },
+            bytes: self.body.to_vec(),
+        })
+    }
+
+    /// The event this document describes, which is stored in `stored_in`. Its stored headers are
+    /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them.
+    fn event(self, stored_in: &BundleRow) -> Result<EventRow, ReceiveError> {
+        let log_index: u64 = self.parsed(LOG_INDEX)?;
+        if log_index != stored_in.log_index {
+            return Err(malformed(format!(
+                "an event at log index {log_index} follows the bundle at {}",
+                stored_in.log_index
+            )));
+        }
+        let span = PartSpan {
+            start: self.parsed(PART_START)?,
+            body_start: self.parsed(BODY_START)?,
+            end: self.parsed(PART_END)?,
+        };
+        if !(span.start <= span.body_start && span.body_start <= span.end)
+            || span.end > stored_in.bytes.len()
+        {
+            return Err(malformed(format!(
+                "the event at log index {log_index} has range {span:?}, outside its bundle of {} \
+                 bytes",
+                stored_in.bytes.len()
+            )));
+        }
+        let stored = bundle::part_headers(&stored_in.bytes, span).map_err(|e| {
+            malformed(format!(
+                "the event at log index {log_index} does not parse from its bundle: {e}"
+            ))
+        })?;
         let field = |name: &str| {
             stored.get(name).map(str::to_string).ok_or_else(|| {
-                malformed(format!(
-                    "the event at {LOG_INDEX} {:?} has no {name}",
-                    self.headers.get(LOG_INDEX)
-                ))
+                malformed(format!("the event at log index {log_index} has no {name}"))
             })
         };
-        Ok(StoredEvent {
+        Ok(EventRow {
             id: field(bundle::ES_ID)?,
-            log_index: self.parsed(LOG_INDEX)?,
+            log_index,
             part: self.parsed(PART)?,
             topic: field(bundle::ES_TOPIC)?,
             event_kind: field(bundle::ES_EVENT_KIND)?,
             headers: serde_json::to_vec(&stored).map_err(storage)?,
-            body: self.body.to_vec(),
+            span,
             ingested_at: self.parsed(INGESTED_AT)?,
             delete_after: match self.headers.get(DELETE_AFTER) {
                 None => None,
@@ -614,22 +721,27 @@ struct Batch {
     id: Uuid,
     through: Option<Position>,
     last_log_id: Option<LogId<NodeId>>,
-    events: Vec<StoredEvent>,
+    bundles: Vec<BundleRow>,
+    events: Vec<EventRow>,
     rows: Vec<(ProjectionType, ProjectionRow)>,
     bytes: usize,
 }
 
 impl Batch {
     fn is_full(&self) -> bool {
-        self.events.len() + self.rows.len() >= STAGE_BATCH_DOCUMENTS
+        self.bundles.len() + self.events.len() + self.rows.len() >= STAGE_BATCH_DOCUMENTS
             || self.bytes >= STAGE_BATCH_BYTES
     }
 
     async fn commit(&mut self, db: &Handle) -> Result<(), ReceiveError> {
-        if self.events.is_empty() && self.rows.is_empty() {
+        if self.bundles.is_empty() && self.events.is_empty() && self.rows.is_empty() {
             return Ok(());
         }
         let tx = db.begin().await.map_err(storage)?;
+        for row in self.bundles.drain(..) {
+            event_store::insert_bundle(&tx, event_store::STAGING_BUNDLES_TABLE, row)
+                .map_err(storage)?;
+        }
         for event in self.events.drain(..) {
             event_store::stage(&tx, event).map_err(storage)?;
         }
@@ -681,6 +793,7 @@ where
 
     let header = next_document(&mut reader, &mut body, idle, "no header document").await?;
     let id: Uuid = header.parsed(CHECKPOINT_ID)?;
+    let bundles: u64 = header.parsed(BUNDLES)?;
     let events: u64 = header.parsed(EVENTS)?;
     let meta = SnapshotMeta {
         last_log_id: header.json(LAST_LOG_ID)?,
@@ -725,11 +838,14 @@ where
         id,
         through,
         last_log_id: meta.last_log_id,
+        bundles: Vec::new(),
         events: Vec::new(),
         rows: Vec::new(),
         bytes: 0,
     };
     let mut previous: Option<Position> = None;
+    // The bundle whose events the stream is sending: every event document follows its bundle's.
+    let mut current: Option<BundleRow> = None;
     loop {
         let doc = match next_document(
             &mut reader,
@@ -758,16 +874,25 @@ where
         }
         if doc.headers.contains(END_ID) {
             let end_id: Uuid = doc.parsed(END_ID)?;
+            let end_bundles: u64 = doc.parsed(BUNDLES)?;
             let end_events: u64 = doc.parsed(EVENTS)?;
             let end_rows: u64 = doc.parsed(PROJECTION_ROWS)?;
             batch.commit(db).await?;
-            let (staged, staged_rows) = {
+            let (staged_bundles, staged, staged_rows) = {
                 let conn = db.read().await.map_err(storage)?;
                 (
+                    event_store::count(&conn, event_store::STAGING_BUNDLES_TABLE)
+                        .map_err(storage)?,
                     event_store::count(&conn, event_store::STAGING_TABLE).map_err(storage)?,
                     projection::count_staged(&conn).map_err(storage)?,
                 )
             };
+            if end_bundles != bundles || staged_bundles != bundles {
+                return Err(malformed(format!(
+                    "the end document counts {end_bundles} bundles; checkpoint {id} promised \
+                     {bundles}, and {staged_bundles} are staged"
+                )));
+            }
             if end_id != id || end_events != events || staged != events {
                 return Err(malformed(format!(
                     "the end document names checkpoint {end_id} with {end_events} events; \
@@ -797,7 +922,30 @@ where
             }
             continue;
         }
-        let event = doc.event()?;
+        if doc.headers.contains(BUNDLE_LOG_INDEX) {
+            let bundle = doc.bundle()?;
+            if current
+                .as_ref()
+                .is_some_and(|current| bundle.log_index <= current.log_index)
+            {
+                return Err(malformed(format!(
+                    "bundle {} is not past bundle {:?}",
+                    bundle.log_index,
+                    current.map(|current| current.log_index)
+                )));
+            }
+            batch.bytes += bundle.bytes.len();
+            batch.bundles.push(bundle.clone());
+            current = Some(bundle);
+            if batch.is_full() {
+                batch.commit(db).await?;
+            }
+            continue;
+        }
+        let Some(stored_in) = &current else {
+            return Err(malformed("an event document before any bundle document"));
+        };
+        let event = doc.event(stored_in)?;
         let position = (event.log_index, event.part);
         if previous.is_some_and(|previous| position <= previous) {
             return Err(malformed(format!(
@@ -811,7 +959,6 @@ where
             continue;
         }
         batch.through = Some(position);
-        batch.bytes += event.body.len();
         batch.events.push(event);
         if batch.is_full() {
             batch.commit(db).await?;
