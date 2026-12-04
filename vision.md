@@ -603,8 +603,11 @@ new**: it's just an application using the callback API
 `event-sorcerer-sdk` already needs for local/mobile consumers (Library
 layering) — which is exactly why the mobile "native-code-via-SDK"
 story from an earlier draft of this section was already, unknowingly,
-describing External with native execution. `api`'s own "current
-health" projector (Observability), embedded and using this same direct
+describing External with native execution. ~~`api`'s own~~ The "current
+health" projector (Observability) **(superseded, while re-grilling
+`metrics-as-events-convention`: it lives in `event-sorcerer-sdk-metrics`,
+not `api`; see
+`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)**, embedded and using this same direct
 callback API rather than looping back over HTTP to itself, is the
 first concrete instance of this pattern and doubles as the reference
 implementation for how any other `event-sorcerer-sdk` consumer hooks
@@ -1361,14 +1364,20 @@ already has, with no new backend mechanism required:
   history even if a projector's own local state is lost; and no
   operator response to a health signal (scaling in a learner replica,
   say) happens on a timescale where microseconds-vs-milliseconds could
-  possibly matter. Composed in `api` (not `event-sorcerer-sdk` itself),
-  using the SDK's direct in-process callback API rather than looping
+  possibly matter. ~~Composed in `api` (not `event-sorcerer-sdk` itself),~~
+  **Superseded, while re-grilling `metrics-as-events-convention`: the
+  projector lives in `event-sorcerer-sdk-metrics`, beside the emitter,
+  as a second opt-in piece, so that an alternative `api` still gets
+  it; our `api` only starts it for each group it hosts and serves the
+  projection through its ordinary routes (see
+  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).**
+  It uses the SDK's direct in-process callback API rather than looping
   back over HTTP — so `event-sorcerer-sdk` embedders who don't want
   metrics collection at all (avoiding its own measurement overhead)
   never pay for it (emission itself follows the same rule: the SDK
   exposes only the hooks, and the separate `event-sorcerer-sdk-metrics`
   crate implements emission; see
-  `docs/adr/0013-metrics-emission-lives-in-a-separate-crate.md`), and this becomes the reference implementation for
+  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`), and this becomes the reference implementation for
   external-but-embedded native projectors generally (In-process
   projectors).
 
@@ -1437,7 +1446,7 @@ while re-grilling `metrics-as-events-convention`: `event-sorcerer-sdk`
 exposes the hooks into the raft/storage state, and the separate
 `event-sorcerer-sdk-metrics` crate implements emission, so embedders
 that don't depend on it pay nothing at run time (see
-`docs/adr/0013-metrics-emission-lives-in-a-separate-crate.md`)** — and the admin UI is
+`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`)** — and the admin UI is
 just an ordinary, admin-scoped consumer of the public surface, the
 same way the replicator is just an ordinary consumer of it. No
 backdoor into the core needed. Admin-only visibility into group

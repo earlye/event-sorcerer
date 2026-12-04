@@ -150,4 +150,17 @@ This closes out `metrics-as-events-convention`'s design work.
   needed only for values that the public API cannot see (for example,
   storage write rates). This supersedes the 2026-07-17 entry saying
   that the SDK spawns the task from `new()`/`bootstrap()`. Recorded in
-  `docs/adr/0013-metrics-emission-lives-in-a-separate-crate.md`.
+  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
+- Q: Where does the "current health" projector live? (`vision.md`'s
+  Observability section and the 2026-07-17 entry put it in `api`.) —
+  A: In `event-sorcerer-sdk-metrics`, beside the emitter, as a second
+  opt-in piece. It does not belong in `api` for the same reason as
+  the emitter: the SDK/`api` split exists so that someone can provide
+  an alternative `api`, and an alternative `api` must still get the
+  health projection (which admin-ui-generic-projection-view and
+  minimal-admin-scoped-authz depend on). Our `api` only starts both
+  pieces for each group it hosts and serves the projection through
+  its ordinary routes. It stays External tier. This supersedes the
+  2026-07-17 entry's "composed in `api`" placement; the user noted
+  that their thinking has moved on since that grill. Recorded in
+  `docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`.
