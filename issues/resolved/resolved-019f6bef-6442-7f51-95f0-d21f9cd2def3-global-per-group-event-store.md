@@ -166,7 +166,7 @@ deleted.
 **Retroactive TTL changes are still possible — per-event TTL isn't a
 one-way door, it just makes them explicit instead of implicit.**
 *(Moved to
-`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+`resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
 on 2026-11-25.)* Changing a topic's TTL config alone only affects future ingestions
 (the safe default). An operator wanting existing rows to also pick up
 a new retention needs a separate, opt-in action: `topic.changed { ttl:
@@ -198,7 +198,7 @@ one shared table. Everything therefore lives here.
 everything else, including the topic-metadata registry itself, is
 discoverable by reading the event stream, not special-cased.**
 *(The registry and `topic.created` moved to
-`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+`resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
 on 2026-11-25.)* Those
 two are structurally required by RAFT and event-sourcing directly (a
 RAFT group needs a log; event-sourcing needs an event stream); nothing
@@ -266,7 +266,7 @@ rows if a registry exists.
 **The topic registry may be an optimization, not a source of truth.**
 *(This paragraph and the next, on auto-declaring unknown topics, moved
 to
-`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
+`resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
 on 2026-11-25.)* Reframing worth keeping: the registry is an *index* over topic
 existence, and an index is never mandatory. Omit it and "list topics"
 degrades to `SELECT DISTINCT topic FROM events` — fine for a LAN game
@@ -376,7 +376,7 @@ Moved out:
   this issue's reverse-lookup function.
 - `topic.created`, `topic.changed { ttl, recalculateExisting:
   relative|absolute }` and the topic registry, to
-  `issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
+  `resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
 
 Summary before the 2026-11-25 rescope: the reverse-links schema (`link_edges`), wire exposure (`GET
 .../{id}/links[/{key}]`), per-event TTL (`delete-after`, superseding
