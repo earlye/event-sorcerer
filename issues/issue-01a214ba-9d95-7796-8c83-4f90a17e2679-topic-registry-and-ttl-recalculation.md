@@ -95,11 +95,13 @@ has the reasons.
 - **The topic registry.** It is the projection type `es_topics`, stored
   in `es_topics_projections`. Its name is reserved, and a
   `topic.created { name: "es_topics", asProjection: true }` is Applied
-  only when an earlier part of the same bundle is an Applied
-  `group.created`
+  only in the group's first application entry, which is normally its
+  bootstrap bundle
   (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
-  Gate 1 checks the bundle as an advisory early rejection. `apply()`
-  decides, using a flag that lasts for one entry.
+  `apply()` decides, using a persistent `bootstrapped` fact in
+  `es_group_config` that it writes at the end of the group's first
+  application entry. Gate 1 does not check the declaration, because
+  only `apply()` knows which entry is first.
 - **The registry is loaded** exactly when `es_topics` has been declared.
   Without it:
   - `topic.created { asProjection: true }` is Rejected (part-scoped).
@@ -222,3 +224,7 @@ Implement the in-scope list above. The projections-api issue (branch
   - `es_topics` is the one exception to the `es`/`es_*` name ban. It may be declared only in a bundle where an earlier part is an Applied `group.created`. Gate 1 checks the bundle as an advisory early rejection, and `apply()` decides, with a flag that lasts for one entry. There is no persistent flag in the validator.
   - This reverses part of the answer to the question on what "a registry is loaded" means: a group that bootstraps without the registry can never declare it later, so backfill does not arise.
   - Recorded in `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
+
+### 2026-12-04
+
+- Q: The bootstrap-only rule leaks when the group is bootstrapped without `group.created` or the bootstrap `group.created` is evicted. Infinite TTL for `group.created`, a persistent fact, or a documented gap? — A: A persistent `bootstrapped` fact in `es_group_config`, written at the end of the group's first applied entry; `es_topics` is declarable only while it is absent. Infinite TTL was rejected because the governing TTL is a ceiling on every event, and because it would not close gap (a).

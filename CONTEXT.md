@@ -57,10 +57,10 @@ by being published to. **As registry metadata** it is a row in the
 **topic registry**, the reserved `es_topics` projection that
 `topic.created` and `topic.changed` maintain. The row carries the
 topic's name, whether it is a projection type, and its TTL. The first
-sense needs no bootstrap. The second does: only the group-bootstrap
-bundle can declare the registry, and a group whose bootstrap bundle
-carries `group.created` but no registry never has registry rows (ADR
-0013, which also covers groups bootstrapped without `group.created`).
+sense needs no bootstrap. The second does: only the group's first
+application entry, normally its bootstrap bundle, can declare the
+registry, and a group whose first entry does not declare it never has
+registry rows (ADR 0013).
 A third case is a control submission that
 names a real topic but is never stored in it. A TTL chunk is today's
 only instance: its `es-topic` is the group-topic, a real stream, but
