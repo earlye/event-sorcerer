@@ -77,7 +77,8 @@ topic, before demuxing.
 **Topic/projection-type metadata is a projection, not special RAFT
 state.** A topic's name and RBAC (who may read/write it) are entity
 data like any other projection — servable through the ordinary
-`GET /projections/v1/{group}/topic/{id}` API, not hidden behind an
+`GET /topics/v1/{group}/topics/entry/{id}` API (formerly
+`GET /projections/v1/{group}/topic/{id}`), not hidden behind an
 internal-only path. What's special is *placement tier*, not table
 category: topic/projection-type metadata needs the **Atomic** tier
 (vision.md's In-process projectors section — every replica
@@ -109,7 +110,8 @@ update can't be one transaction across two files). Instead:
 - `{topic-id}_events` — per-topic demuxed event tables, populated by
   `apply()` reading `raft_events`.
 - `{type-id}_projections` — per-projection-type tables, written either
-  externally (`PUT`, the default/External tier) or atomically by
+  externally (a `projection-entry.upserted` event, formerly `PUT`;
+  the default/External tier) or atomically by
   `apply()` (Atomic/Durable-Relayed tiers).
 
 > **Updated 2026-09-25 (single-turso-db-per-group grill):** superseded

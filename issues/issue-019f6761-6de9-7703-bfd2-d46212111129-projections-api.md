@@ -22,7 +22,11 @@ dropped. The Grill Log below uses the older kind names
 `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
 None of this exists in the codebase today — there is no projection
-store, no projector-facing write path, and no read path. The admin
+store, no projector-facing write path, and no read path. (Checked
+2026-12-03: only TTL eviction from `{type}_projections` exists, and
+nothing creates those tables. A `projection-entry.upserted` part
+posted today is stored as an ordinary row in `es_events`, which ADR
+0010 decision 2 forbids. `GET /topics/v1/...` serves only events.) The admin
 UI's "group topology with member health/metrics graphs" view is
 described in vision.md's Observability section as "a live view over a
 metrics topic plus a 'current health' projection built from it, exactly
@@ -62,16 +66,49 @@ continues.
 
 ## Next steps
 
-`PUT` no longer exists as its own endpoint — projection writes (and
-deletes) are now ordinary `POST /events/v1/{group}` traffic (see Grill
-Log). Write concurrency, full-replace semantics, projection-type
-granularity, and deletion are all settled. Still open: `?query=`/
-field-selection grammar (tracked separately,
-`issue-019f6c0c-...-query-filter-grammar.md`). The consequence-check
-of the topics/projections unification is settled in
-`docs/adr/0010-topics-and-projection-types-are-one-concept.md`
-(2026-11-29). This issue's own design work is otherwise done — remaining work is
-implementation, not further grilling.
+**Blocked on the topic registry,**
+`issue-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
+A topic becomes a projection type only through `topic.created {
+asProjection: true }`, so there is nothing to write into until that
+lands. The design is settled (see the 2026-12-03 Grill Log); what
+remains is implementation.
+
+Work division agreed with the registry session (tentative until its
+own grill confirms it):
+
+- **Registry builds:** topic-name validation and the topic-to-table
+  mapping (including rejecting names that would collide with the
+  reserved `es_` table prefix — call this, not `ttl::projection_table`
+  directly); creating `{type}_projections` when `topic.created {
+  asProjection: true }` is applied; a shared helper that upserts or
+  deletes a row under the `es-source-index` guard; a lookup that says
+  whether a topic is a projection type. Checkpoint support for
+  `*_projections` must ship with whichever issue lands first —
+  probably the registry, since this one is blocked on it; not yet
+  confirmed.
+- **This issue builds:**
+  1. `projection-entry.upserted` / `.deleted` and `es-source-index`
+     constants; Gate 1 requires the header on every
+     `projection-entry.*` part and checks that it is a non-negative
+     integer.
+  2. An `apply_part` branch that calls the registry's helper, writes
+     nothing to `es_events` (no duplicate check, no link edges), and
+     records a write that loses the guard as Applied. A
+     `turso-conformance` claim test for `ON CONFLICT ... DO UPDATE
+     ... WHERE`.
+  3. Reads on `/topics/v1/{group}/{topic}[/entry/{id}]` for projection
+     types: `es-id` order, `after`/`length` paging, 400 for
+     `since`/`until`/`?query=`, rows shaped as `multipart/mixed` parts.
+  4. `/ws/v1` subscriptions to a projection type: buffer the live feed
+     of applied projection writes, send current rows, drain, continue;
+     resend current rows if the buffer overflows.
+  5. Checkpoint support, if the registry did not take it.
+
+Out of scope, tracked elsewhere: `?query=` filtering, `order by`, and
+`left-view` (`issue-019f6c0c-...-query-filter-grammar.md`); per-type
+`consensus: bypass`
+(`issue-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`);
+indexed or unique projected fields (registry `fields`).
 
 ## Grill Log
 
@@ -223,3 +260,13 @@ projection feature is built beyond TTL eviction from
   some projected fields indexed and/or unique. That belongs with the
   registry's per-type `fields` declaration and the query grammar, not
   here.
+- Q: How does a `/ws/v1` subscription to a projection type avoid losing
+  a write that commits while the current rows are being read? — A:
+  Attach the subscriber to the live feed first and buffer its
+  messages, then send the current rows, then drain the buffer and
+  continue live. A write that shows up in both is harmless: every write
+  is a full replace carrying `es-source-index`, and the client keeps
+  the higher one. If the buffer overflows, the server sends the current
+  rows again (ADR 0010 decision 3). The subscribe message is the same
+  one used for an ordinary topic; the registry lookup decides which
+  kind of subscription the server sets up.
