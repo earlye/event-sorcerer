@@ -30,10 +30,10 @@ pub const GOVERNING_TTL_KEY: &str = "governing-ttl-millis";
 /// How long `apply()` keeps the bytes of a bundle's parts that never become events (control parts,
 /// rejected parts of a non-atomic bundle, duplicates, and every part of an atomic bundle that a
 /// rejection rolled back), in milliseconds from the bundle's `es-ingested-at` as a decimal string,
-/// clamped by the bundle's governing TTL. Unset means that
-/// they are overwritten when the bundle is applied. Keeping them is useful for debugging. The
-/// value that `apply()` reads is the one in force when it applies the bundle, so every member
-/// decides the same way; see `crate::storage::event_store::BundleRow`.
+/// clamped by the bundle's governing TTL. Unset means that they are overwritten when the bundle
+/// is applied. Keeping them is useful for debugging. The value that `apply()` reads is the one in
+/// force when it applies the bundle, so every member decides the same way; see
+/// `crate::storage::event_store::BundleRow`.
 pub const UNSTORED_PART_RETENTION_KEY: &str = "unstored-part-retention-millis";
 
 /// The group's human-readable name. Metadata, not an identifier.
