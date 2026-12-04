@@ -22,6 +22,7 @@ use openraft::ServerState;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::bootstrap::wait_until_bootstrapped;
 use crate::forwarder::deliver;
 use crate::sample::LeaderView;
 use crate::sample::MemberReplication;
@@ -78,6 +79,9 @@ impl Drop for EmitterHandle {
 /// Starts sampling `node` and delivering each sample through `forwarder`. Opt-in: nothing in the
 /// SDK calls this. Run it on every node of the group, so that every node reports.
 ///
+/// It samples nothing until `node` has applied its group's bootstrap fact
+/// ([`crate::bootstrap`]), so a group that nothing has written to reports no metrics.
+///
 /// The task ends by itself when the node's raft stops.
 pub fn spawn_emitter(
     node: Arc<EventSorcererNode>,
@@ -95,6 +99,9 @@ async fn run(
     config: EmitterConfig,
 ) {
     let mut watch = node.raft.metrics();
+    if !wait_until_bootstrapped(&node, &mut watch, "metrics emitter").await {
+        return;
+    }
     let mut last = TransitionKey::of(&watch.borrow_and_update());
     let mut tracker = ReplicationTracker::new(config.down_after);
     let mut ticker = tokio::time::interval(config.interval.max(MIN_INTERVAL));

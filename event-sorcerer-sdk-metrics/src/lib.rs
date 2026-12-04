@@ -16,7 +16,15 @@
 //! - [`spawn_health_projector`] folds the `metrics` topic into each node's current health and
 //!   writes `health.updated` events to `es-topic: health` ([`health`] documents them). The
 //!   embedder decides where it runs, for example only while its node leads ([`while_leader`]).
+//!
+//! Neither the emitter nor the health projector writes anything until its node has applied the
+//! group's `bootstrapped` fact, which `apply()` records with the group's first application
+//! entry. Only that entry may declare the topic registry, so a sample written first would stop
+//! the operator's bootstrap bundle from declaring it ([`bootstrap`] documents the wait). Metrics
+//! are for watching groups that are running, not for debugging a group that cannot get past
+//! bootstrap, so a group that nothing has written to reports no metrics, by design.
 
+pub mod bootstrap;
 pub mod emitter;
 pub mod forwarder;
 pub mod health;

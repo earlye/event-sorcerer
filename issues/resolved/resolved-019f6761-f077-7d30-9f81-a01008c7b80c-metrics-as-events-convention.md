@@ -287,3 +287,21 @@ This closes out `metrics-as-events-convention`'s design work.
   node's only record. A projector rebuild folds whatever samples
   remain; its verdicts use only each node's latest sample and the
   last few intervals, so expired samples do not change them.
+- Q: Metrics start as soon as a node has a leader, so a
+  `metrics.sampled` sample can commit before the operator's bootstrap
+  bundle. The sample then becomes the group's first application entry,
+  and the bundle's `topic.created { es_topics }` is Rejected, so the
+  group never gets a topic registry (ADR 0013). How should that race
+  be closed? The options were: (1) the emitter and the health
+  projector wait until their node has applied the group's
+  `bootstrapped` fact; (2) `api` starts metrics only after
+  `spawn_bootstrap` has submitted the bundle, which does not cover a
+  node that bootstraps through `/cluster/{group}/init` or a group
+  initialized elsewhere; (3) metrics samples do not count as the
+  group's first entry in `apply()`, which changes the SDK's
+  first-entry rule for one event kind. — A: Option 1. Metrics are for
+  monitoring and troubleshooting long-running groups, not for
+  debugging a fresh group, and a group that cannot get past
+  bootstrapping shows errors in the log quickly anyway. Accepted
+  consequence: a group initialized with no bundle reports no metrics
+  until something writes to it. Recorded in ADR 0014.

@@ -14,6 +14,17 @@ The first version needs no new hook in the SDK: `node.raft` (openraft's metrics 
 `node.submit_bundle()` and `node.read_after()` are public. A hook trait is
 added only for values that the public API cannot see, such as storage write rates.
 
+The emitter and the health projector write nothing until their node has applied the group's
+`bootstrapped` fact. `apply()` records that fact with the group's first application entry, and
+only that entry may declare the topic registry
+(`0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`). Metrics start as
+soon as a node has a leader, which is before an operator's bootstrap bundle commits, so without
+the wait a sample could become the first entry, and the bundle's declaration of the registry
+would be Rejected for the group's whole life. Each piece checks the group configuration once at
+start and again whenever `last_applied` changes on the metrics watch channel, and stops checking
+once it has seen the fact, since the fact is never removed. The fact is replicated through the
+log, so a follower that has applied it can forward a sample to a leader that has applied it too.
+
 The reasons:
 
 1. **Embedders that don't want metrics pay nothing at run time.** An embedder that does not
@@ -63,6 +74,11 @@ The reasons:
   depend only on each node's latest sample and on samples from the last few intervals, so
   samples older than 14 days do not change them. A node with no sample left is simply not
   re-judged, and its last health record stands.
+- **A group that nothing has written to reports no metrics, by design.** A group initialized
+  without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
+  has no samples and no health records. Metrics are for monitoring and troubleshooting groups
+  that are running, not for debugging a new one. A group that cannot get past bootstrap shows
+  its errors in the log quickly anyway.
 
 ## Follow-ups
 
@@ -71,7 +87,3 @@ The reasons:
   14-day per-topic TTL on `metrics` should replace the `es-ttl` that the emitter stamps on every
   sample. A per-topic TTL needs the group's registry, which only the group's first application
   entry can declare, so the per-sample header would still be needed in groups without one.
-- In a new group, a sample from the emitter can commit before the bootstrap bundle does. The
-  sample then becomes the group's first application entry, and the bundle's declaration of the
-  registry is Rejected for the group's whole life (ADR 0013, Consequences). Decide whether the
-  emitter and the health projector should wait until the group's `bootstrapped` fact exists.

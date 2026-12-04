@@ -3898,6 +3898,13 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     };
     let metrics = start_metrics();
     let members: std::collections::BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
+    // Metrics wait until the group is bootstrapped, so something has to write to it first.
+    agreed_leader(&nodes.iter().collect::<Vec<_>>())
+        .await
+        .node
+        .submit_bundle(one_event(b"bootstrap"))
+        .await
+        .expect("the group's first entry");
 
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -3998,4 +4005,92 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     })
     .await
     .expect("the restarted projector reports a stopped follower down");
+}
+
+/// Metrics run from the moment a group has a leader, but write nothing until the group is
+/// bootstrapped, so a bootstrap bundle that arrives several sampling intervals later is still the
+/// group's first application entry and may declare the topic registry (ADR 0013).
+#[tokio::test]
+async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() {
+    use event_sorcerer_sdk::topic;
+    use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
+    use event_sorcerer_sdk_metrics::METRICS_TOPIC;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19404, &dir.path().join("a"), None).await;
+    let _metrics = api::metrics::start(node.node.clone(), Duration::from_millis(100), None)
+        .expect("start metrics");
+
+    // Ten sampling intervals with a leader and no entry: before the gate, the first sample
+    // became the group's first entry here.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(node.node.read_events().await.expect("read").is_empty());
+    assert!(!node
+        .node
+        .group_config()
+        .await
+        .expect("config")
+        .contains_key(group_config::BOOTSTRAPPED_KEY));
+
+    let part = |kind: &'static str, id: String, body: &str| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id);
+        headers.push(bundle::ES_TOPIC, node.node.group_id.to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(headers, body.as_bytes().to_vec())
+    };
+    let response = node
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                part(
+                    group_config::GROUP_CREATED,
+                    node.node.group_id.to_string(),
+                    "{}",
+                ),
+                part(
+                    topic::TOPIC_CREATED,
+                    Uuid::now_v7().to_string(),
+                    r#"{"name":"es_topics","asProjection":true}"#,
+                ),
+            ],
+        ))
+        .await
+        .expect("submit the bootstrap bundle");
+    let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
+    assert_eq!(outcomes, [Outcome::Applied, Outcome::Applied]);
+    assert!(
+        node.node
+            .lookup_topic(topic::REGISTRY_TYPE)
+            .await
+            .expect("lookup")
+            .is_some(),
+        "the group has a topic registry"
+    );
+    assert_eq!(
+        node.node
+            .group_config()
+            .await
+            .expect("config")
+            .get(group_config::BOOTSTRAPPED_KEY),
+        Some(&response.index.to_string()),
+        "the bootstrap bundle is the group's first application entry"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let events = node.node.read_events().await.expect("read");
+            if events
+                .iter()
+                .any(|e| e.topic == METRICS_TOPIC && e.event_kind == METRICS_SAMPLED)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("metrics samples appear once the group is bootstrapped");
 }

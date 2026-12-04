@@ -54,6 +54,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::task::JoinHandle;
 
+use crate::bootstrap::wait_until_bootstrapped;
 use crate::forwarder::deliver;
 use crate::sample::Role;
 use crate::sample::Sample;
@@ -311,6 +312,9 @@ impl Drop for HealthProjectorHandle {
 /// Starts the health projector for `node`'s group. It reads through `node` and writes health
 /// records through `forwarder`, while `active` holds. Opt-in: nothing in the SDK calls this.
 ///
+/// It reads and writes nothing until `node` has applied its group's bootstrap fact
+/// ([`crate::bootstrap`]).
+///
 /// The task ends by itself when the node's raft stops.
 pub fn spawn_health_projector(
     node: Arc<EventSorcererNode>,
@@ -330,6 +334,9 @@ async fn run(
     active: ActivePredicate,
 ) {
     let mut watch = node.raft.metrics();
+    if !wait_until_bootstrapped(&node, &mut watch, "health projector").await {
+        return;
+    }
     let mut follow: Option<Follow> = None;
     loop {
         let (is_active, applied, stopped) = {
