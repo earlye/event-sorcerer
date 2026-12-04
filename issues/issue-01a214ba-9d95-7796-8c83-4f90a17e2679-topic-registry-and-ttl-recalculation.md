@@ -145,3 +145,4 @@ registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
 - Q: Should indexed/unique projected fields (natural-key lookup, raised by projections-api) be part of this issue? — A: No. They move to a new "projection schema" issue.
   - For now, projected entities are stored as unstructured MIME documents. Eventually they will optionally be marshalled to and from regular SQL tables.
   - So `topic.created` carries no `fields` map in this issue, and the generic admin-UI projection view has no schema to introspect yet.
+- Q: Who adds checkpoint support for `*_projections`? — A: This issue. Checkpoints carry every table that the registry lists as a projection type, not only `topics_projections`. Without it, a member that installs a snapshot would lose the registry and compute different `delete_after` values. projections-api gets it for free.
