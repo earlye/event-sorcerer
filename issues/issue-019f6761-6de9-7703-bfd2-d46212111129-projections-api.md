@@ -158,3 +158,24 @@ implementation, not further grilling.
 This closes out `projections-api`'s design work — remaining open items
 (`?query=` grammar, the unification consequences) live in their own
 tracked issues, not here.
+
+### 2026-12-03
+
+Implementation scoping, after a code check found that nothing of the
+projection feature is built beyond TTL eviction from
+`{type}_projections`.
+
+- Q: What is in scope for this issue? — A: The write path (upsert and
+  delete in `apply()` with the `es-source-index` ordering guard),
+  creating and naming the tables, projection rows in checkpoints, the
+  two `/topics/v1` read routes, and subscribing to a projection type on
+  `/ws/v1` (current rows, then the live upserts and deletes, and the
+  current rows again for a subscriber that falls behind). Out of scope:
+  `?query=` filtering and `projection-entry.left-view` (they wait for
+  the grammar issue), and the per-type `consensus: bypass` opt-out,
+  which needs per-type configuration that only the topic registry can
+  hold. Bypass gets its own issue; until then every projection write
+  goes through consensus, the ADR 0010 default. The subscription can't
+  reuse the existing `/ws/v1` feed, because that feed pages through
+  `es_events` and ADR 0010 decision 2 keeps upserts out of it; it needs
+  a live feed of applied projection writes.
