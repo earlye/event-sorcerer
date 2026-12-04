@@ -37,10 +37,14 @@
 //! - `GET /topics/v1/{group}/{topic}/entry/{id}` returns one row as its envelope, as a point
 //!   lookup of an event does, or 404 when there is no such row. `{id}` need not be a UUID: the
 //!   registry's own rows use topic names as ids.
+//! - `GET /topics/v1/{group}/{topic}/entry/{id}/links` is a 404: a projection write stores no
+//!   link edges (ADR 0010 decision 2).
 //!
 //! Each row is shaped like the `projection-entry.upserted` that wrote it: `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.upserted` and `es-source-index`, then the stored envelope
-//! headers, then the stored body (`upserted_part`). `after` on an ordinary topic is a 400.
+//! headers, then the stored body (`upserted_part`). The registry's rows, `es_topics`, are written
+//! by the topic control events rather than by an upsert, and are shaped the same way. `after` on
+//! an ordinary topic is a 400.
 //!
 //! These are one-shot reads. A client that wants history followed by live events subscribes on
 //! the WebSocket (`super::ws`), which takes the same `since`, `until` and `length` bounds.
@@ -75,6 +79,7 @@ use event_sorcerer_sdk::storage::event_store::EventRange;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::projection::ProjectionRow;
 use event_sorcerer_sdk::storage::StoredEvent;
+use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
@@ -111,7 +116,7 @@ async fn read_one(
             .await
             .map_err(|e| internal(OP, &topic, e))?
             .ok_or_else(|| not_found(&topic, &id))?;
-        let part = upserted_part(&topic, &row).map_err(|e| internal(OP, &topic, e))?;
+        let part = upserted_part(&projection_type, &row).map_err(|e| internal(OP, &topic, e))?;
         return envelope_response(&row.id, part.headers, part.body.into_owned())
             .map_err(|e| internal(OP, &topic, e));
     }
@@ -251,7 +256,7 @@ async fn read_range(
             .map_err(|e| internal(OP, &topic, e))?;
         let parts = rows
             .iter()
-            .map(|row| upserted_part(&topic, row))
+            .map(|row| upserted_part(&projection_type, row))
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|e| internal(OP, &topic, e))?;
         return mixed_response(&parts).map_err(|e| internal(OP, &topic, e));
@@ -337,14 +342,14 @@ pub(super) fn envelope_headers(event: &StoredEvent) -> anyhow::Result<Headers<'s
 
 /// The headers that every projection entry starts with: [`event_sorcerer_sdk::topic::REBUILT_HEADERS`].
 pub(super) fn projection_entry_headers(
-    topic: &str,
+    projection_type: &ProjectionType,
     kind: &'static str,
     id: &str,
     source_index: u64,
 ) -> Headers<'static> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_ID, id.to_string());
-    headers.push(bundle::ES_TOPIC, topic.to_string());
+    headers.push(bundle::ES_TOPIC, projection_type.name().to_string());
     headers.push(bundle::ES_EVENT_KIND, kind);
     headers.push(bundle::ES_SOURCE_INDEX, source_index.to_string());
     headers
@@ -352,11 +357,22 @@ pub(super) fn projection_entry_headers(
 
 /// A projection row as a part shaped like the `projection-entry.upserted` that wrote it: the
 /// [`projection_entry_headers`], then the stored envelope headers, then the stored body.
-pub(super) fn upserted_part<'r>(topic: &str, row: &'r ProjectionRow) -> anyhow::Result<Part<'r>> {
-    let mut headers =
-        projection_entry_headers(topic, PROJECTION_ENTRY_UPSERTED, &row.id, row.source_index);
-    let stored: Headers<'static> = serde_json::from_slice(&row.headers)
-        .map_err(|e| anyhow::anyhow!("corrupt headers on row {} of topic {topic}: {e}", row.id))?;
+pub(super) fn upserted_part<'r>(
+    projection_type: &ProjectionType,
+    row: &'r ProjectionRow,
+) -> anyhow::Result<Part<'r>> {
+    let mut headers = projection_entry_headers(
+        projection_type,
+        PROJECTION_ENTRY_UPSERTED,
+        &row.id,
+        row.source_index,
+    );
+    let stored: Headers<'static> = serde_json::from_slice(&row.headers).map_err(|e| {
+        anyhow::anyhow!(
+            "corrupt headers on row {} of {projection_type}: {e}",
+            row.id
+        )
+    })?;
     for (name, value) in stored.iter() {
         if is_envelope_header(name) {
             headers.push(name.to_string(), value.to_string());

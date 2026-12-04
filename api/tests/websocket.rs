@@ -1033,7 +1033,12 @@ async fn a_projection_subscription_takes_no_bounds() {
     let server = serve(dir.path()).await;
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let mut socket = server.connect().await;
-    for bound in ["es-meta-since", "es-meta-until", "es-meta-length"] {
+    for bound in [
+        "es-meta-since",
+        "es-meta-since-part",
+        "es-meta-until",
+        "es-meta-length",
+    ] {
         subscribe(
             &mut socket,
             &[
@@ -1121,4 +1126,58 @@ async fn a_registry_subscription_sends_each_new_topic() {
         .publish("orders", &Uuid::now_v7().to_string(), "x")
         .await;
     assert_eq!(registry_row(&receive(&mut socket).await), "orders");
+}
+
+fn widgets_subscription(sub: &str) -> [(&str, &str); 3] {
+    [
+        ("es-meta-sub", sub),
+        ("es-meta-group", GROUP),
+        ("es-meta-topic", WIDGETS),
+    ]
+}
+
+/// A `subscribe` that reuses the id of an open row subscription ends both with one
+/// `sub-in-use` error, and nothing more is sent for that id.
+#[tokio::test]
+async fn a_reused_row_subscription_id_ends_both() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let mut socket = server.connect().await;
+    subscribe(&mut socket, &widgets_subscription("dup")).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    subscribe(&mut socket, &widgets_subscription("dup")).await;
+    let error = receive(&mut socket).await;
+    assert_eq!(header(&error, "es-meta-code"), "sub-in-use");
+    assert_eq!(header(&error, "es-meta-sub"), "dup");
+
+    subscribe(&mut socket, &widgets_subscription("probe")).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    let id = Uuid::now_v7().to_string();
+    common::post_applied(&server.addr, GROUP, &[upserted(&id, 1, "x")]).await;
+    assert_entry(
+        &receive(&mut socket).await,
+        "probe",
+        PROJECTION_ENTRY_UPSERTED,
+        &id,
+        1,
+    );
+}
+
+/// When a group's raft stops, its row subscriptions end with `unavailable`.
+#[tokio::test]
+async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let mut socket = server.connect().await;
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    server.nodes[0].raft.shutdown().await.expect("shutdown");
+    let error = receive(&mut socket).await;
+    assert_eq!(op(&error), "error");
+    assert_eq!(header(&error, "es-meta-code"), "unavailable");
+    assert_eq!(header(&error, "es-meta-sub"), "rows");
 }

@@ -21,14 +21,8 @@ dropped. The Grill Log below uses the older kind names
 `es-event-kind: projection` / `projection-delete`. See
 `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
-When this issue was scoped, none of this existed: there was no
-projection store, no projector-facing write path, and no read path.
-(Checked 2026-12-03: only TTL eviction from `{type}_projections`
-existed, and nothing created those tables. A
-`projection-entry.upserted` part was stored as an ordinary row in
-`es_events`, which ADR 0010 decision 2 forbids. `GET /topics/v1/...`
-served only events.) The write path, the reads and the subscriptions
-are now built; see Next steps. The admin
+The write path, the reads and the subscriptions are built; see Next
+steps. The admin
 UI's "group topology with member health/metrics graphs" view is
 described in vision.md's Observability section as "a live view over a
 metrics topic plus a 'current health' projection built from it, exactly
@@ -85,8 +79,8 @@ change after `topic.created`. Each `{name}_projections` table has `id`
 PK, source index, headers BLOB, body BLOB, nullable `delete_after`;
 entities are unstructured MIME documents (indexed/unique fields moved
 to `issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`).
-The registry did not announce its writes. This issue builds the live
-feed for subscriptions, and registry writes go on it too.
+This issue builds the live feed for subscriptions, and registry writes
+go on it too.
 
 - **Registry builds:** topic-name validation and the topic-to-table
   mapping (including rejecting names that would collide with the
@@ -249,10 +243,10 @@ projection feature is built beyond TTL eviction from
   `projection-entry.*` write? — A: No. A topic becomes a projection
   type only through the registry (`topic.created { asProjection: true
   }`). Creating the table on the first write was rejected. This issue
-  is blocked on `issues/resolved/resolved-01a214ba-...-4f90a17e2679-topic-registry-and-ttl-recalculation.md`,
-  which a peer session is grilling and implementing; the two sessions
-  are coordinating on who builds the shared pieces (the upsert path and
-  checkpoint support, if the registry is itself a projection type).
+  is blocked on the topic registry issue,
+  `issues/resolved/resolved-01a214ba-...-4f90a17e2679-topic-registry-and-ttl-recalculation.md`.
+  The two issues split the shared pieces between them (the upsert path
+  and checkpoint support, if the registry is itself a projection type).
 - Q: What happens to a `projection-entry.*` write whose
   `es-source-index` doesn't outrank the stored row's? — A: It is a
   silent no-op recorded as **Applied**, not Rejected: it is a normal
@@ -282,7 +276,9 @@ projection feature is built beyond TTL eviction from
   so every write to one entity necessarily repeats it; projection
   writes therefore skip the `es_events` duplicate check (a retry is a
   full replace with the same `es-source-index`, which the ordering
-  guard turns into a no-op). A projector reuses its source entity's
+  guard turns into a no-op, unless a delete with a higher index has
+  removed the row since: a delete leaves no record, so the retry writes
+  the row again). A projector reuses its source entity's
   UUID, or derives one with UUIDv5. Looking an entity up by a natural
   key (an email address, `account-1`) is a different need: declaring
   some projected fields indexed and/or unique. That belongs with the

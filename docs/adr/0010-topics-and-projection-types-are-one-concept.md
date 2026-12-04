@@ -36,7 +36,8 @@ This ADR records how they were settled (grill of 2026-11-29).
    and turso's row-granular MVCC means that concurrent bypassed writes
    to different entities of one type do not contend. Nothing
    implements the opt-out yet
-   (`issue-01a23f8a-...-per-type-consensus-bypass.md`). A per-write opt-out is a separate question, tracked in
+   (`issue-01a23f8a-...-per-type-consensus-bypass.md`). A per-write
+   opt-out is a separate question, tracked in
    `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
 2. **An applied `projection-entry.upserted` writes only to
    `{type}_projections`, never to `es_events`.** `es_events` is the

@@ -80,10 +80,12 @@
 //! as it is applied. A row or an upsert is sent as a document shaped like the
 //! `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a delete as
 //! `es-id`, `es-topic`, `es-event-kind: projection-entry.deleted` and `es-source-index` with no
-//! body; each carries `es-meta-sub`. A row can arrive twice, from the current rows and from the
-//! feed; the client keeps the one with the higher `es-source-index`. The registry type,
-//! `es_topics`, works the same way: each `topic.created`, `topic.changed` and topic auto-create
-//! is sent as an upsert of the topic's row.
+//! body; each carries `es-meta-sub`. A row can arrive more than once, from the current rows and
+//! from the feed. The client applies each document in the order it arrives, and skips an upsert
+//! whose `es-source-index` is lower than that of the row it holds; a write of equal index is
+//! applied. The registry type, `es_topics`, works the same way: each `topic.created`,
+//! `topic.changed` and topic auto-create is sent as an upsert of the topic's row, at the index of
+//! the entry that made it, so two such writes in one entry share an index.
 //!
 //! Rows that TTL eviction deletes are not sent: a subscriber keeps an expired row until it
 //! subscribes again or is sent the current rows again.
@@ -462,6 +464,7 @@ impl Connection {
         let node = self.node(doc, about)?;
         if let Some(topic) = doc.headers.get(TOPIC) {
             let projection_type = node.projection_type_of(topic).await.map_err(|e| {
+                tracing::warn!(subscription = id, group = %node.group_id, topic, error = %e, "subscribe could not look up its topic");
                 error_document(Code::Internal, about, &format!("looking up {topic:?}: {e}"))
             })?;
             if let Some(projection_type) = projection_type {
@@ -745,7 +748,7 @@ impl Subscription {
 
     /// Has the group's raft stopped?
     fn stopped(&self) -> bool {
-        self.node.raft.metrics().borrow().running_state.is_err()
+        group_stopped(&self.node)
     }
 
     /// Is there an applied log entry past the cursor?
@@ -771,9 +774,7 @@ impl Subscription {
             return (out, true);
         }
         if self.stopped() {
-            let message = format!("group {} has stopped on this instance", self.node.group_id);
-            let error = error_document(Code::Unavailable, Some(About::Sub(&self.id)), &message);
-            return (vec![error], true);
+            return (vec![stopped_error(&self.id, &self.node)], true);
         }
         let applied = self.applied();
         if !self.behind(applied) {
@@ -874,8 +875,7 @@ impl Subscription {
     }
 
     fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
-        tracing::warn!(subscription = %self.id, group = %self.node.group_id, error = %e, "subscription failed");
-        error_document(Code::Internal, Some(About::Sub(&self.id)), &e.to_string())
+        internal_error(&self.id, &self.node, e)
     }
 }
 
@@ -901,7 +901,7 @@ enum RowPhase {
 
 impl RowSubscription {
     fn stopped(&self) -> bool {
-        self.node.raft.metrics().borrow().running_state.is_err()
+        group_stopped(&self.node)
     }
 
     fn has_work(&self) -> bool {
@@ -913,9 +913,7 @@ impl RowSubscription {
     /// await comes first.
     async fn step(&mut self) -> (Vec<Vec<u8>>, bool) {
         if self.stopped() {
-            let message = format!("group {} has stopped on this instance", self.node.group_id);
-            let error = error_document(Code::Unavailable, Some(About::Sub(&self.id)), &message);
-            return (vec![error], true);
+            return (vec![stopped_error(&self.id, &self.node)], true);
         }
         let mut out = Vec::new();
         let mut finished_rows = false;
@@ -989,7 +987,7 @@ impl RowSubscription {
                     source_index,
                 } if *projection_type == self.projection_type => {
                     let headers = topics::projection_entry_headers(
-                        projection_type.name(),
+                        projection_type,
                         PROJECTION_ENTRY_DELETED,
                         id,
                         *source_index,
@@ -1018,9 +1016,25 @@ impl RowSubscription {
     }
 
     fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
-        tracing::warn!(subscription = %self.id, group = %self.node.group_id, error = %e, "subscription failed");
-        error_document(Code::Internal, Some(About::Sub(&self.id)), &e.to_string())
+        internal_error(&self.id, &self.node, e)
     }
+}
+
+/// Has `node`'s group stopped on this instance?
+fn group_stopped(node: &EventSorcererNode) -> bool {
+    node.raft.metrics().borrow().running_state.is_err()
+}
+
+/// The `unavailable` error that ends subscription `sub` when its group has stopped.
+fn stopped_error(sub: &str, node: &EventSorcererNode) -> Vec<u8> {
+    let message = format!("group {} has stopped on this instance", node.group_id);
+    error_document(Code::Unavailable, Some(About::Sub(sub)), &message)
+}
+
+/// The `internal` error that ends subscription `sub`, logged.
+fn internal_error(sub: &str, node: &EventSorcererNode, e: impl std::fmt::Display) -> Vec<u8> {
+    tracing::warn!(subscription = %sub, group = %node.group_id, error = %e, "subscription failed");
+    error_document(Code::Internal, Some(About::Sub(sub)), &e.to_string())
 }
 
 /// One row, or one applied upsert, sent to a row subscription; see the module doc.
@@ -1029,7 +1043,7 @@ fn upserted_document(
     projection_type: &ProjectionType,
     row: &ProjectionRow,
 ) -> anyhow::Result<Vec<u8>> {
-    let part = topics::upserted_part(projection_type.name(), row)?;
+    let part = topics::upserted_part(projection_type, row)?;
     Ok(entry_document(sub, &part.headers, &part.body))
 }
 

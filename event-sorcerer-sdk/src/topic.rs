@@ -25,7 +25,8 @@ pub const TOPIC_CHANGED: &str = "topic.changed";
 pub const PROJECTION_ENTRY_UPSERTED: &str = "projection-entry.upserted";
 
 /// Deletes the row for its `es-id` from its `es-topic`'s projection table, under the
-/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored.
+/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored. A delete leaves no record, so
+/// a later upsert whose source index is lower than the delete's writes the row again.
 pub const PROJECTION_ENTRY_DELETED: &str = "projection-entry.deleted";
 
 /// The headers that a stored projection row leaves out, because every read of the row writes

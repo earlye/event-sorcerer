@@ -3613,6 +3613,21 @@ mod tests {
         assert_eq!(stored(&db), events_before);
     }
 
+    /// A delete leaves no record, so an upsert that arrives after it with a lower source index
+    /// writes the row again.
+    #[test]
+    fn an_upsert_after_a_delete_writes_the_row_again_whatever_its_source_index() {
+        let db = store_with_widgets(None);
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        apply_parts(&db, 3, vec![deleted(10, 9)]);
+        assert_eq!(widget(&db, 10), None);
+
+        let (outcomes, writes) = apply_parts(&db, 4, vec![upserted(10, 7, "seven")]);
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(widget(&db, 10).expect("row").body, b"seven");
+    }
+
     /// A projection write needs a topic that is a projection type other than the registry.
     #[test]
     fn a_projection_write_to_a_topic_that_is_not_a_projection_type_is_rejected() {
