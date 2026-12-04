@@ -332,9 +332,12 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 
 /// Checks that only [`gate_one`] runs, so that `apply()` never re-runs them on a logged entry:
 /// `es-get-duplicate-position`'s value and placement, that every `es-positions` element is a
-/// complete [`PositionEntry`], and the topic control events' bodies
-/// ([`crate::topic::gate_one_checks`]). Adding a check here cannot change how an existing log
-/// entry replays. A new check goes here, not in [`structural_checks`].
+/// complete [`PositionEntry`], the topic control events' bodies
+/// ([`crate::topic::gate_one_checks`]), and that every projection write
+/// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], and that
+/// every `projection-entry.deleted` carries a UUID [`super::ES_DELETED_BY`]. Adding a
+/// check here cannot change how an existing log entry replays. A new check goes here, not in
+/// [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
@@ -347,6 +350,18 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                     index,
                     format!("{name} is only accepted on the outer message, not on a part"),
                 ));
+            }
+        }
+
+        let kind = part.headers.get(ES_EVENT_KIND);
+        if kind.is_some_and(crate::topic::is_projection_entry) {
+            if let Err(e) = crate::topic::source_index(&part.headers) {
+                out.push(Rejection::part(index, e));
+            }
+        }
+        if kind == Some(crate::topic::PROJECTION_ENTRY_DELETED) {
+            if let Err(e) = crate::topic::deleted_by(&part.headers) {
+                out.push(Rejection::part(index, e));
             }
         }
 
@@ -1052,5 +1067,91 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         let bundle = Bundle::new(outer, vec![good_part()]);
         let report = check(&bundle).expect_err("should reject");
         assert!(report.to_string().contains("assigned by the server"));
+    }
+
+    fn projection_entry(kind: &str, source_index: Option<&str>) -> Part<'static> {
+        let mut part = good_part();
+        part.headers.set(ES_EVENT_KIND, kind.to_string());
+        if let Some(source_index) = source_index {
+            part.headers
+                .push(crate::bundle::ES_SOURCE_INDEX, source_index.to_string());
+        }
+        if kind == crate::topic::PROJECTION_ENTRY_DELETED {
+            part.headers.push(
+                crate::bundle::ES_DELETED_BY,
+                uuid::Uuid::now_v7().to_string(),
+            );
+        }
+        part
+    }
+
+    #[test]
+    fn a_projection_delete_needs_a_uuid_deleted_by() {
+        use crate::bundle::ES_DELETED_BY;
+        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        for bad in [None, Some(""), Some("not-a-uuid"), Some("42")] {
+            let mut part = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
+            part.headers.set(ES_EVENT_KIND, PROJECTION_ENTRY_DELETED);
+            if let Some(bad) = bad {
+                part.headers.push(ES_DELETED_BY, bad);
+            }
+            let report = check(&Bundle::single(part)).expect_err("should reject");
+            assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+            assert!(reasons(&report)[0].contains(ES_DELETED_BY), "{bad:?}");
+        }
+
+        // An upsert does not need it, and ignores it.
+        let mut upsert = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
+        assert!(check(&Bundle::single(upsert.clone())).is_ok());
+        upsert.headers.push(ES_DELETED_BY, "not-a-uuid");
+        assert!(check(&Bundle::single(upsert)).is_ok());
+    }
+
+    /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.
+    #[test]
+    fn structural_checks_do_not_require_deleted_by() {
+        let mut part = projection_entry(crate::topic::PROJECTION_ENTRY_UPSERTED, Some("1"));
+        part.headers
+            .set(ES_EVENT_KIND, crate::topic::PROJECTION_ENTRY_DELETED);
+        assert!(structural_checks(&Bundle::single(part)).is_empty());
+    }
+
+    #[test]
+    fn a_projection_entry_needs_a_non_negative_integer_source_index() {
+        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
+            for good in ["0", "42", &i64::MAX.to_string()] {
+                let bundle = Bundle::single(projection_entry(kind, Some(good)));
+                assert!(check(&bundle).is_ok(), "{kind} {good:?}");
+            }
+            let too_big = (i64::MAX as u64 + 1).to_string();
+            for bad in [
+                None,
+                Some("-1"),
+                Some("1.5"),
+                Some("soon"),
+                Some(""),
+                Some(&*too_big),
+            ] {
+                let bundle = Bundle::single(projection_entry(kind, bad));
+                let report = check(&bundle).expect_err("should reject");
+                assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+                assert!(
+                    reasons(&report)[0].contains(crate::bundle::ES_SOURCE_INDEX),
+                    "{kind} {bad:?}"
+                );
+            }
+        }
+    }
+
+    /// Only Gate 1 requires `es-source-index`. `apply()` runs `structural_checks` again on every
+    /// logged entry, so requiring it there would change how an existing log applies.
+    #[test]
+    fn structural_checks_do_not_require_a_source_index() {
+        let bundle = Bundle::single(projection_entry(
+            crate::topic::PROJECTION_ENTRY_UPSERTED,
+            None,
+        ));
+        assert!(structural_checks(&bundle).is_empty());
     }
 }

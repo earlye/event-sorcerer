@@ -27,5 +27,5 @@ further right now.
 - `vision.md` (API surface section — the `c745` resolution).
 - `issues/issue-019f6760-...-events-api.md` — subscribe filtering
   defers here.
-- `issues/issue-019f6761-...-projections-api.md` — collection
+- `issues/resolved/resolved-019f6761-...-projections-api.md` — collection
   filtering/field-selection defers here.

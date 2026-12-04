@@ -9,14 +9,14 @@
 //! `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
 //!
 //! A row's id is the topic's name, and its body is the JSON document
-//! `{ "name", "asProjection", "ttlMillis" }` (`RegistryRow`).
+//! `{ "name", "asProjection", "ttlMillis", "tombstoneTtlMillis"? }` (`RegistryRow`).
 
 use serde::{Deserialize, Serialize};
 use turso_core::LimboError;
 
 use crate::bundle::{self, Headers};
 use crate::storage::event_store::table_exists;
-use crate::storage::projection::{self, ProjectionRow};
+use crate::storage::projection::{self, ProjectionRow, ProjectionWrite};
 use crate::storage::turso_db::Conn;
 use crate::topic::{ProjectionType, REGISTRY_TABLE};
 
@@ -28,6 +28,10 @@ pub(crate) struct RegistryRow {
     pub as_projection: bool,
     /// `None` means the topic has no TTL of its own.
     pub ttl_millis: Option<i64>,
+    /// How long a projection type keeps a tombstone; `None` means forever. Only a projection
+    /// type has one, and the body leaves it out when it is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone_ttl_millis: Option<i64>,
 }
 
 /// A topic's registry entry, as [`lookup`] returns it.
@@ -39,6 +43,9 @@ pub struct TopicEntry {
     pub projection_type: Option<ProjectionType>,
     /// The topic's TTL in milliseconds, `None` meaning none.
     pub ttl_millis: Option<i64>,
+    /// How long a tombstone of the projection type is kept, in milliseconds, `None` meaning
+    /// forever. Independent of `ttl_millis`.
+    pub tombstone_ttl_millis: Option<i64>,
 }
 
 impl TopicEntry {
@@ -89,33 +96,44 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
         name: row.name,
         projection_type,
         ttl_millis: row.ttl_millis,
+        tombstone_ttl_millis: row.tombstone_ttl_millis,
     }))
 }
 
-/// Writes `row` as the registry row for `row.name`, with `source_index` as its source index.
+/// Writes `row` as the registry row for `row.name`, with `source_index` as its source index, and
+/// appends the write to `writes`, so that subscribers to the registry type hear of it.
 ///
 /// Writes without the ordering guard. `apply()` makes every registry write, in log order, and a
 /// guard on the log index would turn the second of two writes in one entry, such as a
 /// `topic.created` and a `topic.changed` in one bundle, into a no-op. Crate-private, because
 /// `apply()` is the registry's only writer.
-pub(crate) fn write(conn: &Conn, row: &RegistryRow, source_index: u64) -> Result<(), LimboError> {
+pub(crate) fn write(
+    conn: &Conn,
+    row: &RegistryRow,
+    source_index: u64,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<(), LimboError> {
     let mut headers = Headers::new();
     headers.push(bundle::CONTENT_TYPE, "application/json");
     let headers = serde_json::to_vec(&headers)
         .map_err(|e| LimboError::ConversionError(format!("registry row headers: {e}")))?;
     let body = serde_json::to_vec(row)
         .map_err(|e| LimboError::ConversionError(format!("registry row body: {e}")))?;
-    projection::put_row(
-        conn,
-        &ProjectionType::registry(),
-        ProjectionRow {
-            id: row.name.clone(),
-            source_index,
-            headers,
-            body,
-            delete_after: None,
-        },
-    )
+    let row = ProjectionRow {
+        id: row.name.clone(),
+        source_index,
+        headers,
+        body,
+        delete_after: None,
+        deleted_by: None,
+    };
+    let projection_type = ProjectionType::registry();
+    projection::put_row(conn, &projection_type, row.clone())?;
+    writes.push(ProjectionWrite::Upserted {
+        projection_type,
+        row,
+    });
+    Ok(())
 }
 
 /// Every projection type that the registry lists, the registry itself included, in name order.

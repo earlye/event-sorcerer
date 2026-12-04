@@ -29,6 +29,28 @@
 //! those are left out: on a point lookup they would become HTTP response headers, where a
 //! publisher could set `content-length`, `set-cookie` and the like on this server's responses.
 //!
+//! A topic that the registry lists as a projection type is read as rows instead of events:
+//!
+//! - `GET /topics/v1/{group}/{topic}` returns its rows in `es-id` order, as a `multipart/mixed`
+//!   bundle. `?after={id}` starts after that id, and `?length=` caps the count. `since` and
+//!   `until` are a 400, because a row has no log position.
+//! - `GET /topics/v1/{group}/{topic}/entry/{id}` returns one row as its envelope, as a point
+//!   lookup of an event does, or 404 when there is no such row or the row was deleted. `{id}`
+//!   need not be a UUID: the registry's own rows use topic names as ids.
+//!
+//! A `projection-entry.deleted` leaves a tombstone, which keeps the delete's `es-source-index` so
+//! that a stale upsert after it is refused (`event_sorcerer_sdk::storage::projection`). Neither
+//! read returns a tombstone: a collection read leaves it out, and it does not count towards
+//! `length`, and `after` may name one.
+//! - `GET /topics/v1/{group}/{topic}/entry/{id}/links` is a 404: a projection write stores no
+//!   link edges (ADR 0010 decision 2).
+//!
+//! Each row is shaped like the `projection-entry.upserted` that wrote it: `es-id`, `es-topic`,
+//! `es-event-kind: projection-entry.upserted` and `es-source-index`, then the stored envelope
+//! headers, then the stored body (`upserted_part`). The registry's rows, `es_topics`, are written
+//! by the topic control events rather than by an upsert, and are shaped the same way. `after` on
+//! an ordinary topic is a 400.
+//!
 //! These are one-shot reads. A client that wants history followed by live events subscribes on
 //! the WebSocket (`super::ws`), which takes the same `since`, `until` and `length` bounds.
 //!
@@ -60,7 +82,10 @@ use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::EventRange;
 use event_sorcerer_sdk::storage::event_store::Until;
+use event_sorcerer_sdk::storage::projection::ProjectionRow;
 use event_sorcerer_sdk::storage::StoredEvent;
+use event_sorcerer_sdk::topic::ProjectionType;
+use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
 
@@ -85,12 +110,28 @@ async fn read_one(
     GroupNode(node): GroupNode,
     Path((_group, topic, id)): Path<(String, String, String)>,
 ) -> Result<Response, Rejection> {
+    const OP: &str = "topics/read_one";
+    let projection_type = node
+        .projection_type_of(&topic)
+        .await
+        .map_err(|e| internal(OP, &topic, e))?;
+    if let Some(projection_type) = projection_type {
+        let row = node
+            .read_projection_row(&projection_type, &id)
+            .await
+            .map_err(|e| internal(OP, &topic, e))?
+            .ok_or_else(|| not_found(&topic, &id))?;
+        let part = upserted_part(&projection_type, &row).map_err(|e| internal(OP, &topic, e))?;
+        return envelope_response(&row.id, part.headers, part.body.into_owned())
+            .map_err(|e| internal(OP, &topic, e));
+    }
     let event = node
         .read_event(&topic, &id)
         .await
-        .map_err(|e| internal("topics/read_one", &topic, e))?
+        .map_err(|e| internal(OP, &topic, e))?
         .ok_or_else(|| not_found(&topic, &id))?;
-    envelope_response(event).map_err(|e| internal("topics/read_one", &topic, e))
+    let headers = envelope_headers(&event).map_err(|e| internal(OP, &topic, e))?;
+    envelope_response(&event.id, headers, event.body).map_err(|e| internal(OP, &topic, e))
 }
 
 async fn read_links(
@@ -114,6 +155,16 @@ async fn links_response(
     id: &str,
     link_key: Option<&str>,
 ) -> Result<Response, Rejection> {
+    let projection_type = node
+        .projection_type_of(topic)
+        .await
+        .map_err(|e| internal("topics/read_links", topic, e))?;
+    if projection_type.is_some() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("topic {topic:?} is a projection type, whose rows have no links"),
+        ));
+    }
     let links = node
         .links_to(topic, id, link_key)
         .await
@@ -135,33 +186,29 @@ async fn links_response(
 fn not_found(topic: &str, id: &str) -> Rejection {
     (
         StatusCode::NOT_FOUND,
-        format!("no event {id:?} in topic {topic:?}"),
+        format!("no entry {id:?} in topic {topic:?}"),
     )
 }
 
-/// One event as an HTTP response: its envelope headers as response headers, its payload as the
+/// One entry as an HTTP response: its envelope headers as response headers, its payload as the
 /// body.
 ///
 /// Gate 1 accepts some header names that HTTP does not, such as `es-x(y)`. Such a header is
-/// omitted, with a warning, rather than failing every lookup of the event; the range route,
+/// omitted, with a warning, rather than failing every lookup of the entry; the range route,
 /// which writes names into the body as text, still returns it.
-fn envelope_response(event: StoredEvent) -> anyhow::Result<Response> {
-    let headers = envelope_headers(&event)?;
-    let mut response = Response::new(Body::from(event.body));
+fn envelope_response(id: &str, headers: Headers, body: Vec<u8>) -> anyhow::Result<Response> {
+    let mut response = Response::new(Body::from(body));
     for (name, value) in headers.iter() {
         let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
             tracing::warn!(
-                event = %event.id,
+                entry = id,
                 header = name,
                 "stored header name is not valid in HTTP; omitted from the point lookup"
             );
             continue;
         };
         let header_value = HeaderValue::from_str(value).map_err(|e| {
-            anyhow::anyhow!(
-                "stored event {}: value of header {name} is not valid in HTTP: {e}",
-                event.id
-            )
+            anyhow::anyhow!("stored entry {id}: value of header {name} is not valid in HTTP: {e}")
         })?;
         response.headers_mut().append(header_name, header_value);
     }
@@ -179,22 +226,78 @@ pub(super) struct RangeQuery {
     pub length: Option<String>,
 }
 
+/// The collection route's query string: [`RangeQuery`]'s bounds for an ordinary topic, or
+/// `after` and `length` for a projection type.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionQuery {
+    since: Option<String>,
+    until: Option<String>,
+    length: Option<String>,
+    after: Option<String>,
+}
+
 async fn read_range(
     GroupNode(node): GroupNode,
     Path((_group, topic)): Path<(String, String)>,
-    Query(query): Query<RangeQuery>,
+    Query(query): Query<CollectionQuery>,
 ) -> Result<Response, Rejection> {
-    let range = parse_range(&query).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    const OP: &str = "topics/read_range";
+    let bad_request = |e: String| (StatusCode::BAD_REQUEST, e);
+    let projection_type = node
+        .projection_type_of(&topic)
+        .await
+        .map_err(|e| internal(OP, &topic, e))?;
+    if let Some(projection_type) = projection_type {
+        if query.since.is_some() || query.until.is_some() {
+            return Err(bad_request(format!(
+                "topic {topic:?} is a projection type, whose rows are paged with after and \
+                 length, not since and until"
+            )));
+        }
+        let length = query
+            .length
+            .as_deref()
+            .map(|v| parse_count("length", v))
+            .transpose()
+            .map_err(bad_request)?;
+        let rows = node
+            .read_projection_page(
+                &projection_type,
+                query.after.as_deref(),
+                length.unwrap_or(u64::MAX),
+            )
+            .await
+            .map_err(|e| internal(OP, &topic, e))?;
+        let parts = rows
+            .iter()
+            .map(|row| upserted_part(&projection_type, row))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|e| internal(OP, &topic, e))?;
+        return mixed_response(&parts).map_err(|e| internal(OP, &topic, e));
+    }
+
+    if query.after.is_some() {
+        return Err(bad_request(format!(
+            "after pages the rows of a projection type, and topic {topic:?} is not one"
+        )));
+    }
+    let range = parse_range(&RangeQuery {
+        since: query.since,
+        until: query.until,
+        length: query.length,
+    })
+    .map_err(bad_request)?;
     let events = node
         .read_range(&topic, &range)
         .await
-        .map_err(|e| internal("topics/read_range", &topic, e))?;
+        .map_err(|e| internal(OP, &topic, e))?;
     let parts = events
         .iter()
         .map(event_part)
         .collect::<anyhow::Result<Vec<_>>>()
-        .map_err(|e| internal("topics/read_range", &topic, e))?;
-    mixed_response(&parts).map_err(|e| internal("topics/read_range", &topic, e))
+        .map_err(|e| internal(OP, &topic, e))?;
+    mixed_response(&parts).map_err(|e| internal(OP, &topic, e))
 }
 
 /// One event as a part of a `multipart/mixed` response: its envelope headers and its payload.
@@ -252,6 +355,48 @@ pub(super) fn envelope_headers(event: &StoredEvent) -> anyhow::Result<Headers<'s
     Ok(out)
 }
 
+/// The headers that every projection entry starts with:
+/// [`event_sorcerer_sdk::topic::REBUILT_HEADERS`].
+pub(super) fn projection_entry_headers(
+    projection_type: &ProjectionType,
+    kind: &'static str,
+    id: &str,
+    source_index: u64,
+) -> Headers<'static> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_ID, id.to_string());
+    headers.push(bundle::ES_TOPIC, projection_type.name().to_string());
+    headers.push(bundle::ES_EVENT_KIND, kind);
+    headers.push(bundle::ES_SOURCE_INDEX, source_index.to_string());
+    headers
+}
+
+/// A projection row as a part shaped like the `projection-entry.upserted` that wrote it: the
+/// [`projection_entry_headers`], then the stored envelope headers, then the stored body.
+pub(super) fn upserted_part<'r>(
+    projection_type: &ProjectionType,
+    row: &'r ProjectionRow,
+) -> anyhow::Result<Part<'r>> {
+    let mut headers = projection_entry_headers(
+        projection_type,
+        PROJECTION_ENTRY_UPSERTED,
+        &row.id,
+        row.source_index,
+    );
+    let stored: Headers<'static> = serde_json::from_slice(&row.headers).map_err(|e| {
+        anyhow::anyhow!(
+            "corrupt headers on row {} of {projection_type}: {e}",
+            row.id
+        )
+    })?;
+    for (name, value) in stored.iter() {
+        if is_envelope_header(name) {
+            headers.push(name.to_string(), value.to_string());
+        }
+    }
+    Ok(Part::new(headers, row.body.as_slice()))
+}
+
 fn is_envelope_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("es-") || lower == "content-type"
@@ -265,6 +410,17 @@ fn internal(op: &str, topic: &str, e: impl std::fmt::Display) -> Rejection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored row leaves out [`event_sorcerer_sdk::topic::REBUILT_HEADERS`], so every read
+    /// must write those headers again, and only those.
+    #[test]
+    fn a_read_rebuilds_exactly_the_headers_that_a_row_leaves_out() {
+        let projection_type = ProjectionType::new("widgets").expect("name");
+        let headers =
+            projection_entry_headers(&projection_type, PROJECTION_ENTRY_UPSERTED, "id", 1);
+        let names: Vec<&str> = headers.iter().map(|(name, _)| name).collect();
+        assert_eq!(names, event_sorcerer_sdk::topic::REBUILT_HEADERS);
+    }
 
     fn query(since: Option<&str>, until: Option<&str>, length: Option<&str>) -> RangeQuery {
         RangeQuery {
