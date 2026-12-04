@@ -89,3 +89,16 @@ Open questions:
 - Q: Does `es_events` keep its `body` column? — A: No. It drops
   `body` and reads the body from its range in `es_bundles`, so the
   bytes are stored once.
+- Q: What happens to the bytes of parts that never become `es_events`
+  rows (control parts, rejected parts in a non-atomic bundle, skipped
+  duplicates)? — A: A group config setting decides; keeping them
+  verbatim is useful for debugging. Shape: one duration key (for
+  example `unstored-part-retention-ms`), clamped by the governing TTL.
+  If it is absent, those ranges are shredded at apply, and a bundle in
+  which no part became an event gets no `es_bundles` row. If it is
+  set, `es_bundles` gets `unstored_delete_after` = `es-ingested-at` +
+  duration; when that passes, TTL eviction shreds every range that no
+  live `es_events` row covers. An `es_bundles` row is deleted once it
+  has no live events and its `unstored_delete_after` has passed. The
+  setting applies from the log index of the `group.configured` entry
+  that sets it, so every member decides the same way.
