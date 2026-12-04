@@ -182,12 +182,10 @@ printf '%s:1: %s\n' docs/adr/0001-some-decision.md \
 cases=$((cases + 1))
 
 # Exactly two ADRs that share a number, which is how the real collisions occur.
-printf '%s\n' 'text' > docs/adr/0002-first-pair.md
+bad docs/adr/0002-first-pair.md 'text' \
+    'adr-number: 0002 is also the number of docs/adr/0002-second-pair.md'
 bad docs/adr/0002-second-pair.md 'text' \
     'adr-number: 0002 is also the number of docs/adr/0002-first-pair.md'
-printf '%s:1: %s\n' docs/adr/0002-first-pair.md \
-    'adr-number: 0002 is also the number of docs/adr/0002-second-pair.md' >> "$tmp/expected"
-cases=$((cases + 1))
 
 # Rust: `//` comments only.
 rs=src/bad.rs
