@@ -58,3 +58,16 @@ Open questions:
   foreseeable future, but medical-record use cases would need it.
   Tracked as `issue-01a24292-fef2-775c-b32b-385617b7de26-crypto-shred-event-data.md`,
   committed in this PR.
+- Q: What exactly does the submit path reject with 400? — A: (1) Any
+  header name that is not lowercase, in the outer headers or in any
+  part; values are not checked. (2) A part whose `content-length`, when
+  present, differs from its body length. `content-length` is not
+  required: bundles are delimited by boundaries, and requiring it would
+  break existing clients. It is checked because ADR 0011 checkpoint
+  documents and ADR 0012 WebSocket frames are delimited by
+  `Content-Length`, so a wrong one in stored raw bytes would break
+  those streams. (3) A client-supplied `es-ingested-at` or
+  `es-governing-ttl`: the leader now prepends these instead of
+  overwriting, so a client copy would survive as a duplicate.
+  Cluster-generated bundles (eviction chunks, bootstrap) still enter
+  through `submit_bundle` as parsed values and are still encoded.
