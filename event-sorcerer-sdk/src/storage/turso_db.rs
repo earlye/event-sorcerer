@@ -142,9 +142,13 @@ pub fn open(
         // whose core set was different. When a probe fails on it, it is an older layout of ours,
         // and the operator is told so rather than that the db is someone else's.
         let ours = tables.iter().any(|table| found.contains(*table));
-        let probe_error = layout_probes
-            .iter()
-            .find_map(|probe| tx.prepare(Sql::new(*probe).ok()?).err());
+        let mut probe_error = None;
+        for probe in layout_probes {
+            if let Err(e) = tx.prepare(Sql::new(*probe)?) {
+                probe_error = Some(e);
+                break;
+            }
+        }
         // A rollback failure is logged and poisons; the refusal is the error to return.
         let _ = tx.rollback();
         return Err(match probe_error {

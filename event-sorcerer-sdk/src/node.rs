@@ -71,8 +71,16 @@ use crate::types::TypeConfig;
 /// sent is what the leader proposes.
 pub struct Submission<'a> {
     message: &'a [u8],
-    /// The decoded message, which borrows from it.
-    pub bundle: Bundle<'a>,
+    /// The decoded message, which borrows from it. Private, so that the bundle that Gate 1 judged
+    /// cannot change before the message is proposed.
+    bundle: Bundle<'a>,
+}
+
+impl<'a> Submission<'a> {
+    /// The decoded message.
+    pub fn bundle(&self) -> &Bundle<'a> {
+        &self.bundle
+    }
 }
 
 /// What [`EventSorcererNode::new`] takes: one instance's membership in one group. An instance in
@@ -1315,35 +1323,53 @@ mod tests {
         .await
         .expect("single member did not become leader");
 
-        let id = uuid::Uuid::now_v7();
-        let message = format!(
-            "es-topic: orders\r\nx-client-note: first\r\nes-event-kind: test.happened\r\n\
-             es-id: {id}\r\nx-client-spacing:   kept\r\n\r\nthe body, as sent"
-        )
-        .into_bytes();
+        let unwrapped = uuid::Uuid::now_v7();
+        let wrapped = uuid::Uuid::now_v7();
+        let messages = [
+            (
+                unwrapped,
+                format!(
+                    "es-topic: orders\r\nx-client-note: first\r\nes-event-kind: test.happened\r\n\
+                     es-id: {unwrapped}\r\nx-client-spacing:   kept\r\n\r\nthe body, as sent"
+                ),
+            ),
+            // A wrapped bundle with a preamble, an epilogue and bare LF line endings, all of
+            // which an encode would drop or rewrite.
+            (
+                wrapped,
+                format!(
+                    "x-client-note: outer\ncontent-type: multipart/x-es-bundle; boundary=B\n\n\
+                     a preamble\n--B\nes-topic: orders\nes-event-kind: test.happened\n\
+                     es-id: {wrapped}\n\nthe body, as sent\n--B--\nan epilogue\n"
+                ),
+            ),
+        ];
 
-        node.submit(message.clone()).await.expect("submit");
+        for (id, message) in messages {
+            let message = message.into_bytes();
+            node.submit(message.clone()).await.expect("submit");
 
-        let bundles = node.state_machine.bundles_for_test().await;
-        let logged = bundles
-            .iter()
-            .find(|row| row.bytes.ends_with(&message))
-            .expect("the client's bytes, unchanged, at the end of a stored bundle");
-        let stamps = std::str::from_utf8(&logged.bytes[..logged.bytes.len() - message.len()])
-            .expect("the stamps are text");
-        assert!(stamps.starts_with("es-ingested-at: "), "{stamps:?}");
-        for line in stamps.split_terminator("\r\n") {
-            assert!(
-                line.starts_with("es-ingested-at: ") || line.starts_with("es-governing-ttl: "),
-                "{line:?}"
-            );
+            let bundles = node.state_machine.bundles_for_test().await;
+            let logged = bundles
+                .iter()
+                .find(|row| row.bytes.ends_with(&message))
+                .expect("the client's bytes, unchanged, at the end of a stored bundle");
+            let stamps = std::str::from_utf8(&logged.bytes[..logged.bytes.len() - message.len()])
+                .expect("the stamps are text");
+            assert!(stamps.starts_with("es-ingested-at: "), "{stamps:?}");
+            for line in stamps.split_terminator("\r\n") {
+                assert!(
+                    line.starts_with("es-ingested-at: ") || line.starts_with("es-governing-ttl: "),
+                    "{line:?}"
+                );
+            }
+            let event = node
+                .read_event("orders", &id.to_string())
+                .await
+                .expect("read")
+                .expect("stored");
+            assert_eq!(event.body, b"the body, as sent");
         }
-        let event = node
-            .read_event("orders", &id.to_string())
-            .await
-            .expect("read")
-            .expect("stored");
-        assert_eq!(event.body, b"the body, as sent");
     }
 
     /// A cleanup step discards staging that openraft would refuse, before anything else, and the

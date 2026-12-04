@@ -29,7 +29,7 @@ use turso_core::LimboError;
 use crate::bundle::{self, validate, Bundle, Headers, Part, PartSpan};
 use crate::evict;
 use crate::group_config;
-use crate::storage::event_store::{self, BundleRow, EventRow, OngoingPurge};
+use crate::storage::event_store::{self, BundleRow, EventRow, OngoingPurge, Unstored};
 use crate::storage::projection;
 use crate::storage::registry::{self, RegistryRow};
 use crate::storage::state_machine;
@@ -173,15 +173,21 @@ fn demux_bundle(
     })
 }
 
-/// The events that `apply()` writes itself while it applies one entry (a chain purge chunk's
-/// progress and completion events), which have no bytes of their own in the entry. Their bytes
-/// follow the logged message in the entry's `es_bundles` row.
+/// What `apply()` adds to, or takes from, the entry's `es_bundles` row while it applies the
+/// entry, before the row is written.
+///
+/// It adds the events that it writes itself (a chain purge chunk's progress and completion
+/// events), which have no bytes of their own in the entry. Their bytes follow the logged message
+/// in the row. It takes the ranges of events that a later part of the same entry purged: the
+/// purge found no row to shred them in, so [`write_bundle`] shreds them.
 struct Written {
     /// Where these bytes start in the row: the logged message's length.
     offset: usize,
     bytes: Vec<u8>,
     /// Each written event's `(start, end)` in the row.
     ranges: Vec<(usize, usize)>,
+    /// The `(start, end)` in the row of each event of this entry that a purge deleted.
+    purged: Vec<(usize, usize)>,
 }
 
 impl Written {
@@ -190,18 +196,14 @@ impl Written {
             offset,
             bytes: Vec::new(),
             ranges: Vec::new(),
+            purged: Vec::new(),
         }
     }
 
     /// Appends `part`, and returns its span in the row.
     fn append(&mut self, part: &Part) -> PartSpan {
-        let span = bundle::append_part(&mut self.bytes, part);
-        let span = PartSpan {
-            start: self.offset + span.start,
-            body_start: self.offset + span.body_start,
-            end: self.offset + span.end,
-        };
-        self.ranges.push((span.start, span.end));
+        let span = bundle::append_part(&mut self.bytes, part).shifted(self.offset);
+        self.ranges.push((span.start(), span.end()));
         span
     }
 
@@ -218,11 +220,12 @@ impl Written {
 ///
 /// Which parts became events is read back from `es_events` rather than from the outcomes,
 /// because a later part of the same entry can purge an event that an earlier part stored (a
-/// chain purge chunk), and such an event's range has nobody else to overwrite it: the purge
-/// found no row to overwrite it in. A part, or a written event, whose range no stored event
-/// covers is unstored, and [`group_config::UNSTORED_PART_RETENTION_KEY`] decides what becomes of
-/// its bytes. The key is read here, after every part has applied, so a `group.configured` that
-/// sets it applies to its own entry.
+/// chain purge chunk, or a TTL chunk). Such an event's range is in `written.purged`, and it is
+/// always shredded here, whatever the retention, because a purge shreds in the same transaction
+/// that deletes the row. Any other part, or written event, whose range no stored event covers is
+/// unstored, and [`group_config::UNSTORED_PART_RETENTION_KEY`] decides what becomes of its bytes.
+/// The key is read here, after every part has applied, so a `group.configured` that sets it
+/// applies to its own entry.
 fn write_bundle(
     conn: &Conn,
     entry: Entry,
@@ -233,9 +236,9 @@ fn write_bundle(
     let live = event_store::event_ranges_at(conn, entry.log_index)?;
     let unstored: Vec<(usize, usize)> = spans
         .iter()
-        .map(|span| (span.start, span.end))
+        .map(|span| (span.start(), span.end()))
         .chain(written.ranges.iter().copied())
-        .filter(|range| !live.contains(range))
+        .filter(|range| !live.contains(range) && !written.purged.contains(range))
         .collect();
     let retention = group_config::unstored_part_retention(
         event_store::config_value(conn, group_config::UNSTORED_PART_RETENTION_KEY)?.as_deref(),
@@ -248,23 +251,22 @@ fn write_bundle(
     let mut bytes = Vec::with_capacity(message.len() + written.bytes.len());
     bytes.extend_from_slice(message);
     bytes.extend_from_slice(&written.bytes);
-    let row = |bytes, unstored_delete_after, unstored_ranges| BundleRow {
-        log_index: entry.log_index,
-        bytes,
-        unstored_delete_after,
-        unstored_ranges,
-    };
-    let row = match retention {
-        Some(retention) if !unstored.is_empty() => row(
-            bytes,
-            Some(entry.ingested_at.saturating_add(retention)),
-            Some(unstored),
-        ),
+    event_store::shred_bytes(&mut bytes, &written.purged);
+    let unstored = match retention {
+        Some(retention) if !unstored.is_empty() => Some(Unstored {
+            delete_after: entry.ingested_at.saturating_add(retention),
+            ranges: unstored,
+        }),
         _ if live.is_empty() => return Ok(()),
         _ => {
             event_store::shred_bytes(&mut bytes, &unstored);
-            row(bytes, None, None)
+            None
         }
+    };
+    let row = BundleRow {
+        log_index: entry.log_index,
+        bytes,
+        unstored,
     };
     event_store::insert_bundle(conn, event_store::BUNDLES_TABLE, row)
 }
@@ -331,9 +333,10 @@ fn apply_part(
     if kind == ttl::EVENTS_TTL_CHUNK {
         return run_chunk(
             conn,
+            entry,
             &part,
             event_store::EVENTS_TABLE.to_string(),
-            entry.ingested_at,
+            written,
         )
         .map(discarded);
     }
@@ -353,7 +356,7 @@ fn apply_part(
             Ok(projection_type) => projection_type,
             Err(e) => return Ok(discarded(Outcome::Rejected(e))),
         };
-        return run_chunk(conn, &part, projection_type.table(), entry.ingested_at).map(discarded);
+        return run_chunk(conn, entry, &part, projection_type.table(), written).map(discarded);
     }
 
     store_event(conn, entry, index, part, span).map(kept)
@@ -508,14 +511,24 @@ fn effective_ttl(requested: Option<i64>, governing: Option<i64>) -> Option<i64> 
 /// leader-stamped, and this entry already carries exactly one leader-stamped
 /// reading; a second field in the body would be client-supplied, which is the
 /// property the ADR exists to rule out.
-fn run_chunk(conn: &Conn, part: &Part, table: String, cutoff: i64) -> Result<Outcome, LimboError> {
+fn run_chunk(
+    conn: &Conn,
+    entry: Entry,
+    part: &Part,
+    table: String,
+    written: &mut Written,
+) -> Result<Outcome, LimboError> {
     let body = match ttl::TtlChunkBody::decode(&part.body) {
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
+    let cutoff = entry.ingested_at;
     Ok(
-        match event_store::chunk(conn, &table, cutoff, body.max_events)? {
-            Ok(()) => Outcome::Applied,
+        match event_store::chunk(conn, &table, cutoff, body.max_events, entry.log_index)? {
+            Ok(purged) => {
+                written.purged.extend(purged);
+                Outcome::Applied
+            }
             Err(e) => Outcome::Rejected(e.to_string()),
         },
     )
@@ -809,7 +822,15 @@ fn run_evict_chunk(
     let root = &purge.start_of_chain;
     let key = &purge.link_key;
     let before = event_store::chain_count(conn, root, key)?;
-    event_store::chain_chunk(conn, root, key, body.max_events, entry.ingested_at)?;
+    let purged = event_store::chain_chunk(
+        conn,
+        root,
+        key,
+        body.max_events,
+        entry.ingested_at,
+        entry.log_index,
+    )?;
+    written.purged.extend(purged);
     let deleted = before.min(body.max_events);
     debug_assert_eq!(
         event_store::chain_count(conn, root, key)?,
@@ -3476,18 +3497,14 @@ mod tests {
 
         let row = bundle_row(&db, 7).expect("a row for a bundle with stored events");
         assert_eq!(row.bytes, message);
-        assert_eq!(row.unstored_delete_after, None);
-        assert_eq!(row.unstored_ranges, None);
+        assert_eq!(row.unstored, None);
         let rows = stored(&db);
         assert_eq!(
             rows.iter().map(|e| e.span).collect::<Vec<_>>(),
             spans(&message)
         );
         for event in rows {
-            assert_eq!(
-                message[event.span.body_start..event.span.end],
-                event.body[..]
-            );
+            assert_eq!(message[event.span.body()], event.body[..]);
         }
     }
 
@@ -3515,7 +3532,7 @@ mod tests {
 
         let row = bundle_row(&db, 1).expect("the late event is still stored");
         assert!(shredded(&row.bytes[early.range()]));
-        assert_eq!(row.bytes[..early.start], message[..early.start]);
+        assert_eq!(row.bytes[..early.start()], message[..early.start()]);
         assert_eq!(row.bytes[late.range()], message[late.range()]);
         assert_eq!(stored(&db)[0].body, b"late");
         assert!(
@@ -3571,11 +3588,8 @@ mod tests {
             .into_iter()
             .find(|e| (e.log_index, e.part) == (8, 1))
             .expect("the tally");
-        assert_eq!(tally_event.span.start, logged.len());
-        assert_eq!(
-            chunk.bytes[tally_event.span.body_start..tally_event.span.end],
-            tally_event.body[..]
-        );
+        assert_eq!(tally_event.span.start(), logged.len());
+        assert_eq!(chunk.bytes[tally_event.span.body()], tally_event.body[..]);
     }
 
     /// Without the retention setting, the parts that do not become events are overwritten when
@@ -3595,8 +3609,7 @@ mod tests {
         let row = bundle_row(&db, 1).expect("the kept event is stored");
         assert_eq!(row.bytes[kept.range()], message[kept.range()]);
         assert!(shredded(&row.bytes[rejected.range()]));
-        assert_eq!(row.unstored_delete_after, None);
-        assert_eq!(row.unstored_ranges, None);
+        assert_eq!(row.unstored, None);
 
         apply(&db, 2, &stamped(non_atomic(vec![rejectable_part()]), None));
         assert!(bundle_row(&db, 2).is_none());
@@ -3633,15 +3646,17 @@ mod tests {
 
         let row = bundle_row(&db, 2).expect("a row");
         assert_eq!(row.bytes, message);
-        assert_eq!(row.unstored_delete_after, Some(INGESTED_AT + 10_000));
         assert_eq!(
-            row.unstored_ranges,
-            Some(vec![(rejected.start, rejected.end)])
+            row.unstored,
+            Some(Unstored {
+                delete_after: INGESTED_AT + 10_000,
+                ranges: vec![(rejected.start(), rejected.end())],
+            })
         );
         let row = bundle_row(&db, 3).expect("a row, though no event is stored");
         assert_eq!(row.bytes, only_rejected);
         assert_eq!(
-            row.unstored_delete_after,
+            row.unstored.map(|unstored| unstored.delete_after),
             Some(INGESTED_AT + 4_000),
             "the governing TTL clamps the retention"
         );
@@ -3662,8 +3677,182 @@ mod tests {
         let row = bundle_row(&db, 2).expect("the kept event is still stored");
         assert_eq!(row.bytes[kept.range()], message[kept.range()]);
         assert!(shredded(&row.bytes[rejected.range()]));
-        assert_eq!(row.unstored_delete_after, None);
-        assert_eq!(row.unstored_ranges, None);
+        assert_eq!(row.unstored, None);
         assert_eq!(stored(&db).iter().filter(|e| e.log_index == 2).count(), 1);
+    }
+
+    fn set_retention(db: &Handle, log_index: u64, millis: &str) {
+        let part = configured(&id(40), group_config::UNSTORED_PART_RETENTION_KEY, millis);
+        assert_eq!(
+            verdicts(&apply(db, log_index, &stamped(Bundle::single(part), None))),
+            vec![Outcome::Applied]
+        );
+    }
+
+    /// An event, a chain purge request whose root is that event, and a chunk of that purge.
+    fn event_request_and_chunk() -> Vec<Part<'static>> {
+        let request = id(50);
+        let chunk = evict::chunk_bundle(&evict::EvictChunkBody {
+            request: request.clone(),
+            start_of_chain: id(1),
+            events_caused_via_link: "physical".to_string(),
+            max_events: 10,
+        })
+        .parts
+        .remove(0);
+        vec![
+            event(&id(1), "alpha", "purged"),
+            evict_request_part(&request, &id(1), "physical"),
+            chunk,
+        ]
+    }
+
+    /// A chunk that purges an event stored earlier in its own entry shreds the event's range,
+    /// with or without the retention for unstored parts, which covers only the chunk part itself.
+    #[test]
+    fn a_purge_in_the_events_own_entry_shreds_it_whatever_the_retention() {
+        for retention in [false, true] {
+            let db = store();
+            if retention {
+                set_retention(&db, 1, "10000");
+            }
+            let message = stamped(non_atomic(event_request_and_chunk()), None);
+            assert_eq!(
+                verdicts(&apply(&db, 2, &message)),
+                vec![Outcome::Applied; 3]
+            );
+            let [purged, request, chunk] = spans(&message)[..] else {
+                panic!("three parts");
+            };
+
+            assert!(
+                stored(&db).iter().all(|e| e.id != id(1)),
+                "the chunk purged the event"
+            );
+            let row = bundle_row(&db, 2).expect("the request and its tallies are stored");
+            assert!(
+                shredded(&row.bytes[purged.range()]),
+                "retention set: {retention}"
+            );
+            assert_eq!(row.bytes[request.range()], message[request.range()]);
+            if retention {
+                assert_eq!(row.bytes[chunk.range()], message[chunk.range()]);
+                assert_eq!(
+                    row.unstored.map(|unstored| unstored.ranges),
+                    Some(vec![(chunk.start(), chunk.end())])
+                );
+            } else {
+                assert!(shredded(&row.bytes[chunk.range()]));
+                assert_eq!(row.unstored, None);
+            }
+        }
+    }
+
+    /// When an atomic rejection rolls back the entry, its purge is rolled back too, so nothing
+    /// was purged and every part is unstored: shredded at apply without the retention, and kept
+    /// as logged with it.
+    #[test]
+    fn an_atomic_rollback_undoes_a_purge_in_the_events_own_entry() {
+        for retention in [false, true] {
+            let db = store();
+            if retention {
+                set_retention(&db, 1, "10000");
+            }
+            let mut parts = event_request_and_chunk();
+            parts.push(rejectable_part());
+            let message = stamped(Bundle::new(Headers::new(), parts), None);
+
+            apply(&db, 2, &message);
+
+            assert!(stored(&db).iter().all(|e| e.log_index != 2));
+            if retention {
+                let row = bundle_row(&db, 2).expect("every part is unstored and kept");
+                assert_eq!(row.bytes, message);
+                assert_eq!(
+                    row.unstored.map(|unstored| unstored.ranges),
+                    Some(
+                        spans(&message)
+                            .iter()
+                            .map(|span| (span.start(), span.end()))
+                            .collect()
+                    )
+                );
+            } else {
+                assert!(bundle_row(&db, 2).is_none());
+            }
+        }
+    }
+
+    /// A bundle whose events are all purged before the deadline for its unstored parts keeps its
+    /// row, with the events shredded, until a TTL chunk passes that deadline.
+    #[test]
+    fn a_bundle_whose_events_are_all_purged_waits_for_its_unstored_deadline() {
+        let db = store();
+        set_retention(&db, 1, "10000");
+        let message = stamped(
+            non_atomic(vec![
+                with_ttl(event(&id(2), "alpha", "short"), 1_000),
+                rejectable_part(),
+            ]),
+            None,
+        );
+        apply(&db, 2, &message);
+        let [short, rejected] = spans(&message)[..] else {
+            panic!("two parts");
+        };
+
+        ttl_chunk(&db, 3, INGESTED_AT + 1_500);
+
+        assert!(stored(&db).iter().all(|e| e.log_index != 2));
+        let row = bundle_row(&db, 2).expect("the unstored part's deadline has not passed");
+        assert!(shredded(&row.bytes[short.range()]));
+        assert_eq!(row.bytes[rejected.range()], message[rejected.range()]);
+
+        ttl_chunk(&db, 4, INGESTED_AT + 10_001);
+        assert!(bundle_row(&db, 2).is_none());
+    }
+
+    /// A duplicate is unstored like a rejected part: kept as logged with the retention, and
+    /// shredded at apply without it.
+    #[test]
+    fn a_skipped_duplicate_is_an_unstored_part() {
+        for retention in [false, true] {
+            let db = store();
+            if retention {
+                set_retention(&db, 1, "10000");
+            }
+            apply(
+                &db,
+                2,
+                &stamped(Bundle::single(event(&id(2), "alpha", "first")), None),
+            );
+            let message = stamped(
+                non_atomic(vec![
+                    event(&id(2), "alpha", "again"),
+                    event(&id(3), "alpha", "new"),
+                ]),
+                None,
+            );
+            assert_eq!(
+                verdicts(&apply(&db, 3, &message)),
+                vec![Outcome::Duplicate, Outcome::Applied]
+            );
+            let [duplicate, new] = spans(&message)[..] else {
+                panic!("two parts");
+            };
+
+            let row = bundle_row(&db, 3).expect("the new event is stored");
+            assert_eq!(row.bytes[new.range()], message[new.range()]);
+            if retention {
+                assert_eq!(row.bytes[duplicate.range()], message[duplicate.range()]);
+                assert_eq!(
+                    row.unstored.map(|unstored| unstored.ranges),
+                    Some(vec![(duplicate.start(), duplicate.end())])
+                );
+            } else {
+                assert!(shredded(&row.bytes[duplicate.range()]));
+                assert_eq!(row.unstored, None);
+            }
+        }
     }
 }

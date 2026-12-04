@@ -155,7 +155,7 @@ pub const LAYOUT_PROBES: &[&str] = &[
 /// shredded range reads as a run of one letter.
 ///
 /// Overwriting has the same physical guarantee as a `DELETE`: turso rewrites pages, so the old
-/// bytes can survive in the WAL and in free pages (CONTEXT.md, **Chain purge**).
+/// bytes can survive in the WAL and in free pages (CONTEXT.md, **Shred**).
 pub const SHRED_BYTE: u8 = 0x55;
 
 /// The bundle store's table name; see [`INIT_SQL`].
@@ -203,7 +203,7 @@ pub fn end_of(index: u64) -> Position {
 /// `log_index` and `part` are the own-position half `apply()` fills, since the
 /// log index does not exist until the entry commits; `ingested_at` is the half
 /// the leader stamped before proposing it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredEvent {
     /// The event's `es-id` — its permanent identity, and the dedup key.
     pub id: String,
@@ -267,7 +267,8 @@ impl From<StoredEvent> for EventRow {
 /// which no event was stored gets no row. Set, `unstored_delete_after` is `es-ingested-at` plus
 /// that duration, clamped by the governing TTL, and `unstored_ranges` lists those parts'
 /// ranges; the TTL chunk that passes `unstored_delete_after` overwrites them and clears both
-/// columns. Both columns are `None` when nothing waits for that.
+/// columns. The two columns are set together or not at all, as [`Unstored`]; `unstored` is
+/// `None` when nothing waits for that.
 ///
 /// A row is deleted once no `es_events` row points into it and its `unstored_delete_after` has
 /// passed or is unset.
@@ -275,9 +276,16 @@ impl From<StoredEvent> for EventRow {
 pub struct BundleRow {
     pub log_index: u64,
     pub bytes: Vec<u8>,
-    pub unstored_delete_after: Option<i64>,
-    /// `(start, end)` byte ranges into `bytes`.
-    pub unstored_ranges: Option<Vec<(usize, usize)>>,
+    pub unstored: Option<Unstored>,
+}
+
+/// The unstored parts of a bundle that are kept until `delete_after`: the `unstored_delete_after`
+/// and `unstored_ranges` columns of its `es_bundles` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unstored {
+    pub delete_after: i64,
+    /// `(start, end)` byte ranges into the bundle's bytes.
+    pub ranges: Vec<(usize, usize)>,
 }
 
 fn position(index: usize) -> std::num::NonZeroUsize {
@@ -354,9 +362,9 @@ fn row_values(event: EventRow) -> [Value; 11] {
         /* 3: topic */ Value::build_text(event.topic),
         /* 4: event_kind */ Value::build_text(event.event_kind),
         /* 5: headers */ Value::Blob(event.headers),
-        /* 6: part_start */ Value::from_i64(event.span.start as i64),
-        /* 7: body_start */ Value::from_i64(event.span.body_start as i64),
-        /* 8: part_end */ Value::from_i64(event.span.end as i64),
+        /* 6: part_start */ Value::from_i64(event.span.start() as i64),
+        /* 7: body_start */ Value::from_i64(event.span.body_start() as i64),
+        /* 8: part_end */ Value::from_i64(event.span.end() as i64),
         /* 9: ingested_at */ Value::from_i64(event.ingested_at),
         /* 10: delete_after */
         nullable_int(event.delete_after),
@@ -374,19 +382,22 @@ fn nullable_int(value: Option<i64>) -> Value {
 /// at its log index. A resumed checkpoint stream sends a bundle again, and the replace makes
 /// that harmless.
 pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), LimboError> {
-    let ranges = match &row.unstored_ranges {
-        Some(ranges) => Value::build_text(
-            serde_json::to_string(ranges).expect("a list of ranges is always serializable"),
+    let (delete_after, ranges) = match &row.unstored {
+        Some(unstored) => (
+            Value::from_i64(unstored.delete_after),
+            Value::build_text(
+                serde_json::to_string(&unstored.ranges)
+                    .expect("a list of ranges is always serializable"),
+            ),
         ),
-        None => Value::Null,
+        None => (Value::Null, Value::Null),
     };
     let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT OR REPLACE INTO {table} \
-             (log_index, bytes, unstored_delete_after, unstored_ranges) VALUES (?, ?, ?, ?)"
+        "INSERT OR REPLACE INTO {table} ({BUNDLE_COLUMNS}) VALUES (?, ?, ?, ?)"
     ))?)?;
     stmt.bind_at(position(1), Value::from_i64(row.log_index as i64))?;
     stmt.bind_at(position(2), Value::Blob(row.bytes))?;
-    stmt.bind_at(position(3), nullable_int(row.unstored_delete_after))?;
+    stmt.bind_at(position(3), delete_after)?;
     stmt.bind_at(position(4), ranges)?;
     stmt.run_ignore_rows()
 }
@@ -394,7 +405,7 @@ pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), Lim
 fn bundle_at(row: &turso_core::Row) -> Result<BundleRow, LimboError> {
     let log_index: i64 = row.get(0)?;
     let ranges: &Value = row.get(3)?;
-    let unstored_ranges = match ranges {
+    let ranges: Option<Vec<(usize, usize)>> = match ranges {
         Value::Null => None,
         other => {
             let text = other.to_text().ok_or_else(|| {
@@ -409,11 +420,22 @@ fn bundle_at(row: &turso_core::Row) -> Result<BundleRow, LimboError> {
             })?)
         }
     };
+    let unstored = match (nullable_int_at(row, 2)?, ranges) {
+        (Some(delete_after), Some(ranges)) => Some(Unstored {
+            delete_after,
+            ranges,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(LimboError::ConversionError(format!(
+                "bundle {log_index} has only one of unstored_delete_after and unstored_ranges"
+            )))
+        }
+    };
     Ok(BundleRow {
         log_index: log_index as u64,
         bytes: blob_at(row, 1)?,
-        unstored_delete_after: nullable_int_at(row, 2)?,
-        unstored_ranges,
+        unstored,
     })
 }
 
@@ -426,7 +448,7 @@ pub fn read_bundles(
     limit: u64,
 ) -> Result<Vec<BundleRow>, LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT log_index, bytes, unstored_delete_after, unstored_ranges FROM {table} \
+        "SELECT {BUNDLE_COLUMNS} FROM {table} \
           WHERE log_index >= ? ORDER BY log_index LIMIT ?"
     ))?)?;
     stmt.bind_at(position(1), Value::from_i64(saturating_i64(from)))?;
@@ -447,9 +469,12 @@ pub fn read_bundle(conn: &Conn, log_index: u64) -> Result<Option<BundleRow>, Lim
 }
 
 /// Overwrite each `(start, end)` range of the bundle at `log_index` with [`SHRED_BYTE`], in the
-/// caller's transaction. A range is clamped to the stored bytes, and a bundle without a row is
-/// left alone: `apply()` has not written the current entry's row yet when one of its own parts
-/// purges an event stored earlier in the same entry, and it shreds that range itself.
+/// caller's transaction.
+///
+/// The bundle must have a row, because an event is stored at `log_index`. A missing row is a
+/// storage error. The entry that `apply()` is applying has no row yet, so its own ranges never
+/// come here: [`chunk`] and [`chain_chunk`] return them, and `apply()` shreds them as it writes
+/// the row.
 ///
 /// The bytes are read, changed and written back here rather than in SQL, because SQLite's `||`
 /// turns blobs into text and there is no function that overwrites part of a blob.
@@ -458,7 +483,9 @@ pub fn shred(conn: &Conn, log_index: u64, ranges: &[(usize, usize)]) -> Result<(
         return Ok(());
     }
     let Some(mut row) = read_bundle(conn, log_index)? else {
-        return Ok(());
+        return Err(LimboError::InternalError(format!(
+            "events are stored at log index {log_index}, but it has no {BUNDLES_TABLE} row"
+        )));
     };
     shred_bytes(&mut row.bytes, ranges);
     let mut stmt = conn.prepare(Sql::new(
@@ -469,9 +496,16 @@ pub fn shred(conn: &Conn, log_index: u64, ranges: &[(usize, usize)]) -> Result<(
     stmt.run_ignore_rows()
 }
 
-/// Overwrite each `(start, end)` range of `bytes` with [`SHRED_BYTE`], clamped to `bytes`.
+/// Overwrite each `(start, end)` range of `bytes` with [`SHRED_BYTE`]. Every range comes from a
+/// span that `apply()` found in these bytes, so it lies within them; one that does not is a bug,
+/// and in a release build it is clamped to `bytes`.
 pub fn shred_bytes(bytes: &mut [u8], ranges: &[(usize, usize)]) {
     for &(start, end) in ranges {
+        debug_assert!(
+            start <= end && end <= bytes.len(),
+            "range ({start}, {end}) is outside {} bytes",
+            bytes.len()
+        );
         let end = end.min(bytes.len());
         if start < end {
             bytes[start..end].fill(SHRED_BYTE);
@@ -529,17 +563,33 @@ fn ranges_by_bundle(
     Ok(out)
 }
 
+/// `(start, end)` byte ranges into a bundle's stored bytes.
+type Ranges = Vec<(usize, usize)>;
+
 /// Shred the bundle ranges of the events that are about to be deleted, which `doomed` lists
-/// by bundle.
+/// by bundle, except those of `applying`, the entry being applied, whose row is not written yet.
+/// Returns those, for `apply()` to shred as it writes the row, and the log indexes of the other
+/// bundles.
 fn shred_doomed(
     conn: &Conn,
-    doomed: &BTreeMap<u64, Vec<(usize, usize)>>,
-) -> Result<(), LimboError> {
+    doomed: BTreeMap<u64, Vec<(usize, usize)>>,
+    applying: u64,
+) -> Result<(Ranges, Vec<u64>), LimboError> {
+    let mut own = Vec::new();
+    let mut others = Vec::new();
     for (log_index, ranges) in doomed {
-        shred(conn, *log_index, ranges)?;
+        if log_index == applying {
+            own = ranges;
+        } else {
+            shred(conn, log_index, &ranges)?;
+            others.push(log_index);
+        }
     }
-    Ok(())
+    Ok((own, others))
 }
+
+/// The column list of `es_bundles` and `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
+const BUNDLE_COLUMNS: &str = "log_index, bytes, unstored_delete_after, unstored_ranges";
 
 /// Every stored event, in position order.
 ///
@@ -676,23 +726,24 @@ fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The columns that [`event_at`] reads, in its order, over `es_events e`.
+/// The columns that [`event_at`] reads, in its order, over `es_events e`: those of
+/// [`EVENT_COLUMNS`], then the body.
 ///
 /// The body is cut from the event's bundle with `substr`, which works on bytes for a blob, so a
 /// read copies only the body rather than the whole bundle. A `LEFT JOIN`, so that an event whose
 /// bundle row is missing fails the read (`substr` of `NULL` is `NULL`, not a blob) rather than
 /// silently dropping out of the result.
 const SELECT_EVENTS: &str = "SELECT e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, \
-                             e.part_start, e.body_start, e.part_end, \
-                             substr(b.bytes, e.body_start + 1, e.part_end - e.body_start), \
-                             e.ingested_at, e.delete_after \
+                             e.part_start, e.body_start, e.part_end, e.ingested_at, \
+                             e.delete_after, \
+                             substr(b.bytes, e.body_start + 1, e.part_end - e.body_start) \
                              FROM es_events e LEFT JOIN es_bundles b ON b.log_index = e.log_index";
 
 /// The columns of [`SELECT_EVENTS`], in its order, starting at column `first`.
 fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
-    let event = row_at(row, first, true)?;
+    let event = row_at(row, first)?;
     Ok(StoredEvent {
-        body: blob_at(row, first + 9).map_err(|e| {
+        body: blob_at(row, first + 11).map_err(|e| {
             LimboError::ConversionError(format!(
                 "event {} has no body in bundle {}: {e}",
                 event.id, event.log_index
@@ -710,13 +761,18 @@ fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboErr
     })
 }
 
-/// An [`EventRow`] from [`EVENT_COLUMNS`] starting at column `first`, or, when `with_body`, from
-/// [`SELECT_EVENTS`]'s columns, whose body column is skipped here.
-fn row_at(row: &turso_core::Row, first: usize, with_body: bool) -> Result<EventRow, LimboError> {
+/// An [`EventRow`] from [`EVENT_COLUMNS`] starting at column `first`.
+fn row_at(row: &turso_core::Row, first: usize) -> Result<EventRow, LimboError> {
     let log_index: i64 = row.get(first + 1)?;
     let part: i64 = row.get(first + 2)?;
     let offset = |n| row.get::<i64>(first + n).map(|v| v as usize);
-    let tail = usize::from(with_body);
+    let (start, body_start, end) = (offset(6)?, offset(7)?, offset(8)?);
+    let span = PartSpan::new(start, body_start, end).ok_or_else(|| {
+        LimboError::ConversionError(format!(
+            "event at log index {log_index} has an out-of-order range ({start}, {body_start}, \
+             {end})"
+        ))
+    })?;
     Ok(EventRow {
         id: row.get::<String>(first)?,
         log_index: log_index as u64,
@@ -724,13 +780,9 @@ fn row_at(row: &turso_core::Row, first: usize, with_body: bool) -> Result<EventR
         topic: row.get::<String>(first + 3)?,
         event_kind: row.get::<String>(first + 4)?,
         headers: blob_at(row, first + 5)?,
-        span: PartSpan {
-            start: offset(6)?,
-            body_start: offset(7)?,
-            end: offset(8)?,
-        },
-        ingested_at: row.get(first + 9 + tail)?,
-        delete_after: nullable_int_at(row, first + 10 + tail)?,
+        span,
+        ingested_at: row.get(first + 9)?,
+        delete_after: nullable_int_at(row, first + 10)?,
     })
 }
 
@@ -769,7 +821,7 @@ pub fn read_page(
     stmt.bind_at(position(3), Value::from_i64(saturating_i64(limit)))?;
     let mut out = Vec::new();
     stmt.run_with_row_callback(|row| {
-        out.push(row_at(row, 0, false)?);
+        out.push(row_at(row, 0)?);
         Ok(())
     })?;
     Ok(out)
@@ -792,7 +844,7 @@ pub fn rows_at(
     )?;
     let mut out = Vec::new();
     stmt.run_with_row_callback(|row| {
-        out.push(row_at(row, 0, false)?);
+        out.push(row_at(row, 0)?);
         Ok(())
     })?;
     Ok(out)
@@ -902,11 +954,10 @@ pub fn replace_all_from_staging(conn: &Conn) -> Result<(), LimboError> {
     conn.execute(Sql::new("DELETE FROM es_link_edges")?)?;
     conn.execute(Sql::new("DELETE FROM es_events")?)?;
     conn.execute(Sql::new("DELETE FROM es_bundles")?)?;
-    conn.execute(Sql::new(
-        "INSERT INTO es_bundles (log_index, bytes, unstored_delete_after, unstored_ranges) \
-         SELECT log_index, bytes, unstored_delete_after, unstored_ranges \
-           FROM es_checkpoint_staging_bundles",
-    )?)?;
+    conn.execute(Sql::new(format!(
+        "INSERT INTO es_bundles ({BUNDLE_COLUMNS}) \
+         SELECT {BUNDLE_COLUMNS} FROM es_checkpoint_staging_bundles"
+    ))?)?;
     let mut after = None;
     loop {
         let page = read_page(conn, STAGING_TABLE, after, PAGE)?;
@@ -988,9 +1039,8 @@ pub fn links_to(
     };
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT l.link_key, e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, \
-                e.part_start, e.body_start, e.part_end, \
-                substr(b.bytes, e.body_start + 1, e.part_end - e.body_start), \
-                e.ingested_at, e.delete_after \
+                e.part_start, e.body_start, e.part_end, e.ingested_at, e.delete_after, \
+                substr(b.bytes, e.body_start + 1, e.part_end - e.body_start) \
            FROM es_link_edges l JOIN es_events e ON e.id = l.source_id \
            LEFT JOIN es_bundles b ON b.log_index = e.log_index \
           WHERE l.target_id = ? {key_filter} \
@@ -1089,11 +1139,15 @@ impl std::fmt::Display for ChunkError {
 /// On [`EVENTS_TABLE`] a chunk also looks after `es_bundles` ([`BundleRow`]), in the same
 /// transaction. Before the `DELETE`, the same subselect finds the doomed events, and their
 /// ranges are overwritten with [`SHRED_BYTE`]. After it, a bundle that those events pointed
-/// into is deleted once no event points into it. Then at most `max_events` bundles whose
-/// `unstored_delete_after` is below the cutoff are dealt with, ordered by
-/// `(unstored_delete_after, log_index)` for the same reason as the events: one that no event
-/// points into is deleted, and in any other the `unstored_ranges` are overwritten and both
-/// columns cleared.
+/// into is deleted once no event points into it and its `unstored_delete_after` is unset or
+/// below the cutoff. Then at most `max_events` bundles whose `unstored_delete_after` is below
+/// the cutoff are dealt with, ordered by `(unstored_delete_after, log_index)` for the same
+/// reason as the events: one that no event points into is deleted, and in any other the
+/// `unstored_ranges` are overwritten and both columns cleared.
+///
+/// `applying` is the log index of the entry that carries the chunk. Its bundle row is not
+/// written yet, so the ranges of doomed events stored at that index are returned rather than
+/// shredded here; see [`shred_doomed`].
 ///
 /// # The target's column contract
 ///
@@ -1107,7 +1161,8 @@ pub fn chunk(
     table: &str,
     cutoff: i64,
     max_events: u64,
-) -> Result<Result<(), ChunkError>, LimboError> {
+    applying: u64,
+) -> Result<Result<Vec<(usize, usize)>, ChunkError>, LimboError> {
     if !is_plain_identifier(table) {
         return Ok(Err(ChunkError::BadTarget(table.to_string())));
     }
@@ -1121,38 +1176,33 @@ pub fn chunk(
               LIMIT {max_events}"
     );
     let events = table == EVENTS_TABLE;
-    let doomed = if events {
+    let (own, others) = if events {
         let mut stmt = conn.prepare(Sql::new(format!(
             "SELECT log_index, part_start, part_end FROM es_events WHERE id IN ({doomed_ids})"
         ))?)?;
         let doomed = ranges_by_bundle(&mut stmt)?;
-        shred_doomed(conn, &doomed)?;
-        doomed
+        drop(stmt);
+        shred_doomed(conn, doomed, applying)?
     } else {
-        BTreeMap::new()
+        (Vec::new(), Vec::new())
     };
     conn.execute(Sql::new(format!(
-        "DELETE FROM {table} WHERE id IN ( \
-             SELECT id FROM {table} \
-              WHERE delete_after < {cutoff} \
-              ORDER BY delete_after, id \
-              LIMIT {max_events} \
-         )"
+        "DELETE FROM {table} WHERE id IN ({doomed_ids})"
     ))?)?;
     if events {
-        delete_unreferenced_bundles(conn, doomed.into_keys(), cutoff)?;
+        delete_unreferenced_bundles(conn, others, cutoff)?;
         evict_unstored(conn, cutoff, max_events)?;
     }
-    Ok(Ok(()))
+    Ok(Ok(own))
 }
 
 /// The bundle half of an events chunk; see [`chunk`].
 fn evict_unstored(conn: &Conn, cutoff: i64, max_bundles: u64) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "SELECT log_index, bytes, unstored_delete_after, unstored_ranges FROM es_bundles \
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT {BUNDLE_COLUMNS} FROM es_bundles \
           WHERE unstored_delete_after < ? \
-          ORDER BY unstored_delete_after, log_index LIMIT ?",
-    )?)?;
+          ORDER BY unstored_delete_after, log_index LIMIT ?"
+    ))?)?;
     stmt.bind_at(position(1), Value::from_i64(cutoff))?;
     stmt.bind_at(position(2), Value::from_i64(saturating_i64(max_bundles)))?;
     let mut due = Vec::new();
@@ -1168,10 +1218,9 @@ fn evict_unstored(conn: &Conn, cutoff: i64, max_bundles: u64) -> Result<(), Limb
             stmt.run_ignore_rows()?;
             continue;
         }
-        shred_bytes(
-            &mut row.bytes,
-            row.unstored_ranges.as_deref().unwrap_or_default(),
-        );
+        if let Some(unstored) = &row.unstored {
+            shred_bytes(&mut row.bytes, &unstored.ranges);
+        }
         let mut stmt = conn.prepare(Sql::new(
             "UPDATE es_bundles SET bytes = ?, unstored_delete_after = NULL, \
                     unstored_ranges = NULL \
@@ -1443,14 +1492,16 @@ pub fn chain_count(conn: &Conn, root: &str, link_key: &str) -> Result<u64, Limbo
 /// As in [`chunk`], the same subselect first finds the doomed events so that their ranges in
 /// `es_bundles` are overwritten with [`SHRED_BYTE`], and a bundle that no event points into any
 /// more is deleted afterwards unless its `unstored_delete_after` is at or after `now`, the
-/// chunk entry's `es-ingested-at`.
+/// chunk entry's `es-ingested-at`. The ranges of doomed events stored at `applying`, the chunk
+/// entry's own log index, are returned rather than shredded, as in [`chunk`].
 pub fn chain_chunk(
     conn: &Conn,
     root: &str,
     link_key: &str,
     max_events: u64,
     now: i64,
-) -> Result<(), LimboError> {
+    applying: u64,
+) -> Result<Vec<(usize, usize)>, LimboError> {
     const DOOMED: &str = "SELECT id FROM es_events WHERE id IN (SELECT id FROM chain) \
                           ORDER BY log_index DESC, part DESC LIMIT ?3";
     let bind = |stmt: &mut Prepared<'_>| -> Result<(), LimboError> {
@@ -1464,17 +1515,16 @@ pub fn chain_chunk(
     bind(&mut stmt)?;
     let doomed = ranges_by_bundle(&mut stmt)?;
     drop(stmt);
-    shred_doomed(conn, &doomed)?;
+    let (own, others) = shred_doomed(conn, doomed, applying)?;
 
     let mut stmt = conn.prepare(Sql::new(format!(
-        "{CHAIN_CTE}DELETE FROM es_events WHERE id IN ( \
-           SELECT id FROM es_events WHERE id IN (SELECT id FROM chain) \
-           ORDER BY log_index DESC, part DESC LIMIT ?3)"
+        "{CHAIN_CTE}DELETE FROM es_events WHERE id IN ({DOOMED})"
     ))?)?;
     bind(&mut stmt)?;
     stmt.run_ignore_rows()?;
     drop(stmt);
-    delete_unreferenced_bundles(conn, doomed.into_keys(), now)
+    delete_unreferenced_bundles(conn, others, now)?;
+    Ok(own)
 }
 
 #[cfg(test)]
@@ -1592,8 +1642,7 @@ mod tests {
             let bundle = BundleRow {
                 log_index,
                 bytes: b"-".to_vec(),
-                unstored_delete_after: None,
-                unstored_ranges: None,
+                unstored: None,
             };
             insert_bundle(&tx, BUNDLES_TABLE, bundle).expect("insert bundle");
         }

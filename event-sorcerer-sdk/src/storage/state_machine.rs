@@ -7,7 +7,9 @@
 //! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
 //! logged in `es_bundles`, and each event points into them by byte range, so the bytes outlive
 //! the log's compaction for as long as an event stored in them lives. A purge overwrites an
-//! evicted event's range in the same transaction that deletes its row; see
+//! evicted event's range in the same transaction that deletes its row. The parts that never
+//! became events are overwritten when the entry is applied, unless the group sets a retention
+//! for them, in which case they stay until a TTL chunk passes that retention; see
 //! `docs/adr/0014-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
 //!
 //! A checkpoint is the event store itself, read through a view and streamed; nothing persists
@@ -844,7 +846,9 @@ pub(crate) mod tests {
                 "Content-Length: 0\r\nes-meta-checkpoint-id: {id}\r\nes-meta-log-index: 1\r\n\
                  es-meta-part: 0\r\nes-meta-part-start: {}\r\nes-meta-body-start: {}\r\n\
                  es-meta-part-end: {}\r\nes-meta-ingested-at: 1000000\r\n\r\n",
-                span.start, span.body_start, span.end
+                span.start(),
+                span.body_start(),
+                span.end()
             )
             .as_bytes()
         ));
@@ -967,6 +971,149 @@ pub(crate) mod tests {
         );
         install(&mut target, &meta, &rest).await;
         assert_eq!(target.read_events().await.expect("read target"), expected);
+    }
+
+    /// A stream cut just after the first event of a bundle resumes inside that bundle: the next
+    /// stream sends the bundle again, with only the events that were not staged.
+    #[tokio::test]
+    async fn a_stream_cut_inside_a_bundle_resumes_inside_it() {
+        let mut source = open(&scratch_storage());
+        let entries = (0..30u8)
+            .map(|n| {
+                let parts = (1..=3).map(|k| binary(n * 3 + k)).collect();
+                entry(u64::from(n) + 1, leader_stamped(parts))
+            })
+            .collect::<Vec<_>>();
+        source.apply(entries).await.expect("apply");
+        let expected = source.read_events().await.expect("read source");
+        let bundles = source.bundles_for_test().await;
+        let (meta, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+
+        let first_of_20 = b"es-meta-log-index: 20\r\nes-meta-part: 0\r\n";
+        let at = whole
+            .windows(first_of_20.len())
+            .position(|w| w == first_of_20)
+            .expect("the first event document of bundle 20");
+        let cut = at
+            + whole[at..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("the end of that document")
+            + 4;
+
+        let mut target = open(&scratch_storage());
+        let err = target
+            .receive_checkpoint(arriving(&whole[..cut], true))
+            .await
+            .err()
+            .expect("a dropped connection");
+        assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
+        let through = resume_point(&target, &view).await;
+        assert_eq!(through, Some((20, 0)));
+
+        let rest = stream_bytes(&view, through).await;
+        install(&mut target, &meta, &rest).await;
+        assert_eq!(target.read_events().await.expect("read target"), expected);
+        assert_eq!(target.bundles_for_test().await, bundles);
+    }
+
+    fn retention_configured(n: u8, millis: &str) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, crate::group_config::GROUP_CONFIGURED);
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(
+            headers,
+            crate::group_config::GroupConfiguredBody::new(
+                crate::group_config::UNSTORED_PART_RETENTION_KEY,
+                millis,
+            )
+            .encode(),
+        )
+    }
+
+    /// A part that Gate 2 rejects: a projection chunk naming a projection type that does not
+    /// exist.
+    fn rejectable(n: u8) -> Part<'static> {
+        let mut part = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection("nonexistent", 10),
+        )
+        .parts
+        .remove(0);
+        part.headers
+            .set(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        part
+    }
+
+    fn leader_stamped_non_atomic(parts: Vec<Part>) -> Vec<u8> {
+        let mut bundle = Bundle::new(Headers::new(), parts);
+        bundle.headers.push(bundle::ES_ATOMIC, "false");
+        bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+        bundle::encode(&bundle)
+    }
+
+    /// With the retention for unstored parts set, a checkpoint carries each bundle's unstored
+    /// ranges and their deadline, so the receiver shreds the same bytes as the sender when a TTL
+    /// chunk passes it: a bundle with a stored event and a rejected part, and a bundle with only
+    /// a rejected part.
+    #[tokio::test]
+    async fn a_checkpoint_carries_the_retention_of_unstored_parts() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([
+                entry(1, leader_stamped(vec![retention_configured(1, "10000")])),
+                entry(
+                    2,
+                    leader_stamped_non_atomic(vec![event(2, "kept"), rejectable(3)]),
+                ),
+                entry(3, leader_stamped_non_atomic(vec![rejectable(4)])),
+            ])
+            .await
+            .expect("apply");
+        let bundles = source.bundles_for_test().await;
+        assert_eq!(
+            bundles
+                .iter()
+                .map(|b| (b.log_index, b.unstored.is_some()))
+                .collect::<Vec<_>>(),
+            vec![(1, false), (2, true), (3, true)]
+        );
+
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+        assert_eq!(target.bundles_for_test().await, bundles);
+        assert_eq!(
+            target.read_events().await.expect("read target"),
+            source.read_events().await.expect("read source")
+        );
+
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "1010001");
+        let chunk = bundle::encode(&chunk);
+        for store in [&mut source, &mut target] {
+            store
+                .apply([entry(4, chunk.clone())])
+                .await
+                .expect("apply the chunk");
+        }
+        let after = source.bundles_for_test().await;
+        assert_eq!(target.bundles_for_test().await, after);
+        let at = |index| after.iter().find(|b| b.log_index == index);
+        assert!(at(3).is_none(), "bundle 3 stored no event");
+        let kept = at(2).expect("bundle 2 still holds its event");
+        assert_eq!(kept.unstored, None);
+        assert_ne!(
+            kept.bytes, bundles[1].bytes,
+            "its rejected part is shredded"
+        );
     }
 
     /// A stream of a different checkpoint tells the follower that the one it staged is dead: the
@@ -1237,6 +1384,50 @@ pub(crate) mod tests {
                 "a Content-Length that does not parse",
                 "Content-Length: ".to_string(),
                 "Content-Length: x".to_string(),
+            ),
+            (
+                "an event whose log index differs from its bundle's",
+                second.clone(),
+                second.replace("es-meta-log-index: 2", "es-meta-log-index: 3"),
+            ),
+            (
+                "an end document that miscounts the bundles",
+                "es-meta-checkpoint-bundles: 3".to_string(),
+                "es-meta-checkpoint-bundles: 4".to_string(),
+            ),
+            (
+                "a bundle that is not past the one before",
+                "es-meta-bundle-log-index: 2\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+            ),
+            (
+                "an event before any bundle",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-log-index: 1\r\n".to_string(),
+            ),
+            (
+                "a bundle with a deadline for unstored parts but no ranges",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-delete-after: 5\r\n".to_string(),
+            ),
+            (
+                "a bundle with unstored ranges but no deadline",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-ranges: [[0,1]]\r\n".to_string(),
+            ),
+            (
+                "a bundle with an unstored range outside its bytes",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-delete-after: 5\r\n\
+                 es-meta-unstored-ranges: [[0,99999]]\r\n"
+                    .to_string(),
+            ),
+            (
+                "a bundle with an unstored range that is out of order",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-delete-after: 5\r\n\
+                 es-meta-unstored-ranges: [[2,1]]\r\n"
+                    .to_string(),
             ),
         ];
 

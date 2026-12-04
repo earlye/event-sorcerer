@@ -127,7 +127,7 @@ pub(super) async fn publish(
     let submission = node
         .decode_submission(message)
         .map_err(|report| rejected(op, report))?;
-    let bundle = &submission.bundle;
+    let bundle = submission.bundle();
     if let Some(kinds) = event_kinds {
         kinds.check(bundle).map_err(|report| rejected(op, report))?;
     }

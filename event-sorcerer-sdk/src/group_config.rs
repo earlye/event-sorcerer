@@ -112,14 +112,15 @@ pub fn check_value(key: &str, value: &str) -> Result<(), String> {
         ));
     }
     if key == GOVERNING_TTL_KEY || key == UNSTORED_PART_RETENTION_KEY {
-        parse_governing_ttl(value).map_err(|e| {
+        parse_millis(value).map_err(|e| {
             format!("{key} must be a whole number of milliseconds, got {value:?}: {e}")
         })?;
     }
     Ok(())
 }
 
-fn parse_governing_ttl(value: &str) -> Result<u64, std::num::ParseIntError> {
+/// A whole number of milliseconds, as [`GOVERNING_TTL_KEY`] and [`UNSTORED_PART_RETENTION_KEY`] take.
+fn parse_millis(value: &str) -> Result<u64, std::num::ParseIntError> {
     value.trim().parse()
 }
 
@@ -136,7 +137,7 @@ fn parse_governing_ttl(value: &str) -> Result<u64, std::num::ParseIntError> {
 /// unlimited anyway.
 pub fn governing_ttl(value: Option<&str>) -> Option<u64> {
     let value = value?;
-    match parse_governing_ttl(value) {
+    match parse_millis(value) {
         Ok(ttl) => Some(ttl.min(MAX_TTL_MILLIS as u64)),
         Err(e) => {
             tracing::warn!(
@@ -158,7 +159,7 @@ pub fn governing_ttl(value: Option<&str>) -> Option<u64> {
 /// unparseable value cannot fail it: it reads as unset, which every member decides alike.
 /// Clamped to [`MAX_TTL_MILLIS`], so that adding it to `es-ingested-at` cannot overflow.
 pub fn unstored_part_retention(value: Option<&str>) -> Option<i64> {
-    let ttl = parse_governing_ttl(value?).ok()?;
+    let ttl = parse_millis(value?).ok()?;
     Some(ttl.min(MAX_TTL_MILLIS as u64) as i64)
 }
 

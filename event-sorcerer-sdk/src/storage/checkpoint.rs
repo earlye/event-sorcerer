@@ -124,6 +124,7 @@ use crate::storage::event_store::BundleRow;
 use crate::storage::event_store::EventRow;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Position;
+use crate::storage::event_store::Unstored;
 use crate::storage::projection;
 use crate::storage::projection::ProjectionRow;
 use crate::storage::registry;
@@ -162,8 +163,8 @@ pub const SOURCE_INDEX: &str = "es-meta-source-index";
 /// projection rows per item.
 const SEND_PAGE: u64 = 32;
 
-/// The follower commits its staging once it holds this many events and projection rows together,
-/// or this many body bytes.
+/// The follower commits its staging once it holds this many bundles, events and projection rows
+/// together, or this many body and bundle bytes.
 const STAGE_BATCH_DOCUMENTS: usize = 256;
 const STAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
@@ -191,7 +192,7 @@ pub struct Source {
     /// reads every row.
     counts: Option<(u64, u64)>,
     /// The projection types the registry lists, and their total row count, read on first use
-    /// like `events`.
+    /// like `counts`.
     projections: Option<(Vec<ProjectionType>, u64)>,
 }
 
@@ -332,13 +333,11 @@ impl Source {
             let mut meta = Headers::new();
             meta.push(CHECKPOINT_ID, self.id.to_string());
             meta.push(BUNDLE_LOG_INDEX, bundle.log_index.to_string());
-            if let Some(at) = bundle.unstored_delete_after {
-                meta.push(UNSTORED_DELETE_AFTER, at.to_string());
-            }
-            if let Some(ranges) = &bundle.unstored_ranges {
+            if let Some(unstored) = &bundle.unstored {
+                meta.push(UNSTORED_DELETE_AFTER, unstored.delete_after.to_string());
                 meta.push(
                     UNSTORED_RANGES,
-                    serde_json::to_string(ranges).map_err(json_error)?,
+                    serde_json::to_string(&unstored.ranges).map_err(json_error)?,
                 );
             }
             write_document(&mut out, &Headers::new(), &meta, &bundle.bytes);
@@ -347,9 +346,9 @@ impl Source {
                 meta.push(CHECKPOINT_ID, self.id.to_string());
                 meta.push(LOG_INDEX, event.log_index.to_string());
                 meta.push(PART, event.part.to_string());
-                meta.push(PART_START, event.span.start.to_string());
-                meta.push(BODY_START, event.span.body_start.to_string());
-                meta.push(PART_END, event.span.end.to_string());
+                meta.push(PART_START, event.span.start().to_string());
+                meta.push(BODY_START, event.span.body_start().to_string());
+                meta.push(PART_END, event.span.end().to_string());
                 meta.push(INGESTED_AT, event.ingested_at.to_string());
                 if let Some(delete_after) = event.delete_after {
                     meta.push(DELETE_AFTER, delete_after.to_string());
@@ -631,18 +630,42 @@ impl Document {
     }
 
     /// The bundle this document carries: its body is the bundle's stored bytes.
+    ///
+    /// Its unstored ranges come as two headers, which must come together, and each range must lie
+    /// within the bytes.
     fn bundle(self) -> Result<BundleRow, ReceiveError> {
+        let log_index: u64 = self.parsed(BUNDLE_LOG_INDEX)?;
+        let unstored = match (
+            self.headers.contains(UNSTORED_DELETE_AFTER),
+            self.headers.contains(UNSTORED_RANGES),
+        ) {
+            (false, false) => None,
+            (true, true) => Some(Unstored {
+                delete_after: self.parsed(UNSTORED_DELETE_AFTER)?,
+                ranges: self.json(UNSTORED_RANGES)?,
+            }),
+            _ => {
+                return Err(malformed(format!(
+                    "the bundle at log index {log_index} carries only one of \
+                     {UNSTORED_DELETE_AFTER} and {UNSTORED_RANGES}"
+                )))
+            }
+        };
+        let len = self.body.len();
+        if let Some(&(start, end)) = unstored
+            .iter()
+            .flat_map(|u| &u.ranges)
+            .find(|&&(start, end)| start > end || end > len)
+        {
+            return Err(malformed(format!(
+                "the bundle at log index {log_index} has unstored range ({start}, {end}), which \
+                 is out of order or outside its {len} bytes"
+            )));
+        }
         Ok(BundleRow {
-            log_index: self.parsed(BUNDLE_LOG_INDEX)?,
-            unstored_delete_after: match self.headers.get(UNSTORED_DELETE_AFTER) {
-                None => None,
-                Some(_) => Some(self.parsed(UNSTORED_DELETE_AFTER)?),
-            },
-            unstored_ranges: match self.headers.get(UNSTORED_RANGES) {
-                None => None,
-                Some(_) => Some(self.json(UNSTORED_RANGES)?),
-            },
+            log_index,
             bytes: self.body.to_vec(),
+            unstored,
         })
     }
 
@@ -656,20 +679,20 @@ impl Document {
                 stored_in.log_index
             )));
         }
-        let span = PartSpan {
-            start: self.parsed(PART_START)?,
-            body_start: self.parsed(BODY_START)?,
-            end: self.parsed(PART_END)?,
-        };
-        if !(span.start <= span.body_start && span.body_start <= span.end)
-            || span.end > stored_in.bytes.len()
-        {
-            return Err(malformed(format!(
-                "the event at log index {log_index} has range {span:?}, outside its bundle of {} \
-                 bytes",
-                stored_in.bytes.len()
-            )));
-        }
+        let (start, body_start, end) = (
+            self.parsed(PART_START)?,
+            self.parsed(BODY_START)?,
+            self.parsed(PART_END)?,
+        );
+        let span = PartSpan::new(start, body_start, end)
+            .filter(|span| span.end() <= stored_in.bytes.len())
+            .ok_or_else(|| {
+                malformed(format!(
+                    "the event at log index {log_index} has range ({start}, {body_start}, \
+                     {end}), which is out of order or outside its bundle of {} bytes",
+                    stored_in.bytes.len()
+                ))
+            })?;
         let stored = bundle::part_headers(&stored_in.bytes, span).map_err(|e| {
             malformed(format!(
                 "the event at log index {log_index} does not parse from its bundle: {e}"
@@ -924,14 +947,14 @@ where
         }
         if doc.headers.contains(BUNDLE_LOG_INDEX) {
             let bundle = doc.bundle()?;
-            if current
+            if let Some(before) = current
                 .as_ref()
-                .is_some_and(|current| bundle.log_index <= current.log_index)
+                .map(|current| current.log_index)
+                .filter(|&before| bundle.log_index <= before)
             {
                 return Err(malformed(format!(
-                    "bundle {} is not past bundle {:?}",
-                    bundle.log_index,
-                    current.map(|current| current.log_index)
+                    "bundle {} is not past bundle {before}",
+                    bundle.log_index
                 )));
             }
             batch.bytes += bundle.bytes.len();

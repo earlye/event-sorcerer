@@ -305,7 +305,7 @@ pub fn submission_checks(message: &[u8], spans: &[super::PartSpan]) -> Vec<Rejec
         }
     }
     for (index, span) in spans.iter().enumerate() {
-        for name in uppercase_names(&message[span.start..span.body_start]) {
+        for name in uppercase_names(&message[span.start()..span.body_start()]) {
             out.push(Rejection::part(
                 index,
                 format!("header name {name:?} is not lowercase"),
@@ -319,7 +319,7 @@ pub fn submission_checks(message: &[u8], spans: &[super::PartSpan]) -> Vec<Rejec
             }
         };
         if let Some(declared) = headers.get(super::document::CONTENT_LENGTH) {
-            let actual = span.end - span.body_start;
+            let actual = span.body().len();
             if declared.trim().parse::<usize>() != Ok(actual) {
                 out.push(Rejection::part(
                     index,

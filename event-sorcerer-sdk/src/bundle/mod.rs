@@ -91,10 +91,12 @@ pub const ES_META_PREFIX: &str = "es-meta-";
 /// [`GATE_ONE_OUTER_ONLY_HEADERS`] instead.
 pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL];
 
-/// Outer-only headers whose placement only Gate 1 checks. Adding a name here cannot change how an
-/// existing log entry replays: `apply()` never checks their placement, and although [`decode`]
-/// sorts them to the outer message of an unwrapped event, as it does [`OUTER_ONLY_HEADERS`], the
-/// leader always replicates a wrapped bundle, which `decode` does not split.
+/// Outer-only headers whose placement only Gate 1 checks. `apply()` never checks their placement,
+/// but [`decode`] sorts them to the outer message of an unwrapped event, as it does
+/// [`OUTER_ONLY_HEADERS`], and the leader logs an unwrapped event as the client sent it. So adding
+/// a name here changes how a logged unwrapped event replays: a member that replays an older entry
+/// that carries the header stores the event without it, while a member that applied the entry
+/// earlier stored it with it. Treat an addition here like one to [`OUTER_ONLY_HEADERS`].
 pub const GATE_ONE_OUTER_ONLY_HEADERS: &[&str] = &[ES_GET_DUPLICATE_POSITION];
 
 /// Header names that describe one event, and so belong on a part rather than on the envelope.
@@ -504,14 +506,55 @@ fn envelope_boundary(headers: &Headers) -> Result<Option<String>, BundleError> {
 /// An unwrapped single event is the whole message, so its span starts at `0` and its header block
 /// is the message's own. A part of a wrapped bundle never starts at `0`, because the outer header
 /// block comes first; [`part_headers`] relies on that to tell the two shapes apart.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The fields are private so that `start <= body_start <= end` always holds; [`PartSpan::new`]
+/// checks it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PartSpan {
-    pub start: usize,
-    pub body_start: usize,
-    pub end: usize,
+    start: usize,
+    body_start: usize,
+    end: usize,
 }
 
 impl PartSpan {
+    /// A span, or `None` unless `start <= body_start <= end`.
+    pub fn new(start: usize, body_start: usize, end: usize) -> Option<Self> {
+        (start <= body_start && body_start <= end).then_some(Self {
+            start,
+            body_start,
+            end,
+        })
+    }
+
+    /// Where the part's header block starts.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    /// Where the part's body starts.
+    pub fn body_start(&self) -> usize {
+        self.body_start
+    }
+
+    /// Where the part ends.
+    pub fn end(&self) -> usize {
+        self.end
+    }
+
+    /// The same span, `by` bytes later.
+    pub fn shifted(self, by: usize) -> Self {
+        Self {
+            start: self.start + by,
+            body_start: self.body_start + by,
+            end: self.end + by,
+        }
+    }
+
+    /// The part's body.
+    pub fn body(&self) -> std::ops::Range<usize> {
+        self.body_start..self.end
+    }
+
     /// The part's bytes, header block included.
     pub fn range(&self) -> std::ops::Range<usize> {
         self.start..self.end
@@ -556,15 +599,14 @@ pub fn decode_with_spans(bytes: &[u8]) -> Result<(Bundle<'_>, Vec<PartSpan>), Bu
         ));
     };
 
-    let (parts, mut spans) = split_parts(body, &boundary)?;
+    let (parts, spans) = split_parts(body, &boundary)?;
     if parts.is_empty() {
         return Err(BundleError::EmptyBundle);
     }
-    for span in &mut spans {
-        span.start += body_offset;
-        span.body_start += body_offset;
-        span.end += body_offset;
-    }
+    let spans = spans
+        .into_iter()
+        .map(|span| span.shifted(body_offset))
+        .collect();
     Ok((Bundle { headers, parts }, spans))
 }
 
@@ -578,7 +620,7 @@ pub fn part_headers(message: &[u8], span: PartSpan) -> Result<Headers<'_>, Bundl
         .get(span.range())
         .ok_or(BundleError::UnterminatedBody)?;
     let (headers, _) = split_headers(bytes, false)?;
-    if span.start == 0 {
+    if span.start() == 0 {
         return Ok(headers.partition_outer_only().1);
     }
     Ok(headers)
@@ -1038,8 +1080,8 @@ mod tests {
     }
 
     /// The invariant `submit_bundle` leans on: Gate 1 judges a parsed bundle, so re-encoding that
-    /// parse must yield a message decoding to the same parts. Exercised against payloads chosen to look like MIME structure, since those are what
-    /// would break it.
+    /// parse must yield a message decoding to the same parts. Exercised against payloads chosen to
+    /// look like MIME structure, since those are what would break it.
     #[test]
     fn round_trip_is_idempotent_for_payloads_that_mimic_mime_structure() {
         let cases = [
@@ -1319,9 +1361,6 @@ and this epilogue is ignored\r\n";
         assert_eq!(*decoded.parts[0].body, *b"c: d\n\nbody");
     }
 
-    /// Regression: a whitespace-only continuation line left trailing space on the value, which
-    /// the next decode trimmed — so a bundle did not survive a round trip, breaking exactly what
-    /// `submit_bundle` relies on when it encodes the bundle that Gate 1 judged.
     /// Each span covers exactly its part's header block and body, in a wrapped bundle and in an
     /// unwrapped event, and `part_headers` reads a part back from its span alone.
     #[test]
@@ -1335,9 +1374,9 @@ and this epilogue is ignored\r\n";
             &raw[spans[0].range()],
             b"es-id: a\r\nx-note:  spaced \r\n\r\nfirst"
         );
-        assert_eq!(&raw[spans[0].body_start..spans[0].end], b"first");
+        assert_eq!(&raw[spans[0].body()], b"first");
         assert_eq!(&raw[spans[1].range()], b"es-id: b\r\n\r\n");
-        assert_eq!(spans[1].body_start, spans[1].end);
+        assert_eq!(spans[1].body_start(), spans[1].end());
         for (part, span) in bundle.parts.iter().zip(&spans) {
             assert_eq!(part_headers(raw, *span).expect("headers"), part.headers);
         }
@@ -1376,6 +1415,9 @@ and this epilogue is ignored\r\n";
         }
     }
 
+    /// Regression: a whitespace-only continuation line left trailing space on the value, which
+    /// the next decode trimmed — so a bundle did not survive a round trip, breaking exactly what
+    /// `submit_bundle` relies on when it encodes the bundle that Gate 1 judged.
     #[test]
     fn a_whitespace_only_continuation_does_not_break_the_round_trip() {
         let raw = b"es-topic: t\r\nes-links: {\"a\":\"b\"}\r\n   \r\n\r\nbody";
