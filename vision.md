@@ -763,10 +763,13 @@ wire), so the very next thing that happens is submitting one atomic
 bundle into it: ~~`group.created {id: group-id, name, rbac}` followed
 by `topic.created` for whatever topics every group should always have
 (e.g. its own metrics topic — see `metrics-as-events-convention`)~~, all
-via the `atomic` bundle policy specifically, not `lenient` — a group
+via the `atomic` bundle policy specifically, not `lenient` — ~~a group
 existing with some of its standard topics missing would be a genuinely
 broken, half-initialized state, not a case to tolerate partial
-success on. `group.created` is the same `{entity}.created` pattern
+success on~~ **superseded, while re-grilling
+`metrics-as-events-convention`: there are no standard topics a group
+must have; the metrics topic is created by the emitter's first write
+in each group**. `group.created` is the same `{entity}.created` pattern
 already established for topics and projection types (its own id is the
 group's own id; it gets its own Atomic-tier metadata projection for
 name/RBAC) — a third instance of the same mechanism, not a new one.
@@ -1362,7 +1365,10 @@ already has, with no new backend mechanism required:
   using the SDK's direct in-process callback API rather than looping
   back over HTTP — so `event-sorcerer-sdk` embedders who don't want
   metrics collection at all (avoiding its own measurement overhead)
-  never pay for it, and this becomes the reference implementation for
+  never pay for it (emission itself follows the same rule: the SDK
+  exposes only the hooks, and the separate `event-sorcerer-sdk-metrics`
+  crate implements emission; see
+  `docs/adr/0013-metrics-emission-lives-in-a-separate-crate.md`), and this becomes the reference implementation for
   external-but-embedded native projectors generally (In-process
   projectors).
 
@@ -1423,10 +1429,15 @@ be perfectly fine, just disconnected) — connectivity-from-the-viewer's-
 vantage-point and a peer's own internal health are two separate
 signals, both useful, neither a substitute for the other.
 
-**`event-sorcerer-sdk` emits, any `client-sdk` consumer (including the
+**~~`event-sorcerer-sdk`~~ `event-sorcerer-sdk-metrics` emits, any `client-sdk` consumer (including the
 admin UI) displays.** This is exactly the Library layering split
-already established — metrics generation belongs where the raft/
-storage state actually lives (`event-sorcerer-sdk`), and the admin UI is
+already established — ~~metrics generation belongs where the raft/
+storage state actually lives (`event-sorcerer-sdk`)~~ **superseded,
+while re-grilling `metrics-as-events-convention`: `event-sorcerer-sdk`
+exposes the hooks into the raft/storage state, and the separate
+`event-sorcerer-sdk-metrics` crate implements emission, so embedders
+that don't depend on it pay nothing at run time (see
+`docs/adr/0013-metrics-emission-lives-in-a-separate-crate.md`)** — and the admin UI is
 just an ordinary, admin-scoped consumer of the public surface, the
 same way the replicator is just an ordinary consumer of it. No
 backdoor into the core needed. Admin-only visibility into group

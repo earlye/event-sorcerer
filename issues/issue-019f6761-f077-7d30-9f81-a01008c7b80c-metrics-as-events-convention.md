@@ -117,3 +117,37 @@ later, when actually needed).
   issue later, when actually needed.
 
 This closes out `metrics-as-events-convention`'s design work.
+
+### 2026-12-03
+
+- Q: Who creates the metrics topic now that ADR 0006 has the operator
+  supply the bootstrap bundle and makes no topic mandatory? — A:
+  Nobody explicitly. A topic is created by its first write
+  (`CONTEXT.md`, Topic; the topic-registry issue says "Publishing to
+  an unknown topic creates it, unless a plugin objects" and that the
+  registry is "an optional index, not a source of truth"). The emitter
+  writes to `es-topic: metrics` in each group, and each group has its
+  own store, so the topic is per group automatically. No
+  name-uniqueness check is needed. An operator who wants the topic in
+  the registry puts its `topic.created` in their own bootstrap bundle.
+  This removes the dependency on the topic registry and on group
+  bootstrap, and it supersedes the 2026-07-17 entries about
+  `topic.created` and the group bootstrap bundle. (Answered from the
+  code and docs, not asked.)
+- Q: Where does the metrics emitter live, and who turns it on?
+  (`vision.md`'s Observability section said both that metrics
+  generation belongs in `event-sorcerer-sdk` and that embedders that
+  don't want metrics never pay for it.) — A: Both hold.
+  `event-sorcerer-sdk` provides only the ability to emit (hooks/traits,
+  or the ability to wrap a layer with a reporter); the implementation
+  lives in a new crate, `event-sorcerer-sdk-metrics`. An embedder that
+  does not depend on that crate pays only by knowing the interface, at
+  compile time. The implementation must not live in `api`, because the
+  split between the SDK and `api` exists so that someone can provide
+  an alternative `api`. For a first version the SDK may need no new
+  hook: `node.raft` is public (openraft's metrics watch channel), along
+  with `node.metrics()` and `node.submit_bundle()`. A hook trait is
+  needed only for values that the public API cannot see (for example,
+  storage write rates). This supersedes the 2026-07-17 entry saying
+  that the SDK spawns the task from `new()`/`bootstrap()`. Recorded in
+  `docs/adr/0013-metrics-emission-lives-in-a-separate-crate.md`.
