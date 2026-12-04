@@ -292,14 +292,18 @@ This closes out `metrics-as-events-convention`'s design work.
   bundle. The sample then becomes the group's first application entry,
   and the bundle's `topic.created { es_topics }` is Rejected, so the
   group never gets a topic registry (ADR 0013). How should that race
-  be closed? The options were: (1) the emitter and the health
-  projector wait until their node has applied the group's
-  `bootstrapped` fact; (2) `api` starts metrics only after
-  `spawn_bootstrap` has submitted the bundle, which does not cover a
-  node that bootstraps through `/cluster/{group}/init` or a group
-  initialized elsewhere; (3) metrics samples do not count as the
-  group's first entry in `apply()`, which changes the SDK's
-  first-entry rule for one event kind. — A: Option 1. Metrics are for
+  be closed? The options were: (1) every node waits until it has
+  applied the group's `bootstrapped` fact; (2) every node waits for
+  `bootstrapped`, except the node that initializes the group: if `api`
+  is submitting a bundle, that node starts metrics after the bundle
+  commits, and if not, it starts at once (its first sample becomes the
+  first entry, which is harmless since no registry was wanted); every
+  other node, and any node after a restart, waits for `bootstrapped`;
+  the cost is a small "ready to emit" signal from `api` to the metrics
+  crate; (3) every node waits for `bootstrapped` or for a grace period
+  of a few sampling intervals, whichever comes first, which is simpler
+  than 2, but a slow bundle submission could still lose the race. —
+  A: Option 1. Metrics are for
   monitoring and troubleshooting long-running groups, not for
   debugging a fresh group, and a group that cannot get past
   bootstrapping shows errors in the log quickly anyway. Accepted
