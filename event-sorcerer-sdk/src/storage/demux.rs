@@ -169,7 +169,9 @@ struct Entry {
 /// Is `part` a `group.created` of `group`: on the group-topic, with the group's id as its
 /// `es-id`? `api` refuses a bootstrap bundle whose `group.created` names another group, and
 /// requiring the id here too means that only the group's first `group.created` can be Applied,
-/// since a second one with the same id is a duplicate.
+/// since a second one with the same id is a duplicate. That first one is in the bootstrap bundle
+/// only when the operator put it there: a group bootstrapped without one accepts it later, on
+/// the ordinary write path (ADR 0013, Consequences).
 fn is_group_created(group: GroupId, part: &Part) -> bool {
     let group = group.to_string();
     part.headers.get(bundle::ES_EVENT_KIND) == Some(group_config::GROUP_CREATED)

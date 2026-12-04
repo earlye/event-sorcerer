@@ -150,8 +150,8 @@ has the reasons.
 **Split out into their own issues:**
 
 - `issues/issue-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md`
-  covers `recalculateExisting`, together with the former open questions
-  (a) and (c).
+  covers `recalculateExisting`, together with the former open questions on
+  the chunk's event kind and its ordering key.
 - `issues/issue-01a23f93-f43a-728b-9424-2a8b172a7482-topic-auto-create-plugin-verdicts.md`
   covers plugin verdicts on auto-create.
 - `issues/issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`
@@ -172,10 +172,10 @@ has the reasons.
   `store_event`, `effective_ttl`.
 - `event-sorcerer-sdk/src/storage/event_store.rs`: the schema and the
   config accessors.
-- `event-sorcerer-sdk/src/storage/group_config.rs`: a model for a
+- `event-sorcerer-sdk/src/group_config.rs`: a model for a
   control event that writes state.
-- `event-sorcerer-sdk/src/checkpoint.rs` and
-  `event-sorcerer-sdk/src/state_machine.rs`: what checkpoints carry.
+- `event-sorcerer-sdk/src/storage/checkpoint.rs` and
+  `event-sorcerer-sdk/src/storage/state_machine.rs`: what checkpoints carry.
 - `event-sorcerer-sdk/src/ttl.rs`: the former `projection_table`, which the
   registry's mapping replaces.
 - `event-sorcerer-sdk/src/bundle/validate.rs`: Gate 1.
@@ -192,7 +192,7 @@ Implement the in-scope list above. The projections-api issue (branch
 
 - Q: Scope. With the projections-api handoff, this issue covers six things. Should it be split? (Issue d46212111129 hands this issue the creation of `{type}_projections`, topic-name validation, the topic-to-table mapping, a shared create/upsert/delete helper with the source-index guard, and a lookup API.) — A: Split.
   - This issue does `topic.created`, with the registry as projection type `topics` (name validation, mapping, lookup), the shared projection helper, checkpoint support for `*_projections`, and `topic.changed { ttl }` for future ingestions.
-  - `recalculateExisting` moves to its own issue, together with open questions (a) and (c). Those questions are left for that issue's grill.
+  - `recalculateExisting` moves to its own issue, together with the open questions on the chunk's event kind and its ordering key. Those questions are left for that issue's grill.
   - Plugin verdicts on auto-create also move to their own issue. Here, auto-create only writes a registry row when a publish names an unknown topic.
 - Settled in the projections-api grill (issue d46212111129, Grill Log 2026-12-03), and implemented by this issue's shared helper: the ordering guard for projection writes.
   - A write whose `es-source-index` does not outrank the stored row's value is a silent no-op, recorded as Applied.
@@ -206,7 +206,7 @@ Implement the in-scope list above. The projections-api issue (branch
   - Declaring the registry later does not backfill rows for topics created earlier. They stay visible through the `SELECT DISTINCT topic FROM events` fallback for as long as their events exist.
   - A dev bootstrap bundle that declares the registry ships in the repo, wired into `dev-single` and `dev-cluster`.
   - The user expects to iterate on this during testing.
-- Q: Where does a topic's TTL live, how does it combine with `es-ttl`, and where does ingestion read it? (Open question (b).) — A:
+- Q: Where does a topic's TTL live, how does it combine with `es-ttl`, and where does ingestion read it? (This was an open question.) — A:
   - It lives only in the topic's registry row. Without a registry, `topic.changed { ttl }` is Rejected. A per-topic key in `es_group_config` was rejected because it would become a second registry that holds only TTLs.
   - `effective = min(es-ttl, topic ttl, governing)`, where an absent value counts as infinity. The topic TTL is therefore both the default and a ceiling, so a publisher cannot keep data longer than the operator allows.
   - `apply()` reads the registry row; there is no leader-stamped header for it. The row is apply-visible state, so the value is exact at each log index, including a bundle whose earlier part changes the TTL.
@@ -218,5 +218,5 @@ Implement the in-scope list above. The projections-api issue (branch
 - Q: Event shapes, projection-type names, duplicates and changes, auto-create, and registry row contents. — A: As recommended (see "Scope after the 2026-12-03 grill"), with one change to names: the registry is reserved.
   - The registry is the projection type `es_topics`, and its table is `es_topics_projections`, so that the table follows the same mapping as every projection.
   - `es_topics` is the one exception to the `es`/`es_*` name ban. It may be declared only in a bundle where an earlier part is an Applied `group.created`. Gate 1 checks the bundle as an advisory early rejection, and `apply()` decides, with a flag that lasts for one entry. There is no persistent flag in the validator.
-  - This reverses part of the Q2 answer: a group that bootstraps without the registry can never declare it later, so backfill does not arise.
+  - This reverses part of the answer to the question on what "a registry is loaded" means: a group that bootstraps without the registry can never declare it later, so backfill does not arise.
   - Recorded in `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.

@@ -18,8 +18,11 @@ rows for every topic created before it, unless a backfill rebuilt
 them, and a backfill would be another long chunked job like TTL
 recalculation. Reserving the name stops users from squatting on it.
 Restricting the declaration to bootstrap means that a group's registry
-is either complete from log index one or absent for the group's whole
-life.
+either is declared in its first entry or is absent for the group's
+whole life. Parts of the bootstrap bundle placed before the `es_topics`
+part are applied while no registry is loaded, so they get no row; the
+dev bootstrap bundles therefore declare the registry directly after
+`group.created`.
 
 The check uses the bundle, not a persistent flag. Gate 1 looks for a
 `group.created` part earlier in the same bundle and rejects early,
@@ -38,3 +41,11 @@ checkpointed.
 - This narrows ADR 0006 ("the bootstrap bundle is operator policy")
   for one event. The operator still decides whether the registry
   exists, but only the bootstrap bundle can carry that decision.
+- The rule holds only for groups whose bootstrap bundle carries
+  `group.created`. ADR 0006 also allows a group to bootstrap with no
+  bundle, or with a bundle that omits `group.created`. Nothing refuses
+  a `group.created` on the ordinary write path, so in such a group the
+  first client to submit `group.created` followed by the `es_topics`
+  declaration in one bundle declares the registry, and topics created
+  before that get no row. Closing this gap needs a persistent fact that
+  `apply()` can read; this ADR does not add one.

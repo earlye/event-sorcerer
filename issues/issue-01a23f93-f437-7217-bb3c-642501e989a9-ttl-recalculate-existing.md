@@ -48,10 +48,10 @@ Constraints that are already settled:
 
 ## Open
 
-- (a) The event kind and body for a recalculation chunk (precedent
+- The event kind and body for a recalculation chunk (precedent
   suggests `events.ttl_recalc_chunk`), and whether `TtlManager` or a
   sibling loop proposes it.
-- (c) The ordering key. `(delete_after, id)` is unsuitable because the
+- The ordering key. `(delete_after, id)` is unsuitable because the
   chunk changes `delete_after`. The existing `(topic, log_index)` index
   suggests a `(log_index, part)` cursor within the topic, with the
   `topic.changed` entry's own log index as the upper bound. Rows
