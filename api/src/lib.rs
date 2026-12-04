@@ -125,7 +125,7 @@ pub async fn submit_bootstrap_bundle(
 pub(crate) fn bundle_not_submitted(group: GroupId) -> String {
     format!(
         "group {group} was created, but its bootstrap bundle was not submitted; submit it to \
-         /client/{group}/write"
+         POST /events/v1/{group}"
     )
 }
 
@@ -395,7 +395,7 @@ pub fn spawn_bootstrap(
             anyhow::ensure!(
                 rejected.is_empty(),
                 "group {group} was created, but its bootstrap bundle was rejected ({}); fix it \
-                 and submit it to /client/{group}/write",
+                 and submit it to POST /events/v1/{group}",
                 rejected.join("; ")
             );
             tracing::info!(%group, index = response.index, "bootstrap bundle submitted");

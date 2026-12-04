@@ -158,9 +158,9 @@ pub struct Cli {
     ///
     /// A bundle over the limit is rejected with a 400 when it is submitted, before anything is
     /// proposed.
-    /// The transport's body ceiling on the publish routes, `/events/v1/{group}` and
-    /// `/client/{group}/write`, is set from this same value (see
-    /// `routes::router`), so a request body that is itself over the limit gets a 413 instead.
+    /// The transport's body ceiling on `POST /events/v1/{group}` and on each `/ws/v1` `publish` is
+    /// set from this same value (see `routes::router`), so a body that is itself over the limit
+    /// gets a 413 (`too-large` on the WebSocket) instead.
     ///
     /// The limit exists because replication has a ceiling. openraft uses
     /// `--heartbeat-interval-millis` as the time limit for each `append_entries` call, and sends
@@ -265,7 +265,7 @@ pub struct Cli {
     )]
     pub metrics_interval_secs: u64,
 
-    /// Event kinds that the publish routes, `/events/v1/{group}` and `/client/{group}/write`,
+    /// Event kinds that the publish route, `/events/v1/{group}`, and the WebSocket's publishes
     /// accept, as comma-separated glob patterns (`*` and `?`).
     /// A bundle with any part whose `es-event-kind` matches none of them is refused with a 400,
     /// and nothing is proposed.
@@ -299,8 +299,9 @@ fn parse_kind_pattern(s: &str) -> Result<String, String> {
 }
 
 impl Cli {
-    /// The allow-list for `/client/{group}/write`, or `None` when `--allowed-event-kinds` contains `*`,
-    /// so that the default skips the per-part check rather than running one that always passes.
+    /// The allow-list for the publish route and the WebSocket's publishes, or `None` when
+    /// `--allowed-event-kinds` contains `*`, so that the default skips the per-part check rather
+    /// than running one that always passes.
     pub fn event_kind_allow_list(&self) -> Option<routes::EventKindAllowList> {
         if self
             .allowed_event_kinds

@@ -1,5 +1,4 @@
 mod admin;
-mod client;
 mod event_kinds;
 mod events;
 mod topics;
@@ -28,15 +27,12 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
-use axum::Json;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::EventSorcererNode;
-use serde::Serialize;
 
-pub use client::WriteResponseBody;
 pub(crate) use events::message_from_request;
 
 /// Where this instance mounts `event_sorcerer_sdk::raft_router`'s peer-RPC routes by default. Purely
@@ -153,19 +149,19 @@ impl FromRequestParts<Groups> for GroupNode {
 }
 
 /// One HTTP surface for every group's RAFT peer traffic, admin operations, publishing, event
-/// reads, the client WebSocket and the client harness — not one server or port per group. Each
-/// route names its group, except the WebSocket at `/ws/v1`, whose messages name theirs; each
-/// group's peer-RPC routes are nested at [`raft_mount`]`(raft_prefix, group)`. `raft_prefix` is
-/// `api`'s own choice; the SDK itself is agnostic to it. `max_bundle_bytes` bounds the publish
-/// routes and the WebSocket's publishes, and nothing else, identically for every group.
+/// reads and the client WebSocket — not one server or port per group. Each route names its group,
+/// except the WebSocket at `/ws/v1`, whose messages name theirs; each group's peer-RPC routes are
+/// nested at [`raft_mount`]`(raft_prefix, group)`. `raft_prefix` is `api`'s own choice; the SDK
+/// itself is agnostic to it. `max_bundle_bytes` bounds the publish route and the WebSocket's
+/// publishes, and nothing else, identically for every group.
 ///
 /// Three route groups with genuinely different needs, which is why this is not one router-wide
 /// layer:
 ///
-/// - **The publish routes, `/events/v1/{group}` and `/client/{group}/write`,** take
-///   `max_bundle_bytes`, or no limit when it is `None`. The `api` binary always passes a value,
-///   because `--max-bundle-bytes` has a default. This is the ingress the limit is *about*. The
-///   WebSocket applies the same limit to the body of each `publish` document (see `ws`).
+/// - **The publish route, `/events/v1/{group}`,** takes `max_bundle_bytes`, or no limit when it
+///   is `None`. The `api` binary always passes a value, because `--max-bundle-bytes` has a
+///   default. This is the ingress the limit is *about*. The WebSocket applies the same limit to
+///   the body of each `publish` document (see `ws`).
 /// - **Admin routes** keep axum's 2 MB default, which also bounds a bootstrap bundle sent to
 ///   `/cluster/{group}/init`. They have nothing to do with ordinary publishing, so a router-wide
 ///   `disable()` would strip their only guard and let one unauthenticated request buffer
@@ -185,7 +181,7 @@ impl FromRequestParts<Groups> for GroupNode {
 /// Only groups in `groups` when this is called get RAFT routes. A refused group keeps its mount,
 /// and its RAFT routes answer 503 with the reason.
 ///
-/// `event_kinds`, when present, refuses a bundle on either publish route, or published on the
+/// `event_kinds`, when present, refuses a bundle on the publish route, or published on the
 /// WebSocket, with a 400 (`rejected` on the WebSocket) if any part's `es-event-kind` matches none
 /// of its patterns. `None` leaves the check out entirely, for a deployment where nothing
 /// untrusted reaches the write path (`docs/adr/0009-publish-checks-are-optional-middleware.md`).
@@ -204,7 +200,6 @@ pub fn router(
     let event_kinds = event_kinds.map(Arc::new);
     let mut app = Router::new()
         .merge(admin::router())
-        .merge(client::router(max_bundle_bytes, event_kinds.clone()))
         .merge(events::router(max_bundle_bytes, event_kinds.clone()))
         .merge(topics::router())
         .merge(ws::router(
@@ -245,22 +240,4 @@ pub(crate) fn mixed_response(parts: &[Part]) -> Result<Response, InvalidHeaderVa
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_str(&content_type)?);
     Ok(response)
-}
-
-/// Shared admin/client-route response mapping: unlike `Json<Result<T, String>>` (which axum
-/// always serves as HTTP 200 regardless of whether the wrapped value is `Ok` or `Err`), this
-/// maps a failed operation to a non-2xx status so HTTP-status-based monitoring and load
-/// balancer health checks see it as the failure it is, and logs it server-side so there's an
-/// audit trail beyond whatever the caller does with the response body.
-pub(crate) fn respond<T: Serialize>(
-    op: &str,
-    result: anyhow::Result<T>,
-) -> Result<Json<T>, (StatusCode, String)> {
-    match result {
-        Ok(v) => Ok(Json(v)),
-        Err(e) => {
-            tracing::warn!(operation = op, error = %e, "request failed");
-            Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-        }
-    }
 }

@@ -1,5 +1,5 @@
-//! The optional event-kind allow-list for the publish routes, `POST /events/v1/{group}` and
-//! `POST /client/{group}/write`.
+//! The optional event-kind allow-list for publishing, through `POST /events/v1/{group}` and the
+//! WebSocket's `publish` documents.
 //!
 //! The SDK publishes whatever kind it is given, including the kinds that only the cluster itself
 //! should produce. Refusing those is a policy choice for the layer that faces clients, so it

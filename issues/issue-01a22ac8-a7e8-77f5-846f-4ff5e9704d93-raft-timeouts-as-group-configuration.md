@@ -41,9 +41,10 @@ group-topic.
   left without a leader for a while and may hold several elections. The
   restarts need to be staggered, or followers restarted before the leader.
 - `--max-bundle-bytes`'s default follows `heartbeat_interval`. The
-  `/client/write` body limit is a `DefaultBodyLimit` fixed when the router is
-  built, and `SubmissionLimits` (Gate 1) is set once by `with_limits`, so
-  both need to become changeable at runtime.
+  `POST /events/v1/{group}` body limit (`events::body_limit`) is a
+  `DefaultBodyLimit` fixed when the router is built, the `/ws/v1` message
+  limit is set once in `ws.rs`, and `SubmissionLimits` (Gate 1) is set once
+  by `with_limits`, so all three need to become changeable at runtime.
 - A value that breaks openraft's ordering check
   (`heartbeat < election_min < election_max`) must be refused when it is
   written (a 400), so that a bad value never reaches the log. A member that
@@ -53,5 +54,8 @@ group-topic.
 
 - `event-sorcerer-sdk/src/node.rs` — `Config` construction, `raft` field.
 - `event-sorcerer-sdk/src/routes.rs` — peer RPC routes that call `node.raft`.
-- `api/src/routes/client.rs` — the `/client/write` body limit.
+- `api/src/routes/events.rs` — the `POST /events/v1/{group}` body limit
+  (`body_limit`).
+- `api/src/routes/ws.rs` — the `/ws/v1` message limit, set from the same
+  value.
 - `api/src/cli.rs` — the startup flags.

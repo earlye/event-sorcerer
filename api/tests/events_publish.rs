@@ -1,5 +1,5 @@
 //! `POST /events/v1/{group}`, driven over real HTTP against a single-member group: its
-//! `multipart/mixed` response, and the checks it shares with `/client/{group}/write`.
+//! `multipart/mixed` response, and the checks it shares with the WebSocket's publishes.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,7 +11,6 @@ use api::routes::Groups;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::PositionEntry;
-use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::ttl::TtlChunkBody;
 use event_sorcerer_sdk::ttl::EVENTS_TTL_CHUNK;
 use event_sorcerer_sdk::ttl::PROJECTION_ENTRY_TTL_CHUNK;
@@ -19,6 +18,8 @@ use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use reqwest::StatusCode;
 use uuid::Uuid;
+
+mod common;
 
 const GROUP: &str = "019f6760-0000-7000-8000-0000000000e2";
 const BOUNDARY: &str = "BOUNDARY";
@@ -217,15 +218,9 @@ impl Server {
         request.send().await.expect("publish")
     }
 
-    async fn stored(&self) -> Vec<StoredEvent> {
-        self.http
-            .get(self.url(&format!("/client/{GROUP}/read")))
-            .send()
-            .await
-            .expect("read")
-            .json()
-            .await
-            .expect("stored events")
+    /// Every event stored in the group, read through `/ws/v1`.
+    async fn stored(&self) -> Vec<common::Delivered> {
+        common::read_group(&self.addr, GROUP).await.expect("read")
     }
 }
 
@@ -584,9 +579,8 @@ async fn gate_one_refusals_are_400s_and_store_nothing() {
     assert!(server.stored().await.is_empty());
 }
 
-/// The allow-list and the body limit guard `/events/v1` exactly as they guard
-/// `/client/{group}/write`, because both routes call `events::publish`, which applies the
-/// allow-list, and both attach the `events::body_limit` layer.
+/// The allow-list and the body limit guard `/events/v1`. The route calls `events::publish`, which
+/// applies the allow-list, and the route also carries the `events::body_limit` layer.
 #[tokio::test]
 async fn the_allow_list_and_body_limit_apply_to_events_v1() {
     let dir = tempfile::tempdir().expect("tempdir");
