@@ -176,10 +176,10 @@ has the reasons.
   control event that writes state.
 - `event-sorcerer-sdk/src/checkpoint.rs` and
   `event-sorcerer-sdk/src/state_machine.rs`: what checkpoints carry.
-- `event-sorcerer-sdk/src/ttl.rs:128`: `projection_table`, which the
+- `event-sorcerer-sdk/src/ttl.rs`: the former `projection_table`, which the
   registry's mapping replaces.
 - `event-sorcerer-sdk/src/bundle/validate.rs`: Gate 1.
-- `api/src/lib.rs:72-95`: `bootstrap_bundle`.
+- `api/src/lib.rs`: `bootstrap_bundle`.
 
 ## Next steps
 
