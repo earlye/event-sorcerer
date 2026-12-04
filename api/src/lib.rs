@@ -16,6 +16,7 @@ use event_sorcerer_sdk::group_config::GROUP_CONFIGURED;
 use event_sorcerer_sdk::group_config::GROUP_CREATED;
 use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
+use event_sorcerer_sdk::topic;
 use event_sorcerer_sdk::turso_core;
 use event_sorcerer_sdk::types::AppResponse;
 use event_sorcerer_sdk::types::GroupId;
@@ -68,7 +69,11 @@ pub fn member_id(storage: &Storage) -> anyhow::Result<NodeId> {
 ///   (`docs/adr/0006-group-bootstrap-is-an-operator-supplied-bundle.md`);
 /// - every `group.configured` part must pass the SDK's own Gate 2 check
 ///   (`group_config::check_configured`). Otherwise Gate 2 would reject it only after the group
-///   was created, leaving the group without the configuration the file meant to record.
+///   was created, leaving the group without the configuration the file meant to record;
+/// - every `topic.created` and `topic.changed` part must be on the group-topic and pass the
+///   SDK's Gate 1 checks (`topic::gate_one_checks`). A rejected declaration of the topic
+///   registry could not be repeated later, because only the group's first application entry
+///   can declare it.
 pub fn bootstrap_bundle(message: &[u8], group: GroupId) -> anyhow::Result<Bundle<'_>> {
     let bundle =
         bundle::decode(message).map_err(|e| anyhow::anyhow!("malformed bootstrap bundle: {e}"))?;
@@ -89,8 +94,20 @@ pub fn bootstrap_bundle(message: &[u8], group: GroupId) -> anyhow::Result<Bundle
                     bundle::ES_ID
                 );
             }
+            Some(kind @ (topic::TOPIC_CREATED | topic::TOPIC_CHANGED)) => {
+                let topic = part.headers.get(bundle::ES_TOPIC);
+                anyhow::ensure!(
+                    topic == Some(expected.as_str()),
+                    "bootstrap bundle part {index} is {kind} on {} {topic:?}, but it must be on \
+                     the group-topic {expected}",
+                    bundle::ES_TOPIC
+                );
+            }
             _ => {}
         }
+    }
+    if let Some(rejection) = topic::gate_one_checks(&bundle).into_iter().next() {
+        anyhow::bail!("bootstrap bundle {rejection}");
     }
     Ok(bundle)
 }
@@ -425,5 +442,78 @@ mod tests {
         assert!(!peer_metrics(None, openraft::Vote::default()).reports_initialized());
         assert!(peer_metrics(Some(0), openraft::Vote::default()).reports_initialized());
         assert!(peer_metrics(None, voted).reports_initialized());
+    }
+
+    /// The bootstrap bundles that `dev-single` and `dev-cluster` pass to `--bootstrap-group`
+    /// create their groups and declare the registry, and pass the bootstrap checks and Gate 1.
+    #[test]
+    fn the_dev_bootstrap_bundles_declare_the_registry() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (dir, group) in [
+            ("dev-single", "9fc85f07-da03-4cc5-bbf3-e045043a1d0c"),
+            ("dev-cluster", "2ed425bb-1165-4059-8188-37560e9bc427"),
+        ] {
+            let path = root.join(dir).join("bootstrap.bundle");
+            let message = std::fs::read(&path).expect("read the bundle file");
+            let group: GroupId = group.parse().expect("group id");
+            let bundle = bootstrap_bundle(&message, group).expect(dir);
+            event_sorcerer_sdk::bundle::validate::gate_one(&bundle, &Default::default(), &[])
+                .expect(dir);
+            let kinds: Vec<_> = bundle
+                .parts
+                .iter()
+                .map(|part| part.headers.get(bundle::ES_EVENT_KIND))
+                .collect();
+            assert_eq!(
+                kinds,
+                [Some(GROUP_CREATED), Some(topic::TOPIC_CREATED)],
+                "{dir}"
+            );
+            assert_eq!(
+                topic::TopicCreatedBody::decode(&bundle.parts[1].body).map(|b| b.name),
+                Ok(topic::REGISTRY_TYPE.to_string()),
+                "{dir}"
+            );
+        }
+    }
+
+    /// A bootstrap bundle may declare the registry anywhere in it, since the whole bundle is the
+    /// group's first entry, but a topic event off the group-topic is refused before the group is
+    /// created.
+    #[test]
+    fn a_bootstrap_bundle_must_declare_the_registry_on_the_group_topic() {
+        let group = GroupId::now_v7();
+        let part = |kind: &'static str, id: String, topic: String, body: &str| {
+            let mut headers = bundle::Headers::new();
+            headers.push(bundle::ES_EVENT_KIND, kind);
+            headers.push(bundle::ES_ID, id);
+            headers.push(bundle::ES_TOPIC, topic);
+            bundle::Part::new(headers, body.as_bytes().to_vec())
+        };
+        let created = || part(GROUP_CREATED, group.to_string(), group.to_string(), "{}");
+        let registry = |topic: String| {
+            part(
+                topic::TOPIC_CREATED,
+                GroupId::now_v7().to_string(),
+                topic,
+                r#"{"name":"es_topics","asProjection":true}"#,
+            )
+        };
+
+        for parts in [
+            vec![created(), registry(group.to_string())],
+            vec![registry(group.to_string()), created()],
+            vec![registry(group.to_string())],
+        ] {
+            let message = bundle::encode(&Bundle::new(bundle::Headers::new(), parts));
+            bootstrap_bundle(&message, group).expect("accepted");
+        }
+
+        let message = bundle::encode(&Bundle::new(
+            bundle::Headers::new(),
+            vec![created(), registry("elsewhere".to_string())],
+        ));
+        let err = bootstrap_bundle(&message, group).expect_err("refused");
+        assert!(err.to_string().contains(topic::TOPIC_CREATED), "{err}");
     }
 }

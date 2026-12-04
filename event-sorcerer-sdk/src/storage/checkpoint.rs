@@ -13,8 +13,9 @@
 //! es-meta-checkpoint-last-log-id: <LogId, JSON>
 //! es-meta-checkpoint-membership: <StoredMembership, JSON>
 //! es-meta-checkpoint-events: <count>
+//! es-meta-checkpoint-projection-rows: <count>
 //!
-//! {"purges":[...],"config":{...}}
+//! {"purges":[...],"config":{...},"projection_types":[...]}
 //! Content-Length: <n>                                  one per event, in (log_index, part) order
 //! <the event's stored headers, in stored order>
 //! es-meta-checkpoint-id: <uuid>
@@ -24,17 +25,32 @@
 //! es-meta-delete-after: <ms>                           absent when the event is never evicted
 //!
 //! <the event's body, verbatim>
+//! Content-Length: <n>                                  one per projection row, by type, then id
+//! <the row's stored headers, in stored order>
+//! es-meta-checkpoint-id: <uuid>
+//! es-meta-projection-type: <type>
+//! es-meta-projection-id: <id>
+//! es-meta-source-index: <n>
+//! es-meta-delete-after: <ms>                           absent when the row is never evicted
+//!
+//! <the row's body, verbatim>
 //! Content-Length: 0                                    the end document
 //! es-meta-checkpoint-id: <uuid>
 //! es-meta-checkpoint-end-id: <uuid>
 //! es-meta-checkpoint-events: <count>
+//! es-meta-checkpoint-projection-rows: <count>
 //!
 //! ```
 //!
 //! The end document, not the end of the stream, is what says the checkpoint is complete: a
-//! checkpoint is often the start of a subscription, which goes on after it. Its count must match
-//! the events received. `es-meta-` is reserved (`crate::bundle::ES_META_PREFIX`), so a follower
-//! tells the store's bookkeeping from an event's own headers by name.
+//! checkpoint is often the start of a subscription, which goes on after it. Its counts must match
+//! the events and projection rows received. `es-meta-` is reserved
+//! (`crate::bundle::ES_META_PREFIX`), so a follower tells the store's bookkeeping from an event's
+//! own headers by name.
+//!
+//! `projection_types` lists every projection type that the topic registry lists, the registry
+//! itself included (`crate::storage::registry`). The install recreates exactly those tables, even
+//! an empty one, and fills them with the rows.
 //!
 //! # Transfer and resume
 //!
@@ -52,7 +68,9 @@
 //!    staging and starts again.
 //!
 //! The follower stages events in batched commits ([`receive`]), and when a connection drops it
-//! also commits every complete document it has, so the next handshake reports them. The
+//! also commits every complete document it has, so the next handshake reports them. The staged
+//! position covers events only: a stream that resumes sends every projection row again, and the
+//! follower replaces the rows it already staged. The
 //! handshake waits for a receive in progress to finish, so that a leader that noticed the drop
 //! first does not see the staging from before it and give up. A follower whose stream stops
 //! arriving for [`IDLE_TIMEOUT`] answers 408, which the leader treats as a drop.
@@ -62,8 +80,8 @@
 //! checkpoint it passed to that call, and the view closes when the call returns.
 //!
 //! Once the end document checks out, the follower hands openraft a [`Received`] checkpoint, and
-//! `install_snapshot` swaps the staged events in with the purges, config and meta, in one
-//! transaction.
+//! `install_snapshot` swaps the staged events and projection rows in with the purges, config and
+//! meta, in one transaction.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -89,9 +107,13 @@ use crate::storage::event_store;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::StoredEvent;
+use crate::storage::projection;
+use crate::storage::projection::ProjectionRow;
+use crate::storage::registry;
 use crate::storage::state_machine;
 use crate::storage::turso_db::Handle;
 use crate::storage::turso_db::View;
+use crate::topic::ProjectionType;
 use crate::types::Node;
 use crate::types::NodeId;
 
@@ -107,12 +129,17 @@ pub const LOG_INDEX: &str = "es-meta-log-index";
 pub const PART: &str = "es-meta-part";
 pub const INGESTED_AT: &str = "es-meta-ingested-at";
 pub const DELETE_AFTER: &str = "es-meta-delete-after";
+pub const PROJECTION_ROWS: &str = "es-meta-checkpoint-projection-rows";
+pub const PROJECTION_TYPE: &str = "es-meta-projection-type";
+pub const PROJECTION_ID: &str = "es-meta-projection-id";
+pub const SOURCE_INDEX: &str = "es-meta-source-index";
 
 /// Events per item of the leader's stream, and per read of its view.
 const SEND_PAGE: u64 = 32;
 
-/// The follower commits its staging once it holds this many events, or this many body bytes.
-const STAGE_BATCH_EVENTS: usize = 256;
+/// The follower commits its staging once it holds this many events and projection rows together,
+/// or this many body bytes.
+const STAGE_BATCH_DOCUMENTS: usize = 256;
 const STAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// How long either side of a transfer waits for the stream to move before it treats the
@@ -137,6 +164,9 @@ pub struct Source {
     /// Counted on first use rather than when the view opens: `get_current_snapshot`, which opens
     /// it, runs on the task that applies entries, and a count reads every row.
     events: Option<u64>,
+    /// The projection types the registry lists, and their total row count, read on first use
+    /// like `events`.
+    projections: Option<(Vec<ProjectionType>, u64)>,
 }
 
 impl Source {
@@ -156,6 +186,7 @@ impl Source {
             },
             view,
             events: None,
+            projections: None,
         }
     }
 
@@ -176,10 +207,33 @@ impl Source {
         Ok(events)
     }
 
+    fn projections(&mut self) -> Result<&(Vec<ProjectionType>, u64), LimboError> {
+        if self.projections.is_none() {
+            let types = registry::projection_types(&self.view)?;
+            let mut rows = 0;
+            for projection_type in &types {
+                rows += projection::count_rows(&self.view, projection_type)?;
+            }
+            self.projections = Some((types, rows));
+        }
+        Ok(self.projections.as_ref().expect("set above"))
+    }
+
+    fn projection_rows(&mut self) -> Result<u64, LimboError> {
+        Ok(self.projections()?.1)
+    }
+
     fn header_document(&mut self) -> Result<Vec<u8>, LimboError> {
+        let projection_types = self
+            .projections()?
+            .0
+            .iter()
+            .map(|projection_type| projection_type.name().to_string())
+            .collect();
         let body = serde_json::to_vec(&Contents {
             purges: event_store::read_purges(&self.view)?,
             config: event_store::read_config(&self.view)?,
+            projection_types,
         })
         .map_err(json_error)?;
         let mut headers = Headers::new();
@@ -193,6 +247,7 @@ impl Source {
             serde_json::to_string(&self.meta.last_membership).map_err(json_error)?,
         );
         headers.push(EVENTS, self.events()?.to_string());
+        headers.push(PROJECTION_ROWS, self.projection_rows()?.to_string());
         let mut out = Vec::new();
         write_document(&mut out, &Headers::new(), &headers, &body);
         Ok(out)
@@ -203,6 +258,7 @@ impl Source {
         headers.push(CHECKPOINT_ID, self.id.to_string());
         headers.push(END_ID, self.id.to_string());
         headers.push(EVENTS, self.events()?.to_string());
+        headers.push(PROJECTION_ROWS, self.projection_rows()?.to_string());
         let mut out = Vec::new();
         write_document(&mut out, &Headers::new(), &headers, &[]);
         Ok(out)
@@ -221,21 +277,7 @@ impl Source {
         let last = (last.log_index, last.part);
         let mut out = Vec::new();
         for event in page {
-            let stored: Headers = serde_json::from_slice(&event.headers).map_err(|e| {
-                LimboError::ConversionError(format!("corrupt headers on event {}: {e}", event.id))
-            })?;
-            // The follower would read such a header as bookkeeping. Validation refuses them at
-            // ingest, so one here was stored before that check existed.
-            if let Some((name, _)) = stored
-                .iter()
-                .find(|(name, _)| name.starts_with(bundle::ES_META_PREFIX))
-            {
-                return Err(LimboError::ConversionError(format!(
-                    "event {} has a stored header {name} under the reserved {} prefix",
-                    event.id,
-                    bundle::ES_META_PREFIX
-                )));
-            }
+            let stored = stored_headers(&event.headers, &format!("event {}", event.id))?;
             let mut meta = Headers::new();
             meta.push(CHECKPOINT_ID, self.id.to_string());
             meta.push(LOG_INDEX, event.log_index.to_string());
@@ -248,6 +290,68 @@ impl Source {
         }
         Ok(Some((out, last)))
     }
+
+    /// The next page of projection-row documents, starting after row `after` of the
+    /// `type_index`th projection type, and the cursor of its last row; or `None` once every row
+    /// is sent.
+    fn projection_documents(
+        &mut self,
+        mut type_index: usize,
+        mut after: Option<String>,
+    ) -> Result<Option<(Vec<u8>, RowCursor)>, LimboError> {
+        let id = self.id;
+        let types = self.projections()?.0.clone();
+        loop {
+            let Some(projection_type) = types.get(type_index) else {
+                return Ok(None);
+            };
+            let page =
+                projection::read_rows(&self.view, projection_type, after.as_deref(), SEND_PAGE)?;
+            let Some(last) = page.last() else {
+                type_index += 1;
+                after = None;
+                continue;
+            };
+            let next = (type_index, Some(last.id.clone()));
+            let mut out = Vec::new();
+            for row in page {
+                let stored =
+                    stored_headers(&row.headers, &format!("{projection_type} row {}", row.id))?;
+                let mut meta = Headers::new();
+                meta.push(CHECKPOINT_ID, id.to_string());
+                meta.push(PROJECTION_TYPE, projection_type.name().to_string());
+                meta.push(PROJECTION_ID, row.id);
+                meta.push(SOURCE_INDEX, row.source_index.to_string());
+                if let Some(delete_after) = row.delete_after {
+                    meta.push(DELETE_AFTER, delete_after.to_string());
+                }
+                write_document(&mut out, &stored, &meta, &row.body);
+            }
+            return Ok(Some((out, next)));
+        }
+    }
+}
+
+/// Where a stream of projection rows stands: the index of a projection type in the header
+/// document's list, and the id of the last row of that type sent.
+type RowCursor = (usize, Option<String>);
+
+/// Decodes stored headers for a checkpoint document. A stored header under the reserved prefix
+/// fails the stream, because the follower would read it as bookkeeping. Validation refuses such
+/// headers at ingest, so one here was stored before that check existed.
+fn stored_headers(json: &[u8], what: &str) -> Result<Headers<'static>, LimboError> {
+    let stored: Headers<'static> = serde_json::from_slice(json)
+        .map_err(|e| LimboError::ConversionError(format!("corrupt headers on {what}: {e}")))?;
+    if let Some((name, _)) = stored
+        .iter()
+        .find(|(name, _)| name.starts_with(bundle::ES_META_PREFIX))
+    {
+        return Err(LimboError::ConversionError(format!(
+            "{what} has a stored header {name} under the reserved {} prefix",
+            bundle::ES_META_PREFIX
+        )));
+    }
+    Ok(stored)
 }
 
 /// The header document's body: the replicated state beside the events.
@@ -257,18 +361,23 @@ impl Source {
 /// taken mid-purge and lost the row would hold a different `es_evict_purges` from the others,
 /// and would never finish that purge as leader. The group configuration is carried for the same
 /// reason: it is projected from `group.configured` events, which may since have been evicted.
+/// `projection_types` names the tables that the install recreates. It is required: a header
+/// document without it is malformed, rather than read as a group with no projection types,
+/// which would drop the follower's registry.
 #[derive(Serialize, Deserialize)]
 struct Contents {
     purges: Vec<OngoingPurge>,
     config: BTreeMap<String, String>,
+    projection_types: Vec<String>,
 }
 
 fn json_error(e: serde_json::Error) -> LimboError {
     LimboError::ConversionError(e.to_string())
 }
 
-/// The documents of `source`'s checkpoint: the header document, the events past `after`, and the
-/// end document, a page of events per item. An error ends the stream.
+/// The documents of `source`'s checkpoint: the header document, the events past `after`, every
+/// projection row, and the end document, a page of events or rows per item. An error ends the
+/// stream.
 ///
 /// The source is shared rather than moved in, because a stream that a dropped connection
 /// abandons must leave the view open for the next connection to resume from.
@@ -279,7 +388,19 @@ pub fn documents(
     enum Next {
         Header,
         Events(Option<Position>),
+        Projections(RowCursor),
         Done,
+    }
+    /// The next page of projection rows from the cursor, or the end document when no
+    /// rows are left.
+    fn projections_or_end(
+        source: &mut Source,
+        (index, after): RowCursor,
+    ) -> Result<(Vec<u8>, Next), LimboError> {
+        match source.projection_documents(index, after)? {
+            Some((docs, next)) => Ok((docs, Next::Projections(next))),
+            None => source.end_document().map(|doc| (doc, Next::Done)),
+        }
     }
     futures::stream::unfold(Next::Header, move |next| {
         let source = source.clone();
@@ -291,9 +412,10 @@ pub fn documents(
                     .map(|doc| (doc, Next::Events(after))),
                 Next::Events(after) => match source.event_documents(after) {
                     Ok(Some((docs, last))) => Ok((docs, Next::Events(Some(last)))),
-                    Ok(None) => source.end_document().map(|doc| (doc, Next::Done)),
+                    Ok(None) => projections_or_end(&mut source, (0, None)),
                     Err(e) => Err(e),
                 },
+                Next::Projections(cursor) => projections_or_end(&mut source, cursor),
                 Next::Done => return None,
             };
             Some(match produced {
@@ -326,12 +448,14 @@ pub struct Staged {
     pub last_log_id: Option<LogId<NodeId>>,
 }
 
-/// A checkpoint received in full: its events are staged, and the rest is here.
+/// A checkpoint received in full: its events and projection rows are staged, and the rest is
+/// here.
 pub struct Received {
     pub(crate) id: Uuid,
     pub(crate) meta: SnapshotMeta<NodeId, Node>,
     pub(crate) purges: Vec<OngoingPurge>,
     pub(crate) config: BTreeMap<String, String>,
+    pub(crate) projection_types: Vec<ProjectionType>,
 }
 
 impl Received {
@@ -396,15 +520,51 @@ impl Document {
             .map_err(|e| malformed(format!("{name} does not parse: {e}")))
     }
 
-    /// The event this document carries. Its stored headers are every header except the framing
-    /// `Content-Length`, which comes first, and the `es-meta-*` bookkeeping.
-    fn event(self) -> Result<StoredEvent, ReceiveError> {
+    /// The document's stored headers: every content header except the `es-meta-*` bookkeeping.
+    fn stored_headers(&self) -> Headers<'static> {
         let mut stored = Headers::new();
         for (name, value) in self.content() {
             if !name.starts_with(bundle::ES_META_PREFIX) {
                 stored.push(name.to_string(), value.to_string());
             }
         }
+        stored
+    }
+
+    /// The projection row this document carries, and its type, which must be one of `types`.
+    /// Its stored headers are found as [`Self::event`] finds an event's.
+    fn projection_row(
+        self,
+        types: &[ProjectionType],
+    ) -> Result<(ProjectionType, ProjectionRow), ReceiveError> {
+        let named = self.meta(PROJECTION_TYPE)?;
+        let projection_type = types
+            .iter()
+            .find(|projection_type| projection_type.name() == named)
+            .cloned()
+            .ok_or_else(|| {
+                malformed(format!(
+                    "a row of projection type {named:?}, which the header document does not list"
+                ))
+            })?;
+        let stored = self.stored_headers();
+        let row = ProjectionRow {
+            id: self.meta(PROJECTION_ID)?.to_string(),
+            source_index: self.parsed(SOURCE_INDEX)?,
+            headers: serde_json::to_vec(&stored).map_err(storage)?,
+            body: self.body.to_vec(),
+            delete_after: match self.headers.get(DELETE_AFTER) {
+                None => None,
+                Some(_) => Some(self.parsed(DELETE_AFTER)?),
+            },
+        };
+        Ok((projection_type, row))
+    }
+
+    /// The event this document carries. Its stored headers are every header except the framing
+    /// `Content-Length`, which comes first, and the `es-meta-*` bookkeeping.
+    fn event(self) -> Result<StoredEvent, ReceiveError> {
+        let stored = self.stored_headers();
         let field = |name: &str| {
             stored.get(name).map(str::to_string).ok_or_else(|| {
                 malformed(format!(
@@ -449,27 +609,35 @@ pub async fn discard(db: &Handle, id: Uuid) -> Result<(), ReceiveError> {
     tx.commit().map_err(storage)
 }
 
-/// Events received but not yet committed to the staging table.
+/// Events and projection rows received but not yet committed to the staging tables.
 struct Batch {
     id: Uuid,
     through: Option<Position>,
     last_log_id: Option<LogId<NodeId>>,
     events: Vec<StoredEvent>,
+    rows: Vec<(ProjectionType, ProjectionRow)>,
     bytes: usize,
 }
 
 impl Batch {
     fn is_full(&self) -> bool {
-        self.events.len() >= STAGE_BATCH_EVENTS || self.bytes >= STAGE_BATCH_BYTES
+        self.events.len() + self.rows.len() >= STAGE_BATCH_DOCUMENTS
+            || self.bytes >= STAGE_BATCH_BYTES
     }
 
     async fn commit(&mut self, db: &Handle) -> Result<(), ReceiveError> {
-        if self.events.is_empty() {
+        if self.events.is_empty() && self.rows.is_empty() {
             return Ok(());
         }
         let tx = db.begin().await.map_err(storage)?;
         for event in self.events.drain(..) {
             event_store::stage(&tx, event).map_err(storage)?;
+        }
+        if !self.rows.is_empty() {
+            projection::create_staging(&tx).map_err(storage)?;
+        }
+        for (projection_type, row) in self.rows.drain(..) {
+            projection::stage(&tx, &projection_type, row).map_err(storage)?;
         }
         state_machine::write_staged(
             &tx,
@@ -519,8 +687,14 @@ where
         last_membership: header.json(MEMBERSHIP)?,
         snapshot_id: id.to_string(),
     };
+    let rows: u64 = header.parsed(PROJECTION_ROWS)?;
     let contents: Contents = serde_json::from_slice(&header.body)
         .map_err(|e| malformed(format!("the header document's body does not parse: {e}")))?;
+    let projection_types = contents
+        .projection_types
+        .iter()
+        .map(|name| ProjectionType::new_or_registry(name.as_str()).map_err(malformed))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let through = {
         let tx = db.begin().await.map_err(storage)?;
@@ -552,6 +726,7 @@ where
         through,
         last_log_id: meta.last_log_id,
         events: Vec::new(),
+        rows: Vec::new(),
         bytes: 0,
     };
     let mut previous: Option<Position> = None;
@@ -584,10 +759,14 @@ where
         if doc.headers.contains(END_ID) {
             let end_id: Uuid = doc.parsed(END_ID)?;
             let end_events: u64 = doc.parsed(EVENTS)?;
+            let end_rows: u64 = doc.parsed(PROJECTION_ROWS)?;
             batch.commit(db).await?;
-            let staged = {
+            let (staged, staged_rows) = {
                 let conn = db.read().await.map_err(storage)?;
-                event_store::count(&conn, event_store::STAGING_TABLE).map_err(storage)?
+                (
+                    event_store::count(&conn, event_store::STAGING_TABLE).map_err(storage)?,
+                    projection::count_staged(&conn).map_err(storage)?,
+                )
             };
             if end_id != id || end_events != events || staged != events {
                 return Err(malformed(format!(
@@ -595,12 +774,28 @@ where
                      checkpoint {id} promised {events}, and {staged} are staged"
                 )));
             }
+            if end_rows != rows || staged_rows != rows {
+                return Err(malformed(format!(
+                    "the end document counts {end_rows} projection rows; checkpoint {id} \
+                     promised {rows}, and {staged_rows} are staged"
+                )));
+            }
             return Ok(Received {
                 id,
                 meta,
                 purges: contents.purges,
                 config: contents.config,
+                projection_types,
             });
+        }
+        if doc.headers.contains(PROJECTION_TYPE) {
+            let (projection_type, row) = doc.projection_row(&projection_types)?;
+            batch.bytes += row.body.len();
+            batch.rows.push((projection_type, row));
+            if batch.is_full() {
+                batch.commit(db).await?;
+            }
+            continue;
         }
         let event = doc.event()?;
         let position = (event.log_index, event.part);
