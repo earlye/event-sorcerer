@@ -991,8 +991,17 @@ fn run_evict_chunk(
         "a chunk must delete exactly min(before, max_events) members"
     );
 
-    if deleted > 0 {
-        store_tally(
+    // The earlier progress events are summed before this chunk stores its own. The new event's
+    // bytes reach `es_bundles` only when `write_bundle` runs, so `links_to` cannot read its body
+    // yet. Its count is added here instead, under the same condition in which `links_to` would
+    // have found it: the event was stored, and so was the request that its link edge points to.
+    let earlier = if deleted == before {
+        Some(recorded_total(conn, &purge.request_id)?)
+    } else {
+        None
+    };
+    let progress_counted = deleted > 0
+        && store_tally(
             conn,
             entry,
             written,
@@ -1000,10 +1009,14 @@ fn run_evict_chunk(
             evict::EVENTS_EVICT_PROGRESS,
             evict::EvictTallyBody::new(&purge.request_id, deleted),
             writes,
-        )?;
-    }
-    if deleted == before {
-        let total = recorded_total(conn, &purge.request_id)?;
+        )?
+        && event_store::contains(conn, &purge.request_id)?;
+    if let Some(earlier) = earlier {
+        let total = if progress_counted {
+            earlier.saturating_add(deleted)
+        } else {
+            earlier
+        };
         event_store::delete_purge(conn, purge.log_index, purge.part)?;
         store_tally(
             conn,
@@ -1040,7 +1053,7 @@ fn tally_parts(parts: usize, index: usize) -> Option<(u32, u32)> {
 /// `es-ttl` of its own its `delete_after` is the governing ceiling's. Its id is a function of its
 /// position. If a client already published an event with that id, the tally is dropped as a
 /// duplicate, the same on every member, and each member logs a warning. Its bytes go in `written`,
-/// since the entry has none for it.
+/// since the entry has none for it. Returns whether the tally was stored.
 fn store_tally(
     conn: &Conn,
     entry: Entry,
@@ -1049,7 +1062,7 @@ fn store_tally(
     event_kind: &'static str,
     tally: evict::EvictTallyBody,
     writes: &mut Vec<ProjectionWrite>,
-) -> Result<(), LimboError> {
+) -> Result<bool, LimboError> {
     let id = evict::synthesized_id(entry.log_index, position);
     let request = tally.request.as_str();
     let mut headers = Headers::new();
@@ -1074,7 +1087,7 @@ fn store_tally(
             "evict tally was not stored"
         );
     }
-    Ok(())
+    Ok(outcome == Outcome::Applied)
 }
 
 /// The sum of `deleted` over the progress events linked to `request`.
