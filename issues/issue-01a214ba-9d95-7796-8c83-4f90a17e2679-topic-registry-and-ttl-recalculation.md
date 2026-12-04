@@ -137,3 +137,11 @@ registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
   - Declaring the registry later does not backfill rows for topics created earlier. They stay visible through the `SELECT DISTINCT topic FROM events` fallback for as long as their events exist.
   - A dev bootstrap bundle that declares the registry ships in the repo, wired into `dev-single` and `dev-cluster`.
   - The user expects to iterate on this during testing.
+- Q: Where does a topic's TTL live, how does it combine with `es-ttl`, and where does ingestion read it? (Open question (b).) — A:
+  - It lives only in the topic's registry row. Without a registry, `topic.changed { ttl }` is Rejected. A per-topic key in `es_group_config` was rejected because it would become a second registry that holds only TTLs.
+  - `effective = min(es-ttl, topic ttl, governing)`, where an absent value counts as infinity. The topic TTL is therefore both the default and a ceiling, so a publisher cannot keep data longer than the operator allows.
+  - `apply()` reads the registry row; there is no leader-stamped header for it. The row is apply-visible state, so the value is exact at each log index, including a bundle whose earlier part changes the TTL.
+  - Per-row TTL specification may come later.
+- Q: Should indexed/unique projected fields (natural-key lookup, raised by projections-api) be part of this issue? — A: No. They move to a new "projection schema" issue.
+  - For now, projected entities are stored as unstructured MIME documents. Eventually they will optionally be marshalled to and from regular SQL tables.
+  - So `topic.created` carries no `fields` map in this issue, and the generic admin-UI projection view has no schema to introspect yet.
