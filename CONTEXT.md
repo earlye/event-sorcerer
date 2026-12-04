@@ -120,6 +120,13 @@ _Avoid_: "deleted" (the entity was not deleted); "hidden" (reads as
 redaction or an authorization denial — a filter is never a security
 boundary)
 
+**Tombstone**:
+What a `projection-entry.deleted` leaves in place of a projection row:
+the delete's `es-source-index` and `es-deleted-by`, with no headers or
+body. It lets the ordering guard refuse a stale upsert that arrives
+after the delete. Readers never see it; checkpoints carry it. It
+expires by its type's `tombstoneTtlMillis`, or never.
+
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's
 log and bring a new or lagging member up to date without replaying from

@@ -302,7 +302,10 @@ row, so there is no durable upsert history beyond the RAFT log, which
 keeps it until compaction. Explicit
 deletion follows the same shape: a distinct reserved kind,
 `es-event-kind: projection-entry.deleted`, reusing `es-topic`/`es-id`,
-no body needed. <a name="conditional-ordering-guard"></a>
+no body needed, plus a required `es-deleted-by`: the id of the source
+event that triggered the delete, a UUID that the projector supplies
+(not an `es-links` entry, because ADR 0001 keeps `es-links` to local
+event ids). <a name="conditional-ordering-guard"></a>
 
 Both the upsert and delete demux paths apply the same
 conditional-ordering guard (only apply if the incoming write's source
@@ -311,6 +314,21 @@ out-of-order write can't clobber a newer one in either direction —
 this is complementary to TTL, not a replacement for it: TTL is ambient
 expiry for state nobody's touched in a while, explicit delete is for
 an entity's lifecycle ending before that window would ever close.
+
+<a name="projection-tombstones"></a>
+A delete does not remove the row: it replaces it with a **tombstone**
+that keeps the delete's `es-source-index` and `es-deleted-by`, so the
+guard still has something to compare against. A stale upsert that
+arrives after the delete loses the guard and changes nothing, rather
+than recreating the entity. A newer upsert outranks the tombstone and
+makes the row live again, which is how an entity is undeleted. A
+delete of an id with no row leaves a tombstone too. Readers never see
+a tombstone: point lookups answer 404, collection reads and the rows a
+subscription starts with leave it out, and only checkpoints carry it,
+because it is state. A tombstone expires by its type's own
+`tombstoneTtlMillis` (set by `topic.created`, changed by
+`topic.changed`), counted from the delete's ingestion and independent
+of the type's `ttlMillis`; without one it is kept forever.
 
 <a name="projection-writes-default-to-consensus"></a>
 **Projection writes go through RAFT consensus by default**, External

@@ -10,7 +10,8 @@ the shared event store, `es_events`
 (`docs/adr/0004-one-shared-event-store-table-per-group.md`), subject to
 event-window TTL. A `projection-entry.upserted` into a projection type
 replaces the row for its `es-id` in `{type}_projections`, and a
-`projection-entry.deleted` removes it.
+`projection-entry.deleted` replaces it with a tombstone that readers
+never see (`vision.md#projection-tombstones`).
 
 A projection write is therefore an ordinary event, submitted the same
 way as any other (`POST /events/v1/{group}`, including `multipart/mixed`

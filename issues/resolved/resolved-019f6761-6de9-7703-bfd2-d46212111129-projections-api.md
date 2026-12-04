@@ -66,9 +66,6 @@ Items 1 to 4 below are built. Open, for the user to decide:
 - Whether TTL eviction of a projection row is announced to live
   subscribers. Today it is not: a subscriber keeps an expired row
   until it is sent the current rows again.
-- Whether a delete leaves a record. Today it does not, so a later
-  upsert with a lower `es-source-index` than the delete's writes the
-  row again.
 - Whether a subscription to a topic that the serving member does not
   yet know as a projection type should end with an error once it
   learns. Today it stays an ordinary topic subscription, which sends
@@ -311,3 +308,18 @@ projection feature is built beyond TTL eviction from
   rows again (ADR 0010 decision 3). The subscribe message is the same
   one used for an ordinary topic; the registry lookup decides which
   kind of subscription the server sets up.
+
+### 2026-12-04
+
+- Q: Can a stale upsert recreate a deleted row? — A: Yes, without a
+  tombstone. Deletes now leave a tombstone carrying the delete's
+  `es-source-index` and `es-deleted-by` (the id of the triggering
+  source event, supplied by the projector, required on deletes and
+  checked as a UUID by Gate 1; not `es-links`, because ADR 0001
+  restricts `es-links` to local event ids). Readers never see
+  tombstones. Undelete works as a newer upsert that outranks the
+  tombstone.
+- Q: How long do tombstones last? — A: Their own per-type
+  `tombstoneTtlMillis`, independent of the type's `ttlMillis`, because
+  some types need it longer and some shorter. Unset means forever; the
+  user noted that forever is a long time, but it suffices for now.
