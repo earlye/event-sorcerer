@@ -313,6 +313,10 @@ fn rejected(op: &str, report: RejectionReport) -> Rejection {
     (StatusCode::BAD_REQUEST, report.to_string())
 }
 
+/// How a 503 from [`submission_error`] for a write that reached a non-leader begins.
+/// `crate::metrics::HttpForwarder` matches it to tell a routine leader change from a fault.
+pub(crate) const NOT_THE_LEADER: &str = "not the leader";
+
 /// The status a failed submission answers with. Shared with `/cluster/{group}/init`, which
 /// submits a bootstrap bundle.
 pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> Rejection {
@@ -326,7 +330,7 @@ pub(crate) fn submission_error(op: &str, e: anyhow::Error) -> Rejection {
         tracing::info!(operation = op, leader = ?fwd.leader_id, "not the leader");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("not the leader; forward to: {:?}", fwd.leader_node),
+            format!("{NOT_THE_LEADER}; forward to: {:?}", fwd.leader_node),
         );
     }
     // A Gate 1 rejection is the caller's bug, not the server's: 400, with the aggregated report

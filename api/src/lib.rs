@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod metrics;
 pub mod routes;
 
 use std::collections::BTreeMap;

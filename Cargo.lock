@@ -172,6 +172,7 @@ dependencies = [
  "chrono",
  "clap",
  "event-sorcerer-sdk",
+ "event-sorcerer-sdk-metrics",
  "futures",
  "openraft",
  "reqwest",
@@ -762,6 +763,21 @@ dependencies = [
  "tracing-subscriber",
  "turso_core",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "event-sorcerer-sdk-metrics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "event-sorcerer-sdk",
+ "futures",
+ "openraft",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
