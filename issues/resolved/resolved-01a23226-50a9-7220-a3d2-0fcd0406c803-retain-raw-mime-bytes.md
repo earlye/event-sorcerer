@@ -102,7 +102,7 @@ CONTEXT.md "Chain purge" and the deferred `turso-secure-delete` issue).
 ### 2026-12-04
 
 - Finding: the RAFT log does not hold the client's bytes either.
-  `submit_bundle` (`node.rs:406–431`) decodes the submission, stamps
+  `submit_bundle` (`node.rs:406-431@2ab891d`) decodes the submission, stamps
   `es-ingested-at`/`es-governing-ttl`, and re-encodes it with
   `bundle::encode`: names lowercased, values trimmed, folds joined,
   preamble/epilogue dropped, a fresh boundary, and an unwrapped event
