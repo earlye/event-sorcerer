@@ -1,0 +1,46 @@
+//! Metrics as events for `event-sorcerer-sdk` groups, opt-in.
+//!
+//! An embedder that wants metrics depends on this crate and starts its pieces for each group it
+//! hosts; one that does not pays nothing at run time
+//! (`docs/adr/0013-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).
+//! The crate uses only the SDK's public API: `node.raft.metrics()`, `node.submit_bundle()` and
+//! `node.read_after()`.
+//!
+//! - [`spawn_emitter`] runs on every node. It samples the node on a timer and on role, leader
+//!   and membership transitions, and writes each sample as a `metrics.sampled` event to
+//!   `es-topic: metrics` in the node's group ([`sample`] documents the event).
+//! - [`MetricsForwarder`] delivers a bundle to the group's leader, since only the leader can
+//!   write. [`LocalForwarder`] works only on the leader; an embedder with a network transport
+//!   supplies one that reaches the leader from a follower.
+//! - [`spawn_health_projector`] folds the `metrics` topic into each node's current health and
+//!   writes `health.updated` events to `es-topic: health` ([`health`] documents them). The
+//!   embedder decides where it runs, for example only while its node leads ([`while_leader`]).
+
+pub mod emitter;
+pub mod forwarder;
+pub mod health;
+pub mod sample;
+
+pub use emitter::spawn_emitter;
+pub use emitter::EmitterConfig;
+pub use emitter::EmitterHandle;
+pub use forwarder::check_outcomes;
+pub use forwarder::is_routine;
+pub use forwarder::LocalForwarder;
+pub use forwarder::MetricsForwarder;
+pub use forwarder::NoLeader;
+pub use health::always;
+pub use health::spawn_health_projector;
+pub use health::while_leader;
+pub use health::ActivePredicate;
+pub use health::HealthConfig;
+pub use health::HealthFold;
+pub use health::HealthProjectorHandle;
+pub use health::HealthRecord;
+pub use health::NodeHealth;
+pub use health::Status;
+pub use health::HEALTH_TOPIC;
+pub use health::HEALTH_UPDATED;
+pub use sample::Sample;
+pub use sample::METRICS_SAMPLED;
+pub use sample::METRICS_TOPIC;

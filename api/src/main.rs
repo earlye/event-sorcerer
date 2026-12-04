@@ -32,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
     // One node per group, each with its own storage, its own member id and its own eviction
     // loops. The limits and loop settings are the same for every group.
     let mut nodes = Vec::new();
+    let mut metrics = Vec::new();
     for group in &args.groups {
         let storage = api::platform_storage(&args.storage_root, group.id)?;
         let instance_id = api::member_id(&storage)?;
@@ -80,6 +81,16 @@ async fn main() -> anyhow::Result<()> {
                  checkpoint policy still compacts it"
             );
         }
+        // Opt-in metrics (`event-sorcerer-sdk-metrics`): every member samples itself, and the
+        // leader also keeps the group's health projection. The handles stop both when dropped,
+        // so they are kept for the life of the process.
+        if args.metrics_interval_secs > 0 {
+            let interval = Duration::from_secs(args.metrics_interval_secs);
+            metrics.push(api::metrics::start(node.clone(), interval)?);
+        } else {
+            tracing::info!(group = %group.id, "metrics disabled");
+        }
+
         nodes.push((node, group.peers.clone()));
     }
 

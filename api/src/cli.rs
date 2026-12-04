@@ -248,6 +248,23 @@ pub struct Cli {
     )]
     pub evict_chunk_events: u64,
 
+    /// How often this node samples its own metrics in each group, in seconds. Zero disables
+    /// metrics.
+    ///
+    /// Each sample is a `metrics.sampled` event in the group's `metrics` topic. A node also
+    /// samples at once when its role, its leader or the membership changes. A follower posts its
+    /// samples to the leader's `/events/v1/{group}`. While this node leads a group, it also runs
+    /// that group's health projector, which writes a `health.updated` event to the `health` topic
+    /// whenever a node's health changes. Both are best-effort: a sample that cannot be delivered
+    /// is logged and dropped. A narrowed `--allowed-event-kinds` must include both kinds, or the
+    /// leader refuses followers' samples.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_METRICS_INTERVAL_SECS",
+        default_value_t = 10
+    )]
+    pub metrics_interval_secs: u64,
+
     /// Event kinds that the publish routes, `/events/v1/{group}` and `/client/{group}/write`,
     /// accept, as comma-separated glob patterns (`*` and `?`).
     /// A bundle with any part whose `es-event-kind` matches none of them is refused with a 400,
