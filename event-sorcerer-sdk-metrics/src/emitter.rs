@@ -27,6 +27,7 @@ use crate::sample::LeaderView;
 use crate::sample::MemberReplication;
 use crate::sample::Sample;
 use crate::sample::Trigger;
+use crate::sample::DEFAULT_SAMPLE_TTL;
 use crate::MetricsForwarder;
 
 /// The shortest timer period the emitter uses; `tokio::time::interval` panics on zero.
@@ -40,16 +41,21 @@ pub struct EmitterConfig {
     /// How long a member may stay behind the leader's log without its matched index advancing
     /// before the leader reports it down (see [`LeaderView`]).
     pub down_after: Duration,
+    /// How long each sample is kept, stamped on it as `es-ttl` ([`crate::sample`]). `None`
+    /// stamps nothing, so samples live as long as the group's governing TTL allows.
+    pub sample_ttl: Option<Duration>,
 }
 
 impl EmitterConfig {
-    /// Samples every `interval`, and reports a stalled member down after three intervals.
-    /// An interval shorter than [`MIN_INTERVAL`] is raised to it first.
+    /// Samples every `interval`, reports a stalled member down after three intervals, and keeps
+    /// each sample for [`DEFAULT_SAMPLE_TTL`]. An interval shorter than [`MIN_INTERVAL`] is
+    /// raised to it first.
     pub fn every(interval: Duration) -> Self {
         let interval = interval.max(MIN_INTERVAL);
         Self {
             interval,
             down_after: interval * 3,
+            sample_ttl: Some(DEFAULT_SAMPLE_TTL),
         }
     }
 }
@@ -120,7 +126,12 @@ async fn run(
         let leader_view = tracker.leader_view(Instant::now(), &metrics);
         let sample =
             Sample::from_metrics(node.group_id, &metrics, now_millis(), trigger, leader_view);
-        deliver(forwarder.as_ref(), sample.to_bundle(), "metrics sample").await;
+        deliver(
+            forwarder.as_ref(),
+            sample.to_bundle(config.sample_ttl),
+            "metrics sample",
+        )
+        .await;
     }
 }
 
@@ -242,6 +253,15 @@ mod tests {
     use crate::sample::tests::id;
     use crate::sample::tests::leader_metrics;
     use crate::sample::tests::log_id;
+
+    #[test]
+    fn every_keeps_samples_for_fourteen_days_by_default() {
+        let config = EmitterConfig::every(Duration::from_secs(10));
+        assert_eq!(
+            config.sample_ttl,
+            Some(Duration::from_secs(14 * 24 * 60 * 60))
+        );
+    }
 
     #[test]
     fn only_role_leader_and_membership_changes_are_transitions() {

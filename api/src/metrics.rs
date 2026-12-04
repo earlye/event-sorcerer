@@ -179,18 +179,27 @@ pub struct GroupMetrics {
     _health: HealthProjectorHandle,
 }
 
-/// Starts, for `node`'s group, the emitter (sampling every `interval`) and the health projector,
-/// which is active only while this node leads.
+/// Starts, for `node`'s group, the emitter (sampling every `interval`, and stamping `sample_ttl`
+/// on each sample as its `es-ttl` unless it is `None`) and the health projector, which is active
+/// only while this node leads.
 ///
 /// The emitter writes through an [`HttpForwarder`], so that a follower's samples reach the
 /// leader. The projector writes through a [`LocalForwarder`]: only the leader's projector should
 /// write health records, so if this node loses leadership mid-write, the write fails as routine
 /// `ForwardToLeader` instead of being relayed to the new leader as a record that its projector
 /// did not decide on.
-pub fn start(node: Arc<EventSorcererNode>, interval: Duration) -> anyhow::Result<GroupMetrics> {
+pub fn start(
+    node: Arc<EventSorcererNode>,
+    interval: Duration,
+    sample_ttl: Option<Duration>,
+) -> anyhow::Result<GroupMetrics> {
     let forwarder: Arc<dyn MetricsForwarder> = Arc::new(HttpForwarder::new(node.clone())?);
+    let emitter = EmitterConfig {
+        sample_ttl,
+        ..EmitterConfig::every(interval)
+    };
     Ok(GroupMetrics {
-        _emitter: spawn_emitter(node.clone(), forwarder, EmitterConfig::every(interval)),
+        _emitter: spawn_emitter(node.clone(), forwarder, emitter),
         _health: spawn_health_projector(
             node.clone(),
             Arc::new(LocalForwarder::new(node)),

@@ -1,8 +1,13 @@
 //! The `metrics.sampled` event: what one node reports about itself in one group.
 //!
 //! Each sample is one event in `es-topic: metrics` of the group that it describes, with
-//! `es-event-kind: metrics.sampled`, a fresh UUIDv7 `es-id`, and `content-type:
-//! application/json`. Its body is a [`Sample`], serialized with serde, for example:
+//! `es-event-kind: metrics.sampled`, a fresh UUIDv7 `es-id`, `content-type: application/json`,
+//! and, unless the emitter's [`crate::EmitterConfig::sample_ttl`] is `None`, an `es-ttl`: the
+//! sample's retention in integer milliseconds from its ingestion. The emitter's default is
+//! [`DEFAULT_SAMPLE_TTL`], 14 days, so that the topic does not grow forever in a group with no
+//! governing TTL; a group whose governing TTL is shorter still evicts sooner, because the stored
+//! retention is the shorter of the two. Its body is a [`Sample`], serialized with serde, for
+//! example:
 //!
 //! ```json
 //! {
@@ -25,8 +30,10 @@
 //! Topic), and each group has its own store, so the topic is per group automatically.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
@@ -43,6 +50,9 @@ pub const METRICS_TOPIC: &str = "metrics";
 
 /// The event kind of one sample.
 pub const METRICS_SAMPLED: &str = "metrics.sampled";
+
+/// How long the emitter asks each sample to be kept by default: 14 days.
+pub const DEFAULT_SAMPLE_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 /// The reporting node's raft role when it sampled. openraft's `ServerState`, spelled in lower
 /// case on the wire so that the event does not depend on openraft's `Debug` output.
@@ -160,20 +170,27 @@ impl Sample {
         }
     }
 
-    /// The sample as one `metrics.sampled` event with a fresh UUIDv7 `es-id`.
-    pub fn to_part(&self) -> Part<'static> {
+    /// The sample as one `metrics.sampled` event with a fresh UUIDv7 `es-id`. With a `ttl`, the
+    /// event carries it as `es-ttl` in milliseconds, capped at the most that `es-ttl` accepts;
+    /// without one it carries no `es-ttl`, and the group's governing TTL applies.
+    pub fn to_part(&self, ttl: Option<Duration>) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, METRICS_SAMPLED);
         headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, METRICS_TOPIC);
         headers.push(bundle::CONTENT_TYPE, "application/json");
+        if let Some(ttl) = ttl {
+            let millis = ttl.as_millis().min(MAX_TTL_MILLIS as u128);
+            headers.push(bundle::ES_TTL, millis.to_string());
+        }
         let body = serde_json::to_vec(self).expect("a sample is always serializable");
         Part::new(headers, body)
     }
 
-    /// The sample as a bundle of one event, ready for a [`crate::MetricsForwarder`].
-    pub fn to_bundle(&self) -> Bundle<'static> {
-        Bundle::single(self.to_part())
+    /// The sample as a bundle of one event, ready for a [`crate::MetricsForwarder`]. `ttl` is
+    /// as for [`Self::to_part`].
+    pub fn to_bundle(&self, ttl: Option<Duration>) -> Bundle<'static> {
+        Bundle::single(self.to_part(ttl))
     }
 
     pub fn decode(body: &[u8]) -> Result<Self, serde_json::Error> {
@@ -236,9 +253,10 @@ pub(crate) mod tests {
             Trigger::Interval,
             None,
         );
-        let part = sample.to_part();
+        let part = sample.to_part(None);
 
         assert_eq!(part.headers.get(bundle::ES_TOPIC), Some(METRICS_TOPIC));
+        assert_eq!(part.headers.get(bundle::ES_TTL), None);
         assert_eq!(
             part.headers.get(bundle::ES_EVENT_KIND),
             Some(METRICS_SAMPLED)
@@ -289,15 +307,48 @@ pub(crate) mod tests {
         );
         assert_ne!(
             sample
-                .to_part()
+                .to_part(None)
                 .headers
                 .get(bundle::ES_ID)
                 .map(str::to_string),
             sample
-                .to_part()
+                .to_part(None)
                 .headers
                 .get(bundle::ES_ID)
                 .map(str::to_string)
+        );
+    }
+
+    #[test]
+    fn a_sample_ttl_is_stamped_as_es_ttl_in_milliseconds() {
+        let sample = Sample::from_metrics(
+            GroupId::from_u128(9),
+            &leader_metrics(&[1]),
+            1_000,
+            Trigger::Interval,
+            None,
+        );
+        assert_eq!(
+            sample
+                .to_part(Some(DEFAULT_SAMPLE_TTL))
+                .headers
+                .get(bundle::ES_TTL),
+            Some("1209600000")
+        );
+        assert_eq!(
+            sample
+                .to_part(Some(Duration::from_millis(1_500)))
+                .headers
+                .get(bundle::ES_TTL),
+            Some("1500")
+        );
+        assert_eq!(
+            sample
+                .to_part(Some(Duration::MAX))
+                .headers
+                .get(bundle::ES_TTL),
+            Some(MAX_TTL_MILLIS.to_string().as_str()),
+            "a retention past what es-ttl accepts is capped, not rejected at Gate 1"
         );
     }
 }

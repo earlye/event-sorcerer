@@ -47,10 +47,19 @@ The reasons:
   `api` implements.** Only the leader can write through raft, so a follower's per-node sample
   has to reach the leader. The dependency points from `api` to the metrics crate, never the
   other way.
-- **The `metrics` topic grows with every sample.** Each node adds one log entry per interval.
-  Samples carry no `es-ttl`, and there is no per-topic TTL, so samples are evicted only by the
-  group's governing TTL. That TTL also evicts health records, and a health record is written
-  only when a node's health changes, so it would evict the only record of a node that stays
-  healthy. Each time a node becomes leader, its health projector re-reads the whole `metrics`
-  and `health` topics. Bounding the retention of samples alone (for example, by stamping
-  `es-ttl` on each sample) is left open.
+- **Samples expire after 14 days by default.** Each node adds one log entry per interval, and
+  `api` turns metrics on by default, so without a limit the `metrics` topic would grow, and add
+  replication traffic, forever in a group with no governing TTL. The emitter therefore stamps
+  an `es-ttl` on every sample: 14 days unless configured otherwise (`EmitterConfig::sample_ttl`,
+  and `--metrics-ttl-secs` in `api`, where 0 stamps none). A group whose governing TTL is
+  shorter still evicts sooner, since the stored retention is the shorter of the two. A per-topic
+  TTL on `metrics` can replace the per-sample header once the topic registry has
+  `topic.changed { ttl }`.
+- **Health records keep the group's policy.** They carry no `es-ttl`. A health record is
+  written only when a node's health changes, so a short TTL could delete the only record of a
+  node that stays healthy.
+- **A rebuild folds whatever samples remain.** Each time a node becomes leader, its health
+  projector re-reads the whole `health` topic and the `metrics` topic that remains. Its verdicts
+  depend only on each node's latest sample and on samples from the last few intervals, so
+  samples older than 14 days do not change them. A node with no sample left is simply not
+  re-judged, and its last health record stands.

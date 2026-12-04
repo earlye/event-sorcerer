@@ -265,6 +265,22 @@ pub struct Cli {
     )]
     pub metrics_interval_secs: u64,
 
+    /// How long each metrics sample is kept, in seconds. Zero stamps no retention on samples, so
+    /// they are kept as long as the group's TTL ceiling allows, which may be forever.
+    ///
+    /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that
+    /// a group with no TTL ceiling does not keep every sample forever. A ceiling shorter than
+    /// this still applies. Health records (`health.updated`) carry no `es-ttl` and keep the
+    /// group's policy, because each is written only when a node's health changes.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_METRICS_TTL_SECS",
+        default_value_t = 14 * 24 * 60 * 60,
+        value_parser = clap::value_parser!(u64)
+            .range(0..=(event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS / 1_000) as u64),
+    )]
+    pub metrics_ttl_secs: u64,
+
     /// Event kinds that the publish route, `/events/v1/{group}`, and the WebSocket's publishes
     /// accept, as comma-separated glob patterns (`*` and `?`).
     /// A bundle with any part whose `es-event-kind` matches none of them is refused with a 400,

@@ -8,7 +8,8 @@
 //!
 //! - [`spawn_emitter`] runs on every node. It samples the node on a timer and on role, leader
 //!   and membership transitions, and writes each sample as a `metrics.sampled` event to
-//!   `es-topic: metrics` in the node's group ([`sample`] documents the event).
+//!   `es-topic: metrics` in the node's group ([`sample`] documents the event). Each sample
+//!   carries an `es-ttl` of 14 days by default ([`EmitterConfig::sample_ttl`]).
 //! - [`MetricsForwarder`] delivers a bundle to the group's leader, since only the leader can
 //!   write. [`LocalForwarder`] works only on the leader; an embedder with a network transport
 //!   supplies one that reaches the leader from a follower.
@@ -50,5 +51,6 @@ pub use sample::Membership;
 pub use sample::Role;
 pub use sample::Sample;
 pub use sample::Trigger;
+pub use sample::DEFAULT_SAMPLE_TTL;
 pub use sample::METRICS_SAMPLED;
 pub use sample::METRICS_TOPIC;

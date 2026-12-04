@@ -3882,7 +3882,12 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         nodes
             .iter()
             .map(|n| {
-                api::metrics::start(n.node.clone(), Duration::from_millis(500)).expect("start")
+                api::metrics::start(
+                    n.node.clone(),
+                    Duration::from_millis(500),
+                    Some(event_sorcerer_sdk_metrics::DEFAULT_SAMPLE_TTL),
+                )
+                .expect("start")
             })
             .collect()
     };

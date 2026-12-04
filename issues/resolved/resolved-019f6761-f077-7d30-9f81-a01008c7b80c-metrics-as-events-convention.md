@@ -255,3 +255,22 @@ This closes out `metrics-as-events-convention`'s design work.
   change on `node.raft.metrics()`, then `read_after`); a subscription
   API for in-process projectors is a follow-up issue
   (`issues/issue-01a23f7f-7f60-73aa-a5d1-bcc4417e953d-sdk-subscription-api-for-in-process-projectors.md`).
+
+### 2026-12-04
+
+- Q: How long are metrics samples kept? — A: 14 days by default,
+  through an `es-ttl` that the emitter stamps on every
+  `metrics.sampled` event (`EmitterConfig::sample_ttl`; in `api`,
+  `--metrics-ttl-secs` / `EVENT_SORCERER_METRICS_TTL_SECS`, default
+  1209600, where 0 stamps none). Reason: metrics are on by default
+  (`--metrics-interval-secs` defaults to 10), so in a group with no
+  governing TTL the `metrics` topic, and the replication traffic for
+  it, would otherwise grow forever. The user asked for "at least
+  per-topic TTL by default"; per-topic TTL (`topic.changed { ttl }`)
+  does not exist yet, so the per-sample header stands in until the
+  topic registry lands. Health records (`health.updated`) keep no
+  per-event TTL and stay under the group's policy, because each is
+  written only on a change and a short TTL could delete a healthy
+  node's only record. A projector rebuild folds whatever samples
+  remain; its verdicts use only each node's latest sample and the
+  last few intervals, so expired samples do not change them.

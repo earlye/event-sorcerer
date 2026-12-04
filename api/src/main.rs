@@ -86,7 +86,9 @@ async fn main() -> anyhow::Result<()> {
         // so they are kept for the life of the process.
         if args.metrics_interval_secs > 0 {
             let interval = Duration::from_secs(args.metrics_interval_secs);
-            metrics.push(api::metrics::start(node.clone(), interval)?);
+            let sample_ttl =
+                (args.metrics_ttl_secs > 0).then(|| Duration::from_secs(args.metrics_ttl_secs));
+            metrics.push(api::metrics::start(node.clone(), interval, sample_ttl)?);
         } else {
             tracing::info!(group = %group.id, "metrics disabled");
         }

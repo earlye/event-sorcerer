@@ -116,3 +116,7 @@ when its last event is evicted.
 Grill the open questions above, then implement `topic.created`, the
 registry bootstrap, and `topic.changed { ttl, recalculateExisting }` in
 `apply()`.
+
+Once `topic.changed { ttl }` exists, give the `metrics` topic a 14-day
+per-topic TTL in place of the `es-ttl` that `event-sorcerer-sdk-metrics`
+stamps on every sample (ADR 0013).
