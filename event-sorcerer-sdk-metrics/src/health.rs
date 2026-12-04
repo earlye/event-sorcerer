@@ -4,11 +4,9 @@
 //! # Where the records go
 //!
 //! `CONTEXT.md` defines a projection as a topic registered with `asProjection: true`, written by
-//! `projection-entry.upserted` events that replace the entity's row by `es-id`. Nothing in the
-//! SDK implements that yet: `apply()` has no projection demux, so a second
-//! `projection-entry.upserted` with the same `es-id` would be dropped as a duplicate rather than
-//! replace the first. Until a projection write path exists, the projector writes ordinary events
-//! instead:
+//! `projection-entry.upserted` events that replace the entity's row by `es-id`. The SDK now
+//! applies projection writes, but this projector has not moved to them yet; it writes ordinary
+//! events instead:
 //!
 //! - `es-topic: health`, `es-event-kind: health.updated`, a fresh UUIDv7 `es-id`, and
 //!   `content-type: application/json`;
