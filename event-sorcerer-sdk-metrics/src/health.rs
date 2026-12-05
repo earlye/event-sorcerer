@@ -19,9 +19,11 @@
 //! Each node has one row, whose `es-id` is the node id:
 //!
 //! - a `projection-entry.upserted` with a [`HealthRecord`] JSON body holds the node's health;
-//! - a `projection-entry.deleted` leaves a tombstone for a node that the latest leader view no
-//!   longer counts as a member. Its `es-deleted-by` is the `es-id` of the first leader sample
-//!   that left the node out.
+//! - a `projection-entry.deleted` leaves a tombstone over a live row whose node the held leader
+//!   view does not count as a member, whether or not that view is fresh. Its `es-deleted-by` is
+//!   the `es-id` of the leader sample held when the fold first saw the node outside the
+//!   membership, or, when the fold has never seen the node outside the membership because the
+//!   node has no sample of its own, the `es-id` of the held leader sample.
 //!
 //! Every write's `es-source-index` is the projector's `last_applied` raft index at the time of
 //! the write. Each write is itself a later log entry, so the index grows across writes, rebuilds
@@ -33,9 +35,10 @@
 //! entry has since expired.
 //!
 //! The projector reads the rows back with `read_projection_page` and writes a row only when a
-//! node's [`NodeHealth`] differs from it, or when the row names another group, and a tombstone
-//! only over a live row. It reads the rows again only after it has folded a new sample or after
-//! its last comparison wrote something, because nothing else changes the health it derives.
+//! node's [`NodeHealth`] differs from it or the row is not a valid health row for this group,
+//! and a tombstone only over a live row whose id is a node id. It reads the rows again only
+//! after it has folded a new sample or after its last comparison wrote something, because
+//! nothing else changes the health it derives.
 //! Read the rows with the ordinary projection reads (`GET /topics/v1/{group}/health` in `api`).
 //!
 //! # Running it
@@ -220,7 +223,8 @@ pub struct HealthFold {
     latest: BTreeMap<NodeId, Folded>,
     leader: Option<Folded>,
     /// Each node that has reported but that the held leader view does not count as a member,
-    /// with the `es-id` of the first leader sample that left it out.
+    /// with the `es-id` of the leader sample held when the fold first saw the node outside the
+    /// membership.
     removed: BTreeMap<NodeId, Uuid>,
     newest_at: Option<i64>,
 }
@@ -286,9 +290,10 @@ impl HealthFold {
         self.newest_at
     }
 
-    /// Each node that has reported but that the latest leader view does not count as a member,
-    /// with the `es-id` of the first leader sample that left it out. Membership does not go
-    /// stale, so the view counts here even when it is no longer fresh.
+    /// Each node that has reported but that the held leader view does not count as a member,
+    /// with the `es-id` of the leader sample held when the fold first saw the node outside the
+    /// membership. Membership does not go stale, so the view counts here even when it is no
+    /// longer fresh.
     pub fn removed(&self) -> &BTreeMap<NodeId, Uuid> {
         &self.removed
     }
@@ -362,9 +367,12 @@ impl HealthFold {
     }
 
     /// The writes that bring `rows`, the live rows of the `health` projection, up to date: an
-    /// upsert for each node whose health differs from its row, and a tombstone for each removed
-    /// node that still has a live row, valid or not. Every write carries `source_index`. Empty
-    /// before the first sample.
+    /// upsert for each node whose health differs from its row, and a tombstone over each live
+    /// row, valid or not, whose node the held leader view does not count as a member. The view
+    /// counts whether or not it is fresh, because membership does not go stale. A tombstone's
+    /// `es-deleted-by` is the node's `es-id` in [`Self::removed`], or the held leader sample's
+    /// `es-id` for a node that is not there because it has no sample of its own. Every write
+    /// carries `source_index`. Empty before the first sample.
     pub fn writes(&self, rows: &HealthRows, source_index: u64) -> Vec<Part<'static>> {
         let Some(observed_at) = self.newest_at else {
             return Vec::new();
@@ -381,11 +389,15 @@ impl HealthFold {
                 }
                 .to_upsert(source_index)
             });
-        let tombstones = self
-            .removed
-            .iter()
-            .filter(|(node_id, _)| rows.live.contains(node_id))
-            .map(|(node_id, deleted_by)| tombstone(*node_id, *deleted_by, source_index));
+        let tombstones = self.leader.iter().flat_map(|leader| {
+            rows.live
+                .iter()
+                .filter(|node_id| !leader.sample.membership.contains(node_id))
+                .map(|node_id| {
+                    let deleted_by = self.removed.get(node_id).copied().unwrap_or(leader.id);
+                    tombstone(*node_id, deleted_by, source_index)
+                })
+        });
         upserts.chain(tombstones).collect()
     }
 }
@@ -397,6 +409,25 @@ pub struct HealthRows {
     pub health: BTreeMap<NodeId, NodeHealth>,
     /// Every live row whose id is a node id, including the rows left out of `health`.
     pub live: BTreeSet<NodeId>,
+}
+
+impl HealthRows {
+    /// Adds one row of the `health` projection, read back with `id` and `body`. A row whose id
+    /// is not a node id is skipped with a warning. Every other row goes into `live`, and into
+    /// `health` too when it holds its own node's health in `group_id`.
+    pub fn add(&mut self, group_id: GroupId, id: &str, body: &[u8]) {
+        let node_id = match id.parse::<NodeId>() {
+            Ok(node_id) => node_id,
+            Err(e) => {
+                tracing::warn!(group = %group_id, id, error = %e, "skipping a health row whose id is not a node id");
+                return;
+            }
+        };
+        self.live.insert(node_id);
+        if let Some(health) = row_health(group_id, node_id, body) {
+            self.health.insert(node_id, health);
+        }
+    }
 }
 
 impl From<BTreeMap<NodeId, NodeHealth>> for HealthRows {
@@ -648,12 +679,7 @@ async fn read_rows(
             .await?;
         let full = page.len() as u64 == PAGE;
         for row in page {
-            if let Ok(node_id) = row.id.parse::<NodeId>() {
-                rows.live.insert(node_id);
-            }
-            if let Some(health) = row_health(node.group_id, &row.id, &row.body) {
-                rows.health.insert(health.node_id, health);
-            }
+            rows.add(node.group_id, &row.id, &row.body);
             after = Some(row.id);
         }
         if !full {
@@ -662,31 +688,24 @@ async fn read_rows(
     }
 }
 
-/// The health that one row of the `health` projection holds, or `None`, with a warning, when the
-/// row is not a health row for `group_id`. A row that is left out counts as missing, so the
-/// projector rewrites it if the node still has health to report. If the node has been removed
-/// and the id is a node id, the projector still tombstones the row.
-fn row_health(group_id: GroupId, id: &str, body: &[u8]) -> Option<NodeHealth> {
-    let node_id = match id.parse::<NodeId>() {
-        Ok(node_id) => node_id,
-        Err(e) => {
-            tracing::warn!(group = %group_id, id, error = %e, "skipping a health row whose id is not a node id");
-            return None;
-        }
-    };
+/// The health that `node_id`'s row of the `health` projection holds, or `None`, with a warning,
+/// when the row is not a health row for `group_id`. A row that is left out counts as missing, so
+/// the projector rewrites it if the node still has health to report. If the node is outside the
+/// held leader view's membership, the projector still tombstones the row.
+fn row_health(group_id: GroupId, node_id: NodeId, body: &[u8]) -> Option<NodeHealth> {
     let record = match HealthRecord::decode(body) {
         Ok(record) => record,
         Err(e) => {
-            tracing::warn!(group = %group_id, id, error = %e, "skipping a health row whose body does not decode");
+            tracing::warn!(group = %group_id, id = %node_id, error = %e, "skipping a health row whose body does not decode");
             return None;
         }
     };
     if record.health.node_id != node_id {
-        tracing::warn!(group = %group_id, id, body_node_id = %record.health.node_id, "skipping a health row whose body names another node");
+        tracing::warn!(group = %group_id, id = %node_id, body_node_id = %record.health.node_id, "skipping a health row whose body names another node");
         return None;
     }
     if record.group_id != group_id {
-        tracing::warn!(group = %group_id, id, row_group = %record.group_id, "skipping a health row whose body names another group");
+        tracing::warn!(group = %group_id, id = %node_id, row_group = %record.group_id, "skipping a health row whose body names another group");
         return None;
     }
     Some(record.health)
@@ -994,20 +1013,45 @@ mod tests {
             observed_at: 5,
         };
         let body = |record: &HealthRecord| serde_json::to_vec(record).expect("json");
-        let row_id = id(2).to_string();
 
         assert_eq!(
-            row_health(GROUP, &row_id, &body(&record)),
+            row_health(GROUP, id(2), &body(&record)),
             Some(record.health.clone())
         );
-        assert_eq!(row_health(GROUP, "not-a-node", &body(&record)), None);
-        assert_eq!(row_health(GROUP, &row_id, b"{}"), None);
-        assert_eq!(row_health(GROUP, &id(3).to_string(), &body(&record)), None);
+        assert_eq!(row_health(GROUP, id(2), b"{}"), None);
+        assert_eq!(row_health(GROUP, id(3), &body(&record)), None);
         let elsewhere = HealthRecord {
             group_id: GroupId::from_u128(10),
             ..record.clone()
         };
-        assert_eq!(row_health(GROUP, &row_id, &body(&elsewhere)), None);
+        assert_eq!(row_health(GROUP, id(2), &body(&elsewhere)), None);
+    }
+
+    #[test]
+    fn every_row_whose_id_is_a_node_id_is_live_and_only_valid_rows_have_health() {
+        let valid = HealthRecord {
+            health: NodeHealth {
+                node_id: id(2),
+                status: Status::Up,
+                role: Some(Role::Follower),
+                term: Some(2),
+                current_leader: Some(id(1)),
+            },
+            group_id: GROUP,
+            observed_at: 5,
+        };
+        let mut elsewhere = valid.clone();
+        elsewhere.health.node_id = id(3);
+        elsewhere.group_id = GroupId::from_u128(10);
+        let body = |record: &HealthRecord| serde_json::to_vec(record).expect("json");
+
+        let mut rows = HealthRows::default();
+        rows.add(GROUP, &id(2).to_string(), &body(&valid));
+        rows.add(GROUP, &id(3).to_string(), &body(&elsewhere));
+        rows.add(GROUP, "not-a-node", &body(&valid));
+
+        assert_eq!(rows.live, BTreeSet::from([id(2), id(3)]));
+        assert_eq!(rows.health, BTreeMap::from([(id(2), valid.health)]));
     }
 
     #[test]
@@ -1060,6 +1104,38 @@ mod tests {
         rows.health.remove(&id(4));
         rows.live.remove(&id(4));
         assert!(fold.writes(&rows, 13).is_empty());
+    }
+
+    #[test]
+    fn a_member_with_no_samples_that_leaves_the_membership_is_tombstoned() {
+        let mut fold = HealthFold::new(GROUP, config());
+        let mut with_learner = leader_sample(1_000, &[], &[]);
+        with_learner.membership.learners.insert(id(5));
+        feed(&mut fold, with_learner);
+        // Node 5 never samples, but the fresh leader view names it, so it gets a row.
+        let rows = HealthRows::from(fold.health());
+        assert!(rows.live.contains(&id(5)));
+
+        let without = leader_sample(2_000, &[], &[]);
+        let deleted_by = event_id(&without);
+        feed(&mut fold, without);
+        assert!(fold.removed().is_empty());
+
+        let writes = fold.writes(&rows, 12);
+        assert_eq!(writes.len(), 1);
+        let part = &writes[0];
+        assert_eq!(
+            header(part, bundle::ES_EVENT_KIND),
+            Some(topic::PROJECTION_ENTRY_DELETED)
+        );
+        assert_eq!(
+            header(part, bundle::ES_ID),
+            Some(id(5).to_string().as_str())
+        );
+        assert_eq!(
+            header(part, bundle::ES_DELETED_BY),
+            Some(deleted_by.to_string().as_str())
+        );
     }
 
     #[test]
