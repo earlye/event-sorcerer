@@ -44,3 +44,9 @@ Requested by the user from the metrics-as-events-convention session
 - `event-sorcerer-sdk-metrics/src/health.rs` — `spawn_health_projector`,
   `HEALTH_UPDATED`, and the doc comment.
 - `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
+
+## Grill Log
+
+### 2026-12-04
+
+- Q: Retire the `health` topic and `HEALTH_UPDATED`, or keep them beside the projection? — A: Retire them. Nothing but the projector itself (and one cluster test) reads them, and an ordinary event on `health` would auto-create it as a plain topic, which can then never be declared a projection type. The projector reads its own rows back with `read_projection_page` instead of re-reading the topic.
