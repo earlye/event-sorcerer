@@ -342,7 +342,7 @@ fn apply_part(
         return apply_group_configured(conn, entry, index, part, span, writes).map(kept);
     }
     if kind == topic::TOPIC_CREATED {
-        return apply_topic_created(conn, entry, index, part, span, writes).map(kept);
+        return apply_topic_created(conn, entry, index, part, span, writes);
     }
     if kind == topic::TOPIC_CHANGED {
         return apply_topic_changed(conn, entry, index, part, span, writes).map(kept);
@@ -642,7 +642,7 @@ fn run_events_chunk(
 }
 
 /// Run one projection TTL chunk against the cutoff the entry carries, as [`run_events_chunk`]
-/// does (ADR 0005). [`projection::expire`] does the work (ADR 0017). This looks up the type's
+/// does (ADR 0005). [`projection::expire`] does the work (ADR 0018). This looks up the type's
 /// tombstone TTL in the registry, where a type that the registry does not list has none, and
 /// appends the tombstones that `expire` returns to `writes`, so subscribers hear of them as
 /// ordinary deletes.
@@ -790,7 +790,8 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
     Ok(())
 }
 
-/// Store a `topic.created` event, and declare its topic.
+/// Store a `topic.created` event, and declare its topic. Returns the verdict and whether this
+/// call stored the part.
 ///
 /// Checks, in order: the body ([`TopicCreatedBody::decode`]); that the event is on the
 /// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried
@@ -799,7 +800,11 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
 /// - [`topic::REGISTRY_TYPE`] is declared only in the group's first application entry, and only
 ///   once;
 /// - `asProjection: true` needs a loaded registry;
-/// - a topic that already has a registry row cannot be created again.
+/// - a topic that already has a registry row cannot be created again with other attributes. A
+///   `topic.created` whose `asProjection`, `ttlMillis` and `tombstoneTtlMillis` all match the
+///   row is Applied as a no-op: nothing is stored, and the row keeps its source index. A writer
+///   can therefore declare its topic each time it starts. The exception is
+///   [`topic::REGISTRY_TYPE`], which only the group's first entry can declare (ADR 0013).
 ///
 /// When the event lands, `asProjection: true` creates the type's table, and if the registry is
 /// loaded (the registry's own declaration included) the topic's row is written with this entry's
@@ -811,16 +816,16 @@ fn apply_topic_created(
     part: Part<'_>,
     span: PartSpan,
     writes: &mut Vec<ProjectionWrite>,
-) -> Result<Outcome, LimboError> {
+) -> Result<(Outcome, bool), LimboError> {
     let body = match TopicCreatedBody::decode(&part.body) {
         Ok(body) => body,
-        Err(e) => return Ok(Outcome::Rejected(e)),
+        Err(e) => return Ok(kept(Outcome::Rejected(e))),
     };
     if let Err(e) = on_group_topic(entry.group, &part, topic::TOPIC_CREATED, &body.name) {
-        return Ok(Outcome::Rejected(e));
+        return Ok(kept(Outcome::Rejected(e)));
     }
     if event_store::contains(conn, part.headers.get(bundle::ES_ID).unwrap_or_default())? {
-        return Ok(Outcome::Duplicate);
+        return Ok(kept(Outcome::Duplicate));
     }
     let projection_type = body.projection_type;
 
@@ -830,30 +835,39 @@ fn apply_topic_created(
         .is_some_and(ProjectionType::is_registry)
     {
         if !entry.first_entry {
-            return Ok(Outcome::Rejected(topic::registry_after_first_entry()));
+            return Ok(kept(Outcome::Rejected(topic::registry_after_first_entry())));
         }
         if loaded {
-            return Ok(Outcome::Rejected(format!(
+            return Ok(kept(Outcome::Rejected(format!(
                 "{} is already declared",
                 topic::REGISTRY_TYPE
-            )));
+            ))));
         }
     } else if projection_type.is_some() && !loaded {
-        return Ok(Outcome::Rejected(format!(
+        return Ok(kept(Outcome::Rejected(format!(
             "{:?} cannot be a projection type: this group has no topic registry, which only its \
              first entry can declare",
             body.name
-        )));
-    } else if loaded && registry::read(conn, &body.name)?.is_some() {
-        return Ok(Outcome::Rejected(format!(
-            "topic {:?} already exists",
-            body.name
-        )));
+        ))));
+    } else if loaded {
+        if let Some(existing) = registry::read_loaded(conn, &body.name)? {
+            let same = existing.as_projection == projection_type.is_some()
+                && existing.ttl_millis == body.ttl_millis
+                && existing.tombstone_ttl_millis == body.tombstone_ttl_millis;
+            if same {
+                // Applied, but not stored.
+                return Ok((Outcome::Applied, false));
+            }
+            return Ok(kept(Outcome::Rejected(format!(
+                "topic {:?} already exists with other attributes",
+                body.name
+            ))));
+        }
     }
 
     let outcome = store_event(conn, entry, index, part, span, writes)?;
     if outcome != Outcome::Applied {
-        return Ok(outcome);
+        return Ok(kept(outcome));
     }
     if let Some(projection_type) = &projection_type {
         projection::create_table(conn, projection_type)?;
@@ -871,7 +885,7 @@ fn apply_topic_created(
             writes,
         )?;
     }
-    Ok(Outcome::Applied)
+    Ok(kept(Outcome::Applied))
 }
 
 /// Store a `topic.changed` event, and set its topic's TTL, and its tombstone TTL when the body
@@ -3326,6 +3340,99 @@ mod tests {
         assert_eq!(outcomes[0].outcome, Outcome::Duplicate);
         assert!(rejected(&outcomes[1].outcome), "{outcomes:?}");
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
+    }
+
+    /// A second `topic.created` with a new `es-id` and the same attributes as the registry row
+    /// is Applied, stores nothing, and leaves the row and its source index alone.
+    #[test]
+    fn a_topic_created_that_matches_the_registry_row_is_a_no_op() {
+        let db = store_with_registry();
+        let with_ttls = |n: u8| {
+            control(
+                n,
+                topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": "orders",
+                    "asProjection": true,
+                    "ttlMillis": 60_000,
+                    "tombstoneTtlMillis": 5_000,
+                }),
+            )
+        };
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![with_ttls(1), created(2, "plain", false, None)]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 2]);
+        assert!(outcomes.iter().all(|o| o.stored), "{outcomes:?}");
+        let before = stored(&db).len();
+
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(
+                non_atomic(vec![with_ttls(3), created(4, "plain", false, None)]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 2]);
+        assert!(outcomes.iter().all(|o| !o.stored), "{outcomes:?}");
+        assert_eq!(stored(&db).len(), before);
+        assert_eq!(registry_source_index(&db, "orders"), Some(2));
+        assert_eq!(registry_source_index(&db, "plain"), Some(2));
+        assert_eq!(
+            registry_row(&db, "orders"),
+            Some(RegistryRow {
+                name: "orders".to_string(),
+                as_projection: true,
+                ttl_millis: Some(60_000),
+                tombstone_ttl_millis: Some(5_000),
+            })
+        );
+    }
+
+    /// A `topic.created` for a declared topic whose attributes differ from its row in any way is
+    /// still Rejected, and the row is left alone.
+    #[test]
+    fn a_topic_created_that_differs_from_the_registry_row_is_rejected() {
+        let db = store_with_registry();
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                Bundle::single(created(1, "orders", true, Some(60_000))),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+
+        let differing = vec![
+            created(2, "orders", false, Some(60_000)),
+            created(3, "orders", true, None),
+            created(4, "orders", true, Some(1)),
+            control(
+                5,
+                topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": "orders",
+                    "asProjection": true,
+                    "ttlMillis": 60_000,
+                    "tombstoneTtlMillis": 5_000,
+                }),
+            ),
+        ];
+        let outcomes = apply(&db, 3, &stamped(non_atomic(differing), None));
+        let verdicts = verdicts(&outcomes);
+        assert!(verdicts.iter().all(rejected), "{verdicts:?}");
+        assert_eq!(registry_source_index(&db, "orders"), Some(2));
+        assert_eq!(
+            registry_row(&db, "orders").map(|row| (row.ttl_millis, row.tombstone_ttl_millis)),
+            Some((Some(60_000), None))
+        );
     }
 
     /// Gate 1 does not check the topic of a topic control event, so `apply()` is the only guard

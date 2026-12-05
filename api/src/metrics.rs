@@ -185,9 +185,9 @@ pub struct GroupMetrics {
 ///
 /// The emitter writes through an [`HttpForwarder`], so that a follower's samples reach the
 /// leader. The projector writes through a [`LocalForwarder`]: only the leader's projector should
-/// write health records, so if this node loses leadership mid-write, the write fails as routine
-/// `ForwardToLeader` instead of being relayed to the new leader as a record that its projector
-/// did not decide on.
+/// write the `health` projection, so if this node loses leadership mid-write, the write fails as
+/// routine `ForwardToLeader` instead of being relayed to the new leader as rows that its
+/// projector did not decide on.
 pub fn start(
     node: Arc<EventSorcererNode>,
     interval: Duration,

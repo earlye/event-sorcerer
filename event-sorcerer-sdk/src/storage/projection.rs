@@ -13,7 +13,7 @@
 //! ([`read_stored_rows`], [`count_stored_rows`]).
 //!
 //! A row that passes its type's TTL becomes a tombstone too, left by the TTL time check
-//! ([`expire`], ADR 0017), and a tombstone that passes the type's tombstone TTL is deleted.
+//! ([`expire`], ADR 0018), and a tombstone that passes the type's tombstone TTL is deleted.
 //!
 //! A table has an `id` primary key and a nullable `delete_after`, indexed with `id` for
 //! [`expire`]'s `(delete_after, id)` order.
@@ -286,7 +286,7 @@ impl std::fmt::Display for NoSuchTable {
 }
 
 /// One projection TTL chunk over `projection_type`'s table, against the leader-stamped `cutoff`
-/// (ADR 0005), with the type's TTL handled as ADR 0017 decides.
+/// (ADR 0005), with the type's TTL handled as ADR 0018 decides.
 ///
 /// It takes at most `max_events` rows whose `delete_after` is below `cutoff`, in
 /// `(delete_after, id)` order, live rows and tombstones together, bounded and ordered for the

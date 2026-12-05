@@ -53,9 +53,10 @@ Out of scope: giving events the same two-step TTL. Tracked in
 
 ## Related
 
-- `issue-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md` — if a resend can replace the client's rows, a lagging
-  subscriber's expired rows are cleared on resend. Subscribers that never
-  lag still need this issue.
+- `resolved-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md`
+  — a resend starts with `current-rows` and replaces the client's rows,
+  so a lagging subscriber's expired rows are cleared on resend.
+  Subscribers that never lag needed this issue.
 
 ## Relevant files
 

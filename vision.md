@@ -335,7 +335,7 @@ of the type's `ttlMillis`; without one it is kept forever. A row that
 passes its type's `ttlMillis` becomes a tombstone too. That tombstone
 keeps the row's own `es-source-index`, and its `tombstoneTtlMillis`
 counts from the TTL chunk that made it. Subscribers hear of it as a
-delete (`docs/adr/0017-ttl-expiry-tombstones-a-projection-row.md`).
+delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
 
 <a name="projection-writes-default-to-consensus"></a>
 **Projection writes go through RAFT consensus by default**, External
@@ -1983,14 +1983,27 @@ duplicated here. Filtering is not built yet.
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not
 history.** A projection type is a topic, so a `subscribe` that names
-it works the same way, but what flows differs. An applied `projection-entry.upserted`
-replaces a row in `{type}_projections` and leaves no `es_events` row
+it works the same way, with two differences: it says
+`es-meta-kind: projections`
+(`docs/adr/0017-a-subscribe-states-its-kind.md`), and what flows is
+different. An applied `projection-entry.upserted` replaces a row in
+`{type}_projections` and leaves no `es_events` row
 (Core model > Projections), so there is no upsert history to page
 through with `since`. The subscriber first receives the type's
 current rows, then `projection-entry.upserted` and
 `projection-entry.deleted` from the live apply tail. A subscriber that
 falls behind receives the current rows again, not every intermediate
-upsert.
+upsert. A `current-rows` document starts every pass of the current
+rows, the first one included, and `caught-up` ends it. The rows in
+between replace the subscriber's copy by mark and sweep: on
+`current-rows` the client marks every row it holds as unconfirmed but
+keeps showing them, every upsert confirms its row, including one that
+the client skips because its `es-source-index` is lower; a delete
+removes its row; and on `caught-up` the client drops every row still
+unconfirmed. So a row deleted while the subscriber was behind is gone
+after the resend. If the subscriber falls behind during a pass, the
+server starts a new pass with another `current-rows`, and the pass
+that was cut short gets no `caught-up`.
 
 <a name="left-view"></a>
 **A filter on a projection subscription is compared before and after
@@ -2030,13 +2043,17 @@ message as UTF-8. Control travels in headers under the reserved
 `es-meta-` prefix, which published parts may not carry: `es-meta-op`
 names the operation, `es-meta-sub` and `es-meta-req` carry the
 subscription id and publish request id that the client chose,
-`es-meta-group` and `es-meta-topic` say what a request is for, and
-`es-meta-since` (with `es-meta-since-part` to start partway through an
-entry), `es-meta-until` and `es-meta-length` bound a subscription.
+`es-meta-group` and `es-meta-topic` say what a request is for,
+`es-meta-kind` (`events` or `projections`, required on every
+`subscribe`) says whether a subscription wants events or a projection
+type's rows, and `es-meta-since` (with `es-meta-since-part` to start
+partway through an entry), `es-meta-until` and `es-meta-length` bound a
+subscription.
 
 - **The client sends** `subscribe` (no `es-meta-topic` means the whole
-  group), `unsubscribe`, and `publish`, whose headers and body are what
-  a `POST /events/v1/{group}` request carries, limited to
+  group, and needs `es-meta-kind: events`), `unsubscribe`, and
+  `publish`, whose headers and body are what a
+  `POST /events/v1/{group}` request carries, limited to
   `--max-bundle-bytes`.
 - **The server sends** one document per delivered event: the event's
   envelope headers (`es-event-kind`, `es-id`, `es-topic`, `es-links`,
@@ -2047,7 +2064,8 @@ entry), `es-meta-until` and `es-meta-length` bound a subscription.
   payload as the body. It also sends `published` (the `POST` response
   body, for one `es-meta-req`), `caught-up`, `end`, and `error`, which
   carries `es-meta-code` and a text message and ends only the
-  subscription or request it names.
+  subscription or request it names. On a projection subscription it
+  also sends `current-rows` before each pass of the current rows.
 
 ### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event
 

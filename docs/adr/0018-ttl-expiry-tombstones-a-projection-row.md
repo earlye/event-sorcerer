@@ -16,7 +16,7 @@ subscription (decision 3) promised the live apply tail but did not
 hear of expiry.
 
 Settled while grilling
-`issues/issue-01a24297-fbd4-7353-9560-6b80d57d7b28-projection-ttl-expiry-not-announced.md`
+`issues/resolved/resolved-01a24297-fbd4-7353-9560-6b80d57d7b28-projection-ttl-expiry-not-announced.md`
 (2026-12-04).
 
 ## Context
@@ -25,9 +25,10 @@ The projection TTL chunk deleted expired rows, live rows and
 tombstones alike, with one bounded `DELETE`. It ran inside `apply()`
 but was never handed the entry's projection writes, so nothing reached
 the feed that serves `/ws/v1` subscriptions. A subscriber kept every
-expired row in its copy until it started a new subscription with an
-empty copy. A resend of the current rows did not help, because nothing
-marks where a resend starts.
+expired row in its copy until it was sent the current rows again
+(after `current-rows`, the rows that follow replace its copy). A
+subscriber that never falls behind is never sent them again, so it kept
+those rows until it started a new subscription.
 
 Announcing the deletion needs an `es-source-index` and an
 `es-deleted-by`, and neither has an obvious value for an expiry:
@@ -107,7 +108,7 @@ is tracked in
 - **`event_store::chunk` is now used only for the event store.** The
   projection chunk runs `crate::storage::projection::expire`, which
   picks its rows with the same predicate and order.
-- **A subscriber that misses the delete because the feed overflowed
-  still keeps the row**, as it does for any missed delete. That is
-  tracked in
-  `issues/issue-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md`.
+- **A subscriber that misses the delete because the feed overflowed**
+  is sent the current rows again, as for any missed delete, and drops
+  the row then, because the row is not among them
+  (`issues/resolved/resolved-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md`).

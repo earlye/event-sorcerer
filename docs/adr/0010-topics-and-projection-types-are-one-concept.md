@@ -52,10 +52,14 @@ This ADR records how they were settled (grill of 2026-11-29).
    `projection-entry.upserted` and `projection-entry.deleted` from the
    live apply tail. Because there is no upsert history (decision 2), a
    subscriber that falls behind gets the current rows again, not every
-   intermediate upsert. Push+local-projection stays the choice when a
-   client needs source events or projector logic: working offline,
-   optimistic updates, or a projection the server does not keep.
-   Amended by `docs/adr/0017-ttl-expiry-tombstones-a-projection-row.md`:
+   intermediate upsert. A `current-rows` document starts every pass of
+   the current rows, and `caught-up` ends it unless another
+   `current-rows` cuts it short; the rows in between replace the
+   subscriber's copy, so a row that is not among them is gone.
+   Push+local-projection stays the choice when a client needs source
+   events or projector logic: working offline, optimistic updates, or
+   a projection the server does not keep.
+   Amended by `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`:
    a row that passes its type's TTL is sent as a
    `projection-entry.deleted` too.
    - A `?query=` filter applies to the current rows and to the live
@@ -93,7 +97,7 @@ This ADR records how they were settled (grill of 2026-11-29).
    TTL govern different tables (`vision.md#two-ttls`,
    `docs/adr/0005-log-driven-ttl-eviction.md`); unifying the concept
    does not merge them. Amended by
-   `docs/adr/0017-ttl-expiry-tombstones-a-projection-row.md`: the
+   `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`: the
    projection TTL now turns an expired row into a tombstone instead of
    deleting it, and the type's `tombstoneTtlMillis` deletes the
    tombstone later. Both stay independent of the event TTL.

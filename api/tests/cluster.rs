@@ -9,12 +9,15 @@
 
 use std::path::Path;
 use std::str::FromStr as _;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use api::cli::GroupSpec;
 use api::routes::EventKindAllowList;
 use api::routes::Groups;
+use axum::response::IntoResponse as _;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
@@ -147,6 +150,45 @@ async fn spawn_node_as_with(
     event_kinds: Option<EventKindAllowList>,
     checkpoints: CheckpointPolicy,
 ) -> anyhow::Result<TestNode> {
+    spawn_node_with_options(
+        id,
+        port,
+        storage_root,
+        raft_prefix,
+        NodeOptions {
+            event_kinds,
+            checkpoints,
+            ..NodeOptions::default()
+        },
+    )
+    .await
+}
+
+/// The settings of a test node that most tests leave at their defaults.
+#[derive(Default)]
+struct NodeOptions {
+    event_kinds: Option<EventKindAllowList>,
+    checkpoints: CheckpointPolicy,
+    raft_timeouts: RaftTimeouts,
+    /// While this holds `true`, the node answers every request to its RAFT routes with 503, so
+    /// that it hears nothing from its leader and falls behind.
+    raft_gate: Option<Arc<AtomicBool>>,
+}
+
+/// [`spawn_node_as`], with every setting of [`NodeOptions`].
+async fn spawn_node_with_options(
+    id: Uuid,
+    port: u16,
+    storage_root: &Path,
+    raft_prefix: &str,
+    options: NodeOptions,
+) -> anyhow::Result<TestNode> {
+    let NodeOptions {
+        event_kinds,
+        checkpoints,
+        raft_timeouts,
+        raft_gate,
+    } = options;
     let addr = format!("127.0.0.1:{port}");
     let raft_base = url::Url::parse(&format!("http://{addr}{raft_prefix}")).expect("valid URL");
     let base_url = url::Url::parse(&format!(
@@ -160,19 +202,34 @@ async fn spawn_node_as_with(
             instance_id: id,
             base_url: EsNode::new(base_url.clone()).expect("valid RAFT URL"),
             storage: storage(storage_root),
-            raft_timeouts: RaftTimeouts::default(),
+            raft_timeouts,
             checkpoints,
         })
         .await?,
     );
     let groups = Groups::new([node.clone()]);
-    let app = api::routes::router(
+    let mut app = api::routes::router(
         groups.clone(),
         raft_prefix,
         None,
         event_kinds,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
     );
+    if let Some(gate) = raft_gate {
+        let raft_routes = api::routes::raft_mount(raft_prefix, GROUP);
+        app = app.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let closed =
+                    gate.load(Ordering::SeqCst) && request.uri().path().starts_with(&raft_routes);
+                async move {
+                    if closed {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    next.run(request).await
+                }
+            },
+        ));
+    }
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let (server, stop) = serve(listener, app);
     // Give the listener a moment to actually start accepting before any peer dials it.
@@ -1704,6 +1761,200 @@ async fn a_lagging_member_catches_up_from_a_streamed_checkpoint() {
             .expect("staged"),
         None
     );
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// Three nodes on `ports`, each with `checkpoints`, bootstrapped into one group. The third is the
+/// follower that `gate` holds behind: while the gate is closed, its RAFT routes answer 503, and
+/// a long election timeout keeps it from standing for election while it hears nothing from the
+/// leader. Returns the nodes and the leader's index, once the follower has applied what the
+/// leader has. The gate must be open when this is called, and this does not change it.
+async fn spawn_with_gated_follower(
+    root: &Path,
+    ports: [u16; 3],
+    checkpoints: CheckpointPolicy,
+    gate: &Arc<AtomicBool>,
+) -> (Vec<TestNode>, usize) {
+    let mut nodes = Vec::new();
+    for (i, port) in ports.into_iter().enumerate() {
+        let mut options = NodeOptions {
+            checkpoints,
+            ..NodeOptions::default()
+        };
+        if i == 2 {
+            options.raft_timeouts = RaftTimeouts {
+                heartbeat_interval_millis: 100,
+                election_timeout_min_millis: 60_000,
+                election_timeout_max_millis: 120_000,
+            };
+            options.raft_gate = Some(gate.clone());
+        }
+        nodes.push(
+            spawn_node_with_options(
+                Uuid::now_v7(),
+                port,
+                &root.join(port.to_string()),
+                "/raft",
+                options,
+            )
+            .await
+            .expect("open node"),
+        );
+    }
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+    let leader = nodes
+        .iter()
+        .position(|node| node.id == leader_id)
+        .expect("leader");
+    assert_ne!(
+        leader, 2,
+        "the node with the long election timeout never stands for election"
+    );
+    let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while applied(&nodes[2]) < applied(&nodes[leader]) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the follower never applied the bootstrap entries");
+    (nodes, leader)
+}
+
+/// A follower that has not applied a projection type's `topic.created` takes a `projections`
+/// subscribe to the type. It sends `current-rows` and `caught-up` with no rows between them,
+/// and then the type's rows once it catches up (ADR 0017).
+#[tokio::test]
+async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (nodes, leader) = spawn_with_gated_follower(
+        dir.path(),
+        [19991, 19992, 19993],
+        CheckpointPolicy::default(),
+        &gate,
+    )
+    .await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
+
+    gate.store(true, Ordering::SeqCst);
+    common::declare_projection_type(&leader.addr, GROUP, common::WIDGETS).await;
+    assert_eq!(
+        follower
+            .node
+            .lookup_topic(common::WIDGETS)
+            .await
+            .expect("lookup"),
+        None,
+        "the gated follower has not applied the type's topic.created"
+    );
+
+    let mut socket = common::connect(&follower.addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", &group),
+            ("es-meta-topic", common::WIDGETS),
+        ],
+    )
+    .await;
+    let current_rows = common::receive(&mut socket).await;
+    assert_eq!(
+        common::op(&current_rows),
+        "current-rows",
+        "{:?}",
+        current_rows.headers
+    );
+    let caught_up = common::receive(&mut socket).await;
+    assert_eq!(
+        common::op(&caught_up),
+        "caught-up",
+        "{:?}",
+        caught_up.headers
+    );
+
+    let id = Uuid::now_v7().to_string();
+    common::post_applied(&leader.addr, GROUP, &[common::upserted(&id, 1, "a")]).await;
+    gate.store(false, Ordering::SeqCst);
+    let row = common::receive(&mut socket).await;
+    assert_eq!(common::op(&row), "event", "{:?}", row.headers);
+    assert_eq!(row.headers.get("es-meta-sub"), Some("rows"));
+    assert_eq!(
+        row.headers.get(bundle::ES_EVENT_KIND),
+        Some(event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED)
+    );
+    assert_eq!(row.headers.get(bundle::ES_ID), Some(id.as_str()));
+    assert_eq!(&row.body[..], b"a");
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// A gated follower takes an `events` subscribe to a topic that it does not know. While it is
+/// gated, the leader creates the topic as a projection type and purges the log behind a
+/// checkpoint, so the follower can only catch up by installing that checkpoint. The install
+/// carries the `topic.created` without a registry write on the feed, so only the lookup that
+/// follows the install can end the subscription with `wrong-kind` (ADR 0017).
+#[tokio::test]
+async fn a_checkpoint_install_ends_a_subscription_whose_kind_it_contradicts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let checkpoints = CheckpointPolicy {
+        every_entries: 5,
+        keep_entries: 0,
+    };
+    let (nodes, leader) =
+        spawn_with_gated_follower(dir.path(), [19994, 19995, 19996], checkpoints, &gate).await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
+
+    gate.store(true, Ordering::SeqCst);
+    let behind = follower.node.metrics().last_log_index.expect("a log");
+    let mut socket = common::connect(&follower.addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", &group),
+            ("es-meta-topic", common::WIDGETS),
+        ],
+    )
+    .await;
+    let caught_up = common::receive(&mut socket).await;
+    assert_eq!(
+        common::op(&caught_up),
+        "caught-up",
+        "{:?}",
+        caught_up.headers
+    );
+
+    common::declare_projection_type(&leader.addr, GROUP, common::WIDGETS).await;
+    for n in 0..12u8 {
+        leader
+            .node
+            .submit_bundle(one_event(&[n]))
+            .await
+            .expect("submit while the follower is gated");
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while leader.node.metrics().purged.map(|id| id.index) <= Some(behind + 1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader never purged the entries the gated follower needs");
+
+    gate.store(false, Ordering::SeqCst);
+    let error = common::receive(&mut socket).await;
+    assert_eq!(common::op(&error), "error", "{:?}", error.headers);
+    assert_eq!(error.headers.get("es-meta-code"), Some("wrong-kind"));
+    assert_eq!(error.headers.get("es-meta-sub"), Some("s1"));
     for node in &nodes {
         node.kill().await;
     }
@@ -3850,14 +4101,18 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
 
 /// `api::metrics::start` on every member of a three-node group, as `main` runs it: each
 /// follower's samples reach the leader over the real `POST /events/v1/{group}` route, and the
-/// leader's health projector writes a `health.updated` record for every member.
+/// leader's health projector declares the `health` projection type and keeps a row for every
+/// member in it.
 #[tokio::test]
 async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
+    use event_sorcerer_sdk::storage::projection::ProjectionWrite;
+    use event_sorcerer_sdk::topic;
+    use event_sorcerer_sdk::topic::ProjectionType;
     use event_sorcerer_sdk_metrics::HealthRecord;
+    use event_sorcerer_sdk_metrics::NodeHealth;
     use event_sorcerer_sdk_metrics::Sample;
     use event_sorcerer_sdk_metrics::Status;
     use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
-    use event_sorcerer_sdk_metrics::HEALTH_UPDATED;
     use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
     use event_sorcerer_sdk_metrics::METRICS_TOPIC;
 
@@ -3898,43 +4153,85 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     };
     let metrics = start_metrics();
     let members: std::collections::BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
-    // Metrics wait until the group is bootstrapped, so something has to write to it first.
-    agreed_leader(&nodes.iter().collect::<Vec<_>>())
+    // Metrics wait until the group is bootstrapped. The bootstrap bundle declares the topic
+    // registry, which the `health` projection type needs.
+    let group_id = nodes[0].node.group_id;
+    let part = |kind: &'static str, id: String, body: &str| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id);
+        headers.push(bundle::ES_TOPIC, group_id.to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(headers, body.as_bytes().to_vec())
+    };
+    let response = agreed_leader(&nodes.iter().collect::<Vec<_>>())
         .await
         .node
-        .submit_bundle(one_event(b"bootstrap"))
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                part(group_config::GROUP_CREATED, group_id.to_string(), "{}"),
+                part(
+                    topic::TOPIC_CREATED,
+                    Uuid::now_v7().to_string(),
+                    r#"{"name":"es_topics","asProjection":true}"#,
+                ),
+            ],
+        ))
         .await
         .expect("the group's first entry");
+    let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
+    assert_eq!(outcomes, [Outcome::Applied, Outcome::Applied]);
+
+    let health_type = ProjectionType::new(HEALTH_TOPIC).expect("a projection type name");
+    let leader = || {
+        let leader = nodes[0].node.metrics().current_leader;
+        nodes.iter().find(|n| Some(n.id) == leader)
+    };
+    let health_rows = |node: Arc<EventSorcererNode>| {
+        let health_type = health_type.clone();
+        async move {
+            node.read_projection_page(&health_type, None, 100)
+                .await
+                .expect("read the health projection")
+                .into_iter()
+                .map(|row| {
+                    let health = HealthRecord::decode(&row.body)
+                        .expect("health row decodes")
+                        .health;
+                    assert_eq!(row.id, health.node_id.to_string(), "a row's id is its node");
+                    (health.node_id, health)
+                })
+                .collect::<std::collections::BTreeMap<Uuid, NodeHealth>>()
+        }
+    };
 
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let leader = nodes[0].node.metrics().current_leader;
-            if let Some(leader) = nodes.iter().find(|n| Some(n.id) == leader) {
+            if let Some(leader) = leader() {
                 let events = leader.node.read_events().await.expect("read_events");
                 let reporters: std::collections::BTreeSet<Uuid> = events
                     .iter()
                     .filter(|e| e.topic == METRICS_TOPIC && e.event_kind == METRICS_SAMPLED)
                     .map(|e| Sample::decode(&e.body).expect("sample decodes").node_id)
                     .collect();
-                // Events come back in log order, so the last record for a node is its current
-                // health.
-                let mut projected = std::collections::BTreeMap::new();
-                for e in events
-                    .iter()
-                    .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
-                {
-                    let record = HealthRecord::decode(&e.body).expect("health record decodes");
-                    projected.insert(record.health.node_id, record.health);
-                }
-                // Up, and with the node's own sample folded in, so that the record is final.
-                let all_up = projected.len() == members.len()
-                    && members.iter().all(|member| {
-                        projected.get(member).is_some_and(|health| {
-                            health.status == Status::Up && health.role.is_some()
-                        })
-                    });
-                if reporters == members && all_up {
-                    break;
+                let declared = leader
+                    .node
+                    .projection_type_of(HEALTH_TOPIC)
+                    .await
+                    .expect("lookup");
+                if declared.is_some() {
+                    let projected = health_rows(leader.node.clone()).await;
+                    // Up, and with the node's own sample folded in, so that the row is final.
+                    let all_up = projected.len() == members.len()
+                        && members.iter().all(|member| {
+                            projected.get(member).is_some_and(|health| {
+                                health.status == Status::Up && health.role.is_some()
+                            })
+                        });
+                    if reporters == members && all_up {
+                        break;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3942,62 +4239,102 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     })
     .await
     .expect("every member's samples reach the leader, and every member is projected up");
-
-    // A restarted projector learns what was last written from the `health` topic, so it does
-    // not write a record that is the same as the node's previous one. A real change in health
-    // during the window may still be written, so the check is per record, not a count.
-    let health_records = || async {
-        let leader = nodes[0].node.metrics().current_leader;
-        let leader = nodes
-            .iter()
-            .find(|n| Some(n.id) == leader)
-            .expect("a leader");
-        leader
+    let entry = leader()
+        .expect("a leader")
+        .node
+        .lookup_topic(HEALTH_TOPIC)
+        .await
+        .expect("lookup")
+        .expect("the registry has a row for health");
+    assert_eq!(
+        (entry.ttl_millis, entry.tombstone_ttl_millis),
+        (None, None),
+        "health is declared with no TTL and no tombstone TTL"
+    );
+    assert!(
+        !leader()
+            .expect("a leader")
             .node
             .read_events()
             .await
             .expect("read_events")
-            .into_iter()
-            .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
-            .map(|e| {
-                HealthRecord::decode(&e.body)
-                    .expect("health record decodes")
-                    .health
-            })
-            .collect::<Vec<_>>()
-    };
-    let before = health_records().await.len();
+            .iter()
+            .any(|e| e.topic == HEALTH_TOPIC),
+        "health is written only as projection rows, never as events"
+    );
+
+    // A restarted projector reads the rows back, so it does not rewrite a row that has not
+    // changed. A real change in health during the window may still be written, so each write is
+    // compared with the row before it rather than counted.
+    // The health upserts queued on `writes`, without waiting for more.
+    let queued_health_upserts =
+        |writes: &mut tokio::sync::broadcast::Receiver<Arc<ProjectionWrite>>| {
+            let mut upserts: Vec<NodeHealth> = Vec::new();
+            loop {
+                let write = match writes.try_recv() {
+                    Ok(write) => write,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return upserts,
+                    Err(e) => panic!("the projection writes channel failed: {e}"),
+                };
+                if let ProjectionWrite::Upserted {
+                    projection_type,
+                    row,
+                } = write.as_ref()
+                {
+                    if *projection_type == health_type {
+                        upserts.push(
+                            HealthRecord::decode(&row.body)
+                                .expect("health row decodes")
+                                .health,
+                        );
+                    }
+                }
+            }
+        };
+    let leader_node = leader().expect("a leader").node.clone();
+    let mut writes = leader_node.projection_writes();
+    let mut previous = health_rows(leader_node.clone()).await;
+    // The old projector may have written a row between the subscription and the read. The
+    // channel delivers writes in commit order, so applying the queued ones brings `previous` up
+    // to date, and only the writes after this point are checked.
+    for health in queued_health_upserts(&mut writes) {
+        previous.insert(health.node_id, health);
+    }
     drop(metrics);
     let _metrics = start_metrics();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let mut previous = std::collections::BTreeMap::new();
-    for (index, health) in health_records().await.into_iter().enumerate() {
-        if index >= before {
-            assert_ne!(
-                previous.get(&health.node_id),
-                Some(&health),
-                "a restarted health projector rewrote a record that had not changed"
-            );
-        }
+    for health in queued_health_upserts(&mut writes) {
+        assert_ne!(
+            previous.get(&health.node_id),
+            Some(&health),
+            "a restarted health projector rewrote a row that had not changed"
+        );
         previous.insert(health.node_id, health);
     }
 
     // And the restarted projector is live: a follower that stops is reported down.
-    let leader = nodes[0].node.metrics().current_leader;
+    let leader_id = nodes[0].node.metrics().current_leader;
     let stopped = nodes
         .iter()
-        // Not `nodes[0]`, which `health_records` asks for the leader.
-        .find(|n| Some(n.id) != leader && n.id != nodes[0].id)
+        // Not `nodes[0]`: `leader()` asks it who the leader is.
+        .find(|n| Some(n.id) != leader_id && n.id != nodes[0].id)
         .expect("a follower");
     stopped.kill().await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let latest = health_records()
+            let leader = leader().expect("a leader");
+            let row = leader
+                .node
+                .read_projection_row(&health_type, &stopped.id.to_string())
                 .await
-                .into_iter()
-                .rev()
-                .find(|health| health.node_id == stopped.id);
-            if latest.is_some_and(|health| health.status == Status::Down) {
+                .expect("read the stopped follower's row");
+            let status = row.map(|row| {
+                HealthRecord::decode(&row.body)
+                    .expect("health row decodes")
+                    .health
+                    .status
+            });
+            if status == Some(Status::Down) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4093,4 +4430,79 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
     })
     .await
     .expect("metrics samples appear once the group is bootstrapped");
+}
+
+/// In a group whose first entry did not declare the topic registry, the health projector stays
+/// idle: it declares nothing, writes nothing, and does not keep submitting entries to the log.
+#[tokio::test]
+async fn without_a_topic_registry_the_health_projector_stays_idle() {
+    use event_sorcerer_sdk::topic;
+    use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
+    use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
+    use event_sorcerer_sdk_metrics::METRICS_TOPIC;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19405, &dir.path().join("a"), None).await;
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    headers.push(bundle::ES_ID, node.node.group_id.to_string());
+    headers.push(bundle::ES_TOPIC, node.node.group_id.to_string());
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    let response = node
+        .node
+        .submit_bundle(Bundle::single(Part::new(headers, b"{}".to_vec())))
+        .await
+        .expect("submit the bootstrap bundle");
+    let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
+    assert_eq!(outcomes, [Outcome::Applied]);
+    let _metrics = api::metrics::start(node.node.clone(), Duration::from_millis(100), None)
+        .expect("start metrics");
+
+    let samples = |events: &[StoredEvent]| {
+        events
+            .iter()
+            .filter(|e| e.topic == METRICS_TOPIC && e.event_kind == METRICS_SAMPLED)
+            .count() as u64
+    };
+    let applied = || {
+        node.node
+            .metrics()
+            .last_applied
+            .map_or(0, |log_id| log_id.index)
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while samples(&node.node.read_events().await.expect("read")) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("metrics samples appear once the group is bootstrapped");
+
+    // Every new entry in the window should be a sample. A projector that kept re-submitting its
+    // declaration would add entries of its own, each of which wakes it again.
+    let applied_before = applied();
+    let samples_before = samples(&node.node.read_events().await.expect("read"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let events = node.node.read_events().await.expect("read");
+    let new_samples = samples(&events) - samples_before;
+    let new_entries = applied() - applied_before;
+    assert!(
+        new_entries <= new_samples + 5,
+        "{new_entries} entries were applied in the window, but only {new_samples} samples were stored"
+    );
+
+    assert!(
+        node.node
+            .lookup_topic(HEALTH_TOPIC)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "health has no registry row"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.topic == HEALTH_TOPIC || e.event_kind == topic::TOPIC_CREATED),
+        "the projector wrote nothing"
+    );
 }

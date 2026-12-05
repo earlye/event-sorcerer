@@ -83,7 +83,7 @@ pub const ES_SOURCE_INDEX: &str = "es-source-index";
 pub const ES_DELETED_BY: &str = "es-deleted-by";
 /// The [`ES_DELETED_BY`] of a tombstone that the TTL time check left: a projection TTL chunk
 /// turns a live row that has passed its type's TTL into a tombstone with this value, and
-/// announces it as a `projection-entry.deleted` (ADR 0017). A fixed UUID in the version 7 layout
+/// announces it as a `projection-entry.deleted` (ADR 0018). A fixed UUID in the version 7 layout
 /// with a zero timestamp, which no UUIDv7 generator produces. Gate 1 rejects a
 /// `projection-entry.deleted` that carries it, so only the TTL time check produces it. Gate 1
 /// does not refuse it as an `es-id`, so a client can name an event with it, but a delete that

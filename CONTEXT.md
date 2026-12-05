@@ -61,6 +61,13 @@ sense needs no bootstrap. The second does: only the group's first
 application entry, normally its bootstrap bundle, can declare the
 registry, and a group whose first entry does not declare it never has
 registry rows (ADR 0013).
+A `topic.created` for a topic that already has a row is Applied as a
+no-op when its `asProjection`, `ttlMillis` and `tombstoneTtlMillis`
+match the row exactly. Nothing is stored and the row does not change.
+One whose attributes differ is Rejected; `topic.changed` is how a
+topic's TTLs change. So a writer can declare its topic each time it
+starts. The exception is `es_topics`, which only the group's first
+entry can declare (ADR 0013).
 A third case is a control submission that
 names a real topic but is never stored in it. A TTL chunk is today's
 only instance: its `es-topic` is the group-topic, a real stream, but
@@ -120,12 +127,25 @@ _Avoid_: "deleted" (the entity was not deleted); "hidden" (reads as
 redaction or an authorization denial — a filter is never a security
 boundary)
 
+**Current rows**:
+The live rows of a projection type, read page by page and sent to a
+`/ws/v1` projection subscription after a `current-rows` document.
+Together with the writes sent among them, up to the next `caught-up`,
+they replace the subscriber's copy: a row the subscriber holds that is
+neither sent nor written again before `caught-up` is gone. A second
+`current-rows` before `caught-up` starts the current rows over, and only
+what is sent after the last `current-rows` counts. Tombstones are never
+part of the current rows. A subscription is sent the current
+rows when it starts, and again whenever it falls behind the live feed
+or its member installs a checkpoint.
+_Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
+
 **Tombstone**:
 What a `projection-entry.deleted` leaves in place of a projection row:
 the delete's `es-source-index` and `es-deleted-by`, with no headers or
 body. A row that passes its type's `ttlMillis` becomes one too, keeping
 the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as its
-`es-deleted-by` (ADR 0017). A tombstone lets the ordering guard refuse
+`es-deleted-by` (ADR 0018). A tombstone lets the ordering guard refuse
 a stale upsert that arrives after the delete or the expiry. Readers
 never see it; checkpoints carry it. It expires by its type's
 `tombstoneTtlMillis`, or never.

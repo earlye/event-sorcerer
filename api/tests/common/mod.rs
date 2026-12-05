@@ -310,21 +310,35 @@ pub fn projection_entry(
 /// The `es-deleted-by` of every delete that [`projection_entry`] makes.
 pub const DELETED_BY: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 
-/// Every event stored in `group`, in log order: a subscription with no topic, read until
-/// `caught-up`.
-pub async fn read_group(addr: &str, group: impl Display) -> Result<Vec<Delivered>, WsError> {
-    let mut meta = Headers::new();
-    meta.push("es-meta-op", "subscribe");
-    meta.push("es-meta-sub", "read");
-    meta.push("es-meta-group", group.to_string());
+/// Sends a `subscribe` with the `es-meta-` headers `meta`.
+pub async fn subscribe(socket: &mut Socket, meta: &[(&str, &str)]) {
+    let mut headers = Headers::new();
+    headers.push("es-meta-op", "subscribe");
+    for (name, value) in meta {
+        headers.push(name.to_string(), value.to_string());
+    }
     let mut document = Vec::new();
-    write_document(&mut document, &Headers::new(), &meta, &[]);
-
-    let mut socket = connect(addr).await;
+    write_document(&mut document, &Headers::new(), &headers, &[]);
     socket
         .send(Message::Binary(document))
         .await
         .expect("send subscribe");
+}
+
+/// Every event stored in `group`, in log order: a subscription with no topic, read until
+/// `caught-up`.
+pub async fn read_group(addr: &str, group: impl Display) -> Result<Vec<Delivered>, WsError> {
+    let group = group.to_string();
+    let mut socket = connect(addr).await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "read"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", &group),
+        ],
+    )
+    .await;
     let mut events = Vec::new();
     let result = loop {
         let document = receive(&mut socket).await;
