@@ -12,8 +12,11 @@
 //! ([`read_row`], [`read_rows`], [`count_rows`]). Checkpoints carry them, because they are state
 //! ([`read_stored_rows`], [`count_stored_rows`]).
 //!
-//! A table meets the column contract of `event_store::chunk`: an `id` primary key and a nullable
-//! `delete_after`, indexed with `id` for the eviction chunk's order.
+//! A row that passes its type's TTL becomes a tombstone too, left by the TTL time check
+//! ([`expire`], ADR 0018), and a tombstone that passes the type's tombstone TTL is deleted.
+//!
+//! A table has an `id` primary key and a nullable `delete_after`, indexed with `id` for
+//! [`expire`]'s `(delete_after, id)` order.
 //!
 //! Every function that names a projection table takes a [`ProjectionType`], whose name has been
 //! checked, so the table name it interpolates is always a plain identifier.
@@ -47,10 +50,30 @@ pub struct ProjectionRow {
     pub deleted_by: Option<String>,
 }
 
+impl ProjectionRow {
+    /// The tombstone for row `id`, left by `deleted_by` and expiring at `delete_after`.
+    fn tombstone(
+        id: String,
+        source_index: u64,
+        deleted_by: &str,
+        delete_after: Option<i64>,
+    ) -> Self {
+        Self {
+            id,
+            source_index,
+            headers: b"[]".to_vec(),
+            body: Vec::new(),
+            delete_after,
+            deleted_by: Some(deleted_by.to_string()),
+        }
+    }
+}
+
 /// A change to the projection tables, as the state machine announces it to live subscribers once
 /// the transaction that made it commits: by `apply()`, or by a checkpoint install (`Replaced`).
-/// A write that lost the ordering guard changed nothing, so it is not announced. Rows that TTL
-/// eviction deletes are not announced either.
+/// A write that lost the ordering guard changed nothing, so it is not announced. A live row that
+/// a projection TTL chunk turns into a tombstone is announced as `Deleted` ([`expire`]); a
+/// tombstone that the chunk deletes is not announced, because subscribers never hold tombstones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectionWrite {
     /// A `projection-entry.upserted`, or a registry write by a topic control event or a topic
@@ -60,7 +83,8 @@ pub enum ProjectionWrite {
         row: ProjectionRow,
     },
     /// A `projection-entry.deleted` left a tombstone for row `id`, whether or not a live row was
-    /// there before it.
+    /// there before it, or a projection TTL chunk turned live row `id` into a tombstone, with
+    /// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`.
     Deleted {
         projection_type: ProjectionType,
         id: String,
@@ -179,7 +203,8 @@ fn stored_source_index(
 
 /// Writes `row` in place of any stored row with its id, without the ordering guard.
 ///
-/// For writes that are already in order: the registry's writes inside `apply()`.
+/// For writes that are already in order: the registry's writes inside `apply()`, and the
+/// tombstones that [`expire`] leaves, which keep the expired row's own source index.
 pub(crate) fn put_row(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -243,16 +268,97 @@ pub fn delete_row(
     put_row(
         conn,
         projection_type,
-        ProjectionRow {
-            id: id.to_string(),
-            source_index,
-            headers: b"[]".to_vec(),
-            body: Vec::new(),
-            delete_after,
-            deleted_by: Some(deleted_by.to_string()),
-        },
+        ProjectionRow::tombstone(id.to_string(), source_index, deleted_by, delete_after),
     )?;
     Ok(true)
+}
+
+/// Why a projection TTL chunk could not run: its type has no table here, and therefore on no
+/// member, since table existence is apply-visible. That is what lets `apply()` turn it into a
+/// rejection rather than an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoSuchTable(pub String);
+
+impl std::fmt::Display for NoSuchTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no table {:?} for a projection TTL chunk", self.0)
+    }
+}
+
+/// One projection TTL chunk over `projection_type`'s table, against the leader-stamped `cutoff`
+/// (ADR 0005), with the type's TTL handled as ADR 0018 decides.
+///
+/// It takes at most `max_events` rows whose `delete_after` is below `cutoff`, in
+/// `(delete_after, id)` order, live rows and tombstones together, bounded and ordered for the
+/// reasons that `event_store::chunk` gives. Only the predicate and the order are shared with that
+/// statement; the conformance test does not pin this one. The predicate is `<`, as in
+/// `event_store::probe`, which the TTL driver uses to decide whether a chunk has work.
+///
+/// A live row becomes a tombstone that keeps its own source index, with
+/// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`, expiring `tombstone_ttl_millis` after `cutoff`
+/// or never, and is returned as a [`ProjectionWrite::Deleted`] in that order. A tombstone is
+/// deleted and not returned. The rows are picked before any is changed, so a chunk never deletes
+/// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
+/// yet due at this cutoff.
+///
+/// A missing table is a [`NoSuchTable`]. Passing the registry's own type is an error, not a
+/// rejection, so a caller inside `apply()` must refuse the registry first, as
+/// `run_projection_chunk` does through `ProjectionType::new`.
+pub fn expire(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    cutoff: i64,
+    max_events: u64,
+    tombstone_ttl_millis: Option<i64>,
+) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
+    refuse_registry(projection_type)?;
+    let table = projection_type.table();
+    if !table_exists(conn, &table)? {
+        return Ok(Err(NoSuchTable(table)));
+    }
+    let tombstone_delete_after = tombstone_ttl_millis.map(|ttl| cutoff.saturating_add(ttl));
+    let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
+    let doomed_ids = format!(
+        "SELECT id FROM {table} \
+          WHERE delete_after < {cutoff} \
+          ORDER BY delete_after, id \
+          LIMIT {limit}"
+    );
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT id, source_index FROM {table} \
+          WHERE id IN ({doomed_ids}) AND {LIVE} \
+          ORDER BY delete_after, id"
+    ))?)?;
+    let mut expired = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        expired.push((row.get::<String>(0)?, row.get::<i64>(1)? as u64));
+        Ok(())
+    })?;
+    drop(stmt);
+    conn.execute(Sql::new(format!(
+        "DELETE FROM {table} WHERE id IN ({doomed_ids}) AND NOT ({LIVE})"
+    ))?)?;
+
+    let mut writes = Vec::new();
+    for (id, source_index) in expired {
+        put_row(
+            conn,
+            projection_type,
+            ProjectionRow::tombstone(
+                id.clone(),
+                source_index,
+                bundle::ES_TTL_TIME_CHECK,
+                tombstone_delete_after,
+            ),
+        )?;
+        writes.push(ProjectionWrite::Deleted {
+            projection_type: projection_type.clone(),
+            id,
+            source_index,
+            deleted_by: bundle::ES_TTL_TIME_CHECK.to_string(),
+        });
+    }
+    Ok(Ok(writes))
 }
 
 const ROW_COLUMNS: &str = "id, source_index, headers, body, delete_after, deleted_by";

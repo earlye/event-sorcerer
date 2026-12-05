@@ -15,10 +15,12 @@ use event_sorcerer_sdk::bundle::document::MAX_HEADER_BYTES;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::PROJECTION_FEED_CAPACITY;
+use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::topic::REGISTRY_TYPE;
 use event_sorcerer_sdk::topic::TOPIC_CREATED;
+use event_sorcerer_sdk::ttl::TtlManager;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use futures::SinkExt;
@@ -1100,6 +1102,63 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
     let end = receive(&mut socket).await;
     assert_eq!(op(&end), "end");
     assert_eq!(header(&end, "es-meta-sub"), "rows");
+}
+
+/// A row that passes its type's TTL is sent as an ordinary delete when a TTL chunk runs, with
+/// the row's own `es-source-index` and the TTL time check as `es-deleted-by` (ADR 0018).
+#[tokio::test]
+async fn a_projection_subscription_hears_of_a_row_that_expires() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type_with_ttl(&server.addr, GROUP, WIDGETS, Some(1)).await;
+    let ids = sorted_ids(1);
+
+    let mut socket = server.connect().await;
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
+    assert_current_rows(&receive(&mut socket).await, "rows");
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    common::post_applied(&server.addr, GROUP, &[upserted(&ids[0], 7, "a")]).await;
+    assert_eq!(
+        assert_entry(
+            &receive(&mut socket).await,
+            "rows",
+            PROJECTION_ENTRY_UPSERTED,
+            &ids[0],
+            7
+        ),
+        b"a"
+    );
+
+    // The row expires one millisecond after it was ingested; the chunk's cutoff must pass that.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let proposed = TtlManager::new(server.nodes[0].clone())
+        .with_projection_type(WIDGETS)
+        .run_once()
+        .await
+        .expect("ttl pass");
+    assert!(proposed >= 1, "the pass proposed no TTL chunk");
+    let widgets = ProjectionType::new(WIDGETS).expect("type name");
+    // A rejected chunk still counts as proposed, so check the row directly. That fails with a
+    // clear message instead of a socket timeout.
+    assert_eq!(
+        server.nodes[0]
+            .read_projection_row(&widgets, &ids[0])
+            .await
+            .expect("read row"),
+        None,
+        "the TTL chunk left the row live"
+    );
+
+    let delete = receive(&mut socket).await;
+    assert_eq!(
+        assert_entry(&delete, "rows", PROJECTION_ENTRY_DELETED, &ids[0], 7),
+        b""
+    );
+    assert_eq!(
+        header(&delete, bundle::ES_DELETED_BY),
+        bundle::ES_TTL_TIME_CHECK
+    );
 }
 
 /// The current rows leave out the tombstones that deletes leave, whether a row was deleted or

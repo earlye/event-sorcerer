@@ -114,11 +114,14 @@
 //! next current rows. A delete is sent even for an entity that the subscriber never received,
 //! because a delete of an id with no row leaves a tombstone too.
 //!
-//! Rows that TTL eviction deletes, tombstones included, are not sent. A subscriber that is sent
-//! the current rows again, because it fell behind or its member installed a checkpoint, drops
-//! every row that eviction has deleted by then, because those rows are not among the current
-//! rows. A subscriber that is never sent them again keeps an expired row until it starts a new
-//! subscription.
+//! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, and is
+//! sent as an ordinary delete, with the row's own `es-source-index` and `es-deleted-by` set to
+//! `bundle::ES_TTL_TIME_CHECK` (ADR 0018). A tombstone that passes the type's tombstone TTL is
+//! deleted and not sent, because a subscriber never holds tombstones.
+//!
+//! A subscriber that misses a delete because the feed overflowed, whether the delete came from a
+//! projector or from expiry, is sent the current rows again, and drops the deleted row then,
+//! because that row is not among the current rows.
 //!
 //! A `projections` subscribe sets up a row subscription even when the member does not know the
 //! type yet (it has not applied the type's `topic.created`, or no one has created the type). It
