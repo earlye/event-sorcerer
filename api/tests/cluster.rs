@@ -4015,36 +4015,50 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     // A restarted projector reads the rows back, so it does not rewrite a row that has not
     // changed. A real change in health during the window may still be written, so each write is
     // compared with the row before it rather than counted.
+    // The health upserts queued on `writes`, without waiting for more.
+    let queued_health_upserts =
+        |writes: &mut tokio::sync::broadcast::Receiver<Arc<ProjectionWrite>>| {
+            let mut upserts: Vec<NodeHealth> = Vec::new();
+            loop {
+                let write = match writes.try_recv() {
+                    Ok(write) => write,
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return upserts,
+                    Err(e) => panic!("the projection writes channel failed: {e}"),
+                };
+                if let ProjectionWrite::Upserted {
+                    projection_type,
+                    row,
+                } = write.as_ref()
+                {
+                    if *projection_type == health_type {
+                        upserts.push(
+                            HealthRecord::decode(&row.body)
+                                .expect("health row decodes")
+                                .health,
+                        );
+                    }
+                }
+            }
+        };
     let leader_node = leader().expect("a leader").node.clone();
     let mut writes = leader_node.projection_writes();
     let mut previous = health_rows(leader_node.clone()).await;
+    // The old projector may have written a row between the subscription and the read. The
+    // channel delivers writes in commit order, so applying the queued ones brings `previous` up
+    // to date, and only the writes after this point are checked.
+    for health in queued_health_upserts(&mut writes) {
+        previous.insert(health.node_id, health);
+    }
     drop(metrics);
     let _metrics = start_metrics();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    loop {
-        let write = match writes.try_recv() {
-            Ok(write) => write,
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-            Err(e) => panic!("the projection writes channel failed: {e}"),
-        };
-        if let ProjectionWrite::Upserted {
-            projection_type,
-            row,
-        } = write.as_ref()
-        {
-            if *projection_type != health_type {
-                continue;
-            }
-            let health = HealthRecord::decode(&row.body)
-                .expect("health row decodes")
-                .health;
-            assert_ne!(
-                previous.get(&health.node_id),
-                Some(&health),
-                "a restarted health projector rewrote a row that had not changed"
-            );
-            previous.insert(health.node_id, health);
-        }
+    for health in queued_health_upserts(&mut writes) {
+        assert_ne!(
+            previous.get(&health.node_id),
+            Some(&health),
+            "a restarted health projector rewrote a row that had not changed"
+        );
+        previous.insert(health.node_id, health);
     }
 
     // And the restarted projector is live: a follower that stops is reported down.

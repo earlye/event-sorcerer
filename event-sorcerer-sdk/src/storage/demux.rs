@@ -775,8 +775,8 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
     Ok(())
 }
 
-/// Store a `topic.created` event, and declare its topic. Returns the verdict and whether the
-/// event is now in the event store.
+/// Store a `topic.created` event, and declare its topic. Returns the verdict and whether this
+/// call stored the part.
 ///
 /// Checks, in order: the body ([`TopicCreatedBody::decode`]); that the event is on the
 /// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried

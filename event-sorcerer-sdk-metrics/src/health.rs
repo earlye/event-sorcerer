@@ -363,20 +363,16 @@ impl HealthFold {
 
     /// The writes that bring `rows`, the live rows of the `health` projection, up to date: an
     /// upsert for each node whose health differs from its row, and a tombstone for each removed
-    /// node that still has a row. Every write carries `source_index`. Empty before the first
-    /// sample.
-    pub fn writes(
-        &self,
-        rows: &BTreeMap<NodeId, NodeHealth>,
-        source_index: u64,
-    ) -> Vec<Part<'static>> {
+    /// node that still has a live row, valid or not. Every write carries `source_index`. Empty
+    /// before the first sample.
+    pub fn writes(&self, rows: &HealthRows, source_index: u64) -> Vec<Part<'static>> {
         let Some(observed_at) = self.newest_at else {
             return Vec::new();
         };
         let upserts = self
             .health()
             .into_values()
-            .filter(|health| rows.get(&health.node_id) != Some(health))
+            .filter(|health| rows.health.get(&health.node_id) != Some(health))
             .map(|health| {
                 HealthRecord {
                     health,
@@ -388,9 +384,26 @@ impl HealthFold {
         let tombstones = self
             .removed
             .iter()
-            .filter(|(node_id, _)| rows.contains_key(node_id))
+            .filter(|(node_id, _)| rows.live.contains(node_id))
             .map(|(node_id, deleted_by)| tombstone(*node_id, *deleted_by, source_index));
         upserts.chain(tombstones).collect()
+    }
+}
+
+/// The live rows of the `health` projection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HealthRows {
+    /// The health in each row that holds its own node's health in this group.
+    pub health: BTreeMap<NodeId, NodeHealth>,
+    /// Every live row whose id is a node id, including the rows left out of `health`.
+    pub live: BTreeSet<NodeId>,
+}
+
+impl From<BTreeMap<NodeId, NodeHealth>> for HealthRows {
+    /// Rows that all hold their own node's health in this group.
+    fn from(health: BTreeMap<NodeId, NodeHealth>) -> Self {
+        let live = health.keys().copied().collect();
+        Self { health, live }
     }
 }
 
@@ -621,13 +634,13 @@ async fn declare(
     })
 }
 
-/// Every live row of the `health` projection whose id is a node id, whose body decodes to that
-/// node's health, and whose group is `node`'s group.
+/// The live rows of the `health` projection: the id of every row whose id is a node id, and the
+/// health of every such row whose body decodes to that node's health in `node`'s group.
 async fn read_rows(
     node: &EventSorcererNode,
     projection_type: &ProjectionType,
-) -> anyhow::Result<BTreeMap<NodeId, NodeHealth>> {
-    let mut rows = BTreeMap::new();
+) -> anyhow::Result<HealthRows> {
+    let mut rows = HealthRows::default();
     let mut after: Option<String> = None;
     loop {
         let page = node
@@ -635,8 +648,11 @@ async fn read_rows(
             .await?;
         let full = page.len() as u64 == PAGE;
         for row in page {
+            if let Ok(node_id) = row.id.parse::<NodeId>() {
+                rows.live.insert(node_id);
+            }
             if let Some(health) = row_health(node.group_id, &row.id, &row.body) {
-                rows.insert(health.node_id, health);
+                rows.health.insert(health.node_id, health);
             }
             after = Some(row.id);
         }
@@ -648,7 +664,8 @@ async fn read_rows(
 
 /// The health that one row of the `health` projection holds, or `None`, with a warning, when the
 /// row is not a health row for `group_id`. A row that is left out counts as missing, so the
-/// projector rewrites it if the node still has health to report.
+/// projector rewrites it if the node still has health to report. If the node has been removed
+/// and the id is a node id, the projector still tombstones the row.
 fn row_health(group_id: GroupId, id: &str, body: &[u8]) -> Option<NodeHealth> {
     let node_id = match id.parse::<NodeId>() {
         Ok(node_id) => node_id,
@@ -704,6 +721,8 @@ mod tests {
     use crate::sample::MemberReplication;
     use crate::sample::Membership;
     use crate::sample::Trigger;
+    use event_sorcerer_sdk::bundle::validate::gate_one;
+    use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
 
     const GROUP: GroupId = GroupId::from_u128(9);
 
@@ -994,9 +1013,9 @@ mod tests {
     #[test]
     fn only_changed_rows_are_written() {
         let mut fold = HealthFold::new(GROUP, config());
-        assert!(fold.writes(&BTreeMap::new(), 7).is_empty());
+        assert!(fold.writes(&HealthRows::default(), 7).is_empty());
         feed(&mut fold, sample(2, 1_000, Role::Follower));
-        let rows = fold.health();
+        let rows = HealthRows::from(fold.health());
         feed(&mut fold, sample(2, 2_000, Role::Follower));
         assert!(fold.writes(&rows, 7).is_empty());
 
@@ -1015,10 +1034,11 @@ mod tests {
         let leader = leader_sample(1_000, &[], &[]);
         let deleted_by = event_id(&leader);
         feed(&mut fold, leader);
-        let mut rows = fold.health();
-        let mut gone = rows[&id(3)].clone();
+        let mut health = fold.health();
+        let mut gone = health[&id(3)].clone();
         gone.node_id = id(4);
-        rows.insert(id(4), gone);
+        health.insert(id(4), gone);
+        let mut rows = HealthRows::from(health);
 
         let writes = fold.writes(&rows, 12);
         assert_eq!(writes.len(), 1);
@@ -1037,8 +1057,70 @@ mod tests {
         );
         assert_eq!(header(part, bundle::ES_SOURCE_INDEX), Some("12"));
 
-        rows.remove(&id(4));
+        rows.health.remove(&id(4));
+        rows.live.remove(&id(4));
         assert!(fold.writes(&rows, 13).is_empty());
+    }
+
+    #[test]
+    fn a_removed_node_whose_row_is_not_valid_is_still_tombstoned() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, sample(4, 1_000, Role::Learner));
+        let leader = leader_sample(1_000, &[], &[]);
+        let deleted_by = event_id(&leader);
+        feed(&mut fold, leader);
+        // Node 4's row names another group, so `read_rows` leaves it out of `health`.
+        let mut rows = HealthRows::from(fold.health());
+        rows.live.insert(id(4));
+
+        let writes = fold.writes(&rows, 12);
+        assert_eq!(writes.len(), 1);
+        let part = &writes[0];
+        assert_eq!(
+            header(part, bundle::ES_EVENT_KIND),
+            Some(topic::PROJECTION_ENTRY_DELETED)
+        );
+        assert_eq!(
+            header(part, bundle::ES_ID),
+            Some(id(4).to_string().as_str())
+        );
+        assert_eq!(
+            header(part, bundle::ES_DELETED_BY),
+            Some(deleted_by.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn the_health_writes_and_the_declaration_pass_gate_one() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, sample(4, 1_000, Role::Learner));
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        let mut health = fold.health();
+        feed(&mut fold, leader_sample(1_000, &[], &[]));
+        feed(&mut fold, sample(2, 2_000, Role::Candidate));
+        // Node 4 is removed and has a row; node 2 has changed.
+        health.insert(id(4), health[&id(2)].clone());
+        health.get_mut(&id(4)).expect("node 4").node_id = id(4);
+        let writes = fold.writes(&HealthRows::from(health), 12);
+        let kinds: BTreeSet<&str> = writes
+            .iter()
+            .filter_map(|part| header(part, bundle::ES_EVENT_KIND))
+            .collect();
+        assert_eq!(
+            kinds,
+            BTreeSet::from([
+                topic::PROJECTION_ENTRY_UPSERTED,
+                topic::PROJECTION_ENTRY_DELETED
+            ])
+        );
+
+        let limits = SubmissionLimits::default();
+        if let Err(report) = gate_one(&Bundle::new(Headers::new(), writes), &limits, &[]) {
+            panic!("Gate 1 refused the health writes: {report:?}");
+        }
+        if let Err(report) = gate_one(&Bundle::single(health_declaration(GROUP)), &limits, &[]) {
+            panic!("Gate 1 refused the health declaration: {report:?}");
+        }
     }
 
     #[test]

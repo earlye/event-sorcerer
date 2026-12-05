@@ -49,6 +49,7 @@ pub use health::HealthConfig;
 pub use health::HealthFold;
 pub use health::HealthProjectorHandle;
 pub use health::HealthRecord;
+pub use health::HealthRows;
 pub use health::NodeHealth;
 pub use health::Status;
 pub use health::DEFAULT_LAGGING_ENTRIES;
