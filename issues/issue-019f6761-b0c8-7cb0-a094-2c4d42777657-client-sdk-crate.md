@@ -449,3 +449,12 @@ This closes out `client-sdk-crate`'s design work.
   archived to `issues/resolved/`, or whether the issue file stays the
   reference. Leaning toward promoting it, not yet confirmed — resume
   here.
+
+### 2026-12-04
+
+- Q: With the events and projections APIs resolved but generation
+  still open, what should this issue deliver? — A: Drop
+  `pdd-orchestrate`. It was a tool the user was building elsewhere and
+  it did not turn out well. Hand-write the Rust `client-sdk` instead,
+  reversing the 2026-07-27 decision. This issue is no longer blocked by
+  `cross-language-sdk-generation`.
