@@ -1355,9 +1355,15 @@ nicety.
   Also settled: the wire-format codec (the `es-*` header/`multipart`
   encode-decode logic already flagged as needing to be shared between
   `client-sdk` and `api`) becomes its own fourth crate depended on by
-  both, rather than duplicated — `event-sorcerer-sdk` deliberately does
+  both, rather than duplicated — ~~`event-sorcerer-sdk` deliberately does
   not depend on it, staying wire-agnostic per its own existing design
-  principle.
+  principle.~~ **Superseded, while re-grilling `client-sdk-crate`
+  (2026-12-04):** the codec already lived in `event-sorcerer-sdk`, whose
+  log entries are bundles, so it moved out into `event-sorcerer-wire`,
+  and `event-sorcerer-sdk`, `api` and `client-sdk` all depend on it. The
+  wire crate depends on neither turso nor openraft, so a thin client
+  compiles neither. The Rust thin client is the
+  `event-sorcerer-client-sdk` crate.
 - **`client-sdk`/`api` wire-protocol versioning.** If `client-sdk` is
   ever distributed independently of a specific `api` version (a
   third-party integrator on an older SDK talking to a newer server),
