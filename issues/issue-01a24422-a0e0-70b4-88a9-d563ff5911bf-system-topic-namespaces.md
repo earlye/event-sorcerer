@@ -1,0 +1,37 @@
+# Give system topics a namespace or a reserved prefix
+
+## Context
+
+Raised during the grill of
+`issues/issue-01a242ae-f76d-72c6-94ca-9337af27c593-health-projector-projection-rows.md`,
+which kept the health projection's name as `health` for now.
+
+The metrics crate (`event-sorcerer-sdk-metrics`, ADR 0014, External tier)
+writes two topics with plain names: `metrics` (samples) and `health` (the
+health projection). A user's application could want its own topic named
+`metrics` or `health`, and the two would collide.
+
+The user asked whether system projections should use a prefix such as
+`es_health`, or whether topics need a `{ namespace }` attribute.
+
+- `es_*` and `sqlite_*` are reserved for the core by the topic-name rule
+  (`event-sorcerer-sdk/src/topic.rs:104-128`). The metrics crate is not
+  core, so `es_health` would blur what that reservation means and would
+  need an exception to the rule.
+- A `{ namespace }` attribute on topics would solve the collision properly,
+  but it touches the registry schema, the name rule, and the
+  `/topics/v1/{group}/{topic}` routes.
+- A cheaper choice is a non-reserved prefix convention, such as
+  `metrics_*` (for example `metrics_health`).
+
+Whatever is decided applies to both `metrics` and `health`.
+
+## Relevant files
+
+- `event-sorcerer-sdk/src/topic.rs:104-128` — topic-name rule and reserved
+  prefixes.
+- `event-sorcerer-sdk-metrics/src/health.rs` — `HEALTH_TOPIC`.
+- `event-sorcerer-sdk-metrics/src/sample.rs` — the `metrics` topic name.
+- `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
+- `docs/adr/0010-*.md` — topics and projection types are one concept.
+- `docs/adr/0013-*.md` — the reserved topic registry.
