@@ -56,6 +56,7 @@ async fn serve(storage_root: &Path) -> Server {
         Some(1024 * 1024),
         None,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        api::routes::DEFAULT_WS_UNTIL_GRACE,
     );
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

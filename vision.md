@@ -1942,11 +1942,27 @@ With one or more, the server sends `end` for that subscription once the
 bound is reached — useful for a one-shot bounded read (the admin UI's
 Linear event history view paging through a fixed window). If more than
 one bound is given, whichever is reached first ends the subscription.
-`length` counts delivered events, and an index `until` is inclusive. A
-time `until` ends the subscription at the first event ingested after
-that time. The connection stays open after `end`, and a client can end
-a subscription early with `unsubscribe`, which is also answered with
-`end`.
+`length` counts delivered events, and an index `until` is inclusive. The
+connection stays open after `end`, and a client can end a subscription
+early with `unsubscribe`, which is also answered with `end`.
+
+<a name="time-until-ends"></a>
+**A time `until` ends at the first event past it, or at a deadline.**
+The subscription ends at the first event ingested after `until`, or
+when the clock of the server that holds the subscription passes `until`
+plus a grace period (`--ws-until-grace-millis`, 5000 by default),
+whichever comes first. At the deadline, the server reads once more, at
+least up to the `last_applied` of that moment, sends the events
+ingested at or before `until`, and then sends `end`. Without the
+deadline, a subscription on a quiet topic would never end. The grace
+period exists because `es-ingested-at` is the leader's clock reading,
+taken before the entry commits: a timer at `until` itself would drop an
+entry that is still going through consensus, or one stamped by a leader
+whose clock runs behind the clock of the server that holds the
+subscription. An entry that takes longer than the grace period, or a
+larger clock difference, can still be missed. Zero turns the grace
+period off
+(`docs/adr/0012-one-multiplexed-websocket-per-client.md#time-until-deadline`).
 
 **A slow subscriber is dropped, not buffered without bound.** Beyond
 TCP there is no flow control. A subscription that falls more than a
@@ -2186,6 +2202,17 @@ and the client can publish on it too
 that follows four topics therefore uses one socket, not four. Plain
 `GET` reads and `POST` publishes stay available beside it for a client
 that does not want a connection at all.
+
+<a name="publishes-run-in-order"></a>
+**Publishes on one connection run one at a time, so they commit in the
+order sent.** A client that needs more throughput can bundle events
+into one publish (one round trip, and atomic), open another connection
+(with no ordering between connections), or use `POST
+/events/v1/{group}`, which runs requests in parallel and does not order
+them. Network round-trip time bounds the throughput in every case. A
+possible later optimization is to hand publishes to raft in order
+without waiting for each one to commit
+(`docs/adr/0012-one-multiplexed-websocket-per-client.md`).
 
 ## Event handlers: ack, nack, and atomic follow-on events
 
