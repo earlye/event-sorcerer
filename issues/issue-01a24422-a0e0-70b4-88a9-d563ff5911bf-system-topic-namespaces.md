@@ -35,3 +35,9 @@ Whatever is decided applies to both `metrics` and `health`.
 - `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
 - `docs/adr/0010-*.md` — topics and projection types are one concept.
 - `docs/adr/0013-*.md` — the reserved topic registry.
+
+## Grill Log
+
+### 2026-12-05
+
+- Q: Prefix convention (`metrics_*`), an `es_` exception for the metrics crate, or a real `{ namespace }` attribute on topics? — A: A real namespace attribute. Future system crates, community crates and user crates each need their own unique namespace, which a naming convention cannot guarantee.
