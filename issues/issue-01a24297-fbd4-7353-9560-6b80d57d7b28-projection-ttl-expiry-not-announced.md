@@ -12,14 +12,14 @@ copy.
 
 ## Root cause
 
-`run_chunk` (`event-sorcerer-sdk/src/storage/demux.rs`) evicts rows with a
-raw SQL `DELETE` (`event_store::chunk`) and is never handed the entry's
-`writes`, so nothing reaches the projection feed. `projection.rs` says so in
-its module docs.
+Before this fix, `run_chunk` (`event-sorcerer-sdk/src/storage/demux.rs`)
+evicted rows with a raw SQL `DELETE` (`event_store::chunk`) and was never
+handed the entry's `writes`, so nothing reached the projection feed.
+`projection.rs` said so in its module docs.
 
 ## Decision
 
-Expiry of a projection row becomes an ordinary delete, in two steps:
+Expiry of a projection row becomes an ordinary delete:
 
 1. When a **live** `projection-entry` passes its `ttlMillis`, the
    projection chunk turns it into a tombstone instead of deleting it. The

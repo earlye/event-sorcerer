@@ -333,7 +333,8 @@ because it is state. A tombstone expires by its type's own
 `topic.changed`), counted from the delete's ingestion and independent
 of the type's `ttlMillis`; without one it is kept forever. A row that
 passes its type's `ttlMillis` becomes a tombstone too, which keeps the
-row's own `es-source-index`, and subscribers hear of it as a delete
+row's own `es-source-index`, whose `tombstoneTtlMillis` counts from
+the TTL chunk that made it, and subscribers hear of it as a delete
 (`docs/adr/0017-ttl-expiry-tombstones-a-projection-row.md`).
 
 <a name="projection-writes-default-to-consensus"></a>

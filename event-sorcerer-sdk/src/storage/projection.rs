@@ -50,6 +50,25 @@ pub struct ProjectionRow {
     pub deleted_by: Option<String>,
 }
 
+impl ProjectionRow {
+    /// The tombstone for row `id`, left by `deleted_by` and expiring at `delete_after`.
+    fn tombstone(
+        id: String,
+        source_index: u64,
+        deleted_by: &str,
+        delete_after: Option<i64>,
+    ) -> Self {
+        Self {
+            id,
+            source_index,
+            headers: b"[]".to_vec(),
+            body: Vec::new(),
+            delete_after,
+            deleted_by: Some(deleted_by.to_string()),
+        }
+    }
+}
+
 /// A change to the projection tables, as the state machine announces it to live subscribers once
 /// the transaction that made it commits: by `apply()`, or by a checkpoint install (`Replaced`).
 /// A write that lost the ordering guard changed nothing, so it is not announced. A live row that
@@ -184,7 +203,8 @@ fn stored_source_index(
 
 /// Writes `row` in place of any stored row with its id, without the ordering guard.
 ///
-/// For writes that are already in order: the registry's writes inside `apply()`.
+/// For writes that are already in order: the registry's writes inside `apply()`, and the
+/// tombstones that [`expire`] leaves, which keep the expired row's own source index.
 pub(crate) fn put_row(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -248,14 +268,7 @@ pub fn delete_row(
     put_row(
         conn,
         projection_type,
-        ProjectionRow {
-            id: id.to_string(),
-            source_index,
-            headers: b"[]".to_vec(),
-            body: Vec::new(),
-            delete_after,
-            deleted_by: Some(deleted_by.to_string()),
-        },
+        ProjectionRow::tombstone(id.to_string(), source_index, deleted_by, delete_after),
     )?;
     Ok(true)
 }
@@ -268,8 +281,8 @@ pub fn delete_row(
 /// `event_store::chunk` gives. A live row becomes a tombstone that keeps its own source index,
 /// with [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by` and `tombstone_delete_after` as its
 /// `delete_after`, and is returned as a [`ProjectionWrite::Deleted`] in that order. A tombstone
-/// is deleted and not returned. The doomed rows are read before any is changed, so a new
-/// tombstone that is itself below the cutoff waits for a later chunk.
+/// is deleted and not returned. A new tombstone's `delete_after` is never below `cutoff`, since
+/// a tombstone TTL is never negative, so a chunk never deletes a tombstone that it made.
 ///
 /// A table that does not exist is a [`ChunkError::NoSuchTable`], which `apply()` rejects, since
 /// table existence is apply-visible.
@@ -300,15 +313,15 @@ pub fn expire(
         doomed.push((
             row.get::<String>(0)?,
             row.get::<i64>(1)? as u64,
-            matches!(row.get::<&Value>(2)?, Value::Null),
+            !matches!(row.get::<&Value>(2)?, Value::Null),
         ));
         Ok(())
     })?;
     drop(stmt);
 
     let mut writes = Vec::new();
-    for (id, source_index, live) in doomed {
-        if !live {
+    for (id, source_index, tombstone) in doomed {
+        if tombstone {
             let mut stmt = conn.prepare(Sql::new(format!("DELETE FROM {table} WHERE id = ?"))?)?;
             stmt.bind_at(position(1), Value::build_text(id))?;
             stmt.run_ignore_rows()?;
@@ -317,14 +330,12 @@ pub fn expire(
         put_row(
             conn,
             projection_type,
-            ProjectionRow {
-                id: id.clone(),
+            ProjectionRow::tombstone(
+                id.clone(),
                 source_index,
-                headers: b"[]".to_vec(),
-                body: Vec::new(),
-                delete_after: tombstone_delete_after,
-                deleted_by: Some(bundle::ES_TTL_TIME_CHECK.to_string()),
-            },
+                bundle::ES_TTL_TIME_CHECK,
+                tombstone_delete_after,
+            ),
         )?;
         writes.push(ProjectionWrite::Deleted {
             projection_type: projection_type.clone(),

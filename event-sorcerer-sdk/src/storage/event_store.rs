@@ -1096,14 +1096,12 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
     Ok(found)
 }
 
-/// Why a chunk could not run.
+/// Why a projection TTL chunk (`crate::storage::projection::expire`) could not run.
 ///
-/// Both variants are deterministic on every member, which is what lets `apply()`
-/// turn them into a rejection rather than an error.
+/// It is deterministic on every member, which is what lets `apply()` turn it into a rejection
+/// rather than an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkError {
-    /// The target is not a plain SQL identifier.
-    BadTarget(String),
     /// No such table here — and therefore on no member, since table existence is
     /// apply-visible.
     NoSuchTable(String),
@@ -1112,7 +1110,6 @@ pub enum ChunkError {
 impl std::fmt::Display for ChunkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BadTarget(name) => write!(f, "{name:?} is not a valid table name"),
             Self::NoSuchTable(name) => write!(f, "no table {name:?} to evict from"),
         }
     }
@@ -1142,7 +1139,7 @@ impl std::fmt::Display for ChunkError {
 /// `cutoff` and `max_events` are interpolated rather than bound so the statement
 /// is textually the one the conformance test measures.
 ///
-/// On [`EVENTS_TABLE`] a chunk also looks after `es_bundles` ([`BundleRow`]), in the same
+/// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same
 /// transaction. Before the `DELETE`, the same subselect finds the doomed events, and their
 /// ranges are overwritten with [`SHRED_BYTE`]. After it, a bundle that those events pointed
 /// into is deleted once no event points into it and its `unstored_delete_after` is unset or
@@ -1155,52 +1152,33 @@ impl std::fmt::Display for ChunkError {
 /// written yet, so the ranges of doomed events stored at that index are returned rather than
 /// shredded here; see [`shred_doomed`].
 ///
-/// # The target's column contract
-///
-/// Every eviction target must carry an `id` primary key and a nullable `delete_after`. The event
-/// store does by construction. A projection TTL chunk does not come here: it turns live rows into
-/// tombstones rather than deleting them, through `crate::storage::projection::expire`, which picks
-/// its rows in the same order. A target missing either column makes this
-/// statement fail, and that failure would escape `apply()` *deterministically on every member* —
-/// a poison pill rather than a local fault, which is the one outcome this module cannot absorb.
+/// Only the event store is evicted here. A projection TTL chunk turns live rows into tombstones
+/// rather than deleting them, through `crate::storage::projection::expire`, which picks its rows
+/// with the same predicate and order.
 pub fn chunk(
     conn: &Conn,
-    table: &str,
     cutoff: i64,
     max_events: u64,
     applying: u64,
-) -> Result<Result<Ranges, ChunkError>, LimboError> {
-    if !is_plain_identifier(table) {
-        return Ok(Err(ChunkError::BadTarget(table.to_string())));
-    }
-    if !table_exists(conn, table)? {
-        return Ok(Err(ChunkError::NoSuchTable(table.to_string())));
-    }
+) -> Result<Ranges, LimboError> {
     let doomed_ids = format!(
-        "SELECT id FROM {table} \
+        "SELECT id FROM {EVENTS_TABLE} \
               WHERE delete_after < {cutoff} \
               ORDER BY delete_after, id \
               LIMIT {max_events}"
     );
-    let events = table == EVENTS_TABLE;
-    let (own, others) = if events {
-        let mut stmt = conn.prepare(Sql::new(format!(
-            "SELECT log_index, part_start, part_end FROM es_events WHERE id IN ({doomed_ids})"
-        ))?)?;
-        let doomed = ranges_by_bundle(&mut stmt)?;
-        drop(stmt);
-        shred_doomed(conn, doomed, applying)?
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    conn.execute(Sql::new(format!(
-        "DELETE FROM {table} WHERE id IN ({doomed_ids})"
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT log_index, part_start, part_end FROM es_events WHERE id IN ({doomed_ids})"
     ))?)?;
-    if events {
-        delete_unreferenced_bundles(conn, others, cutoff)?;
-        evict_unstored(conn, cutoff, max_events)?;
-    }
-    Ok(Ok(own))
+    let doomed = ranges_by_bundle(&mut stmt)?;
+    drop(stmt);
+    let (own, others) = shred_doomed(conn, doomed, applying)?;
+    conn.execute(Sql::new(format!(
+        "DELETE FROM {EVENTS_TABLE} WHERE id IN ({doomed_ids})"
+    ))?)?;
+    delete_unreferenced_bundles(conn, others, cutoff)?;
+    evict_unstored(conn, cutoff, max_events)?;
+    Ok(own)
 }
 
 /// The bundle half of an events chunk; see [`chunk`].

@@ -102,8 +102,8 @@
 //!
 //! A subscriber that misses a delete because the feed overflowed, whether the delete came from a
 //! projector or from expiry, keeps the deleted row until it starts a new subscription with an
-//! empty copy. Being sent the current rows
-//! again does not remove it, because nothing marks where a resend starts.
+//! empty copy. Being sent the current rows again does not remove it, because nothing marks where
+//! a resend starts.
 //!
 //! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
 //! that serves it. A member that has not yet applied the type's `topic.created` sets up an

@@ -454,8 +454,8 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                     out.push(Rejection::part(
                         index,
                         format!(
-                            "{ES_DELETED_BY} {deleted_by} is reserved for deletes by the TTL \
-                             time check"
+                            "{ES_DELETED_BY} {deleted_by} is reserved for rows that expire by \
+                             TTL; a client delete may not use it"
                         ),
                     ));
                 }
@@ -1292,7 +1292,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
             part.headers.set(ES_DELETED_BY, claimed.clone());
             let report = check(&Bundle::single(part.clone())).expect_err("should reject");
             assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
-            assert!(reasons(&report)[0].contains("TTL time check"), "{claimed}");
+            assert!(reasons(&report)[0].contains("expire by TTL"), "{claimed}");
 
             // Only Gate 1 refuses it, so rows already in the log still replay.
             assert!(

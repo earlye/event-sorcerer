@@ -636,30 +636,18 @@ fn run_chunk(
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let cutoff = entry.ingested_at;
-    Ok(
-        match event_store::chunk(
-            conn,
-            event_store::EVENTS_TABLE,
-            cutoff,
-            body.max_events,
-            entry.log_index,
-        )? {
-            Ok(purged) => {
-                written.purged.extend(purged);
-                Outcome::Applied
-            }
-            Err(e) => Outcome::Rejected(e.to_string()),
-        },
-    )
+    let purged = event_store::chunk(conn, entry.ingested_at, body.max_events, entry.log_index)?;
+    written.purged.extend(purged);
+    Ok(Outcome::Applied)
 }
 
 /// Run one projection TTL chunk against the cutoff the entry carries, as [`run_chunk`] does
 /// (ADR 0005), through [`projection::expire`] (ADR 0017).
 ///
 /// A live row that has expired becomes a tombstone left by [`bundle::ES_TTL_TIME_CHECK`], which
-/// expires at the cutoff plus the type's tombstone TTL, or never when the type has none, as a
-/// delete's tombstone does from its own ingestion stamp. Each such tombstone is appended to
+/// expires at the cutoff plus the type's tombstone TTL, or never when the type has none. This
+/// matches a delete's tombstone, which counts from the delete's ingestion stamp. Each such
+/// tombstone is appended to
 /// `writes`, so subscribers hear of it as an ordinary delete. An expired tombstone is deleted
 /// and not announced. A type that the registry does not list has no tombstone TTL.
 fn run_projection_chunk(
@@ -1704,7 +1692,7 @@ mod tests {
     /// A type that the registry does not list has no tombstone TTL, so the tombstones that its
     /// chunk leaves are kept forever.
     #[test]
-    fn a_projection_chunk_evicts_its_own_types_table() {
+    fn a_projection_chunk_expires_its_own_types_table() {
         let db = store();
         let widget = ProjectionType::new("widget").expect("name");
         let tx = db.blocking_begin().expect("begin");
@@ -3423,11 +3411,11 @@ mod tests {
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
     }
 
-    /// A table that `topic.created { asProjection: true }` creates meets the column contract of
-    /// the projection TTL chunk: the chunk turns its expired rows into tombstones and keeps the
+    /// A table that `topic.created { asProjection: true }` creates has the columns that the
+    /// projection TTL chunk needs: the chunk turns its expired rows into tombstones and keeps the
     /// rest live.
     #[test]
-    fn a_projection_chunk_evicts_rows_of_a_declared_projection_type() {
+    fn a_projection_chunk_tombstones_rows_of_a_declared_projection_type() {
         let db = store_with_registry();
         let outcomes = apply(
             &db,
@@ -4569,6 +4557,12 @@ mod tests {
         let (_, writes) = apply_announcing(&db, 4, &bundle::encode(&widgets_chunk(cutoff + 1, 10)));
         assert_eq!(writes, vec![]);
         assert!(stored_widget(&db, 10).is_some());
+
+        // Once the tombstone expires, a chunk deletes it and announces nothing.
+        let (_, writes) =
+            apply_announcing(&db, 5, &bundle::encode(&widgets_chunk(cutoff + 5_001, 10)));
+        assert_eq!(writes, vec![]);
+        assert_eq!(stored_widget(&db, 10), None);
     }
 
     /// Without a tombstone TTL, the tombstone that expiry leaves is kept forever, as a delete's

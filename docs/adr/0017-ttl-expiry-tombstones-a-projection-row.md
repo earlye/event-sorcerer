@@ -42,8 +42,8 @@ delete, and nothing triggered this one.
    `ES_TTL_TIME_CHECK` (`event-sorcerer-sdk/src/bundle/mod.rs`,
    `00000000-0000-7000-8000-000000000000`). The tombstone's
    `delete_after` is the chunk's cutoff plus the type's
-   `tombstoneTtlMillis`, or never when the type has none, as a delete's
-   tombstone counts from its own ingestion stamp.
+   `tombstoneTtlMillis`, or never when the type has none. This matches
+   a delete's tombstone, which counts from the delete's ingestion stamp.
 2. **The tombstone is announced as an ordinary delete.** The chunk
    appends a `ProjectionWrite::Deleted` to the entry's writes, so it
    takes the existing path: it is announced once the entry commits, and
@@ -55,13 +55,16 @@ delete, and nothing triggered this one.
 4. **One order and one bound for both.** The chunk takes at most
    `max_events` rows whose `delete_after` is below the cutoff, ordered
    by `(delete_after, id)`, live rows and tombstones together, so that
-   every member changes the same rows at the same log index. It reads
-   the doomed rows before it changes any, so a new tombstone that is
-   itself below the cutoff waits for a later chunk.
+   every member changes the same rows at the same log index. A new
+   tombstone's `delete_after` is never below the cutoff, because
+   `tombstoneTtlMillis` is never negative, so a chunk never deletes a
+   tombstone that it made.
 5. **Only the TTL time check produces `ES_TTL_TIME_CHECK`.** Gate 1
    rejects a client's `projection-entry.deleted` whose `es-deleted-by`
    parses to it. The value has the version 7 layout with a zero
-   timestamp, so it is never the id of a real event.
+   timestamp, which no UUIDv7 generator produces. Gate 1 does not
+   refuse it as an `es-id`, so a client could still name an event with
+   it, but a delete that names that event is then refused.
 
 Why the row's own index and not the chunk's log index: `es-source-index`
 is the position of the projector's source event, which may live in
