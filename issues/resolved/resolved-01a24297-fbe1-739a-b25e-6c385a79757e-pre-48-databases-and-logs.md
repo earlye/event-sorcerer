@@ -35,3 +35,21 @@ replayed.
 
 - `event-sorcerer-sdk/src/storage/turso_db.rs` — `open`.
 - `event-sorcerer-sdk/src/storage/state_machine.rs` — `apply()`.
+
+## Resolution
+
+Closed without code. The platform has not reached MVP, and no data of
+consequence exists, so databases and logs written before PR #48 are not
+supported. Anything written by pre-release code is discarded rather
+than migrated. No ADR or vision.md entry was added; schema
+evolution/versioning stays deferred as vision.md already says.
+
+## Grill Log
+
+### 2026-12-04
+
+- Q: Should databases and logs written by pre-#48 (pre-release) code be
+  supported, by migrating `{type}_projections` tables and versioning
+  `apply()`, or declared unsupported? — A: Unsupported. The platform
+  has not reached MVP and there is no data of consequence. Move the
+  issue straight to resolved, with no code or doc change.
