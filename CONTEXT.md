@@ -120,6 +120,15 @@ _Avoid_: "deleted" (the entity was not deleted); "hidden" (reads as
 redaction or an authorization denial — a filter is never a security
 boundary)
 
+**Current rows**:
+The rows that a `/ws/v1` projection subscription is sent between a
+`current-rows` document and the next `caught-up`. Together they replace
+the subscriber's copy: a row the subscriber holds that is neither sent
+nor written again before `caught-up` is gone. Tombstones are never part
+of the current rows. A subscription is sent the current rows when it
+starts, and again whenever it falls behind the live feed.
+_Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
+
 **Tombstone**:
 What a `projection-entry.deleted` leaves in place of a projection row:
 the delete's `es-source-index` and `es-deleted-by`, with no headers or
