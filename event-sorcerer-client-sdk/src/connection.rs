@@ -12,6 +12,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use event_sorcerer_wire::document::Document;
+use event_sorcerer_wire::kinds::is_ack_kind;
 use event_sorcerer_wire::GroupId;
 use futures::SinkExt;
 use futures::Stream;
@@ -134,18 +135,17 @@ impl Shared {
             .map_err(|_| PublishError::Connection(self.lost()))?
     }
 
-    /// Publishes `ack_or_nack` about event `acked`, on `topic`, followed by `follow_ons`, as one
+    /// Publishes `ack_or_nack` about event `acked`, on `es.acks`, followed by `follow_ons`, as one
     /// bundle.
     async fn reply(
         &self,
         group: GroupId,
         ack_or_nack: AckOrNack,
         acked: Uuid,
-        topic: &str,
         follow_ons: Vec<Publishable>,
     ) -> Result<Published, PublishError> {
         let mut events = Vec::with_capacity(follow_ons.len() + 1);
-        events.push(ack_or_nack.event(acked, topic));
+        events.push(ack_or_nack.event(acked));
         events.extend(follow_ons);
         self.send_events(group, events).await
     }
@@ -331,14 +331,17 @@ impl Subscription {
     /// `follow_ons` are published in the same bundle, after the ack, so that they commit with it
     /// or not at all.
     ///
-    /// The ack is an ordinary event in the subscription's group, on `acked`'s topic, described on
-    /// [`AckOrNack`]. A subscription to that topic delivers it too. Each call publishes a new ack
-    /// event, so calling it again after a lost connection, an unreadable answer or an
+    /// The ack is an event in the subscription's group, on the reserved topic
+    /// [`ACKS_TOPIC`](crate::ACKS_TOPIC), described on [`AckOrNack`]. A subscription to `acked`'s
+    /// topic does not deliver it; a subscription to `es.acks` or to the whole group does. The ack
+    /// names `acked`, but not this subscriber. Each call publishes a new ack event, so calling it
+    /// again after a lost connection, an unreadable answer or an
     /// [`ErrorCode::Internal`](crate::ErrorCode::Internal) refusal can log a second ack.
     ///
     /// A [`MetaEvent`] cannot be acknowledged, because it is not in any log. Nor can an event
     /// without a [`LogEvent::log_index`], such as a projection row or a built event: this fails
-    /// with [`PublishError::NotInLog`] without publishing anything.
+    /// with [`PublishError::NotInLog`] without publishing anything. Nor can an ack or a nack:
+    /// this fails with [`PublishError::AckOfAck`] without publishing anything.
     pub async fn ack<K: LogKind>(
         &self,
         acked: &LogEvent<K>,
@@ -362,9 +365,12 @@ impl Subscription {
         acked: &LogEvent<K>,
         follow_ons: Vec<Publishable>,
     ) -> Result<Published, PublishError> {
-        let (id, topic) = in_log(acked).ok_or(PublishError::NotInLog)?;
+        let id = in_log(acked).ok_or(PublishError::NotInLog)?;
+        if is_ack_kind(acked.kind().name()) {
+            return Err(PublishError::AckOfAck);
+        }
         self.shared
-            .reply(self.group, ack_or_nack, id, &topic, follow_ons)
+            .reply(self.group, ack_or_nack, id, follow_ons)
             .await
     }
 
@@ -373,9 +379,10 @@ impl Subscription {
     /// For a [`SystemEvent`](crate::SystemEvent) or [`UserEvent`](crate::UserEvent), the callback
     /// may return `Some((ack_or_nack, follow_ons))`, and the task then publishes them as
     /// [`Subscription::ack`] or [`Subscription::nack`] would, waiting for the answer before it
-    /// takes the next event. For a [`MetaEvent`], and for an event without a
-    /// [`LogEvent::log_index`] such as a projection row, there is nothing to acknowledge, so only
-    /// `follow_ons` are published, if there are any. `None` publishes nothing.
+    /// takes the next event. For a [`MetaEvent`], for an event without a
+    /// [`LogEvent::log_index`] such as a projection row, and for an ack or a nack, there is
+    /// nothing to acknowledge, so only `follow_ons` are published, if there are any. `None`
+    /// publishes nothing.
     ///
     /// The task owns the subscription, so nothing else can read its events. The returned
     /// [`Notifier`] completes with `Ok(())` after [`MetaEvent::End`]. It completes with `Err`
@@ -400,13 +407,14 @@ impl Subscription {
                         (Some(Err(NotifyError::Subscription(error.clone()))), None)
                     }
                     Event::Meta(_) => (None, None),
+                    Event::System(e) if is_ack_kind(e.kind().as_str()) => (None, None),
                     Event::System(e) => (None, in_log(e)),
                     Event::User(e) => (None, in_log(e)),
                 };
                 match (callback(event), acked) {
-                    (Some((ack_or_nack, follow_ons)), Some((id, topic))) => {
+                    (Some((ack_or_nack, follow_ons)), Some(id)) => {
                         self.shared
-                            .reply(self.group, ack_or_nack, id, &topic, follow_ons)
+                            .reply(self.group, ack_or_nack, id, follow_ons)
                             .await?
                             .into_result()?;
                     }
@@ -430,11 +438,9 @@ impl Subscription {
     }
 }
 
-/// The id and topic of `event`, if it is in a log and so can be acknowledged.
-fn in_log<K: LogKind>(event: &LogEvent<K>) -> Option<(Uuid, String)> {
-    event
-        .log_index()
-        .map(|_| (event.id(), event.topic().to_string()))
+/// The id of `event`, if it is in a log.
+fn in_log<K: LogKind>(event: &LogEvent<K>) -> Option<Uuid> {
+    event.log_index().map(|_| event.id())
 }
 
 impl Stream for Subscription {
@@ -586,6 +592,10 @@ pub enum PublishError {
     /// An ack or nack was asked for an event that is not in a log, such as a projection row or
     /// a built event. Nothing was published.
     NotInLog,
+    /// An ack or nack was asked for an event that is itself an ack or a nack. Nothing was
+    /// published. Refusing it keeps a subscriber that acks everything it receives, such as a
+    /// whole-group subscriber, which also receives `es.acks`, from acking acks without end.
+    AckOfAck,
     /// The server answered the publish with an `error`. Nothing was committed, except after an
     /// [`ErrorCode::Internal`](crate::ErrorCode::Internal) error, which the server can send after
     /// the commit. Publishing the same events again is safe either way. Calling
@@ -609,6 +619,7 @@ impl fmt::Display for PublishError {
             PublishError::NotInLog => {
                 f.write_str("only an event that is in a log can be acked or nacked")
             }
+            PublishError::AckOfAck => f.write_str("an ack or a nack cannot be acked or nacked"),
             PublishError::Rejected(published) => match published.rejected() {
                 Some(part) => write!(
                     f,

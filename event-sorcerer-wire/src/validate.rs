@@ -16,7 +16,11 @@
 
 use std::fmt;
 
+use crate::kinds::is_ack_kind;
 use crate::kinds::is_subscription_kind;
+use crate::kinds::ACK;
+use crate::kinds::ACKS_TOPIC;
+use crate::kinds::NACK;
 use crate::kinds::PROJECTION_ENTRY_DELETED;
 use crate::kinds::PROJECTION_ENTRY_UPSERTED;
 use crate::kinds::SUBSCRIPTION_KIND_PREFIX;
@@ -417,8 +421,9 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
 /// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`] other than
 /// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`], that no
-/// `projection-entry.upserted` carries [`ES_DELETED_BY`], and that no part's kind is under
-/// [`SUBSCRIPTION_KIND_PREFIX`]. Adding a check here cannot change how an existing log entry
+/// `projection-entry.upserted` carries [`ES_DELETED_BY`], that no part's kind is under
+/// [`SUBSCRIPTION_KIND_PREFIX`], and that a part is of kind [`ACK`] or [`NACK`] exactly when it
+/// is on [`ACKS_TOPIC`]. Adding a check here cannot change how an existing log entry
 /// replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
@@ -444,6 +449,23 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                 index,
                 format!("{ES_EVENT_KIND} is under the reserved prefix {SUBSCRIPTION_KIND_PREFIX}"),
             ));
+        }
+        // Acks live on their own reserved topic, and that topic holds nothing else, so that a
+        // subscriber to the acked event's topic never receives an ack. Unconditional, like the
+        // rule above.
+        if let Some(kind) = kind {
+            let on_acks_topic = part.headers.get(ES_TOPIC) == Some(ACKS_TOPIC);
+            if is_ack_kind(kind) && !on_acks_topic {
+                out.push(Rejection::part(
+                    index,
+                    format!("{ES_EVENT_KIND} {kind} is accepted only on topic {ACKS_TOPIC}"),
+                ));
+            } else if on_acks_topic && !is_ack_kind(kind) {
+                out.push(Rejection::part(
+                    index,
+                    format!("topic {ACKS_TOPIC} accepts only kinds {ACK} and {NACK}"),
+                ));
+            }
         }
         if kind.is_some_and(crate::topic::is_projection_entry) {
             if let Err(e) = crate::topic::source_index(&part.headers) {
@@ -902,6 +924,56 @@ mod tests {
         }
         let mut near = good_part();
         near.headers.set(ES_EVENT_KIND, "es.subscriptions");
+        assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
+    }
+
+    fn ack_part(kind: &'static str, topic: &'static str) -> Part<'static> {
+        let mut part = good_part();
+        part.headers.set(ES_EVENT_KIND, kind);
+        part.headers.set(ES_TOPIC, topic);
+        part
+    }
+
+    #[test]
+    fn rejects_an_ack_or_nack_off_the_acks_topic() {
+        for kind in ["ack", "nack"] {
+            let part = ack_part(kind, "orders");
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert_eq!(report.len(), 1, "{report}");
+            assert!(
+                report.to_string().contains("part 1: es-event-kind")
+                    && report
+                        .to_string()
+                        .contains("accepted only on topic es.acks"),
+                "{report}"
+            );
+        }
+        for kind in ["ack", "nack"] {
+            let checked = check(&Bundle::single(ack_part(kind, "es.acks")));
+            assert!(checked.is_ok(), "{checked:?}");
+        }
+        let near = ack_part("acks", "orders");
+        assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
+    }
+
+    #[test]
+    fn rejects_any_other_kind_on_the_acks_topic() {
+        for kind in ["test.happened", "acks", "topic.created"] {
+            let part = ack_part(kind, "es.acks");
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert!(
+                report
+                    .rejections()
+                    .iter()
+                    .any(|r| r.scope == VerdictScope::Part(1)
+                        && r.reason
+                            .contains("topic es.acks accepts only kinds ack and nack")),
+                "{report}"
+            );
+        }
+        let near = ack_part("test.happened", "es.ack");
         assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
     }
 

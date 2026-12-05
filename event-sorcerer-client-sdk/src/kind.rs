@@ -205,7 +205,13 @@ mod tests {
 
     #[test]
     fn a_user_kind_accepts_an_application_name() {
-        for name in ["order.placed", "ack", "es.evict", "es.subscriptions"] {
+        for name in [
+            "order.placed",
+            "acks",
+            "es.evict",
+            "es.acks",
+            "es.subscriptions",
+        ] {
             assert_eq!(UserKind::new(name).expect(name).as_str(), name);
         }
     }

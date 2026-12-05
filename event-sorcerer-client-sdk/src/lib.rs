@@ -51,6 +51,16 @@
 //! [`Subscription::pending_event`]. [`Subscription::ack`] and [`Subscription::nack`] report
 //! whether a delivered event was handled, with follow-on events committed in the same bundle.
 //!
+//! # Acks
+//!
+//! An ack or nack is a [`SystemEvent`] of kind [`SystemKind::Ack`] or [`SystemKind::Nack`], on
+//! the group's reserved topic [`ACKS_TOPIC`] (`es.acks`), which links to the acked event under
+//! [`ACKED_LINK`]. Every group has `es.acks` without declaring it, and the server accepts acks and
+//! nacks only there, and nothing else there. So a subscription to the acked event's topic never
+//! delivers the ack; a subscription to `es.acks`, or to the whole group, does. An ack or nack
+//! cannot itself be acked, so a whole-group subscriber that acks everything does not loop. An ack
+//! records which event it acks, not which consumer sent it.
+//!
 //! ```no_run
 //! use event_sorcerer_client_sdk as es;
 //! use futures::StreamExt;
@@ -67,12 +77,12 @@
 //! let mut orders = connection.subscribe(group, "orders", es::SubscribeOptions::default())?;
 //! while let Some(event) = orders.next().await {
 //!     match event? {
-//!         // Acks land on the topic too, so ack only the kinds this subscriber handles.
-//!         es::Event::User(event) if event.kind().as_str() == "order.placed" => {
+//!         // The ack goes to `es.acks`, so this subscription does not receive it.
+//!         es::Event::User(event) => {
 //!             orders.ack(&event, Vec::new()).await?.into_result()?;
 //!         }
 //!         es::Event::Meta(meta) => println!("{}", meta.kind()),
-//!         es::Event::User(_) | es::Event::System(_) => {}
+//!         es::Event::System(_) => {}
 //!     }
 //! }
 //! # Ok(())
@@ -111,8 +121,7 @@ pub use event::ServerError;
 pub use event::SystemEvent;
 pub use event::UserEvent;
 pub use event::ACKED_LINK;
-pub use event::ACK_KIND;
-pub use event::NACK_KIND;
+pub use event::ACKS_TOPIC;
 pub use event_sorcerer_wire::GroupId;
 pub use event_sorcerer_wire::Headers;
 pub use event_sorcerer_wire::PositionEntry;

@@ -1,6 +1,7 @@
 //! The event kinds that event-sorcerer defines, as opposed to the kinds that applications make
-//! up: the closed list of system kinds ([`SystemKind`]), and the prefix reserved for the
-//! WebSocket's subscription control documents ([`SUBSCRIPTION_KIND_PREFIX`]).
+//! up: the closed list of system kinds ([`SystemKind`]), the prefix reserved for the WebSocket's
+//! subscription control documents ([`SUBSCRIPTION_KIND_PREFIX`]), and the reserved topic that
+//! acks and nacks live on ([`ACKS_TOPIC`]).
 //!
 //! A system kind is one that the engine, or a piece of event-sorcerer that ships beside it,
 //! gives a meaning to. Clients may still publish some of them, such as projection writes and
@@ -63,6 +64,33 @@ pub const GROUP_CREATED: &str = "group.created";
 /// The engine gives it no meaning, but the health projector does.
 pub const METRICS_SAMPLED: &str = "metrics.sampled";
 
+/// A subscriber's report that it handled the event that the part's [`ACKED_LINK`] link names.
+/// Published only on [`ACKS_TOPIC`], with an empty body. The engine gives it no meaning yet.
+///
+/// An ack records which event it acks, not which consumer sent it.
+pub const ACK: &str = "ack";
+
+/// A subscriber's report that it did not handle the event that the part's [`ACKED_LINK`] link
+/// names. Published only on [`ACKS_TOPIC`], like [`ACK`].
+pub const NACK: &str = "nack";
+
+/// The reserved topic, in every group, that [`ACK`] and [`NACK`] events are stored in. It accepts
+/// no other kind. Gate 1 enforces both directions ([`crate::validate::gate_one`]). Like the evict
+/// topic `es.evict`, it exists in every group without being declared, so it never gets a registry
+/// row or a topic TTL, and no `topic.created` may name it.
+///
+/// Acks are kept off the acked event's topic so that a subscriber to that topic does not receive
+/// them, and so cannot ack its own acks.
+pub const ACKS_TOPIC: &str = "es.acks";
+
+/// The `es-links` name under which an [`ACK`] or [`NACK`] names the event that it is about.
+pub const ACKED_LINK: &str = "acks";
+
+/// Is `kind` [`ACK`] or [`NACK`]?
+pub fn is_ack_kind(kind: &str) -> bool {
+    kind == ACK || kind == NACK
+}
+
 /// The kind prefix of the WebSocket's subscription control documents (`caught-up`,
 /// `current-rows`, `end` and `error`), which a client sees as events of kind
 /// `es.subscription.caught-up` and so on. Gate 1 rejects every published part whose kind starts
@@ -106,11 +134,15 @@ pub enum SystemKind {
     GroupCreated,
     /// [`METRICS_SAMPLED`]
     MetricsSampled,
+    /// [`ACK`]
+    Ack,
+    /// [`NACK`]
+    Nack,
 }
 
 impl SystemKind {
     /// Every system kind.
-    pub const ALL: [SystemKind; 13] = [
+    pub const ALL: [SystemKind; 15] = [
         SystemKind::TopicCreated,
         SystemKind::TopicChanged,
         SystemKind::ProjectionEntryUpserted,
@@ -124,6 +156,8 @@ impl SystemKind {
         SystemKind::GroupConfigured,
         SystemKind::GroupCreated,
         SystemKind::MetricsSampled,
+        SystemKind::Ack,
+        SystemKind::Nack,
     ];
 
     /// The `es-event-kind` value.
@@ -142,6 +176,8 @@ impl SystemKind {
             SystemKind::GroupConfigured => GROUP_CONFIGURED,
             SystemKind::GroupCreated => GROUP_CREATED,
             SystemKind::MetricsSampled => METRICS_SAMPLED,
+            SystemKind::Ack => ACK,
+            SystemKind::Nack => NACK,
         }
     }
 
@@ -168,6 +204,19 @@ mod tests {
         }
         assert_eq!(SystemKind::parse("test.happened"), None);
         assert_eq!(SystemKind::parse("es.evict"), None);
+        assert_eq!(SystemKind::parse(ACKS_TOPIC), None);
+    }
+
+    #[test]
+    fn only_ack_and_nack_are_ack_kinds() {
+        for kind in SystemKind::ALL {
+            assert_eq!(
+                is_ack_kind(kind.as_str()),
+                matches!(kind, SystemKind::Ack | SystemKind::Nack),
+                "{kind}"
+            );
+        }
+        assert!(!is_ack_kind("acks"));
     }
 
     #[test]

@@ -486,14 +486,20 @@ pub fn delete_projection_entry(
 /// What a subscriber reports about a delivered event: [`AckOrNack::Ack`] for "handled",
 /// [`AckOrNack::Nack`] for "not handled".
 ///
-/// On the wire, either one is an ordinary [`UserEvent`] of kind [`ACK_KIND`] or [`NACK_KIND`], on
-/// the delivered event's topic, linking to the delivered event under [`ACKED_LINK`], with an empty
-/// body. Follow-on events travel in the same bundle, after it, so that they commit with it or not
-/// at all. The server gives these kinds no meaning yet.
+/// On the wire, either one is a [`SystemEvent`] of kind [`SystemKind::Ack`] or
+/// [`SystemKind::Nack`], on the group's reserved topic [`ACKS_TOPIC`] (`es.acks`), linking to the
+/// delivered event under [`ACKED_LINK`], with an empty body. Follow-on events travel in the same
+/// bundle, after it, on their own topics, so that they commit with it or not at all. The server
+/// gives these kinds no meaning yet.
 ///
-/// Because an ack is on the acked event's topic, a subscription to that topic delivers the ack
-/// too. A subscriber that acks every [`UserEvent`] it receives would ack its own acks without end,
-/// so skip [`ACK_KIND`] and [`NACK_KIND`].
+/// The server accepts an ack or a nack only on `es.acks`, and nothing else there, so a
+/// subscription to the acked event's topic never delivers the ack. A subscription to `es.acks`,
+/// or to the whole group, does. An ack or nack cannot itself be acked
+/// ([`PublishError::AckOfAck`](crate::PublishError::AckOfAck)), so a subscriber that acks
+/// everything it receives does not loop.
+///
+/// An ack records which event it acks, not which consumer sent it: two subscribers that ack the
+/// same event publish two acks that only their own ids tell apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AckOrNack {
     /// The event was handled.
@@ -502,24 +508,20 @@ pub enum AckOrNack {
     Nack,
 }
 
-/// The kind of an ack event.
-pub const ACK_KIND: &str = "ack";
-
-/// The kind of a nack event.
-pub const NACK_KIND: &str = "nack";
-
-/// The `es-links` name under which an ack or nack event names the event that it is about.
-pub const ACKED_LINK: &str = "acks";
+pub use wire::kinds::ACKED_LINK;
+pub use wire::kinds::ACKS_TOPIC;
 
 impl AckOrNack {
-    /// The ack or nack event about the event `acked`, which is on topic `topic`.
-    pub(crate) fn event(self, acked: Uuid, topic: &str) -> Publishable {
+    /// The ack or nack event about the event `acked`, on [`ACKS_TOPIC`].
+    pub(crate) fn event(self, acked: Uuid) -> Publishable {
         let kind = match self {
-            AckOrNack::Ack => ACK_KIND,
-            AckOrNack::Nack => NACK_KIND,
+            AckOrNack::Ack => SystemKind::Ack,
+            AckOrNack::Nack => SystemKind::Nack,
         };
-        let kind = UserKind::new(kind).expect("ack and nack are user kinds");
-        event(kind, topic).link(ACKED_LINK, acked).build().into()
+        system_event(kind, ACKS_TOPIC)
+            .link(ACKED_LINK, acked)
+            .build()
+            .into()
     }
 }
 
@@ -593,19 +595,26 @@ mod tests {
     }
 
     #[test]
-    fn an_ack_links_to_the_acked_event_on_its_topic() {
+    fn an_ack_links_to_the_acked_event_on_the_acks_topic() {
         let acked = Uuid::now_v7();
-        let ack = AckOrNack::Ack.event(acked, "orders");
-        assert_eq!(ack.kind(), ACK_KIND);
-        assert_eq!(ack.topic(), "orders");
-        let Publishable::User(ack) = ack else {
-            panic!("an ack is a user event");
-        };
-        assert_eq!(
-            ack.links(),
-            BTreeMap::from([(ACKED_LINK.to_string(), acked.to_string())])
-        );
-        assert_eq!(AckOrNack::Nack.event(acked, "orders").kind(), NACK_KIND);
+        for (ack_or_nack, kind) in [
+            (AckOrNack::Ack, SystemKind::Ack),
+            (AckOrNack::Nack, SystemKind::Nack),
+        ] {
+            let ack = ack_or_nack.event(acked);
+            assert_eq!(ack.topic(), ACKS_TOPIC);
+            let bundle = wire::Bundle::single(ack.part());
+            let checked = wire::validate::gate_one(&bundle, &Default::default(), &[]);
+            assert!(checked.is_ok(), "{checked:?}");
+            let Publishable::System(ack) = ack else {
+                panic!("an ack is a system event");
+            };
+            assert_eq!(*ack.kind(), kind);
+            assert_eq!(
+                ack.links(),
+                BTreeMap::from([(ACKED_LINK.to_string(), acked.to_string())])
+            );
+        }
     }
 
     #[test]

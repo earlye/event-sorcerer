@@ -173,6 +173,10 @@ async fn publishes_then_reads_back_through_a_subscription_and_acks() {
         es::Event::Meta(es::MetaEvent::CaughtUp)
     );
 
+    let mut everything = connection
+        .subscribe(group(), es::Scope::WholeGroup, Default::default())
+        .expect("subscribe");
+
     let follow_on = user_event("orders", "handled");
     let acked = orders
         .ack(&delivered, vec![follow_on.clone().into()])
@@ -181,18 +185,30 @@ async fn publishes_then_reads_back_through_a_subscription_and_acks() {
     assert_eq!(acked.parts.len(), 2);
     assert_eq!(applied_index(&acked, 0), applied_index(&acked, 1));
 
-    let es::Event::User(ack) = next(&mut orders).await else {
-        panic!("the ack");
+    // The ack precedes the follow-on in the bundle, so the topic's subscriber would see it
+    // first if the ack were on `orders`.
+    let es::Event::User(handled) = next(&mut orders).await else {
+        panic!("the follow-on, not the ack");
     };
-    assert_eq!(ack.kind().as_str(), es::ACK_KIND);
+    assert_eq!(handled.id(), follow_on.id());
+
+    // A whole-group subscriber does receive the ack, on `es.acks`.
+    let ack = loop {
+        match next(&mut everything).await {
+            es::Event::System(event) if *event.kind() == es::SystemKind::Ack => break event,
+            es::Event::Meta(es::MetaEvent::Error(error)) => panic!("{error}"),
+            _ => {}
+        }
+    };
+    assert_eq!(ack.topic(), es::ACKS_TOPIC);
     assert_eq!(
         ack.links().get(es::ACKED_LINK),
         Some(&delivered.id().to_string())
     );
-    let es::Event::User(handled) = next(&mut orders).await else {
-        panic!("the follow-on");
-    };
-    assert_eq!(handled.id(), follow_on.id());
+    assert_eq!(
+        everything.ack(&ack, Vec::new()).await,
+        Err(es::PublishError::AckOfAck)
+    );
 }
 
 #[tokio::test]
@@ -268,45 +284,57 @@ async fn notify_to_acks_each_event_and_pending_event_polls() {
         .await
         .expect("publish");
 
-    // The callback acks the job, which lands on the same topic; a second subscription sees it.
+    // The callback, on a whole-group subscription, acks every user event and every ack. The
+    // acks land on `es.acks`, where a second subscription sees them. The task acks no ack, so
+    // the whole-group subscriber does not loop.
     let mut watcher = connection
-        .subscribe(group(), "jobs", Default::default())
+        .subscribe(group(), es::ACKS_TOPIC, Default::default())
         .expect("subscribe");
-    let jobs = connection
-        .subscribe(group(), "jobs", Default::default())
+    let everything = connection
+        .subscribe(group(), es::Scope::WholeGroup, Default::default())
         .expect("subscribe");
-    let (seen, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
-    let notifier = jobs.notify_to(move |event| {
-        let _ = seen.send(event.kind().to_string());
-        match event {
-            es::Event::User(e) if e.kind().as_str() == "test.happened" => {
-                Some((es::AckOrNack::Ack, Vec::new()))
-            }
-            _ => None,
+    let notifier = everything.notify_to(|event| match event {
+        es::Event::User(_) => Some((es::AckOrNack::Ack, Vec::new())),
+        es::Event::System(e) if matches!(e.kind(), es::SystemKind::Ack | es::SystemKind::Nack) => {
+            Some((es::AckOrNack::Ack, Vec::new()))
         }
+        _ => None,
     });
-    let first = tokio::time::timeout(TIMEOUT, seen_rx.recv())
-        .await
-        .expect("a callback in time");
-    assert_eq!(first.as_deref(), Some("test.happened"));
 
-    // The ack can commit before the watcher has read its history, so `caught-up` may come
-    // before or after it. Poll with `pending_event`, which returns at once either way.
-    let mut kinds = Vec::new();
-    tokio::time::timeout(TIMEOUT, async {
-        while !kinds.iter().any(|kind| kind == es::ACK_KIND) {
-            match watcher.pending_event() {
-                Some(event) => {
-                    kinds.push(event.expect("the connection is open").kind().to_string())
+    // Acks commit while the watcher may still be reading its history, so `caught-up` may come
+    // before or after them. Poll with `pending_event`, which returns at once either way.
+    async fn acked_ids(watcher: &mut es::Subscription, until: Uuid, acked: &mut Vec<String>) {
+        let until = until.to_string();
+        tokio::time::timeout(TIMEOUT, async {
+            while acked.last() != Some(&until) {
+                match watcher.pending_event() {
+                    Some(event) => match event.expect("the connection is open") {
+                        es::Event::System(ack) => {
+                            assert_eq!(*ack.kind(), es::SystemKind::Ack);
+                            acked.push(ack.links()[es::ACKED_LINK].clone());
+                        }
+                        es::Event::Meta(es::MetaEvent::CaughtUp) => {}
+                        other => panic!("unexpected {other:?}"),
+                    },
+                    None => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
-                None => tokio::time::sleep(Duration::from_millis(10)).await,
             }
-        }
-    })
-    .await
-    .expect("the ack in time");
-    kinds.retain(|kind| kind != es::MetaKind::CaughtUp.as_str());
-    assert_eq!(kinds, ["test.happened", es::ACK_KIND]);
+        })
+        .await
+        .expect("the ack in time");
+    }
+    let mut acked = Vec::new();
+    acked_ids(&mut watcher, event.id(), &mut acked).await;
+
+    // The task handles events in log order, so an ack of the first ack would commit before the
+    // ack of this marker.
+    let marker = user_event("jobs", "marker");
+    connection
+        .send_events(group(), vec![marker.clone().into()])
+        .await
+        .expect("publish");
+    acked_ids(&mut watcher, marker.id(), &mut acked).await;
+    assert_eq!(acked, [event.id().to_string(), marker.id().to_string()]);
     drop(notifier);
 }
 
@@ -504,8 +532,7 @@ async fn a_notifier_publishes_only_the_follow_ons_of_a_projection_row() {
             _ => None,
         });
 
-    // An ack of the row would be on `widgets` and rejected there, with the follow-on; the
-    // follow-on arriving shows that it was published alone.
+    // A row is not in a log, so there is nothing to ack, and the follow-on is published alone.
     let follow_on = loop {
         match next(&mut derived).await {
             es::Event::User(event) => break event,

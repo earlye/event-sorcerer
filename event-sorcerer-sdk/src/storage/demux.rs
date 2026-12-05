@@ -596,10 +596,11 @@ fn apply_projection_entry(
     Ok(Outcome::Applied)
 }
 
-/// Is `topic` the group-topic or the evict topic (`evict::EVICT_TOPIC`)? Both exist without being
-/// declared: they never get a registry row, so they never get a topic TTL.
+/// Is `topic` the group-topic, the evict topic (`evict::EVICT_TOPIC`) or the acks topic
+/// (`bundle::kinds::ACKS_TOPIC`)? All three exist without being declared: they never get a
+/// registry row, so they never get a topic TTL.
 fn undeclared_core_topic(group: GroupId, topic: &str) -> bool {
-    topic == group.to_string() || topic == evict::EVICT_TOPIC
+    topic == group.to_string() || topic == evict::EVICT_TOPIC || topic == bundle::kinds::ACKS_TOPIC
 }
 
 /// The group's governing TTL is a **ceiling**, not a flat override:
@@ -770,8 +771,8 @@ fn apply_group_configured(
     Ok(outcome)
 }
 
-/// Refuses a topic control event that is not on the group-topic, or that names the group-topic or
-/// the evict topic, which are never declared.
+/// Refuses a topic control event that is not on the group-topic, or that names the group-topic,
+/// the evict topic or the acks topic, which are never declared.
 fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result<(), String> {
     let group_topic = group.to_string();
     match part.headers.get(bundle::ES_TOPIC) {
@@ -794,8 +795,8 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
 /// call stored the part.
 ///
 /// Checks, in order: the body ([`TopicCreatedBody::decode`]); that the event is on the
-/// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried
-/// submission is a duplicate rather than a rejection; and the lifecycle rules:
+/// group-topic and does not name a topic that exists without being declared; dedup, so that a
+/// retried submission is a duplicate rather than a rejection; and the lifecycle rules:
 ///
 /// - [`topic::REGISTRY_TYPE`] is declared only in the group's first application entry, and only
 ///   once;
@@ -892,10 +893,10 @@ fn apply_topic_created(
 /// has one, in the registry.
 ///
 /// Rejected when the body does not decode, the event is not on the group-topic or names the
-/// group-topic or the evict topic, the registry is not loaded, the topic has no registry row, or
-/// the body has a `tombstoneTtlMillis` and the topic is not a projection type. A new TTL applies
-/// to events, rows and tombstones written after this part, including later parts of the same
-/// entry; it does not change those already stored.
+/// group-topic, the evict topic or the acks topic, the registry is not loaded, the topic has no
+/// registry row, or the body has a `tombstoneTtlMillis` and the topic is not a projection type. A
+/// new TTL applies to events, rows and tombstones written after this part, including later parts
+/// of the same entry; it does not change those already stored.
 fn apply_topic_changed(
     conn: &Conn,
     entry: Entry,
@@ -3455,10 +3456,11 @@ mod tests {
         );
     }
 
-    /// The group-topic and the evict topic are never declared, so neither can be given a row or a
-    /// TTL that would expire the control events and purge requests stored in them.
+    /// The group-topic, the evict topic and the acks topic are never declared, so none can be
+    /// given a row or a TTL that would expire the control events, purge requests and acks stored
+    /// in them.
     #[test]
-    fn the_group_topic_and_the_evict_topic_cannot_be_declared() {
+    fn the_group_topic_and_the_evict_and_acks_topics_cannot_be_declared() {
         let db = store_with_registry();
         let outcomes = apply(
             &db,
@@ -3469,6 +3471,8 @@ mod tests {
                     created(2, evict::EVICT_TOPIC, false, Some(1)),
                     changed(3, &group_topic(), Some(1)),
                     changed(4, evict::EVICT_TOPIC, Some(1)),
+                    created(5, bundle::kinds::ACKS_TOPIC, false, Some(1)),
+                    changed(6, bundle::kinds::ACKS_TOPIC, Some(1)),
                 ]),
                 None,
             ),
@@ -3481,6 +3485,7 @@ mod tests {
         }
         assert!(registry_row(&db, &group_topic()).is_none());
         assert!(registry_row(&db, evict::EVICT_TOPIC).is_none());
+        assert!(registry_row(&db, bundle::kinds::ACKS_TOPIC).is_none());
     }
 
     /// The common way a topic gets a row first: a publish auto-creates it as a plain topic, and
@@ -3838,11 +3843,12 @@ mod tests {
                     event(&id(1), "orders", "first"),
                     event(&id(2), &group_topic(), "on the group-topic"),
                     event(&id(3), evict::EVICT_TOPIC, "not declared"),
+                    event(&id(4), bundle::kinds::ACKS_TOPIC, "not declared either"),
                 ]),
                 None,
             ),
         );
-        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 3]);
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 4]);
         assert_eq!(
             registry_row(&db, "orders"),
             Some(RegistryRow {
@@ -3855,6 +3861,7 @@ mod tests {
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
         assert_eq!(registry_row(&db, &group_topic()), None);
         assert_eq!(registry_row(&db, evict::EVICT_TOPIC), None);
+        assert_eq!(registry_row(&db, bundle::kinds::ACKS_TOPIC), None);
 
         // A later event leaves the row as it was.
         apply(
