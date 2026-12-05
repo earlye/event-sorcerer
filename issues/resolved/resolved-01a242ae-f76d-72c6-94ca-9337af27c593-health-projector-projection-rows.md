@@ -25,7 +25,7 @@ Decided in the grill (see the log below).
 ### Core: make `topic.created` idempotent
 
 - In `apply_topic_created` (`event-sorcerer-sdk/src/storage/demux.rs`,
-  "already exists" at about :699-704), a `topic.created` whose attributes
+  its "already exists" rejection), a `topic.created` whose attributes
   match the existing registry row exactly (`asProjection`, `ttlMillis`,
   `tombstoneTtlMillis`) is applied as a no-op. One whose attributes differ
   is still rejected.
@@ -96,7 +96,7 @@ Decided in the grill (see the log below).
 
 - Q: Retire the `health` topic and `HEALTH_UPDATED`, or keep them beside the projection? — A: Retire them. Nothing but the projector itself (and one cluster test) reads them, and an ordinary event on `health` would auto-create it as a plain topic, which can then never be declared a projection type. The projector reads its own rows back with `read_projection_page` instead of re-reading the topic.
 - Q: Who declares `health` as a projection type? — A: The projector emits `topic.created { name: "health", asProjection: true }` every time it becomes active, because operators may turn health off and on while chasing performance or stability.
-- Q: `topic.created` for an existing name is rejected ("already exists", `storage/demux.rs:699-704`). Work around it in the projector, or fix the core? — A: Fix the core in this issue: a `topic.created` that matches the existing registry row exactly is applied as a no-op; one whose attributes differ is still rejected. The projector then reads the registry to confirm that `health` is a projection type, and warns and stays idle if it is a plain topic or the group has no registry.
+- Q: `topic.created` for an existing name is rejected ("already exists", in `apply_topic_created` in `storage/demux.rs`). Work around it in the projector, or fix the core? — A: Fix the core in this issue: a `topic.created` that matches the existing registry row exactly is applied as a no-op; one whose attributes differ is still rejected. The projector then reads the registry to confirm that `health` is a projection type, and warns and stays idle if it is a plain topic or the group has no registry.
 - Q: Name the projection `es_health`, add a topic namespace, or keep `health`? — A: Keep `health` (consistent with `metrics`). `es_*` is reserved for the core and the metrics crate is External tier. Topic namespaces are tracked as a separate issue.
 - Q: What goes in each row's `es-source-index`? The node's own latest sample would carry the same index for an `Up` and a later `Down` write, and the guard silently drops the second. — A: The projector's `last_applied` raft index at the time of the write. Each health write is itself a later log entry, so the index strictly increases across writes, rebuilds and leader changes. This also answers the TTL open question: nothing dereferences `es-source-index`, so an expired sample does not matter. The user noted that a node can time out from inactivity with no new sample; a separate watchdog that posts an event (bumping the log index) could own that.
 - Q: What happens when a node leaves, and do health rows expire? — A: A node outside the leader's membership gets a tombstone (`projection-entry.deleted`) with `es-deleted-by` = the `es-id` of the leader sample that first showed it missing, and `es-source-index` = `last_applied`. The `Removed` status is dropped. The `health` type has no `ttlMillis` and no `tombstoneTtlMillis`.
