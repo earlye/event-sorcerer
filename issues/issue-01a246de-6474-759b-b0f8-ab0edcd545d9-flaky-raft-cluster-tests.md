@@ -11,7 +11,7 @@ passes.
 
 - **PR #57, run 47487391930, head 10dde59.**
   `add_learner_checks_that_it_can_reach_the_learner` failed. Its last
-  `add-learner` call (around `cluster.rs:2948`) got 503 with the body
+  `add-learner` call (around `cluster.rs:2948@10dde59`) got 503 with the body
   `has to forward request to: None, None`. So at that moment the 3-node raft
   group had no known leader. The other 48 cluster tests passed. When the job
   was rerun with no code change, all 49 passed.
