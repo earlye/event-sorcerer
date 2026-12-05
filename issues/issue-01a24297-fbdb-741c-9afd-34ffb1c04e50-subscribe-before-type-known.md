@@ -23,3 +23,9 @@ Each is new protocol behaviour, so this needs a grill.
 
 - `api/src/routes/ws.rs` — subscribe handling.
 - `docs/adr/0010-topics-and-projection-types-are-one-concept.md`
+
+## Grill Log
+
+### 2026-12-04
+
+- Q: Which option fixes the bug: end with an error once the member learns (1), upgrade in place (2), or wait for an applied index (3)? — A: None of them. Option 4, from the user: the client says in the subscribe whether it expects an event topic or a projection type, and the member sets up that kind of subscription whether or not it knows the topic yet. A row subscription to a type that the member hasn't applied reads an empty snapshot, sends `caught-up`, and then streams the type's writes from the projection feed once `topic.created` and its rows apply. Today's code supports this: `ProjectionType` is a plain name, `read_projection_page` on an unknown type returns no rows, and `RowSubscription` filters the feed by name. It also fixes the same silent failure for a type that doesn't exist yet at all. It reverses the projections-api decision that the registry lookup alone picks the kind of subscription.
