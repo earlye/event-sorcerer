@@ -16,8 +16,10 @@
 
 use std::fmt;
 
+use crate::kinds::is_subscription_kind;
 use crate::kinds::PROJECTION_ENTRY_DELETED;
 use crate::kinds::PROJECTION_ENTRY_UPSERTED;
+use crate::kinds::SUBSCRIPTION_KIND_PREFIX;
 
 use super::Bundle;
 use super::Headers;
@@ -414,7 +416,8 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// ([`crate::topic::gate_one_checks`]), that every projection write
 /// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
 /// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`], that no projection write
-/// carries [`ES_TTL`], and that no `projection-entry.upserted` carries [`ES_DELETED_BY`]. Adding
+/// carries [`ES_TTL`], that no `projection-entry.upserted` carries [`ES_DELETED_BY`], and that
+/// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`]. Adding
 /// a check here cannot change how an existing log entry replays. A new check goes here, not in
 /// [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
@@ -433,6 +436,15 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
         }
 
         let kind = part.headers.get(ES_EVENT_KIND);
+        // Reserved for the WebSocket's subscription control documents, which a client reads as
+        // events of these kinds. Unconditional, like the `es-meta-` header prefix, and not part
+        // of the optional allow-list, so that no logged event can pass for one.
+        if kind.is_some_and(|kind| is_subscription_kind(kind.trim())) {
+            out.push(Rejection::part(
+                index,
+                format!("{ES_EVENT_KIND} is under the reserved prefix {SUBSCRIPTION_KIND_PREFIX}"),
+            ));
+        }
         if kind.is_some_and(crate::topic::is_projection_entry) {
             if let Err(e) = crate::topic::source_index(&part.headers) {
                 out.push(Rejection::part(index, e));
@@ -860,6 +872,27 @@ mod tests {
                 "{report}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_a_part_kind_under_the_reserved_subscription_prefix() {
+        for kind in ["es.subscription.caught-up", "es.subscription.anything"] {
+            let mut part = good_part();
+            part.headers.set(ES_EVENT_KIND, kind);
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert_eq!(report.len(), 1, "{report}");
+            assert!(
+                report.to_string().contains("part 1: es-event-kind")
+                    && report
+                        .to_string()
+                        .contains("reserved prefix es.subscription."),
+                "{report}"
+            );
+        }
+        let mut near = good_part();
+        near.headers.set(ES_EVENT_KIND, "es.subscriptions");
+        assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
     }
 
     /// An unwrapped single event arrives with both kinds of header flattened together, but
