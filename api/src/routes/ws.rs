@@ -12,9 +12,10 @@
 //! - `es-meta-sub` is a subscription id, and `es-meta-req` a publish request id. The client
 //!   chooses both.
 //! - `es-meta-group` is the group that a request is for.
+//! - `es-meta-kind` says what a subscription is for: `events` or `projections` (ADR 0017).
 //! - `es-meta-topic` is the topic that a subscription is for. Without it, the subscription covers
 //!   the events of every topic in the group. A projection type's rows come only from a
-//!   subscription that names the type.
+//!   `projections` subscription that names the type.
 //! - `es-meta-since`, `es-meta-until` and `es-meta-length` bound a subscription, with the values
 //!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
 //! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
@@ -22,8 +23,11 @@
 //!
 //! The client sends:
 //!
-//! - `subscribe`, with `es-meta-sub`, `es-meta-group`, and optionally `es-meta-topic` and the
-//!   bounds.
+//! - `subscribe`, with `es-meta-sub`, `es-meta-group`, `es-meta-kind`, and optionally
+//!   `es-meta-topic` and the bounds. A subscribe without `es-meta-kind`, with a value other than
+//!   `events` or `projections` in it, with `projections` and no `es-meta-topic`, or with
+//!   `projections` and a topic that the registry does not list and that cannot name a projection
+//!   type, is `malformed`.
 //! - `unsubscribe`, with `es-meta-sub`. The server answers with `end`.
 //! - `publish`, with `es-meta-req` and `es-meta-group`. Its other headers and its body are what a
 //!   `POST /events/v1/{group}` request carries: one event's `es-*` headers, or a `Content-Type`
@@ -76,8 +80,8 @@
 //!
 //! # Projection types
 //!
-//! A `subscribe` whose `es-meta-topic` the registry lists as a projection type sets up a
-//! subscription to the type's rows instead (ADR 0010 decision 3). It takes no bounds: `since`,
+//! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
+//! projection type that `es-meta-topic` names (ADR 0010 decision 3). It takes no bounds: `since`,
 //! `since-part`, `until` or `length` on it is `malformed`. The server attaches the subscription
 //! to the group's live feed of applied projection writes first, then sends `current-rows`, then
 //! the current rows in `es-id` order, a page at a time. After each page it sends the writes that
@@ -116,10 +120,12 @@
 //! rows. A subscriber that is never sent them again keeps an expired row until it starts a new
 //! subscription.
 //!
-//! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
-//! that serves it. A member that has not yet applied the type's `topic.created` sets up an
-//! ordinary topic subscription, which sends no `current-rows`, then `caught-up`, and none of the
-//! type's rows.
+//! A `projections` subscribe sets up a row subscription even when the member does not know the
+//! type yet (it has not applied the type's `topic.created`, or no one has created the type). It
+//! sends `current-rows`, no rows, then `caught-up`, then the type's writes once they apply (ADR
+//! 0017). In a group whose first application entry did not declare the topic registry, no
+//! projection type can ever be created, so such a subscription sends `current-rows`,
+//! `caught-up`, and then nothing, and never ends by itself.
 //!
 //! The feed carries the group's projection writes of every type. The server reads it after each
 //! page of current rows, and then as writes arrive. A subscription that falls more than
@@ -133,6 +139,23 @@
 //!
 //! Each connection submits its publishes one at a time, in the order that they arrive, on a task
 //! of its own, so a slow commit does not hold up deliveries.
+//!
+//! # Wrong kind
+//!
+//! A subscription whose stated kind contradicts its topic ends with an `error` of code
+//! `wrong-kind`: an `events` subscription to a projection type, or a `projections` subscription
+//! to an event topic. A `subscribe` is refused that way when the member's registry already lists
+//! the topic as the other kind; a topic that the registry does not list contradicts neither kind.
+//! An open subscription ends that way when the member applies a registry write that makes its
+//! topic the other kind, such as a `topic.created`, or a topic auto-create when an event is
+//! published to a topic that the registry does not list.
+//!
+//! Each connection attaches to the live feed of each group that it has topic subscriptions in,
+//! and passes each registry write on it to those subscriptions; each checks the write against
+//! its own topic and kind. A checkpoint install, a connection that falls more than
+//! `PROJECTION_FEED_CAPACITY` writes behind the feed, or a registry write that cannot be read,
+//! can hide registry writes, so after any of them every topic subscription of the group looks
+//! its topic up in the registry again.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -159,6 +182,8 @@ use event_sorcerer_sdk::storage::event_store::Position;
 use event_sorcerer_sdk::storage::event_store::Until;
 use event_sorcerer_sdk::storage::projection::ProjectionRow;
 use event_sorcerer_sdk::storage::projection::ProjectionWrite;
+use event_sorcerer_sdk::storage::registry;
+use event_sorcerer_sdk::storage::registry::TopicEntry;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
@@ -188,6 +213,7 @@ const OP: &str = "es-meta-op";
 const SUB: &str = "es-meta-sub";
 const REQ: &str = "es-meta-req";
 const GROUP: &str = "es-meta-group";
+const KIND: &str = "es-meta-kind";
 const TOPIC: &str = "es-meta-topic";
 const SINCE: &str = "es-meta-since";
 const SINCE_PART: &str = "es-meta-since-part";
@@ -229,6 +255,9 @@ enum Code {
     UnknownSub,
     /// The subscription fell more than `subscription_lag_limit` events behind.
     Lagged,
+    /// The subscription's `es-meta-kind` contradicts its topic: `events` for a projection type,
+    /// or `projections` for an event topic.
+    WrongKind,
     /// The server failed.
     Internal,
 }
@@ -244,6 +273,7 @@ impl Code {
             Code::SubInUse => "sub-in-use",
             Code::UnknownSub => "unknown-sub",
             Code::Lagged => "lagged",
+            Code::WrongKind => "wrong-kind",
             Code::Internal => "internal",
         }
     }
@@ -323,6 +353,7 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
         turn: 0,
         applied: Arc::new(Notify::new()),
         watchers: BTreeMap::new(),
+        feeds: BTreeMap::new(),
     };
     loop {
         let wake_at = connection.wake_at();
@@ -418,6 +449,9 @@ struct Connection {
     /// One task per group that a subscription has named, forwarding `last_applied` changes to
     /// [`Self::applied`].
     watchers: BTreeMap<GroupId, JoinHandle<()>>,
+    /// The live feed of each group that a topic subscription is in, from which
+    /// [`Self::pass_registry_writes`] passes registry writes to the group's topic subscriptions.
+    feeds: BTreeMap<GroupId, broadcast::Receiver<Arc<ProjectionWrite>>>,
     publisher: JoinHandle<()>,
 }
 
@@ -494,22 +528,72 @@ impl Connection {
                 &format!("subscription {id:?} was already open; both have ended"),
             ));
         }
+        let value = required(doc, KIND, about)?;
+        let kind = Kind::parse(value).ok_or_else(|| {
+            error_document(
+                Code::Malformed,
+                about,
+                &format!(
+                    "{KIND} {value:?} is neither {:?} nor {:?}",
+                    Kind::Events.as_str(),
+                    Kind::Projections.as_str(),
+                ),
+            )
+        })?;
         let node = self.node(doc, about)?;
-        if let Some(topic) = doc.headers.get(TOPIC) {
-            let projection_type = node.projection_type_of(topic).await.map_err(|e| {
-                tracing::warn!(
-                    subscription = id,
-                    group = %node.group_id,
-                    topic,
-                    error = %e,
-                    "subscribe could not look up its topic"
-                );
-                error_document(Code::Internal, about, &format!("looking up {topic:?}: {e}"))
-            })?;
-            if let Some(projection_type) = projection_type {
-                return self.subscribe_to_rows(doc, id, node, projection_type);
+        let Some(topic) = doc.headers.get(TOPIC) else {
+            if kind == Kind::Projections {
+                return Err(error_document(
+                    Code::Malformed,
+                    about,
+                    &format!("{KIND} projections needs {TOPIC}"),
+                ));
+            }
+            return self.subscribe_to_events(doc, id, node, None);
+        };
+        // Attached before the lookup, so that a registry write that the lookup misses is still
+        // passed to the subscription.
+        self.attach_feed(&node);
+        let entry = node.lookup_topic(topic).await.map_err(|e| {
+            tracing::warn!(
+                subscription = id,
+                group = %node.group_id,
+                topic,
+                error = %e,
+                "subscribe could not look up its topic"
+            );
+            error_document(Code::Internal, about, &format!("looking up {topic:?}: {e}"))
+        })?;
+        if kind.contradicted_by_entry(entry.as_ref()) {
+            return Err(wrong_kind_error(id, &node, topic, kind));
+        }
+        match kind {
+            Kind::Events => self.subscribe_to_events(doc, id, node, Some(topic)),
+            Kind::Projections => {
+                let projection_type = match entry.and_then(|entry| entry.projection_type) {
+                    Some(projection_type) => projection_type,
+                    None => ProjectionType::new_or_registry(topic).map_err(|e| {
+                        error_document(
+                            Code::Malformed,
+                            about,
+                            &format!("{topic:?} cannot be a projection type: {e}"),
+                        )
+                    })?,
+                };
+                self.subscribe_to_rows(doc, id, node, projection_type)
             }
         }
+    }
+
+    /// Subscribes to the events of `topic`, or of every topic in the group when it is `None`.
+    fn subscribe_to_events(
+        &mut self,
+        doc: &Document,
+        id: &str,
+        node: Arc<EventSorcererNode>,
+        topic: Option<&str>,
+    ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        let about = Some(About::Sub(id));
         let range = topics::parse_range(&topics::RangeQuery {
             since: doc.headers.get(SINCE).map(str::to_string),
             until: doc.headers.get(UNTIL).map(str::to_string),
@@ -544,7 +628,7 @@ impl Connection {
         if range.length == Some(0) {
             return Ok(vec![end_document(id)]);
         }
-        let stage: Box<dyn DeliveryStage> = match doc.headers.get(TOPIC) {
+        let stage: Box<dyn DeliveryStage> = match topic {
             Some(topic) => Box::new(stage::Topic(topic.to_string())),
             None => Box::new(stage::WholeGroup),
         };
@@ -558,6 +642,7 @@ impl Connection {
             cursor,
             resume_after: cursor,
             caught_up: false,
+            kind_guard: topic.map(|topic| KindGuard::new(Kind::Events, topic)),
         });
         Ok(Vec::new())
     }
@@ -586,6 +671,7 @@ impl Connection {
         }
         self.watch(&node);
         self.row_subs.push(RowSubscription {
+            kind_guard: KindGuard::new(Kind::Projections, projection_type.name()),
             rows: RowStream::new(
                 id.to_string(),
                 node.group_id,
@@ -704,18 +790,61 @@ impl Connection {
         });
     }
 
+    /// Attaches to `node`'s live feed for [`Self::pass_registry_writes`], unless that is already
+    /// done.
+    fn attach_feed(&mut self, node: &EventSorcererNode) {
+        self.feeds
+            .entry(node.group_id)
+            .or_insert_with(|| node.projection_writes());
+    }
+
+    /// For each group: drops its feed if the group has no topic subscription left, and otherwise
+    /// hands what the feed holds to [`pass_feed`] with the kind guards of the group's topic
+    /// subscriptions.
+    fn pass_registry_writes(&mut self) {
+        let Self {
+            feeds,
+            subs,
+            row_subs,
+            ..
+        } = self;
+        feeds.retain(|group, feed| {
+            let mut guards = subs
+                .iter_mut()
+                .filter(|sub| sub.node.group_id == *group)
+                .filter_map(|sub| sub.kind_guard.as_mut())
+                .chain(
+                    row_subs
+                        .iter_mut()
+                        .filter(|sub| sub.node.group_id == *group)
+                        .map(|sub| &mut sub.kind_guard),
+                )
+                .peekable();
+            if guards.peek().is_none() {
+                return false;
+            }
+            if !feed.is_empty() {
+                pass_feed(*group, feed, &mut guards.collect::<Vec<_>>());
+            }
+            true
+        });
+    }
+
     fn has_work(&self) -> bool {
         self.subs.iter().any(Subscription::has_work)
             || self.row_subs.iter().any(RowSubscription::has_work)
+            || self.feeds.values().any(|feed| !feed.is_empty())
     }
 
     fn wake_at(&self) -> Option<Instant> {
         self.subs.iter().filter_map(|sub| sub.stage.wake_at()).min()
     }
 
-    /// One step of one subscription that has work, taking turns. Cancel-safe: nothing changes
-    /// until the subscription's store reads have finished.
+    /// One step of one subscription that has work, taking turns. Cancel-safe: until the store
+    /// reads finish, it only drains the connection's feeds into the kind guards, both of which
+    /// live in `self`, so a cancel loses nothing.
     async fn step(&mut self) -> Vec<Vec<u8>> {
+        self.pass_registry_writes();
         let events = self.subs.len();
         let count = events + self.row_subs.len();
         let Some(index) = (0..count)
@@ -775,6 +904,9 @@ struct Subscription {
     /// the start that `since` gave.
     resume_after: Option<Position>,
     caught_up: bool,
+    /// `Some` exactly for a topic subscription; `None` for a subscription to the whole group,
+    /// which has no topic to check.
+    kind_guard: Option<KindGuard>,
 }
 
 impl Subscription {
@@ -803,7 +935,11 @@ impl Subscription {
     }
 
     fn has_work(&self) -> bool {
-        !self.caught_up || self.bounded() || self.stopped() || self.behind(self.applied())
+        !self.caught_up
+            || self.bounded()
+            || self.stopped()
+            || self.kind_guard.as_ref().is_some_and(KindGuard::has_work)
+            || self.behind(self.applied())
     }
 
     /// Reads the next page past the cursor and offers it to the stage. Returns the documents to
@@ -816,6 +952,11 @@ impl Subscription {
         }
         if self.stopped() {
             return (vec![stopped_error(&self.id, &self.node)], true);
+        }
+        if let Some(guard) = self.kind_guard.as_mut() {
+            if let Some(error) = guard.settle(&self.id, &self.node).await {
+                return (vec![error], true);
+            }
         }
         let applied = self.applied();
         if !self.behind(applied) {
@@ -924,6 +1065,7 @@ impl Subscription {
 struct RowSubscription {
     node: Arc<EventSorcererNode>,
     rows: RowStream,
+    kind_guard: KindGuard,
 }
 
 /// The part of a [`RowSubscription`] that needs no node: its feed and its place in the current
@@ -954,7 +1096,7 @@ impl RowSubscription {
     }
 
     fn has_work(&self) -> bool {
-        self.rows.has_work() || self.stopped()
+        self.rows.has_work() || self.stopped() || self.kind_guard.has_work()
     }
 
     /// Reads the next page of current rows, if they are not all sent yet, and passes it to
@@ -963,6 +1105,9 @@ impl RowSubscription {
     async fn step(&mut self) -> (Vec<Vec<u8>>, bool) {
         if self.stopped() {
             return (vec![stopped_error(&self.rows.id, &self.node)], true);
+        }
+        if let Some(error) = self.kind_guard.settle(&self.rows.id, &self.node).await {
+            return (vec![error], true);
         }
         let page = match self.rows.next_page() {
             Some(after) => match self
@@ -1139,6 +1284,180 @@ fn row_sent(phase: &RowPhase, id: &str) -> bool {
     }
 }
 
+/// What a `subscribe` says it is for, in `es-meta-kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Events,
+    Projections,
+}
+
+impl Kind {
+    fn parse(value: &str) -> Option<Kind> {
+        [Kind::Events, Kind::Projections]
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Events => "events",
+            Kind::Projections => "projections",
+        }
+    }
+
+    /// Whether a topic contradicts this kind. `is_projection` says whether the topic is a
+    /// projection type.
+    fn contradicted_by(self, is_projection: bool) -> bool {
+        is_projection != (self == Kind::Projections)
+    }
+
+    /// Whether a topic with registry entry `entry` contradicts this kind. A topic that the
+    /// registry does not list contradicts neither kind.
+    fn contradicted_by_entry(self, entry: Option<&TopicEntry>) -> bool {
+        entry.is_some_and(|entry| self.contradicted_by(entry.projection_type.is_some()))
+    }
+}
+
+/// Whether a topic subscription's stated kind still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindCheck {
+    Holds,
+    /// The registry writes since the last check may have been missed: look the topic up again.
+    Recheck,
+    /// A registry write made the topic the other kind.
+    Contradicted,
+}
+
+/// A topic subscription's topic and stated kind, which it checks against each registry write
+/// that the connection passes it; see the module doc.
+struct KindGuard {
+    kind: Kind,
+    topic: String,
+    check: KindCheck,
+}
+
+impl KindGuard {
+    fn new(kind: Kind, topic: &str) -> Self {
+        Self {
+            kind,
+            topic: topic.to_string(),
+            check: KindCheck::Holds,
+        }
+    }
+
+    /// Records a registry write to `topic`. `is_projection` says whether the write made it a
+    /// projection type.
+    fn registry_write(&mut self, topic: &str, is_projection: bool) {
+        if topic == self.topic && self.kind.contradicted_by(is_projection) {
+            self.check = KindCheck::Contradicted;
+        }
+    }
+
+    /// Registry writes may have been missed.
+    fn recheck(&mut self) {
+        if self.check == KindCheck::Holds {
+            self.check = KindCheck::Recheck;
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.check != KindCheck::Holds
+    }
+
+    /// Looks the topic up again if a check is due. Returns the error that ends subscription
+    /// `sub`: `wrong-kind` if the kind is contradicted, or `internal` if the lookup failed.
+    /// Cancel-safe: the await comes first.
+    async fn settle(&mut self, sub: &str, node: &EventSorcererNode) -> Option<Vec<u8>> {
+        if self.check == KindCheck::Recheck {
+            let entry = match node.lookup_topic(&self.topic).await {
+                Ok(entry) => entry,
+                Err(e) => return Some(internal_error(sub, node, e)),
+            };
+            self.check = if self.kind.contradicted_by_entry(entry.as_ref()) {
+                KindCheck::Contradicted
+            } else {
+                KindCheck::Holds
+            };
+        }
+        if self.check != KindCheck::Contradicted {
+            return None;
+        }
+        tracing::info!(
+            subscription = %sub,
+            group = %node.group_id,
+            topic = %self.topic,
+            kind = self.kind.as_str(),
+            "ending a subscription because its topic became the other kind"
+        );
+        Some(wrong_kind_error(sub, node, &self.topic, self.kind))
+    }
+}
+
+/// Drains `feed` into `guards`, the kind guards of `group`'s topic subscriptions. Each guard
+/// checks each registry write against its own topic and kind. After a checkpoint install, a lag,
+/// or a registry write that cannot be read, every guard is told to look its topic up again.
+fn pass_feed(
+    group: GroupId,
+    feed: &mut broadcast::Receiver<Arc<ProjectionWrite>>,
+    guards: &mut [&mut KindGuard],
+) {
+    loop {
+        let write = match feed.try_recv() {
+            Ok(write) => write,
+            Err(TryRecvError::Lagged(missed)) => {
+                tracing::info!(
+                    %group,
+                    missed,
+                    "connection fell behind the projection feed; checking each topic \
+                     subscription's kind again"
+                );
+                guards.iter_mut().for_each(|guard| guard.recheck());
+                continue;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        };
+        match &*write {
+            ProjectionWrite::Upserted {
+                projection_type,
+                row,
+            } if projection_type.is_registry() => match registry::row_is_projection(row) {
+                Ok(is_projection) => guards
+                    .iter_mut()
+                    .for_each(|guard| guard.registry_write(&row.id, is_projection)),
+                Err(e) => {
+                    tracing::warn!(
+                        %group,
+                        error = %e,
+                        "could not read a registry write; checking each topic subscription's \
+                         kind again"
+                    );
+                    guards.iter_mut().for_each(|guard| guard.recheck());
+                }
+            },
+            ProjectionWrite::Replaced => {
+                guards.iter_mut().for_each(|guard| guard.recheck());
+            }
+            ProjectionWrite::Upserted { .. } | ProjectionWrite::Deleted { .. } => {}
+        }
+    }
+}
+
+/// The `wrong-kind` error that ends subscription `sub`, whose stated `kind` contradicts `topic`.
+fn wrong_kind_error(sub: &str, node: &EventSorcererNode, topic: &str, kind: Kind) -> Vec<u8> {
+    let group = node.group_id;
+    let (is, other) = match kind {
+        Kind::Events => ("a projection type", Kind::Projections),
+        Kind::Projections => ("an event topic", Kind::Events),
+    };
+    let message = format!(
+        "{topic:?} is {is} in group {group}, but subscription {sub:?} has {KIND} {}; subscribe \
+         with {KIND} {} instead",
+        kind.as_str(),
+        other.as_str(),
+    );
+    error_document(Code::WrongKind, Some(About::Sub(sub)), &message)
+}
+
 /// Has `node`'s group stopped on this instance?
 fn group_stopped(node: &EventSorcererNode) -> bool {
     node.raft.metrics().borrow().running_state.is_err()
@@ -1308,6 +1627,135 @@ mod tests {
         assert!(!row_sent(&after_m, "m0"));
         assert!(!row_sent(&after_m, "z"));
         assert!(row_sent(&RowPhase::Live, "z"));
+    }
+
+    /// `es-meta-kind` takes exactly `events` and `projections`.
+    #[test]
+    fn kind_parses_its_two_values() {
+        assert_eq!(Kind::parse("events"), Some(Kind::Events));
+        assert_eq!(Kind::parse("projections"), Some(Kind::Projections));
+        assert!(Kind::parse("Events").is_none());
+        assert!(Kind::parse("").is_none());
+    }
+
+    /// A projection type contradicts `events`, and an event topic contradicts `projections`.
+    #[test]
+    fn each_kind_is_contradicted_by_the_other_kind_of_topic() {
+        assert!(Kind::Events.contradicted_by(true));
+        assert!(!Kind::Events.contradicted_by(false));
+        assert!(Kind::Projections.contradicted_by(false));
+        assert!(!Kind::Projections.contradicted_by(true));
+        assert!(!Kind::Events.contradicted_by_entry(None));
+        assert!(!Kind::Projections.contradicted_by_entry(None));
+    }
+
+    /// Only a registry write to the guard's own topic that makes it the other kind contradicts
+    /// the guard.
+    #[test]
+    fn a_kind_guard_is_contradicted_only_by_its_own_topic_becoming_the_other_kind() {
+        let mut guard = KindGuard::new(Kind::Events, "orders");
+        guard.registry_write("orders", false);
+        guard.registry_write("widgets", true);
+        assert_eq!(guard.check, KindCheck::Holds);
+        assert!(!guard.has_work());
+        guard.registry_write("orders", true);
+        assert_eq!(guard.check, KindCheck::Contradicted);
+        assert!(guard.has_work());
+    }
+
+    fn registry_upserted(
+        projection_type: ProjectionType,
+        id: &str,
+        body: &[u8],
+    ) -> ProjectionWrite {
+        ProjectionWrite::Upserted {
+            projection_type,
+            row: ProjectionRow {
+                id: id.to_string(),
+                source_index: 1,
+                headers: Vec::new(),
+                body: body.to_vec(),
+                delete_after: None,
+                deleted_by: None,
+            },
+        }
+    }
+
+    /// Drains `writes` through `pass_feed` into one guard of kind `events` on topic `orders`,
+    /// and returns its check.
+    fn check_after(writes: Vec<ProjectionWrite>, capacity: usize) -> KindCheck {
+        let (sender, mut feed) = broadcast::channel(capacity);
+        for write in writes {
+            sender.send(Arc::new(write)).expect("send");
+        }
+        let mut guard = KindGuard::new(Kind::Events, "orders");
+        pass_feed(GroupId::nil(), &mut feed, &mut [&mut guard]);
+        guard.check
+    }
+
+    /// `pass_feed` contradicts a guard only with a registry write to its own topic that makes it
+    /// the other kind; it ignores a row of another type with the same id, a delete, and a
+    /// registry write to another topic. A registry write that cannot be read, a checkpoint
+    /// install, and a lag each ask the guard to look its topic up again.
+    #[test]
+    fn pass_feed_passes_registry_writes_and_asks_for_rechecks() {
+        let registry = ProjectionType::registry;
+        let widgets = || ProjectionType::new("widgets").expect("name");
+        let projection = br#"{"name":"orders","asProjection":true,"ttlMillis":null}"#;
+        let events = br#"{"name":"orders","asProjection":false,"ttlMillis":null}"#;
+        assert_eq!(
+            check_after(
+                vec![
+                    registry_upserted(widgets(), "orders", projection),
+                    ProjectionWrite::Deleted {
+                        projection_type: registry(),
+                        id: "orders".to_string(),
+                        source_index: 1,
+                        deleted_by: "x".to_string(),
+                    },
+                    registry_upserted(registry(), "other", projection),
+                    registry_upserted(registry(), "orders", events),
+                ],
+                16
+            ),
+            KindCheck::Holds
+        );
+        assert_eq!(
+            check_after(
+                vec![registry_upserted(registry(), "orders", projection)],
+                16
+            ),
+            KindCheck::Contradicted
+        );
+        assert_eq!(
+            check_after(
+                vec![registry_upserted(registry(), "orders", b"not json")],
+                16
+            ),
+            KindCheck::Recheck
+        );
+        assert_eq!(
+            check_after(vec![ProjectionWrite::Replaced], 16),
+            KindCheck::Recheck
+        );
+        let overflow = (0..4)
+            .map(|n| registry_upserted(widgets(), &n.to_string(), b"x"))
+            .collect();
+        assert_eq!(check_after(overflow, 2), KindCheck::Recheck);
+    }
+
+    /// A recheck asks a guard that holds to look its topic up again, and does not undo a
+    /// contradiction.
+    #[test]
+    fn a_recheck_does_not_undo_a_contradiction() {
+        let mut guard = KindGuard::new(Kind::Projections, "widgets");
+        guard.recheck();
+        assert_eq!(guard.check, KindCheck::Recheck);
+        assert!(guard.has_work());
+        guard.registry_write("widgets", false);
+        assert_eq!(guard.check, KindCheck::Contradicted);
+        guard.recheck();
+        assert_eq!(guard.check, KindCheck::Contradicted);
     }
 
     fn stream(writes: broadcast::Receiver<Arc<ProjectionWrite>>) -> RowStream {

@@ -309,7 +309,9 @@ impl StateMachineStore {
     }
 
     /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
-    /// out tombstones.
+    /// out tombstones. A type that the registry does not list as a projection type, because this
+    /// member has not applied its `topic.created` or no one has created it, has no table and no
+    /// rows. A listed type always has a table, so a listed type without one is an error.
     pub async fn read_projection_page(
         &self,
         projection_type: &ProjectionType,
@@ -317,6 +319,16 @@ impl StateMachineStore {
         limit: u64,
     ) -> anyhow::Result<Vec<ProjectionRow>> {
         let conn = self.db.read().await?;
+        if !projection::table_exists_for(&conn, projection_type)? {
+            let listed = registry::lookup(&conn, projection_type.name())?
+                .is_some_and(|entry| entry.projection_type.is_some());
+            anyhow::ensure!(
+                !listed,
+                "projection type {:?} is in the registry but has no table",
+                projection_type.name()
+            );
+            return Ok(Vec::new());
+        }
         projection::read_rows(&conn, projection_type, after, limit).map_err(anyhow::Error::from)
     }
 
@@ -1864,6 +1876,44 @@ pub(crate) mod tests {
             .read_projection_rows(&ProjectionType::new_or_registry(name).expect("name"))
             .await
             .expect("read rows")
+    }
+
+    /// A page of a type that the registry does not list is empty, not an error, so that a row
+    /// subscription to a type that this member does not know yet can send its empty snapshot
+    /// (ADR 0017). A listed type whose table is missing is an error.
+    #[tokio::test]
+    async fn a_page_of_an_unlisted_type_is_empty_and_of_a_listed_type_without_a_table_an_error() {
+        let mut store = open(&scratch_storage());
+        let unknown = ProjectionType::new("gadgets").expect("name");
+        assert_eq!(
+            store
+                .read_projection_page(&unknown, None, 10)
+                .await
+                .expect("read page"),
+            Vec::new()
+        );
+
+        store
+            .apply([entry(1, declaring(&["widgets"]))])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        let tx = store.db.begin().await.expect("begin");
+        tx.execute(Sql::new(format!("DROP TABLE {}", widgets.table())).expect("sql"))
+            .expect("drop");
+        tx.commit().expect("commit");
+        let error = store
+            .read_projection_page(&widgets, None, 10)
+            .await
+            .expect_err("a listed type without a table");
+        assert!(error.to_string().contains("no table"), "{error}");
+        assert_eq!(
+            store
+                .read_projection_page(&unknown, None, 10)
+                .await
+                .expect("read page"),
+            Vec::new()
+        );
     }
 
     /// A checkpoint carries every table that the registry lists, the registry's own included,
