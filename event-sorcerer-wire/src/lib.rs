@@ -1,10 +1,9 @@
-//! The wire codec that `event-sorcerer-sdk` and `client-sdk` depend on, and that `api` uses through
-//! `event_sorcerer_sdk::bundle`: the bundle format,
-//! the MIME documents of checkpoints and the WebSocket ([`document`]), Gate 1 ([`validate`]),
+//! The wire codec that `event-sorcerer-sdk` and `event-sorcerer-client-sdk` depend on: the bundle
+//! format, the MIME documents of checkpoints and the WebSocket ([`document`]), Gate 1 ([`validate`]),
 //! the topic control events ([`topic`]), the closed list of system event kinds ([`kinds`]) and
 //! the names that the client WebSocket uses ([`socket`]).
 //! It does not depend on the engine, so a thin client never compiles turso or openraft.
-//! `event_sorcerer_sdk::bundle` re-exports this crate.
+//! `event_sorcerer_sdk::bundle` re-exports this crate, which is how `api` uses it.
 //!
 //! The bundle wire format: a **bundle** is one multipart MIME message carrying 1 or more
 //! events, and is applied as exactly one RAFT log entry. See

@@ -11,7 +11,7 @@ This issue adds the ephemeral apprentice on top of it. An ephemeral
 apprentice is a client that keeps an in-memory local stream, so it acts
 as a session-scoped single-voter group of its own. The full design is
 in the "Two tiers: thin client and apprentice" section of the
-`client-sdk-crate` issue (`issue-019f6761-b0c8-...-client-sdk-crate.md`, moved to `issues/resolved/` once it closes). In short:
+`client-sdk-crate` issue (`issue-019f6761-b0c8-...-client-sdk-crate.md`; `issues/resolved/resolved-019f6761-b0c8-...` once it closes). The design:
 
 - The local stream is an in-memory bounded window that holds both
   published and received events, read by cursor.

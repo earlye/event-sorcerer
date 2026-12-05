@@ -379,7 +379,8 @@ impl<K: LogKind> EventBuilder<K> {
     /// Sets the event's `es-id`. Without it, [`EventBuilder::build`] mints a fresh UUIDv7.
     ///
     /// The server keeps the first event that it receives with a given `es-id` and reports any
-    /// later one as a duplicate, so publishing the same built event again is safe.
+    /// later one as a duplicate, so publishing the same built event again is safe. A projection
+    /// write is the exception: see [`Connection::send_events`](crate::Connection::send_events).
     ///
     /// On a builder from [`project_event`] or [`delete_projection_entry`], the `es-id` is the
     /// entity whose row the write replaces, so setting it here writes a different row.
@@ -443,8 +444,9 @@ pub fn system_event(kind: SystemKind, topic: impl Into<String>) -> EventBuilder<
 /// `projection_type` with this event's headers and body.
 ///
 /// `source_index` is the log index of the source event that the write was derived from. The
-/// server ignores a write whose source index is lower than that of the row it holds, so writes
-/// to one entity apply in source order whatever order they arrive in.
+/// server ignores a write whose source index is at or below that of the row it holds, so writes
+/// to one entity apply in source order whatever order they arrive in, and only the first write
+/// for an entity from one source index takes effect.
 pub fn project_event(
     projection_type: impl Into<String>,
     entity: Uuid,

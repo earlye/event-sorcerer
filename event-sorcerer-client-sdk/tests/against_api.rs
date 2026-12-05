@@ -94,6 +94,23 @@ async fn next(subscription: &mut es::Subscription) -> es::Event {
         .expect("the connection is open")
 }
 
+/// Declares the topic registry and the projection type `widgets`. Only the group's first entry
+/// may declare the registry, so this must be the first publish to the group.
+async fn declare_widgets(connection: &es::Connection) {
+    let created = |name: &str| -> es::Publishable {
+        es::system_event(es::SystemKind::TopicCreated, GROUP)
+            .body(format!(r#"{{"name":"{name}","asProjection":true}}"#))
+            .build()
+            .into()
+    };
+    connection
+        .send_events(group(), vec![created("es_topics"), created("widgets")])
+        .await
+        .expect("declare")
+        .into_result()
+        .expect("applied");
+}
+
 fn applied_index(published: &es::Published, part: usize) -> u64 {
     match &published.parts[part].outcome {
         es::Outcome::Applied {
@@ -339,19 +356,7 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
     let server = serve(dir.path()).await;
     let connection = es::connect(&server.url).await.expect("connect");
 
-    // Only the group's first entry may declare the topic registry.
-    let created = |name: &str| {
-        es::system_event(es::SystemKind::TopicCreated, GROUP)
-            .body(format!(r#"{{"name":"{name}","asProjection":true}}"#))
-            .build()
-            .into()
-    };
-    connection
-        .send_events(group(), vec![created("es_topics"), created("widgets")])
-        .await
-        .expect("declare")
-        .into_result()
-        .expect("applied");
+    declare_widgets(&connection).await;
 
     let entity = Uuid::now_v7();
     connection
@@ -409,4 +414,97 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
     };
     assert_eq!(*deleted.kind(), es::SystemKind::ProjectionEntryDeleted);
     assert_eq!(deleted.id(), entity);
+}
+
+#[tokio::test]
+async fn a_notifier_ends_ok_after_end_and_err_on_a_rejected_bundle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    declare_widgets(&connection).await;
+    connection
+        .send_events(group(), vec![user_event("jobs", "work").into()])
+        .await
+        .expect("publish");
+    let one = || es::SubscribeOptions {
+        length: Some(1),
+        ..Default::default()
+    };
+
+    let quiet = connection
+        .subscribe(group(), "jobs", one())
+        .expect("subscribe")
+        .notify_to(|_| None);
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, quiet)
+            .await
+            .expect("ends in time"),
+        Ok(())
+    );
+
+    // A user event on a projection type is rejected as the entry is applied, and the bundle is
+    // atomic, so the ack is rejected with it.
+    let rejecting = connection
+        .subscribe(group(), "jobs", one())
+        .expect("subscribe")
+        .notify_to(|event| match event {
+            es::Event::User(_) => Some((
+                es::AckOrNack::Ack,
+                vec![user_event("widgets", "misplaced").into()],
+            )),
+            _ => None,
+        });
+    let ended = tokio::time::timeout(TIMEOUT, rejecting)
+        .await
+        .expect("ends in time");
+    let Err(es::NotifyError::Publish(es::PublishError::Rejected(published))) = ended else {
+        panic!("a rejected bundle: {ended:?}");
+    };
+    assert!(published.rejected().is_some());
+}
+
+#[tokio::test]
+async fn a_notifier_publishes_only_the_follow_ons_of_a_projection_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    declare_widgets(&connection).await;
+    connection
+        .send_events(
+            group(),
+            vec![es::project_event("widgets", Uuid::now_v7(), 1)
+                .build()
+                .into()],
+        )
+        .await
+        .expect("write a row")
+        .into_result()
+        .expect("applied");
+
+    let mut derived = connection
+        .subscribe(group(), "derived", Default::default())
+        .expect("subscribe");
+    let notifier = connection
+        .subscribe(group(), "widgets", Default::default())
+        .expect("subscribe")
+        .notify_to(|event| match event {
+            es::Event::System(_) => Some((
+                es::AckOrNack::Ack,
+                vec![user_event("derived", "from-row").into()],
+            )),
+            _ => None,
+        });
+
+    // An ack of the row would be on `widgets` and rejected there, with the follow-on; the
+    // follow-on arriving shows that it was published alone.
+    let follow_on = loop {
+        match next(&mut derived).await {
+            es::Event::User(event) => break event,
+            es::Event::Meta(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(follow_on.kind().as_str(), "test.happened");
+    assert_eq!(follow_on.body(), b"from-row");
+    drop(notifier);
 }

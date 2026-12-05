@@ -71,8 +71,8 @@ pub enum Outcome {
     /// An event with the same `es-id` was already stored. `position` is where that copy sits,
     /// which may be in another topic, and is `None` if it had gone by the time the server looked.
     Duplicate { position: Option<PositionEntry> },
-    /// The event was rejected, for `reason`. In an atomic bundle, which is the default, every
-    /// event is rejected if any one is.
+    /// The event was rejected, for `reason`. This crate's bundles are atomic, so every event is
+    /// rejected if any one is.
     Rejected { reason: String },
 }
 
@@ -155,8 +155,8 @@ pub(crate) enum Incoming {
     Refused { req: String, error: ServerError },
     /// An event, or a meta event, for subscription `sub`.
     Delivery { sub: String, event: Event },
-    /// An `error` that names neither a subscription nor a request, or a document of an operation
-    /// that this crate does not know. Neither concerns anything this crate is waiting for.
+    /// A document of an operation that this crate does not know. It concerns nothing this crate
+    /// is waiting for.
     Ignored(String),
 }
 
@@ -188,7 +188,11 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
                     event: Event::Meta(MetaEvent::Error(error)),
                 },
                 (None, Some(req)) => Incoming::Refused { req, error },
-                (None, None) => Incoming::Ignored(format!("an error about nothing: {error}")),
+                // This crate names a request or subscription in everything it sends, so the
+                // server could not read what it was sent, and whoever sent it would wait forever.
+                (None, None) => {
+                    return Err(format!("the server could not read a document: {error}"))
+                }
             });
         }
         socket::OP_CAUGHT_UP => MetaEvent::CaughtUp,
@@ -661,6 +665,21 @@ mod tests {
             b"",
         );
         assert!(read(&doc).is_err());
+    }
+
+    /// The server sends this when it cannot read a document, so the request in it is lost.
+    #[test]
+    fn an_error_about_nothing_breaks_the_protocol() {
+        let doc = document(
+            &[],
+            &[("es-meta-op", "error"), ("es-meta-code", "malformed")],
+            b"bytes follow the Content-Length",
+        );
+        let read = read(&doc);
+        assert!(
+            matches!(&read, Err(why) if why.contains("Content-Length")),
+            "{read:?}"
+        );
     }
 
     #[test]

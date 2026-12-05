@@ -151,6 +151,28 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::document;
 use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
+use event_sorcerer_sdk::bundle::socket::CODE;
+use event_sorcerer_sdk::bundle::socket::DELETE_AFTER;
+use event_sorcerer_sdk::bundle::socket::GROUP;
+use event_sorcerer_sdk::bundle::socket::INGESTED_AT;
+use event_sorcerer_sdk::bundle::socket::LENGTH;
+use event_sorcerer_sdk::bundle::socket::LOG_INDEX;
+use event_sorcerer_sdk::bundle::socket::OP;
+use event_sorcerer_sdk::bundle::socket::OP_CAUGHT_UP;
+use event_sorcerer_sdk::bundle::socket::OP_CURRENT_ROWS;
+use event_sorcerer_sdk::bundle::socket::OP_END;
+use event_sorcerer_sdk::bundle::socket::OP_ERROR;
+use event_sorcerer_sdk::bundle::socket::OP_PUBLISH;
+use event_sorcerer_sdk::bundle::socket::OP_PUBLISHED;
+use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBE;
+use event_sorcerer_sdk::bundle::socket::OP_UNSUBSCRIBE;
+use event_sorcerer_sdk::bundle::socket::PART;
+use event_sorcerer_sdk::bundle::socket::REQ;
+use event_sorcerer_sdk::bundle::socket::SINCE;
+use event_sorcerer_sdk::bundle::socket::SINCE_PART;
+use event_sorcerer_sdk::bundle::socket::SUB;
+use event_sorcerer_sdk::bundle::socket::TOPIC;
+use event_sorcerer_sdk::bundle::socket::UNTIL;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::end_of;
@@ -182,12 +204,6 @@ use super::Groups;
 mod stage;
 
 use stage::DeliveryStage;
-
-use event_sorcerer_sdk::bundle::socket::{
-    CODE, DELETE_AFTER, GROUP, INGESTED_AT, LENGTH, LOG_INDEX, OP, OP_CAUGHT_UP, OP_CURRENT_ROWS,
-    OP_END, OP_ERROR, OP_PUBLISH, OP_PUBLISHED, OP_SUBSCRIBE, OP_UNSUBSCRIBE, PART, REQ, SINCE,
-    SINCE_PART, SUB, TOPIC, UNTIL,
-};
 
 /// The default for `subscription_lag_limit`: how many events a live subscription may fall behind
 /// before it is dropped with `lagged`.

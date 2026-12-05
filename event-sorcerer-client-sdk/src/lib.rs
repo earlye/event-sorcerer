@@ -89,6 +89,7 @@ pub use connection::ConnectError;
 pub use connection::Connection;
 pub use connection::ConnectionError;
 pub use connection::Notifier;
+pub use connection::NotifyError;
 pub use connection::PublishError;
 pub use connection::Scope;
 pub use connection::Since;
