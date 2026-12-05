@@ -188,8 +188,9 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
                     event: Event::Meta(MetaEvent::Error(error)),
                 },
                 (None, Some(req)) => Incoming::Refused { req, error },
-                // This crate names a request or subscription in everything it sends, so the
-                // server could not read what it was sent, and whoever sent it would wait forever.
+                // Everything this crate sends names a request or subscription. An error that
+                // names neither means that the server could not read one of our documents, and
+                // its sender would wait forever, so treat it as a protocol error.
                 (None, None) => {
                     return Err(format!("the server could not read a document: {error}"))
                 }

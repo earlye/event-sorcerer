@@ -508,3 +508,30 @@ async fn a_notifier_publishes_only_the_follow_ons_of_a_projection_row() {
     assert_eq!(follow_on.body(), b"from-row");
     drop(notifier);
 }
+
+#[tokio::test]
+async fn a_notifier_ends_with_the_error_that_ends_its_subscription() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    let (seen, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let notifier = connection
+        .subscribe(Uuid::now_v7(), es::Scope::WholeGroup, Default::default())
+        .expect("subscribe")
+        .notify_to(move |event| {
+            let _ = seen.send(event.kind().to_string());
+            None
+        });
+    let ended = tokio::time::timeout(TIMEOUT, notifier)
+        .await
+        .expect("ends in time");
+    let Err(es::NotifyError::Subscription(error)) = ended else {
+        panic!("the subscription's error: {ended:?}");
+    };
+    assert_eq!(error.code, es::ErrorCode::UnknownGroup);
+    // The callback saw the error before the task ended with it.
+    assert_eq!(
+        seen_rx.try_recv().as_deref(),
+        Ok(es::MetaKind::Error.as_str())
+    );
+}

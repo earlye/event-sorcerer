@@ -371,34 +371,38 @@ impl Subscription {
         let task = tokio::spawn(async move {
             while let Some(delivery) = self.next().await {
                 let event = delivery.map_err(NotifyError::Connection)?;
-                let failed = match &event {
-                    Event::Meta(MetaEvent::Error(error)) => Some(error.clone()),
-                    _ => None,
-                };
-                let acked = match &event {
-                    Event::Meta(_) => None,
-                    Event::System(e) => in_log(e),
-                    Event::User(e) => in_log(e),
-                };
-                if let Some((ack_or_nack, follow_ons)) = callback(event) {
-                    let published = match acked {
-                        Some((id, topic)) => Some(
-                            self.shared
-                                .reply(self.group, ack_or_nack, id, &topic, follow_ons)
-                                .await?,
-                        ),
-                        None if follow_ons.is_empty() => None,
-                        None => Some(self.shared.send_events(self.group, follow_ons).await?),
-                    };
-                    if let Some(published) = published {
-                        published.into_result()?;
+                // How the subscription ends, if this event ends it, and what can be acked.
+                let (ending, acked) = match &event {
+                    Event::Meta(MetaEvent::End) => (Some(Ok(())), None),
+                    Event::Meta(MetaEvent::Error(error)) => {
+                        (Some(Err(NotifyError::Subscription(error.clone()))), None)
                     }
+                    Event::Meta(_) => (None, None),
+                    Event::System(e) => (None, in_log(e)),
+                    Event::User(e) => (None, in_log(e)),
+                };
+                match (callback(event), acked) {
+                    (Some((ack_or_nack, follow_ons)), Some((id, topic))) => {
+                        self.shared
+                            .reply(self.group, ack_or_nack, id, &topic, follow_ons)
+                            .await?
+                            .into_result()?;
+                    }
+                    (Some((_, follow_ons)), None) if !follow_ons.is_empty() => {
+                        self.shared
+                            .send_events(self.group, follow_ons)
+                            .await?
+                            .into_result()?;
+                    }
+                    _ => {}
                 }
-                if let Some(error) = failed {
-                    return Err(NotifyError::Subscription(error));
+                if let Some(ending) = ending {
+                    return ending;
                 }
             }
-            Ok(())
+            // The queue ended without `End`, `Error` or a connection error, so the task that
+            // drives the socket stopped without saying why.
+            Err(NotifyError::Connection(ConnectionError::Closed))
         });
         Notifier { task }
     }
@@ -432,7 +436,9 @@ pub struct Notifier {
 pub enum NotifyError {
     /// The server ended the subscription with [`MetaEvent::Error`]. The callback saw it first.
     Subscription(ServerError),
-    /// The connection was lost.
+    /// The connection was lost while the task waited for an event. If it is lost while a publish
+    /// waits for its answer, the task ends with `Publish(PublishError::Connection(_))` instead,
+    /// because that publish may have committed.
     Connection(ConnectionError),
     /// Publishing what the callback returned failed, or the group rejected it
     /// ([`PublishError::Rejected`]).
@@ -560,8 +566,9 @@ pub enum PublishError {
     NotInLog,
     /// The server answered the publish with an `error`. Nothing was committed, except after an
     /// [`ErrorCode::Internal`](crate::ErrorCode::Internal) error, which the server can send after
-    /// the commit. Publishing the same events again is safe either way; calling
-    /// [`Subscription::ack`] again is not, because each call makes a new ack event.
+    /// the commit. Publishing the same events again is safe either way. Calling
+    /// [`Subscription::ack`] again after an `internal` error can log a second ack, because each
+    /// call makes a new ack event.
     Refused(ServerError),
     /// The server answered, but this crate cannot read the answer. The publish may have
     /// committed.
