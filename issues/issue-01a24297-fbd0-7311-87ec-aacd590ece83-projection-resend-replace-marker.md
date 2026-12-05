@@ -29,3 +29,9 @@ is new protocol behaviour, so it needs a grill first.
   and the module docs that describe this gap.
 - `docs/adr/0010-topics-and-projection-types-are-one-concept.md`
 - `docs/adr/0012-one-multiplexed-websocket-per-client.md`
+
+## Grill Log
+
+### 2026-12-04
+
+- Q: What should the client do between the start marker and `caught-up`? — A: Mark and sweep. On the start marker the client marks every row it holds as unconfirmed but keeps showing them; an upsert confirms its row, a delete removes it; on `caught-up` the client drops every row still unconfirmed. A second start marker before `caught-up` marks everything again. Rejected: clearing the copy on the start marker, because the view would be empty or partial until `caught-up`. The start marker precedes the initial pass too, not only resends, so clients have one code path.
