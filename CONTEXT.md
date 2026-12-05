@@ -61,6 +61,12 @@ sense needs no bootstrap. The second does: only the group's first
 application entry, normally its bootstrap bundle, can declare the
 registry, and a group whose first entry does not declare it never has
 registry rows (ADR 0013).
+A `topic.created` for a topic that already has a row is Applied as a
+no-op when its `asProjection`, `ttlMillis` and `tombstoneTtlMillis`
+match the row exactly. Nothing is stored and the row does not change.
+One whose attributes differ is Rejected; `topic.changed` is how a
+topic's TTLs change. So a writer can declare its topic each time it
+starts.
 A third case is a control submission that
 names a real topic but is never stored in it. A TTL chunk is today's
 only instance: its `es-topic` is the group-topic, a real stream, but
