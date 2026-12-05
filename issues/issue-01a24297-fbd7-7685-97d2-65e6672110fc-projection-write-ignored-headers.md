@@ -2,7 +2,7 @@
 
 ## Context
 
-Filed on behalf of the projections-api session after PR #48 merged. PR #48 implemented ADR 0010 projection types. The design history is in `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md` (Grill Logs 2026-12-03 and 2026-12-04), and `api/src/routes/ws.rs`'s module docs list the known gaps.
+Filed on behalf of the projections-api session after PR #48 merged. PR #48 implemented ADR 0010 projection types. The design history is in `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md` (Grill Logs 2026-12-03 and 2026-12-04); its lines 73-75 record the `es-ttl` gap.
 
 Two headers on projection writes are accepted, have no effect, and are
 stored and returned on reads:
@@ -14,15 +14,37 @@ stored and returned on reads:
 
 A reader sees these values and could take them to mean something.
 
-## Decision needed
+## Decision
 
-For each header, choose one:
+Reject both at Gate 1, in `gate_one_only_checks`
+(`event-sorcerer-sdk/src/bundle/validate.rs`), next to the existing
+event-type checks for `es-source-index` and `es-deleted-by`:
 
-1. Reject the write at Gate 1.
-2. Accept it, but drop the header from the stored row.
+- `es-ttl` on `projection-entry.upserted` or `.deleted` → reject.
+- `es-deleted-by` on `projection-entry.upserted` → reject.
+
+Rejected alternative: accept the write and drop the header. That
+silently discards a value that the writer set, so the writer could
+believe that a TTL took effect.
+
+The check goes in `gate_one_only_checks`, not `structural_checks`,
+because Gate 2 re-runs `structural_checks` on replay. Rows already
+stored with these headers keep replaying; only new writes are refused.
+
+No writer in the repo sends either header on a projection write. The
+test at `validate.rs:1103-1107` asserts that an upsert ignores
+`es-deleted-by`; it flips to expect a rejection.
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/bundle/validate.rs` — Gate 1 validation.
+- `event-sorcerer-sdk/src/bundle/validate.rs` — Gate 1 validation
+  (`gate_one_only_checks`).
 - `api/src/routes/topics.rs` — projection reads that return the stored
   headers.
+
+## Grill Log
+
+### 2026-12-04
+
+- Q: Reject at Gate 1, or accept and drop, for `es-ttl` on projection
+  writes and `es-deleted-by` on upserts? — A: Reject both at Gate 1.
