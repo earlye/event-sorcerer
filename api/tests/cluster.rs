@@ -298,9 +298,10 @@ async fn three_node_convergence_and_leader_failover() {
     let (resp, leader) = submit_on_leader(&members, one_event(b"hello"))
         .await
         .expect("submit");
+    let leader_id = leader.id;
     let leader_idx = nodes
         .iter()
-        .position(|n| n.id == leader.id)
+        .position(|n| n.id == leader_id)
         .expect("leader is one of our 3 nodes");
     assert!(resp.index > 0);
     assert_eq!(resp.parts.len(), 1);
@@ -2016,20 +2017,7 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
     assert_eq!(response.parts[0].outcome, Outcome::Applied);
 
     // Every member records the purge from the request's own entry, before any chunk exists.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut recorded = 0;
-            for n in &nodes {
-                recorded += n.node.ongoing_purges().await.expect("purges").len();
-            }
-            if recorded == nodes.len() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the purge was not recorded on every member");
+    wait_for_purge_on_every_member(&nodes).await;
 
     // The pass proposes two chunks. If the leader changes between them, the repeat proposes only
     // the chunk that remains, so the pass's count is not checked here; the tallies below show
@@ -2232,20 +2220,7 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
     .await
     .expect("submit the request");
     // Wait until every member records the purge, so that a leader elected from here on has it.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut recorded = 0;
-            for n in &nodes {
-                recorded += n.node.ongoing_purges().await.expect("purges").len();
-            }
-            if recorded == nodes.len() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the purge was not recorded on every member");
+    wait_for_purge_on_every_member(&nodes).await;
     let (proposed, leader) = on_leader(&members, |leader| async move {
         PurgeManager::new(leader.node.clone()).run_once().await
     })
@@ -2349,6 +2324,24 @@ async fn bootstrap_group<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
     agreed_leader(nodes).await
 }
 
+/// Waits until every node in `nodes` records exactly one ongoing purge.
+async fn wait_for_purge_on_every_member(nodes: &[TestNode]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut recorded = 0;
+            for n in nodes {
+                recorded += n.node.ongoing_purges().await.expect("purges").len();
+            }
+            if recorded == nodes.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the purge was not recorded on every member");
+}
+
 /// Waits until every node in `nodes` names the same leader, and that leader is one of them.
 async fn agreed_leader<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2391,8 +2384,9 @@ fn is_forward_to_leader(error: &anyhow::Error) -> bool {
 /// While `not_the_leader` says that the result is such a refusal, this waits until the nodes agree
 /// on a leader again and repeats `request` there, until `LEADER_RETRY_DEADLINE` runs out.
 ///
-/// `request` should make at most one write: when a later write in it is refused, the earlier ones
-/// stay committed, and the repeat starts from the state that they left.
+/// When `request` makes more than one write and a later one is refused, the earlier ones stay
+/// committed, and the repeat starts from the state that they left; a caller that does this must
+/// not depend on what the repeat returns.
 async fn retry_on_leader<'a, R, Fut>(
     nodes: &[&'a TestNode],
     mut request: impl FnMut(&'a TestNode) -> Fut,
