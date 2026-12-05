@@ -1979,11 +1979,11 @@ duplicated here. Filtering is not built yet.
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not
 history.** A projection type is a topic, so a `subscribe` that names
-it works the same way, except that it says `es-meta-kind: projections`
-(`docs/adr/0017-a-subscribe-states-its-kind.md`) and what flows
-differs. An applied
-`projection-entry.upserted` replaces a row in `{type}_projections` and
-leaves no `es_events` row
+it works the same way, with two differences: it says
+`es-meta-kind: projections`
+(`docs/adr/0017-a-subscribe-states-its-kind.md`), and what flows is
+different. An applied `projection-entry.upserted` replaces a row in
+`{type}_projections` and leaves no `es_events` row
 (Core model > Projections), so there is no upsert history to page
 through with `since`. The subscriber first receives the type's
 current rows, then `projection-entry.upserted` and

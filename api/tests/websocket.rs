@@ -907,6 +907,36 @@ async fn one_socket_subscribes_to_two_groups() {
     }
 }
 
+/// A topic created as a projection type in one group does not end an `events` subscription to a
+/// topic of the same name in another group on the same connection.
+#[tokio::test]
+async fn a_registry_write_in_one_group_leaves_another_groups_subscriptions_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve_with(
+        dir.path(),
+        &[GROUP, OTHER_GROUP],
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    )
+    .await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", OTHER_GROUP),
+            ("es-meta-topic", WIDGETS),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let id = Uuid::now_v7().to_string();
+    server.publish_to(OTHER_GROUP, WIDGETS, &id, "one").await;
+    assert_event(&receive(&mut socket).await, "s1", &id);
+}
+
 /// When a group's raft stops, its subscriptions end with `unavailable`.
 #[tokio::test]
 async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {

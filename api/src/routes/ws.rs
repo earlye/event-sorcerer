@@ -779,11 +779,9 @@ impl Connection {
             .or_insert_with(|| node.projection_writes());
     }
 
-    /// Drops the feed of each group that has no topic subscription left. Then passes each
-    /// registry write on the remaining feeds to that group's topic subscriptions, which each
-    /// check it against their own topic and kind. After a checkpoint install, a feed that
-    /// lagged, or a registry write that cannot be read, it tells each of those subscriptions to
-    /// look its topic up again.
+    /// For each group: drops its feed if the group has no topic subscription left, and otherwise
+    /// hands what the feed holds to [`pass_feed`] with the kind guards of the group's topic
+    /// subscriptions.
     fn pass_registry_writes(&mut self) {
         let Self {
             feeds,
@@ -792,7 +790,7 @@ impl Connection {
             ..
         } = self;
         feeds.retain(|group, feed| {
-            let mut guards: Vec<&mut KindGuard> = subs
+            let mut guards = subs
                 .iter_mut()
                 .filter(|sub| sub.node.group_id == *group)
                 .filter_map(|sub| sub.kind_guard.as_mut())
@@ -802,11 +800,13 @@ impl Connection {
                         .filter(|sub| sub.node.group_id == *group)
                         .map(|sub| &mut sub.kind_guard),
                 )
-                .collect();
-            if guards.is_empty() {
+                .peekable();
+            if guards.peek().is_none() {
                 return false;
             }
-            pass_feed(*group, feed, &mut guards);
+            if !feed.is_empty() {
+                pass_feed(*group, feed, &mut guards.collect::<Vec<_>>());
+            }
             true
         });
     }
@@ -822,8 +822,8 @@ impl Connection {
     }
 
     /// One step of one subscription that has work, taking turns. Cancel-safe: until the store
-    /// reads finish, it changes only the kind guards, which live in `self`, so a cancel loses
-    /// nothing.
+    /// reads finish, it only drains the connection's feeds into the kind guards, both of which
+    /// live in `self`, so a cancel loses nothing.
     async fn step(&mut self) -> Vec<Vec<u8>> {
         self.pass_registry_writes();
         let events = self.subs.len();
@@ -1305,8 +1305,17 @@ impl KindGuard {
                 KindCheck::Holds
             };
         }
-        (self.check == KindCheck::Contradicted)
-            .then(|| wrong_kind_error(sub, node, &self.topic, self.kind))
+        if self.check != KindCheck::Contradicted {
+            return None;
+        }
+        tracing::info!(
+            subscription = %sub,
+            group = %node.group_id,
+            topic = %self.topic,
+            kind = self.kind.as_str(),
+            "ending a subscription because its topic became the other kind"
+        );
+        Some(wrong_kind_error(sub, node, &self.topic, self.kind))
     }
 }
 
@@ -1578,6 +1587,77 @@ mod tests {
         guard.registry_write("orders", true);
         assert_eq!(guard.check, KindCheck::Contradicted);
         assert!(guard.has_work());
+    }
+
+    fn upserted(projection_type: ProjectionType, id: &str, body: &[u8]) -> ProjectionWrite {
+        ProjectionWrite::Upserted {
+            projection_type,
+            row: ProjectionRow {
+                id: id.to_string(),
+                source_index: 1,
+                headers: Vec::new(),
+                body: body.to_vec(),
+                delete_after: None,
+                deleted_by: None,
+            },
+        }
+    }
+
+    /// Drains `writes` through `pass_feed` into one guard of kind `events` on topic `orders`,
+    /// and returns its check.
+    fn check_after(writes: Vec<ProjectionWrite>, capacity: usize) -> KindCheck {
+        let (sender, mut feed) = broadcast::channel(capacity);
+        for write in writes {
+            sender.send(Arc::new(write)).expect("send");
+        }
+        let mut guard = KindGuard::new(Kind::Events, "orders");
+        pass_feed(GroupId::nil(), &mut feed, &mut [&mut guard]);
+        guard.check
+    }
+
+    /// `pass_feed` contradicts a guard only with a registry write to its own topic that makes it
+    /// the other kind; it ignores a row of another type with the same id, a delete, and a
+    /// registry write to another topic. A registry write that cannot be read, a checkpoint
+    /// install, and a lag each ask the guard to look its topic up again.
+    #[test]
+    fn pass_feed_passes_registry_writes_and_asks_for_rechecks() {
+        let registry = ProjectionType::registry;
+        let widgets = || ProjectionType::new("widgets").expect("name");
+        let projection = br#"{"name":"orders","asProjection":true,"ttlMillis":null}"#;
+        let events = br#"{"name":"orders","asProjection":false,"ttlMillis":null}"#;
+        assert_eq!(
+            check_after(
+                vec![
+                    upserted(widgets(), "orders", projection),
+                    ProjectionWrite::Deleted {
+                        projection_type: registry(),
+                        id: "orders".to_string(),
+                        source_index: 1,
+                        deleted_by: "x".to_string(),
+                    },
+                    upserted(registry(), "other", projection),
+                    upserted(registry(), "orders", events),
+                ],
+                16
+            ),
+            KindCheck::Holds
+        );
+        assert_eq!(
+            check_after(vec![upserted(registry(), "orders", projection)], 16),
+            KindCheck::Contradicted
+        );
+        assert_eq!(
+            check_after(vec![upserted(registry(), "orders", b"not json")], 16),
+            KindCheck::Recheck
+        );
+        assert_eq!(
+            check_after(vec![ProjectionWrite::Replaced], 16),
+            KindCheck::Recheck
+        );
+        let overflow = (0..4)
+            .map(|n| upserted(widgets(), &n.to_string(), b"x"))
+            .collect();
+        assert_eq!(check_after(overflow, 2), KindCheck::Recheck);
     }
 
     /// A recheck asks a guard that holds to look its topic up again, and does not undo a

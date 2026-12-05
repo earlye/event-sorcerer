@@ -4,7 +4,7 @@ Every `/ws/v1` subscribe carries a required `es-meta-kind` header whose value is
 `events` or `projections`. The member sets up that kind of subscription whether
 or not it knows the topic yet. It no longer picks the kind by looking the topic
 up in the registry. This reverses the projections-api decision that the
-registry lookup alone decides
+registry lookup alone picks the kind of subscription
 (`issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md`).
 
 Settled while grilling
