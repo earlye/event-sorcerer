@@ -458,3 +458,10 @@ This closes out `client-sdk-crate`'s design work.
   it did not turn out well. Hand-write the Rust `client-sdk` instead,
   reversing the 2026-07-27 decision. This issue is no longer blocked by
   `cross-language-sdk-generation`.
+- Q: Where does `client-sdk` get the codec? It lives today in
+  `event-sorcerer-sdk/src/bundle/` (`Bundle`, the `es-*` header
+  constants, `document.rs`, `validate.rs`), not in a wire crate. — A:
+  Extract `bundle` into a new `event-sorcerer-wire` crate as part of
+  this issue, as the 2026-07-16 entry planned. `event-sorcerer-sdk`,
+  `api` and `client-sdk` all depend on it, so a thin client never
+  compiles turso or openraft.
