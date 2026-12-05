@@ -79,7 +79,9 @@ The reasons:
   projector re-reads the `metrics` topic that remains and compares the result with the rows of
   the `health` projection. Its verdicts depend only on each node's latest sample and on samples
   from the last few intervals, so samples older than 14 days do not change them. A node with no
-  sample left is simply not re-judged, and its row stands. Each write's `es-source-index` is the
+  sample left is judged from a fresh leader view if the membership still names it, and its row
+  stands if no fresh leader view is held. If the held leader view leaves the node out, its row
+  is tombstoned. Each write's `es-source-index` is the
   projector's `last_applied` index, not a sample's. Each write is itself a later log entry, so
   the index grows across writes, rebuilds and leader changes, and the ordering guard does not
   drop a newer verdict. A new leader that has not yet applied its predecessor's last write may

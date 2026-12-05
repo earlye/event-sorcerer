@@ -22,8 +22,8 @@
 //! - a `projection-entry.deleted` leaves a tombstone over a live row whose node the held leader
 //!   view does not count as a member, whether or not that view is fresh. Its `es-deleted-by` is
 //!   the `es-id` of the leader sample held when the fold first saw the node outside the
-//!   membership, or, when the fold has never seen the node outside the membership because the
-//!   node has no sample of its own, the `es-id` of the held leader sample.
+//!   membership. A node with no sample of its own is never seen that way, so its tombstone uses
+//!   the `es-id` of the held leader sample.
 //!
 //! Every write's `es-source-index` is the projector's `last_applied` raft index at the time of
 //! the write. Each write is itself a later log entry, so the index grows across writes, rebuilds
@@ -1104,6 +1104,40 @@ mod tests {
         rows.health.remove(&id(4));
         rows.live.remove(&id(4));
         assert!(fold.writes(&rows, 13).is_empty());
+    }
+
+    #[test]
+    fn a_removed_node_is_tombstoned_when_the_held_leader_view_is_stale() {
+        let mut fold = HealthFold::new(GROUP, config());
+        feed(&mut fold, sample(4, 1_000, Role::Learner));
+        let leader = leader_sample(1_000, &[], &[]);
+        let deleted_by = event_id(&leader);
+        feed(&mut fold, leader);
+        let mut health = fold.health();
+        let mut gone = health[&id(3)].clone();
+        gone.node_id = id(4);
+        health.insert(id(4), gone);
+        let rows = HealthRows::from(health);
+        // A later sample from node 2 makes the leader sample at 1_000 older than `stale_after`.
+        feed(&mut fold, sample(2, 60_000, Role::Follower));
+
+        let writes = fold.writes(&rows, 12);
+        let tombstones: Vec<_> = writes
+            .iter()
+            .filter(|part| {
+                header(part, bundle::ES_EVENT_KIND) == Some(topic::PROJECTION_ENTRY_DELETED)
+            })
+            .collect();
+        assert_eq!(tombstones.len(), 1);
+        let part = tombstones[0];
+        assert_eq!(
+            header(part, bundle::ES_ID),
+            Some(id(4).to_string().as_str())
+        );
+        assert_eq!(
+            header(part, bundle::ES_DELETED_BY),
+            Some(deleted_by.to_string().as_str())
+        );
     }
 
     #[test]
