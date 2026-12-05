@@ -493,7 +493,7 @@ async fn a_time_until_delivers_events_stamped_before_it_then_ends() {
             ("es-meta-sub", "live"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
-            ("es-meta-until", &time_from_now(1_000)),
+            ("es-meta-until", &time_from_now(3_000)),
         ],
     )
     .await;

@@ -1948,9 +1948,9 @@ period exists because `es-ingested-at` is the leader's clock reading,
 taken before the entry commits: a timer at `until` itself would drop an
 entry that is still going through consensus, or one stamped by a leader
 whose clock runs behind the clock of the server that holds the
-subscription. An entry
-that takes longer than the grace period, or a larger clock difference,
-can still be missed. Zero turns the grace period off
+subscription. An entry that takes longer than the grace period, or a
+larger clock difference, can still be missed. Zero turns the grace
+period off
 (`docs/adr/0012-one-multiplexed-websocket-per-client.md#time-until-deadline`).
 
 **A slow subscriber is dropped, not buffered without bound.** Beyond

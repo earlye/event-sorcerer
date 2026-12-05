@@ -74,8 +74,7 @@
 //! missed. A grace of zero ends the subscription as soon as the clock passes `until`. A
 //! subscription whose deadline has already passed when it starts ends right after its history,
 //! with no `caught-up`. The server turns the deadline into a timer once, when the subscription
-//! starts, so a change to the wall clock after that does not move it. A deadline too far off for
-//! [`Instant`] to hold is never reached, so such a subscription ends only on an event.
+//! starts, so a change to the wall clock after that does not move it.
 //!
 //! A subscription that falls more than `subscription_lag_limit` events behind after `caught-up`
 //! is sent `error` with code `lagged`, and is dropped. The error carries an `es-meta-log-index`
@@ -148,7 +147,7 @@
 //! of its own, so a slow commit does not hold up deliveries. Publishes on one connection therefore
 //! commit in the order sent. A client that needs more throughput can bundle events into one
 //! publish, open another connection, or use `POST /events/v1/{group}`, which runs requests in
-//! parallel; neither of the last two orders its publishes.
+//! parallel. There is no ordering between connections, nor between `POST` requests.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -580,7 +579,8 @@ impl Connection {
                 if wait.is_zero() {
                     Some(Deadline::Reached(applied_index(&node)))
                 } else {
-                    // `None` when the deadline is too far off for an `Instant`; it is never reached.
+                    // Guards against overflow; the wait is capped at `i64::MAX` milliseconds, so
+                    // on common platforms this is always `Some`.
                     Instant::now().checked_add(wait).map(Deadline::At)
                 }
             }

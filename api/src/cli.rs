@@ -216,8 +216,7 @@ pub struct Cli {
     /// period gives an event that was stamped just before `until` time to commit, and covers a
     /// leader clock that runs behind this one; an event slower than that, or a larger clock
     /// difference, can still be missed. Zero ends the subscription as soon as the clock passes
-    /// `until`. A value too large for the server's monotonic clock to hold turns the deadline
-    /// off.
+    /// `until`.
     #[arg(
         long,
         env = "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",
