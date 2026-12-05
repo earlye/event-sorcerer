@@ -172,6 +172,7 @@ async fn spawn_node_as_with(
         None,
         event_kinds,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        std::time::Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS),
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let (server, stop) = serve(listener, app);
@@ -1490,6 +1491,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         Some(limit),
         None,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        std::time::Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS),
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let server = tokio::spawn(async move {
@@ -3164,6 +3166,7 @@ async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_rout
         None,
         None,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        std::time::Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS),
     );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let (_server, _stop) = serve(listener, app);
@@ -3225,6 +3228,7 @@ async fn two_groups_on_one_server_are_routed_independently() {
         None,
         None,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        std::time::Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS),
     );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let (_server, _stop) = serve(listener, app);
@@ -3362,6 +3366,7 @@ async fn spawn_multi_group_server(
         None,
         None,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        std::time::Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS),
     );
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     let (server, stop) = serve(listener, app);
@@ -3508,6 +3513,7 @@ async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
         None,
         None,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        std::time::Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS),
     );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     let (_server, _stop) = serve(listener, app);

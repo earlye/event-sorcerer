@@ -65,6 +65,7 @@ async fn serve_with(
         max_bundle_bytes,
         event_kinds,
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        std::time::Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS),
     );
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
