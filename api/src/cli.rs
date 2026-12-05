@@ -254,10 +254,13 @@ pub struct Cli {
     /// Each sample is a `metrics.sampled` event in the group's `metrics` topic. A node also
     /// samples at once when its role, its leader or the membership changes. A follower posts its
     /// samples to the leader's `/events/v1/{group}`. While this node leads a group, it also runs
-    /// that group's health projector, which writes a `health.updated` event to the `health` topic
-    /// whenever a node's health changes. Both are best-effort: a sample that cannot be delivered
-    /// is logged and dropped. A narrowed `--allowed-event-kinds` must include `metrics.sampled`,
-    /// or the leader refuses followers' samples; health records never pass through that check.
+    /// that group's health projector, which keeps one row per node in the `health` projection
+    /// and rewrites a node's row whenever its health changes. The projector declares `health`
+    /// as a projection type itself, so it needs a group whose bootstrap bundle declared the topic
+    /// registry (`es_topics`); in a group without one it logs a warning and writes nothing. Both
+    /// are best-effort: a sample that cannot be delivered is logged and dropped. A narrowed
+    /// `--allowed-event-kinds` must include `metrics.sampled`, or the leader refuses followers'
+    /// samples; the health rows never pass through that check.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_INTERVAL_SECS",
@@ -270,8 +273,9 @@ pub struct Cli {
     ///
     /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that
     /// a group with no TTL ceiling does not keep every sample forever. A ceiling shorter than
-    /// this still applies. Health records (`health.updated`) carry no `es-ttl` and keep the
-    /// group's policy, because each is written only when a node's health changes.
+    /// this still applies. The rows of the `health` projection do not expire: the projector
+    /// declares `health` with no TTL, because a row is written only when a node's health
+    /// changes.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_TTL_SECS",

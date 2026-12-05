@@ -3850,14 +3850,18 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
 
 /// `api::metrics::start` on every member of a three-node group, as `main` runs it: each
 /// follower's samples reach the leader over the real `POST /events/v1/{group}` route, and the
-/// leader's health projector writes a `health.updated` record for every member.
+/// leader's health projector declares the `health` projection type and keeps a row for every
+/// member in it.
 #[tokio::test]
 async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
+    use event_sorcerer_sdk::storage::projection::ProjectionWrite;
+    use event_sorcerer_sdk::topic;
+    use event_sorcerer_sdk::topic::ProjectionType;
     use event_sorcerer_sdk_metrics::HealthRecord;
+    use event_sorcerer_sdk_metrics::NodeHealth;
     use event_sorcerer_sdk_metrics::Sample;
     use event_sorcerer_sdk_metrics::Status;
     use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
-    use event_sorcerer_sdk_metrics::HEALTH_UPDATED;
     use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
     use event_sorcerer_sdk_metrics::METRICS_TOPIC;
 
@@ -3898,43 +3902,85 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     };
     let metrics = start_metrics();
     let members: std::collections::BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
-    // Metrics wait until the group is bootstrapped, so something has to write to it first.
-    agreed_leader(&nodes.iter().collect::<Vec<_>>())
+    // Metrics wait until the group is bootstrapped. The bootstrap bundle declares the topic
+    // registry, which the `health` projection type needs.
+    let group_id = nodes[0].node.group_id;
+    let part = |kind: &'static str, id: String, body: &str| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id);
+        headers.push(bundle::ES_TOPIC, group_id.to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(headers, body.as_bytes().to_vec())
+    };
+    let response = agreed_leader(&nodes.iter().collect::<Vec<_>>())
         .await
         .node
-        .submit_bundle(one_event(b"bootstrap"))
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                part(group_config::GROUP_CREATED, group_id.to_string(), "{}"),
+                part(
+                    topic::TOPIC_CREATED,
+                    Uuid::now_v7().to_string(),
+                    r#"{"name":"es_topics","asProjection":true}"#,
+                ),
+            ],
+        ))
         .await
         .expect("the group's first entry");
+    let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
+    assert_eq!(outcomes, [Outcome::Applied, Outcome::Applied]);
+
+    let health_type = ProjectionType::new(HEALTH_TOPIC).expect("a projection type name");
+    let leader = || {
+        let leader = nodes[0].node.metrics().current_leader;
+        nodes.iter().find(|n| Some(n.id) == leader)
+    };
+    let health_rows = |node: Arc<EventSorcererNode>| {
+        let health_type = health_type.clone();
+        async move {
+            node.read_projection_page(&health_type, None, 100)
+                .await
+                .expect("read the health projection")
+                .into_iter()
+                .map(|row| {
+                    let health = HealthRecord::decode(&row.body)
+                        .expect("health row decodes")
+                        .health;
+                    assert_eq!(row.id, health.node_id.to_string(), "a row's id is its node");
+                    (health.node_id, health)
+                })
+                .collect::<std::collections::BTreeMap<Uuid, NodeHealth>>()
+        }
+    };
 
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let leader = nodes[0].node.metrics().current_leader;
-            if let Some(leader) = nodes.iter().find(|n| Some(n.id) == leader) {
+            if let Some(leader) = leader() {
                 let events = leader.node.read_events().await.expect("read_events");
                 let reporters: std::collections::BTreeSet<Uuid> = events
                     .iter()
                     .filter(|e| e.topic == METRICS_TOPIC && e.event_kind == METRICS_SAMPLED)
                     .map(|e| Sample::decode(&e.body).expect("sample decodes").node_id)
                     .collect();
-                // Events come back in log order, so the last record for a node is its current
-                // health.
-                let mut projected = std::collections::BTreeMap::new();
-                for e in events
-                    .iter()
-                    .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
-                {
-                    let record = HealthRecord::decode(&e.body).expect("health record decodes");
-                    projected.insert(record.health.node_id, record.health);
-                }
-                // Up, and with the node's own sample folded in, so that the record is final.
-                let all_up = projected.len() == members.len()
-                    && members.iter().all(|member| {
-                        projected.get(member).is_some_and(|health| {
-                            health.status == Status::Up && health.role.is_some()
-                        })
-                    });
-                if reporters == members && all_up {
-                    break;
+                let declared = leader
+                    .node
+                    .projection_type_of(HEALTH_TOPIC)
+                    .await
+                    .expect("lookup");
+                if declared.is_some() {
+                    let projected = health_rows(leader.node.clone()).await;
+                    // Up, and with the node's own sample folded in, so that the row is final.
+                    let all_up = projected.len() == members.len()
+                        && members.iter().all(|member| {
+                            projected.get(member).is_some_and(|health| {
+                                health.status == Status::Up && health.role.is_some()
+                            })
+                        });
+                    if reporters == members && all_up {
+                        break;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3942,62 +3988,71 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     })
     .await
     .expect("every member's samples reach the leader, and every member is projected up");
-
-    // A restarted projector learns what was last written from the `health` topic, so it does
-    // not write a record that is the same as the node's previous one. A real change in health
-    // during the window may still be written, so the check is per record, not a count.
-    let health_records = || async {
-        let leader = nodes[0].node.metrics().current_leader;
-        let leader = nodes
-            .iter()
-            .find(|n| Some(n.id) == leader)
-            .expect("a leader");
-        leader
+    assert!(
+        !leader()
+            .expect("a leader")
             .node
             .read_events()
             .await
             .expect("read_events")
-            .into_iter()
-            .filter(|e| e.topic == HEALTH_TOPIC && e.event_kind == HEALTH_UPDATED)
-            .map(|e| {
-                HealthRecord::decode(&e.body)
-                    .expect("health record decodes")
-                    .health
-            })
-            .collect::<Vec<_>>()
-    };
-    let before = health_records().await.len();
+            .iter()
+            .any(|e| e.topic == HEALTH_TOPIC),
+        "health is written only as projection rows, never as events"
+    );
+
+    // A restarted projector reads the rows back, so it does not rewrite a row that has not
+    // changed. A real change in health during the window may still be written, so each write is
+    // compared with the row before it rather than counted.
+    let leader_node = leader().expect("a leader").node.clone();
+    let mut previous = health_rows(leader_node.clone()).await;
+    let mut writes = leader_node.projection_writes();
     drop(metrics);
     let _metrics = start_metrics();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let mut previous = std::collections::BTreeMap::new();
-    for (index, health) in health_records().await.into_iter().enumerate() {
-        if index >= before {
+    while let Ok(write) = writes.try_recv() {
+        if let ProjectionWrite::Upserted {
+            projection_type,
+            row,
+        } = write.as_ref()
+        {
+            if *projection_type != health_type {
+                continue;
+            }
+            let health = HealthRecord::decode(&row.body)
+                .expect("health row decodes")
+                .health;
             assert_ne!(
                 previous.get(&health.node_id),
                 Some(&health),
-                "a restarted health projector rewrote a record that had not changed"
+                "a restarted health projector rewrote a row that had not changed"
             );
+            previous.insert(health.node_id, health);
         }
-        previous.insert(health.node_id, health);
     }
 
     // And the restarted projector is live: a follower that stops is reported down.
-    let leader = nodes[0].node.metrics().current_leader;
+    let leader_id = nodes[0].node.metrics().current_leader;
     let stopped = nodes
         .iter()
-        // Not `nodes[0]`, which `health_records` asks for the leader.
-        .find(|n| Some(n.id) != leader && n.id != nodes[0].id)
+        // Not `nodes[0]`, which `leader` asks for the leader.
+        .find(|n| Some(n.id) != leader_id && n.id != nodes[0].id)
         .expect("a follower");
     stopped.kill().await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let latest = health_records()
+            let leader = leader().expect("a leader");
+            let row = leader
+                .node
+                .read_projection_row(&health_type, &stopped.id.to_string())
                 .await
-                .into_iter()
-                .rev()
-                .find(|health| health.node_id == stopped.id);
-            if latest.is_some_and(|health| health.status == Status::Down) {
+                .expect("read the stopped follower's row");
+            let status = row.map(|row| {
+                HealthRecord::decode(&row.body)
+                    .expect("health row decodes")
+                    .health
+                    .status
+            });
+            if status == Some(Status::Down) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

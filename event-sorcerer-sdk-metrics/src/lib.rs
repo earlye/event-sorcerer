@@ -3,8 +3,8 @@
 //! An embedder that wants metrics depends on this crate and starts its pieces for each group it
 //! hosts; one that does not pays nothing at run time
 //! (`docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`).
-//! The crate uses only the SDK's public API: `node.raft.metrics()`, `node.submit_bundle()` and
-//! `node.read_after()`.
+//! The crate uses only the SDK's public API: `node.raft.metrics()`, `node.submit_bundle()`,
+//! `node.read_after()`, `node.lookup_topic()` and `node.read_projection_page()`.
 //!
 //! - [`spawn_emitter`] runs on every node. It samples the node on a timer and on role, leader
 //!   and membership transitions, and writes each sample as a `metrics.sampled` event to
@@ -14,7 +14,8 @@
 //!   write. [`LocalForwarder`] works only on the leader; an embedder with a network transport
 //!   supplies one that reaches the leader from a follower.
 //! - [`spawn_health_projector`] folds the `metrics` topic into each node's current health and
-//!   writes `health.updated` events to `es-topic: health` ([`health`] documents them). The
+//!   keeps one row per node in the `health` projection, which it declares itself ([`health`]
+//!   documents the rows). It needs the group's topic registry, and writes nothing without it. The
 //!   embedder decides where it runs, for example only while its node leads ([`while_leader`]).
 //!
 //! Neither the emitter nor the health projector writes anything until its node has applied the
@@ -52,7 +53,6 @@ pub use health::NodeHealth;
 pub use health::Status;
 pub use health::DEFAULT_LAGGING_ENTRIES;
 pub use health::HEALTH_TOPIC;
-pub use health::HEALTH_UPDATED;
 pub use sample::LeaderView;
 pub use sample::MemberReplication;
 pub use sample::Membership;
