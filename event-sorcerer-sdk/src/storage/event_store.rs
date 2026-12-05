@@ -1123,10 +1123,11 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same transaction. Before the
 /// `DELETE`, the same subselect finds the doomed events, and their ranges are overwritten with
 /// [`SHRED_BYTE`]. After it, a bundle that those events pointed into is deleted once no event
-/// points into it and its `unstored_delete_after` is unset or below the cutoff. Then at most `max_events` bundles whose `unstored_delete_after` is below
-/// the cutoff are dealt with, ordered by `(unstored_delete_after, log_index)` for the same
-/// reason as the events: one that no event points into is deleted, and in any other the
-/// `unstored_ranges` are overwritten and both columns cleared.
+/// points into it and its `unstored_delete_after` is unset or below the cutoff. Then at most
+/// `max_events` bundles whose `unstored_delete_after` is below the cutoff are dealt with, ordered
+/// by `(unstored_delete_after, log_index)` for the same reason as the events: one that no event
+/// points into is deleted, and in any other the `unstored_ranges` are overwritten and both
+/// columns cleared.
 ///
 /// `applying` is the log index of the entry that carries the chunk. Its bundle row is not
 /// written yet, so the ranges of doomed events stored at that index are returned rather than
@@ -1215,8 +1216,8 @@ pub enum Probe {
 /// An existence probe rather than `count(*)`: the driver loop only branches on
 /// zero/nonzero, and `count(*)` scans the whole backlog in exactly the
 /// post-TTL-reduction case the loop exists to handle. The predicate must match
-/// [`chunk`]'s, and for a projection table `crate::storage::projection::expire`'s, exactly —
-/// see `chunk`'s note on `<`.
+/// [`chunk`]'s exactly, and for a projection table `crate::storage::projection::expire`'s too.
+/// See `chunk`'s note on `<`.
 ///
 /// This runs *outside* `apply()`, so it may simply report a missing table, where a chunk inside
 /// `apply()` has to fold it into a deterministic rejection.

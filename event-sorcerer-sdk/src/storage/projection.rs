@@ -301,7 +301,9 @@ impl std::fmt::Display for NoSuchTable {
 /// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
 /// yet due at this cutoff.
 ///
-/// A missing table is a [`NoSuchTable`]. The registry's own type is refused.
+/// A missing table is a [`NoSuchTable`]. Passing the registry's own type is an error, not a
+/// rejection, so a caller inside `apply()` must refuse the registry first, as
+/// `run_projection_chunk` does through `ProjectionType::new`.
 pub fn expire(
     conn: &Conn,
     projection_type: &ProjectionType,

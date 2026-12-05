@@ -4605,6 +4605,7 @@ mod tests {
         let row = widget(&db, 10).expect("row");
         assert_eq!(row.body, b"six");
         assert_eq!(row.deleted_by, None);
+        assert_eq!(row.delete_after, Some(INGESTED_AT + 100));
     }
 
     /// The tombstone that expiry leaves guards deletes too: a delete with an equal source index
