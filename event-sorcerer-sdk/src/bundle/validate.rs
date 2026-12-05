@@ -16,10 +16,13 @@
 
 use std::fmt;
 
+use crate::topic::PROJECTION_ENTRY_UPSERTED;
+
 use super::Bundle;
 use super::Headers;
 use super::PositionEntry;
 use super::ES_ATOMIC;
+use super::ES_DELETED_BY;
 use super::ES_EVENT_KIND;
 use super::ES_GET_DUPLICATE_POSITION;
 use super::ES_GOVERNING_TTL;
@@ -275,13 +278,87 @@ pub fn check_encoded_size(encoded_len: usize, limits: &SubmissionLimits) -> Opti
     })
 }
 
+/// Checks on a client's submission as sent, before anything is proposed: every header name, in
+/// the outer header block and in each part, is lowercase, and a part's `content-length`, when it
+/// has one, equals its body's length. `spans` are the parts' spans from
+/// [`super::decode_with_spans`] of `message`.
+///
+/// The leader logs a client's message as sent, with only its stamp headers prepended, and those
+/// bytes are what the log, the store and every reader get. The parsed headers that `apply()`
+/// stores are lowercase, so a name in any other case would make the stored bytes and the stored
+/// headers disagree. A wrong `content-length` would travel in those bytes into the streams that
+/// `Content-Length` delimits (checkpoints and the WebSocket). `content-length` is not required:
+/// a part is delimited by the boundary. Header values are not checked here.
+///
+/// Like [`gate_one`], these never run on a logged entry, because a bundle that the cluster
+/// encodes itself carries no client bytes.
+pub fn submission_checks(message: &[u8], spans: &[super::PartSpan]) -> Vec<Rejection> {
+    let mut out = Vec::new();
+    let unwrapped = matches!(spans, [only] if only.start == 0);
+    if !unwrapped {
+        let outer = match super::find_blank_line(message) {
+            Some((head_end, _)) => &message[..head_end],
+            None => message,
+        };
+        for name in uppercase_names(outer) {
+            out.push(Rejection::bundle(format!(
+                "header name {name:?} is not lowercase"
+            )));
+        }
+    }
+    for (index, span) in spans.iter().enumerate() {
+        for name in uppercase_names(&message[span.start()..span.body_start()]) {
+            out.push(Rejection::part(
+                index,
+                format!("header name {name:?} is not lowercase"),
+            ));
+        }
+        let headers = match super::part_headers(message, *span) {
+            Ok(headers) => headers,
+            Err(e) => {
+                out.push(Rejection::part(index, e.to_string()));
+                continue;
+            }
+        };
+        if let Some(declared) = headers.get(super::document::CONTENT_LENGTH) {
+            let actual = span.body().len();
+            if declared.trim().parse::<usize>() != Ok(actual) {
+                out.push(Rejection::part(
+                    index,
+                    format!(
+                        "{} is {declared:?}, but the body is {actual} bytes",
+                        super::document::CONTENT_LENGTH
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The names in a raw header block that contain an ASCII uppercase letter, as they were sent.
+/// Folded continuation lines carry no name, so they are skipped.
+fn uppercase_names(block: &[u8]) -> Vec<String> {
+    block
+        .split(|&b| b == b'\n')
+        .filter(|line| !matches!(line.first(), Some(b' ' | b'\t')))
+        .filter_map(|line| {
+            let colon = line.iter().position(|&b| b == b':')?;
+            let name = &line[..colon];
+            name.iter()
+                .any(u8::is_ascii_uppercase)
+                .then(|| String::from_utf8_lossy(name).trim().to_string())
+        })
+        .collect()
+}
+
 /// Syntax problems in one header set: values that cannot survive a header line, names that are
 /// not tokens, and repeats.
 ///
 /// The value check is what stops header injection. A raw CR or LF in a value would be written
 /// verbatim by `encode`, terminating the header block early — so the leader's in-memory bundle
-/// and the bundle every follower re-derives from the replicated bytes would differ, which is
-/// precisely the divergence `submit_bundle`'s cached-parse reuse assumes cannot happen.
+/// and the bundle every follower re-derives from the replicated bytes would differ. Gate 1
+/// would then have judged a different bundle from the one that `submit_bundle` replicates.
 /// What is deliberately *not* checked: percent-encoding validity. None of these headers are
 /// free text, and demanding it would reject legitimate values such as
 /// `content-type: text/csv; name=100%` or an `es-links` JSON containing a literal `%`.
@@ -333,10 +410,11 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// Checks that only [`gate_one`] runs, so that `apply()` never re-runs them on a logged entry:
 /// `es-get-duplicate-position`'s value and placement, that every `es-positions` element is a
 /// complete [`PositionEntry`], the topic control events' bodies
-/// ([`crate::topic::gate_one_checks`]), and that every projection write
-/// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], and that
-/// every `projection-entry.deleted` carries a UUID [`super::ES_DELETED_BY`]. Adding a
-/// check here cannot change how an existing log entry replays. A new check goes here, not in
+/// ([`crate::topic::gate_one_checks`]), that every projection write
+/// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
+/// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`], that no projection write
+/// carries [`ES_TTL`], and that no `projection-entry.upserted` carries [`ES_DELETED_BY`]. Adding
+/// a check here cannot change how an existing log entry replays. A new check goes here, not in
 /// [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
@@ -358,11 +436,29 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
             if let Err(e) = crate::topic::source_index(&part.headers) {
                 out.push(Rejection::part(index, e));
             }
+            if part.headers.contains(ES_TTL) {
+                out.push(Rejection::part(
+                    index,
+                    format!(
+                        "{ES_TTL} is not accepted on a projection write: a row's lifetime comes \
+                         from its projection type"
+                    ),
+                ));
+            }
         }
         if kind == Some(crate::topic::PROJECTION_ENTRY_DELETED) {
             if let Err(e) = crate::topic::deleted_by(&part.headers) {
                 out.push(Rejection::part(index, e));
             }
+        }
+        if kind == Some(PROJECTION_ENTRY_UPSERTED) && part.headers.contains(ES_DELETED_BY) {
+            out.push(Rejection::part(
+                index,
+                format!(
+                    "{ES_DELETED_BY} is not accepted on {PROJECTION_ENTRY_UPSERTED}: only a \
+                     delete carries it"
+                ),
+            ));
         }
 
         // `structural_checks` has already rejected a value that is not a JSON array.
@@ -549,6 +645,57 @@ mod tests {
 
     fn reasons(report: &RejectionReport) -> Vec<String> {
         report.rejections().iter().map(|r| r.to_string()).collect()
+    }
+
+    fn submission(raw: &[u8]) -> Vec<String> {
+        let (_, spans) = crate::bundle::decode_with_spans(raw).expect("decode");
+        submission_checks(raw, &spans)
+            .iter()
+            .map(|r| r.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_header_name_that_is_not_lowercase_is_rejected_wherever_it_is() {
+        assert_eq!(
+            submission(
+                b"Content-Type: multipart/x-es-bundle; boundary=B\r\n\r\n\
+                  --B\r\nes-id: a\r\nX-Note: Mixed Case Value\r\n\r\nx\r\n--B--"
+            ),
+            [
+                "bundle: header name \"Content-Type\" is not lowercase",
+                "part 0: header name \"X-Note\" is not lowercase",
+            ]
+        );
+        assert_eq!(
+            submission(b"ES-Topic: t\r\n folded: continuation\r\n\r\nbody"),
+            ["part 0: header name \"ES-Topic\" is not lowercase"]
+        );
+        assert!(submission(b"es-topic: t\r\nx-note: Any Value\r\n\r\nbody").is_empty());
+    }
+
+    #[test]
+    fn a_content_length_must_match_its_body_when_present() {
+        let wrapped = |length: &str| {
+            format!(
+                "content-type: multipart/x-es-bundle; boundary=B\r\n\r\n\
+                 --B\r\ncontent-length: {length}\r\n\r\nfive!\r\n--B\r\n\r\nno length\r\n--B--"
+            )
+        };
+        assert!(submission(wrapped("5").as_bytes()).is_empty());
+        assert_eq!(
+            submission(wrapped("4").as_bytes()),
+            ["part 0: content-length is \"4\", but the body is 5 bytes"]
+        );
+        assert_eq!(
+            submission(wrapped("five").as_bytes()),
+            ["part 0: content-length is \"five\", but the body is 5 bytes"]
+        );
+        assert!(submission(b"es-id: a\r\ncontent-length: 4\r\n\r\nbody").is_empty());
+        assert_eq!(
+            submission(b"es-id: a\r\ncontent-length: 3\r\n\r\nbody"),
+            ["part 0: content-length is \"3\", but the body is 4 bytes"]
+        );
     }
 
     #[test]
@@ -922,8 +1069,8 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     /// Regression: a CR or LF in an *outer* header value was never checked. `encode` writes it
     /// verbatim, terminating the header block early and swallowing the `Content-Type` it had just
     /// set — so the leader's in-memory bundle and the bundle every follower re-derives from the
-    /// replicated bytes differ. That is the divergence `submit_bundle`'s cached-parse reuse
-    /// assumes cannot happen.
+    /// replicated bytes differ. Gate 1 would then have judged a different bundle
+    /// from the one that `submit_bundle` replicates.
     #[test]
     fn rejects_a_crlf_injection_in_an_outer_header_value() {
         let mut outer = Headers::new();
@@ -1086,7 +1233,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     }
 
     #[test]
-    fn a_projection_delete_needs_a_uuid_deleted_by() {
+    fn a_projection_delete_needs_a_uuid_deleted_by_and_an_upsert_may_not_carry_one() {
         use crate::bundle::ES_DELETED_BY;
         use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
         for bad in [None, Some(""), Some("not-a-uuid"), Some("42")] {
@@ -1100,11 +1247,47 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
             assert!(reasons(&report)[0].contains(ES_DELETED_BY), "{bad:?}");
         }
 
-        // An upsert does not need it, and ignores it.
+        // An upsert does not need it, and is refused if it carries one, even a valid UUID.
         let mut upsert = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
         assert!(check(&Bundle::single(upsert.clone())).is_ok());
-        upsert.headers.push(ES_DELETED_BY, "not-a-uuid");
-        assert!(check(&Bundle::single(upsert)).is_ok());
+        upsert
+            .headers
+            .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
+        // Only Gate 1 refuses it, so rows already in the log still replay.
+        assert!(structural_checks(&Bundle::single(upsert.clone())).is_empty());
+        let report = check(&Bundle::single(upsert)).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+        assert!(reasons(&report)[0].contains(ES_DELETED_BY));
+
+        // An event that is not a projection write ignores it.
+        let mut ordinary = good_part();
+        ordinary
+            .headers
+            .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
+        assert!(check(&Bundle::single(ordinary)).is_ok());
+    }
+
+    #[test]
+    fn a_projection_write_may_not_carry_a_ttl() {
+        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
+            let mut part = projection_entry(kind, Some("1"));
+            part.headers.push(ES_TTL, "1000");
+            let report = check(&Bundle::single(part.clone())).expect_err("should reject");
+            assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+            assert!(reasons(&report)[0].contains(ES_TTL), "{kind}");
+
+            // Only Gate 1 refuses it, so rows already in the log still replay.
+            assert!(
+                structural_checks(&Bundle::single(part)).is_empty(),
+                "{kind}"
+            );
+        }
+
+        // An event that is not a projection write may still ask for a retention.
+        let mut ordinary = good_part();
+        ordinary.headers.push(ES_TTL, "1000");
+        assert!(check(&Bundle::single(ordinary)).is_ok());
     }
 
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.

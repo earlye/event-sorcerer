@@ -579,6 +579,70 @@ async fn gate_one_refusals_are_400s_and_store_nothing() {
     assert!(server.stored().await.is_empty());
 }
 
+/// The bytes that a client sends are the bytes that the log keeps, so a submission that they
+/// would misdescribe is refused with a 400 before it is proposed: a header name that is not
+/// lowercase, a `content-length` that does not match its body, and a stamp header that only the
+/// server may write.
+#[tokio::test]
+async fn submissions_that_the_log_could_not_keep_as_sent_are_400s() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+
+    let refusals = [
+        (
+            "header name \"Es-Note\" is not lowercase",
+            server
+                .publish(
+                    &[Event::new("orders", "x").with_header("Es-Note", "hello")],
+                    &[],
+                )
+                .await,
+        ),
+        (
+            "content-length is \"9\", but the body is 1 bytes",
+            server
+                .publish(
+                    &[Event::new("orders", "x").with_header("content-length", "9")],
+                    &[],
+                )
+                .await,
+        ),
+        (
+            "es-ingested-at is assigned by the server and must not be supplied",
+            server
+                .publish(
+                    &[Event::new("orders", "x")],
+                    &[(bundle::ES_INGESTED_AT, "1")],
+                )
+                .await,
+        ),
+        (
+            "es-governing-ttl is assigned by the server and must not be supplied",
+            server
+                .publish_one(
+                    &Event::new("orders", "x").with_header(bundle::ES_GOVERNING_TTL, "1000"),
+                )
+                .await,
+        ),
+    ];
+
+    for (expected, response) in refusals {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{expected}");
+        let text = response.text().await.expect("body");
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(server.stored().await.is_empty());
+
+    // A matching `content-length` is accepted.
+    let accepted = server
+        .publish(
+            &[Event::new("orders", "x").with_header("content-length", "1")],
+            &[],
+        )
+        .await;
+    assert_eq!(outcomes(accepted).await[0].outcome(), "applied");
+}
+
 /// The allow-list and the body limit guard `/events/v1`. The route calls `events::publish`, which
 /// applies the allow-list, and the route also carries the `events::body_limit` layer.
 #[tokio::test]

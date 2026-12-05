@@ -14,6 +14,12 @@ Settled while grilling
 `resolved-01a21b92-...-snapshot-contents-format.md` (2026-11-30 and
 2026-12-01).
 
+Amended by `0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`:
+the store now keeps each bundle as logged, so the stream sends one
+document per bundle, followed by a metadata-only document for each
+event stored in it, rather than one document per event with its
+headers and body.
+
 ## Context
 
 The checkpoint used to be every event, purge and config row
@@ -22,7 +28,7 @@ JSON wrote them as arrays of decimal numbers (about 4x), and the
 persisted copy, `StoredSnapshot`, was JSON-encoded a second time. The
 whole store was held in memory, then sent in openraft's 3 MiB chunks,
 each cancelled after 200 ms. The binary frame in `network/frame.rs`,
-which ADR `0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`
+which ADR `0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`
 introduced for `append`, also carried those chunks. It changed how a
 chunk travelled, not what a checkpoint contains.
 

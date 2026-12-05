@@ -1,5 +1,5 @@
 //! The body of the `append` RAFT peer RPC. See
-//! `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` for why this is not JSON.
+//! `docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` for why this is not JSON.
 //! A checkpoint does not use this frame; see `crate::storage::checkpoint`.
 //!
 //! ```text
@@ -71,7 +71,7 @@ pub struct AppendDigest {
 /// `es_raft_log.meta_json`) and the wire format (bincode). Renaming, reordering or adding a field
 /// or variant makes existing logs unreadable and splits old members from new ones. The layout
 /// probe in `storage::log` checks only columns, so it does not catch such a change; treat one
-/// as a format change (see `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`).
+/// as a format change (see `docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct EntryDigest {
     pub log_id: LogId<NodeId>,
@@ -635,7 +635,7 @@ mod tests {
         );
     }
 
-    /// ADR 0008 decides on fixed-width little-endian integers and an 8-byte little-endian length
+    /// ADR 0015 decides on fixed-width little-endian integers and an 8-byte little-endian length
     /// prefix. Round trips cannot tell that layout from a variable-width one, so this checks the
     /// bytes themselves.
     #[test]

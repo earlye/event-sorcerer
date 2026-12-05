@@ -116,21 +116,20 @@ pub(super) async fn publish_request(
 }
 
 /// Decodes `message`, a complete MIME message, checks it against `event_kinds` when there is one,
-/// and hands the decoded bundle to `submit_bundle`. The check reuses that one decode. `op` names
-/// the route in log lines.
+/// and hands the checked submission to `submit_decoded`. The check reuses that one decode. `op`
+/// names the route in log lines.
 pub(super) async fn publish(
     node: &EventSorcererNode,
     event_kinds: Option<&EventKindAllowList>,
     message: &[u8],
     op: &str,
 ) -> Result<Published, Rejection> {
-    let bundle = node
+    let submission = node
         .decode_submission(message)
         .map_err(|report| rejected(op, report))?;
+    let bundle = submission.bundle();
     if let Some(kinds) = event_kinds {
-        kinds
-            .check(&bundle)
-            .map_err(|report| rejected(op, report))?;
+        kinds.check(bundle).map_err(|report| rejected(op, report))?;
     }
     let submitted = bundle
         .parts
@@ -145,7 +144,7 @@ pub(super) async fn publish(
         .collect();
     let gets_duplicate_position = bundle.gets_duplicate_position();
     let response = node
-        .submit_bundle(bundle)
+        .submit_decoded(submission)
         .await
         .map_err(|e| submission_error(op, e))?;
     Ok(Published {
@@ -305,8 +304,9 @@ pub(super) fn kept_in_message(name: &str) -> bool {
 }
 
 /// A bundle refused before submission is the caller's bug, not the server's: 400, with the
-/// report as the body. The byte and part limits, the decoder and the allow-list refuse this way.
-/// Gate 1 and the encoded-size check run inside `submit_bundle` and reach the caller through
+/// report as the body. The byte and part limits, the decoder, the checks on the bytes as sent
+/// (lowercase header names, a matching `content-length`) and the allow-list refuse this way.
+/// Gate 1 and the encoded-size check run inside `submit_decoded` and reach the caller through
 /// [`submission_error`], also as a 400.
 fn rejected(op: &str, report: RejectionReport) -> Rejection {
     tracing::info!(operation = op, error = %report, "bundle rejected");

@@ -240,13 +240,14 @@ async fn only_envelope_headers_are_returned() {
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
     headers.push(bundle::ES_ID, id.clone());
     headers.push(bundle::ES_TOPIC, "orders");
+    let body = b"a body longer than one byte".to_vec();
     headers.push("content-type", "text/plain");
-    headers.push("content-length", "1");
+    // Submit refuses a `content-length` that differs from the body, so this one is right.
+    headers.push("content-length", body.len().to_string());
     headers.push("set-cookie", "session=stolen");
     headers.push("x-note", "hello");
     headers.push("x(y)", "z");
     headers.push("es-x(y)", "z");
-    let body = b"a body longer than one byte".to_vec();
     let (bundle_type, message) =
         bundle::encode_mixed(&[bundle::Part::new(headers, body.as_slice())]);
     let boundary = bundle_type

@@ -305,7 +305,10 @@ deletion follows the same shape: a distinct reserved kind,
 no body needed, plus a required `es-deleted-by`: the id of the source
 event that triggered the delete, a UUID that the projector supplies
 (not an `es-links` entry, because ADR 0001 keeps `es-links` to local
-event ids). <a name="conditional-ordering-guard"></a>
+event ids). Gate 1 refuses `es-deleted-by` on an upsert, because only
+a delete carries it, and refuses `es-ttl` on either write, because a
+row's lifetime comes from its projection type.
+<a name="conditional-ordering-guard"></a>
 
 Both the upsert and delete demux paths apply the same
 conditional-ordering guard (only apply if the incoming write's source

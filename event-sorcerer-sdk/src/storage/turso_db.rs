@@ -107,7 +107,9 @@ const OPTIONAL_CORE_TABLES: &[&str] = &[
 /// `layout_probes` are statements that must prepare on an existing db, such as a `SELECT` of every
 /// column the code reads. The freshness rule checks only table names, so a probe is what catches
 /// a db whose tables have an older layout. This build does not migrate one; the error tells the
-/// operator to delete the db instead.
+/// operator to delete the db instead. The probes also run on a db that holds some of the core
+/// tables but not all of them, such as one written before a core table was added, so that it gets
+/// the same message rather than being refused as someone else's db.
 ///
 /// `on_open` runs inside the same transaction, after any init, so a row it writes on
 /// [`Freshness::Created`] commits with the schema or not at all. An error from it rolls the
@@ -128,22 +130,30 @@ pub fn open(
         .expect("nothing else can hold a db that has just been opened");
     let tx = Tx::begin(guard, db.poison.clone(), "open").with_context(context)?;
     let found = user_tables(&tx).with_context(context)?;
+    let older_layout = |e: LimboError| {
+        anyhow::anyhow!(
+            "{:?} holds the core tables in an older layout ({e}); this build does not migrate \
+             it, so delete the db (and its -wal) to start this member fresh",
+            storage.name
+        )
+    };
     let Some(freshness) = classify_schema(&found, tables) else {
+        // A db that holds some of the core tables but not all of them was written by a build
+        // whose core set was different. When a probe fails on it, it is an older layout of ours,
+        // and the operator is told so rather than that the db is someone else's.
+        let ours = tables.iter().any(|table| found.contains(*table));
+        let probe_error = first_probe_error(&tx, layout_probes)?;
         // A rollback failure is logged and poisons; the refusal is the error to return.
         let _ = tx.rollback();
-        return Err(refusal(storage, &found, tables));
+        return Err(match probe_error {
+            Some(e) if ours => older_layout(e),
+            _ => refusal(storage, &found, tables),
+        });
     };
     if freshness == Freshness::Opened {
-        for probe in layout_probes {
-            let probed = tx.prepare(Sql::new(*probe)?).map(drop);
-            if let Err(e) = probed {
-                let _ = tx.rollback();
-                anyhow::bail!(
-                    "{:?} holds the core tables in an older layout ({e}); this build does not \
-                     migrate it, so delete the db (and its -wal) to start this member fresh",
-                    storage.name
-                );
-            }
+        if let Some(e) = first_probe_error(&tx, layout_probes)? {
+            let _ = tx.rollback();
+            return Err(older_layout(e));
         }
     }
     if freshness == Freshness::Created {
@@ -164,6 +174,19 @@ pub fn open(
     }
     tx.commit().with_context(context)?;
     Ok((db, freshness))
+}
+
+/// The error from preparing the first of `probes` that does not prepare on `conn`, if any.
+fn first_probe_error(
+    conn: &Conn,
+    probes: &[&str],
+) -> Result<Option<LimboError>, ForbiddenStatement> {
+    for probe in probes {
+        if let Err(e) = conn.prepare(Sql::new(*probe)?) {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
 }
 
 /// Reads from the db named by `storage` without creating its schema: `None` if it holds no
