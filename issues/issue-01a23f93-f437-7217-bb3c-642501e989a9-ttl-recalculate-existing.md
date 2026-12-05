@@ -31,7 +31,7 @@ Constraints that are already settled:
 - An `UPDATE` chunk does not shrink its own work set the way an
   eviction `DELETE` does. It needs a saved position, or a predicate
   that skips rows that are already done.
-- ADR 0008's pattern fits: `topic.changed` writes an "ongoing
+- The pattern of ADR 0008 (chain purge) fits: `topic.changed` writes an "ongoing
   recalculation" row in its own `apply()`. That row is carried by
   checkpoints, and a stateless leader loop (like `PurgeManager`,
   `event-sorcerer-sdk/src/evict.rs`) proposes chunks from the oldest

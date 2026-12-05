@@ -55,6 +55,10 @@ printf '%s\n' '<a name="real-anchor"></a>' 'text' \
 printf '%s\n' '<a name="ri-anchor"></a>' 'text' \
     > issues/resolved/resolved-89abcdef-0123-7456-89ab-cdef01234567-retire-instance-flag.md
 printf '%s\n' '<a name="adr-anchor"></a>' 'text' > docs/adr/0001-some-decision.md
+# Not ADRs: phase 2 fails if adr-number groups these with 0001-some-decision.md.
+mkdir -p docs/adr/archive
+printf '%s\n' 'text' > docs/adr/0001.md
+printf '%s\n' 'text' > docs/adr/archive/0001-old.md
 printf '%s\n' '<a name="std-anchor"></a>' 'See x.rs:12 and ~line 4 and `#not-defined-std`.' > standards.md
 
 md=bad.md
@@ -165,6 +169,24 @@ bad a-open.md '```rust' 'fence: the fence opened at line 2 is never closed'
 printf '%s\n' 'x.rs:1' >> a-open.md
 bad zz-open.md '```' 'fence: the fence opened at line 1 is never closed'
 
+# Three ADRs that share a number. Each is reported at line 1 with the others'
+# names, in sorted order.
+bad docs/adr/0001-another-decision.md 'text' \
+    'adr-number: 0001 is also the number of docs/adr/0001-some-decision.md, docs/adr/0001-third-decision.md'
+bad docs/adr/0001-third-decision.md 'text' \
+    'adr-number: 0001 is also the number of docs/adr/0001-another-decision.md, docs/adr/0001-some-decision.md'
+# 0001-some-decision.md has 2 lines but is reported at line 1, so `bad` cannot
+# write this expected line.
+printf '%s:1: %s\n' docs/adr/0001-some-decision.md \
+    'adr-number: 0001 is also the number of docs/adr/0001-another-decision.md, docs/adr/0001-third-decision.md' >> "$tmp/expected"
+cases=$((cases + 1))
+
+# Exactly two ADRs that share a number, which is how the real collisions occur.
+bad docs/adr/0002-first-pair.md 'text' \
+    'adr-number: 0002 is also the number of docs/adr/0002-second-pair.md'
+bad docs/adr/0002-second-pair.md 'text' \
+    'adr-number: 0002 is also the number of docs/adr/0002-first-pair.md'
+
 # Rust: `//` comments only.
 rs=src/bad.rs
 bad $rs '// See foo.rs:12.' "$(nosha 'foo.rs:12')"
@@ -201,7 +223,8 @@ if ! diff -u "$tmp/expected.sorted" "$tmp/actual" >&2; then
 fi
 
 # 2. With the bad fixtures removed, the rest is clean.
-rm -f bad.md src/bad.rs naïve.md a-open.md zz-open.md
+rm -f bad.md src/bad.rs naïve.md a-open.md zz-open.md docs/adr/0001-another-decision.md \
+    docs/adr/0001-third-decision.md docs/adr/0002-first-pair.md docs/adr/0002-second-pair.md
 mv bad.md.clean ok.md
 mv src/bad.rs.clean src/ok.rs
 status=0
