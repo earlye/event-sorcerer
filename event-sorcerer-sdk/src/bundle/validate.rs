@@ -1133,6 +1133,13 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         let report = check(&Bundle::single(upsert)).expect_err("should reject");
         assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
         assert!(reasons(&report)[0].contains(ES_DELETED_BY));
+
+        // An event that is not a projection write ignores it.
+        let mut ordinary = good_part();
+        ordinary
+            .headers
+            .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
+        assert!(check(&Bundle::single(ordinary)).is_ok());
     }
 
     #[test]
@@ -1151,6 +1158,11 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
                 "{kind}"
             );
         }
+
+        // An event that is not a projection write may still ask for a retention.
+        let mut ordinary = good_part();
+        ordinary.headers.push(ES_TTL, "1000");
+        assert!(check(&Bundle::single(ordinary)).is_ok());
     }
 
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.
