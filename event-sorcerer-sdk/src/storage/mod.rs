@@ -43,6 +43,15 @@ fn core_tables() -> Vec<&'static str> {
         .collect()
 }
 
+/// Every layout probe of the group db: the log's and the event store's.
+fn layout_probes() -> Vec<&'static str> {
+    log::LAYOUT_PROBES
+        .iter()
+        .chain(event_store::LAYOUT_PROBES)
+        .copied()
+        .collect()
+}
+
 /// Opens `group`'s one db and hands each RAFT store its own handle onto it.
 ///
 /// `instance_id` is checked against the identity the db records. A fresh db records it, in the
@@ -57,7 +66,7 @@ pub fn open(
         storage,
         &core_tables(),
         &init_sql,
-        log::LAYOUT_PROBES,
+        &layout_probes(),
         |conn, freshness| check_instance_id(conn, freshness, storage, instance_id),
     )?;
     Ok((

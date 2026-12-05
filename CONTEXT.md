@@ -184,6 +184,16 @@ atomicity primitive that can also be used for throughput); treating a
 bundle as an event (retired — it briefly had its own `es-id`
 publishing into the group-topic, which the address makes unnecessary)
 
+**Bundle store**:
+The `es_bundles` table: each bundle's bytes as the RAFT log holds
+them, the client's message with the leader's stamp headers in front,
+one row per log index. A stored event points into its bundle's row by
+byte range instead of holding its own copy of the body. The row lives
+until no event is stored in it and the retention for its unstored
+parts (the group config key `unstored-part-retention-millis`) has
+passed or is unset
+(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`).
+
 **Event identity**:
 An event's UUID — logical, permanent, and shared across every copy of
 the event, including foreign replicas. Never changes on replication.
@@ -254,24 +264,39 @@ root and walks only toward events that link to it, so it reaches
 nothing once the root is gone: when a root expires by TTL its edges go
 with it, and descendants with longer retention can no longer be
 reached from it. A purge of such a chain must start from a root that is
-still stored. "Evicted" here means gone from query results and harder
-to recover, not physically erased. Copies survive for a while on each
-member: in RAFT log entries until that member compacts its log through
-the entry that completed the purge; in a follower's checkpoint staging
-until it installs or discards that checkpoint; and in a checkpoint
-send that was already running when the purge completed, which reads
-the store as it was when the send began. Such a send can still deliver
-evicted events. The follower deletes them again when it catches up
-past the purge after installing, from the log or from a later
-checkpoint. Free pages of the database file hold copies too, and the
-engine has no `secure_delete`. To confirm that a purge's log and
-staging copies are gone, an operator takes the log index of the entry
-that completed it and checks that every member's
+still stored. "Evicted" here means gone from query results and
+shredded in the **Bundle store**, but not physically erased: the old
+bytes can survive in the WAL and free pages. Copies survive for a while
+on each member: in RAFT log entries until that member compacts its log
+through the entry that completed the purge; in a follower's checkpoint
+staging until it installs or discards that checkpoint; and in a
+checkpoint send that was already running when the purge completed,
+which reads the store as it was when the send began. Such a send can
+still deliver evicted events. The follower deletes them again when it
+catches up past the purge after installing, from the log or from a
+later checkpoint. The engine has no `secure_delete`. To confirm that
+a purge's log and staging copies are gone, an operator takes the log
+index of the entry that completed it and checks that every member's
 `GET /cluster/{group}/eviction-cleanup` reports `purged_through` at or
 past it, `staging_stale: false` and `cleanup_enabled: true`
 (`docs/adr/0008-chain-purge.md`, Residual copies, says how to find
 that index).
 _Avoid_: "secure delete", "erasure" — the purge guarantees neither.
+
+**Shred**:
+To overwrite an evicted event's byte range in its **Bundle store** row
+with a fixed byte (`0x55`), in the same transaction that deletes the
+event's row. TTL eviction and **Chain purge** both shred, whatever the
+retention for unstored parts, even when the purge comes later in the
+same entry as the event. `apply()` also shreds the parts that never
+became events, when no retention is set for them. Every member shreds
+the same ranges at the same log index.
+Shredding gives the guarantee that `DELETE` gives, no more: old bytes
+can survive in the WAL, in free pages, in the RAFT log until
+compaction, and in checkpoint copies.
+_Avoid_: "crypto-shred" — that is a separate, deferred design
+(`issue-01a24292-fef2-775c-b32b-385617b7de26-crypto-shred-event-data.md`);
+"secure delete", "erasure".
 
 **Ongoing purge**:
 A **Chain purge** whose request has been applied and whose chain has

@@ -1,11 +1,16 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config` and
-//! `es_checkpoint_staging` tables of the group db (`turso_db`).
+//! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config`,
+//! `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the group db
+//! (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
-//! entry's bundle into it through Gate 2 (`demux`), and nothing retains the raw multipart
-//! message past that point — the RAFT log already holds the stamped bundle, under
-//! compaction's lifetime rather than the store's.
+//! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
+//! logged in `es_bundles`, and each event points into them by byte range, so the bytes outlive
+//! the log's compaction for as long as an event stored in them lives. A purge overwrites an
+//! evicted event's range in the same transaction that deletes its row. The parts that never
+//! became events are overwritten when the entry is applied, unless the group sets a retention
+//! for them, in which case they stay until a TTL chunk passes that retention; see
+//! `docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
 //!
 //! A checkpoint is the event store itself, read through a view and streamed; nothing persists
 //! one. See `crate::storage::checkpoint`.
@@ -63,11 +68,13 @@ use crate::types::TypeConfig;
 /// The tables this store writes, and nothing else does.
 pub const TABLES: &[&str] = &[
     "es_raft_state_machine_meta",
+    event_store::BUNDLES_TABLE,
     event_store::EVENTS_TABLE,
     event_store::LINK_EDGES_TABLE,
     event_store::PURGES_TABLE,
     event_store::GROUP_CONFIG_TABLE,
     event_store::STAGING_TABLE,
+    event_store::STAGING_BUNDLES_TABLE,
 ];
 
 const SM_META_SQL: &str = "\
@@ -379,6 +386,14 @@ impl StateMachineStore {
         tx.commit().expect("commit");
     }
 
+    /// Every row of `es_bundles`, in log index order.
+    #[cfg(test)]
+    pub(crate) async fn bundles_for_test(&self) -> Vec<event_store::BundleRow> {
+        let conn = self.db.read().await.expect("read");
+        event_store::read_bundles(&conn, event_store::BUNDLES_TABLE, 0, u64::MAX)
+            .expect("read bundles")
+    }
+
     /// Discards the staged checkpoint if openraft would refuse it now
     /// ([`Residue::staging_is_stale`]), and returns it. A stream that stopped with no later one
     /// to resume or replace it leaves its staging behind, and that staging can hold events that
@@ -671,10 +686,9 @@ where
         let response = match entry.payload {
             EntryPayload::Blank => empty,
             EntryPayload::Normal(req) => {
-                // Gate 2. The bundle's parts are demuxed into the event store here and the raw
-                // message is not retained: the RAFT log already holds the stamped bundle — every
-                // event the client sent — and a second copy here would put those bytes
-                // under `delete_after`'s reach as well as compaction's.
+                // Gate 2. The bundle's parts are demuxed into the event store here, and the
+                // message itself is kept in `es_bundles`, where each stored event's range lives
+                // under its own `delete_after` rather than the log's compaction.
                 //
                 // The only errors that escape are member-local storage faults. Everything
                 // derived from the entry's own bytes becomes a per-part rejection instead,
@@ -864,26 +878,43 @@ pub(crate) mod tests {
         assert_eq!(expected.len(), 3);
         assert_eq!(expected[2].delete_after, Some(1_005_000));
 
-        // The stream is MIME documents: the header document first, then one per event, each with
-        // its stored headers before its bookkeeping, then its body verbatim, then the end.
+        // The stream is MIME documents: the header document first, then one per bundle, with the
+        // bundle's stored bytes verbatim as its body, each followed by one bookkeeping document
+        // per event stored in it, then the end.
         let (_, view) = checkpoint_of(&mut source).await;
         let bytes = stream_bytes(&view, None).await;
         let id = view.lock().unwrap().id();
+        let bundles = source.bundles_for_test().await;
+        assert_eq!(bundles.len(), 2);
         assert!(bytes.starts_with(b"Content-Length: "));
-        let first_event = format!(
-            "content-length: 3\r\nes-meta-checkpoint-id: {id}\r\nes-meta-log-index: 1\r\n\
-             es-meta-part: 0\r\nes-meta-ingested-at: 1000000\r\n\r\n"
+        let first_bundle = format!(
+            "Content-Length: {}\r\nes-meta-checkpoint-id: {id}\r\nes-meta-bundle-log-index: 1\r\n\
+             \r\n",
+            bundles[0].bytes.len()
         );
         let at = bytes
-            .windows(first_event.len())
-            .position(|w| w == first_event.as_bytes())
-            .expect("the first event's document");
-        assert!(bytes[at + first_event.len()..].starts_with(&expected[0].body));
+            .windows(first_bundle.len())
+            .position(|w| w == first_bundle.as_bytes())
+            .expect("the first bundle's document");
+        let after = &bytes[at + first_bundle.len()..];
+        assert!(after.starts_with(&bundles[0].bytes));
+        let span = expected[0].span;
+        assert!(after[bundles[0].bytes.len()..].starts_with(
+            format!(
+                "Content-Length: 0\r\nes-meta-checkpoint-id: {id}\r\nes-meta-log-index: 1\r\n\
+                 es-meta-part: 0\r\nes-meta-part-start: {}\r\nes-meta-body-start: {}\r\n\
+                 es-meta-part-end: {}\r\nes-meta-ingested-at: 1000000\r\n\r\n",
+                span.start(),
+                span.body_start(),
+                span.end()
+            )
+            .as_bytes()
+        ));
         assert!(bytes.ends_with(
             format!(
                 "Content-Length: 0\r\nes-meta-checkpoint-id: {id}\r\n\
-                 es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-events: 3\r\n\
-                 es-meta-checkpoint-projection-rows: 0\r\n\r\n"
+                 es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-bundles: 2\r\n\
+                 es-meta-checkpoint-events: 3\r\nes-meta-checkpoint-projection-rows: 0\r\n\r\n"
             )
             .as_bytes()
         ));
@@ -892,6 +923,7 @@ pub(crate) mod tests {
         send(&mut source, &mut target).await;
 
         assert_eq!(target.read_events().await.expect("read target"), expected);
+        assert_eq!(target.bundles_for_test().await, bundles);
         assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
         let (last_applied, _) = target.applied_state().await.expect("applied state");
         assert_eq!(
@@ -1021,6 +1053,149 @@ pub(crate) mod tests {
         );
         install(&mut target, &meta, &rest).await;
         assert_eq!(target.read_events().await.expect("read target"), expected);
+    }
+
+    /// A stream cut just after the first event of a bundle resumes inside that bundle: the next
+    /// stream sends the bundle again, with only the events that were not staged.
+    #[tokio::test]
+    async fn a_stream_cut_inside_a_bundle_resumes_inside_it() {
+        let mut source = open(&scratch_storage());
+        let entries = (0..30u8)
+            .map(|n| {
+                let parts = (1..=3).map(|k| binary(n * 3 + k)).collect();
+                entry(u64::from(n) + 1, leader_stamped(parts))
+            })
+            .collect::<Vec<_>>();
+        source.apply(entries).await.expect("apply");
+        let expected = source.read_events().await.expect("read source");
+        let bundles = source.bundles_for_test().await;
+        let (meta, view) = checkpoint_of(&mut source).await;
+        let whole = stream_bytes(&view, None).await;
+
+        let first_of_20 = b"es-meta-log-index: 20\r\nes-meta-part: 0\r\n";
+        let at = whole
+            .windows(first_of_20.len())
+            .position(|w| w == first_of_20)
+            .expect("the first event document of bundle 20");
+        let cut = at
+            + whole[at..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("the end of that document")
+            + 4;
+
+        let mut target = open(&scratch_storage());
+        let err = target
+            .receive_checkpoint(arriving(&whole[..cut], true))
+            .await
+            .err()
+            .expect("a dropped connection");
+        assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
+        let through = resume_point(&target, &view).await;
+        assert_eq!(through, Some((20, 0)));
+
+        let rest = stream_bytes(&view, through).await;
+        install(&mut target, &meta, &rest).await;
+        assert_eq!(target.read_events().await.expect("read target"), expected);
+        assert_eq!(target.bundles_for_test().await, bundles);
+    }
+
+    fn retention_configured(n: u8, millis: &str) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, crate::group_config::GROUP_CONFIGURED);
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(
+            headers,
+            crate::group_config::GroupConfiguredBody::new(
+                crate::group_config::UNSTORED_PART_RETENTION_KEY,
+                millis,
+            )
+            .encode(),
+        )
+    }
+
+    /// A part that Gate 2 rejects: a projection chunk naming a projection type that does not
+    /// exist.
+    fn rejectable(n: u8) -> Part<'static> {
+        let mut part = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection("nonexistent", 10),
+        )
+        .parts
+        .remove(0);
+        part.headers
+            .set(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        part
+    }
+
+    fn leader_stamped_non_atomic(parts: Vec<Part>) -> Vec<u8> {
+        let mut bundle = Bundle::new(Headers::new(), parts);
+        bundle.headers.push(bundle::ES_ATOMIC, "false");
+        bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+        bundle::encode(&bundle)
+    }
+
+    /// With the retention for unstored parts set, a checkpoint carries each bundle's unstored
+    /// ranges and their deadline, so the receiver shreds the same bytes as the sender when a TTL
+    /// chunk passes it: a bundle with a stored event and a rejected part, and a bundle with only
+    /// a rejected part.
+    #[tokio::test]
+    async fn a_checkpoint_carries_the_retention_of_unstored_parts() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([
+                entry(1, leader_stamped(vec![retention_configured(1, "10000")])),
+                entry(
+                    2,
+                    leader_stamped_non_atomic(vec![event(2, "kept"), rejectable(3)]),
+                ),
+                entry(3, leader_stamped_non_atomic(vec![rejectable(4)])),
+            ])
+            .await
+            .expect("apply");
+        let bundles = source.bundles_for_test().await;
+        assert_eq!(
+            bundles
+                .iter()
+                .map(|b| (b.log_index, b.unstored.is_some()))
+                .collect::<Vec<_>>(),
+            vec![(1, false), (2, true), (3, true)]
+        );
+
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+        assert_eq!(target.bundles_for_test().await, bundles);
+        assert_eq!(
+            target.read_events().await.expect("read target"),
+            source.read_events().await.expect("read source")
+        );
+
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "1010001");
+        let chunk = bundle::encode(&chunk);
+        for store in [&mut source, &mut target] {
+            store
+                .apply([entry(4, chunk.clone())])
+                .await
+                .expect("apply the chunk");
+        }
+        let after = source.bundles_for_test().await;
+        assert_eq!(target.bundles_for_test().await, after);
+        let at = |index| after.iter().find(|b| b.log_index == index);
+        assert!(at(3).is_none(), "bundle 3 stored no event");
+        let kept = at(2).expect("bundle 2 still holds its event");
+        assert_eq!(kept.unstored, None);
+        assert_ne!(
+            kept.bytes, bundles[1].bytes,
+            "its rejected part is shredded"
+        );
     }
 
     /// A stream of a different checkpoint tells the follower that the one it staged is dead: the
@@ -1238,12 +1413,17 @@ pub(crate) mod tests {
         );
     }
 
-    /// One text event per entry, so that a stream can be edited as text.
+    /// One text event per entry, and a second in the last entry, so that a stream can be edited
+    /// as text and holds a bundle of two events.
     async fn text_events(store: &mut StateMachineStore, count: u8) {
         let entries = (1..=count)
             .map(|n| {
                 let body = format!("body {n}");
-                entry(u64::from(n), leader_stamped(vec![event(n, &body)]))
+                let mut parts = vec![event(n, &body)];
+                if n == count {
+                    parts.push(event(n + 100, "another body"));
+                }
+                entry(u64::from(n), leader_stamped(parts))
             })
             .collect::<Vec<_>>();
         store.apply(entries).await.expect("apply");
@@ -1268,20 +1448,73 @@ pub(crate) mod tests {
                 second.replace(&id, &other),
             ),
             (
-                "an event that is not past the one before",
-                "es-meta-log-index: 2\r\n".to_string(),
-                "es-meta-log-index: 1\r\n".to_string(),
+                "an event that is not past the one before in its bundle",
+                "es-meta-log-index: 3\r\nes-meta-part: 1\r\n".to_string(),
+                "es-meta-log-index: 3\r\nes-meta-part: 0\r\n".to_string(),
             ),
             (
                 "an end document naming another checkpoint",
                 format!("es-meta-checkpoint-end-id: {id}"),
                 format!("es-meta-checkpoint-end-id: {other}"),
             ),
-            ("an event with no es-id", second_es_id, String::new()),
+            (
+                "an event whose headers in its bundle have no es-id",
+                second_es_id.clone(),
+                second_es_id.replacen(bundle::ES_ID, "es-xx", 1),
+            ),
+            (
+                "an event whose range lies outside its bundle",
+                "es-meta-part-end: ".to_string(),
+                "es-meta-part-end: 9".to_string(),
+            ),
             (
                 "a Content-Length that does not parse",
                 "Content-Length: ".to_string(),
                 "Content-Length: x".to_string(),
+            ),
+            (
+                "an event whose log index differs from its bundle's",
+                second.clone(),
+                second.replace("es-meta-log-index: 2", "es-meta-log-index: 3"),
+            ),
+            (
+                "an end document that miscounts the bundles",
+                format!("es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-bundles: 3"),
+                format!("es-meta-checkpoint-end-id: {id}\r\nes-meta-checkpoint-bundles: 4"),
+            ),
+            (
+                "a bundle that is not past the one before",
+                "es-meta-bundle-log-index: 2\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+            ),
+            (
+                "an event before any bundle",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-log-index: 1\r\n".to_string(),
+            ),
+            (
+                "a bundle with a deadline for unstored parts but no ranges",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-delete-after: 5\r\n".to_string(),
+            ),
+            (
+                "a bundle with unstored ranges but no deadline",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-ranges: [[0,1]]\r\n".to_string(),
+            ),
+            (
+                "a bundle with an unstored range outside its bytes",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-delete-after: 5\r\n\
+                 es-meta-unstored-ranges: [[0,99999]]\r\n"
+                    .to_string(),
+            ),
+            (
+                "a bundle with an unstored range that is out of order",
+                "es-meta-bundle-log-index: 1\r\n".to_string(),
+                "es-meta-bundle-log-index: 1\r\nes-meta-unstored-delete-after: 5\r\n\
+                 es-meta-unstored-ranges: [[2,1]]\r\n"
+                    .to_string(),
             ),
         ];
 
@@ -1322,32 +1555,6 @@ pub(crate) mod tests {
         .expect("a stalled stream");
         assert!(matches!(err, ReceiveError::Interrupted(_)), "{err}");
         assert!(resume_point(&target, &view).await.is_some());
-    }
-
-    /// An event stored with a header under the reserved prefix, from before ingest refused them,
-    /// fails the leader's stream rather than reaching a follower that would read it as
-    /// bookkeeping.
-    #[tokio::test]
-    async fn a_stored_reserved_header_fails_the_stream() {
-        let mut source = open(&scratch_storage());
-        text_events(&mut source, 1).await;
-        let stored = source.read_events().await.expect("read source");
-        let mut headers: Headers = serde_json::from_slice(&stored[0].headers).expect("headers");
-        headers.push("es-meta-log-index", "99");
-        let hex: String = serde_json::to_vec(&headers)
-            .expect("encode")
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let tx = source.db.begin().await.expect("begin");
-        tx.execute(Sql::new(format!("UPDATE es_events SET headers = X'{hex}'")).expect("checked"))
-            .expect("update");
-        tx.commit().expect("commit");
-
-        let (_, view) = checkpoint_of(&mut source).await;
-        let items: Vec<_> = checkpoint::documents(view, None).collect().await;
-        assert!(items[0].is_ok(), "the header document");
-        assert!(items.last().expect("an item").is_err(), "the event page");
     }
 
     fn linking(n: u8, body: &str, key: &str, target: u8) -> Part<'static> {

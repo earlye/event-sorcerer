@@ -12,6 +12,11 @@
 //! Encoding is canonical and always wraps, even for one event. Decoding is tolerant and
 //! accepts an unwrapped single event, because that is what a plain `POST` of one event looks
 //! like on the wire.
+//!
+//! A client's submission is not re-encoded. The leader prepends its stamp headers to the bytes
+//! that the client sent ([`prepend_headers`]), so the log entry, and the `es_bundles` row that
+//! `apply()` writes from it, keep the client's own formatting. Only bundles that the cluster
+//! builds itself (TTL and evict chunks, bootstrap bundles) are encoded with [`encode`].
 
 use std::borrow::Cow;
 use std::fmt;
@@ -96,10 +101,12 @@ pub const ES_META_PREFIX: &str = "es-meta-";
 /// [`GATE_ONE_OUTER_ONLY_HEADERS`] instead.
 pub const OUTER_ONLY_HEADERS: &[&str] = &[ES_ATOMIC, ES_INGESTED_AT, ES_GOVERNING_TTL];
 
-/// Outer-only headers whose placement only Gate 1 checks. Adding a name here cannot change how an
-/// existing log entry replays: `apply()` never checks their placement, and although [`decode`]
-/// sorts them to the outer message of an unwrapped event, as it does [`OUTER_ONLY_HEADERS`], the
-/// leader always replicates a wrapped bundle, which `decode` does not split.
+/// Outer-only headers whose placement only Gate 1 checks. `apply()` never checks their placement,
+/// but [`decode`] sorts them to the outer message of an unwrapped event, as it does
+/// [`OUTER_ONLY_HEADERS`], and the leader logs an unwrapped event as the client sent it. So adding
+/// a name here changes how a logged unwrapped event replays: a member that replays an older entry
+/// that carries the header stores the event without it, while a member that applied the entry
+/// earlier stored it with it. Treat an addition here like one to [`OUTER_ONLY_HEADERS`].
 pub const GATE_ONE_OUTER_ONLY_HEADERS: &[&str] = &[ES_GET_DUPLICATE_POSITION];
 
 /// Header names that describe one event, and so belong on a part rather than on the envelope.
@@ -393,7 +400,8 @@ pub fn compose_message(headers: &Headers, body: &[u8]) -> Vec<u8> {
 ///
 /// Together with [`decode`] this gives `decode(encode(b)).parts == b.parts`, and outer headers
 /// preserved except for `Content-Type`. [`crate::EventSorcererNode::submit_bundle`] depends on
-/// that: it is what lets a leader reuse its Gate 1 parse instead of re-parsing what it replicated.
+/// that: Gate 1 judges the parsed bundle, so the encoded entry that every member applies must
+/// parse back to the same parts.
 pub fn encode(bundle: &Bundle) -> Vec<u8> {
     let boundary = choose_boundary(&bundle.parts);
     let mut headers = bundle.headers.clone();
@@ -500,6 +508,69 @@ fn envelope_boundary(headers: &Headers) -> Result<Option<String>, BundleError> {
         .ok_or(BundleError::MissingBoundary)
 }
 
+/// Where one part lies in the message that it was decoded from, as byte offsets into that
+/// message: the part's header block starts at `start`, its body at `body_start`, and the part ends
+/// at `end`. `end` excludes the line ending before the next delimiter, which RFC 2046 counts as
+/// part of the delimiter.
+///
+/// An unwrapped single event is the whole message, so its span starts at `0` and its header block
+/// is the message's own. A part of a wrapped bundle never starts at `0`, because the outer header
+/// block comes first; [`part_headers`] relies on that to tell the two shapes apart.
+///
+/// The fields are private so that `start <= body_start <= end` always holds; [`PartSpan::new`]
+/// checks it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartSpan {
+    start: usize,
+    body_start: usize,
+    end: usize,
+}
+
+impl PartSpan {
+    /// A span, or `None` unless `start <= body_start <= end`.
+    pub fn new(start: usize, body_start: usize, end: usize) -> Option<Self> {
+        (start <= body_start && body_start <= end).then_some(Self {
+            start,
+            body_start,
+            end,
+        })
+    }
+
+    /// Where the part's header block starts.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    /// Where the part's body starts.
+    pub fn body_start(&self) -> usize {
+        self.body_start
+    }
+
+    /// Where the part ends.
+    pub fn end(&self) -> usize {
+        self.end
+    }
+
+    /// The same span, `by` bytes later.
+    pub fn shifted(self, by: usize) -> Self {
+        Self {
+            start: self.start + by,
+            body_start: self.body_start + by,
+            end: self.end + by,
+        }
+    }
+
+    /// The part's body.
+    pub fn body(&self) -> std::ops::Range<usize> {
+        self.body_start..self.end
+    }
+
+    /// The part's bytes, header block included.
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+}
+
 /// Decodes a complete MIME message.
 ///
 /// Two accepted shapes:
@@ -514,21 +585,84 @@ fn envelope_boundary(headers: &Headers) -> Result<Option<String>, BundleError> {
 /// The result borrows from `bytes`: part bodies always, and header names and values unless
 /// lowercasing, unfolding or lossy UTF-8 replacement had to produce new text.
 pub fn decode(bytes: &[u8]) -> Result<Bundle<'_>, BundleError> {
+    decode_with_spans(bytes).map(|(bundle, _)| bundle)
+}
+
+/// [`decode`], also returning where each part lies in `bytes`, in part order.
+pub fn decode_with_spans(bytes: &[u8]) -> Result<(Bundle<'_>, Vec<PartSpan>), BundleError> {
     let (headers, body) = split_headers(bytes, true)?;
+    let body_offset = bytes.len() - body.len();
 
     let Some(boundary) = envelope_boundary(&headers)? else {
         let (outer, part_headers) = headers.partition_outer_only();
-        return Ok(Bundle {
-            headers: outer,
-            parts: vec![Part::new(part_headers, body)],
-        });
+        let span = PartSpan {
+            start: 0,
+            body_start: body_offset,
+            end: bytes.len(),
+        };
+        return Ok((
+            Bundle {
+                headers: outer,
+                parts: vec![Part::new(part_headers, body)],
+            },
+            vec![span],
+        ));
     };
 
-    let parts = split_parts(body, &boundary)?;
+    let (parts, spans) = split_parts(body, &boundary)?;
     if parts.is_empty() {
         return Err(BundleError::EmptyBundle);
     }
-    Ok(Bundle { headers, parts })
+    let spans = spans
+        .into_iter()
+        .map(|span| span.shifted(body_offset))
+        .collect();
+    Ok((Bundle { headers, parts }, spans))
+}
+
+/// The headers of the part at `span` in `message`, as [`decode`] would give them for that part.
+///
+/// Reads only the span, so it works on a stored bundle whose other parts have been overwritten.
+/// A span that starts at `0` is an unwrapped single event: its header block also holds the outer
+/// headers, which are split off here as [`decode`] splits them.
+pub fn part_headers(message: &[u8], span: PartSpan) -> Result<Headers<'_>, BundleError> {
+    let bytes = message
+        .get(span.range())
+        .ok_or(BundleError::UnterminatedBody)?;
+    let (headers, _) = split_headers(bytes, false)?;
+    if span.start() == 0 {
+        return Ok(headers.partition_outer_only().1);
+    }
+    Ok(headers)
+}
+
+/// `headers`, one line each, followed by `message` unchanged.
+///
+/// This is how the leader stamps a client's submission: the lines join the top of the message's
+/// outer header block, and the client's own bytes follow them exactly as they were sent. The
+/// message must already decode, so its first line is a header line or the blank line that ends
+/// the block, never a folded continuation that the last stamp line would absorb.
+pub fn prepend_headers(headers: &Headers, message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(message.len() + 128);
+    write_headers(&mut out, headers);
+    out.extend_from_slice(message);
+    out
+}
+
+/// Appends `part` to `out` as a header block, a blank line and its body, and returns where it
+/// lies. `apply()` uses this for an event that it writes itself, which has no bytes of its own in
+/// the log entry.
+pub(crate) fn append_part(out: &mut Vec<u8>, part: &Part) -> PartSpan {
+    let start = out.len();
+    write_headers(out, &part.headers);
+    out.extend_from_slice(b"\r\n");
+    let body_start = out.len();
+    out.extend_from_slice(&part.body);
+    PartSpan {
+        start,
+        body_start,
+        end: out.len(),
+    }
 }
 
 /// A boundary guaranteed not to occur in any part body or header value, so encoding can never
@@ -786,7 +920,10 @@ fn skip_transport_padding_and_eol(body: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>, BundleError> {
+/// The parts of a multipart body, and where each lies in that body.
+type SplitParts<'a> = (Vec<Part<'a>>, Vec<PartSpan>);
+
+fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Result<SplitParts<'a>, BundleError> {
     let dashed = format!("--{boundary}");
     let dashed = dashed.as_bytes();
 
@@ -794,22 +931,29 @@ fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>, Bund
     let first = find_delimiter(body, 0, dashed).ok_or(BundleError::UnterminatedBody)?;
     let Some(mut cursor) = first.next_start else {
         // The first delimiter is already the close: an envelope with no parts.
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
 
     let mut parts = Vec::new();
+    let mut spans = Vec::new();
     loop {
         let next = find_delimiter(body, cursor, dashed).ok_or(BundleError::UnterminatedBody)?;
         // `max(cursor)` covers a zero-length part (`--B\r\n--B--`), where the next delimiter
         // follows immediately and `content_end` lands before the cursor; `split_headers` turns
         // the resulting empty chunk into a part with neither headers nor body.
-        let chunk = &body[cursor..next.content_end.max(cursor)];
+        let end = next.content_end.max(cursor);
+        let chunk = &body[cursor..end];
 
         let (headers, part_body) =
             split_headers(chunk, true).map_err(|e| BundleError::MalformedPart {
                 part: parts.len(),
                 reason: e.to_string(),
             })?;
+        spans.push(PartSpan {
+            start: cursor,
+            body_start: end - part_body.len(),
+            end,
+        });
         parts.push(Part::new(headers, part_body));
 
         match next.next_start {
@@ -818,7 +962,7 @@ fn split_parts<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>, Bund
             None => break,
         }
     }
-    Ok(parts)
+    Ok((parts, spans))
 }
 
 /// Percent-encodes everything outside the printable-ASCII range a header value may safely carry.
@@ -945,10 +1089,9 @@ mod tests {
         assert!(!decoded.is_atomic());
     }
 
-    /// The invariant `submit_bundle` leans on: a leader may reuse its Gate 1 parse for its own
-    /// apply only because re-encoding that parse yields a message decoding to the same parts.
-    /// Exercised against payloads chosen to look like MIME structure, since those are what
-    /// would break it.
+    /// The invariant `submit_bundle` leans on: Gate 1 judges a parsed bundle, so re-encoding that
+    /// parse must yield a message decoding to the same parts. Exercised against payloads chosen to
+    /// look like MIME structure, since those are what would break it.
     #[test]
     fn round_trip_is_idempotent_for_payloads_that_mimic_mime_structure() {
         let cases = [
@@ -1228,9 +1371,63 @@ and this epilogue is ignored\r\n";
         assert_eq!(*decoded.parts[0].body, *b"c: d\n\nbody");
     }
 
+    /// Each span covers exactly its part's header block and body, in a wrapped bundle and in an
+    /// unwrapped event, and `part_headers` reads a part back from its span alone.
+    #[test]
+    fn spans_locate_each_part_in_the_message() {
+        let raw = b"es-atomic: false\r\ncontent-type: multipart/x-es-bundle; boundary=B\r\n\r\n\
+                    preamble\r\n--B\r\nes-id: a\r\nx-note:  spaced \r\n\r\nfirst\r\n\
+                    --B\r\nes-id: b\r\n\r\n\r\n--B--\r\nepilogue";
+        let (bundle, spans) = decode_with_spans(raw).expect("decode");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            &raw[spans[0].range()],
+            b"es-id: a\r\nx-note:  spaced \r\n\r\nfirst"
+        );
+        assert_eq!(&raw[spans[0].body()], b"first");
+        assert_eq!(&raw[spans[1].range()], b"es-id: b\r\n\r\n");
+        assert_eq!(spans[1].body_start(), spans[1].end());
+        for (part, span) in bundle.parts.iter().zip(&spans) {
+            assert_eq!(part_headers(raw, *span).expect("headers"), part.headers);
+        }
+
+        let unwrapped = b"es-atomic: false\r\nes-id: c\r\n\r\nbody";
+        let (bundle, spans) = decode_with_spans(unwrapped).expect("decode");
+        assert_eq!(
+            spans,
+            [PartSpan {
+                start: 0,
+                body_start: unwrapped.len() - 4,
+                end: unwrapped.len()
+            }]
+        );
+        let headers = part_headers(unwrapped, spans[0]).expect("headers");
+        assert_eq!(headers, bundle.parts[0].headers);
+        assert!(!headers.contains(ES_ATOMIC));
+    }
+
+    /// Prepending header lines to a client's message adds them to the outer headers and leaves
+    /// every part, and every byte that the client sent, as it was.
+    #[test]
+    fn prepended_headers_join_the_outer_block_and_leave_the_rest_alone() {
+        let mut stamps = Headers::new();
+        stamps.push(ES_INGESTED_AT, "5");
+        for raw in [
+            &b"content-type: multipart/x-es-bundle; boundary=B\r\n\r\n--B\r\nes-id: a\r\n\r\nx\r\n--B--"[..],
+            &b"es-id: a\n\nbare-lf body"[..],
+        ] {
+            let stamped = prepend_headers(&stamps, raw);
+            assert!(stamped.ends_with(raw));
+            let before = decode(raw).expect("decode");
+            let after = decode(&stamped).expect("decode stamped");
+            assert_eq!(after.parts, before.parts);
+            assert_eq!(after.headers.get(ES_INGESTED_AT), Some("5"));
+        }
+    }
+
     /// Regression: a whitespace-only continuation line left trailing space on the value, which
     /// the next decode trimmed — so a bundle did not survive a round trip, breaking exactly what
-    /// `submit_bundle` relies on when a leader reuses its Gate 1 parse.
+    /// `submit_bundle` relies on when it encodes the bundle that Gate 1 judged.
     #[test]
     fn a_whitespace_only_continuation_does_not_break_the_round_trip() {
         let raw = b"es-topic: t\r\nes-links: {\"a\":\"b\"}\r\n   \r\n\r\nbody";
