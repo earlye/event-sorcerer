@@ -2148,6 +2148,16 @@ choice** (Durability tiers) — an ack bundled with follow-ons has no
 such choice, since the follow-ons are real domain events that must be
 durable and ordered regardless.
 
+**Acks live on the reserved per-group topic `es.acks`, not on the
+acked event's topic** (`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`).
+`ack` and `nack` are system kinds. Gate 1 accepts them only on
+`es.acks` and accepts nothing else there, so a subscriber to the acked
+event's topic never receives the ack, and a handler that acks
+everything it receives cannot ack its own acks. The follow-ons in the
+bundle stay on their own topics. An ack names the event it acks, not
+the consumer that sent it; naming the consumer is left to durable
+consumers (`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`).
+
 **Demuxing a bundle is governed by two independent, orthogonal knobs —
 not one combined policy** (matching this vision's existing practice of
 decomposing tradeoffs into orthogonal axes rather than one conflated
@@ -2264,6 +2274,7 @@ reopen the no-in-core-business-logic non-goal: the core's job is only
 to make ack/nack-plus-emit atomic, not to decide what any handler
 emits.
 
+<a name="nack-redelivery-follow-on-idempotency"></a>
 **Open, not yet resolved:** if a nack triggers redelivery (the
 subscriber sees the same event again later), and the handler emitted
 follow-on events atomically with that earlier nack, does the retry

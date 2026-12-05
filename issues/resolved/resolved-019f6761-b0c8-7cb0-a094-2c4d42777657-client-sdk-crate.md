@@ -533,3 +533,24 @@ This closes out `client-sdk-crate`'s design work.
   `client-sdk-spec.md`. It existed to feed `pdd-orchestrate`. The
   hand-written crate's rustdoc is the reference, and a later JS client
   is ported from it.
+
+### 2026-12-05
+
+- Q: Where do acks go? A self-review found that the crate's example
+  acked its own acks forever: an ack was a user event of kind `ack` on
+  the acked event's topic, so every subscriber to that topic received
+  it. — A: On the reserved per-group topic `es.acks`, not on the acked
+  event's topic. `ack` and `nack` become system kinds. Gate 1 enforces
+  the topic in both directions: an `ack` or `nack` must be on
+  `es.acks`, and `es.acks` accepts only those two kinds. Acking an ack
+  is refused (`PublishError::AckOfAck`), and `notify_to` publishes only
+  the follow-ons when its callback acks an ack. `es.acks` exists in
+  every group without being declared, as `es.evict` does. The user
+  rejected two alternatives: leaving ack/nack out of the crate until
+  durable consumers exist (the agent's recommendation), and filtering
+  acks out on the client side. The user's reason: `es.acks` does not
+  rule out durability, and it breaks the loop. Recorded in
+  `docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`. An ack
+  records which event it acks, not which consumer sent it; consumer
+  identity, redelivery on nack and ack durability are tracked in
+  `issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`.
