@@ -101,3 +101,9 @@ Decided in the grill (see the log below).
 - Q: What goes in each row's `es-source-index`? The node's own latest sample would carry the same index for an `Up` and a later `Down` write, and the guard silently drops the second. — A: The projector's `last_applied` raft index at the time of the write. Each health write is itself a later log entry, so the index strictly increases across writes, rebuilds and leader changes. This also answers the TTL open question: nothing dereferences `es-source-index`, so an expired sample does not matter. The user noted that a node can time out from inactivity with no new sample; a separate watchdog that posts an event (bumping the log index) could own that.
 - Q: What happens when a node leaves, and do health rows expire? — A: A node outside the leader's membership gets a tombstone (`projection-entry.deleted`) with `es-deleted-by` = the `es-id` of the leader sample that first showed it missing, and `es-source-index` = `last_applied`. The `Removed` status is dropped. The `health` type has no `ttlMillis` and no `tombstoneTtlMillis`.
 - Q: Track the inactivity watchdog separately? — A: Yes: `issues/issue-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`.
+
+## Resolution notes
+
+- The projector checks the registry first and submits `topic.created` only when `health` has no row. It does not send it on every activation. When an operator has changed `health`'s TTLs, a declaration sent on every start would be rejected each time. Pending user confirmation.
+- A node is tombstoned when the held leader view leaves it out, whether or not that view is fresh, because membership is a fact rather than a sign of life.
+- Open for the user: groups where `health` is already a plain topic (from the old `health.updated` events) leave the projector idle, with a warning that says why.
