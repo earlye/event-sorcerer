@@ -11,7 +11,7 @@ This issue adds the ephemeral apprentice on top of it. An ephemeral
 apprentice is a client that keeps an in-memory local stream, so it acts
 as a session-scoped single-voter group of its own. The full design is
 in the "Two tiers: thin client and apprentice" section of the
-`client-sdk-crate` issue (now under `issues/resolved/`). In short:
+`client-sdk-crate` issue (`issue-019f6761-b0c8-...-client-sdk-crate.md`, moved to `issues/resolved/` once it closes). In short:
 
 - The local stream is an in-memory bounded window that holds both
   published and received events, read by cursor.
@@ -29,8 +29,8 @@ in the "Two tiers: thin client and apprentice" section of the
   Nobody can ever resolve one, because the upstream never dials a
   client.
 
-It must keep the one API surface that the thin client exposes, with the
-tier chosen at construction.
+It must expose the same API as the thin client. The caller picks the
+tier when it constructs the client.
 
 ## Open questions
 
@@ -48,5 +48,5 @@ tier chosen at construction.
   `vision.md#replicator-is-a-client-sdk-consumer`,
   `vision.md#upstream-never-dials`
 - `docs/adr/0001-event-positions-are-not-links.md`
-- `issues/issue-019f6761-...-causal-tracing-links.md` — where the
+- `issues/resolved/resolved-019f6761-2ba3-...-causal-tracing-links.md` — where the
   apprentice tier was discovered (2026-09-02/03 Grill Log).

@@ -153,7 +153,6 @@ use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
-use event_sorcerer_sdk::storage::checkpoint;
 use event_sorcerer_sdk::storage::event_store::end_of;
 use event_sorcerer_sdk::storage::event_store::Position;
 use event_sorcerer_sdk::storage::event_store::Until;
@@ -185,7 +184,9 @@ mod stage;
 use stage::DeliveryStage;
 
 use event_sorcerer_sdk::bundle::socket::{
-    CODE, GROUP, LENGTH, OP, REQ, SINCE, SINCE_PART, SUB, TOPIC, UNTIL,
+    CODE, DELETE_AFTER, GROUP, INGESTED_AT, LENGTH, LOG_INDEX, OP, OP_CAUGHT_UP, OP_CURRENT_ROWS,
+    OP_END, OP_ERROR, OP_PUBLISH, OP_PUBLISHED, OP_SUBSCRIBE, OP_UNSUBSCRIBE, PART, REQ, SINCE,
+    SINCE_PART, SUB, TOPIC, UNTIL,
 };
 
 /// The default for `subscription_lag_limit`: how many events a live subscription may fall behind
@@ -460,9 +461,9 @@ impl Connection {
             }
         };
         let result = match doc.headers.get(OP) {
-            Some("subscribe") => self.subscribe(&doc).await,
-            Some("unsubscribe") => self.unsubscribe(&doc),
-            Some("publish") => self.publish(&doc, publish_tx).await,
+            Some(OP_SUBSCRIBE) => self.subscribe(&doc).await,
+            Some(OP_UNSUBSCRIBE) => self.unsubscribe(&doc),
+            Some(OP_PUBLISH) => self.publish(&doc, publish_tx).await,
             Some(other) => Err(error_document(
                 Code::Malformed,
                 None,
@@ -814,7 +815,7 @@ impl Subscription {
         if !self.behind(applied) {
             if !self.caught_up {
                 self.caught_up = true;
-                out.push(sub_document("caught-up", &self.id));
+                out.push(sub_document(OP_CAUGHT_UP, &self.id));
             }
             return (out, false);
         }
@@ -891,19 +892,17 @@ impl Subscription {
 
     fn lagged(&self, lag_limit: u64) -> Vec<u8> {
         let mut meta = Headers::new();
-        meta.push(OP, "error");
+        meta.push(OP, OP_ERROR);
         meta.push(CODE, Code::Lagged.as_str());
         meta.push(SUB, self.id.clone());
         if let Some((index, part)) = self.resume_after {
-            meta.push(checkpoint::LOG_INDEX, index.to_string());
-            meta.push(checkpoint::PART, part.to_string());
+            meta.push(LOG_INDEX, index.to_string());
+            meta.push(PART, part.to_string());
         }
         let message = format!(
             "subscription {:?} fell more than {lag_limit} events behind; resubscribe with {SINCE} \
              and {SINCE_PART} set to this error's {} and {}, or without them if it has none",
-            self.id,
-            checkpoint::LOG_INDEX,
-            checkpoint::PART,
+            self.id, LOG_INDEX, PART,
         );
         text_document(meta, &message)
     }
@@ -1027,7 +1026,7 @@ impl RowStream {
         let mut finished_rows = false;
         if let Some(page) = page {
             if matches!(self.phase, RowPhase::Rows { after: None }) {
-                out.push(sub_document("current-rows", &self.id));
+                out.push(sub_document(OP_CURRENT_ROWS, &self.id));
             }
             for row in page {
                 out.push(upserted_document(&self.id, &self.projection_type, row)?);
@@ -1045,7 +1044,7 @@ impl RowStream {
         // When `drain` has started the rows again, that pass sends its own `current-rows` and
         // `caught-up`.
         if finished_rows && matches!(self.phase, RowPhase::Live) {
-            out.push(sub_document("caught-up", &self.id));
+            out.push(sub_document(OP_CAUGHT_UP, &self.id));
         }
         Ok(())
     }
@@ -1221,11 +1220,11 @@ fn event_document(sub: &str, group: GroupId, event: &StoredEvent) -> anyhow::Res
         headers.push(bundle::ES_HOP_COUNT, "0");
     }
     let mut meta = Headers::new();
-    meta.push(checkpoint::LOG_INDEX, event.log_index.to_string());
-    meta.push(checkpoint::PART, event.part.to_string());
-    meta.push(checkpoint::INGESTED_AT, event.ingested_at.to_string());
+    meta.push(LOG_INDEX, event.log_index.to_string());
+    meta.push(PART, event.part.to_string());
+    meta.push(INGESTED_AT, event.ingested_at.to_string());
     if let Some(delete_after) = event.delete_after {
-        meta.push(checkpoint::DELETE_AFTER, delete_after.to_string());
+        meta.push(DELETE_AFTER, delete_after.to_string());
     }
     meta.push(SUB, sub.to_string());
     let mut out = Vec::new();
@@ -1238,7 +1237,7 @@ fn published_document(req: &str, group: GroupId, parts: &[Part]) -> Vec<u8> {
     let mut headers = Headers::new();
     headers.push(bundle::CONTENT_TYPE, content_type);
     let mut meta = Headers::new();
-    meta.push(OP, "published");
+    meta.push(OP, OP_PUBLISHED);
     meta.push(REQ, req.to_string());
     meta.push(GROUP, group.to_string());
     let mut out = Vec::new();
@@ -1247,12 +1246,12 @@ fn published_document(req: &str, group: GroupId, parts: &[Part]) -> Vec<u8> {
 }
 
 fn end_document(sub: &str) -> Vec<u8> {
-    sub_document("end", sub)
+    sub_document(OP_END, sub)
 }
 
 fn error_document(code: Code, about: Option<About>, message: &str) -> Vec<u8> {
     let mut meta = Headers::new();
-    meta.push(OP, "error");
+    meta.push(OP, OP_ERROR);
     meta.push(CODE, code.as_str());
     match about {
         Some(About::Sub(sub)) => meta.push(SUB, sub.to_string()),

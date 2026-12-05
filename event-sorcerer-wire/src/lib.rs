@@ -1,4 +1,5 @@
-//! The wire codec that `api`, `event-sorcerer-sdk` and `client-sdk` share: the bundle format,
+//! The wire codec that `event-sorcerer-sdk` and `client-sdk` depend on, and that `api` uses through
+//! `event_sorcerer_sdk::bundle`: the bundle format,
 //! the MIME documents of checkpoints and the WebSocket ([`document`]), Gate 1 ([`validate`]),
 //! the topic control events ([`topic`]), the closed list of system event kinds ([`kinds`]) and
 //! the names that the client WebSocket uses ([`socket`]).

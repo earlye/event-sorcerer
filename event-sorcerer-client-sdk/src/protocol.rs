@@ -33,6 +33,24 @@ pub struct Published {
     pub parts: Vec<PartOutcome>,
 }
 
+impl Published {
+    /// The first part that the group rejected, if any.
+    pub fn rejected(&self) -> Option<&PartOutcome> {
+        self.parts
+            .iter()
+            .find(|part| matches!(part.outcome, Outcome::Rejected { .. }))
+    }
+
+    /// `Ok(self)` if no part was rejected, and
+    /// [`PublishError::Rejected`](crate::PublishError::Rejected) otherwise.
+    pub fn into_result(self) -> Result<Published, crate::PublishError> {
+        match self.rejected() {
+            Some(_) => Err(crate::PublishError::Rejected(self)),
+            None => Ok(self),
+        }
+    }
+}
+
 /// What became of one published event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartOutcome {
@@ -163,7 +181,7 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
             });
         }
         socket::OP_ERROR => {
-            let error = server_error(doc);
+            let error = server_error(doc)?;
             return Ok(match (sub, req) {
                 (Some(sub), _) => Incoming::Delivery {
                     sub,
@@ -225,14 +243,21 @@ fn number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
         .map_err(|_| format!("{name} {value:?} is not a number"))
 }
 
-fn server_error(doc: &Document) -> ServerError {
+fn server_error(doc: &Document) -> Result<ServerError, String> {
     let headers = &doc.headers;
-    ServerError {
+    Ok(ServerError {
         code: ErrorCode::parse(headers.get(socket::CODE).unwrap_or_default()),
         message: String::from_utf8_lossy(&doc.body).into_owned(),
-        log_index: headers.get(socket::LOG_INDEX).and_then(|v| v.parse().ok()),
-        part: headers.get(socket::PART).and_then(|v| v.parse().ok()),
-    }
+        log_index: optional_number(headers, socket::LOG_INDEX)?,
+        part: optional_number(headers, socket::PART)?,
+    })
+}
+
+fn optional_number<T: std::str::FromStr>(
+    headers: &Headers,
+    name: &str,
+) -> Result<Option<T>, String> {
+    headers.get(name).map(|v| number(name, v)).transpose()
 }
 
 /// A `published` document's outcomes.
@@ -564,8 +589,18 @@ mod tests {
         second.push(wire::ES_ID, rejected.to_string());
         second.push(wire::ES_OUTCOME, "rejected");
         second.push(wire::ES_REASON, wire::percent_encode("no: reason"));
-        let (content_type, body) =
-            wire::encode_mixed(&[Part::new(first, &b""[..]), Part::new(second, &b""[..])]);
+        let mut third = Headers::new();
+        third.push(wire::ES_ID, applied.to_string());
+        third.push(wire::ES_OUTCOME, "duplicate");
+        third.push(
+            wire::ES_POSITIONS,
+            serde_json::to_string(&[&position]).expect("json"),
+        );
+        let (content_type, body) = wire::encode_mixed(&[
+            Part::new(first, &b""[..]),
+            Part::new(second, &b""[..]),
+            Part::new(third, &b""[..]),
+        ]);
         let doc = document(
             &[("content-type", &content_type)],
             &[
@@ -587,7 +622,7 @@ mod tests {
                     PartOutcome {
                         id: applied,
                         outcome: Outcome::Applied {
-                            position: Some(position)
+                            position: Some(position.clone())
                         },
                     },
                     PartOutcome {
@@ -596,9 +631,36 @@ mod tests {
                             reason: "no: reason".to_string()
                         },
                     },
+                    PartOutcome {
+                        id: applied,
+                        outcome: Outcome::Duplicate {
+                            position: Some(position)
+                        },
+                    },
                 ],
             })
         );
+        let published = published.expect("readable");
+        assert_eq!(published.rejected().map(|part| part.id), Some(rejected));
+        assert!(matches!(
+            published.into_result(),
+            Err(crate::PublishError::Rejected(_))
+        ));
+    }
+
+    #[test]
+    fn a_lagged_error_with_a_bad_position_breaks_the_protocol() {
+        let doc = document(
+            &[],
+            &[
+                ("es-meta-op", "error"),
+                ("es-meta-code", "lagged"),
+                ("es-meta-sub", "s"),
+                ("es-meta-log-index", "seven"),
+            ],
+            b"",
+        );
+        assert!(read(&doc).is_err());
     }
 
     #[test]

@@ -16,7 +16,7 @@ local log with a permanent leader.
 The engine is bound, never ported
 (`docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`). The
 settled design, from the "Engine strategy" section of the
-`client-sdk-crate` issue (now under `issues/resolved/`):
+`client-sdk-crate` issue (`issue-019f6761-b0c8-...-client-sdk-crate.md`, moved to `issues/resolved/` once it closes):
 
 - Native Rust over UniFFI for Swift and Kotlin, FFI for Go, C# and
   desktop, and one WASM build for the browser.

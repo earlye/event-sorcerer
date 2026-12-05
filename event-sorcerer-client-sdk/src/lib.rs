@@ -41,7 +41,8 @@
 //! # Publishing
 //!
 //! [`Connection::send_events`] publishes one event, or several as one atomic bundle, and returns
-//! what became of each.
+//! what became of each. A bundle that the group rejects still returns `Ok`;
+//! [`Published::into_result`] turns it into an error.
 //!
 //! # Subscribing
 //!
@@ -60,16 +61,18 @@
 //! let placed = es::event(es::UserKind::new("order.placed")?, "orders")
 //!     .body(r#"{"order":42}"#)
 //!     .build();
-//! connection.send_events(group, vec![placed.into()]).await?;
+//! // `into_result` turns a bundle that the group rejected into an error.
+//! connection.send_events(group, vec![placed.into()]).await?.into_result()?;
 //!
 //! let mut orders = connection.subscribe(group, "orders", es::SubscribeOptions::default())?;
 //! while let Some(event) = orders.next().await {
 //!     match event? {
-//!         es::Event::User(event) => {
-//!             orders.ack(&event, Vec::new()).await?;
+//!         // Acks land on the topic too, so ack only the kinds this subscriber handles.
+//!         es::Event::User(event) if event.kind().as_str() == "order.placed" => {
+//!             orders.ack(&event, Vec::new()).await?.into_result()?;
 //!         }
 //!         es::Event::Meta(meta) => println!("{}", meta.kind()),
-//!         es::Event::System(_) => {}
+//!         es::Event::User(_) | es::Event::System(_) => {}
 //!     }
 //! }
 //! # Ok(())
@@ -85,6 +88,7 @@ pub use connection::connect;
 pub use connection::ConnectError;
 pub use connection::Connection;
 pub use connection::ConnectionError;
+pub use connection::Notifier;
 pub use connection::PublishError;
 pub use connection::Scope;
 pub use connection::Since;

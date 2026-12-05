@@ -199,10 +199,7 @@ pub struct LogEvent<K> {
     id: Uuid,
     headers: Headers<'static>,
     body: Vec<u8>,
-    log_index: Option<u64>,
-    part: Option<u32>,
-    ingested_at: Option<i64>,
-    delete_after: Option<i64>,
+    log: LogFields,
 }
 
 /// Where a delivered event sits in the log, from its `es-meta-` headers.
@@ -229,10 +226,7 @@ impl<K: LogKind> LogEvent<K> {
             id,
             headers,
             body,
-            log_index: log.log_index,
-            part: log.part,
-            ingested_at: log.ingested_at,
-            delete_after: log.delete_after,
+            log,
         }
     }
 
@@ -280,24 +274,24 @@ impl<K: LogKind> LogEvent<K> {
     /// The log index of the entry that holds the event. `None` on a built event and on a
     /// projection row.
     pub fn log_index(&self) -> Option<u64> {
-        self.log_index
+        self.log.log_index
     }
 
     /// The event's part within its entry. `None` when [`LogEvent::log_index`] is.
     pub fn part(&self) -> Option<u32> {
-        self.part
+        self.log.part
     }
 
     /// When the group ingested the event, in milliseconds since the Unix epoch. `None` when
     /// [`LogEvent::log_index`] is.
     pub fn ingested_at(&self) -> Option<i64> {
-        self.ingested_at
+        self.log.ingested_at
     }
 
     /// When the event is due for eviction, in milliseconds since the Unix epoch. `None` when it
     /// is never evicted, and when [`LogEvent::log_index`] is `None`.
     pub fn delete_after(&self) -> Option<i64> {
-        self.delete_after
+        self.log.delete_after
     }
 }
 
@@ -386,6 +380,9 @@ impl<K: LogKind> EventBuilder<K> {
     ///
     /// The server keeps the first event that it receives with a given `es-id` and reports any
     /// later one as a duplicate, so publishing the same built event again is safe.
+    ///
+    /// On a builder from [`project_event`] or [`delete_projection_entry`], the `es-id` is the
+    /// entity whose row the write replaces, so setting it here writes a different row.
     pub fn id(mut self, id: Uuid) -> EventBuilder<K> {
         self.id = Some(id);
         self
@@ -423,10 +420,7 @@ impl<K: LogKind> EventBuilder<K> {
             id,
             headers,
             body: self.body,
-            log_index: None,
-            part: None,
-            ingested_at: None,
-            delete_after: None,
+            log: LogFields::default(),
         }
     }
 }
@@ -436,8 +430,11 @@ pub fn event(kind: UserKind, topic: impl Into<String>) -> EventBuilder<UserKind>
     EventBuilder::new(kind, topic.into())
 }
 
-/// Starts an event of a system kind, on `topic`. For a projection write, [`project_event`] and
-/// [`delete_projection_entry`] also fill in the headers that the write needs.
+/// Starts an event of a system kind, on `topic`.
+///
+/// Do not use it for [`SystemKind::ProjectionEntryUpserted`] or
+/// [`SystemKind::ProjectionEntryDeleted`]: the server rejects those without the headers that
+/// [`project_event`] and [`delete_projection_entry`] fill in, and this builder cannot add them.
 pub fn system_event(kind: SystemKind, topic: impl Into<String>) -> EventBuilder<SystemKind> {
     EventBuilder::new(kind, topic.into())
 }
@@ -486,6 +483,10 @@ pub fn delete_projection_entry(
 /// the delivered event's topic, linking to the delivered event under [`ACKED_LINK`], with an empty
 /// body. Follow-on events travel in the same bundle, after it, so that they commit with it or not
 /// at all. The server gives these kinds no meaning yet.
+///
+/// Because an ack is on the acked event's topic, a subscription to that topic delivers the ack
+/// too. A subscriber that acks every [`UserEvent`] it receives would ack its own acks without end,
+/// so skip [`ACK_KIND`] and [`NACK_KIND`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AckOrNack {
     /// The event was handled.

@@ -56,9 +56,9 @@ impl fmt::Display for MetaKind {
 /// An application's own event kind: any non-empty name that is neither a [`MetaKind`], nor under
 /// the `es.subscription.` prefix, nor a [`SystemKind`].
 ///
-/// [`UserKind::new`] enforces that. There is one exception, which only decoding makes: an event
-/// that the server logged before it reserved the `es.subscription.` prefix decodes as a
-/// [`UserEvent`](crate::UserEvent) with its kind as it was logged.
+/// [`UserKind::new`] enforces that, but decoding does not: an event that the server logged before
+/// it reserved the `es.subscription.` prefix decodes as a [`UserEvent`](crate::UserEvent) with its
+/// kind as logged.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UserKind(String);
 

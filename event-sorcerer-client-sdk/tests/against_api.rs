@@ -251,14 +251,14 @@ async fn notify_to_acks_each_event_and_pending_event_polls() {
         .expect("publish");
 
     // The callback acks the job, which lands on the same topic; a second subscription sees it.
-    let watcher = connection
+    let mut watcher = connection
         .subscribe(group(), "jobs", Default::default())
         .expect("subscribe");
-    let mut jobs = connection
+    let jobs = connection
         .subscribe(group(), "jobs", Default::default())
         .expect("subscribe");
     let (seen, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _task = jobs.notify_to(move |event| {
+    let notifier = jobs.notify_to(move |event| {
         let _ = seen.send(event.kind().to_string());
         match event {
             es::Event::User(e) if e.kind().as_str() == "test.happened" => {
@@ -289,5 +289,124 @@ async fn notify_to_acks_each_event_and_pending_event_polls() {
     .expect("the ack in time");
     kinds.retain(|kind| kind != es::MetaKind::CaughtUp.as_str());
     assert_eq!(kinds, ["test.happened", es::ACK_KIND]);
-    drop(jobs);
+    drop(notifier);
+}
+
+#[tokio::test]
+async fn publishing_an_event_again_reports_a_duplicate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    let event = user_event("again", "once");
+    let first = connection
+        .send_events(group(), vec![event.clone().into()])
+        .await
+        .expect("publish");
+    let index = applied_index(&first, 0);
+
+    let again = connection
+        .send_events(group(), vec![event.into()])
+        .await
+        .expect("publish again");
+    let es::Outcome::Duplicate {
+        position: Some(position),
+    } = &again.parts[0].outcome
+    else {
+        panic!("a duplicate: {again:?}");
+    };
+    assert_eq!(position.index, index);
+
+    // A delivered event, published back unchanged, is a duplicate too.
+    let mut again = connection
+        .subscribe(group(), "again", Default::default())
+        .expect("subscribe");
+    let es::Event::User(delivered) = next(&mut again).await else {
+        panic!("a user event");
+    };
+    let forwarded = connection
+        .send_events(group(), vec![delivered.into()])
+        .await
+        .expect("publish the delivered event");
+    assert!(
+        matches!(forwarded.parts[0].outcome, es::Outcome::Duplicate { .. }),
+        "{forwarded:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+
+    // Only the group's first entry may declare the topic registry.
+    let created = |name: &str| {
+        es::system_event(es::SystemKind::TopicCreated, GROUP)
+            .body(format!(r#"{{"name":"{name}","asProjection":true}}"#))
+            .build()
+            .into()
+    };
+    connection
+        .send_events(group(), vec![created("es_topics"), created("widgets")])
+        .await
+        .expect("declare")
+        .into_result()
+        .expect("applied");
+
+    let entity = Uuid::now_v7();
+    connection
+        .send_events(
+            group(),
+            vec![es::project_event("widgets", entity, 1)
+                .body(r#"{"n":1}"#)
+                .build()
+                .into()],
+        )
+        .await
+        .expect("write a row")
+        .into_result()
+        .expect("applied");
+
+    let mut widgets = connection
+        .subscribe(group(), "widgets", Default::default())
+        .expect("subscribe");
+    assert_eq!(
+        next(&mut widgets).await,
+        es::Event::Meta(es::MetaEvent::CurrentRows)
+    );
+    let es::Event::System(row) = next(&mut widgets).await else {
+        panic!("a row");
+    };
+    assert_eq!(*row.kind(), es::SystemKind::ProjectionEntryUpserted);
+    assert_eq!(row.id(), entity);
+    assert_eq!(row.topic(), "widgets");
+    assert_eq!(row.body(), br#"{"n":1}"#);
+    assert_eq!(row.log_index(), None);
+    assert_eq!(
+        next(&mut widgets).await,
+        es::Event::Meta(es::MetaEvent::CaughtUp)
+    );
+    assert_eq!(
+        widgets.ack(&row, Vec::new()).await,
+        Err(es::PublishError::NotInLog)
+    );
+
+    connection
+        .send_events(
+            group(),
+            vec![
+                es::delete_projection_entry("widgets", entity, 2, Uuid::now_v7())
+                    .build()
+                    .into(),
+            ],
+        )
+        .await
+        .expect("delete the row")
+        .into_result()
+        .expect("applied");
+    let es::Event::System(deleted) = next(&mut widgets).await else {
+        panic!("the delete");
+    };
+    assert_eq!(*deleted.kind(), es::SystemKind::ProjectionEntryDeleted);
+    assert_eq!(deleted.id(), entity);
 }

@@ -53,7 +53,7 @@ now this issue's *first* generated target, generated directly.
 ## Next steps
 
 **Changed 2026-12-04** (from grilling `client-sdk-crate`).
-`pdd-orchestrate` is dropped: it was a tool that the user was building
+`pdd-orchestrate` is dropped: it was an external tool that was being built
 elsewhere, and it did not turn out well. The Rust `client-sdk` is
 hand-written in `client-sdk-crate`, and this issue no longer blocks it.
 That hand-written crate is the reference that a JavaScript client is

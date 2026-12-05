@@ -77,8 +77,7 @@ pub fn is_subscription_kind(kind: &str) -> bool {
 /// One of the closed list of system event kinds. Its [`Display`](fmt::Display) form is the
 /// `es-event-kind` value.
 ///
-/// The list is closed in the sense that a kind added later is unknown to code built against this
-/// version: it reads as an application's kind there.
+/// Code built against this version reads a system kind added later as an application's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SystemKind {
     /// [`TOPIC_CREATED`]

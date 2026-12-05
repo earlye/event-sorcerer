@@ -305,14 +305,15 @@ not blocked by `cross-language-sdk-generation`. The events and
 projections APIs are both resolved. The work, in one PR:
 
 1. Extract `event-sorcerer-sdk/src/bundle/` into a new
-   `event-sorcerer-wire` crate. `event-sorcerer-sdk` and `api` depend
-   on it, and it holds the closed list of system kinds.
+   `event-sorcerer-wire` crate. `event-sorcerer-sdk` depends on it, `api`
+   uses it through `event_sorcerer_sdk::bundle`, and it holds the closed
+   list of system kinds.
 2. Reject published kinds under `es.subscription.` in `validate.rs`,
    unconditionally.
 3. Add a `client-sdk` crate: `connect(instance_url) -> Connection`
    over `GET /ws/v1`, `send_events`, `subscribe`, `ack`/`nack`, the
    `Event` builder, and the `Meta`/`System`/`User` event union. A
-   `Subscription` is consumed as a `Stream`, through `notifyTo`, or by
+   `Subscription` is consumed as a `Stream`, through `notify_to`, or by
    polling `pending_event()`. `api/src/routes/ws.rs` documents the
    socket protocol.
 
@@ -477,7 +478,7 @@ This closes out `client-sdk-crate`'s design work.
 
 - Q: With the events and projections APIs resolved but generation
   still open, what should this issue deliver? — A: Drop
-  `pdd-orchestrate`. It was a tool the user was building elsewhere and
+  `pdd-orchestrate`. It was an external tool being built elsewhere, and
   it did not turn out well. Hand-write the Rust `client-sdk` instead,
   reversing the 2026-07-27 decision. This issue is no longer blocked by
   `cross-language-sdk-generation`.
@@ -508,7 +509,9 @@ This closes out `client-sdk-crate`'s design work.
   `es.subscription.{caught-up,current-rows,end,error}`. `SystemKind` is
   a closed list kept in `event-sorcerer-wire` (`topic.created`,
   `topic.changed`, `projection-entry.upserted`/`.deleted`,
-  `metrics.sampled`, `group.created`, `group.configured`, `es.evict`).
+  `metrics.sampled`, `group.created`, `group.configured`, `es.evict`;
+  corrected 2026-12-05: there is no `es.evict`, the eviction kinds are
+  `events.evict_*`).
   `UserKind(String)` rejects every meta and system kind. Conditions
   agreed with it:
   - `validate.rs` rejects published kinds under `es.subscription.`

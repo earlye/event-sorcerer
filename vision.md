@@ -1360,7 +1360,8 @@ nicety.
   principle.~~ **Superseded, while re-grilling `client-sdk-crate`
   (2026-12-04):** the codec already lived in `event-sorcerer-sdk`, whose
   log entries are bundles, so it moved out into `event-sorcerer-wire`,
-  and `event-sorcerer-sdk`, `api` and `client-sdk` all depend on it. The
+  and `event-sorcerer-sdk` and `client-sdk` depend on it (`api` uses it
+  through `event-sorcerer-sdk`'s re-export). The
   wire crate depends on neither turso nor openraft, so a thin client
   compiles neither. The Rust thin client is the
   `event-sorcerer-client-sdk` crate.
