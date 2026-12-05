@@ -940,8 +940,8 @@ fn assert_entry(
 }
 
 /// A subscription to a projection type sends `current-rows`, the current rows in `es-id` order,
-/// then `caught-up`, then each applied upsert and delete. A write to another topic, and a write that
-/// loses the ordering guard, send nothing.
+/// then `caught-up`, then each applied upsert and delete. A write to another topic, and a write
+/// that loses the ordering guard, send nothing.
 #[tokio::test]
 async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1216,7 +1216,7 @@ async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
 }
 
 /// A subscriber's copy of a projection type's rows: each row's source index and body, and the
-/// rows that the current rows have not confirmed since the last `current-rows`.
+/// held rows that no document has confirmed since the last `current-rows`.
 #[derive(Default)]
 struct Rows {
     held: BTreeMap<String, (u64, Vec<u8>)>,
@@ -1247,6 +1247,53 @@ fn apply_entry(rows: &mut Rows, document: &Document) {
             }
         }
     }
+}
+
+/// Applies each document of `ops` in order: `current-rows`, `caught-up`, or the id of a row to
+/// upsert at source index 1. Returns the ids that the copy holds afterwards.
+fn apply_all(rows: &mut Rows, ops: &[&str]) -> Vec<String> {
+    for &step in ops {
+        let bytes = match step {
+            "current-rows" | "caught-up" => document(&[("es-meta-op", step)], &[], b""),
+            id => document(
+                &[],
+                &[
+                    (bundle::ES_ID, id),
+                    (bundle::ES_EVENT_KIND, PROJECTION_ENTRY_UPSERTED),
+                    (bundle::ES_SOURCE_INDEX, "1"),
+                ],
+                b"",
+            ),
+        };
+        apply_entry(rows, &Document::parse(&bytes).expect("document"));
+    }
+    rows.held.keys().cloned().collect()
+}
+
+/// A copy that holds rows a and b, then is sent current rows that hold only a, keeps only a.
+#[test]
+fn caught_up_drops_the_rows_that_the_current_rows_left_out() {
+    let mut rows = Rows::default();
+    apply_all(&mut rows, &["a", "b"]);
+    assert_eq!(
+        apply_all(&mut rows, &["current-rows", "a", "caught-up"]),
+        ["a"]
+    );
+}
+
+/// A second `current-rows` before `caught-up` marks every row again, so a row that only the
+/// pass that was cut short confirmed is dropped.
+#[test]
+fn a_second_current_rows_marks_every_row_again() {
+    let mut rows = Rows::default();
+    apply_all(&mut rows, &["a", "b"]);
+    assert_eq!(
+        apply_all(
+            &mut rows,
+            &["current-rows", "b", "current-rows", "a", "caught-up"]
+        ),
+        ["a"]
+    );
 }
 
 /// Writes made after subscribing reach the subscriber, whether they arrive before or after

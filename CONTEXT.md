@@ -121,12 +121,14 @@ redaction or an authorization denial — a filter is never a security
 boundary)
 
 **Current rows**:
-The rows that a `/ws/v1` projection subscription is sent between a
-`current-rows` document and the next `caught-up`. Together they replace
-the subscriber's copy: a row the subscriber holds that is neither sent
-nor written again before `caught-up` is gone. Tombstones are never part
-of the current rows. A subscription is sent the current rows when it
-starts, and again whenever it falls behind the live feed.
+The live rows of a projection type, read page by page and sent to a
+`/ws/v1` projection subscription after a `current-rows` document.
+Together with the writes sent among them, up to the next `caught-up`,
+they replace the subscriber's copy: a row the subscriber holds that is
+neither sent nor written again before `caught-up` is gone. Tombstones
+are never part of the current rows. A subscription is sent the current
+rows when it starts, and again whenever it falls behind the live feed
+or its member installs a checkpoint.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
 **Tombstone**:

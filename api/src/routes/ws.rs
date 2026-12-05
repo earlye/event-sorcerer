@@ -99,6 +99,8 @@
 //! every row again, because the server has started the current rows over. A row that the server
 //! never sends again, such as one deleted while the subscriber was behind, or one whose delete
 //! the server dropped because it came before that row's page, stays unconfirmed and is dropped.
+//! If an `error` or `end` arrives before `caught-up`, the pass is abandoned: the client must not
+//! sweep, and a new subscription's `current-rows` marks every row again.
 //!
 //! A delete leaves a tombstone in the type's table, which keeps the delete's `es-source-index`,
 //! so the server refuses a stale upsert that arrives after it. The current rows leave tombstones
@@ -107,8 +109,8 @@
 //! because a delete of an id with no row leaves a tombstone too.
 //!
 //! Rows that TTL eviction deletes, tombstones included, are not sent. A subscriber that falls
-//! behind and is sent the current rows again drops its expired rows then, because they are not
-//! among the current rows. A subscriber that never falls behind keeps an expired row until it
+//! behind and is sent the current rows again drops the rows that eviction has deleted then,
+//! because they are not among the current rows. A subscriber that never falls behind keeps an expired row until it
 //! starts a new subscription with an empty copy.
 //!
 //! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
@@ -581,13 +583,12 @@ impl Connection {
         }
         self.watch(&node);
         self.row_subs.push(RowSubscription {
-            rows: RowStream {
-                id: id.to_string(),
-                group: node.group_id,
+            rows: RowStream::new(
+                id.to_string(),
+                node.group_id,
                 projection_type,
-                writes: node.projection_writes(),
-                phase: RowPhase::Rows { after: None },
-            },
+                node.projection_writes(),
+            ),
             node,
         });
         Ok(Vec::new())
@@ -922,8 +923,8 @@ struct RowSubscription {
     rows: RowStream,
 }
 
-/// What a [`RowSubscription`] sends, apart from its store reads, so that tests can drive it
-/// without a node.
+/// The part of a [`RowSubscription`] that needs no node: its feed and its place in the current
+/// rows. Tests drive it directly.
 struct RowStream {
     id: String,
     /// The group, for logs.
@@ -938,7 +939,7 @@ struct RowStream {
 /// Where a [`RowSubscription`] is.
 enum RowPhase {
     /// Sending the current rows. `after` is the id of the last row sent, or `None` before the
-    /// first.
+    /// first. `None` also means that this pass's `current-rows` is not sent yet.
     Rows { after: Option<String> },
     /// The current rows are sent; sending each write as it is applied.
     Live,
@@ -987,18 +988,36 @@ impl RowSubscription {
 }
 
 impl RowStream {
+    /// A stream that has not started its first pass of current rows.
+    fn new(
+        id: String,
+        group: GroupId,
+        projection_type: ProjectionType,
+        writes: broadcast::Receiver<Arc<ProjectionWrite>>,
+    ) -> Self {
+        RowStream {
+            id,
+            group,
+            projection_type,
+            writes,
+            phase: RowPhase::Rows { after: None },
+        }
+    }
+
     fn has_work(&self) -> bool {
         matches!(self.phase, RowPhase::Rows { .. }) || !self.writes.is_empty()
     }
 
     /// Appends the documents for `page`, the next page of current rows (`None` once they are all
     /// sent), then what the feed holds ([`Self::drain`]). The first page of each pass of current
-    /// rows is preceded by `current-rows`, and the last is followed by `caught-up`.
+    /// rows is preceded by `current-rows`, and the last is followed by `caught-up`, unless the
+    /// feed has started the current rows again ([`Self::drain`]).
     fn advance(
         &mut self,
         page: Option<&[ProjectionRow]>,
         out: &mut Vec<Vec<u8>>,
     ) -> anyhow::Result<()> {
+        debug_assert_eq!(page.is_some(), matches!(self.phase, RowPhase::Rows { .. }));
         let mut finished_rows = false;
         if let Some(page) = page {
             if matches!(self.phase, RowPhase::Rows { after: None }) {
@@ -1279,13 +1298,12 @@ mod tests {
     }
 
     fn stream(writes: broadcast::Receiver<Arc<ProjectionWrite>>) -> RowStream {
-        RowStream {
-            id: "s".to_string(),
-            group: GroupId::nil(),
-            projection_type: ProjectionType::new("orders").unwrap(),
+        RowStream::new(
+            "s".to_string(),
+            GroupId::nil(),
+            ProjectionType::new("orders").unwrap(),
             writes,
-            phase: RowPhase::Rows { after: None },
-        }
+        )
     }
 
     fn row(id: &str) -> ProjectionRow {
@@ -1338,7 +1356,7 @@ mod tests {
         let mut out = Vec::new();
         rows.advance(None, &mut out).unwrap();
         assert!(out.is_empty());
-        assert!(matches!(rows.phase, RowPhase::Rows { after: None }));
+        assert!(rows.has_work());
 
         let mut out = Vec::new();
         let current = [row("a"), row("b"), row("c"), row("d")];
@@ -1350,7 +1368,7 @@ mod tests {
     }
 
     /// A lag during the first pass of current rows holds back that pass's `caught-up`; the
-    /// second pass starts with `current-rows` and ends with it.
+    /// second pass starts with `current-rows` and ends with `caught-up`.
     #[test]
     fn a_lag_during_the_current_rows_starts_them_again() {
         let (feed, writes) = broadcast::channel(2);

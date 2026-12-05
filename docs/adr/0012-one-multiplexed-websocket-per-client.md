@@ -37,8 +37,8 @@ publish request (both ids are chosen by the client). A publish document's body i
 `multipart/mixed` bundle as a POST body, and its `published` reply carries the same body as the
 POST response. A `caught-up` document separates a subscription's history from its live tail,
 for the same reason that ADR 0011 needs an end document: a live stream never closes. On a
-projection subscription, a `current-rows` document starts each pass of the current rows that
-`caught-up` ends, so that the client can replace its copy with them.
+projection subscription, each pass of the current rows starts with a `current-rows` document,
+and `caught-up` ends the last of them, so that the client can replace its copy with the rows.
 
 We chose this over JSON text frames paired with binary payload frames, which the earlier
 per-topic design used, because it keeps one format everywhere. Browser dev tools can still show

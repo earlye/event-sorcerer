@@ -13,7 +13,8 @@ copy.
 A resend now starts with a `current-rows` document that marks where the
 current rows begin, and the client replaces its copy with them (mark and
 sweep, see `api/src/routes/ws.rs`). So a subscriber that falls behind
-and is sent the current rows again drops its expired rows then.
+and is sent the current rows again drops the rows that eviction has
+deleted then.
 Subscribers that never fall behind still keep them, and still need this
 issue's fix.
 

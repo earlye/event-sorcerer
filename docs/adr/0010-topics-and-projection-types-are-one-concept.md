@@ -53,9 +53,9 @@ This ADR records how they were settled (grill of 2026-11-29).
    live apply tail. Because there is no upsert history (decision 2), a
    subscriber that falls behind gets the current rows again, not every
    intermediate upsert. A `current-rows` document starts every pass of
-   the current rows and `caught-up` ends it; the rows in between
-   replace the subscriber's copy, so a row that is not among them is
-   gone. Push+local-projection stays the choice when a
+   the current rows and `caught-up` ends the last of them; the rows in
+   between replace the subscriber's copy, so a row that is not among
+   them is gone. Push+local-projection stays the choice when a
    client needs source events or projector logic: working offline,
    optimistic updates, or a projection the server does not keep.
    - A `?query=` filter applies to the current rows and to the live

@@ -20,8 +20,6 @@ copy for good.
   the initial pass, every lag resend (`send_rows_again()`), and the
   checkpoint `Replaced` resend, which takes the same path. The existing
   `caught-up` ends the pass. Only projection subscriptions send it.
-  Today the initial pass already ends with `caught-up`, but nothing
-  marks its start.
 - **Client rule (mark and sweep).** On `current-rows`, the client marks
   every row it holds as unconfirmed but keeps showing them. An upsert
   confirms its row; a delete removes its row. On `caught-up`, the
