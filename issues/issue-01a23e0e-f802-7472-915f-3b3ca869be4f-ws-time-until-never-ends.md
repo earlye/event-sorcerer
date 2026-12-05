@@ -77,3 +77,9 @@ publish-ordering point, in one of them.
   `UNTIL`, and the `wake_at` timer in the connection loop.
 - `docs/adr/0012-one-multiplexed-websocket-per-client.md`
 - `vision.md` — "Subscribing".
+
+## Grill Log
+
+### 2026-12-04
+
+- Q: Which option? — A: Option 1: end on the first of an event stamped after `until` or the local clock passing `until` plus a grace period; on the timer, read once more up to `last_applied`, send events at or before `until`, then `end`.
