@@ -2328,11 +2328,11 @@ async fn bootstrap_group<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
 async fn wait_for_purge_on_every_member(nodes: &[TestNode]) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let mut recorded = 0;
+            let mut every = true;
             for n in nodes {
-                recorded += n.node.ongoing_purges().await.expect("purges").len();
+                every &= n.node.ongoing_purges().await.expect("purges").len() == 1;
             }
-            if recorded == nodes.len() {
+            if every {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
