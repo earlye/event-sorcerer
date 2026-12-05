@@ -16,10 +16,13 @@
 
 use std::fmt;
 
+use crate::topic::PROJECTION_ENTRY_UPSERTED;
+
 use super::Bundle;
 use super::Headers;
 use super::PositionEntry;
 use super::ES_ATOMIC;
+use super::ES_DELETED_BY;
 use super::ES_EVENT_KIND;
 use super::ES_GET_DUPLICATE_POSITION;
 use super::ES_GOVERNING_TTL;
@@ -335,10 +338,9 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// complete [`PositionEntry`], the topic control events' bodies
 /// ([`crate::topic::gate_one_checks`]), that every projection write
 /// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
-/// every `projection-entry.deleted` carries a UUID [`super::ES_DELETED_BY`], that no projection
-/// write carries [`ES_TTL`], and that no `projection-entry.upserted` carries
-/// [`super::ES_DELETED_BY`]. Adding a
-/// check here cannot change how an existing log entry replays. A new check goes here, not in
+/// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`], that no projection write
+/// carries [`ES_TTL`], and that no `projection-entry.upserted` carries [`ES_DELETED_BY`]. Adding
+/// a check here cannot change how an existing log entry replays. A new check goes here, not in
 /// [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
@@ -375,15 +377,12 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                 out.push(Rejection::part(index, e));
             }
         }
-        if kind == Some(crate::topic::PROJECTION_ENTRY_UPSERTED)
-            && part.headers.contains(super::ES_DELETED_BY)
-        {
+        if kind == Some(PROJECTION_ENTRY_UPSERTED) && part.headers.contains(ES_DELETED_BY) {
             out.push(Rejection::part(
                 index,
                 format!(
-                    "{} is not accepted on {}: only a delete carries it",
-                    super::ES_DELETED_BY,
-                    crate::topic::PROJECTION_ENTRY_UPSERTED
+                    "{ES_DELETED_BY} is not accepted on {PROJECTION_ENTRY_UPSERTED}: only a \
+                     delete carries it"
                 ),
             ));
         }
@@ -1129,6 +1128,8 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         upsert
             .headers
             .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
+        // Only Gate 1 refuses it, so rows already in the log still replay.
+        assert!(structural_checks(&Bundle::single(upsert.clone())).is_empty());
         let report = check(&Bundle::single(upsert)).expect_err("should reject");
         assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
         assert!(reasons(&report)[0].contains(ES_DELETED_BY));
@@ -1150,17 +1151,6 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
                 "{kind}"
             );
         }
-    }
-
-    /// Only Gate 1 refuses `es-deleted-by` on an upsert, so rows already in the log still replay.
-    #[test]
-    fn structural_checks_accept_deleted_by_on_an_upsert() {
-        let mut part = projection_entry(crate::topic::PROJECTION_ENTRY_UPSERTED, Some("1"));
-        part.headers.push(
-            crate::bundle::ES_DELETED_BY,
-            uuid::Uuid::now_v7().to_string(),
-        );
-        assert!(structural_checks(&Bundle::single(part)).is_empty());
     }
 
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.

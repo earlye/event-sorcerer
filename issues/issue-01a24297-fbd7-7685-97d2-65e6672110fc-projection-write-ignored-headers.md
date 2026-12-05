@@ -2,7 +2,7 @@
 
 ## Context
 
-Filed on behalf of the projections-api session after PR #48 merged. PR #48 implemented ADR 0010 projection types. The design history is in `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md` (Grill Logs 2026-12-03 and 2026-12-04); its lines 73-75 record the `es-ttl` gap.
+Filed on behalf of the projections-api session after PR #48 merged. PR #48 implemented ADR 0010 projection types. The design history is in `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md` (Grill Logs 2026-12-03 and 2026-12-04); its Next steps section records the `es-ttl` gap.
 
 Two headers on projection writes are accepted, have no effect, and are
 stored and returned on reads:
@@ -32,8 +32,9 @@ because Gate 2 re-runs `structural_checks` on replay. Rows already
 stored with these headers keep replaying; only new writes are refused.
 
 No writer in the repo sends either header on a projection write. The
-test at `validate.rs:1103-1107` asserts that an upsert ignores
-`es-deleted-by`; it flips to expect a rejection.
+test `a_projection_delete_needs_a_uuid_deleted_by_and_an_upsert_may_not_carry_one`
+in `validate.rs` asserted that an upsert ignores `es-deleted-by`; it
+was flipped to expect a rejection.
 
 ## Relevant files
 

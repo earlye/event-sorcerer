@@ -72,7 +72,7 @@ pub const ES_SOURCE_INDEX: &str = "es-source-index";
 /// Per-event, required on every `projection-entry.deleted` part: the id of the source event that
 /// triggered the delete, a UUID. The projector supplies it, and the delete's tombstone keeps it
 /// (`crate::storage::projection`). It is not an `es-links` entry, because a link names a local
-/// event (ADR 0001). Other kinds ignore it.
+/// event (ADR 0001). Gate 1 rejects it on `projection-entry.upserted`; other kinds ignore it.
 pub const ES_DELETED_BY: &str = "es-deleted-by";
 
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
