@@ -83,3 +83,4 @@ publish-ordering point, in one of them.
 ### 2026-12-04
 
 - Q: Which option? — A: Option 1: end on the first of an event stamped after `until` or the local clock passing `until` plus a grace period; on the timer, read once more up to `last_applied`, send events at or before `until`, then `end`.
+- Q: How is the grace period set? — A: A clap flag `--ws-until-grace-millis` / `EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS`, default 5000, 0 allowed (gives option 2).
