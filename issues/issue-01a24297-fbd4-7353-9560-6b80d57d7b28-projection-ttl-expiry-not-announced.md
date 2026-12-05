@@ -10,6 +10,13 @@ tombstones are kept forever). It sends no `projection-entry.deleted` on
 the live feed, so `/ws/v1` subscribers keep the expired rows in their
 copy.
 
+A resend starts with a `current-rows` document, and the client replaces
+its copy with the rows that follow (mark and sweep, see
+`api/src/routes/ws.rs`). So a subscriber that is sent the current rows
+again drops every row that eviction has deleted by then. Subscribers
+that are never sent them again keep those rows and still need this
+issue's fix.
+
 ## Open questions
 
 - Which `es-source-index` should an expiry carry? Writes are ordered
@@ -20,9 +27,7 @@ copy.
 
 ## Related
 
-- `issue-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md` — if a resend can replace the client's rows, a lagging
-  subscriber's expired rows are cleared on resend. Subscribers that never
-  lag still need this issue.
+- `resolved/resolved-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md`
 
 ## Relevant files
 

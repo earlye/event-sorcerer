@@ -38,6 +38,9 @@
 //!   event's body.
 //! - `published`, with `es-meta-req` and `es-meta-group`, whose `Content-Type` and body are those
 //!   of the `POST /events/v1/{group}` response.
+//! - `current-rows`, with `es-meta-sub`, on a projection subscription only: a pass of the current
+//!   rows starts, ending at the next `caught-up` (or cut short by another `current-rows`); see
+//!   below for how the client applies it.
 //! - `caught-up`, with `es-meta-sub`: the history is done, and live events follow.
 //! - `end`, with `es-meta-sub`: the subscription reached a bound, or the client unsubscribed.
 //!   Nothing more is sent for it.
@@ -76,39 +79,54 @@
 //! A `subscribe` whose `es-meta-topic` the registry lists as a projection type sets up a
 //! subscription to the type's rows instead (ADR 0010 decision 3). It takes no bounds: `since`,
 //! `since-part`, `until` or `length` on it is `malformed`. The server attaches the subscription
-//! to the group's live feed of applied projection writes first, then sends the current rows in
-//! `es-id` order, a page at a time. After each page it sends the writes that the feed holds for
-//! rows already sent, and drops those for rows still to come, which a later page reads. Then it
-//! sends `caught-up`, then each write as it is applied. A row or an upsert is sent as a document
-//! shaped like the `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a
-//! delete as `es-id`, `es-topic`, `es-event-kind: projection-entry.deleted`, `es-source-index`
-//! and `es-deleted-by` with no body; each carries `es-meta-sub`. A row can arrive more than once,
-//! from the current rows and from the feed. The client applies each document in the order it
-//! arrives, and skips an upsert whose `es-source-index` is lower than that of the row it holds; a
-//! write of equal index is applied. The registry type, `es_topics`, works the same way: each
-//! `topic.created`, `topic.changed` and topic auto-create is sent as an upsert of the topic's row,
-//! at the index of the entry that made it, so two such writes in one entry share an index.
+//! to the group's live feed of applied projection writes first, then sends `current-rows`, then
+//! the current rows in `es-id` order, a page at a time. After each page it sends the writes that
+//! the feed holds for rows already sent, and drops those for rows still to come, which a later
+//! page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
+//! sent as a document shaped like the `projection-entry.upserted` that wrote it
+//! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
+//! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;
+//! each carries `es-meta-sub`. A row can arrive more than once, from the current rows and from the
+//! feed. The client applies each document in the order it arrives, and skips an upsert whose
+//! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
+//! The registry type, `es_topics`, works the same way: each `topic.created`, `topic.changed` and
+//! topic auto-create is sent as an upsert of the topic's row, at the index of the entry that made
+//! it, so two such writes in one entry share an index.
+//!
+//! The documents from a `current-rows` to the next `caught-up` replace the client's copy, by mark
+//! and sweep. On `current-rows`, the client marks every row it holds as unconfirmed, but keeps
+//! them. Every upsert confirms its row, including one that the client skips because its
+//! `es-source-index` is lower; a delete removes its row. On `caught-up`, the client drops every row
+//! that is still unconfirmed. A second `current-rows` before `caught-up` marks every row again,
+//! because the server has started the current rows over. A row that the server never sends again,
+//! such as one deleted while the subscriber was behind, or one whose delete the server dropped
+//! because it came before that row's page, stays unconfirmed and is dropped. If an `error` or `end`
+//! arrives before `caught-up`, the pass is abandoned: the client must not sweep, and a new
+//! subscription's `current-rows` marks every row again.
 //!
 //! A delete leaves a tombstone in the type's table, which keeps the delete's `es-source-index`,
-//! so the server refuses a stale upsert that arrives after it. The current rows, and every resend
-//! of them, leave tombstones out, so a subscriber hears of a delete only from the feed. A delete
-//! is sent even for an entity that the subscriber never received, because a delete of an id with
-//! no row leaves a tombstone too.
+//! so the server refuses a stale upsert that arrives after it. The current rows leave tombstones
+//! out, so a subscriber hears of a delete from the feed, or else from the row's absence from the
+//! next current rows. A delete is sent even for an entity that the subscriber never received,
+//! because a delete of an id with no row leaves a tombstone too.
 //!
-//! Rows that TTL eviction deletes, tombstones included, are not sent: a subscriber keeps an
-//! expired row until it starts a new subscription with an empty copy. Being sent the current rows
-//! again does not remove it, because nothing marks where a resend starts. For the same reason, a
-//! subscriber that misses a delete because the feed overflowed keeps the deleted row.
+//! Rows that TTL eviction deletes, tombstones included, are not sent. A subscriber that is sent
+//! the current rows again, because it fell behind or its member installed a checkpoint, drops
+//! every row that eviction has deleted by then, because those rows are not among the current
+//! rows. A subscriber that is never sent them again keeps an expired row until it starts a new
+//! subscription.
 //!
 //! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
 //! that serves it. A member that has not yet applied the type's `topic.created` sets up an
-//! ordinary topic subscription, which sends `caught-up` and then none of the type's rows.
+//! ordinary topic subscription, which sends no `current-rows`, then `caught-up`, and none of the
+//! type's rows.
 //!
 //! The feed carries the group's projection writes of every type. The server reads it after each
 //! page of current rows, and then as writes arrive. A subscription that falls more than
 //! `PROJECTION_FEED_CAPACITY` of them behind between two of those reads, or whose member
-//! installs a checkpoint, is sent the current rows again, then `caught-up` again. There is no
-//! upsert history to replay instead (ADR 0010 decision 2).
+//! installs a checkpoint, is sent `current-rows`, the current rows again, then `caught-up` again.
+//! If that happens while the current rows are being sent, the `caught-up` of the pass that was
+//! cut short is never sent. There is no upsert history to replay instead (ADR 0010 decision 2).
 //!
 //! A `subscribe` that reuses the id of a subscription still open ends both, with one `error` of
 //! code `sub-in-use`, so that an `error` always ends what it names.
@@ -568,11 +586,13 @@ impl Connection {
         }
         self.watch(&node);
         self.row_subs.push(RowSubscription {
-            id: id.to_string(),
-            writes: node.projection_writes(),
+            rows: RowStream::new(
+                id.to_string(),
+                node.group_id,
+                projection_type,
+                node.projection_writes(),
+            ),
             node,
-            projection_type,
-            phase: RowPhase::Rows { after: None },
         });
         Ok(Vec::new())
     }
@@ -595,7 +615,7 @@ impl Connection {
             self.subs.remove(open);
             return true;
         }
-        if let Some(open) = self.row_subs.iter().position(|sub| sub.id == id) {
+        if let Some(open) = self.row_subs.iter().position(|sub| sub.rows.id == id) {
             self.row_subs.remove(open);
             return true;
         }
@@ -902,8 +922,16 @@ impl Subscription {
 
 /// A subscription to a projection type's rows; see the module doc.
 struct RowSubscription {
-    id: String,
     node: Arc<EventSorcererNode>,
+    rows: RowStream,
+}
+
+/// The part of a [`RowSubscription`] that needs no node: its feed and its place in the current
+/// rows. Tests drive it directly.
+struct RowStream {
+    id: String,
+    /// The group, for logs.
+    group: GroupId,
     projection_type: ProjectionType,
     /// The live feed, attached before the current rows are read, so that no write that commits
     /// while they are being sent is missed.
@@ -914,7 +942,7 @@ struct RowSubscription {
 /// Where a [`RowSubscription`] is.
 enum RowPhase {
     /// Sending the current rows. `after` is the id of the last row sent, or `None` before the
-    /// first.
+    /// first. `None` also means that this pass's `current-rows` is not sent yet.
     Rows { after: Option<String> },
     /// The current rows are sent; sending each write as it is applied.
     Live,
@@ -926,35 +954,90 @@ impl RowSubscription {
     }
 
     fn has_work(&self) -> bool {
-        matches!(self.phase, RowPhase::Rows { .. }) || !self.writes.is_empty() || self.stopped()
+        self.rows.has_work() || self.stopped()
     }
 
-    /// Sends the next page of current rows, if they are not all sent yet, then what the feed
-    /// holds ([`Self::drain`]). Returns the documents to send, and whether the subscription has
+    /// Reads the next page of current rows, if they are not all sent yet, and passes it to
+    /// [`RowStream::advance`]. Returns the documents to send, and whether the subscription has
     /// ended. Cancel-safe: the await comes first.
     async fn step(&mut self) -> (Vec<Vec<u8>>, bool) {
         if self.stopped() {
-            return (vec![stopped_error(&self.id, &self.node)], true);
+            return (vec![stopped_error(&self.rows.id, &self.node)], true);
         }
-        let mut out = Vec::new();
-        let mut finished_rows = false;
-        if let RowPhase::Rows { after } = &self.phase {
-            let page = match self
+        let page = match self.rows.next_page() {
+            Some(after) => match self
                 .node
-                .read_projection_page(&self.projection_type, after.as_deref(), PAGE)
+                .read_projection_page(&self.rows.projection_type, after, PAGE)
                 .await
             {
-                Ok(page) => page,
+                Ok(page) => Some(page),
                 Err(e) => return (vec![self.internal(e)], true),
-            };
-            for row in &page {
-                match upserted_document(&self.id, &self.projection_type, row) {
-                    Ok(document) => out.push(document),
-                    Err(e) => {
-                        out.push(self.internal(e));
-                        return (out, true);
-                    }
-                }
+            },
+            None => None,
+        };
+        let mut out = Vec::new();
+        match self.rows.advance(page.as_deref(), &mut out) {
+            Ok(()) => (out, false),
+            Err(e) => {
+                out.push(self.internal(e));
+                (out, true)
+            }
+        }
+    }
+
+    fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
+        internal_error(&self.rows.id, &self.node, e)
+    }
+}
+
+impl RowStream {
+    /// A stream that has not started its first pass of current rows.
+    fn new(
+        id: String,
+        group: GroupId,
+        projection_type: ProjectionType,
+        writes: broadcast::Receiver<Arc<ProjectionWrite>>,
+    ) -> Self {
+        RowStream {
+            id,
+            group,
+            projection_type,
+            writes,
+            phase: RowPhase::Rows { after: None },
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        matches!(self.phase, RowPhase::Rows { .. }) || !self.writes.is_empty()
+    }
+
+    /// Where the next page of current rows starts: `Some(after)` while they are being sent, where
+    /// `after` is the id of the last row sent (`None` before the first), or `None` once they are
+    /// all sent.
+    fn next_page(&self) -> Option<Option<&str>> {
+        match &self.phase {
+            RowPhase::Rows { after } => Some(after.as_deref()),
+            RowPhase::Live => None,
+        }
+    }
+
+    /// Appends the documents for `page`, the next page of current rows (`None` once they are all
+    /// sent), then what the feed holds ([`Self::drain`]). The first page of each pass of current
+    /// rows is preceded by `current-rows`, and the last is followed by `caught-up`, unless the
+    /// feed has started the current rows again.
+    fn advance(
+        &mut self,
+        page: Option<&[ProjectionRow]>,
+        out: &mut Vec<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        debug_assert_eq!(page.is_some(), matches!(self.phase, RowPhase::Rows { .. }));
+        let mut finished_rows = false;
+        if let Some(page) = page {
+            if matches!(self.phase, RowPhase::Rows { after: None }) {
+                out.push(sub_document("current-rows", &self.id));
+            }
+            for row in page {
+                out.push(upserted_document(&self.id, &self.projection_type, row)?);
             }
             if page.len() as u64 == PAGE {
                 self.phase = RowPhase::Rows {
@@ -965,15 +1048,13 @@ impl RowSubscription {
                 finished_rows = true;
             }
         }
-        if let Err(e) = self.drain(&mut out) {
-            out.push(self.internal(e));
-            return (out, true);
-        }
-        // When `drain` has started the rows again, that resend sends its own `caught-up`.
+        self.drain(out)?;
+        // When `drain` has started the rows again, that pass sends its own `current-rows` and
+        // `caught-up`.
         if finished_rows && matches!(self.phase, RowPhase::Live) {
             out.push(sub_document("caught-up", &self.id));
         }
-        (out, false)
+        Ok(())
     }
 
     /// Appends a document for each write to this type that the feed holds. If the feed
@@ -992,7 +1073,7 @@ impl RowSubscription {
                 Err(TryRecvError::Lagged(missed)) => {
                     tracing::info!(
                         subscription = %self.id,
-                        group = %self.node.group_id,
+                        group = %self.group,
                         missed,
                         "projection subscription fell behind the feed; sending the current rows again"
                     );
@@ -1026,7 +1107,7 @@ impl RowSubscription {
                 ProjectionWrite::Replaced => {
                     tracing::info!(
                         subscription = %self.id,
-                        group = %self.node.group_id,
+                        group = %self.group,
                         "checkpoint installed; sending the current rows again"
                     );
                     self.send_rows_again();
@@ -1037,15 +1118,12 @@ impl RowSubscription {
         }
     }
 
-    /// Attaches to the feed afresh, discarding what it held, and starts the current rows again.
-    /// The fresh attachment comes first, so that it holds every write the rows might miss.
+    /// Attaches to the feed afresh, discarding what it held, and starts the current rows again,
+    /// which [`Self::advance`] begins with `current-rows`. The fresh attachment comes first, so
+    /// that it holds every write the rows might miss.
     fn send_rows_again(&mut self) {
         self.writes = self.writes.resubscribe();
         self.phase = RowPhase::Rows { after: None };
-    }
-
-    fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
-        internal_error(&self.id, &self.node, e)
     }
 }
 
@@ -1191,7 +1269,7 @@ fn error_document(code: Code, about: Option<About>, message: &str) -> Vec<u8> {
     text_document(meta, message)
 }
 
-/// A document with no body about one subscription: `caught-up` or `end`.
+/// A document with no body about one subscription: `current-rows`, `caught-up` or `end`.
 fn sub_document(op: &str, sub: &str) -> Vec<u8> {
     let mut meta = Headers::new();
     meta.push(OP, op.to_string());
@@ -1230,5 +1308,97 @@ mod tests {
         assert!(!row_sent(&after_m, "m0"));
         assert!(!row_sent(&after_m, "z"));
         assert!(row_sent(&RowPhase::Live, "z"));
+    }
+
+    fn stream(writes: broadcast::Receiver<Arc<ProjectionWrite>>) -> RowStream {
+        RowStream::new(
+            "s".to_string(),
+            GroupId::nil(),
+            ProjectionType::new("orders").unwrap(),
+            writes,
+        )
+    }
+
+    fn row(id: &str) -> ProjectionRow {
+        ProjectionRow {
+            id: id.to_string(),
+            source_index: 1,
+            headers: serde_json::to_vec(&Headers::new()).unwrap(),
+            body: Vec::new(),
+            delete_after: None,
+            deleted_by: None,
+        }
+    }
+
+    fn upserted(id: &str) -> Arc<ProjectionWrite> {
+        Arc::new(ProjectionWrite::Upserted {
+            projection_type: ProjectionType::new("orders").unwrap(),
+            row: row(id),
+        })
+    }
+
+    /// Each document's `es-meta-op`, or its `es-id` if it is a row.
+    fn sent(out: &[Vec<u8>]) -> Vec<String> {
+        out.iter()
+            .map(|bytes| {
+                let doc = Document::parse(bytes).unwrap();
+                let headers = &doc.headers;
+                headers
+                    .get(OP)
+                    .or_else(|| headers.get(bundle::ES_ID))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// A subscription that falls behind the feed after `caught-up` is sent `current-rows`,
+    /// the current rows, and `caught-up` again.
+    #[test]
+    fn a_lag_after_caught_up_sends_the_current_rows_again() {
+        let (feed, writes) = broadcast::channel(2);
+        let mut rows = stream(writes);
+        let mut out = Vec::new();
+        rows.advance(Some(&[row("a")]), &mut out).unwrap();
+        assert_eq!(sent(&out), ["current-rows", "a", "caught-up"]);
+
+        // Three writes overflow a feed that holds two.
+        for id in ["b", "c", "d"] {
+            feed.send(upserted(id)).unwrap();
+        }
+        let mut out = Vec::new();
+        rows.advance(None, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(rows.has_work());
+
+        let mut out = Vec::new();
+        let current = [row("a"), row("b"), row("c"), row("d")];
+        rows.advance(Some(&current), &mut out).unwrap();
+        assert_eq!(
+            sent(&out),
+            ["current-rows", "a", "b", "c", "d", "caught-up"]
+        );
+    }
+
+    /// A lag during the first pass of current rows means that pass gets no `caught-up`; the
+    /// second pass starts with `current-rows` and ends with `caught-up`.
+    #[test]
+    fn a_lag_during_the_current_rows_starts_them_again() {
+        let (feed, writes) = broadcast::channel(2);
+        let mut rows = stream(writes);
+        for id in ["b", "c", "d"] {
+            feed.send(upserted(id)).unwrap();
+        }
+        let mut out = Vec::new();
+        rows.advance(Some(&[row("a")]), &mut out).unwrap();
+        assert_eq!(sent(&out), ["current-rows", "a"]);
+
+        let mut out = Vec::new();
+        let current = [row("a"), row("b"), row("c"), row("d")];
+        rows.advance(Some(&current), &mut out).unwrap();
+        assert_eq!(
+            sent(&out),
+            ["current-rows", "a", "b", "c", "d", "caught-up"]
+        );
     }
 }
