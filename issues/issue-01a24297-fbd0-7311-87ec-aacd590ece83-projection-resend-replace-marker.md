@@ -32,13 +32,13 @@ copy for good.
   message list, `vision.md`'s server-sends lists, and the `ws.rs`
   module docs (describe the client rule; drop the gap text about missed
   deletes; narrow the TTL gap text to subscribers that never fall
-  behind). `CONTEXT.md` now defines **Current rows**.
+  behind). Define **Current rows** in `CONTEXT.md`.
 - **Tests.** Existing projection tests in `api/tests/websocket.rs`
   expect `current-rows` before the first row, and the `apply_entry`
   client model gains the mark-and-sweep rule. The lag resend is tested
-  with a unit test on the step logic in `ws.rs`, not by overflowing the
-  feed over a real socket, which would be flaky. No separate test for
-  the checkpoint resend.
+  with a unit test on `RowStream::advance` in `ws.rs`, not by
+  overflowing the feed over a real socket, which would be flaky. No
+  separate test for the checkpoint resend.
 - **Out of scope.** The TTL-expiry issue stays open. Update its text to
   say that a resend now clears expired rows only for subscribers that
   fall behind.

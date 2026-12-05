@@ -1225,7 +1225,8 @@ struct Rows {
 
 /// Applies `document` as the module doc of `ws.rs` tells a client to: in arrival order, skipping
 /// an upsert whose source index is lower than the row's, and replacing the copy by mark and sweep
-/// from each `current-rows` to the next `caught-up`.
+/// from each `current-rows` to the next `caught-up`. A row or a write carries no `es-meta-op`,
+/// which [`op`] reads as `event`.
 fn apply_entry(rows: &mut Rows, document: &Document) {
     match op(document) {
         "current-rows" => rows.unconfirmed = rows.held.keys().cloned().collect(),
@@ -1234,7 +1235,11 @@ fn apply_entry(rows: &mut Rows, document: &Document) {
                 rows.held.remove(&id);
             }
         }
-        _ => {
+        "error" | "end" => panic!(
+            "subscription ended before the copy was complete: {:?}",
+            document.headers
+        ),
+        "event" => {
             let id = header(document, bundle::ES_ID).to_string();
             let index: u64 = header(document, bundle::ES_SOURCE_INDEX)
                 .parse()
@@ -1246,16 +1251,29 @@ fn apply_entry(rows: &mut Rows, document: &Document) {
                 rows.held.insert(id, (index, document.body.to_vec()));
             }
         }
+        other => panic!("unexpected {other} document: {:?}", document.headers),
     }
 }
 
-/// Applies each document of `ops` in order: `current-rows`, `caught-up`, or the id of a row to
-/// upsert at source index 1. Returns the ids that the copy holds afterwards.
+/// Applies each document of `ops` in order: `current-rows`, `caught-up`, the id of a row to
+/// upsert at source index 1, or `-` and the id of a row to delete at source index 2. Returns the
+/// ids that the copy holds afterwards.
 fn apply_all(rows: &mut Rows, ops: &[&str]) -> Vec<String> {
     for &step in ops {
-        let bytes = match step {
-            "current-rows" | "caught-up" => document(&[("es-meta-op", step)], &[], b""),
-            id => document(
+        let bytes = match (step, step.strip_prefix('-')) {
+            ("current-rows" | "caught-up", _) => document(&[("es-meta-op", step)], &[], b""),
+            (_, Some(id)) => document(
+                &[],
+                &[
+                    (bundle::ES_ID, id),
+                    (bundle::ES_TOPIC, WIDGETS),
+                    (bundle::ES_EVENT_KIND, PROJECTION_ENTRY_DELETED),
+                    (bundle::ES_SOURCE_INDEX, "2"),
+                    (bundle::ES_DELETED_BY, DELETED_BY),
+                ],
+                b"",
+            ),
+            (id, None) => document(
                 &[],
                 &[
                     (bundle::ES_ID, id),
@@ -1281,8 +1299,8 @@ fn caught_up_drops_the_rows_that_the_current_rows_left_out() {
     );
 }
 
-/// A second `current-rows` before `caught-up` marks every row again, so a row that only the
-/// pass that was cut short confirmed is dropped.
+/// A second `current-rows` before `caught-up` marks every row again, so b, which only the pass
+/// that was cut short confirmed, is dropped.
 #[test]
 fn a_second_current_rows_marks_every_row_again() {
     let mut rows = Rows::default();
@@ -1292,6 +1310,17 @@ fn a_second_current_rows_marks_every_row_again() {
             &mut rows,
             &["current-rows", "b", "current-rows", "a", "caught-up"]
         ),
+        ["a"]
+    );
+}
+
+/// A delete during a pass of current rows removes its row at once.
+#[test]
+fn a_delete_during_the_current_rows_removes_its_row() {
+    let mut rows = Rows::default();
+    apply_all(&mut rows, &["a", "b"]);
+    assert_eq!(
+        apply_all(&mut rows, &["current-rows", "a", "-b", "caught-up"]),
         ["a"]
     );
 }

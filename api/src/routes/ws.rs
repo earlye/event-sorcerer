@@ -38,8 +38,9 @@
 //!   event's body.
 //! - `published`, with `es-meta-req` and `es-meta-group`, whose `Content-Type` and body are those
 //!   of the `POST /events/v1/{group}` response.
-//! - `current-rows`, with `es-meta-sub`, on a projection subscription only: the current rows
-//!   follow, up to the next `caught-up`, and replace the client's copy (see below).
+//! - `current-rows`, with `es-meta-sub`, on a projection subscription only: a pass of the current
+//!   rows starts, ending at the next `caught-up` (or cut short by another `current-rows`); see
+//!   below for how the client applies it.
 //! - `caught-up`, with `es-meta-sub`: the history is done, and live events follow.
 //! - `end`, with `es-meta-sub`: the subscription reached a bound, or the client unsubscribed.
 //!   Nothing more is sent for it.
@@ -108,15 +109,16 @@
 //! next current rows. A delete is sent even for an entity that the subscriber never received,
 //! because a delete of an id with no row leaves a tombstone too.
 //!
-//! Rows that TTL eviction deletes, tombstones included, are not sent. A subscriber that falls
-//! behind and is sent the current rows again drops the rows that eviction has deleted then,
-//! because they are not among the current rows. A subscriber that never falls behind keeps an expired row until it
-//! starts a new subscription with an empty copy.
+//! Rows that TTL eviction deletes, tombstones included, are not sent. A subscriber that is sent
+//! the current rows again, because it fell behind or its member installed a checkpoint, drops
+//! every row that eviction has deleted by then, because those rows are not among the current
+//! rows. A subscriber that is never sent them again keeps an expired row until it starts a new
+//! subscription with an empty copy.
 //!
 //! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
 //! that serves it. A member that has not yet applied the type's `topic.created` sets up an
-//! ordinary topic subscription, which sends `caught-up` and then none of the type's rows, and no
-//! `current-rows`.
+//! ordinary topic subscription, which sends no `current-rows`, then `caught-up`, and none of the
+//! type's rows.
 //!
 //! The feed carries the group's projection writes of every type. The server reads it after each
 //! page of current rows, and then as writes arrive. A subscription that falls more than
@@ -961,16 +963,16 @@ impl RowSubscription {
         if self.stopped() {
             return (vec![stopped_error(&self.rows.id, &self.node)], true);
         }
-        let page = match &self.rows.phase {
-            RowPhase::Rows { after } => match self
+        let page = match self.rows.next_page() {
+            Some(after) => match self
                 .node
-                .read_projection_page(&self.rows.projection_type, after.as_deref(), PAGE)
+                .read_projection_page(&self.rows.projection_type, after, PAGE)
                 .await
             {
                 Ok(page) => Some(page),
                 Err(e) => return (vec![self.internal(e)], true),
             },
-            RowPhase::Live => None,
+            None => None,
         };
         let mut out = Vec::new();
         match self.rows.advance(page.as_deref(), &mut out) {
@@ -1008,10 +1010,20 @@ impl RowStream {
         matches!(self.phase, RowPhase::Rows { .. }) || !self.writes.is_empty()
     }
 
+    /// Where the next page of current rows starts: `Some(after)` while they are being sent, where
+    /// `after` is the id of the last row sent (`None` before the first), or `None` once they are
+    /// all sent.
+    fn next_page(&self) -> Option<Option<&str>> {
+        match &self.phase {
+            RowPhase::Rows { after } => Some(after.as_deref()),
+            RowPhase::Live => None,
+        }
+    }
+
     /// Appends the documents for `page`, the next page of current rows (`None` once they are all
     /// sent), then what the feed holds ([`Self::drain`]). The first page of each pass of current
     /// rows is preceded by `current-rows`, and the last is followed by `caught-up`, unless the
-    /// feed has started the current rows again ([`Self::drain`]).
+    /// feed has started the current rows again.
     fn advance(
         &mut self,
         page: Option<&[ProjectionRow]>,
@@ -1367,7 +1379,7 @@ mod tests {
         );
     }
 
-    /// A lag during the first pass of current rows holds back that pass's `caught-up`; the
+    /// A lag during the first pass of current rows means that pass gets no `caught-up`; the
     /// second pass starts with `current-rows` and ends with `caught-up`.
     #[test]
     fn a_lag_during_the_current_rows_starts_them_again() {

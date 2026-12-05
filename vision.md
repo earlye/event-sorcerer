@@ -1987,15 +1987,15 @@ current rows, then `projection-entry.upserted` and
 `projection-entry.deleted` from the live apply tail. A subscriber that
 falls behind receives the current rows again, not every intermediate
 upsert. A `current-rows` document starts every pass of the current
-rows, the first one included, and `caught-up` ends it. If the
-subscriber falls behind during a pass, the server starts a new pass
-with another `current-rows`, and the pass that was cut short gets no
-`caught-up`. The rows in
+rows, the first one included, and `caught-up` ends it. The rows in
 between replace the subscriber's copy by mark and sweep: on
 `current-rows` the client marks every row it holds as unconfirmed but
 keeps showing them, an upsert confirms its row and a delete removes it,
 and on `caught-up` the client drops every row still unconfirmed. So a
 row deleted while the subscriber was behind is gone after the resend.
+If the subscriber falls behind during a pass, the server starts a new
+pass with another `current-rows`, and the pass that was cut short gets
+no `caught-up`.
 
 <a name="left-view"></a>
 **A filter on a projection subscription is compared before and after
