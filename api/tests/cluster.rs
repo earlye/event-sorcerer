@@ -1770,7 +1770,7 @@ async fn a_lagging_member_catches_up_from_a_streamed_checkpoint() {
 /// follower that `gate` holds behind: while the gate is closed, its RAFT routes answer 503, and
 /// a long election timeout keeps it from standing for election while it hears nothing from the
 /// leader. Returns the nodes and the leader's index, once the follower has applied what the
-/// leader has. The gate is left open.
+/// leader has. The gate must be open when this is called, and this does not change it.
 async fn spawn_with_gated_follower(
     root: &Path,
     ports: [u16; 3],
@@ -1891,7 +1891,7 @@ async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe
 /// A gated follower takes an `events` subscribe to a topic that it does not know. While it is
 /// gated, the leader creates the topic as a projection type and purges the log behind a
 /// checkpoint, so the follower can only catch up by installing that checkpoint. The install
-/// carries the `topic.created` without a registry write on the feed, so only the look-up that
+/// carries the `topic.created` without a registry write on the feed, so only the lookup that
 /// follows the install can end the subscription with `wrong-kind` (ADR 0017).
 #[tokio::test]
 async fn a_checkpoint_install_ends_a_subscription_whose_kind_it_contradicts() {

@@ -104,12 +104,12 @@
 //! again does not remove it, because nothing marks where a resend starts. For the same reason, a
 //! subscriber that misses a delete because the feed overflowed keeps the deleted row.
 //!
-//! The stated kind decides which kind of subscription a `subscribe` gets, not the registry, so a
-//! member that does not know the type yet (it has not applied the type's `topic.created`, or no
-//! one has created the type) still sets up a row subscription. It sends no rows, then
-//! `caught-up`, then the type's writes once they apply (ADR 0017). In a group that has no topic
-//! registry, no projection type can ever be created, so such a subscription sends `caught-up`
-//! and then nothing, and never ends by itself.
+//! A `projections` subscribe sets up a row subscription even when the member does not know the
+//! type yet (it has not applied the type's `topic.created`, or no one has created the type). It
+//! sends no rows, then `caught-up`, then the type's writes once they apply (ADR 0017). In a group
+//! whose first application entry did not declare the topic registry, no projection type can ever
+//! be created, so such a subscription sends `caught-up` and then nothing, and never ends by
+//! itself.
 //!
 //! The feed carries the group's projection writes of every type. The server reads it after each
 //! page of current rows, and then as writes arrive. A subscription that falls more than
@@ -821,9 +821,9 @@ impl Connection {
         self.subs.iter().filter_map(|sub| sub.stage.wake_at()).min()
     }
 
-    /// One step of one subscription that has work, taking turns. Cancel-safe: before the
-    /// subscription's store reads finish, the only changes are registry writes passed to kind
-    /// guards and guard checks, which `self` keeps, so a cancel loses nothing.
+    /// One step of one subscription that has work, taking turns. Cancel-safe: until the store
+    /// reads finish, it changes only the kind guards, which live in `self`, so a cancel loses
+    /// nothing.
     async fn step(&mut self) -> Vec<Vec<u8>> {
         self.pass_registry_writes();
         let events = self.subs.len();
@@ -1310,10 +1310,9 @@ impl KindGuard {
     }
 }
 
-/// Passes what `feed` holds to `guards`, the kind guards of `group`'s topic subscriptions: each
-/// registry write, which each guard checks against its own topic and kind, and, after a
-/// checkpoint install, a lag, or a registry write that cannot be read, a request that each look
-/// its topic up again.
+/// Drains `feed` into `guards`, the kind guards of `group`'s topic subscriptions. Each guard
+/// checks each registry write against its own topic and kind. After a checkpoint install, a lag,
+/// or a registry write that cannot be read, every guard is told to look its topic up again.
 fn pass_feed(
     group: GroupId,
     feed: &mut broadcast::Receiver<Arc<ProjectionWrite>>,

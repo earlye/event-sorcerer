@@ -26,8 +26,9 @@ wrong. A subscribe to a type that didn't exist yet failed in the same silent way
   `projections` is `malformed`.
 - A `projections` subscription to a type that the member doesn't know reads an
   empty snapshot, sends `caught-up`, and streams the type's writes as they
-  apply. In a group that has no topic registry, no projection type can ever be
-  created, so such a subscription sends `caught-up` and then nothing.
+  apply. In a group whose first application entry did not declare the topic
+  registry, no projection type can ever be created, so such a subscription
+  sends `caught-up` and then nothing.
 - A mismatch between the stated kind and the topic ends the subscription with
   a new error code, `wrong-kind`. That happens at subscribe time when the member
   already knows the topic, and later when the member applies a registry write

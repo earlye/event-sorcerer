@@ -1374,25 +1374,30 @@ async fn an_events_subscription_ends_with_wrong_kind_when_its_topic_becomes_a_pr
 /// An `events` subscription ends with `wrong-kind` when its topic's `topic.created` is lost
 /// because the connection fell behind the projection feed. One applied bundle creates the topic
 /// as a projection type and then writes more rows than the feed holds, all announced before the
-/// idle connection wakes, so the registry write is overwritten and only the look-up that follows
-/// the lag can end the subscription.
+/// idle connection wakes, so the registry write is overwritten and only the lookup that follows
+/// the lag can end the subscription. An `events` subscription to a topic that the registry does
+/// not list looks its topic up too, finds that its kind holds, and keeps delivering.
 #[tokio::test]
 async fn an_events_subscription_ends_with_wrong_kind_after_the_feed_lags_past_its_topic_created() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let mut socket = server.connect().await;
-    subscribe(
-        &mut socket,
-        &[
-            ("es-meta-sub", "s1"),
-            ("es-meta-kind", "events"),
-            ("es-meta-group", GROUP),
-            ("es-meta-topic", "gadgets"),
-        ],
-    )
-    .await;
-    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    for (sub, topic) in [("s1", "gadgets"), ("s2", "orders")] {
+        subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", sub),
+                ("es-meta-kind", "events"),
+                ("es-meta-group", GROUP),
+                ("es-meta-topic", topic),
+            ],
+        )
+        .await;
+        let caught_up = receive(&mut socket).await;
+        assert_eq!(op(&caught_up), "caught-up");
+        assert_eq!(header(&caught_up, "es-meta-sub"), sub);
+    }
 
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, TOPIC_CREATED);
@@ -1408,6 +1413,10 @@ async fn an_events_subscription_ends_with_wrong_kind_after_the_feed_lags_past_it
     );
     common::post_applied(&server.addr, GROUP, &parts).await;
     assert_error(&receive(&mut socket).await, "wrong-kind", "s1");
+
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "one").await;
+    assert_event(&receive(&mut socket).await, "s2", &id);
 }
 
 /// An `events` subscription to a topic that does not exist yet stays open when the topic is
@@ -1417,6 +1426,8 @@ async fn an_events_subscription_ends_with_wrong_kind_after_the_feed_lags_past_it
 async fn an_events_subscription_survives_the_auto_create_of_its_topic() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
+    // Creates the registry, without which publishing to a topic writes no registry row.
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let mut socket = server.connect().await;
     subscribe(
         &mut socket,
