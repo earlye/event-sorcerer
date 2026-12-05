@@ -1,0 +1,293 @@
+//! The client against a real `api` server, which serves one bootstrapped single-member group on a
+//! port that the OS picks.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use api::routes::Groups;
+use event_sorcerer_client_sdk as es;
+use event_sorcerer_sdk::types::Node;
+use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
+use futures::StreamExt;
+use uuid::Uuid;
+
+const GROUP: &str = "019f6923-0000-7000-8000-0000000000c1";
+
+/// How long to wait for the server.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Server {
+    url: String,
+    _node: Arc<EventSorcererNode>,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+fn group() -> es::GroupId {
+    GROUP.parse().expect("a UUID")
+}
+
+async fn serve(storage_root: &Path) -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local addr").to_string();
+    let base_url = url::Url::parse(&format!(
+        "http://{addr}{}",
+        api::routes::raft_mount(api::routes::DEFAULT_RAFT_PREFIX, group())
+    ))
+    .expect("url");
+    let node = Arc::new(
+        EventSorcererNode::new(NodeConfig {
+            group_id: group(),
+            instance_id: Uuid::now_v7(),
+            base_url: Node::new(base_url).expect("valid RAFT URL"),
+            storage: api::platform_storage(storage_root, group()).expect("storage"),
+            raft_timeouts: RaftTimeouts::default(),
+            checkpoints: Default::default(),
+        })
+        .await
+        .expect("open node"),
+    );
+    let app = api::routes::router(
+        Groups::new(vec![node.clone()]),
+        api::routes::DEFAULT_RAFT_PREFIX,
+        Some(1024 * 1024),
+        None,
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    node.bootstrap(BTreeMap::from([node.self_as_member()]))
+        .await
+        .expect("bootstrap");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while node.metrics().current_leader.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the single member did not become leader");
+    Server {
+        url: format!("http://{addr}"),
+        _node: node,
+        _server: server,
+    }
+}
+
+fn user_event(topic: &str, body: &str) -> es::UserEvent {
+    es::event(
+        es::UserKind::new("test.happened").expect("a user kind"),
+        topic,
+    )
+    .body(body)
+    .build()
+}
+
+async fn next(subscription: &mut es::Subscription) -> es::Event {
+    tokio::time::timeout(TIMEOUT, subscription.next())
+        .await
+        .expect("an event in time")
+        .expect("the subscription is open")
+        .expect("the connection is open")
+}
+
+fn applied_index(published: &es::Published, part: usize) -> u64 {
+    match &published.parts[part].outcome {
+        es::Outcome::Applied {
+            position: Some(position),
+        } => position.index,
+        other => panic!("part {part} was not applied: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn publishes_then_reads_back_through_a_subscription_and_acks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+
+    let first = user_event("orders", "one");
+    let published = connection
+        .send_events(group(), vec![first.clone().into()])
+        .await
+        .expect("publish");
+    assert_eq!(published.group, group());
+    assert_eq!(published.parts.len(), 1);
+    assert_eq!(published.parts[0].id, first.id());
+    let first_index = applied_index(&published, 0);
+
+    let bundle = vec![
+        user_event("orders", "two").into(),
+        user_event("orders", "three").into(),
+    ];
+    let published = connection
+        .send_events(group(), bundle)
+        .await
+        .expect("publish a bundle");
+    assert_eq!(applied_index(&published, 0), applied_index(&published, 1));
+
+    let mut orders = connection
+        .subscribe(group(), "orders", es::SubscribeOptions::default())
+        .expect("subscribe");
+    let es::Event::User(delivered) = next(&mut orders).await else {
+        panic!("a user event");
+    };
+    assert_eq!(delivered.id(), first.id());
+    assert_eq!(delivered.body(), b"one");
+    assert_eq!(delivered.topic(), "orders");
+    assert_eq!(delivered.log_index(), Some(first_index));
+    assert_eq!(delivered.part(), Some(0));
+    assert!(delivered.ingested_at().is_some());
+    let positions = delivered.positions().expect("es-positions");
+    assert_eq!(positions.last().map(|p| p.group), Some(group()));
+
+    for body in [&b"two"[..], b"three"] {
+        let es::Event::User(event) = next(&mut orders).await else {
+            panic!("a user event");
+        };
+        assert_eq!(event.body(), body);
+    }
+    assert_eq!(
+        next(&mut orders).await,
+        es::Event::Meta(es::MetaEvent::CaughtUp)
+    );
+
+    let follow_on = user_event("orders", "handled");
+    let acked = orders
+        .ack(&delivered, vec![follow_on.clone().into()])
+        .await
+        .expect("ack");
+    assert_eq!(acked.parts.len(), 2);
+    assert_eq!(applied_index(&acked, 0), applied_index(&acked, 1));
+
+    let es::Event::User(ack) = next(&mut orders).await else {
+        panic!("the ack");
+    };
+    assert_eq!(ack.kind().as_str(), es::ACK_KIND);
+    assert_eq!(
+        ack.links().get(es::ACKED_LINK),
+        Some(&delivered.id().to_string())
+    );
+    let es::Event::User(handled) = next(&mut orders).await else {
+        panic!("the follow-on");
+    };
+    assert_eq!(handled.id(), follow_on.id());
+}
+
+#[tokio::test]
+async fn a_bounded_subscription_ends_with_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    for body in ["a", "b"] {
+        connection
+            .send_events(group(), vec![user_event("bounded", body).into()])
+            .await
+            .expect("publish");
+    }
+
+    let options = es::SubscribeOptions {
+        length: Some(1),
+        ..Default::default()
+    };
+    let mut bounded = connection
+        .subscribe(group(), "bounded", options)
+        .expect("subscribe");
+    let es::Event::User(event) = next(&mut bounded).await else {
+        panic!("a user event");
+    };
+    assert_eq!(event.body(), b"a");
+    assert_eq!(
+        next(&mut bounded).await,
+        es::Event::Meta(es::MetaEvent::End)
+    );
+    let after = tokio::time::timeout(TIMEOUT, bounded.next())
+        .await
+        .expect("the stream ends in time");
+    assert_eq!(after, None);
+}
+
+#[tokio::test]
+async fn an_unknown_group_ends_a_subscription_and_refuses_a_publish() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    let unknown = Uuid::now_v7();
+
+    let mut subscription = connection
+        .subscribe(unknown, es::Scope::WholeGroup, Default::default())
+        .expect("subscribe");
+    let es::Event::Meta(es::MetaEvent::Error(error)) = next(&mut subscription).await else {
+        panic!("an error");
+    };
+    assert_eq!(error.code, es::ErrorCode::UnknownGroup);
+    assert_eq!(subscription.next().await, None);
+
+    let refused = connection
+        .send_events(unknown, vec![user_event("t", "x").into()])
+        .await;
+    let Err(es::PublishError::Refused(error)) = refused else {
+        panic!("a refusal: {refused:?}");
+    };
+    assert_eq!(error.code, es::ErrorCode::UnknownGroup);
+    assert_eq!(
+        connection.send_events(group(), Vec::new()).await,
+        Err(es::PublishError::NoEvents)
+    );
+}
+
+#[tokio::test]
+async fn notify_to_acks_each_event_and_pending_event_polls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    let event = user_event("jobs", "work");
+    connection
+        .send_events(group(), vec![event.clone().into()])
+        .await
+        .expect("publish");
+
+    // The callback acks the job, which lands on the same topic; a second subscription sees it.
+    let watcher = connection
+        .subscribe(group(), "jobs", Default::default())
+        .expect("subscribe");
+    let mut jobs = connection
+        .subscribe(group(), "jobs", Default::default())
+        .expect("subscribe");
+    let (seen, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _task = jobs.notify_to(move |event| {
+        let _ = seen.send(event.kind().to_string());
+        match event {
+            es::Event::User(e) if e.kind().as_str() == "test.happened" => {
+                Some((es::AckOrNack::Ack, Vec::new()))
+            }
+            _ => None,
+        }
+    });
+    let first = tokio::time::timeout(TIMEOUT, seen_rx.recv())
+        .await
+        .expect("a callback in time");
+    assert_eq!(first.as_deref(), Some("test.happened"));
+
+    // The ack can commit before the watcher has read its history, so `caught-up` may come
+    // before or after it. Poll with `pending_event`, which returns at once either way.
+    let mut kinds = Vec::new();
+    tokio::time::timeout(TIMEOUT, async {
+        while !kinds.iter().any(|kind| kind == es::ACK_KIND) {
+            match watcher.pending_event() {
+                Some(event) => {
+                    kinds.push(event.expect("the connection is open").kind().to_string())
+                }
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the ack in time");
+    kinds.retain(|kind| kind != es::MetaKind::CaughtUp.as_str());
+    assert_eq!(kinds, ["test.happened", es::ACK_KIND]);
+    drop(jobs);
+}

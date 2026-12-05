@@ -184,16 +184,9 @@ mod stage;
 
 use stage::DeliveryStage;
 
-const OP: &str = "es-meta-op";
-const SUB: &str = "es-meta-sub";
-const REQ: &str = "es-meta-req";
-const GROUP: &str = "es-meta-group";
-const TOPIC: &str = "es-meta-topic";
-const SINCE: &str = "es-meta-since";
-const SINCE_PART: &str = "es-meta-since-part";
-const UNTIL: &str = "es-meta-until";
-const LENGTH: &str = "es-meta-length";
-const CODE: &str = "es-meta-code";
+use event_sorcerer_sdk::bundle::socket::{
+    CODE, GROUP, LENGTH, OP, REQ, SINCE, SINCE_PART, SUB, TOPIC, UNTIL,
+};
 
 /// The default for `subscription_lag_limit`: how many events a live subscription may fall behind
 /// before it is dropped with `lagged`.

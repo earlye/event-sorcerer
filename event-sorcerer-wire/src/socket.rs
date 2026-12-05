@@ -1,0 +1,52 @@
+//! The names that the client WebSocket, `GET /ws/v1`, uses: its `es-meta-` control headers and
+//! its `es-meta-op` values. `api`'s `routes::ws` module documents the protocol, and
+//! `docs/adr/0012-one-multiplexed-websocket-per-client.md` records why it has this shape. Both
+//! ends of the socket take the names from here.
+
+/// Names the operation of a control document.
+pub const OP: &str = "es-meta-op";
+/// A subscription id, chosen by the client.
+pub const SUB: &str = "es-meta-sub";
+/// A publish request id, chosen by the client.
+pub const REQ: &str = "es-meta-req";
+/// The group that a request is for.
+pub const GROUP: &str = "es-meta-group";
+/// The topic that a subscription is for. Without it, the subscription covers the whole group.
+pub const TOPIC: &str = "es-meta-topic";
+/// Starts a subscription after this log index.
+pub const SINCE: &str = "es-meta-since";
+/// With [`SINCE`], starts a subscription after this part of that entry.
+pub const SINCE_PART: &str = "es-meta-since-part";
+/// Ends a subscription at this log index (inclusive), or at the first event ingested after this
+/// RFC 3339 time.
+pub const UNTIL: &str = "es-meta-until";
+/// Ends a subscription after this many events.
+pub const LENGTH: &str = "es-meta-length";
+/// The code of an `error` document.
+pub const CODE: &str = "es-meta-code";
+/// A delivered event's log index, and on a `lagged` error the index to resume after.
+pub const LOG_INDEX: &str = "es-meta-log-index";
+/// A delivered event's part within its entry, and on a `lagged` error the part to resume after.
+pub const PART: &str = "es-meta-part";
+/// A delivered event's ingestion time, in milliseconds since the Unix epoch.
+pub const INGESTED_AT: &str = "es-meta-ingested-at";
+/// When a delivered event is due for eviction, in milliseconds since the Unix epoch. Absent when
+/// it is never evicted.
+pub const DELETE_AFTER: &str = "es-meta-delete-after";
+
+/// Client to server: open a subscription.
+pub const OP_SUBSCRIBE: &str = "subscribe";
+/// Client to server: close a subscription. The server answers with [`OP_END`].
+pub const OP_UNSUBSCRIBE: &str = "unsubscribe";
+/// Client to server: publish a bundle.
+pub const OP_PUBLISH: &str = "publish";
+/// Server to client: the answer to a publish, carrying the `POST /events/v1/{group}` response.
+pub const OP_PUBLISHED: &str = "published";
+/// Server to client: a pass of a projection type's current rows starts.
+pub const OP_CURRENT_ROWS: &str = "current-rows";
+/// Server to client: the subscription's history is done, and live events follow.
+pub const OP_CAUGHT_UP: &str = "caught-up";
+/// Server to client: the subscription has ended, and nothing more is sent for it.
+pub const OP_END: &str = "end";
+/// Server to client: a request or subscription failed, and has ended.
+pub const OP_ERROR: &str = "error";

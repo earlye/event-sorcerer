@@ -1,6 +1,7 @@
 //! The wire codec that `api`, `event-sorcerer-sdk` and `client-sdk` share: the bundle format,
 //! the MIME documents of checkpoints and the WebSocket ([`document`]), Gate 1 ([`validate`]),
-//! the topic control events ([`topic`]) and the closed list of system event kinds ([`kinds`]).
+//! the topic control events ([`topic`]), the closed list of system event kinds ([`kinds`]) and
+//! the names that the client WebSocket uses ([`socket`]).
 //! It does not depend on the engine, so a thin client never compiles turso or openraft.
 //! `event_sorcerer_sdk::bundle` re-exports this crate.
 //!
@@ -32,6 +33,7 @@ use serde::Serialize;
 
 pub mod document;
 pub mod kinds;
+pub mod socket;
 pub mod topic;
 pub mod validate;
 
@@ -349,6 +351,9 @@ pub enum BundleError {
     },
     /// The envelope declared itself multipart but contained no parts at all.
     EmptyBundle,
+    /// [`decode_mixed`] was given a `Content-Type` that is not `multipart/mixed` with a
+    /// boundary.
+    NotMixed(String),
 }
 
 impl fmt::Display for BundleError {
@@ -365,6 +370,10 @@ impl fmt::Display for BundleError {
             Self::UnterminatedBody => write!(f, "multipart body has no closing delimiter"),
             Self::MalformedPart { part, reason } => write!(f, "part {part}: {reason}"),
             Self::EmptyBundle => write!(f, "multipart bundle contains no parts"),
+            Self::NotMixed(content_type) => write!(
+                f,
+                "content-type {content_type:?} is not {MIXED_MEDIA_TYPE} with a boundary"
+            ),
         }
     }
 }
@@ -376,9 +385,13 @@ impl std::error::Error for BundleError {}
 /// Returns `None` for any other media type, including `multipart/mixed` — see
 /// [`ENVELOPE_MEDIA_TYPE`] for why that distinction is load-bearing rather than cosmetic.
 pub fn parse_envelope_boundary(content_type: &str) -> Option<String> {
+    boundary_of(content_type, ENVELOPE_MEDIA_TYPE)
+}
+
+/// The `boundary` parameter of `content_type`, if its media type is `media_type`.
+fn boundary_of(content_type: &str, media_type: &str) -> Option<String> {
     let mut params = content_type.split(';');
-    let media_type = params.next()?.trim();
-    if !media_type.eq_ignore_ascii_case(ENVELOPE_MEDIA_TYPE) {
+    if !params.next()?.trim().eq_ignore_ascii_case(media_type) {
         return None;
     }
     params.find_map(|param| {
@@ -447,6 +460,26 @@ pub fn encode_mixed(parts: &[Part]) -> (String, Vec<u8>) {
     let mut body = Vec::new();
     write_parts(&mut body, parts, &boundary);
     (format!("{MIXED_MEDIA_TYPE}; boundary={boundary}"), body)
+}
+
+/// Encodes `parts` as the body of a bundle envelope, for a transport that carries the outer
+/// headers apart from the body, such as a WebSocket `publish` document. Returns the
+/// `Content-Type` value, which names [`ENVELOPE_MEDIA_TYPE`] and carries the boundary, and the
+/// body. [`compose_message`] of the two, under that `Content-Type`, is what [`encode`] gives.
+pub fn encode_envelope_body(parts: &[Part]) -> (String, Vec<u8>) {
+    let boundary = choose_boundary(parts);
+    let mut body = Vec::new();
+    write_parts(&mut body, parts, &boundary);
+    (format!("{ENVELOPE_MEDIA_TYPE}; boundary={boundary}"), body)
+}
+
+/// Decodes a `multipart/mixed` body, such as a publish response or a topic read, into its parts.
+/// `content_type` must name [`MIXED_MEDIA_TYPE`] and carry its boundary. Zero parts decode as an
+/// empty list. The parts borrow from `body` as [`decode`]'s do.
+pub fn decode_mixed<'a>(content_type: &str, body: &'a [u8]) -> Result<Vec<Part<'a>>, BundleError> {
+    let boundary = boundary_of(content_type, MIXED_MEDIA_TYPE)
+        .ok_or_else(|| BundleError::NotMixed(content_type.to_string()))?;
+    split_parts(body, &boundary).map(|(parts, _)| parts)
 }
 
 /// Each part as a delimiter, its header block, a blank line and its body, then the close
@@ -1519,6 +1552,32 @@ and this epilogue is ignored\r\n";
             CONTENT_TYPE,
             format!("{ENVELOPE_MEDIA_TYPE}; boundary={boundary}"),
         );
+        let message = compose_message(&headers, &body);
+        assert_eq!(decode(&message).expect("decode").parts, parts);
+    }
+
+    #[test]
+    fn decode_mixed_reads_what_encode_mixed_writes() {
+        let mut first = part("a", b"first");
+        first.headers.push(CONTENT_TYPE, "text/plain");
+        let parts = vec![first, part("b", b"--not-a-delimiter\r\nsecond")];
+        let (content_type, body) = encode_mixed(&parts);
+        assert_eq!(decode_mixed(&content_type, &body).expect("decode"), parts);
+
+        let (content_type, body) = encode_mixed(&[]);
+        assert_eq!(decode_mixed(&content_type, &body).expect("decode"), vec![]);
+        assert_eq!(
+            decode_mixed("text/plain", &body),
+            Err(BundleError::NotMixed("text/plain".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_envelope_body_composed_with_its_content_type_decodes_to_its_parts() {
+        let parts = vec![part("a", b"first"), part("b", b"second")];
+        let (content_type, body) = encode_envelope_body(&parts);
+        let mut headers = Headers::new();
+        headers.push(CONTENT_TYPE, content_type);
         let message = compose_message(&headers, &body);
         assert_eq!(decode(&message).expect("decode").parts, parts);
     }

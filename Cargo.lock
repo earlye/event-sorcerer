@@ -745,6 +745,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "event-sorcerer-client-sdk"
+version = "0.1.0"
+dependencies = [
+ "api",
+ "axum",
+ "chrono",
+ "event-sorcerer-sdk",
+ "event-sorcerer-wire",
+ "futures",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "event-sorcerer-sdk"
 version = "0.1.0"
 dependencies = [
@@ -2778,7 +2797,9 @@ checksum = "edc5f74e248dc973e0dbb7b74c7e0d6fcc301c694ff50049504004ef4d0cdcd9"
 dependencies = [
  "futures-util",
  "log",
+ "native-tls",
  "tokio",
+ "tokio-native-tls",
  "tungstenite",
 ]
 
@@ -2961,6 +2982,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
+ "native-tls",
  "rand 0.8.7",
  "sha1",
  "thiserror 1.0.69",
