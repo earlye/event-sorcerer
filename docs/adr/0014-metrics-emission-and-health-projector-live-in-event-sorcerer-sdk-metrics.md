@@ -66,17 +66,30 @@ The reasons:
   shorter still evicts sooner, since the stored retention is the shorter of the two. In a
   group with a topic registry, a per-topic TTL on `metrics` also applies, and the stored
   retention is the shortest of the three.
-- **Health records keep the group's policy.** They carry no `es-ttl`. A health record is
-  written only when a node's health changes, so a short TTL could delete the only record of a
-  node that stays healthy.
+- **Health is a projection, and its rows do not expire.** The health projector keeps one row
+  per node in the `health` projection type, keyed by node id. Each time it becomes active it
+  declares `health` with `topic.created { asProjection: true }` and no `ttlMillis` or
+  `tombstoneTtlMillis`, if the registry has no row for it yet. So its rows do not expire,
+  unless `health` was already declared with a TTL. A row is written only when a
+  node's health changes, so a TTL could delete the only row of a node that stays healthy. A
+  node that leaves the membership gets a tombstone instead of a row. Projection types need the
+  topic registry, so a group whose bootstrap bundle did not declare `es_topics` has no health
+  projection; the projector logs a warning and writes nothing there.
 - **A rebuild folds whatever samples remain.** Each time a node becomes leader, its health
-  projector re-reads the whole `health` topic and the `metrics` topic that remains. Its verdicts
-  depend only on each node's latest sample and on samples from the last few intervals, so
-  samples older than 14 days do not change them. A node with no sample left is simply not
-  re-judged, and its last health record stands.
+  projector re-reads the `metrics` topic that remains and compares the result with the rows of
+  the `health` projection. Its verdicts depend only on each node's latest sample and on samples
+  from the last few intervals, so samples older than 14 days do not change them. A node with no
+  sample left is judged from a fresh leader view if the membership still names it, and its row
+  stands if no fresh leader view is held. If the held leader view leaves the node out, its row
+  is tombstoned. Each write's `es-source-index` is the
+  projector's `last_applied` index, not a sample's. Each write is itself a later log entry, so
+  the index grows across writes, rebuilds and leader changes, and the ordering guard does not
+  drop a newer verdict. A new leader that has not yet applied its predecessor's last write may
+  have its first writes refused. It then reads the rows again and rewrites them once it
+  catches up.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
-  has no samples and no health records. Metrics are for monitoring and troubleshooting groups
+  has no samples and no health rows. Metrics are for monitoring and troubleshooting groups
   that are running, not for debugging a new one. A group that cannot get past bootstrap shows
   its errors in the log quickly anyway.
 

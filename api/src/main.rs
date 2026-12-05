@@ -82,8 +82,9 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         // Opt-in metrics (`event-sorcerer-sdk-metrics`): every member samples itself, and the
-        // leader also keeps the group's health projection. The handles stop both when dropped,
-        // so they are kept for the life of the process.
+        // leader also keeps the group's `health` projection, one row per node. That needs the
+        // group's topic registry; without one the projector logs a warning and writes nothing.
+        // The handles stop both when dropped, so they are kept for the life of the process.
         if args.metrics_interval_secs > 0 {
             let interval = Duration::from_secs(args.metrics_interval_secs);
             let sample_ttl =

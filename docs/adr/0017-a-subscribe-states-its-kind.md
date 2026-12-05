@@ -25,10 +25,11 @@ wrong. A subscribe to a type that didn't exist yet failed in the same silent way
   `malformed`. A whole-group subscription (no `es-meta-topic`) that says
   `projections` is `malformed`.
 - A `projections` subscription to a type that the member doesn't know reads an
-  empty snapshot, sends `caught-up`, and streams the type's writes as they
-  apply. In a group whose first application entry did not declare the topic
-  registry, no projection type can ever be created, so such a subscription
-  sends `caught-up` and then nothing.
+  empty snapshot, sends `current-rows` and then `caught-up` with no rows
+  between them, and streams the type's writes as they apply. In a group whose
+  first application entry did not declare the topic registry, no projection
+  type can ever be created, so such a subscription sends `current-rows`,
+  `caught-up`, and then nothing.
 - A mismatch between the stated kind and the topic ends the subscription with
   a new error code, `wrong-kind`. That happens at subscribe time when the member
   already knows the topic, and later when the member applies a registry write

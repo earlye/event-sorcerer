@@ -52,9 +52,13 @@ This ADR records how they were settled (grill of 2026-11-29).
    `projection-entry.upserted` and `projection-entry.deleted` from the
    live apply tail. Because there is no upsert history (decision 2), a
    subscriber that falls behind gets the current rows again, not every
-   intermediate upsert. Push+local-projection stays the choice when a
-   client needs source events or projector logic: working offline,
-   optimistic updates, or a projection the server does not keep.
+   intermediate upsert. A `current-rows` document starts every pass of
+   the current rows, and `caught-up` ends it unless another
+   `current-rows` cuts it short; the rows in between replace the
+   subscriber's copy, so a row that is not among them is gone.
+   Push+local-projection stays the choice when a client needs source
+   events or projector logic: working offline, optimistic updates, or
+   a projection the server does not keep.
    - A `?query=` filter applies to the current rows and to the live
      stream. On each upsert, the server compares the old row and the
      new row against the filter. If the new row matches, it sends
