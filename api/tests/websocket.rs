@@ -1314,13 +1314,14 @@ fn a_second_current_rows_marks_every_row_again() {
     );
 }
 
-/// A delete during a pass of current rows removes its row at once.
+/// A delete during a pass of current rows removes its row, even one that the pass has already
+/// confirmed, so the sweep on `caught-up` would keep it.
 #[test]
 fn a_delete_during_the_current_rows_removes_its_row() {
     let mut rows = Rows::default();
     apply_all(&mut rows, &["a", "b"]);
     assert_eq!(
-        apply_all(&mut rows, &["current-rows", "a", "-b", "caught-up"]),
+        apply_all(&mut rows, &["current-rows", "a", "b", "-b", "caught-up"]),
         ["a"]
     );
 }

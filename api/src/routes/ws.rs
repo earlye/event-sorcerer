@@ -95,13 +95,14 @@
 //!
 //! The documents from a `current-rows` to the next `caught-up` replace the client's copy, by mark
 //! and sweep. On `current-rows`, the client marks every row it holds as unconfirmed, but keeps
-//! them. An upsert confirms its row, and a delete removes its row. On `caught-up`, the client
-//! drops every row that is still unconfirmed. A second `current-rows` before `caught-up` marks
-//! every row again, because the server has started the current rows over. A row that the server
-//! never sends again, such as one deleted while the subscriber was behind, or one whose delete
-//! the server dropped because it came before that row's page, stays unconfirmed and is dropped.
-//! If an `error` or `end` arrives before `caught-up`, the pass is abandoned: the client must not
-//! sweep, and a new subscription's `current-rows` marks every row again.
+//! them. Every upsert confirms its row, including one that the client skips because its
+//! `es-source-index` is lower; a delete removes its row. On `caught-up`, the client drops every row
+//! that is still unconfirmed. A second `current-rows` before `caught-up` marks every row again,
+//! because the server has started the current rows over. A row that the server never sends again,
+//! such as one deleted while the subscriber was behind, or one whose delete the server dropped
+//! because it came before that row's page, stays unconfirmed and is dropped. If an `error` or `end`
+//! arrives before `caught-up`, the pass is abandoned: the client must not sweep, and a new
+//! subscription's `current-rows` marks every row again.
 //!
 //! A delete leaves a tombstone in the type's table, which keeps the delete's `es-source-index`,
 //! so the server refuses a stale upsert that arrives after it. The current rows leave tombstones

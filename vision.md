@@ -1990,12 +1990,13 @@ upsert. A `current-rows` document starts every pass of the current
 rows, the first one included, and `caught-up` ends it. The rows in
 between replace the subscriber's copy by mark and sweep: on
 `current-rows` the client marks every row it holds as unconfirmed but
-keeps showing them, an upsert confirms its row and a delete removes it,
-and on `caught-up` the client drops every row still unconfirmed. So a
-row deleted while the subscriber was behind is gone after the resend.
-If the subscriber falls behind during a pass, the server starts a new
-pass with another `current-rows`, and the pass that was cut short gets
-no `caught-up`.
+keeps showing them, every upsert confirms its row, including one that
+the client skips because its `es-source-index` is lower; a delete
+removes its row; and on `caught-up` the client drops every row still
+unconfirmed. So a row deleted while the subscriber was behind is gone
+after the resend. If the subscriber falls behind during a pass, the
+server starts a new pass with another `current-rows`, and the pass
+that was cut short gets no `caught-up`.
 
 <a name="left-view"></a>
 **A filter on a projection subscription is compared before and after
