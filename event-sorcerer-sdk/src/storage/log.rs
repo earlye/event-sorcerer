@@ -2,7 +2,7 @@
 //! the group db (`turso_db`). An entry is stored as two columns: its metadata, an
 //! [`EntryDigest`] as JSON, and its payload, the bundle's raw bytes (NULL for an entry without a
 //! `Normal` payload). The payload never passes through serde, on disk or on the wire; see
-//! `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`. Votes and other meta
+//! `docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`. Votes and other meta
 //! values are small and stay whole JSON blobs.
 //!
 //! Durability: turso_core defaults `sync_mode` to `SyncMode::Full` (verified against the

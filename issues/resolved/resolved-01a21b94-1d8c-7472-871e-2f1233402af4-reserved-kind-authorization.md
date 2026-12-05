@@ -62,7 +62,7 @@ Settled in the Grill Log below and in
   and passes it to `submit_bundle()`.
 - `events.evict_immediately` stays open. Gating it by role belongs to
   `minimal-admin-scoped-authz`, which is now noted there.
-- ADR 0008's "not gated" consequence gets a note that a remedy exists
+- The "not gated" consequence in ADR 0008 (chain purge) gets a note that a remedy exists
   but is opt-in.
 - Tests: a narrowed allow-list refuses a kind with a 400; the default
   `*` allows everything; the TTL and purge loops are unaffected.
@@ -109,4 +109,4 @@ Settled in the Grill Log below and in
   like.
 - Q: Is the scope right, given that the reference `api` still accepts
   the internal kinds by default? — A: Yes: the optional layer, SDK
-  docs about the footgun, a note in ADR 0008, and tests.
+  docs about the footgun, a note in ADR 0008 (chain purge), and tests.
