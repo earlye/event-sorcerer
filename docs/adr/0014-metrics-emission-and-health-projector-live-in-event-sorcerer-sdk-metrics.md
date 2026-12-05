@@ -69,7 +69,8 @@ The reasons:
 - **Health is a projection, and its rows do not expire.** The health projector keeps one row
   per node in the `health` projection type, keyed by node id. Each time it becomes active it
   declares `health` with `topic.created { asProjection: true }` and no `ttlMillis` or
-  `tombstoneTtlMillis`, if the registry has no row for it yet. A row is written only when a
+  `tombstoneTtlMillis`, if the registry has no row for it yet. So its rows do not expire,
+  unless `health` was already declared with a TTL. A row is written only when a
   node's health changes, so a TTL could delete the only row of a node that stays healthy. A
   node that leaves the membership gets a tombstone instead of a row. Projection types need the
   topic registry, so a group whose bootstrap bundle did not declare `es_topics` has no health
@@ -81,7 +82,9 @@ The reasons:
   sample left is simply not re-judged, and its row stands. Each write's `es-source-index` is the
   projector's `last_applied` index, not a sample's. Each write is itself a later log entry, so
   the index grows across writes, rebuilds and leader changes, and the ordering guard does not
-  drop a newer verdict.
+  drop a newer verdict. A new leader that has not yet applied its predecessor's last write may
+  have its first writes refused. It then reads the rows again and rewrites them once it
+  catches up.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
   has no samples and no health rows. Metrics are for monitoring and troubleshooting groups

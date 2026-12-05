@@ -3988,6 +3988,18 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     })
     .await
     .expect("every member's samples reach the leader, and every member is projected up");
+    let entry = leader()
+        .expect("a leader")
+        .node
+        .lookup_topic(HEALTH_TOPIC)
+        .await
+        .expect("lookup")
+        .expect("the registry has a row for health");
+    assert_eq!(
+        (entry.ttl_millis, entry.tombstone_ttl_millis),
+        (None, None),
+        "health is declared with no TTL and no tombstone TTL"
+    );
     assert!(
         !leader()
             .expect("a leader")
@@ -4004,12 +4016,17 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     // changed. A real change in health during the window may still be written, so each write is
     // compared with the row before it rather than counted.
     let leader_node = leader().expect("a leader").node.clone();
-    let mut previous = health_rows(leader_node.clone()).await;
     let mut writes = leader_node.projection_writes();
+    let mut previous = health_rows(leader_node.clone()).await;
     drop(metrics);
     let _metrics = start_metrics();
     tokio::time::sleep(Duration::from_secs(3)).await;
-    while let Ok(write) = writes.try_recv() {
+    loop {
+        let write = match writes.try_recv() {
+            Ok(write) => write,
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(e) => panic!("the projection writes channel failed: {e}"),
+        };
         if let ProjectionWrite::Upserted {
             projection_type,
             row,
@@ -4034,7 +4051,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     let leader_id = nodes[0].node.metrics().current_leader;
     let stopped = nodes
         .iter()
-        // Not `nodes[0]`, which `leader` asks for the leader.
+        // Not `nodes[0]`: `leader()` asks it who the leader is.
         .find(|n| Some(n.id) != leader_id && n.id != nodes[0].id)
         .expect("a follower");
     stopped.kill().await;
@@ -4148,4 +4165,79 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
     })
     .await
     .expect("metrics samples appear once the group is bootstrapped");
+}
+
+/// In a group whose first entry did not declare the topic registry, the health projector stays
+/// idle: it declares nothing, writes nothing, and does not keep submitting entries to the log.
+#[tokio::test]
+async fn without_a_topic_registry_the_health_projector_stays_idle() {
+    use event_sorcerer_sdk::topic;
+    use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
+    use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
+    use event_sorcerer_sdk_metrics::METRICS_TOPIC;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19405, &dir.path().join("a"), None).await;
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    headers.push(bundle::ES_ID, node.node.group_id.to_string());
+    headers.push(bundle::ES_TOPIC, node.node.group_id.to_string());
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    let response = node
+        .node
+        .submit_bundle(Bundle::single(Part::new(headers, b"{}".to_vec())))
+        .await
+        .expect("submit the bootstrap bundle");
+    let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
+    assert_eq!(outcomes, [Outcome::Applied]);
+    let _metrics = api::metrics::start(node.node.clone(), Duration::from_millis(100), None)
+        .expect("start metrics");
+
+    let samples = |events: &[StoredEvent]| {
+        events
+            .iter()
+            .filter(|e| e.topic == METRICS_TOPIC && e.event_kind == METRICS_SAMPLED)
+            .count() as u64
+    };
+    let applied = || {
+        node.node
+            .metrics()
+            .last_applied
+            .map_or(0, |log_id| log_id.index)
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while samples(&node.node.read_events().await.expect("read")) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("metrics samples appear once the group is bootstrapped");
+
+    // Every new entry in the window should be a sample. A projector that kept re-submitting its
+    // declaration would add entries of its own, each of which wakes it again.
+    let applied_before = applied();
+    let samples_before = samples(&node.node.read_events().await.expect("read"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let events = node.node.read_events().await.expect("read");
+    let new_samples = samples(&events) - samples_before;
+    let new_entries = applied() - applied_before;
+    assert!(
+        new_entries <= new_samples + 5,
+        "{new_entries} entries were applied in the window, but only {new_samples} samples were stored"
+    );
+
+    assert!(
+        node.node
+            .lookup_topic(HEALTH_TOPIC)
+            .await
+            .expect("lookup")
+            .is_none(),
+        "health has no registry row"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.topic == HEALTH_TOPIC || e.event_kind == topic::TOPIC_CREATED),
+        "the projector wrote nothing"
+    );
 }

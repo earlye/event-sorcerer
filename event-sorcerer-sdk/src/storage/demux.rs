@@ -342,15 +342,7 @@ fn apply_part(
         return apply_group_configured(conn, entry, index, part, span, writes).map(kept);
     }
     if kind == topic::TOPIC_CREATED {
-        let id = part
-            .headers
-            .get(bundle::ES_ID)
-            .unwrap_or_default()
-            .to_string();
-        let outcome = apply_topic_created(conn, entry, index, part, span, writes)?;
-        // A `topic.created` that matches its topic's registry row is Applied but not stored.
-        let stored = outcome == Outcome::Applied && event_store::contains(conn, &id)?;
-        return Ok((outcome, stored));
+        return apply_topic_created(conn, entry, index, part, span, writes);
     }
     if kind == topic::TOPIC_CHANGED {
         return apply_topic_changed(conn, entry, index, part, span, writes).map(kept);
@@ -783,7 +775,8 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
     Ok(())
 }
 
-/// Store a `topic.created` event, and declare its topic.
+/// Store a `topic.created` event, and declare its topic. Returns the verdict and whether the
+/// event is now in the event store.
 ///
 /// Checks, in order: the body ([`TopicCreatedBody::decode`]); that the event is on the
 /// group-topic and does not name the group-topic or the evict topic; dedup, so that a retried
@@ -795,8 +788,8 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
 /// - a topic that already has a registry row cannot be created again with other attributes. A
 ///   `topic.created` whose `asProjection`, `ttlMillis` and `tombstoneTtlMillis` all match the
 ///   row is Applied as a no-op: nothing is stored, and the row keeps its source index. A writer
-///   can therefore declare its topic each time it starts, as the metrics crate's health
-///   projector does.
+///   can therefore declare its topic each time it starts. The exception is
+///   [`topic::REGISTRY_TYPE`], which only the group's first entry can declare (ADR 0013).
 ///
 /// When the event lands, `asProjection: true` creates the type's table, and if the registry is
 /// loaded (the registry's own declaration included) the topic's row is written with this entry's
@@ -808,16 +801,16 @@ fn apply_topic_created(
     part: Part<'_>,
     span: PartSpan,
     writes: &mut Vec<ProjectionWrite>,
-) -> Result<Outcome, LimboError> {
+) -> Result<(Outcome, bool), LimboError> {
     let body = match TopicCreatedBody::decode(&part.body) {
         Ok(body) => body,
-        Err(e) => return Ok(Outcome::Rejected(e)),
+        Err(e) => return Ok(kept(Outcome::Rejected(e))),
     };
     if let Err(e) = on_group_topic(entry.group, &part, topic::TOPIC_CREATED, &body.name) {
-        return Ok(Outcome::Rejected(e));
+        return Ok(kept(Outcome::Rejected(e)));
     }
     if event_store::contains(conn, part.headers.get(bundle::ES_ID).unwrap_or_default())? {
-        return Ok(Outcome::Duplicate);
+        return Ok(kept(Outcome::Duplicate));
     }
     let projection_type = body.projection_type;
 
@@ -827,38 +820,39 @@ fn apply_topic_created(
         .is_some_and(ProjectionType::is_registry)
     {
         if !entry.first_entry {
-            return Ok(Outcome::Rejected(topic::registry_after_first_entry()));
+            return Ok(kept(Outcome::Rejected(topic::registry_after_first_entry())));
         }
         if loaded {
-            return Ok(Outcome::Rejected(format!(
+            return Ok(kept(Outcome::Rejected(format!(
                 "{} is already declared",
                 topic::REGISTRY_TYPE
-            )));
+            ))));
         }
     } else if projection_type.is_some() && !loaded {
-        return Ok(Outcome::Rejected(format!(
+        return Ok(kept(Outcome::Rejected(format!(
             "{:?} cannot be a projection type: this group has no topic registry, which only its \
              first entry can declare",
             body.name
-        )));
+        ))));
     } else if loaded {
         if let Some(existing) = registry::read_loaded(conn, &body.name)? {
             let same = existing.as_projection == projection_type.is_some()
                 && existing.ttl_millis == body.ttl_millis
                 && existing.tombstone_ttl_millis == body.tombstone_ttl_millis;
             if same {
-                return Ok(Outcome::Applied);
+                // Applied, but not stored.
+                return Ok((Outcome::Applied, false));
             }
-            return Ok(Outcome::Rejected(format!(
+            return Ok(kept(Outcome::Rejected(format!(
                 "topic {:?} already exists with other attributes",
                 body.name
-            )));
+            ))));
         }
     }
 
     let outcome = store_event(conn, entry, index, part, span, writes)?;
     if outcome != Outcome::Applied {
-        return Ok(outcome);
+        return Ok(kept(outcome));
     }
     if let Some(projection_type) = &projection_type {
         projection::create_table(conn, projection_type)?;
@@ -876,7 +870,7 @@ fn apply_topic_created(
             writes,
         )?;
     }
-    Ok(Outcome::Applied)
+    Ok(kept(Outcome::Applied))
 }
 
 /// Store a `topic.changed` event, and set its topic's TTL, and its tombstone TTL when the body
@@ -3333,6 +3327,7 @@ mod tests {
             ),
         );
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 2]);
+        assert!(outcomes.iter().all(|o| o.stored), "{outcomes:?}");
         let before = stored(&db).len();
 
         let outcomes = apply(
