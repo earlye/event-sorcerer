@@ -461,6 +461,7 @@ async fn a_time_until_on_a_quiet_topic_ends_at_the_deadline() {
         &mut socket,
         &[
             ("es-meta-sub", "quiet"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "quiet"),
             ("es-meta-until", &time_from_now(300)),
@@ -496,6 +497,7 @@ async fn a_time_until_delivers_events_stamped_before_it_then_ends() {
         &mut socket,
         &[
             ("es-meta-sub", "live"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", &time_from_now(3_000)),
@@ -516,6 +518,7 @@ async fn a_time_until_delivers_events_stamped_before_it_then_ends() {
         &mut socket,
         &[
             ("es-meta-sub", "past"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", &until),
@@ -545,6 +548,7 @@ async fn an_event_stamped_after_a_time_until_ends_the_subscription_before_the_de
         &mut socket,
         &[
             ("es-meta-sub", "late"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", &time_from_now(300)),
@@ -578,6 +582,7 @@ async fn a_far_future_time_until_stays_live() {
         &mut socket,
         &[
             ("es-meta-sub", "far"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", "9999-12-31T23:59:59Z"),
