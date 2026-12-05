@@ -27,7 +27,7 @@ issue's fix.
 
 ## Related
 
-- `issue-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md`
+- `resolved/resolved-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md`
 
 ## Relevant files
 
