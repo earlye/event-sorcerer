@@ -125,8 +125,10 @@ The live rows of a projection type, read page by page and sent to a
 `/ws/v1` projection subscription after a `current-rows` document.
 Together with the writes sent among them, up to the next `caught-up`,
 they replace the subscriber's copy: a row the subscriber holds that is
-neither sent nor written again before `caught-up` is gone. Tombstones
-are never part of the current rows. A subscription is sent the current
+neither sent nor written again before `caught-up` is gone. A second
+`current-rows` before `caught-up` starts the current rows over, and only
+what is sent after the last `current-rows` counts. Tombstones are never
+part of the current rows. A subscription is sent the current
 rows when it starts, and again whenever it falls behind the live feed
 or its member installs a checkpoint.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"

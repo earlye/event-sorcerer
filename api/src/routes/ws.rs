@@ -114,7 +114,7 @@
 //! the current rows again, because it fell behind or its member installed a checkpoint, drops
 //! every row that eviction has deleted by then, because those rows are not among the current
 //! rows. A subscriber that is never sent them again keeps an expired row until it starts a new
-//! subscription with an empty copy.
+//! subscription.
 //!
 //! Which kind of subscription a `subscribe` gets is decided once, from the registry of the member
 //! that serves it. A member that has not yet applied the type's `topic.created` sets up an
