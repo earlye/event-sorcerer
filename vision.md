@@ -331,7 +331,11 @@ subscription starts with leave it out, and only checkpoints carry it,
 because it is state. A tombstone expires by its type's own
 `tombstoneTtlMillis` (set by `topic.created`, changed by
 `topic.changed`), counted from the delete's ingestion and independent
-of the type's `ttlMillis`; without one it is kept forever.
+of the type's `ttlMillis`; without one it is kept forever. A row that
+passes its type's `ttlMillis` becomes a tombstone too. That tombstone
+keeps the row's own `es-source-index`, and its `tombstoneTtlMillis`
+counts from the TTL chunk that made it. Subscribers hear of it as a
+delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
 
 <a name="projection-writes-default-to-consensus"></a>
 **Projection writes go through RAFT consensus by default**, External

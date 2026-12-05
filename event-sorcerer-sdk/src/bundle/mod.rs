@@ -81,6 +81,14 @@ pub const ES_SOURCE_INDEX: &str = "es-source-index";
 /// (`crate::storage::projection`). It is not an `es-links` entry, because a link names a local
 /// event (ADR 0001). Gate 1 rejects it on `projection-entry.upserted`; other kinds ignore it.
 pub const ES_DELETED_BY: &str = "es-deleted-by";
+/// The [`ES_DELETED_BY`] of a tombstone that the TTL time check left: a projection TTL chunk
+/// turns a live row that has passed its type's TTL into a tombstone with this value, and
+/// announces it as a `projection-entry.deleted` (ADR 0018). A fixed UUID in the version 7 layout
+/// with a zero timestamp, which no UUIDv7 generator produces. Gate 1 rejects a
+/// `projection-entry.deleted` that carries it, so only the TTL time check produces it. Gate 1
+/// does not refuse it as an `es-id`, so a client can name an event with it, but a delete that
+/// names that event is then refused.
+pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
 
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
 /// `rejected`.
