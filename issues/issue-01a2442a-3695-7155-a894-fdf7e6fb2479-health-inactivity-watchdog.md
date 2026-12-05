@@ -24,3 +24,30 @@ after the watchdog's event still orders correctly.
 - `event-sorcerer-sdk-metrics/src/health.rs` — `HealthFold`, `newest_at`,
   `HealthConfig::stale_after`.
 - `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
+
+## Blocked by
+
+- `issues/issue-01a246e2-e7dd-70c6-9ab7-86d2de4d3103-health-projector-leader-only.md`:
+  the health projector runs only on the leader (`while_leader()` in
+  `api/src/metrics.rs`), which was not intended. Who posts the watchdog
+  event, and whether the leader's own sample already acts as the tick,
+  depend on where the projector runs.
+
+## Grill Log
+
+### 2026-12-05
+
+- Q: Does a watchdog add anything beyond the leader's own `metrics.sampled`
+  event, given that the projector runs only on the leader? — A: The premise
+  is wrong. The projector was not meant to be confined to the leader; that
+  is now tracked separately (see "Blocked by").
+- Q: Can raft's heartbeat serve as the tick? — A: Open. Raft heartbeats
+  are not log entries, so the projector can't read them. The leader's
+  `RaftMetrics` (openraft 0.9.24) does expose `millis_since_quorum_ack`
+  and a per-follower `replication` map. A per-follower heartbeat
+  timestamp may need openraft 0.10 (unconfirmed).
+- Note: the user intends the watchdog to check more than liveness, for
+  example "node X has used 90% of its RAM". Samples carry only raft
+  metrics today, so that would need host statistics in the emitter and
+  a rule format. Whether that belongs in this issue or a separate one is
+  still open.
