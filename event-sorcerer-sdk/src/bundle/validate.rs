@@ -16,10 +16,13 @@
 
 use std::fmt;
 
+use crate::topic::PROJECTION_ENTRY_UPSERTED;
+
 use super::Bundle;
 use super::Headers;
 use super::PositionEntry;
 use super::ES_ATOMIC;
+use super::ES_DELETED_BY;
 use super::ES_EVENT_KIND;
 use super::ES_GET_DUPLICATE_POSITION;
 use super::ES_GOVERNING_TTL;
@@ -407,10 +410,11 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// Checks that only [`gate_one`] runs, so that `apply()` never re-runs them on a logged entry:
 /// `es-get-duplicate-position`'s value and placement, that every `es-positions` element is a
 /// complete [`PositionEntry`], the topic control events' bodies
-/// ([`crate::topic::gate_one_checks`]), and that every projection write
-/// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], and that
-/// every `projection-entry.deleted` carries a UUID [`super::ES_DELETED_BY`]. Adding a
-/// check here cannot change how an existing log entry replays. A new check goes here, not in
+/// ([`crate::topic::gate_one_checks`]), that every projection write
+/// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
+/// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`], that no projection write
+/// carries [`ES_TTL`], and that no `projection-entry.upserted` carries [`ES_DELETED_BY`]. Adding
+/// a check here cannot change how an existing log entry replays. A new check goes here, not in
 /// [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
@@ -432,11 +436,29 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
             if let Err(e) = crate::topic::source_index(&part.headers) {
                 out.push(Rejection::part(index, e));
             }
+            if part.headers.contains(ES_TTL) {
+                out.push(Rejection::part(
+                    index,
+                    format!(
+                        "{ES_TTL} is not accepted on a projection write: a row's lifetime comes \
+                         from its projection type"
+                    ),
+                ));
+            }
         }
         if kind == Some(crate::topic::PROJECTION_ENTRY_DELETED) {
             if let Err(e) = crate::topic::deleted_by(&part.headers) {
                 out.push(Rejection::part(index, e));
             }
+        }
+        if kind == Some(PROJECTION_ENTRY_UPSERTED) && part.headers.contains(ES_DELETED_BY) {
+            out.push(Rejection::part(
+                index,
+                format!(
+                    "{ES_DELETED_BY} is not accepted on {PROJECTION_ENTRY_UPSERTED}: only a \
+                     delete carries it"
+                ),
+            ));
         }
 
         // `structural_checks` has already rejected a value that is not a JSON array.
@@ -1211,7 +1233,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     }
 
     #[test]
-    fn a_projection_delete_needs_a_uuid_deleted_by() {
+    fn a_projection_delete_needs_a_uuid_deleted_by_and_an_upsert_may_not_carry_one() {
         use crate::bundle::ES_DELETED_BY;
         use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
         for bad in [None, Some(""), Some("not-a-uuid"), Some("42")] {
@@ -1225,11 +1247,47 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
             assert!(reasons(&report)[0].contains(ES_DELETED_BY), "{bad:?}");
         }
 
-        // An upsert does not need it, and ignores it.
+        // An upsert does not need it, and is refused if it carries one, even a valid UUID.
         let mut upsert = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
         assert!(check(&Bundle::single(upsert.clone())).is_ok());
-        upsert.headers.push(ES_DELETED_BY, "not-a-uuid");
-        assert!(check(&Bundle::single(upsert)).is_ok());
+        upsert
+            .headers
+            .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
+        // Only Gate 1 refuses it, so rows already in the log still replay.
+        assert!(structural_checks(&Bundle::single(upsert.clone())).is_empty());
+        let report = check(&Bundle::single(upsert)).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+        assert!(reasons(&report)[0].contains(ES_DELETED_BY));
+
+        // An event that is not a projection write ignores it.
+        let mut ordinary = good_part();
+        ordinary
+            .headers
+            .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
+        assert!(check(&Bundle::single(ordinary)).is_ok());
+    }
+
+    #[test]
+    fn a_projection_write_may_not_carry_a_ttl() {
+        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
+            let mut part = projection_entry(kind, Some("1"));
+            part.headers.push(ES_TTL, "1000");
+            let report = check(&Bundle::single(part.clone())).expect_err("should reject");
+            assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+            assert!(reasons(&report)[0].contains(ES_TTL), "{kind}");
+
+            // Only Gate 1 refuses it, so rows already in the log still replay.
+            assert!(
+                structural_checks(&Bundle::single(part)).is_empty(),
+                "{kind}"
+            );
+        }
+
+        // An event that is not a projection write may still ask for a retention.
+        let mut ordinary = good_part();
+        ordinary.headers.push(ES_TTL, "1000");
+        assert!(check(&Bundle::single(ordinary)).is_ok());
     }
 
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.
