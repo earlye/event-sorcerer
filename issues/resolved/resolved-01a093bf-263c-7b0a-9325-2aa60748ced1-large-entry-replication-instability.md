@@ -97,7 +97,7 @@ that can replicate.
 ## Decided fix
 
 See the grill log below for the reasoning, and
-`docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` for
+`docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` for
 the wire format decision.
 
 1. **Append RPC framing.** The body is a **digest**, encoded with
@@ -169,6 +169,6 @@ concern does not apply, because no migration is needed.
 - Q: What should the peer encoding optimise for? — A: Parse speed, avoiding copies, avoiding branches, simplicity, and debuggability (the motivation behind a MIME/HTTP-header proposal).
 - Q: What shape should the peer RPC take? — A: A binary digest (vote, prev_log_id, leader_commit, and per entry its log_id and payload length) followed by each entry's payload as a length-delimited part that carries its own `Content-Type`/`Content-Length`. The payload is the bundle's multipart MIME bytes, unchanged from the client POST through the raft log, the wire, and the follower's disk. JSON is rejected because it is slow to parse and to generate, not only because of its size.
 - Q: Which encoding for the digest? — A: bincode-family, with fixed-width little-endian integers, which are native on amd64 and arm64, so a decode is a plain load. postcard is rejected because LEB128 varints add a branch per byte. bincode 1.x is unmaintained (RUSTSEC-2025-0141), so take it through the user's nqaf fork collection, or use wincode if it handles openraft's serde-only types (being checked).
-- Q: bincode 1.3.3, wincode, or a hand-rolled fixed layout? — A: bincode 1.3.3 from crates.io, unchanged, through serde. nqaf carries only changes to crates, so it is not needed for an unchanged dependency. wincode has no serde bridge, so openraft's types would need mirror structs. If we ever need wincode with serde support, take wincode through nqaf then. Recorded in `docs/adr/0008-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`.
+- Q: bincode 1.3.3, wincode, or a hand-rolled fixed layout? — A: bincode 1.3.3 from crates.io, unchanged, through serde. nqaf carries only changes to crates, so it is not needed for an unchanged dependency. wincode has no serde bridge, so openraft's types would need mirror structs. If we ever need wincode with serde support, take wincode through nqaf then. Recorded in `docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`.
 - Q: Snapshots also travel through JSON twice: the contents are the whole event store as JSON, and the RPC wraps that in JSON again. What is in scope? — A: In this fix, the snapshot RPC uses the same framing (a digest of the snapshot metadata, then the chunk as one raw part). The snapshot contents format goes to a separate issue. The vote RPC stays JSON: it is small and carries no payload.
 - Q: What default should `--max-bundle-bytes` have? — A: A fixed default set from a measurement: about a quarter of the measured 3-node ceiling on a release build, rounded. The flag's docs explain that `heartbeat_interval` sets the ceiling. The timeouts stay hardcoded, operator-set timeouts get their own issue, and the wrong `node.rs` comment is corrected.

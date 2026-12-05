@@ -192,7 +192,7 @@ byte range instead of holding its own copy of the body. The row lives
 until no event is stored in it and the retention for its unstored
 parts (the group config key `unstored-part-retention-millis`) has
 passed or is unset
-(`docs/adr/0015-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`).
+(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`).
 
 **Event identity**:
 An event's UUID — logical, permanent, and shared across every copy of

@@ -10,7 +10,7 @@
 //! evicted event's range in the same transaction that deletes its row. The parts that never
 //! became events are overwritten when the entry is applied, unless the group sets a retention
 //! for them, in which case they stay until a TTL chunk passes that retention; see
-//! `docs/adr/0015-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
+//! `docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
 //!
 //! A checkpoint is the event store itself, read through a view and streamed; nothing persists
 //! one. See `crate::storage::checkpoint`.

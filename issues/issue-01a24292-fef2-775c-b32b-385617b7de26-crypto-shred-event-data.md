@@ -12,7 +12,7 @@ Today nothing is encrypted. Each bundle's bytes, as logged, are a
 plaintext BLOB in `es_bundles`, and each `es_events` row points into
 them by byte range and keeps its parsed headers as plaintext JSON. A
 purge overwrites the event's range with a fixed byte and then deletes
-its row, in one transaction (ADR 0015, and **Shred** in CONTEXT.md).
+its row, in one transaction (ADR 0016, and **Shred** in CONTEXT.md).
 That overwrite gives the same guarantee as a `DELETE`: as CONTEXT.md
 ("Chain purge" and "Shred") says, an evicted event is not physically
 erased. Copies survive in the RAFT log until compaction, in abandoned
@@ -43,7 +43,7 @@ objection has an answer".
 - `event-sorcerer-sdk/src/storage/event_store.rs` — `es_bundles` and
   `es_events` schema, and the purges that shred (`chunk`,
   `chain_chunk`).
-- `docs/adr/0015-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
+- `docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
 - `event-sorcerer-sdk/src/node.rs` — `submit_decoded`, where the
   leader prepends its stamps to a client's bytes, and
   `submit_bundle`, for bundles that the cluster builds.
