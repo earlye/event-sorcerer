@@ -1979,7 +1979,9 @@ duplicated here. Filtering is not built yet.
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not
 history.** A projection type is a topic, so a `subscribe` that names
-it works the same way, but what flows differs. An applied `projection-entry.upserted`
+it works the same way, but what flows differs, and the `subscribe`
+says which it wants with `es-meta-kind: projections`
+(`docs/adr/0017-a-subscribe-states-its-kind.md`). An applied `projection-entry.upserted`
 replaces a row in `{type}_projections` and leaves no `es_events` row
 (Core model > Projections), so there is no upsert history to page
 through with `since`. The subscriber first receives the type's
@@ -2026,12 +2028,15 @@ message as UTF-8. Control travels in headers under the reserved
 `es-meta-` prefix, which published parts may not carry: `es-meta-op`
 names the operation, `es-meta-sub` and `es-meta-req` carry the
 subscription id and publish request id that the client chose,
-`es-meta-group` and `es-meta-topic` say what a request is for, and
-`es-meta-since` (with `es-meta-since-part` to start partway through an
-entry), `es-meta-until` and `es-meta-length` bound a subscription.
+`es-meta-group` and `es-meta-topic` say what a request is for,
+`es-meta-kind` (`events` or `projections`, required on every
+`subscribe`) says whether a subscription wants events or a projection
+type's rows, and `es-meta-since` (with `es-meta-since-part` to start
+partway through an entry), `es-meta-until` and `es-meta-length` bound a
+subscription.
 
 - **The client sends** `subscribe` (no `es-meta-topic` means the whole
-  group), `unsubscribe`, and `publish`, whose headers and body are what
+  group, which must say `events`), `unsubscribe`, and `publish`, whose headers and body are what
   a `POST /events/v1/{group}` request carries, limited to
   `--max-bundle-bytes`.
 - **The server sends** one document per delivered event: the event's

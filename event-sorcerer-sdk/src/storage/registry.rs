@@ -82,6 +82,14 @@ pub(crate) fn read_loaded(conn: &Conn, name: &str) -> Result<Option<RegistryRow>
         .map_err(|e| corrupt(name, e))
 }
 
+/// Does registry row `row`, as the projection feed carries it, make its topic (the row's id) a
+/// projection type?
+pub fn row_is_projection(row: &ProjectionRow) -> Result<bool, LimboError> {
+    serde_json::from_slice::<RegistryRow>(&row.body)
+        .map(|registry_row| registry_row.as_projection)
+        .map_err(|e| corrupt(&row.id, e))
+}
+
 /// `topic`'s registry entry, or `None` when the registry is not loaded or has no row for it.
 pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError> {
     let Some(row) = read(conn, topic)? else {

@@ -283,6 +283,7 @@ async fn a_subscription_sends_history_then_caught_up_then_live_events() {
         &mut socket,
         &[
             ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -333,7 +334,11 @@ async fn a_subscription_without_a_topic_covers_the_whole_group() {
     let mut socket = server.connect().await;
     subscribe(
         &mut socket,
-        &[("es-meta-sub", "all"), ("es-meta-group", GROUP)],
+        &[
+            ("es-meta-sub", "all"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+        ],
     )
     .await;
 
@@ -366,6 +371,7 @@ async fn until_and_length_end_a_subscription() {
         &mut socket,
         &[
             ("es-meta-sub", "by-length"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-length", "2"),
@@ -384,6 +390,7 @@ async fn until_and_length_end_a_subscription() {
         &mut socket,
         &[
             ("es-meta-sub", "by-until"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", &since),
@@ -402,6 +409,7 @@ async fn until_and_length_end_a_subscription() {
         &mut socket,
         &[
             ("es-meta-sub", "live-until"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", &published[2].0.to_string()),
@@ -431,6 +439,7 @@ async fn length_zero_ends_a_subscription_at_once() {
         &mut socket,
         &[
             ("es-meta-sub", "none"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-length", "0"),
@@ -443,7 +452,11 @@ async fn length_zero_ends_a_subscription_at_once() {
 
     subscribe(
         &mut socket,
-        &[("es-meta-sub", "probe"), ("es-meta-group", GROUP)],
+        &[
+            ("es-meta-sub", "probe"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+        ],
     )
     .await;
     let next = receive(&mut socket).await;
@@ -486,7 +499,11 @@ async fn an_unknown_group_is_an_error_and_the_connection_stays_open() {
     for group in [Uuid::now_v7().to_string(), "not-a-uuid".to_string()] {
         subscribe(
             &mut socket,
-            &[("es-meta-sub", "s1"), ("es-meta-group", &group)],
+            &[
+                ("es-meta-sub", "s1"),
+                ("es-meta-kind", "events"),
+                ("es-meta-group", &group),
+            ],
         )
         .await;
         let error = receive(&mut socket).await;
@@ -520,6 +537,7 @@ async fn an_unknown_group_is_an_error_and_the_connection_stays_open() {
         &mut socket,
         &[
             ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -542,6 +560,7 @@ async fn unsubscribe_ends_only_that_subscription() {
             &mut socket,
             &[
                 ("es-meta-sub", sub),
+                ("es-meta-kind", "events"),
                 ("es-meta-group", GROUP),
                 ("es-meta-topic", "orders"),
             ],
@@ -603,6 +622,7 @@ async fn a_text_message_is_rejected() {
         &mut socket,
         &[
             ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -641,6 +661,7 @@ async fn since_part_resumes_partway_through_an_entry() {
         &mut socket,
         &[
             ("es-meta-sub", "first"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-length", "64"),
@@ -660,6 +681,7 @@ async fn since_part_resumes_partway_through_an_entry() {
         &mut socket,
         &[
             ("es-meta-sub", "rest"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", &index.to_string()),
@@ -676,6 +698,7 @@ async fn since_part_resumes_partway_through_an_entry() {
         &mut socket,
         &[
             ("es-meta-sub", "no-since"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-since-part", "0"),
         ],
@@ -698,6 +721,7 @@ async fn a_subscription_that_falls_behind_is_dropped_with_lagged() {
         &mut socket,
         &[
             ("es-meta-sub", "slow"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -723,6 +747,7 @@ async fn a_subscription_that_falls_behind_is_dropped_with_lagged() {
         &mut socket,
         &[
             ("es-meta-sub", "slow"),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", header(&lagged, "es-meta-log-index")),
@@ -746,6 +771,7 @@ async fn a_reused_subscription_id_ends_both() {
     let orders = |sub| {
         [
             ("es-meta-sub", sub),
+            ("es-meta-kind", "events"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ]
@@ -786,7 +812,11 @@ async fn an_oversized_publish_body_is_too_large() {
 
     subscribe(
         &mut socket,
-        &[("es-meta-sub", "s1"), ("es-meta-group", GROUP)],
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+        ],
     )
     .await;
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
@@ -850,6 +880,7 @@ async fn one_socket_subscribes_to_two_groups() {
             &mut socket,
             &[
                 ("es-meta-sub", sub),
+                ("es-meta-kind", "events"),
                 ("es-meta-group", group),
                 ("es-meta-topic", "orders"),
             ],
@@ -887,7 +918,11 @@ async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {
     let mut socket = server.connect().await;
     subscribe(
         &mut socket,
-        &[("es-meta-sub", "s1"), ("es-meta-group", GROUP)],
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+        ],
     )
     .await;
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
@@ -902,9 +937,10 @@ async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {
 // --- projection types ---
 
 /// The headers of a `subscribe` to [`WIDGETS`] with id `sub`.
-fn widgets_subscription(sub: &str) -> [(&str, &str); 3] {
+fn widgets_subscription(sub: &str) -> [(&str, &str); 4] {
     [
         ("es-meta-sub", sub),
+        ("es-meta-kind", "projections"),
         ("es-meta-group", GROUP),
         ("es-meta-topic", WIDGETS),
     ]
@@ -1079,8 +1115,8 @@ async fn a_projection_subscription_takes_no_bounds() {
         "es-meta-until",
         "es-meta-length",
     ] {
-        let [sub, group, topic] = widgets_subscription("rows");
-        subscribe(&mut socket, &[sub, group, topic, (bound, "1")]).await;
+        let [sub, kind, group, topic] = widgets_subscription("rows");
+        subscribe(&mut socket, &[sub, kind, group, topic, (bound, "1")]).await;
         let error = receive(&mut socket).await;
         assert_eq!(op(&error), "error");
         assert_eq!(header(&error, "es-meta-code"), "malformed", "{bound}");
@@ -1127,6 +1163,7 @@ async fn a_registry_subscription_sends_each_new_topic() {
         &mut socket,
         &[
             ("es-meta-sub", "topics"),
+            ("es-meta-kind", "projections"),
             ("es-meta-group", GROUP),
             ("es-meta-topic", REGISTRY_TYPE),
         ],
@@ -1198,6 +1235,163 @@ async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
     assert_eq!(op(&error), "error");
     assert_eq!(header(&error, "es-meta-code"), "unavailable");
     assert_eq!(header(&error, "es-meta-sub"), "rows");
+}
+
+// --- es-meta-kind ---
+
+/// Asserts that `document` is an `error` of `code` about subscription `sub`.
+fn assert_error(document: &Document, code: &str, sub: &str) {
+    assert_eq!(op(document), "error", "{:?}", document.headers);
+    assert_eq!(header(document, "es-meta-code"), code);
+    assert_eq!(header(document, "es-meta-sub"), sub);
+}
+
+/// A `subscribe` with no `es-meta-kind`, with a value other than `events` or `projections`, or
+/// with `projections` and no topic, is `malformed`, and the connection stays open.
+#[tokio::test]
+async fn a_subscribe_without_a_usable_kind_is_malformed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    let cases: [&[(&str, &str)]; 4] = [
+        &[("es-meta-group", GROUP), ("es-meta-topic", "orders")],
+        &[("es-meta-group", GROUP)],
+        &[
+            ("es-meta-kind", "rows"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+        &[("es-meta-kind", "projections"), ("es-meta-group", GROUP)],
+    ];
+    for case in cases {
+        let mut meta = vec![("es-meta-sub", "s1")];
+        meta.extend_from_slice(case);
+        subscribe(&mut socket, &meta).await;
+        assert_error(&receive(&mut socket).await, "malformed", "s1");
+    }
+
+    subscribe(&mut socket, &widgets_subscription("probe")).await;
+    let caught_up = receive(&mut socket).await;
+    assert_eq!(op(&caught_up), "caught-up");
+    assert_eq!(header(&caught_up, "es-meta-sub"), "probe");
+}
+
+/// A `subscribe` whose kind contradicts what the registry already lists is refused with
+/// `wrong-kind`, both ways round.
+#[tokio::test]
+async fn a_subscribe_that_contradicts_a_known_topic_is_wrong_kind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    server
+        .publish("orders", &Uuid::now_v7().to_string(), "x")
+        .await;
+    let mut socket = server.connect().await;
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "events"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", WIDGETS),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "wrong-kind", "events");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "wrong-kind", "rows");
+}
+
+/// A `projections` subscription to a type that does not exist yet sends `caught-up` at once, and
+/// then the type's writes once the type is created.
+#[tokio::test]
+async fn a_projections_subscription_before_its_type_exists_sends_its_later_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
+    let caught_up = receive(&mut socket).await;
+    assert_eq!(op(&caught_up), "caught-up");
+    assert_eq!(header(&caught_up, "es-meta-sub"), "rows");
+
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let id = Uuid::now_v7().to_string();
+    common::post_applied(&server.addr, GROUP, &[upserted(&id, 1, "a")]).await;
+    assert_eq!(
+        assert_entry(
+            &receive(&mut socket).await,
+            "rows",
+            PROJECTION_ENTRY_UPSERTED,
+            &id,
+            1
+        ),
+        b"a"
+    );
+}
+
+/// An `events` subscription ends with `wrong-kind` when its topic is later created as a
+/// projection type. The subscription has ended, so its id can be used again.
+#[tokio::test]
+async fn an_events_subscription_ends_with_wrong_kind_when_its_topic_becomes_a_projection_type() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", WIDGETS),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    assert_error(&receive(&mut socket).await, "wrong-kind", "s1");
+
+    subscribe(&mut socket, &widgets_subscription("s1")).await;
+    let caught_up = receive(&mut socket).await;
+    assert_eq!(op(&caught_up), "caught-up");
+    assert_eq!(header(&caught_up, "es-meta-sub"), "s1");
+}
+
+/// A `projections` subscription ends with `wrong-kind` when its topic is later created as an
+/// event topic, here by publishing an event to it.
+#[tokio::test]
+async fn a_projections_subscription_ends_with_wrong_kind_when_its_topic_becomes_an_event_topic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "gadgets"),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    server
+        .publish("gadgets", &Uuid::now_v7().to_string(), "x")
+        .await;
+    assert_error(&receive(&mut socket).await, "wrong-kind", "rows");
 }
 
 /// A subscriber's copy of a projection type's rows: each row's source index and body.
