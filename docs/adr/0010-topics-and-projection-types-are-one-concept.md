@@ -55,6 +55,9 @@ This ADR records how they were settled (grill of 2026-11-29).
    intermediate upsert. Push+local-projection stays the choice when a
    client needs source events or projector logic: working offline,
    optimistic updates, or a projection the server does not keep.
+   Amended by `docs/adr/0017-ttl-expiry-tombstones-a-projection-row.md`:
+   a row that passes its type's TTL is sent as a
+   `projection-entry.deleted` too.
    - A `?query=` filter applies to the current rows and to the live
      stream. On each upsert, the server compares the old row and the
      new row against the filter. If the new row matches, it sends

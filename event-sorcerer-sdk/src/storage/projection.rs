@@ -15,8 +15,8 @@
 //! A row that passes its type's TTL becomes a tombstone too, left by the TTL time check
 //! ([`expire`], ADR 0017), and a tombstone that passes the type's tombstone TTL is deleted.
 //!
-//! A table has an `id` primary key and a nullable `delete_after`, indexed with `id` for the
-//! eviction chunk's order.
+//! A table has an `id` primary key and a nullable `delete_after`, indexed with `id` for
+//! [`expire`]'s `(delete_after, id)` order.
 //!
 //! Every function that names a projection table takes a [`ProjectionType`], whose name has been
 //! checked, so the table name it interpolates is always a plain identifier.
@@ -290,8 +290,9 @@ impl std::fmt::Display for NoSuchTable {
 ///
 /// It takes at most `max_events` rows whose `delete_after` is below `cutoff`, in
 /// `(delete_after, id)` order, live rows and tombstones together, bounded and ordered for the
-/// reasons that `event_store::chunk` gives. The predicate is `<`, as in `event_store::probe`,
-/// which the TTL driver uses to decide whether a chunk has work.
+/// reasons that `event_store::chunk` gives. Only the predicate and the order are shared with that
+/// statement; the conformance test does not pin this one. The predicate is `<`, as in
+/// `event_store::probe`, which the TTL driver uses to decide whether a chunk has work.
 ///
 /// A live row becomes a tombstone that keeps its own source index, with
 /// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`, expiring `tombstone_ttl_millis` after `cutoff`
@@ -300,8 +301,7 @@ impl std::fmt::Display for NoSuchTable {
 /// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
 /// yet due at this cutoff.
 ///
-/// A table that does not exist is a [`NoSuchTable`], which `apply()` rejects, since table
-/// existence is apply-visible.
+/// A missing table is a [`NoSuchTable`]. The registry's own type is refused.
 pub fn expire(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -309,41 +309,36 @@ pub fn expire(
     max_events: u64,
     tombstone_ttl_millis: Option<i64>,
 ) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
+    refuse_registry(projection_type)?;
     let table = projection_type.table();
     if !table_exists(conn, &table)? {
         return Ok(Err(NoSuchTable(table)));
     }
     let tombstone_delete_after = tombstone_ttl_millis.map(|ttl| cutoff.saturating_add(ttl));
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT id, source_index, deleted_by FROM {table} \
-          WHERE delete_after < ? \
+    let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
+    let doomed_ids = format!(
+        "SELECT id FROM {table} \
+          WHERE delete_after < {cutoff} \
           ORDER BY delete_after, id \
-          LIMIT ?"
+          LIMIT {limit}"
+    );
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT id, source_index FROM {table} \
+          WHERE id IN ({doomed_ids}) AND {LIVE} \
+          ORDER BY delete_after, id"
     ))?)?;
-    stmt.bind_at(position(1), Value::from_i64(cutoff))?;
-    stmt.bind_at(
-        position(2),
-        Value::from_i64(i64::try_from(max_events).unwrap_or(i64::MAX)),
-    )?;
-    let mut doomed = Vec::new();
+    let mut expired = Vec::new();
     stmt.run_with_row_callback(|row| {
-        doomed.push((
-            row.get::<String>(0)?,
-            row.get::<i64>(1)? as u64,
-            !matches!(row.get::<&Value>(2)?, Value::Null),
-        ));
+        expired.push((row.get::<String>(0)?, row.get::<i64>(1)? as u64));
         Ok(())
     })?;
     drop(stmt);
+    conn.execute(Sql::new(format!(
+        "DELETE FROM {table} WHERE id IN ({doomed_ids}) AND NOT ({LIVE})"
+    ))?)?;
 
     let mut writes = Vec::new();
-    for (id, source_index, tombstone) in doomed {
-        if tombstone {
-            let mut stmt = conn.prepare(Sql::new(format!("DELETE FROM {table} WHERE id = ?"))?)?;
-            stmt.bind_at(position(1), Value::build_text(id))?;
-            stmt.run_ignore_rows()?;
-            continue;
-        }
+    for (id, source_index) in expired {
         put_row(
             conn,
             projection_type,

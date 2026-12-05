@@ -1121,9 +1121,9 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// is textually the one the conformance test measures.
 ///
 /// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same transaction. Before the
-/// `DELETE`, the same subselect finds the doomed events, and their ranges are overwritten with [`SHRED_BYTE`]. After it, a bundle that those events pointed
-/// into is deleted once no event points into it and its `unstored_delete_after` is unset or
-/// below the cutoff. Then at most `max_events` bundles whose `unstored_delete_after` is below
+/// `DELETE`, the same subselect finds the doomed events, and their ranges are overwritten with
+/// [`SHRED_BYTE`]. After it, a bundle that those events pointed into is deleted once no event
+/// points into it and its `unstored_delete_after` is unset or below the cutoff. Then at most `max_events` bundles whose `unstored_delete_after` is below
 /// the cutoff are dealt with, ordered by `(unstored_delete_after, log_index)` for the same
 /// reason as the events: one that no event points into is deleted, and in any other the
 /// `unstored_ranges` are overwritten and both columns cleared.
@@ -1215,11 +1215,11 @@ pub enum Probe {
 /// An existence probe rather than `count(*)`: the driver loop only branches on
 /// zero/nonzero, and `count(*)` scans the whole backlog in exactly the
 /// post-TTL-reduction case the loop exists to handle. The predicate must match
-/// [`chunk`]'s exactly — see its note on `<`.
+/// [`chunk`]'s, and for a projection table `crate::storage::projection::expire`'s, exactly —
+/// see `chunk`'s note on `<`.
 ///
-/// Unlike `crate::storage::projection::expire`, this runs *outside* `apply()`, which is why it
-/// can afford to distinguish a missing table rather than having to fold it into a deterministic
-/// verdict.
+/// This runs *outside* `apply()`, so it may simply report a missing table, where a chunk inside
+/// `apply()` has to fold it into a deterministic rejection.
 pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
     if !is_plain_identifier(table) || !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);

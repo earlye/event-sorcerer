@@ -642,14 +642,10 @@ fn run_events_chunk(
 }
 
 /// Run one projection TTL chunk against the cutoff the entry carries, as [`run_events_chunk`]
-/// does (ADR 0005), through [`projection::expire`] (ADR 0017).
-///
-/// A live row that has expired becomes a tombstone left by [`bundle::ES_TTL_TIME_CHECK`], which
-/// expires at the cutoff plus the type's tombstone TTL, or never when the type has none. This
-/// matches a delete's tombstone, which counts from the delete's ingestion stamp. Each such
-/// tombstone is appended to `writes`, so subscribers hear of it as an ordinary delete. An expired
-/// tombstone is deleted and not announced. A type that the registry does not list has no
-/// tombstone TTL.
+/// does (ADR 0005). [`projection::expire`] does the work (ADR 0017). This looks up the type's
+/// tombstone TTL in the registry, where a type that the registry does not list has none, and
+/// appends the tombstones that `expire` returns to `writes`, so subscribers hear of them as
+/// ordinary deletes.
 fn run_projection_chunk(
     conn: &Conn,
     entry: Entry,
@@ -672,7 +668,7 @@ fn run_projection_chunk(
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
     let tombstone_ttl_millis = registry::lookup(conn, projection_type.name())?
-        .and_then(|entry| entry.tombstone_ttl_millis);
+        .and_then(|topic| topic.tombstone_ttl_millis);
     Ok(
         match projection::expire(
             conn,
