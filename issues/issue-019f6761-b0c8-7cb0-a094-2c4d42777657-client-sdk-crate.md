@@ -299,6 +299,29 @@ claims):
 
 ## Next steps
 
+**Current plan (2026-12-04, see that Grill Log entry).** Hand-write the
+Rust thin wire client. `pdd-orchestrate` is dropped, and this issue is
+not blocked by `cross-language-sdk-generation`. The events and
+projections APIs are both resolved. The work, in one PR:
+
+1. Extract `event-sorcerer-sdk/src/bundle/` into a new
+   `event-sorcerer-wire` crate. `event-sorcerer-sdk` and `api` depend
+   on it, and it holds the closed list of system kinds.
+2. Reject published kinds under `es.subscription.` in `validate.rs`,
+   unconditionally.
+3. Add a `client-sdk` crate: `connect(instance_url) -> Connection`
+   over `GET /ws/v1`, `send_events`, `subscribe`, `ack`/`nack`, the
+   `Event` builder, and the `Meta`/`System`/`User` event union. A
+   `Subscription` is consumed as a `Stream`, through `notifyTo`, or by
+   polling `pending_event()`. `api/src/routes/ws.rs` documents the
+   socket protocol.
+
+The apprentice tiers are out of scope here; see
+`issue-01a244b0-7971-...-ephemeral-apprentice-tier.md` and
+`issue-01a244b0-7974-...-durable-apprentice-tier.md`.
+
+The paragraph below is the 2026-07-27 plan, kept for history.
+
 **Superseded 2026-07-27** (see Grill Log): no longer hand-rolling Rust
 first. Blocked-by `issue-019f6ce8-...-cross-language-sdk-generation.md`
 — this issue's design work (the Grill Log below) now serves as the
@@ -473,3 +496,37 @@ This closes out `client-sdk-crate`'s design work.
   tiers are tracked separately:
   `issue-01a244b0-7971-...-ephemeral-apprentice-tier.md` and
   `issue-01a244b0-7974-...-durable-apprentice-tier.md`.
+- Q: The socket sends control documents per subscription (`caught-up`,
+  `current-rows`, `end`, `error`) as well as events. Should
+  `Subscription` yield an enum of deliveries, or keep
+  `Stream<Item = Event>` with side-channel status? — A (user's
+  proposal): neither; control documents are events whose kinds are
+  system-defined. `Event` is a discriminated union:
+  `Meta(MetaEvent)` (control documents, not in the log: no `es-id`,
+  log index, `es-positions` or ingested-at), `System(SystemEvent)` and
+  `User(UserEvent)`. Each has its own kind newtype. `MetaKind` is
+  `es.subscription.{caught-up,current-rows,end,error}`. `SystemKind` is
+  a closed list kept in `event-sorcerer-wire` (`topic.created`,
+  `topic.changed`, `projection-entry.upserted`/`.deleted`,
+  `metrics.sampled`, `group.created`, `group.configured`, `es.evict`).
+  `UserKind(String)` rejects every meta and system kind. Conditions
+  agreed with it:
+  - `validate.rs` rejects published kinds under `es.subscription.`
+    unconditionally, as it already rejects `es-meta-` headers, so a
+    meta event can't be forged. This is not part of the optional
+    allow-list.
+  - `send_events`, `ack` and `nack` take `System | User` only, so a
+    meta event can't be sent back by the replicator or anyone else.
+    That is enforced at compile time. Clients still publish system
+    kinds, such as projection writes.
+  - The wire is unchanged: the server keeps sending `es-meta-op`
+    documents, and `client-sdk` maps them to `MetaEvent`s.
+  - `Subscription` yields `Result<Event, ConnectionError>`. `Err` is
+    only for losing the socket, and the stream ends after the
+    `es.subscription.end` event.
+  - Accepted limitation: a system kind added later decodes as a
+    `UserEvent` on an older client.
+- Settled without a separate question: no standalone
+  `client-sdk-spec.md`. It existed to feed `pdd-orchestrate`. The
+  hand-written crate's rustdoc is the reference, and a later JS client
+  is ported from it.
