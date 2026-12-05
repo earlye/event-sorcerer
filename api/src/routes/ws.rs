@@ -4,7 +4,7 @@
 //! # Wire format
 //!
 //! Each binary message is exactly one MIME document of
-//! `docs/adr/0011-checkpoints-stream-as-mime-documents.md` (`event_sorcerer_sdk::bundle::document`),
+//! `docs/adr/0011-checkpoints-stream-as-mime-documents.md` (`event_sorcerer_wire::document`),
 //! `Content-Length` included. A text message is answered with an `error` and otherwise ignored,
 //! because event bodies can be arbitrary bytes. Control travels in `es-meta-` headers:
 //!

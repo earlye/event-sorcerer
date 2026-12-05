@@ -16,7 +16,8 @@
 
 use std::fmt;
 
-use crate::topic::PROJECTION_ENTRY_UPSERTED;
+use crate::kinds::PROJECTION_ENTRY_DELETED;
+use crate::kinds::PROJECTION_ENTRY_UPSERTED;
 
 use super::Bundle;
 use super::Headers;
@@ -446,7 +447,7 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                 ));
             }
         }
-        if kind == Some(crate::topic::PROJECTION_ENTRY_DELETED) {
+        if kind == Some(PROJECTION_ENTRY_DELETED) {
             if let Err(e) = crate::topic::deleted_by(&part.headers) {
                 out.push(Rejection::part(index, e));
             }
@@ -628,8 +629,8 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::Headers;
-    use crate::bundle::Part;
+    use crate::Headers;
+    use crate::Part;
 
     fn good_part() -> Part<'static> {
         let mut headers = Headers::new();
@@ -648,7 +649,7 @@ mod tests {
     }
 
     fn submission(raw: &[u8]) -> Vec<String> {
-        let (_, spans) = crate::bundle::decode_with_spans(raw).expect("decode");
+        let (_, spans) = crate::decode_with_spans(raw).expect("decode");
         submission_checks(raw, &spans)
             .iter()
             .map(|r| r.to_string())
@@ -870,7 +871,7 @@ mod tests {
     fn an_unwrapped_event_validates_after_decode_splits_its_headers() {
         let raw = b"es-atomic: true\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
 es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
-        let bundle = crate::bundle::decode(raw).expect("decode");
+        let bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
     }
 
@@ -893,17 +894,13 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     fn structural_checks_pass_on_a_stamped_re_encoded_bundle() {
         let raw = b"es-atomic: false\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
 es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
-        let mut bundle = crate::bundle::decode(raw).expect("decode");
+        let mut bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok());
 
-        bundle
-            .headers
-            .set(crate::bundle::ES_INGESTED_AT, "1757548800000");
-        bundle
-            .headers
-            .set(crate::bundle::ES_GOVERNING_TTL, "7776000000");
-        let encoded = crate::bundle::encode(&bundle);
-        let replicated = crate::bundle::decode(&encoded).expect("decode");
+        bundle.headers.set(crate::ES_INGESTED_AT, "1757548800000");
+        bundle.headers.set(crate::ES_GOVERNING_TTL, "7776000000");
+        let encoded = crate::encode(&bundle);
+        let replicated = crate::decode(&encoded).expect("decode");
 
         assert!(
             structural_checks(&replicated).is_empty(),
@@ -1039,10 +1036,10 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     fn an_unwrapped_event_carries_es_get_duplicate_position_on_the_outer_message() {
         let raw = b"es-get-duplicate-position: false\r\nes-event-kind: test.happened\r\n\
 es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
-        let bundle = crate::bundle::decode(raw).expect("decode");
+        let bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
         assert!(!bundle.gets_duplicate_position());
-        assert!(crate::bundle::decode(b"es-event-kind: k\r\n\r\n")
+        assert!(crate::decode(b"es-event-kind: k\r\n\r\n")
             .expect("decode")
             .gets_duplicate_position());
     }
@@ -1221,21 +1218,18 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         part.headers.set(ES_EVENT_KIND, kind.to_string());
         if let Some(source_index) = source_index {
             part.headers
-                .push(crate::bundle::ES_SOURCE_INDEX, source_index.to_string());
+                .push(crate::ES_SOURCE_INDEX, source_index.to_string());
         }
-        if kind == crate::topic::PROJECTION_ENTRY_DELETED {
-            part.headers.push(
-                crate::bundle::ES_DELETED_BY,
-                uuid::Uuid::now_v7().to_string(),
-            );
+        if kind == PROJECTION_ENTRY_DELETED {
+            part.headers
+                .push(crate::ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
         }
         part
     }
 
     #[test]
     fn a_projection_delete_needs_a_uuid_deleted_by_and_an_upsert_may_not_carry_one() {
-        use crate::bundle::ES_DELETED_BY;
-        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        use crate::ES_DELETED_BY;
         for bad in [None, Some(""), Some("not-a-uuid"), Some("42")] {
             let mut part = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
             part.headers.set(ES_EVENT_KIND, PROJECTION_ENTRY_DELETED);
@@ -1269,7 +1263,6 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
 
     #[test]
     fn a_projection_write_may_not_carry_a_ttl() {
-        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
         for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
             let mut part = projection_entry(kind, Some("1"));
             part.headers.push(ES_TTL, "1000");
@@ -1293,15 +1286,13 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.
     #[test]
     fn structural_checks_do_not_require_deleted_by() {
-        let mut part = projection_entry(crate::topic::PROJECTION_ENTRY_UPSERTED, Some("1"));
-        part.headers
-            .set(ES_EVENT_KIND, crate::topic::PROJECTION_ENTRY_DELETED);
+        let mut part = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
+        part.headers.set(ES_EVENT_KIND, PROJECTION_ENTRY_DELETED);
         assert!(structural_checks(&Bundle::single(part)).is_empty());
     }
 
     #[test]
     fn a_projection_entry_needs_a_non_negative_integer_source_index() {
-        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
         for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
             for good in ["0", "42", &i64::MAX.to_string()] {
                 let bundle = Bundle::single(projection_entry(kind, Some(good)));
@@ -1320,7 +1311,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
                 let report = check(&bundle).expect_err("should reject");
                 assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
                 assert!(
-                    reasons(&report)[0].contains(crate::bundle::ES_SOURCE_INDEX),
+                    reasons(&report)[0].contains(crate::ES_SOURCE_INDEX),
                     "{kind} {bad:?}"
                 );
             }
@@ -1331,10 +1322,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     /// logged entry, so requiring it there would change how an existing log applies.
     #[test]
     fn structural_checks_do_not_require_a_source_index() {
-        let bundle = Bundle::single(projection_entry(
-            crate::topic::PROJECTION_ENTRY_UPSERTED,
-            None,
-        ));
+        let bundle = Bundle::single(projection_entry(PROJECTION_ENTRY_UPSERTED, None));
         assert!(structural_checks(&bundle).is_empty());
     }
 }

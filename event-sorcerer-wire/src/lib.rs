@@ -1,3 +1,9 @@
+//! The wire codec that `api`, `event-sorcerer-sdk` and `client-sdk` share: the bundle format,
+//! the MIME documents of checkpoints and the WebSocket ([`document`]), Gate 1 ([`validate`]),
+//! the topic control events ([`topic`]) and the closed list of system event kinds ([`kinds`]).
+//! It does not depend on the engine, so a thin client never compiles turso or openraft.
+//! `event_sorcerer_sdk::bundle` re-exports this crate.
+//!
 //! The bundle wire format: a **bundle** is one multipart MIME message carrying 1 or more
 //! events, and is applied as exactly one RAFT log entry. See
 //! `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` for the design this
@@ -25,7 +31,12 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub mod document;
+pub mod kinds;
+pub mod topic;
 pub mod validate;
+
+/// A group's id. `event_sorcerer_sdk::types::GroupId` is the same type.
+pub type GroupId = uuid::Uuid;
 
 /// The envelope's own media type, deliberately **not** `multipart/mixed`.
 ///
@@ -74,11 +85,11 @@ pub const ES_TTL: &str = "es-ttl";
 /// Per-event, required on every `projection-entry.upserted` and `projection-entry.deleted` part:
 /// the position of the source event that the write was derived from, a non-negative integer. It
 /// orders writes to one entity: a write whose source index does not exceed the stored row's is a
-/// no-op (`crate::storage::projection`).
+/// no-op (`event_sorcerer_sdk::storage::projection`).
 pub const ES_SOURCE_INDEX: &str = "es-source-index";
 /// Per-event, required on every `projection-entry.deleted` part: the id of the source event that
 /// triggered the delete, a UUID. The projector supplies it, and the delete's tombstone keeps it
-/// (`crate::storage::projection`). It is not an `es-links` entry, because a link names a local
+/// (`event_sorcerer_sdk::storage::projection`). It is not an `es-links` entry, because a link names a local
 /// event (ADR 0001). Gate 1 rejects it on `projection-entry.upserted`; other kinds ignore it.
 pub const ES_DELETED_BY: &str = "es-deleted-by";
 
@@ -93,7 +104,7 @@ pub const ES_LINK_KEY: &str = "es-link-key";
 pub const CONTENT_TYPE: &str = "content-type";
 
 /// Reserved for the store's own bookkeeping, which a checkpoint carries beside each event's
-/// stored headers (`crate::storage::checkpoint`). [`validate`] rejects a part with any header
+/// stored headers (`event_sorcerer_sdk::storage::checkpoint`). [`validate`] rejects a part with any header
 /// under this prefix, so that a follower can tell the two apart by name alone.
 pub const ES_META_PREFIX: &str = "es-meta-";
 
@@ -137,7 +148,7 @@ pub const PART_ONLY_HEADERS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PositionEntry {
-    pub group: crate::types::GroupId,
+    pub group: GroupId,
     pub index: u64,
     pub part: u32,
     pub topic: String,
@@ -401,7 +412,7 @@ pub fn compose_message(headers: &Headers, body: &[u8]) -> Vec<u8> {
 /// own `Content-Type` to the *part*, where it survives untouched.
 ///
 /// Together with [`decode`] this gives `decode(encode(b)).parts == b.parts`, and outer headers
-/// preserved except for `Content-Type`. [`crate::EventSorcererNode::submit_bundle`] depends on
+/// preserved except for `Content-Type`. `event_sorcerer_sdk::EventSorcererNode::submit_bundle` depends on
 /// that: Gate 1 judges the parsed bundle, so the encoded entry that every member applies must
 /// parse back to the same parts.
 pub fn encode(bundle: &Bundle) -> Vec<u8> {
@@ -654,7 +665,7 @@ pub fn prepend_headers(headers: &Headers, message: &[u8]) -> Vec<u8> {
 /// Appends `part` to `out` as a header block, a blank line and its body, and returns where it
 /// lies. `apply()` uses this for an event that it writes itself, which has no bytes of its own in
 /// the log entry.
-pub(crate) fn append_part(out: &mut Vec<u8>, part: &Part) -> PartSpan {
+pub fn append_part(out: &mut Vec<u8>, part: &Part) -> PartSpan {
     let start = out.len();
     write_headers(out, &part.headers);
     out.extend_from_slice(b"\r\n");

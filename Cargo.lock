@@ -752,6 +752,7 @@ dependencies = [
  "axum",
  "bincode",
  "bytes",
+ "event-sorcerer-wire",
  "futures",
  "openraft",
  "reqwest",
@@ -778,6 +779,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "event-sorcerer-wire"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
