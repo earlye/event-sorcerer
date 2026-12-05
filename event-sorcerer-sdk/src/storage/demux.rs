@@ -354,7 +354,7 @@ fn apply_part(
     // storing it would subject the evictor to its own eviction, and a chunk is
     // convergent rather than idempotent, so nothing needs to replay it.
     if kind == ttl::EVENTS_TTL_CHUNK {
-        return run_chunk(conn, entry, &part, written).map(discarded);
+        return run_events_chunk(conn, entry, &part, written).map(discarded);
     }
     if kind == ttl::PROJECTION_ENTRY_TTL_CHUNK {
         return run_projection_chunk(conn, entry, &part, writes).map(discarded);
@@ -626,7 +626,7 @@ fn effective_ttl(requested: Option<i64>, governing: Option<i64>) -> Option<i64> 
 /// leader-stamped, and this entry already carries exactly one leader-stamped
 /// reading; a second field in the body would be client-supplied, which is the
 /// property the ADR exists to rule out.
-fn run_chunk(
+fn run_events_chunk(
     conn: &Conn,
     entry: Entry,
     part: &Part,
@@ -641,15 +641,15 @@ fn run_chunk(
     Ok(Outcome::Applied)
 }
 
-/// Run one projection TTL chunk against the cutoff the entry carries, as [`run_chunk`] does
-/// (ADR 0005), through [`projection::expire`] (ADR 0017).
+/// Run one projection TTL chunk against the cutoff the entry carries, as [`run_events_chunk`]
+/// does (ADR 0005), through [`projection::expire`] (ADR 0017).
 ///
 /// A live row that has expired becomes a tombstone left by [`bundle::ES_TTL_TIME_CHECK`], which
 /// expires at the cutoff plus the type's tombstone TTL, or never when the type has none. This
 /// matches a delete's tombstone, which counts from the delete's ingestion stamp. Each such
-/// tombstone is appended to
-/// `writes`, so subscribers hear of it as an ordinary delete. An expired tombstone is deleted
-/// and not announced. A type that the registry does not list has no tombstone TTL.
+/// tombstone is appended to `writes`, so subscribers hear of it as an ordinary delete. An expired
+/// tombstone is deleted and not announced. A type that the registry does not list has no
+/// tombstone TTL.
 fn run_projection_chunk(
     conn: &Conn,
     entry: Entry,
@@ -671,17 +671,15 @@ fn run_projection_chunk(
         Ok(projection_type) => projection_type,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let cutoff = entry.ingested_at;
-    let tombstone_delete_after = registry::lookup(conn, projection_type.name())?
-        .and_then(|entry| entry.tombstone_ttl_millis)
-        .map(|ttl| cutoff.saturating_add(ttl));
+    let tombstone_ttl_millis = registry::lookup(conn, projection_type.name())?
+        .and_then(|entry| entry.tombstone_ttl_millis);
     Ok(
         match projection::expire(
             conn,
             &projection_type,
-            cutoff,
+            entry.ingested_at,
             body.max_events,
-            tombstone_delete_after,
+            tombstone_ttl_millis,
         )? {
             Ok(mut expired) => {
                 writes.append(&mut expired);
@@ -4611,6 +4609,83 @@ mod tests {
         let row = widget(&db, 10).expect("row");
         assert_eq!(row.body, b"six");
         assert_eq!(row.deleted_by, None);
+    }
+
+    /// The tombstone that expiry leaves guards deletes too: a delete with an equal source index
+    /// changes nothing and is not announced, and a higher one replaces the deleter.
+    #[test]
+    fn a_delete_after_a_row_expires_is_guarded() {
+        let db = store_with_widgets(Some(100));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        apply(
+            &db,
+            3,
+            &bundle::encode(&widgets_chunk(INGESTED_AT + 101, 10)),
+        );
+
+        let (_, writes) = apply_parts(&db, 4, vec![deleted(10, 5)]);
+        assert_eq!(writes, vec![]);
+        assert_eq!(
+            stored_widget(&db, 10)
+                .expect("tombstone")
+                .deleted_by
+                .as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK)
+        );
+
+        let (_, writes) = apply_parts(&db, 5, vec![deleted(10, 6)]);
+        assert_eq!(writes.len(), 1);
+        let tombstone = stored_widget(&db, 10).expect("tombstone");
+        assert_eq!(tombstone.source_index, 6);
+        assert_ne!(
+            tombstone.deleted_by.as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK)
+        );
+    }
+
+    /// With a tombstone TTL of 0, the tombstone that expiry leaves expires at the chunk's own
+    /// cutoff, so it survives that chunk and the next chunk deletes it without announcing it.
+    #[test]
+    fn a_zero_tombstone_ttl_keeps_the_tombstone_until_the_next_chunk() {
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), Some(0));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        let cutoff = INGESTED_AT + 101;
+
+        let (_, writes) = apply_announcing(&db, 3, &bundle::encode(&widgets_chunk(cutoff, 10)));
+        assert_eq!(writes, vec![expired(10, 5)]);
+        assert_eq!(
+            stored_widget(&db, 10).expect("tombstone").delete_after,
+            Some(cutoff)
+        );
+
+        let (_, writes) = apply_announcing(&db, 4, &bundle::encode(&widgets_chunk(cutoff + 1, 10)));
+        assert_eq!(writes, vec![]);
+        assert_eq!(stored_widget(&db, 10), None);
+    }
+
+    /// A projection TTL chunk must name its projection type.
+    #[test]
+    fn a_projection_chunk_without_a_projection_type_is_rejected() {
+        let db = store_with_widgets(Some(100));
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody {
+                max_events: 10,
+                projection_type: None,
+            },
+        );
+        chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, (INGESTED_AT + 101).to_string());
+        let (result, writes) = apply_announcing(&db, 2, &bundle::encode(&chunk));
+        assert_eq!(writes, vec![]);
+        match &result[0].outcome {
+            Outcome::Rejected(reason) => {
+                assert!(reason.contains("needs a projection_type"), "{reason}")
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
     }
 
     /// Live rows and tombstones share one `(delete_after, id)` order and one bound.

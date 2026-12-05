@@ -13,6 +13,7 @@ use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::document::MAX_HEADER_BYTES;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::topic::REGISTRY_TYPE;
@@ -1058,9 +1059,9 @@ async fn a_projection_subscription_hears_of_a_row_that_expires() {
         .await
         .expect("ttl pass");
     assert!(proposed >= 1, "the pass proposed no TTL chunk");
-    // A rejected chunk still counts as proposed; this fails fast with a clear message instead of
-    // a socket timeout.
-    let widgets = event_sorcerer_sdk::topic::ProjectionType::new(WIDGETS).expect("type name");
+    let widgets = ProjectionType::new(WIDGETS).expect("type name");
+    // A rejected chunk still counts as proposed, so check the row directly. That fails with a
+    // clear message instead of a socket timeout.
     assert_eq!(
         server.nodes[0]
             .read_projection_row(&widgets, &ids[0])

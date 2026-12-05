@@ -1096,25 +1096,6 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
     Ok(found)
 }
 
-/// Why a projection TTL chunk (`crate::storage::projection::expire`) could not run.
-///
-/// It is deterministic on every member, which is what lets `apply()` turn it into a rejection
-/// rather than an error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChunkError {
-    /// No such table here — and therefore on no member, since table existence is
-    /// apply-visible.
-    NoSuchTable(String),
-}
-
-impl std::fmt::Display for ChunkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoSuchTable(name) => write!(f, "no table {name:?} to evict from"),
-        }
-    }
-}
-
 /// One bounded, deterministically ordered eviction chunk.
 ///
 /// The spelling is pinned by
@@ -1139,9 +1120,8 @@ impl std::fmt::Display for ChunkError {
 /// `cutoff` and `max_events` are interpolated rather than bound so the statement
 /// is textually the one the conformance test measures.
 ///
-/// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same
-/// transaction. Before the `DELETE`, the same subselect finds the doomed events, and their
-/// ranges are overwritten with [`SHRED_BYTE`]. After it, a bundle that those events pointed
+/// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same transaction. Before the
+/// `DELETE`, the same subselect finds the doomed events, and their ranges are overwritten with [`SHRED_BYTE`]. After it, a bundle that those events pointed
 /// into is deleted once no event points into it and its `unstored_delete_after` is unset or
 /// below the cutoff. Then at most `max_events` bundles whose `unstored_delete_after` is below
 /// the cutoff are dealt with, ordered by `(unstored_delete_after, log_index)` for the same
@@ -1237,8 +1217,9 @@ pub enum Probe {
 /// post-TTL-reduction case the loop exists to handle. The predicate must match
 /// [`chunk`]'s exactly — see its note on `<`.
 ///
-/// Unlike [`chunk`], this runs *outside* `apply()`, which is why it can afford to distinguish a
-/// missing table rather than having to fold it into a deterministic verdict.
+/// Unlike `crate::storage::projection::expire`, this runs *outside* `apply()`, which is why it
+/// can afford to distinguish a missing table rather than having to fold it into a deterministic
+/// verdict.
 pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
     if !is_plain_identifier(table) || !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);

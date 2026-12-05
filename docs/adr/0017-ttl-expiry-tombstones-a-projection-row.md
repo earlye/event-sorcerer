@@ -55,10 +55,10 @@ delete, and nothing triggered this one.
 4. **One order and one bound for both.** The chunk takes at most
    `max_events` rows whose `delete_after` is below the cutoff, ordered
    by `(delete_after, id)`, live rows and tombstones together, so that
-   every member changes the same rows at the same log index. A new
-   tombstone's `delete_after` is never below the cutoff, because
-   `tombstoneTtlMillis` is never negative, so a chunk never deletes a
-   tombstone that it made.
+   every member changes the same rows at the same log index. It picks
+   its rows before it changes any, so it never deletes a tombstone that
+   it made. Because `tombstoneTtlMillis` is never negative, a new
+   tombstone is not yet due at that cutoff either.
 5. **Only the TTL time check produces `ES_TTL_TIME_CHECK`.** Gate 1
    rejects a client's `projection-entry.deleted` whose `es-deleted-by`
    parses to it. The value has the version 7 layout with a zero

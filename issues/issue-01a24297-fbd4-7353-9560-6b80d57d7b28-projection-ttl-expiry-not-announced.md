@@ -12,10 +12,11 @@ copy.
 
 ## Root cause
 
-Before this fix, `run_chunk` (`event-sorcerer-sdk/src/storage/demux.rs`)
-evicted rows with a raw SQL `DELETE` (`event_store::chunk`) and was never
-handed the entry's `writes`, so nothing reached the projection feed.
-`projection.rs` said so in its module docs.
+`run_chunk` (`event-sorcerer-sdk/src/storage/demux.rs`) evicted projection
+rows with a raw SQL `DELETE` through `event_store::chunk`, and was never
+handed the entry's `writes`, so nothing reached the projection feed. The
+`ProjectionWrite` docs in `projection.rs` and the `ws.rs` module docs said
+so.
 
 ## Decision
 

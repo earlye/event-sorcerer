@@ -24,7 +24,7 @@
 use turso_core::{LimboError, Value};
 
 use crate::bundle::{self, Headers};
-use crate::storage::event_store::{self, table_exists, ChunkError};
+use crate::storage::event_store::{self, table_exists};
 use crate::storage::turso_db::{Conn, Sql};
 use crate::topic::ProjectionType;
 
@@ -273,30 +273,47 @@ pub fn delete_row(
     Ok(true)
 }
 
+/// Why a projection TTL chunk could not run: its type has no table here, and therefore on no
+/// member, since table existence is apply-visible. That is what lets `apply()` turn it into a
+/// rejection rather than an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoSuchTable(pub String);
+
+impl std::fmt::Display for NoSuchTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no table {:?} for a projection TTL chunk", self.0)
+    }
+}
+
 /// One projection TTL chunk over `projection_type`'s table, against the leader-stamped `cutoff`
 /// (ADR 0005), with the type's TTL handled as ADR 0017 decides.
 ///
 /// It takes at most `max_events` rows whose `delete_after` is below `cutoff`, in
-/// `(delete_after, id)` order, live rows and tombstones together, for the reasons that
-/// `event_store::chunk` gives. A live row becomes a tombstone that keeps its own source index,
-/// with [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by` and `tombstone_delete_after` as its
-/// `delete_after`, and is returned as a [`ProjectionWrite::Deleted`] in that order. A tombstone
-/// is deleted and not returned. A new tombstone's `delete_after` is never below `cutoff`, since
-/// a tombstone TTL is never negative, so a chunk never deletes a tombstone that it made.
+/// `(delete_after, id)` order, live rows and tombstones together, bounded and ordered for the
+/// reasons that `event_store::chunk` gives. The predicate is `<`, as in `event_store::probe`,
+/// which the TTL driver uses to decide whether a chunk has work.
 ///
-/// A table that does not exist is a [`ChunkError::NoSuchTable`], which `apply()` rejects, since
-/// table existence is apply-visible.
+/// A live row becomes a tombstone that keeps its own source index, with
+/// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`, expiring `tombstone_ttl_millis` after `cutoff`
+/// or never, and is returned as a [`ProjectionWrite::Deleted`] in that order. A tombstone is
+/// deleted and not returned. The rows are picked before any is changed, so a chunk never deletes
+/// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
+/// yet due at this cutoff.
+///
+/// A table that does not exist is a [`NoSuchTable`], which `apply()` rejects, since table
+/// existence is apply-visible.
 pub fn expire(
     conn: &Conn,
     projection_type: &ProjectionType,
     cutoff: i64,
     max_events: u64,
-    tombstone_delete_after: Option<i64>,
-) -> Result<Result<Vec<ProjectionWrite>, ChunkError>, LimboError> {
+    tombstone_ttl_millis: Option<i64>,
+) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
     let table = projection_type.table();
     if !table_exists(conn, &table)? {
-        return Ok(Err(ChunkError::NoSuchTable(table)));
+        return Ok(Err(NoSuchTable(table)));
     }
+    let tombstone_delete_after = tombstone_ttl_millis.map(|ttl| cutoff.saturating_add(ttl));
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT id, source_index, deleted_by FROM {table} \
           WHERE delete_after < ? \
