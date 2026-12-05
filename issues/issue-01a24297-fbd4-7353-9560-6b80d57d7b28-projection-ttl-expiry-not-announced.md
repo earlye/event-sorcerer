@@ -10,6 +10,13 @@ tombstones are kept forever). It sends no `projection-entry.deleted` on
 the live feed, so `/ws/v1` subscribers keep the expired rows in their
 copy.
 
+A resend now starts with a `current-rows` document that marks where the
+current rows begin, and the client replaces its copy with them (mark and
+sweep, see `api/src/routes/ws.rs`). So a subscriber that falls behind
+and is sent the current rows again drops its expired rows then.
+Subscribers that never fall behind still keep them, and still need this
+issue's fix.
+
 ## Open questions
 
 - Which `es-source-index` should an expiry carry? Writes are ordered
@@ -20,9 +27,9 @@ copy.
 
 ## Related
 
-- `issue-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md` — if a resend can replace the client's rows, a lagging
-  subscriber's expired rows are cleared on resend. Subscribers that never
-  lag still need this issue.
+- `issue-01a24297-fbd0-7311-87ec-aacd590ece83-projection-resend-replace-marker.md` — added `current-rows`, so a resend replaces the
+  client's rows and clears a lagging subscriber's expired rows.
+  Subscribers that never lag still need this issue.
 
 ## Relevant files
 

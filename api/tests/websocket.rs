@@ -2,6 +2,7 @@
 //! group. See `docs/adr/0012-one-multiplexed-websocket-per-client.md`.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -910,6 +911,13 @@ fn widgets_subscription(sub: &str) -> [(&str, &str); 3] {
     ]
 }
 
+/// Asserts that `document` is the `current-rows` that starts the current rows for `sub`.
+fn assert_current_rows(document: &Document, sub: &str) {
+    assert_eq!(op(document), "current-rows", "{:?}", document.headers);
+    assert_eq!(header(document, "es-meta-sub"), sub);
+    assert!(document.body.is_empty());
+}
+
 /// Asserts that `document` is a projection entry of `kind` for row `id` at `source_index`,
 /// sent to `sub`, and returns its body.
 fn assert_entry(
@@ -931,8 +939,8 @@ fn assert_entry(
     document.body.to_vec()
 }
 
-/// A subscription to a projection type sends the current rows in `es-id` order, then
-/// `caught-up`, then each applied upsert and delete. A write to another topic, and a write that
+/// A subscription to a projection type sends `current-rows`, the current rows in `es-id` order,
+/// then `caught-up`, then each applied upsert and delete. A write to another topic, and a write that
 /// loses the ordering guard, send nothing.
 #[tokio::test]
 async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
@@ -949,6 +957,7 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
 
     let mut socket = server.connect().await;
     subscribe(&mut socket, &widgets_subscription("rows")).await;
+    assert_current_rows(&receive(&mut socket).await, "rows");
     let first = receive(&mut socket).await;
     assert_eq!(
         assert_entry(&first, "rows", PROJECTION_ENTRY_UPSERTED, &ids[0], 1),
@@ -1051,6 +1060,7 @@ async fn a_projection_subscription_leaves_tombstones_out_of_the_current_rows() {
 
     let mut socket = server.connect().await;
     subscribe(&mut socket, &widgets_subscription("rows")).await;
+    assert_current_rows(&receive(&mut socket).await, "rows");
     for (id, body) in [(&ids[0], b"a"), (&ids[2], b"c")] {
         assert_eq!(
             assert_entry(
@@ -1088,8 +1098,8 @@ async fn a_projection_subscription_takes_no_bounds() {
     }
 }
 
-/// More than one page of current rows: each row arrives once, in `es-id` order, and then one
-/// `caught-up`. Two full pages and the empty read after them.
+/// More than one page of current rows: one `current-rows`, then each row once, in `es-id`
+/// order, and then one `caught-up`. Two full pages and the empty read after them.
 #[tokio::test]
 async fn a_projection_subscription_sends_every_page_of_current_rows() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1101,6 +1111,7 @@ async fn a_projection_subscription_sends_every_page_of_current_rows() {
 
     let mut socket = server.connect().await;
     subscribe(&mut socket, &widgets_subscription("rows")).await;
+    assert_current_rows(&receive(&mut socket).await, "rows");
     for id in &ids {
         assert_entry(
             &receive(&mut socket).await,
@@ -1132,6 +1143,7 @@ async fn a_registry_subscription_sends_each_new_topic() {
         ],
     )
     .await;
+    assert_current_rows(&receive(&mut socket).await, "topics");
     let registry_row = |document: &Document| {
         assert_eq!(op(document), "event", "{:?}", document.headers);
         assert_eq!(header(document, "es-meta-sub"), "topics");
@@ -1161,6 +1173,7 @@ async fn a_reused_row_subscription_id_ends_both() {
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let mut socket = server.connect().await;
     subscribe(&mut socket, &widgets_subscription("dup")).await;
+    assert_current_rows(&receive(&mut socket).await, "dup");
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
 
     subscribe(&mut socket, &widgets_subscription("dup")).await;
@@ -1169,6 +1182,7 @@ async fn a_reused_row_subscription_id_ends_both() {
     assert_eq!(header(&error, "es-meta-sub"), "dup");
 
     subscribe(&mut socket, &widgets_subscription("probe")).await;
+    assert_current_rows(&receive(&mut socket).await, "probe");
     let caught_up = receive(&mut socket).await;
     assert_eq!(op(&caught_up), "caught-up");
     assert_eq!(header(&caught_up, "es-meta-sub"), "probe");
@@ -1191,6 +1205,7 @@ async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let mut socket = server.connect().await;
     subscribe(&mut socket, &widgets_subscription("rows")).await;
+    assert_current_rows(&receive(&mut socket).await, "rows");
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
 
     server.nodes[0].raft.shutdown().await.expect("shutdown");
@@ -1200,20 +1215,37 @@ async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
     assert_eq!(header(&error, "es-meta-sub"), "rows");
 }
 
-/// A subscriber's copy of a projection type's rows: each row's source index and body.
-type Rows = BTreeMap<String, (u64, Vec<u8>)>;
+/// A subscriber's copy of a projection type's rows: each row's source index and body, and the
+/// rows that the current rows have not confirmed since the last `current-rows`.
+#[derive(Default)]
+struct Rows {
+    held: BTreeMap<String, (u64, Vec<u8>)>,
+    unconfirmed: BTreeSet<String>,
+}
 
 /// Applies `document` as the module doc of `ws.rs` tells a client to: in arrival order, skipping
-/// an upsert whose source index is lower than the row's.
+/// an upsert whose source index is lower than the row's, and replacing the copy by mark and sweep
+/// from each `current-rows` to the next `caught-up`.
 fn apply_entry(rows: &mut Rows, document: &Document) {
-    let id = header(document, bundle::ES_ID).to_string();
-    let index: u64 = header(document, bundle::ES_SOURCE_INDEX)
-        .parse()
-        .expect("index");
-    if header(document, bundle::ES_EVENT_KIND) == PROJECTION_ENTRY_DELETED {
-        rows.remove(&id);
-    } else if rows.get(&id).is_none_or(|(held, _)| *held <= index) {
-        rows.insert(id, (index, document.body.to_vec()));
+    match op(document) {
+        "current-rows" => rows.unconfirmed = rows.held.keys().cloned().collect(),
+        "caught-up" => {
+            for id in std::mem::take(&mut rows.unconfirmed) {
+                rows.held.remove(&id);
+            }
+        }
+        _ => {
+            let id = header(document, bundle::ES_ID).to_string();
+            let index: u64 = header(document, bundle::ES_SOURCE_INDEX)
+                .parse()
+                .expect("index");
+            rows.unconfirmed.remove(&id);
+            if header(document, bundle::ES_EVENT_KIND) == PROJECTION_ENTRY_DELETED {
+                rows.held.remove(&id);
+            } else if rows.held.get(&id).is_none_or(|(held, _)| *held <= index) {
+                rows.held.insert(id, (index, document.body.to_vec()));
+            }
+        }
     }
 }
 
@@ -1241,8 +1273,10 @@ async fn writes_after_subscribing_reach_the_subscriber() {
 
     let mut socket = server.connect().await;
     subscribe(&mut socket, &widgets_subscription("rows")).await;
-    let mut rows = Rows::new();
-    apply_entry(&mut rows, &receive(&mut socket).await);
+    let mut rows = Rows::default();
+    let current_rows = receive(&mut socket).await;
+    assert_current_rows(&current_rows, "rows");
+    apply_entry(&mut rows, &current_rows);
     let changed = [0, 63, 127, 199];
     let mut parts: Vec<_> = changed
         .iter()
@@ -1252,14 +1286,14 @@ async fn writes_after_subscribing_reach_the_subscriber() {
     parts.push(deleted(&ids[100], 2));
     common::post_applied(&server.addr, GROUP, &parts).await;
 
-    let body = |rows: &Rows, id: &String| rows.get(id).map(|(_, body)| body.clone());
+    let body = |rows: &Rows, id: &String| rows.held.get(id).map(|(_, body)| body.clone());
     let expected = |rows: &Rows| {
-        rows.len() == 200
+        rows.held.len() == 200
             && changed
                 .iter()
                 .all(|&row| body(rows, &ids[row]).as_deref() == Some(b"changed".as_slice()))
             && body(rows, new).as_deref() == Some(b"new".as_slice())
-            && !rows.contains_key(&ids[100])
+            && !rows.held.contains_key(&ids[100])
     };
     let mut caught_up = false;
     while !(caught_up && expected(&rows)) {
@@ -1267,8 +1301,7 @@ async fn writes_after_subscribing_reach_the_subscriber() {
         if op(&document) == "caught-up" {
             assert!(!caught_up, "one caught-up");
             caught_up = true;
-        } else {
-            apply_entry(&mut rows, &document);
         }
+        apply_entry(&mut rows, &document);
     }
 }

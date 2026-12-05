@@ -1986,7 +1986,13 @@ through with `since`. The subscriber first receives the type's
 current rows, then `projection-entry.upserted` and
 `projection-entry.deleted` from the live apply tail. A subscriber that
 falls behind receives the current rows again, not every intermediate
-upsert.
+upsert. A `current-rows` document starts every pass of the current
+rows, the first one included, and `caught-up` ends it. The rows in
+between replace the subscriber's copy by mark and sweep: on
+`current-rows` the client marks every row it holds as unconfirmed but
+keeps showing them, an upsert confirms its row and a delete removes it,
+and on `caught-up` the client drops every row still unconfirmed. So a
+row deleted while the subscriber was behind is gone after the resend.
 
 <a name="left-view"></a>
 **A filter on a projection subscription is compared before and after
@@ -2043,7 +2049,8 @@ entry), `es-meta-until` and `es-meta-length` bound a subscription.
   payload as the body. It also sends `published` (the `POST` response
   body, for one `es-meta-req`), `caught-up`, `end`, and `error`, which
   carries `es-meta-code` and a text message and ends only the
-  subscription or request it names.
+  subscription or request it names. On a projection subscription it
+  also sends `current-rows` before each pass of the current rows.
 
 ### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event
 
