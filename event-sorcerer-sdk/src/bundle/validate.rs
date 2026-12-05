@@ -412,7 +412,8 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// complete [`PositionEntry`], the topic control events' bodies
 /// ([`crate::topic::gate_one_checks`]), that every projection write
 /// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
-/// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`], that no projection write
+/// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`] other than
+/// [`super::ES_TTL_TIME_CHECK`], that no projection write
 /// carries [`ES_TTL`], and that no `projection-entry.upserted` carries [`ES_DELETED_BY`]. Adding
 /// a check here cannot change how an existing log entry replays. A new check goes here, not in
 /// [`structural_checks`].
@@ -447,8 +448,18 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
             }
         }
         if kind == Some(crate::topic::PROJECTION_ENTRY_DELETED) {
-            if let Err(e) = crate::topic::deleted_by(&part.headers) {
-                out.push(Rejection::part(index, e));
+            match crate::topic::deleted_by(&part.headers) {
+                Err(e) => out.push(Rejection::part(index, e)),
+                Ok(deleted_by) if deleted_by == super::ES_TTL_TIME_CHECK => {
+                    out.push(Rejection::part(
+                        index,
+                        format!(
+                            "{ES_DELETED_BY} {deleted_by} is reserved for deletes by the TTL \
+                             time check"
+                        ),
+                    ));
+                }
+                Ok(_) => {}
             }
         }
         if kind == Some(PROJECTION_ENTRY_UPSERTED) && part.headers.contains(ES_DELETED_BY) {
@@ -1265,6 +1276,30 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
             .headers
             .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
         assert!(check(&Bundle::single(ordinary)).is_ok());
+    }
+
+    /// Only the TTL time check leaves a tombstone deleted by `ES_TTL_TIME_CHECK`, so a client's
+    /// delete may not claim it, in any spelling that parses to it.
+    #[test]
+    fn a_projection_delete_may_not_claim_the_ttl_time_check() {
+        use crate::bundle::{ES_DELETED_BY, ES_TTL_TIME_CHECK};
+        for claimed in [
+            ES_TTL_TIME_CHECK.to_string(),
+            ES_TTL_TIME_CHECK.to_ascii_uppercase(),
+            ES_TTL_TIME_CHECK.replace('-', ""),
+        ] {
+            let mut part = projection_entry(crate::topic::PROJECTION_ENTRY_DELETED, Some("1"));
+            part.headers.set(ES_DELETED_BY, claimed.clone());
+            let report = check(&Bundle::single(part.clone())).expect_err("should reject");
+            assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+            assert!(reasons(&report)[0].contains("TTL time check"), "{claimed}");
+
+            // Only Gate 1 refuses it, so rows already in the log still replay.
+            assert!(
+                structural_checks(&Bundle::single(part)).is_empty(),
+                "{claimed}"
+            );
+        }
     }
 
     #[test]

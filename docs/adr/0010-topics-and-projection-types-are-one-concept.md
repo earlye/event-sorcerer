@@ -89,7 +89,10 @@ This ADR records how they were settled (grill of 2026-11-29).
 5. **The two TTLs stay independent.** Event-window TTL and projection
    TTL govern different tables (`vision.md#two-ttls`,
    `docs/adr/0005-log-driven-ttl-eviction.md`); unifying the concept
-   does not merge them.
+   does not merge them. Amended by
+   `docs/adr/0017-ttl-expiry-tombstones-a-projection-row.md`: a
+   projection row that passes its TTL becomes a tombstone, and a
+   subscriber hears of it as a `projection-entry.deleted`.
 6. **"Topic" stays the umbrella term.** A projection type is a topic
    registered with `asProjection: true`. No new general term is
    introduced.

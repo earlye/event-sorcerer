@@ -161,6 +161,9 @@ open and correct one expectation it carried.
   expires. Hence two event kinds, `events.ttl_chunk` and
   `projection-entry.ttl_chunk`. This also rules out refresh-on-read
   for projection TTL, recorded in `vision.md`'s open `6924`.
+  Amended by `0017-ttl-expiry-tombstones-a-projection-row.md`: the
+  projection chunk turns an expired live row into a tombstone, which
+  it announces as a delete, and deletes only expired tombstones.
 - **`generational-archival` is reconciled**, discharging the
   consequence above that left it inconsistent. It needs no promotion
   once re-scoped to move **bytes, not rows**: keeping the row leaves

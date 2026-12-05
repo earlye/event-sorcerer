@@ -1158,8 +1158,9 @@ impl std::fmt::Display for ChunkError {
 /// # The target's column contract
 ///
 /// Every eviction target must carry an `id` primary key and a nullable `delete_after`. The event
-/// store does by construction, and so does a `{type}_projections` table, which
-/// `crate::storage::projection::create_table` creates. A target missing either column makes this
+/// store does by construction. A projection TTL chunk does not come here: it turns live rows into
+/// tombstones rather than deleting them, through `crate::storage::projection::expire`, which picks
+/// its rows in the same order. A target missing either column makes this
 /// statement fail, and that failure would escape `apply()` *deterministically on every member* —
 /// a poison pill rather than a local fault, which is the one outcome this module cannot absorb.
 pub fn chunk(
