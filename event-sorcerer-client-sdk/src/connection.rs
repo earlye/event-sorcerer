@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::task::Context;
 use std::task::Poll;
 
@@ -50,11 +51,13 @@ pub async fn connect(instance_url: &str) -> Result<Connection, ConnectError> {
         .await
         .map_err(|e| ConnectError::Failed(e.to_string()))?;
     let (commands, receiver) = mpsc::unbounded_channel();
-    tokio::spawn(drive(socket, receiver));
+    let lost = Arc::new(OnceLock::new());
+    tokio::spawn(drive(socket, receiver, lost.clone()));
     Ok(Connection {
         shared: Arc::new(Shared {
             commands,
             next_id: AtomicU64::new(1),
+            lost,
         }),
     })
 }
@@ -91,9 +94,18 @@ pub struct Connection {
 struct Shared {
     commands: mpsc::UnboundedSender<Command>,
     next_id: AtomicU64,
+    /// Why the connection was lost, once it has been. [`drive`] sets it, so that a call made
+    /// after the loss gets the reason too, not only the calls that were waiting at the time.
+    lost: Arc<OnceLock<ConnectionError>>,
 }
 
 impl Shared {
+    /// Why the connection was lost: the reason [`drive`] recorded, or else
+    /// [`ConnectionError::Closed`].
+    fn lost(&self) -> ConnectionError {
+        self.lost.get().cloned().unwrap_or(ConnectionError::Closed)
+    }
+
     /// A request or subscription id that is not used again on this connection.
     fn next_id(&self, prefix: char) -> String {
         format!("{prefix}{}", self.next_id.fetch_add(1, Ordering::Relaxed))
@@ -116,10 +128,10 @@ impl Shared {
                 document,
                 reply,
             })
-            .map_err(|_| PublishError::Connection(ConnectionError::Closed))?;
+            .map_err(|_| PublishError::Connection(self.lost()))?;
         answer
             .await
-            .map_err(|_| PublishError::Connection(ConnectionError::Closed))?
+            .map_err(|_| PublishError::Connection(self.lost()))?
     }
 
     /// Publishes `ack_or_nack` about event `acked`, on `topic`, followed by `follow_ons`, as one
@@ -196,7 +208,7 @@ impl Connection {
                 document,
                 deliveries,
             })
-            .map_err(|_| ConnectionError::Closed)?;
+            .map_err(|_| self.shared.lost())?;
         Ok(Subscription {
             id,
             group,
@@ -361,7 +373,9 @@ impl Subscription {
     /// [`Notifier`] completes with `Ok(())` after [`MetaEvent::End`]. It completes with `Err`
     /// ([`NotifyError`]) after the callback has seen a [`MetaEvent::Error`], if the connection is
     /// lost, if a publish fails, or if the group rejects a published bundle
-    /// ([`PublishError::Rejected`]); the subscription is then dropped, which unsubscribes.
+    /// ([`PublishError::Rejected`]); the subscription is then dropped, which unsubscribes. If
+    /// publishing what the callback returned for `End` or `Error` fails, the `Notifier` ends with
+    /// [`NotifyError::Publish`] instead of `Ok(())` or [`NotifyError::Subscription`].
     /// Dropping the `Notifier` stops the task and unsubscribes. Must be called inside a tokio
     /// runtime.
     pub fn notify_to<F>(mut self, mut callback: F) -> Notifier
@@ -431,7 +445,7 @@ pub struct Notifier {
     task: JoinHandle<Result<(), NotifyError>>,
 }
 
-/// Why a [`Notifier`]'s task ended before [`MetaEvent::End`].
+/// Why a [`Notifier`]'s task ended with an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotifyError {
     /// The server ended the subscription with [`MetaEvent::Error`]. The callback saw it first.
@@ -627,7 +641,14 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// to the publish or subscription that it is for. When the connection is lost, fails every
 /// waiting publish and ends every subscription with the reason. When every [`Connection`] and
 /// [`Subscription`] has been dropped, closes the socket.
-async fn drive(socket: Socket, mut commands: mpsc::UnboundedReceiver<Command>) {
+///
+/// It records the reason in `lost_reason` rather than holding the [`Shared`], which would keep the
+/// command channel, and so the socket, open for as long as this task runs.
+async fn drive(
+    socket: Socket,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    lost_reason: Arc<OnceLock<ConnectionError>>,
+) {
     let (mut sink, mut incoming) = socket.split();
     let mut router = Router::default();
     let lost = loop {
@@ -666,7 +687,9 @@ async fn drive(socket: Socket, mut commands: mpsc::UnboundedReceiver<Command>) {
             },
         }
     };
-    tracing::debug!(error = %lost, "the event-sorcerer connection was lost");
+    tracing::warn!(error = %lost, "the event-sorcerer connection was lost");
+    // Before the channel closes, so that a send that fails from now on finds the reason.
+    let _ = lost_reason.set(lost.clone());
     commands.close();
     while let Ok(command) = commands.try_recv() {
         router.register(command);
