@@ -26,15 +26,18 @@ wrong. A subscribe to a type that didn't exist yet failed in the same silent way
   `events`; `projections` without a topic is `malformed`.
 - A `projections` subscription to a type that the member doesn't know reads an
   empty snapshot, sends `caught-up`, and streams the type's writes as they
-  apply.
+  apply. In a group that has no topic registry, no projection type can ever be
+  created, so such a subscription sends `caught-up` and then nothing.
 - A mismatch between the stated kind and the topic ends the subscription with
   a new error code, `wrong-kind`. That happens at subscribe time when the member
-  already knows the topic, and later when the member applies a `topic.created`
-  that contradicts the stated kind.
+  already knows the topic, and later when the member applies a registry write
+  that makes the topic the other kind: a `topic.created`, or a topic
+  auto-create when an event is published to a topic that the registry does not
+  list.
 - The member broadcasts registry writes to its connections, and each connection
   passes them to its subscriptions; each subscription checks its own kind. After
-  a checkpoint install or a lagged feed receiver, every topic subscription
-  re-validates against the registry.
+  a checkpoint install, or when a connection falls behind the feed, every topic
+  subscription looks its topic up in the registry again.
 
 ## Rejected alternatives
 

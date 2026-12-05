@@ -20,8 +20,8 @@ The client gets no sign that anything is wrong.
   they apply.
 - A new error code, `wrong-kind`, ends a subscription whose stated kind
   contradicts the topic: at subscribe time if the member already knows the
-  topic, and later when it applies a contradicting `topic.created`. This
-  applies to both `events` and `projections` subscriptions.
+  topic, and later when it applies a contradicting registry write (a
+  `topic.created`, or a topic auto-create on publish). This applies to both `events` and `projections` subscriptions.
 - Notification: the member broadcasts registry writes on its projection feed;
   each connection holds one receiver per group and passes `es_topics` upserts
   to its subscriptions; each subscription checks its own kind. After a

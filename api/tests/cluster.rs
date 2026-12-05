@@ -1799,7 +1799,10 @@ async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe
     }
     let leader = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await;
     let follower = &nodes[2];
-    assert_ne!(leader.id, follower.id, "the gated node never stands");
+    assert_ne!(
+        leader.id, follower.id,
+        "the node with the long election timeout never stands for election"
+    );
     let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
     tokio::time::timeout(Duration::from_secs(10), async {
         while applied(follower) < applied(leader) {
@@ -1853,6 +1856,109 @@ async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe
     );
     assert_eq!(row.headers.get(bundle::ES_ID), Some(id.as_str()));
     assert_eq!(&row.body[..], b"a");
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// A gated follower takes an `events` subscribe to a topic that it does not know. While it is
+/// gated, the leader creates the topic as a projection type and purges the log behind a
+/// checkpoint, so the follower can only catch up by installing that checkpoint. The install
+/// carries the `topic.created` without a registry write on the feed, so only the look-up that
+/// follows the install can end the subscription with `wrong-kind` (ADR 0017).
+#[tokio::test]
+async fn a_checkpoint_install_ends_a_subscription_whose_kind_it_contradicts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let checkpoints = CheckpointPolicy {
+        every_entries: 5,
+        keep_entries: 0,
+    };
+    let ports = [19994, 19995, 19996];
+    let mut nodes = Vec::new();
+    for (i, port) in ports.into_iter().enumerate() {
+        let options = if i == 2 {
+            NodeOptions {
+                checkpoints,
+                raft_timeouts: RaftTimeouts {
+                    heartbeat_interval_millis: 100,
+                    election_timeout_min_millis: 60_000,
+                    election_timeout_max_millis: 120_000,
+                },
+                raft_gate: Some(gate.clone()),
+                ..NodeOptions::default()
+            }
+        } else {
+            NodeOptions {
+                checkpoints,
+                ..NodeOptions::default()
+            }
+        };
+        let root = dir.path().join(port.to_string());
+        nodes.push(
+            spawn_node_with_options(Uuid::now_v7(), port, &root, "/raft", options)
+                .await
+                .expect("open node"),
+        );
+    }
+    let leader = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await;
+    let follower = &nodes[2];
+    assert_ne!(
+        leader.id, follower.id,
+        "the node with the long election timeout never stands for election"
+    );
+    let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while applied(follower) < applied(leader) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the follower never applied the bootstrap entries");
+
+    gate.store(true, Ordering::SeqCst);
+    let behind = follower.node.metrics().last_log_index.expect("a log");
+    let mut socket = common::connect(&follower.addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", &group),
+            ("es-meta-topic", common::WIDGETS),
+        ],
+    )
+    .await;
+    let caught_up = common::receive(&mut socket).await;
+    assert_eq!(
+        common::op(&caught_up),
+        "caught-up",
+        "{:?}",
+        caught_up.headers
+    );
+
+    common::declare_projection_type(&leader.addr, GROUP, common::WIDGETS).await;
+    for n in 0..12u8 {
+        leader
+            .node
+            .submit_bundle(one_event(&[n]))
+            .await
+            .expect("submit while the follower is gated");
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while leader.node.metrics().purged.map(|id| id.index) <= Some(behind + 1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader never purged the entries the gated follower needs");
+
+    gate.store(false, Ordering::SeqCst);
+    let error = common::receive(&mut socket).await;
+    assert_eq!(common::op(&error), "error", "{:?}", error.headers);
+    assert_eq!(error.headers.get("es-meta-code"), Some("wrong-kind"));
+    assert_eq!(error.headers.get("es-meta-sub"), Some("s1"));
     for node in &nodes {
         node.kill().await;
     }

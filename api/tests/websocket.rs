@@ -30,6 +30,7 @@ use common::deleted;
 use common::op;
 use common::receive;
 use common::sorted_ids;
+use common::subscribe;
 use common::upserted;
 use common::Socket;
 use common::DELETED_BY;
@@ -193,12 +194,6 @@ fn document(meta: &[(&str, &str)], headers: &[(&str, &str)], body: &[u8]) -> Vec
 
 async fn send(socket: &mut Socket, document: Vec<u8>) {
     socket.send(Message::Binary(document)).await.expect("send");
-}
-
-async fn subscribe(socket: &mut Socket, meta: &[(&str, &str)]) {
-    let mut all = vec![("es-meta-op", "subscribe")];
-    all.extend_from_slice(meta);
-    send(socket, document(&all, &[], b"")).await;
 }
 
 fn header<'d>(document: &'d Document, name: &str) -> &'d str {
@@ -1246,14 +1241,15 @@ fn assert_error(document: &Document, code: &str, sub: &str) {
     assert_eq!(header(document, "es-meta-sub"), sub);
 }
 
-/// A `subscribe` with no `es-meta-kind`, with a value other than `events` or `projections`, or
-/// with `projections` and no topic, is `malformed`, and the connection stays open.
+/// A `subscribe` with no `es-meta-kind`, with a value other than `events` or `projections`, with
+/// `projections` and no topic, or with `projections` and an unlisted topic that cannot name a
+/// projection type, is `malformed`, and the connection stays open.
 #[tokio::test]
 async fn a_subscribe_without_a_usable_kind_is_malformed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
     let mut socket = server.connect().await;
-    let cases: [&[(&str, &str)]; 4] = [
+    let cases: [&[(&str, &str)]; 5] = [
         &[("es-meta-group", GROUP), ("es-meta-topic", "orders")],
         &[("es-meta-group", GROUP)],
         &[
@@ -1262,6 +1258,11 @@ async fn a_subscribe_without_a_usable_kind_is_malformed() {
             ("es-meta-topic", "orders"),
         ],
         &[("es-meta-kind", "projections"), ("es-meta-group", GROUP)],
+        &[
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "sqlite_x"),
+        ],
     ];
     for case in cases {
         let mut meta = vec![("es-meta-sub", "s1")];
@@ -1366,6 +1367,34 @@ async fn an_events_subscription_ends_with_wrong_kind_when_its_topic_becomes_a_pr
     let caught_up = receive(&mut socket).await;
     assert_eq!(op(&caught_up), "caught-up");
     assert_eq!(header(&caught_up, "es-meta-sub"), "s1");
+}
+
+/// An `events` subscription to a topic that does not exist yet stays open when the topic is
+/// auto-created as an event topic, and when another topic is: the registry writes agree with its
+/// kind or are for another topic, so it delivers the event.
+#[tokio::test]
+async fn an_events_subscription_survives_the_auto_create_of_its_topic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    server
+        .publish("other", &Uuid::now_v7().to_string(), "noise")
+        .await;
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "one").await;
+    assert_event(&receive(&mut socket).await, "s1", &id);
 }
 
 /// A `projections` subscription ends with `wrong-kind` when its topic is later created as an
