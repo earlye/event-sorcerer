@@ -1,0 +1,58 @@
+# Durable apprentice tier for client-sdk
+
+## Context
+
+Split out of `client-sdk-crate` on 2026-12-04. That issue builds only
+the thin wire client. The ephemeral apprentice is
+`issue-01a244b0-7971-...-ephemeral-apprentice-tier.md`.
+
+A durable apprentice is the ephemeral apprentice with a persisted log
+and a persisted group id, so its offline writes and its positions
+survive a restart. It is `event-sorcerer-sdk` running as a single-voter
+group, plus a `remote=` replicator built on `client-sdk`. A
+single-voter group needs no RAFT protocol: it reduces to an ordered
+local log with a permanent leader.
+
+The engine is bound, never ported
+(`docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`). The
+settled design, from the "Engine strategy" section of the
+`client-sdk-crate` issue (now under `issues/resolved/`):
+
+- Native Rust over UniFFI for Swift and Kotlin, FFI for Go, C# and
+  desktop, and one WASM build for the browser.
+- The FFI boundary is a dedicated facade crate, not
+  `event-sorcerer-sdk`, whose public API is FFI-hostile (`pub raft`,
+  `anyhow::Result`, `RaftMetrics`, `url::Url`, `&Path`). The facade
+  uses concrete error enums, owned plain types and coarse calls.
+- There is one facade core with two thin binding adapters, UniFFI and
+  wasm-bindgen.
+- The browser build is WASM in a Web Worker over OPFS
+  `createSyncAccessHandle`. It is worker-only, so the JS adapter is
+  `postMessage`-shaped.
+- The durable backend must load separately, so that thin-tier consumers
+  don't pay for the WASM bundle.
+
+## Open questions
+
+- `Send`/`Sync` on the facade's async signatures. Native wants
+  `Send + Sync`, but browser WASM futures are usually `!Send`.
+
+## Verify, don't assume
+
+- `turso_core` cross-compiles cleanly to `aarch64-apple-ios` and the
+  Android ABIs.
+- `turso_core`'s VFS works over OPFS sync access handles, including
+  whatever COOP/COEP headers that requires.
+- Browser durability semantics under OPFS, where there is no POSIX
+  `fsync`.
+
+## Blocked by
+
+- `issue-01a244b0-7971-...-ephemeral-apprentice-tier.md`
+
+## Relevant files
+
+- `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`
+- `vision.md#raft-of-one-is-a-local-log`,
+  `vision.md#mobile-process-lifecycle`,
+  `vision.md#wasmtime-jit-forbidden-on-ios`

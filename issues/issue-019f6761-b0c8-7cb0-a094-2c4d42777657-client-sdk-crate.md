@@ -465,3 +465,11 @@ This closes out `client-sdk-crate`'s design work.
   this issue, as the 2026-07-16 entry planned. `event-sorcerer-sdk`,
   `api` and `client-sdk` all depend on it, so a thin client never
   compiles turso or openraft.
+- Q: Which tier does this issue build? — A: The thin wire client only:
+  `connect(instance_url) -> Connection`, `send_events` over the
+  socket's `publish`/`published`, `subscribe` with the three
+  consumption idioms, `ack`/`nack`, and the `Event` builder. No local
+  stream, and no `es-positions` entry of its own. The two apprentice
+  tiers are tracked separately:
+  `issue-01a244b0-7971-...-ephemeral-apprentice-tier.md` and
+  `issue-01a244b0-7974-...-durable-apprentice-tier.md`.
