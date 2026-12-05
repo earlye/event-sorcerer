@@ -909,7 +909,9 @@ async fn one_socket_subscribes_to_two_groups() {
 }
 
 /// A topic created as a projection type in one group does not end an `events` subscription to a
-/// topic of the same name in another group on the same connection.
+/// topic of the same name in another group on the same connection. A topic subscription in the
+/// first group attaches the connection to that group's feed, so the registry write reaches the
+/// connection and only the check of each subscription's group keeps it from the other group.
 #[tokio::test]
 async fn a_registry_write_in_one_group_leaves_another_groups_subscriptions_alone() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -920,17 +922,21 @@ async fn a_registry_write_in_one_group_leaves_another_groups_subscriptions_alone
     )
     .await;
     let mut socket = server.connect().await;
-    subscribe(
-        &mut socket,
-        &[
-            ("es-meta-sub", "s1"),
-            ("es-meta-kind", "events"),
-            ("es-meta-group", OTHER_GROUP),
-            ("es-meta-topic", WIDGETS),
-        ],
-    )
-    .await;
-    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    for (sub, group, topic) in [("here", GROUP, "orders"), ("s1", OTHER_GROUP, WIDGETS)] {
+        subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", sub),
+                ("es-meta-kind", "events"),
+                ("es-meta-group", group),
+                ("es-meta-topic", topic),
+            ],
+        )
+        .await;
+        let caught_up = receive(&mut socket).await;
+        assert_eq!(op(&caught_up), "caught-up");
+        assert_eq!(header(&caught_up, "es-meta-sub"), sub);
+    }
 
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let id = Uuid::now_v7().to_string();
