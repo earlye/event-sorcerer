@@ -354,32 +354,10 @@ fn apply_part(
     // storing it would subject the evictor to its own eviction, and a chunk is
     // convergent rather than idempotent, so nothing needs to replay it.
     if kind == ttl::EVENTS_TTL_CHUNK {
-        return run_chunk(
-            conn,
-            entry,
-            &part,
-            event_store::EVENTS_TABLE.to_string(),
-            written,
-        )
-        .map(discarded);
+        return run_events_chunk(conn, entry, &part, written).map(discarded);
     }
     if kind == ttl::PROJECTION_ENTRY_TTL_CHUNK {
-        let body = match ttl::TtlChunkBody::decode(&part.body) {
-            Ok(body) => body,
-            Err(e) => return Ok(discarded(Outcome::Rejected(e))),
-        };
-        let Some(projection_type) = body.projection_type else {
-            return Ok(discarded(Outcome::Rejected(format!(
-                "{} needs a projection_type",
-                ttl::PROJECTION_ENTRY_TTL_CHUNK
-            ))));
-        };
-        // Not the registry: its rows never expire, and only `apply()`'s topic events change it.
-        let projection_type = match ProjectionType::new(projection_type) {
-            Ok(projection_type) => projection_type,
-            Err(e) => return Ok(discarded(Outcome::Rejected(e))),
-        };
-        return run_chunk(conn, entry, &part, projection_type.table(), written).map(discarded);
+        return run_projection_chunk(conn, entry, &part, writes).map(discarded);
     }
 
     store_event(conn, entry, index, part, span, writes).map(kept)
@@ -641,29 +619,66 @@ fn effective_ttl(requested: Option<i64>, governing: Option<i64>) -> Option<i64> 
     }
 }
 
-/// Run one eviction chunk against the cutoff the entry carries.
+/// Run one event store eviction chunk against the cutoff the entry carries.
 ///
 /// The cutoff is the entry's `es-ingested-at` — the single clock reading the
 /// leader stamped before proposing it. ADR 0005 requires the cutoff to be
 /// leader-stamped, and this entry already carries exactly one leader-stamped
 /// reading; a second field in the body would be client-supplied, which is the
 /// property the ADR exists to rule out.
-fn run_chunk(
+fn run_events_chunk(
     conn: &Conn,
     entry: Entry,
     part: &Part,
-    table: String,
     written: &mut Written,
 ) -> Result<Outcome, LimboError> {
     let body = match ttl::TtlChunkBody::decode(&part.body) {
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let cutoff = entry.ingested_at;
+    let purged = event_store::chunk(conn, entry.ingested_at, body.max_events, entry.log_index)?;
+    written.purged.extend(purged);
+    Ok(Outcome::Applied)
+}
+
+/// Run one projection TTL chunk against the cutoff the entry carries, as [`run_events_chunk`]
+/// does (ADR 0005). [`projection::expire`] does the work (ADR 0018). This looks up the type's
+/// tombstone TTL in the registry, where a type that the registry does not list has none, and
+/// appends the tombstones that `expire` returns to `writes`, so subscribers hear of them as
+/// ordinary deletes.
+fn run_projection_chunk(
+    conn: &Conn,
+    entry: Entry,
+    part: &Part,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<Outcome, LimboError> {
+    let body = match ttl::TtlChunkBody::decode(&part.body) {
+        Ok(body) => body,
+        Err(e) => return Ok(Outcome::Rejected(e)),
+    };
+    let Some(projection_type) = body.projection_type else {
+        return Ok(Outcome::Rejected(format!(
+            "{} needs a projection_type",
+            ttl::PROJECTION_ENTRY_TTL_CHUNK
+        )));
+    };
+    // Not the registry: its rows never expire, and only `apply()`'s topic events change it.
+    let projection_type = match ProjectionType::new(projection_type) {
+        Ok(projection_type) => projection_type,
+        Err(e) => return Ok(Outcome::Rejected(e)),
+    };
+    let tombstone_ttl_millis = registry::lookup(conn, projection_type.name())?
+        .and_then(|topic| topic.tombstone_ttl_millis);
     Ok(
-        match event_store::chunk(conn, &table, cutoff, body.max_events, entry.log_index)? {
-            Ok(purged) => {
-                written.purged.extend(purged);
+        match projection::expire(
+            conn,
+            &projection_type,
+            entry.ingested_at,
+            body.max_events,
+            tombstone_ttl_millis,
+        )? {
+            Ok(mut expired) => {
+                writes.append(&mut expired);
                 Outcome::Applied
             }
             Err(e) => Outcome::Rejected(e.to_string()),
@@ -1682,22 +1697,26 @@ mod tests {
         assert!(reason.contains("nonexistent_projections"), "{reason}");
     }
 
+    /// A type that the registry does not list has no tombstone TTL, so the tombstones that its
+    /// chunk leaves are kept forever.
     #[test]
-    fn a_projection_chunk_evicts_its_own_types_table() {
+    fn a_projection_chunk_expires_its_own_types_table() {
         let db = store();
+        let widget = ProjectionType::new("widget").expect("name");
         let tx = db.blocking_begin().expect("begin");
-        tx.execute(
-            Sql::new("CREATE TABLE widget_projections (id TEXT PRIMARY KEY, delete_after INTEGER)")
-                .expect("checked"),
-        )
-        .expect("create projection table");
-        for (row, delete_after) in [("a", 10), ("b", 900), ("c", 10)] {
-            tx.execute(
-                Sql::new(format!(
-                    "INSERT INTO widget_projections (id, delete_after) \
-                     VALUES ('{row}', {delete_after})"
-                ))
-                .expect("checked"),
+        projection::create_table(&tx, &widget).expect("create projection table");
+        for (n, row, delete_after) in [(1u64, "a", 10), (2, "b", 900), (3, "c", 10)] {
+            projection::put_row(
+                &tx,
+                &widget,
+                ProjectionRow {
+                    id: row.to_string(),
+                    source_index: n,
+                    headers: b"[]".to_vec(),
+                    body: b"{}".to_vec(),
+                    delete_after: Some(delete_after),
+                    deleted_by: None,
+                },
             )
             .expect("seed");
         }
@@ -1709,12 +1728,34 @@ mod tests {
             &crate::ttl::TtlChunkBody::projection("widget", 10),
         );
         chunk.headers.set(bundle::ES_INGESTED_AT, "500");
-        let result = apply(&db, 1, &bundle::encode(&chunk));
+        let (result, writes) = apply_announcing(&db, 1, &bundle::encode(&chunk));
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
         assert!(
             !result[0].stored,
             "an applied projection chunk is not stored"
+        );
+        let tombstone = |id: &str, source_index| ProjectionWrite::Deleted {
+            projection_type: widget.clone(),
+            id: id.to_string(),
+            source_index,
+            deleted_by: bundle::ES_TTL_TIME_CHECK.to_string(),
+        };
+        assert_eq!(writes, vec![tombstone("a", 1), tombstone("c", 3)]);
+        let conn = db.blocking_read().expect("read guard");
+        let rows = projection::read_stored_rows(&conn, &widget, None, 10).expect("read rows");
+        drop(conn);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.delete_after, row.deleted_by.as_deref()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("a", None, Some(bundle::ES_TTL_TIME_CHECK)),
+                ("b", Some(900), None),
+                ("c", None, Some(bundle::ES_TTL_TIME_CHECK)),
+            ]
         );
         // Projection TTL is a second, independent TTL over a second table — which is why there
         // are two chunk kinds rather than one. The row at 900 outlives this cutoff.
@@ -3471,10 +3512,11 @@ mod tests {
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
     }
 
-    /// A table that `topic.created { asProjection: true }` creates meets the column contract of
-    /// the projection TTL chunk: the chunk removes its expired rows and keeps the rest.
+    /// A table that `topic.created { asProjection: true }` creates has the columns that the
+    /// projection TTL chunk needs: the chunk turns its expired rows into tombstones and keeps the
+    /// rest live.
     #[test]
-    fn a_projection_chunk_evicts_rows_of_a_declared_projection_type() {
+    fn a_projection_chunk_tombstones_rows_of_a_declared_projection_type() {
         let db = store_with_registry();
         let outcomes = apply(
             &db,
@@ -3517,6 +3559,19 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(left, vec!["2".to_string()]);
+        let stored: Vec<(String, Option<String>)> =
+            projection::read_stored_rows(&conn, &widgets, None, 10)
+                .expect("read rows")
+                .into_iter()
+                .map(|row| (row.id, row.deleted_by))
+                .collect();
+        assert_eq!(
+            stored,
+            vec![
+                ("1".to_string(), Some(bundle::ES_TTL_TIME_CHECK.to_string())),
+                ("2".to_string(), None),
+            ]
+        );
     }
 
     /// Registry rows never expire, and only `apply()`'s topic events change the registry, so a
@@ -4527,7 +4582,31 @@ mod tests {
         );
     }
 
-    /// TTL eviction removes an expired tombstone like any other expired row, after which a stale
+    /// A projection TTL chunk for `widgets` that holds at most `max_events` rows, stamped with
+    /// `cutoff` as its ingestion time.
+    fn widgets_chunk(cutoff: i64, max_events: u64) -> Bundle<'static> {
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection("widgets", max_events),
+        );
+        chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, cutoff.to_string());
+        chunk
+    }
+
+    /// The `Deleted` write that the TTL time check announces for `entity` of `widgets`.
+    fn expired(entity: u8, source_index: u64) -> ProjectionWrite {
+        ProjectionWrite::Deleted {
+            projection_type: widgets(),
+            id: id(entity),
+            source_index,
+            deleted_by: bundle::ES_TTL_TIME_CHECK.to_string(),
+        }
+    }
+
+    /// TTL eviction deletes an expired tombstone and announces nothing, after which a stale
     /// upsert is no longer refused.
     #[test]
     fn a_projection_chunk_evicts_an_expired_tombstone() {
@@ -4536,22 +4615,217 @@ mod tests {
         apply_parts(&db, 3, vec![deleted(10, 6)]);
         assert!(stored_widget(&db, 10).is_some());
 
-        let mut chunk = crate::ttl::chunk_bundle(
-            GroupId::nil(),
-            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
-            &crate::ttl::TtlChunkBody::projection("widgets", 10),
-        );
-        chunk
-            .headers
-            .set(bundle::ES_INGESTED_AT, (INGESTED_AT + 11).to_string());
-        let result = apply(&db, 4, &bundle::encode(&chunk));
+        let chunk = widgets_chunk(INGESTED_AT + 11, 10);
+        let (result, writes) = apply_announcing(&db, 4, &bundle::encode(&chunk));
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert_eq!(writes, vec![]);
         assert_eq!(stored_widget(&db, 10), None);
         assert_eq!(stored_widget(&db, 11), None);
 
         let (_, writes) = apply_parts(&db, 5, vec![upserted(10, 1, "one")]);
         assert_eq!(writes.len(), 1);
         assert_eq!(widget(&db, 10).expect("row").body, b"one");
+    }
+
+    /// An expired live row becomes a tombstone that keeps the row's own source index, is deleted
+    /// by the TTL time check, and expires at the chunk's cutoff plus the tombstone TTL. The chunk
+    /// announces it as an ordinary delete.
+    #[test]
+    fn a_projection_chunk_tombstones_an_expired_live_row() {
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), Some(5_000));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        let cutoff = INGESTED_AT + 101;
+
+        let (result, writes) =
+            apply_announcing(&db, 3, &bundle::encode(&widgets_chunk(cutoff, 10)));
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert!(!result[0].stored);
+        assert_eq!(writes, vec![expired(10, 5)]);
+        assert_eq!(widget(&db, 10), None);
+        assert_eq!(
+            stored_widget(&db, 10),
+            Some(ProjectionRow {
+                id: id(10),
+                source_index: 5,
+                headers: b"[]".to_vec(),
+                body: Vec::new(),
+                delete_after: Some(cutoff + 5_000),
+                deleted_by: Some(bundle::ES_TTL_TIME_CHECK.to_string()),
+            })
+        );
+
+        // A later chunk before the tombstone expires changes nothing and announces nothing.
+        let (_, writes) = apply_announcing(&db, 4, &bundle::encode(&widgets_chunk(cutoff + 1, 10)));
+        assert_eq!(writes, vec![]);
+        assert!(stored_widget(&db, 10).is_some());
+
+        // Once the tombstone expires, a chunk deletes it and announces nothing.
+        let (_, writes) =
+            apply_announcing(&db, 5, &bundle::encode(&widgets_chunk(cutoff + 5_001, 10)));
+        assert_eq!(writes, vec![]);
+        assert_eq!(stored_widget(&db, 10), None);
+    }
+
+    /// Without a tombstone TTL, the tombstone that expiry leaves is kept forever, as a delete's
+    /// tombstone is.
+    #[test]
+    fn a_tombstone_left_by_expiry_without_a_tombstone_ttl_never_expires() {
+        let db = store_with_widgets(Some(100));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+
+        let (_, writes) = apply_announcing(
+            &db,
+            3,
+            &bundle::encode(&widgets_chunk(INGESTED_AT + 101, 10)),
+        );
+        assert_eq!(writes, vec![expired(10, 5)]);
+        let tombstone = stored_widget(&db, 10).expect("a tombstone");
+        assert_eq!(tombstone.delete_after, None);
+        assert_eq!(
+            tombstone.deleted_by.as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK)
+        );
+    }
+
+    /// The tombstone that expiry leaves keeps the guard working: an upsert with a lower or equal
+    /// source index is refused, and a higher one writes the row again.
+    #[test]
+    fn the_guard_holds_after_a_row_expires() {
+        let db = store_with_widgets(Some(100));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        apply(
+            &db,
+            3,
+            &bundle::encode(&widgets_chunk(INGESTED_AT + 101, 10)),
+        );
+
+        for (log_index, source_index) in [(4, 4), (5, 5)] {
+            let (outcomes, writes) =
+                apply_parts(&db, log_index, vec![upserted(10, source_index, "stale")]);
+            assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+            assert_eq!(writes, vec![]);
+            assert_eq!(widget(&db, 10), None);
+        }
+
+        let (_, writes) = apply_parts(&db, 6, vec![upserted(10, 6, "six")]);
+        assert_eq!(writes.len(), 1);
+        let row = widget(&db, 10).expect("row");
+        assert_eq!(row.body, b"six");
+        assert_eq!(row.deleted_by, None);
+        assert_eq!(row.delete_after, Some(INGESTED_AT + 100));
+    }
+
+    /// The tombstone that expiry leaves guards deletes too: a delete with an equal source index
+    /// changes nothing and is not announced, and a higher one replaces the deleter.
+    #[test]
+    fn a_delete_after_a_row_expires_is_guarded() {
+        let db = store_with_widgets(Some(100));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        apply(
+            &db,
+            3,
+            &bundle::encode(&widgets_chunk(INGESTED_AT + 101, 10)),
+        );
+
+        let (_, writes) = apply_parts(&db, 4, vec![deleted(10, 5)]);
+        assert_eq!(writes, vec![]);
+        assert_eq!(
+            stored_widget(&db, 10)
+                .expect("tombstone")
+                .deleted_by
+                .as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK)
+        );
+
+        let (_, writes) = apply_parts(&db, 5, vec![deleted(10, 6)]);
+        assert_eq!(writes.len(), 1);
+        let tombstone = stored_widget(&db, 10).expect("tombstone");
+        assert_eq!(tombstone.source_index, 6);
+        assert_ne!(
+            tombstone.deleted_by.as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK)
+        );
+    }
+
+    /// With a tombstone TTL of 0, the tombstone that expiry leaves expires at the chunk's own
+    /// cutoff, so it survives that chunk and the next chunk deletes it without announcing it.
+    #[test]
+    fn a_zero_tombstone_ttl_keeps_the_tombstone_until_the_next_chunk() {
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), Some(0));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        let cutoff = INGESTED_AT + 101;
+
+        let (_, writes) = apply_announcing(&db, 3, &bundle::encode(&widgets_chunk(cutoff, 10)));
+        assert_eq!(writes, vec![expired(10, 5)]);
+        assert_eq!(
+            stored_widget(&db, 10).expect("tombstone").delete_after,
+            Some(cutoff)
+        );
+
+        let (_, writes) = apply_announcing(&db, 4, &bundle::encode(&widgets_chunk(cutoff + 1, 10)));
+        assert_eq!(writes, vec![]);
+        assert_eq!(stored_widget(&db, 10), None);
+    }
+
+    /// A projection TTL chunk must name its projection type.
+    #[test]
+    fn a_projection_chunk_without_a_projection_type_is_rejected() {
+        let db = store_with_widgets(Some(100));
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody {
+                max_events: 10,
+                projection_type: None,
+            },
+        );
+        chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, (INGESTED_AT + 101).to_string());
+        let (result, writes) = apply_announcing(&db, 2, &bundle::encode(&chunk));
+        assert_eq!(writes, vec![]);
+        match &result[0].outcome {
+            Outcome::Rejected(reason) => {
+                assert!(reason.contains("needs a projection_type"), "{reason}")
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    /// Live rows and tombstones share one `(delete_after, id)` order and one bound.
+    #[test]
+    fn a_projection_chunk_takes_rows_and_tombstones_in_one_order() {
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), Some(10));
+        // Row 10 expires at INGESTED_AT + 100, and the tombstone of 11 at INGESTED_AT + 10.
+        apply_parts(&db, 2, vec![upserted(10, 5, "five"), deleted(11, 5)]);
+        let cutoff = INGESTED_AT + 101;
+
+        let (_, writes) = apply_announcing(&db, 3, &bundle::encode(&widgets_chunk(cutoff, 1)));
+        assert_eq!(writes, vec![]);
+        assert_eq!(stored_widget(&db, 11), None);
+        assert!(widget(&db, 10).is_some());
+
+        let (_, writes) = apply_announcing(&db, 4, &bundle::encode(&widgets_chunk(cutoff, 1)));
+        assert_eq!(writes, vec![expired(10, 5)]);
+        assert_eq!(widget(&db, 10), None);
+    }
+
+    /// An atomic entry that is rolled back takes the chunk's tombstones and its announcements
+    /// with it.
+    #[test]
+    fn a_rolled_back_projection_chunk_announces_nothing() {
+        let db = store_with_widgets(Some(100));
+        apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+
+        let mut chunk = widgets_chunk(INGESTED_AT + 101, 10);
+        chunk.parts.push(rejectable_part());
+        let (outcomes, writes) = apply_announcing(&db, 3, &bundle::encode(&chunk));
+        assert!(
+            outcomes.iter().all(|o| rejected(&o.outcome)),
+            "{outcomes:?}"
+        );
+        assert_eq!(writes, vec![]);
+        assert_eq!(widget(&db, 10).expect("row").body, b"five");
     }
 
     /// Gate 1 requires a UUID `es-deleted-by` on a delete, but `apply()` must still map a missing

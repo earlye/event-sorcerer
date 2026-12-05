@@ -107,8 +107,16 @@ pub(crate) fn subscribe_document(
     meta.push(socket::OP, socket::OP_SUBSCRIBE);
     meta.push(socket::SUB, sub.to_string());
     meta.push(socket::GROUP, group.to_string());
-    if let Scope::Topic(topic) = scope {
-        meta.push(socket::TOPIC, topic.clone());
+    match scope {
+        Scope::Topic(topic) => {
+            meta.push(socket::KIND, socket::KIND_EVENTS);
+            meta.push(socket::TOPIC, topic.clone());
+        }
+        Scope::Projection(projection_type) => {
+            meta.push(socket::KIND, socket::KIND_PROJECTIONS);
+            meta.push(socket::TOPIC, projection_type.clone());
+        }
+        Scope::WholeGroup => meta.push(socket::KIND, socket::KIND_EVENTS),
     }
     if let Some(since) = &options.since {
         meta.push(socket::SINCE, since.index.to_string());
@@ -407,6 +415,7 @@ mod tests {
                 ("es-meta-op", "subscribe"),
                 ("es-meta-sub", "s1"),
                 ("es-meta-group", GROUP),
+                ("es-meta-kind", "events"),
                 ("es-meta-topic", "orders"),
                 ("es-meta-since", "4"),
                 ("es-meta-since-part", "1"),
@@ -422,8 +431,19 @@ mod tests {
             &SubscribeOptions::default(),
         ))
         .expect("a document");
+        assert_eq!(doc.headers.get(socket::KIND), Some("events"));
         assert!(!doc.headers.contains(socket::TOPIC));
         assert!(!doc.headers.contains(socket::SINCE));
+
+        let doc = Document::parse(&subscribe_document(
+            "s3",
+            group(),
+            &Scope::Projection("widgets".to_string()),
+            &SubscribeOptions::default(),
+        ))
+        .expect("a document");
+        assert_eq!(doc.headers.get(socket::KIND), Some("projections"));
+        assert_eq!(doc.headers.get(socket::TOPIC), Some("widgets"));
     }
 
     #[test]

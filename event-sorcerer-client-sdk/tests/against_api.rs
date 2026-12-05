@@ -373,7 +373,11 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
         .expect("applied");
 
     let mut widgets = connection
-        .subscribe(group(), "widgets", Default::default())
+        .subscribe(
+            group(),
+            es::Scope::Projection("widgets".into()),
+            Default::default(),
+        )
         .expect("subscribe");
     assert_eq!(
         next(&mut widgets).await,
@@ -485,7 +489,11 @@ async fn a_notifier_publishes_only_the_follow_ons_of_a_projection_row() {
         .subscribe(group(), "derived", Default::default())
         .expect("subscribe");
     let notifier = connection
-        .subscribe(group(), "widgets", Default::default())
+        .subscribe(
+            group(),
+            es::Scope::Projection("widgets".into()),
+            Default::default(),
+        )
         .expect("subscribe")
         .notify_to(|event| match event {
             es::Event::System(_) => Some((

@@ -180,16 +180,22 @@ impl Connection {
         self.shared.send_events(group, events).await
     }
 
-    /// Subscribes to `scope` in `group`: to one topic, or to every topic in the group.
+    /// Subscribes to `scope` in `group`: to the events of one topic or of every topic in the
+    /// group, or to the rows of one projection type.
     ///
-    /// The subscription delivers the events committed after its starting point (see
+    /// An events subscription delivers the events committed after its starting point (see
     /// [`SubscribeOptions`]), in log order, then [`MetaEvent::CaughtUp`], then each new event as
     /// it is committed. It ends with [`MetaEvent::End`] when it reaches a bound, or with
     /// [`MetaEvent::Error`] if it fails, such as for a group that the instance does not hold.
     ///
-    /// A topic that is a projection type delivers its current rows instead, between
-    /// [`MetaEvent::CurrentRows`] and [`MetaEvent::CaughtUp`], then each write to them. Such a
-    /// subscription takes no bounds; the server ends it with an error if `options` has any.
+    /// A [`Scope::Projection`] subscription delivers the type's current rows instead, between
+    /// [`MetaEvent::CurrentRows`] and [`MetaEvent::CaughtUp`], then each write to them. A type
+    /// that the instance does not know yet has no rows, and its writes follow once it is created.
+    /// Such a subscription takes no bounds; the server ends it with an error if `options` has any.
+    ///
+    /// A scope of the wrong kind, such as [`Scope::Topic`] for a projection type, ends with
+    /// [`ErrorCode::WrongKind`](crate::ErrorCode::WrongKind), at once or when the topic becomes
+    /// the other kind.
     ///
     /// Fails only if the connection has already been lost.
     pub fn subscribe(
@@ -218,13 +224,15 @@ impl Connection {
     }
 }
 
-/// What a subscription covers: one topic, or every topic in its group. A `&str` or `String`
-/// converts to [`Scope::Topic`].
+/// What a subscription covers: the events of one topic or of every topic in its group, or the
+/// rows of one projection type. A `&str` or `String` converts to [`Scope::Topic`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// One topic. If the topic is a projection type, the subscription delivers its rows.
+    /// The events of one topic, which must not be a projection type.
     Topic(String),
-    /// Every topic in the group, projection types' rows excepted.
+    /// The rows of the projection type of this name.
+    Projection(String),
+    /// The events of every topic in the group, projection types' rows excepted.
     WholeGroup,
 }
 

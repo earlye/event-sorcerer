@@ -210,6 +210,16 @@ pub async fn post_bundle(addr: &str, group: impl Display, parts: &[Part<'_>]) ->
 /// Declares the topic registry and the projection type `name` in `group`. Only the group's first
 /// application entry may declare the registry, so this must be the first publish to the group.
 pub async fn declare_projection_type(addr: &str, group: impl Display, name: &str) {
+    declare_projection_type_with_ttl(addr, group, name, None).await;
+}
+
+/// [`declare_projection_type`], with `ttl_millis` as the type's TTL.
+pub async fn declare_projection_type_with_ttl(
+    addr: &str,
+    group: impl Display,
+    name: &str,
+    ttl_millis: Option<i64>,
+) {
     let group = group.to_string();
     let created = |body: serde_json::Value| {
         let mut headers = Headers::new();
@@ -224,7 +234,11 @@ pub async fn declare_projection_type(addr: &str, group: impl Display, name: &str
         &group,
         &[
             created(serde_json::json!({ "name": topic::REGISTRY_TYPE, "asProjection": true })),
-            created(serde_json::json!({ "name": name, "asProjection": true })),
+            created(serde_json::json!({
+                "name": name,
+                "asProjection": true,
+                "ttlMillis": ttl_millis,
+            })),
         ],
     )
     .await;
@@ -296,21 +310,35 @@ pub fn projection_entry(
 /// The `es-deleted-by` of every delete that [`projection_entry`] makes.
 pub const DELETED_BY: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 
-/// Every event stored in `group`, in log order: a subscription with no topic, read until
-/// `caught-up`.
-pub async fn read_group(addr: &str, group: impl Display) -> Result<Vec<Delivered>, WsError> {
-    let mut meta = Headers::new();
-    meta.push("es-meta-op", "subscribe");
-    meta.push("es-meta-sub", "read");
-    meta.push("es-meta-group", group.to_string());
+/// Sends a `subscribe` with the `es-meta-` headers `meta`.
+pub async fn subscribe(socket: &mut Socket, meta: &[(&str, &str)]) {
+    let mut headers = Headers::new();
+    headers.push("es-meta-op", "subscribe");
+    for (name, value) in meta {
+        headers.push(name.to_string(), value.to_string());
+    }
     let mut document = Vec::new();
-    write_document(&mut document, &Headers::new(), &meta, &[]);
-
-    let mut socket = connect(addr).await;
+    write_document(&mut document, &Headers::new(), &headers, &[]);
     socket
         .send(Message::Binary(document))
         .await
         .expect("send subscribe");
+}
+
+/// Every event stored in `group`, in log order: a subscription with no topic, read until
+/// `caught-up`.
+pub async fn read_group(addr: &str, group: impl Display) -> Result<Vec<Delivered>, WsError> {
+    let group = group.to_string();
+    let mut socket = connect(addr).await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "read"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", &group),
+        ],
+    )
+    .await;
     let mut events = Vec::new();
     let result = loop {
         let document = receive(&mut socket).await;

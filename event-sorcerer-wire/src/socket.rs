@@ -11,6 +11,14 @@ pub const SUB: &str = "es-meta-sub";
 pub const REQ: &str = "es-meta-req";
 /// The group that a request is for.
 pub const GROUP: &str = "es-meta-group";
+/// What a subscription is for: [`KIND_EVENTS`] or [`KIND_PROJECTIONS`]. Every subscribe carries
+/// it (ADR 0017).
+pub const KIND: &str = "es-meta-kind";
+/// The [`KIND`] of a subscription to events: of one topic, or of every topic in the group.
+pub const KIND_EVENTS: &str = "events";
+/// The [`KIND`] of a subscription to the rows of the projection type that [`TOPIC`] names. It
+/// needs [`TOPIC`].
+pub const KIND_PROJECTIONS: &str = "projections";
 /// The topic that a subscription is for. Without it, the subscription covers the whole group.
 pub const TOPIC: &str = "es-meta-topic";
 /// Starts a subscription after this log index.

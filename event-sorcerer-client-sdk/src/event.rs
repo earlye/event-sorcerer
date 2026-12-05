@@ -132,6 +132,9 @@ pub enum ErrorCode {
     UnknownSub,
     /// The subscription fell too far behind, and was dropped.
     Lagged,
+    /// The subscription's [`Scope`](crate::Scope) contradicts its topic: an events scope for a
+    /// projection type, or [`Scope::Projection`](crate::Scope::Projection) for an event topic.
+    WrongKind,
     /// The server failed.
     Internal,
     /// A code that this crate does not know.
@@ -149,6 +152,7 @@ impl ErrorCode {
             "sub-in-use" => ErrorCode::SubInUse,
             "unknown-sub" => ErrorCode::UnknownSub,
             "lagged" => ErrorCode::Lagged,
+            "wrong-kind" => ErrorCode::WrongKind,
             "internal" => ErrorCode::Internal,
             other => ErrorCode::Other(other.to_string()),
         }
@@ -165,6 +169,7 @@ impl ErrorCode {
             ErrorCode::SubInUse => "sub-in-use",
             ErrorCode::UnknownSub => "unknown-sub",
             ErrorCode::Lagged => "lagged",
+            ErrorCode::WrongKind => "wrong-kind",
             ErrorCode::Internal => "internal",
             ErrorCode::Other(code) => code,
         }

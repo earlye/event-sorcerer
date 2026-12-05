@@ -82,6 +82,14 @@ pub(crate) fn read_loaded(conn: &Conn, name: &str) -> Result<Option<RegistryRow>
         .map_err(|e| corrupt(name, e))
 }
 
+/// Does registry row `row`, as the projection feed carries it, make its topic a projection type?
+/// A registry row's id is its topic's name; see the module doc.
+pub fn row_is_projection(row: &ProjectionRow) -> Result<bool, LimboError> {
+    serde_json::from_slice::<RegistryRow>(&row.body)
+        .map(|registry_row| registry_row.as_projection)
+        .map_err(|e| corrupt(&row.id, e))
+}
+
 /// `topic`'s registry entry, or `None` when the registry is not loaded or has no row for it.
 pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError> {
     let Some(row) = read(conn, topic)? else {
@@ -163,4 +171,32 @@ pub fn projection_types(conn: &Conn) -> Result<Vec<ProjectionType>, LimboError> 
     }
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed_row(id: &str, body: &[u8]) -> ProjectionRow {
+        ProjectionRow {
+            id: id.to_string(),
+            source_index: 1,
+            headers: Vec::new(),
+            body: body.to_vec(),
+            delete_after: None,
+            deleted_by: None,
+        }
+    }
+
+    /// A registry row's `asProjection` says whether its topic is a projection type, and a body
+    /// that is not a registry row is an error that names the row.
+    #[test]
+    fn row_is_projection_reads_as_projection() {
+        let projection = br#"{"name":"widgets","asProjection":true,"ttlMillis":null}"#;
+        assert!(row_is_projection(&feed_row("widgets", projection)).unwrap());
+        let events = br#"{"name":"orders","asProjection":false,"ttlMillis":null}"#;
+        assert!(!row_is_projection(&feed_row("orders", events)).unwrap());
+        let error = row_is_projection(&feed_row("junk", b"not json")).unwrap_err();
+        assert!(error.to_string().contains("\"junk\""), "{error}");
+    }
 }
