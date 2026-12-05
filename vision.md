@@ -1938,15 +1938,17 @@ early with `unsubscribe`, which is also answered with `end`.
 <a name="time-until-ends"></a>
 **A time `until` ends at the first event past it, or at a deadline.**
 The subscription ends at the first event ingested after `until`, or
-when the server's clock passes `until` plus a grace period
-(`--ws-until-grace-millis`, 5000 by default), whichever comes first. At
-the deadline, the server reads once more up to `last_applied`, sends
-the events ingested at or before `until`, and then sends `end`. Without
-the deadline, a subscription on a quiet topic would never end. The
-grace period exists because `es-ingested-at` is the leader's clock
-reading, taken before the entry commits: a timer at `until` itself
-would drop an entry that is still going through consensus, or one
-stamped by a leader whose clock runs behind the subscriber's. An entry
+when the clock of the server that holds the subscription passes `until`
+plus a grace period (`--ws-until-grace-millis`, 5000 by default),
+whichever comes first. At the deadline, the server reads once more, at
+least up to the `last_applied` of that moment, sends the events
+ingested at or before `until`, and then sends `end`. Without the
+deadline, a subscription on a quiet topic would never end. The grace
+period exists because `es-ingested-at` is the leader's clock reading,
+taken before the entry commits: a timer at `until` itself would drop an
+entry that is still going through consensus, or one stamped by a leader
+whose clock runs behind the clock of the server that holds the
+subscription. An entry
 that takes longer than the grace period, or a larger clock difference,
 can still be missed. Zero turns the grace period off
 (`docs/adr/0012-one-multiplexed-websocket-per-client.md#time-until-deadline`).

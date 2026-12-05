@@ -212,13 +212,12 @@ pub struct Cli {
     /// before it ends without an event stamped after `until`.
     ///
     /// Such a subscription ends at the first event stamped after `until`, or when this
-    /// instance's clock passes `until` plus this grace period, whichever comes first. At the
-    /// deadline, the server reads once more up to `last_applied`, sends the events stamped at or
-    /// before `until`, and then sends `end`. The grace period gives an event that was stamped
-    /// just before `until` time to commit, and covers a leader clock that runs behind this one.
-    /// An event that takes longer than this to commit, or a clock difference larger than this,
-    /// can still make the subscription miss events. Zero ends the subscription as soon as the
-    /// clock passes `until`.
+    /// instance's clock passes `until` plus this grace period, whichever comes first. The grace
+    /// period gives an event that was stamped just before `until` time to commit, and covers a
+    /// leader clock that runs behind this one; an event slower than that, or a larger clock
+    /// difference, can still be missed. Zero ends the subscription as soon as the clock passes
+    /// `until`. A value too large for the server's monotonic clock to hold turns the deadline
+    /// off.
     #[arg(
         long,
         env = "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",

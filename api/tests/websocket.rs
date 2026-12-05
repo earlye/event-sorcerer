@@ -41,9 +41,6 @@ const OTHER_GROUP: &str = "019f6923-0000-7000-8000-0000000000e2";
 
 const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 
-const DEFAULT_UNTIL_GRACE: Duration =
-    Duration::from_millis(api::routes::DEFAULT_WS_UNTIL_GRACE_MILLIS);
-
 struct Server {
     addr: String,
     http: reqwest::Client,
@@ -57,7 +54,7 @@ async fn serve(storage_root: &Path) -> Server {
         storage_root,
         &[GROUP],
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
-        DEFAULT_UNTIL_GRACE,
+        api::routes::DEFAULT_WS_UNTIL_GRACE,
     )
     .await
 }
@@ -526,6 +523,68 @@ async fn a_time_until_delivers_events_stamped_before_it_then_ends() {
     assert_eq!(header(&end, "es-meta-sub"), "past");
 }
 
+/// An event stamped after a time `until` ends the subscription with `end` at once, without being
+/// delivered, even while the grace period still has a long way to run.
+#[tokio::test]
+async fn an_event_stamped_after_a_time_until_ends_the_subscription_before_the_deadline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve_with(
+        dir.path(),
+        &[GROUP],
+        api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+        Duration::from_secs(60),
+    )
+    .await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "late"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-until", &time_from_now(300)),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let published = std::time::Instant::now();
+    server
+        .publish("orders", &Uuid::now_v7().to_string(), "after until")
+        .await;
+    let end = receive(&mut socket).await;
+    assert_eq!(op(&end), "end");
+    assert_eq!(header(&end, "es-meta-sub"), "late");
+    assert!(
+        published.elapsed() < Duration::from_secs(10),
+        "`end` came {:?} after the event, so the timer ended the subscription, not the event",
+        published.elapsed()
+    );
+}
+
+/// A time `until` thousands of years off neither ends the subscription nor breaks the
+/// connection's timer: the subscription stays live and delivers events.
+#[tokio::test]
+async fn a_far_future_time_until_stays_live() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "far"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-until", "9999-12-31T23:59:59Z"),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    let id = Uuid::now_v7().to_string();
+    server.publish("orders", &id, "far").await;
+    assert_event(&receive(&mut socket).await, "far", &id);
+}
+
 /// A subscription with `length: 0` is answered with `end` at once, with no `caught-up` before it.
 #[tokio::test]
 async fn length_zero_ends_a_subscription_at_once() {
@@ -800,7 +859,7 @@ async fn since_part_resumes_partway_through_an_entry() {
 #[tokio::test]
 async fn a_subscription_that_falls_behind_is_dropped_with_lagged() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let server = serve_with(dir.path(), &[GROUP], 8, DEFAULT_UNTIL_GRACE).await;
+    let server = serve_with(dir.path(), &[GROUP], 8, api::routes::DEFAULT_WS_UNTIL_GRACE).await;
     let mut socket = server.connect().await;
     subscribe(
         &mut socket,
@@ -950,7 +1009,7 @@ async fn one_socket_subscribes_to_two_groups() {
         dir.path(),
         &[GROUP, OTHER_GROUP],
         api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
-        DEFAULT_UNTIL_GRACE,
+        api::routes::DEFAULT_WS_UNTIL_GRACE,
     )
     .await;
     let mut socket = server.connect().await;

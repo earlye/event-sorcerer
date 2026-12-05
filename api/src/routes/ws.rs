@@ -64,17 +64,18 @@
 //! The first bound reached ends the subscription with `end`: `until` (a log index, inclusive, or
 //! an RFC 3339 time), or `length` events delivered. A time `until` is compared with each event's
 //! `es-ingested-at`, which the leader stamps before the entry commits. It ends the subscription
-//! at the first event ingested after it, or at its deadline, whichever comes first. The deadline
+//! at the first event stamped after it, or at its deadline, whichever comes first. The deadline
 //! is when this instance's clock passes `until` plus `until_grace` (`--ws-until-grace-millis`).
-//! At the deadline, the server reads once more up to the `last_applied` of that moment, sends
-//! the events ingested at or before `until`, and then sends `end`. Without the deadline, a
+//! At the deadline, the server reads once more, at least up to the `last_applied` of that moment,
+//! sends the events stamped at or before `until`, and then sends `end`. Without the deadline, a
 //! subscription on a quiet topic would wait for an event that never comes. The grace period gives
 //! an event that was stamped just before `until` time to commit, and covers a leader clock that
 //! runs behind this one; an event that takes longer, or a larger clock difference, can still be
 //! missed. A grace of zero ends the subscription as soon as the clock passes `until`. A
 //! subscription whose deadline has already passed when it starts ends right after its history,
 //! with no `caught-up`. The server turns the deadline into a timer once, when the subscription
-//! starts, so a change to the wall clock after that does not move it.
+//! starts, so a change to the wall clock after that does not move it. A deadline too far off for
+//! [`Instant`] to hold is never reached, so such a subscription ends only on an event.
 //!
 //! A subscription that falls more than `subscription_lag_limit` events behind after `caught-up`
 //! is sent `error` with code `lagged`, and is dropped. The error carries an `es-meta-log-index`
@@ -214,9 +215,12 @@ const CODE: &str = "es-meta-code";
 /// before it is dropped with `lagged`.
 pub const DEFAULT_SUBSCRIPTION_LAG_LIMIT: u64 = 10_000;
 
-/// The default for `until_grace`, in milliseconds: how long past a time `until` a subscription
-/// waits for an event stamped after it before it ends anyway.
+/// The default for `--ws-until-grace-millis`: how long past a time `until` a subscription waits
+/// for an event stamped after it before it ends anyway.
 pub const DEFAULT_WS_UNTIL_GRACE_MILLIS: u64 = 5_000;
+
+/// [`DEFAULT_WS_UNTIL_GRACE_MILLIS`] as a [`Duration`], for [`router`].
+pub const DEFAULT_WS_UNTIL_GRACE: Duration = Duration::from_millis(DEFAULT_WS_UNTIL_GRACE_MILLIS);
 
 /// Events, or rows, per store read for one subscription.
 const PAGE: u64 = 64;
@@ -787,7 +791,14 @@ impl Connection {
         let mut out = Vec::new();
         self.subs.retain_mut(|sub| {
             if matches!(sub.deadline, Some(Deadline::At(at)) if at <= now) {
-                sub.deadline = Some(Deadline::Reached(sub.applied()));
+                let applied = sub.applied();
+                tracing::debug!(
+                    subscription = %sub.id,
+                    group = %sub.node.group_id,
+                    ?applied,
+                    "time `until` deadline reached; the subscription ends after this index"
+                );
+                sub.deadline = Some(Deadline::Reached(applied));
             }
             if sub.stage.wake_at().is_none_or(|at| at > now) {
                 return true;
@@ -825,7 +836,7 @@ enum Deadline {
     /// Not reached yet. The connection wakes at this instant.
     At(Instant),
     /// Reached when `last_applied` was this index (`None` if nothing was applied yet). The
-    /// subscription reads up to this index, then ends.
+    /// subscription reads at least up to this index, then ends.
     Reached(Option<u64>),
 }
 
@@ -867,10 +878,7 @@ impl Subscription {
             Some(Deadline::At(at)) => Some(at),
             Some(Deadline::Reached(_)) | None => None,
         };
-        match (self.stage.wake_at(), deadline) {
-            (Some(stage), Some(deadline)) => Some(stage.min(deadline)),
-            (stage, deadline) => stage.or(deadline),
-        }
+        self.stage.wake_at().into_iter().chain(deadline).min()
     }
 
     /// Has the group's raft stopped?

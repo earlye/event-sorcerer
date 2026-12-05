@@ -8,6 +8,7 @@ pub use event_kinds::EventKindAllowList;
 pub use event_kinds::ALLOW_ALL;
 pub(crate) use events::NOT_THE_LEADER;
 pub use ws::DEFAULT_SUBSCRIPTION_LAG_LIMIT;
+pub use ws::DEFAULT_WS_UNTIL_GRACE;
 pub use ws::DEFAULT_WS_UNTIL_GRACE_MILLIS;
 
 use std::collections::BTreeMap;
@@ -194,7 +195,7 @@ impl FromRequestParts<Groups> for GroupNode {
 /// before it is dropped with `lagged`; [`DEFAULT_SUBSCRIPTION_LAG_LIMIT`] is the default.
 ///
 /// `ws_until_grace` is how long past a time `until` a WebSocket subscription waits for an event
-/// stamped after it before it ends anyway; [`DEFAULT_WS_UNTIL_GRACE_MILLIS`] is the default.
+/// stamped after it before it ends anyway; [`DEFAULT_WS_UNTIL_GRACE`] is the default.
 pub fn router(
     groups: Groups,
     raft_prefix: &str,
