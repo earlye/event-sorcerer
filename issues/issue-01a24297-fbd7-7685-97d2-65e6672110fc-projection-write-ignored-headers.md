@@ -18,7 +18,7 @@ A reader sees these values and could take them to mean something.
 
 Reject both at Gate 1, in `gate_one_only_checks`
 (`event-sorcerer-sdk/src/bundle/validate.rs`), next to the existing
-event-type checks for `es-source-index` and `es-deleted-by`:
+checks that require `es-source-index` and `es-deleted-by`:
 
 - `es-ttl` on `projection-entry.upserted` or `.deleted` → reject.
 - `es-deleted-by` on `projection-entry.upserted` → reject.

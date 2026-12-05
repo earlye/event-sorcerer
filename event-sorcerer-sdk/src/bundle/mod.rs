@@ -62,7 +62,9 @@ pub const ES_LINKS: &str = "es-links";
 pub const ES_POSITIONS: &str = "es-positions";
 pub const ES_HOP_COUNT: &str = "es-hop-count";
 /// Per-event: the retention this event asks for, in milliseconds from ingestion. Absent means
-/// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`].
+/// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`]. Gate 1 rejects it
+/// on `projection-entry.upserted` and `projection-entry.deleted`: a row's lifetime comes from its
+/// projection type.
 pub const ES_TTL: &str = "es-ttl";
 /// Per-event, required on every `projection-entry.upserted` and `projection-entry.deleted` part:
 /// the position of the source event that the write was derived from, a non-negative integer. It
