@@ -295,9 +295,13 @@ async fn three_node_convergence_and_leader_failover() {
         "a write to a non-leader node should be rejected, not silently accepted"
     );
 
-    let (resp, _) = submit_on_leader(&members, one_event(b"hello"))
+    let (resp, leader) = submit_on_leader(&members, one_event(b"hello"))
         .await
         .expect("submit");
+    let leader_idx = nodes
+        .iter()
+        .position(|n| n.id == leader.id)
+        .expect("leader is one of our 3 nodes");
     assert!(resp.index > 0);
     assert_eq!(resp.parts.len(), 1);
 
@@ -2027,7 +2031,10 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
     .await
     .expect("the purge was not recorded on every member");
 
-    let (proposed, leader) = on_leader(&members, |leader| async move {
+    // The pass proposes two chunks. If the leader changes between them, the repeat proposes only
+    // the chunk that remains, so the pass's count is not checked here; the tallies below show
+    // both chunks.
+    let (_, leader) = on_leader(&members, |leader| async move {
         PurgeManager::new(leader.node.clone())
             .with_max_events(2)
             .run_once()
@@ -2035,10 +2042,6 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
     })
     .await
     .expect("purge pass");
-    assert_eq!(
-        proposed, 2,
-        "B and A in one chunk, then R and completion in the next"
-    );
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -2228,6 +2231,21 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
     )
     .await
     .expect("submit the request");
+    // Wait until every member records the purge, so that a leader elected from here on has it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut recorded = 0;
+            for n in &nodes {
+                recorded += n.node.ongoing_purges().await.expect("purges").len();
+            }
+            if recorded == nodes.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the purge was not recorded on every member");
     let (proposed, leader) = on_leader(&members, |leader| async move {
         PurgeManager::new(leader.node.clone()).run_once().await
     })
@@ -2352,7 +2370,8 @@ async fn agreed_leader<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
 }
 
 /// How long the `*_on_leader` helpers keep repeating a request that reached a node that was no
-/// longer the leader.
+/// longer the leader. Each attempt can also wait up to 15 s in [`agreed_leader`], which panics on
+/// its own, so this is not an upper bound on the whole call.
 const LEADER_RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Whether `error` is openraft's refusal of a write because this node is not the leader. openraft
@@ -2369,28 +2388,53 @@ fn is_forward_to_leader(error: &anyhow::Error) -> bool {
 ///
 /// On a loaded CI runner a follower can miss enough heartbeats to start an election at any time,
 /// so the leader that a test found earlier may have stepped down by the time it sends a write.
-/// When openraft refuses `request` with `ForwardToLeader`, this waits until the nodes agree on a
-/// leader again and repeats `request` there, until `LEADER_RETRY_DEADLINE` runs out.
-async fn on_leader<'a, T, Fut>(
+/// While `not_the_leader` says that the result is such a refusal, this waits until the nodes agree
+/// on a leader again and repeats `request` there, until `LEADER_RETRY_DEADLINE` runs out.
+///
+/// `request` should make at most one write: when a later write in it is refused, the earlier ones
+/// stay committed, and the repeat starts from the state that they left.
+async fn retry_on_leader<'a, R, Fut>(
     nodes: &[&'a TestNode],
     mut request: impl FnMut(&'a TestNode) -> Fut,
-) -> anyhow::Result<(T, &'a TestNode)>
+    not_the_leader: impl Fn(&R) -> bool,
+) -> (R, &'a TestNode)
 where
-    Fut: std::future::Future<Output = anyhow::Result<T>>,
+    Fut: std::future::Future<Output = R>,
 {
     let deadline = tokio::time::Instant::now() + LEADER_RETRY_DEADLINE;
     loop {
         let leader = agreed_leader(nodes).await;
-        match request(leader).await {
-            Err(e) if is_forward_to_leader(&e) && tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            result => return result.map(|value| (value, leader)),
+        let result = request(leader).await;
+        if !not_the_leader(&result) || tokio::time::Instant::now() >= deadline {
+            return (result, leader);
         }
+        eprintln!(
+            "node {} refused the request as not the leader; retrying",
+            leader.id
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// Submits `bundle` on the current leader of `nodes`; see [`on_leader`].
+/// [`retry_on_leader`] for a request that fails with openraft's `ForwardToLeader` when the node
+/// is not the leader.
+async fn on_leader<'a, T, Fut>(
+    nodes: &[&'a TestNode],
+    request: impl FnMut(&'a TestNode) -> Fut,
+) -> anyhow::Result<(T, &'a TestNode)>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let (result, leader) = retry_on_leader(
+        nodes,
+        request,
+        |result: &anyhow::Result<T>| matches!(result, Err(e) if is_forward_to_leader(e)),
+    )
+    .await;
+    result.map(|value| (value, leader))
+}
+
+/// Submits `bundle` on the current leader of `nodes`; see [`retry_on_leader`].
 async fn submit_on_leader<'a>(
     nodes: &[&'a TestNode],
     bundle: Bundle<'static>,
@@ -2398,29 +2442,27 @@ async fn submit_on_leader<'a>(
     on_leader(nodes, |leader| leader.node.submit_bundle(bundle.clone())).await
 }
 
-/// [`post_admin`] on the leader that every node in `nodes` names. While the node that it reaches
-/// answers that it is not the leader (a 307, or a 503 when it knows no leader), this waits until
-/// the nodes agree on a leader again and repeats the request there, until
-/// `LEADER_RETRY_DEADLINE` runs out. Returns the status, the response text, and the node that
-/// answered.
+/// [`post_admin`] on the leader that every node in `nodes` names, repeated by
+/// [`retry_on_leader`] while the node that it reaches answers that it is not the leader (a 307, or
+/// a 503 when it knows no leader address). Returns the status, the response text, and the node
+/// that answered.
 async fn post_admin_on_leader<'a>(
     nodes: &[&'a TestNode],
     op: &str,
     body: &impl serde::Serialize,
 ) -> (reqwest::StatusCode, String, &'a TestNode) {
-    let deadline = tokio::time::Instant::now() + LEADER_RETRY_DEADLINE;
-    loop {
-        let leader = agreed_leader(nodes).await;
-        let (status, text) = post_admin(&leader.addr, op, body).await;
-        let not_the_leader = matches!(
-            status,
-            reqwest::StatusCode::TEMPORARY_REDIRECT | reqwest::StatusCode::SERVICE_UNAVAILABLE
-        ) && text.contains("has to forward request to");
-        if !not_the_leader || tokio::time::Instant::now() >= deadline {
-            return (status, text, leader);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let ((status, text), leader) = retry_on_leader(
+        nodes,
+        |leader| post_admin(&leader.addr, op, body),
+        |(status, text): &(reqwest::StatusCode, String)| {
+            matches!(
+                *status,
+                reqwest::StatusCode::TEMPORARY_REDIRECT | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ) && text.contains("has to forward request to")
+        },
+    )
+    .await;
+    (status, text, leader)
 }
 
 /// POSTs a JSON body to one of `addr`'s admin routes for `GROUP`, `/cluster/{GROUP}/{op}`, and
@@ -2903,6 +2945,8 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     // answers, so only the preflight's time limit ends the request.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let silent_url = format!("http://{}/raft", silent.local_addr().expect("addr"));
+    // Wait for the leader first, so that the time limit below measures only the request.
+    agreed_leader(&group).await;
     let started = std::time::Instant::now();
     let (status, body, _) = tokio::time::timeout(
         Duration::from_secs(8),
