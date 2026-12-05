@@ -13,9 +13,11 @@ use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::document::MAX_HEADER_BYTES;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::storage::PROJECTION_FEED_CAPACITY;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::topic::REGISTRY_TYPE;
+use event_sorcerer_sdk::topic::TOPIC_CREATED;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use futures::SinkExt;
@@ -1369,6 +1371,45 @@ async fn an_events_subscription_ends_with_wrong_kind_when_its_topic_becomes_a_pr
     assert_eq!(header(&caught_up, "es-meta-sub"), "s1");
 }
 
+/// An `events` subscription ends with `wrong-kind` when its topic's `topic.created` is lost
+/// because the connection fell behind the projection feed. One applied bundle creates the topic
+/// as a projection type and then writes more rows than the feed holds, all announced before the
+/// idle connection wakes, so the registry write is overwritten and only the look-up that follows
+/// the lag can end the subscription.
+#[tokio::test]
+async fn an_events_subscription_ends_with_wrong_kind_after_the_feed_lags_past_its_topic_created() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "gadgets"),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, TOPIC_CREATED);
+    headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, GROUP);
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    let created = serde_json::json!({ "name": "gadgets", "asProjection": true });
+    let mut parts = vec![Part::new(headers, created.to_string().into_bytes())];
+    parts.extend(
+        sorted_ids(PROJECTION_FEED_CAPACITY + 64)
+            .iter()
+            .map(|id| upserted(id, 1, "x")),
+    );
+    common::post_applied(&server.addr, GROUP, &parts).await;
+    assert_error(&receive(&mut socket).await, "wrong-kind", "s1");
+}
+
 /// An `events` subscription to a topic that does not exist yet stays open when the topic is
 /// auto-created as an event topic, and when another topic is: the registry writes agree with its
 /// kind or are for another topic, so it delivers the event.
@@ -1403,6 +1444,7 @@ async fn an_events_subscription_survives_the_auto_create_of_its_topic() {
 async fn a_projections_subscription_ends_with_wrong_kind_when_its_topic_becomes_an_event_topic() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
+    // Creates the registry, without which publishing to `gadgets` writes no registry row.
     common::declare_projection_type(&server.addr, GROUP, WIDGETS).await;
     let mut socket = server.connect().await;
     subscribe(

@@ -1766,51 +1766,78 @@ async fn a_lagging_member_catches_up_from_a_streamed_checkpoint() {
     }
 }
 
-/// A follower that has not applied a projection type's `topic.created` takes a `projections`
-/// subscribe to the type. It sends `caught-up` with no rows, and then the type's rows once it
-/// catches up (ADR 0017). A gate on the follower's RAFT routes holds it behind, and a long
-/// election timeout keeps it from standing for election while it hears nothing from the leader.
-#[tokio::test]
-async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let gate = Arc::new(AtomicBool::new(false));
-    let ports = [19991, 19992, 19993];
+/// Three nodes on `ports`, each with `checkpoints`, bootstrapped into one group. The third is the
+/// follower that `gate` holds behind: while the gate is closed, its RAFT routes answer 503, and
+/// a long election timeout keeps it from standing for election while it hears nothing from the
+/// leader. Returns the nodes and the leader's index, once the follower has applied what the
+/// leader has. The gate is left open.
+async fn spawn_with_gated_follower(
+    root: &Path,
+    ports: [u16; 3],
+    checkpoints: CheckpointPolicy,
+    gate: &Arc<AtomicBool>,
+) -> (Vec<TestNode>, usize) {
     let mut nodes = Vec::new();
     for (i, port) in ports.into_iter().enumerate() {
-        let options = if i == 2 {
-            NodeOptions {
-                raft_timeouts: RaftTimeouts {
-                    heartbeat_interval_millis: 100,
-                    election_timeout_min_millis: 60_000,
-                    election_timeout_max_millis: 120_000,
-                },
-                raft_gate: Some(gate.clone()),
-                ..NodeOptions::default()
-            }
-        } else {
-            NodeOptions::default()
+        let mut options = NodeOptions {
+            checkpoints,
+            ..NodeOptions::default()
         };
-        let root = dir.path().join(port.to_string());
+        if i == 2 {
+            options.raft_timeouts = RaftTimeouts {
+                heartbeat_interval_millis: 100,
+                election_timeout_min_millis: 60_000,
+                election_timeout_max_millis: 120_000,
+            };
+            options.raft_gate = Some(gate.clone());
+        }
         nodes.push(
-            spawn_node_with_options(Uuid::now_v7(), port, &root, "/raft", options)
-                .await
-                .expect("open node"),
+            spawn_node_with_options(
+                Uuid::now_v7(),
+                port,
+                &root.join(port.to_string()),
+                "/raft",
+                options,
+            )
+            .await
+            .expect("open node"),
         );
     }
-    let leader = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await;
-    let follower = &nodes[2];
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+    let leader = nodes
+        .iter()
+        .position(|node| node.id == leader_id)
+        .expect("leader");
     assert_ne!(
-        leader.id, follower.id,
+        leader, 2,
         "the node with the long election timeout never stands for election"
     );
     let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while applied(follower) < applied(leader) {
+        while applied(&nodes[2]) < applied(&nodes[leader]) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("the follower never applied the bootstrap entries");
+    (nodes, leader)
+}
+
+/// A follower that has not applied a projection type's `topic.created` takes a `projections`
+/// subscribe to the type. It sends `caught-up` with no rows, and then the type's rows once it
+/// catches up (ADR 0017).
+#[tokio::test]
+async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (nodes, leader) = spawn_with_gated_follower(
+        dir.path(),
+        [19991, 19992, 19993],
+        CheckpointPolicy::default(),
+        &gate,
+    )
+    .await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
 
     gate.store(true, Ordering::SeqCst);
     common::declare_projection_type(&leader.addr, GROUP, common::WIDGETS).await;
@@ -1874,47 +1901,9 @@ async fn a_checkpoint_install_ends_a_subscription_whose_kind_it_contradicts() {
         every_entries: 5,
         keep_entries: 0,
     };
-    let ports = [19994, 19995, 19996];
-    let mut nodes = Vec::new();
-    for (i, port) in ports.into_iter().enumerate() {
-        let options = if i == 2 {
-            NodeOptions {
-                checkpoints,
-                raft_timeouts: RaftTimeouts {
-                    heartbeat_interval_millis: 100,
-                    election_timeout_min_millis: 60_000,
-                    election_timeout_max_millis: 120_000,
-                },
-                raft_gate: Some(gate.clone()),
-                ..NodeOptions::default()
-            }
-        } else {
-            NodeOptions {
-                checkpoints,
-                ..NodeOptions::default()
-            }
-        };
-        let root = dir.path().join(port.to_string());
-        nodes.push(
-            spawn_node_with_options(Uuid::now_v7(), port, &root, "/raft", options)
-                .await
-                .expect("open node"),
-        );
-    }
-    let leader = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await;
-    let follower = &nodes[2];
-    assert_ne!(
-        leader.id, follower.id,
-        "the node with the long election timeout never stands for election"
-    );
-    let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while applied(follower) < applied(leader) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the follower never applied the bootstrap entries");
+    let (nodes, leader) =
+        spawn_with_gated_follower(dir.path(), [19994, 19995, 19996], checkpoints, &gate).await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
 
     gate.store(true, Ordering::SeqCst);
     let behind = follower.node.metrics().last_log_index.expect("a log");

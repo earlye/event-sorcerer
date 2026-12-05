@@ -21,12 +21,13 @@ The client gets no sign that anything is wrong.
 - A new error code, `wrong-kind`, ends a subscription whose stated kind
   contradicts the topic: at subscribe time if the member already knows the
   topic, and later when it applies a contradicting registry write (a
-  `topic.created`, or a topic auto-create on publish). This applies to both `events` and `projections` subscriptions.
+  `topic.created`, or a topic auto-create on publish).
 - Notification: the member broadcasts registry writes on its projection feed;
-  each connection holds one receiver per group and passes `es_topics` upserts
-  to its subscriptions; each subscription checks its own kind. After a
-  checkpoint install (`Replaced`) or a lagged receiver, every topic
-  subscription re-validates against the registry.
+  each connection holds one receiver per group that it has topic
+  subscriptions in, and passes `es_topics` upserts to those subscriptions;
+  each subscription checks its own kind. After a checkpoint install
+  (`Replaced`), a lagged receiver, or a registry write that cannot be read,
+  every topic subscription looks its topic up in the registry again.
 - Tests: update existing subscribes for the new header; cover `malformed`,
   `wrong-kind` at subscribe and later, a `projections` subscribe before the
   type exists, and a cluster test where a lagging follower takes a

@@ -22,8 +22,8 @@ wrong. A subscribe to a type that didn't exist yet failed in the same silent way
 ## Decision
 
 - The header is required on every subscribe. A subscribe without it is
-  `malformed`. A whole-group subscription (no `es-meta-topic`) must say
-  `events`; `projections` without a topic is `malformed`.
+  `malformed`. A whole-group subscription (no `es-meta-topic`) that says
+  `projections` is `malformed`.
 - A `projections` subscription to a type that the member doesn't know reads an
   empty snapshot, sends `caught-up`, and streams the type's writes as they
   apply. In a group that has no topic registry, no projection type can ever be
@@ -36,8 +36,9 @@ wrong. A subscribe to a type that didn't exist yet failed in the same silent way
   list.
 - The member broadcasts registry writes to its connections, and each connection
   passes them to its subscriptions; each subscription checks its own kind. After
-  a checkpoint install, or when a connection falls behind the feed, every topic
-  subscription looks its topic up in the registry again.
+  a checkpoint install, when a connection falls behind the feed, or when a
+  registry write on the feed cannot be read, every topic subscription looks its
+  topic up in the registry again.
 
 ## Rejected alternatives
 

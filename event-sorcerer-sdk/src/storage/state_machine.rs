@@ -309,7 +309,8 @@ impl StateMachineStore {
     }
 
     /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
-    /// out tombstones.
+    /// out tombstones. A type whose table does not exist yet, because this member has not applied
+    /// its `topic.created` or no one has created it, has no rows.
     pub async fn read_projection_page(
         &self,
         projection_type: &ProjectionType,
@@ -317,6 +318,9 @@ impl StateMachineStore {
         limit: u64,
     ) -> anyhow::Result<Vec<ProjectionRow>> {
         let conn = self.db.read().await?;
+        if !projection::table_exists_for(&conn, projection_type)? {
+            return Ok(Vec::new());
+        }
         projection::read_rows(&conn, projection_type, after, limit).map_err(anyhow::Error::from)
     }
 
@@ -1864,6 +1868,21 @@ pub(crate) mod tests {
             .read_projection_rows(&ProjectionType::new_or_registry(name).expect("name"))
             .await
             .expect("read rows")
+    }
+
+    /// A page of a type that has no table yet is empty, not an error, so that a row subscription
+    /// to a type that this member does not know yet can send its empty snapshot (ADR 0017).
+    #[tokio::test]
+    async fn a_page_of_a_type_with_no_table_is_empty() {
+        let store = open(&scratch_storage());
+        let unknown = ProjectionType::new("widgets").expect("name");
+        assert_eq!(
+            store
+                .read_projection_page(&unknown, None, 10)
+                .await
+                .expect("read page"),
+            Vec::new()
+        );
     }
 
     /// A checkpoint carries every table that the registry lists, the registry's own included,

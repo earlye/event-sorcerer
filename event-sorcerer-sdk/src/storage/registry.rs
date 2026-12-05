@@ -82,8 +82,8 @@ pub(crate) fn read_loaded(conn: &Conn, name: &str) -> Result<Option<RegistryRow>
         .map_err(|e| corrupt(name, e))
 }
 
-/// Does registry row `row`, as the projection feed carries it, make its topic (the row's id) a
-/// projection type?
+/// Does registry row `row`, as the projection feed carries it, make its topic a projection type?
+/// A registry row's id is its topic's name; see the module doc.
 pub fn row_is_projection(row: &ProjectionRow) -> Result<bool, LimboError> {
     serde_json::from_slice::<RegistryRow>(&row.body)
         .map(|registry_row| registry_row.as_projection)
