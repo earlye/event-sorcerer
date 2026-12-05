@@ -88,6 +88,7 @@ async fn serve(storage_root: &Path) -> Server {
             None,
             None,
             api::routes::DEFAULT_SUBSCRIPTION_LAG_LIMIT,
+            api::routes::DEFAULT_WS_UNTIL_GRACE,
         )
     })
     .await

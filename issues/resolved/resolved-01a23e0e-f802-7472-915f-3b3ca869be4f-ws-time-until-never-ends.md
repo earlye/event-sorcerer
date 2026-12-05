@@ -26,6 +26,13 @@ the range can be dropped in two ways:
 
 This affects options 1 and 2 below.
 
+## Decision
+
+Option 1, with the grace period set by `--ws-until-grace-millis` /
+`EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS` (default 5000; 0 allowed, which gives
+option 2's behaviour). Record the choice and the publish-ordering point in
+ADR 0012, in vision.md, and in the `ws.rs` module doc. See the Grill Log.
+
 ## Options
 
 1. **Event or timer with a grace period, whichever comes first.** Send `end`
@@ -68,12 +75,21 @@ optimization is to hand publishes to raft in order without waiting for each
 commit.
 
 Neither point is in `docs/adr/0012-one-multiplexed-websocket-per-client.md` or
-vision.md yet. Whoever picks an option should record the choice, and the
-publish-ordering point, in one of them.
+vision.md yet. The fix records both points in each of them.
 
 ## Relevant files
 
 - `api/src/routes/ws.rs` — the subscription bounds (module doc near line 60),
   `UNTIL`, and the `wake_at` timer in the connection loop.
 - `docs/adr/0012-one-multiplexed-websocket-per-client.md`
-- `vision.md` — "Subscribing".
+- `vision.md` — has no "Subscribing" heading; the subscription text is spread
+  across the document.
+- `api/src/cli.rs` — server flags.
+
+## Grill Log
+
+### 2026-12-04
+
+- Q: Which option? — A: Option 1: end on the first of an event stamped after `until` or the local clock passing `until` plus a grace period; on the timer, read once more up to `last_applied`, send events at or before `until`, then `end`.
+- Q: How is the grace period set? — A: A clap flag `--ws-until-grace-millis` / `EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS`, default 5000, 0 allowed (gives option 2).
+- Q: Where is the decision recorded? — A: In ADR 0012 (a paragraph in the subscriptions section, and a new section on publishes running in order on one connection), in vision.md (one of the first things most people read), and in the `ws.rs` module doc.
