@@ -44,3 +44,9 @@ The per-write variant is a separate question, tracked in
 ## Next steps
 
 Needs a grill.
+
+## Grill Log
+
+### 2026-12-05
+
+- Q: How does a bypassed write reach the other members? (There is no channel between members outside RAFT today.) — A: Leader-only. A follower refuses a bypass write with 503, as it does a consensus write. The leader writes through the ordering guard, then pushes the row to each follower over a new peer route outside the log, best-effort. A follower that misses a push recovers the row at its next checkpoint install. A leader change can lose rows that were not yet pushed. Recorded in `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`.
