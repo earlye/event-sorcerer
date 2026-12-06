@@ -10,7 +10,7 @@ covers health rules about a node's resources, such as "node X has used 90% of
 its RAM".
 
 - Samples carry only raft metrics today (`Sample::from_metrics`,
-  `event-sorcerer-sdk-metrics/src/sample.rs:151`). They have no RAM, CPU or
+  `event-sorcerer-sdk-metrics/src/sample.rs:151@bff7980`). They have no RAM, CPU or
   disk figures. So the emitter (`event-sorcerer-sdk-metrics/src/emitter.rs`)
   would first need to collect host statistics.
 - The rules need a format, which includes deciding where thresholds are
