@@ -46,8 +46,10 @@ after the watchdog's event still orders correctly.
   `RaftMetrics` (openraft 0.9.24) does expose `millis_since_quorum_ack`
   and a per-follower `replication` map. A per-follower heartbeat
   timestamp may need openraft 0.10 (unconfirmed).
-- Note: the user intends the watchdog to check more than liveness, for
-  example "node X has used 90% of its RAM". Samples carry only raft
-  metrics today, so that would need host statistics in the emitter and
-  a rule format. Whether that belongs in this issue or a separate one is
-  still open.
+- Q: The user wants the watchdog to check more than liveness, for
+  example "node X has used 90% of its RAM". Should this issue grow to
+  cover threshold rules? — A: No, split it. This issue covers liveness
+  only: a silent node times out without needing another node's sample.
+  Threshold rules (host statistics in samples, a rule format, how a
+  verdict is reported) go in a separate issue, filed through
+  event-sorcerer-secretary.
