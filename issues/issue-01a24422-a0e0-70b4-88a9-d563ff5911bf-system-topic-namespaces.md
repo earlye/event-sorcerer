@@ -41,3 +41,4 @@ Whatever is decided applies to both `metrics` and `health`.
 ### 2026-12-05
 
 - Q: Prefix convention (`metrics_*`), an `es_` exception for the metrics crate, or a real `{ namespace }` attribute on topics? — A: A real namespace attribute. Future system crates, community crates and user crates each need their own unique namespace, which a naming convention cannot guarantee.
+- Q: Is the namespace a separate field (header, registry body, `es_events` column, route segment) or part of the topic name? — A: Part of the name, as `{namespace}.{name}` (for example `metrics.health`). A name without a dot is in the user's default namespace; `es` is the core's namespace, which `es.evict` already fits. The header, registry key, event column and route stay a single string.
