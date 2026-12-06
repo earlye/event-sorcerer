@@ -33,6 +33,12 @@ after the watchdog's event still orders correctly.
   event, and whether the leader's own sample already acts as the tick,
   depend on where the projector runs.
 
+## Related
+
+- `issues/issue-01a24cb0-ad92-75f1-86f7-4708ad001b8c-health-rules-beyond-liveness.md`:
+  threshold rules such as "node X has used 90% of its RAM", split out of
+  this issue during the grill.
+
 ## Grill Log
 
 ### 2026-12-05
