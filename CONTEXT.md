@@ -113,6 +113,17 @@ that topic, like any other event, and a client reads it — or subscribes
 to it — as that topic's entries. A write replaces the entity's current
 state rather than adding to a history. It goes through consensus unless
 its projection type opts out.
+
+**Bypassed write**:
+A write to a projection type registered with `consensus: bypass`. It
+skips the RAFT log but not the leader: the leader stamps it, stores it
+through the ordering guard, and pushes the stored row to each follower
+outside the log, on a best-effort basis. A follower that misses a push
+gets the row back at its next checkpoint install, and a leader change
+can lose rows that were not yet pushed. A bypassed write carries the
+header `es-consensus: bypass`. TTL expiry of a bypassed row still goes
+through the log, so the resulting tombstone is not a bypassed write.
+_Avoid_: "unreplicated write" (it is replicated, just not through the log)
 _Avoid_: snapshot (retired — see Flagged ambiguities); "projection
 type" as something separate from a topic
 
@@ -430,9 +441,10 @@ read: everything that is a deterministic function of the log prefix.
 The line is **what the log determined**, not where the bytes physically
 live. An event's body and headers arrived through the log, so they are
 apply-visible wherever a member happened to store them — including in a
-file. All projection state is apply-visible regardless of placement
+file. Projection state is apply-visible regardless of placement
 tier, since a projection write is itself an ordinary event
-(`projection-entry.upserted`) demuxed by `apply()`. What is *not*
+(`projection-entry.upserted`) demuxed by `apply()`. The one exception
+is a **Bypassed write**, which never reaches `apply()`. What is *not*
 apply-visible is how this member stored things and what else is
 happening to it: paths, mounts, inodes, permissions, size-on-disk,
 mtime, storage shape (exploded vs. compact), the orphan-reaper's
