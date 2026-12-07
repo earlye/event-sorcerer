@@ -268,16 +268,19 @@ pub struct Cli {
     /// metrics.
     ///
     /// Each sample is a `metrics.sampled` event in the group's `metrics` topic. A node also
-    /// samples at once when its role, its leader or the membership changes. A follower posts its
-    /// samples to the leader's `/events/v1/{group}`. While this node leads a group, it also runs
-    /// that group's health projector, which keeps one row per node in the `health` projection
-    /// and rewrites a node's row whenever its health changes. The sampler and the projector are
-    /// both best-effort: a sample or a health write that cannot be delivered is logged and
-    /// dropped. The `health` projection type needs the group's topic registry (`es_topics`,
-    /// declared in the bootstrap bundle). The projector declares the type itself. In a group
-    /// without a registry, it logs a warning and writes nothing. A narrowed
-    /// `--allowed-event-kinds` must include `metrics.sampled`, or the leader refuses followers'
-    /// samples; the health rows never pass through that check.
+    /// samples at once when its role, its leader or the membership changes. Every member also
+    /// runs each group's health projector, which keeps one row per node in the `health`
+    /// projection and rewrites a node's row whenever its health changes. A follower posts its
+    /// samples and its health writes to the leader's `/events/v1/{group}`. The sampler and the
+    /// projector are both best-effort: a sample or a health write that cannot be delivered is
+    /// logged and dropped. The `health` projection type needs the group's topic registry
+    /// (`es_topics`, declared in the bootstrap bundle). The projector declares the type itself.
+    /// In a group without a registry, it logs a warning and writes nothing. A narrowed
+    /// `--allowed-event-kinds` applies to what followers post: without `metrics.sampled` the
+    /// leader refuses followers' samples, and without `projection-entry.upserted`,
+    /// `projection-entry.deleted` and `topic.created` it refuses their health writes. Refused
+    /// health writes are dropped, which does no harm, because the leader's own projector writes
+    /// locally, outside that check, and keeps the rows up to date.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_INTERVAL_SECS",

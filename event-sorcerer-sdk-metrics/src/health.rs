@@ -26,16 +26,39 @@
 //!   the `es-id` of the held leader sample.
 //!
 //! Every write's `es-source-index` is the projector's `last_applied` raft index at the time of
-//! the write, and the fold behind it holds exactly the `metrics` events at or below that index:
-//! events applied after `last_applied` was read wait for the next catch-up. So two projectors
-//! that stamp the same index write the same rows, whichever member they run on.
-//! Each write is itself a later log entry, so the index grows across writes, rebuilds and
-//! leader changes, and the SDK's ordering guard does not drop a newer verdict. A projector that
-//! has not yet applied another member's last write may have its writes refused. It then reads
-//! the rows again and rewrites them once it catches up. A node's own sample index
-//! would not work: an `Up` and a later `Down` can come from the same sample, and the guard would
-//! drop the `Down`. Nothing looks up the log entry at that index, so it does not matter if that
-//! entry has since expired.
+//! the write. Each write is itself a later log entry, so the index grows across writes, rebuilds
+//! and leader changes, and the SDK's ordering guard does not drop a newer verdict. A projector
+//! that has not yet applied another member's last write may have its writes refused. It then
+//! reads the rows again and rewrites them once it catches up. A node's own sample index would not
+//! work: an `Up` and a later `Down` can come from the same sample, and the guard would drop the
+//! `Down`. Nothing looks up the log entry at that index, so it does not matter if that entry has
+//! since expired.
+//!
+//! # Why every member can run it
+//!
+//! Projectors on several members write the same rows without fighting over them, because the
+//! rows that a projector writes depend only on the log up to the index that it stamps on them:
+//!
+//! - each catch-up folds only the `metrics` events at or below that index; events applied after
+//!   `last_applied` was read wait for the next catch-up;
+//! - the fold drops a sample once its `delete_after` is below the newest `ingested_at` folded,
+//!   the same `<` that storage's TTL chunks use against their own cutoff. A projector that has
+//!   run since before a sample expired therefore holds the same samples as one that rebuilt
+//!   after the sample was evicted, and does not keep writing `role`, `term` and
+//!   `current_leader` from a sample that the other can no longer read.
+//!
+//! The SDK's ordering guard then keeps the row with the highest `es-source-index`, and a
+//! projector that reads a row written at a higher index than its own finds it equal to its own
+//! verdict once it has caught up, so it writes nothing.
+//!
+//! Two gaps remain, and both are short-lived. A TTL chunk's cutoff is the `ingested_at` of the
+//! chunk's own entry, which can be later than the newest sample, so storage can evict a sample up
+//! to one sampling interval before the fold drops it. A projector that rebuilds inside that
+//! window holds one sample fewer than the others until the next sample arrives, and until then
+//! the two may rewrite each other's row for that node. And the `es-deleted-by` of a tombstone
+//! names the leader sample held when the fold first saw the node outside the membership; if that
+//! sample has expired, a rebuilt projector names a later one. A tombstone is written only over a
+//! live row, so that difference causes at most one extra write.
 //!
 //! The projector reads the rows back with `read_projection_page` and writes a row only when a
 //! node's [`NodeHealth`] differs from it or the row is not a valid health row for this group,
@@ -49,9 +72,8 @@
 //! The projector is External tier: it turns the metrics events it has observed into state as of
 //! that moment, so it can run anywhere that can read the group. Where it runs is the embedder's
 //! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]; `api` runs it on every member
-//! with [`always`], and a follower's writes are forwarded to the leader. Projectors on different
-//! members do not conflict: the SDK's ordering guard keeps the row with the highest
-//! `es-source-index`, and rows hold nothing local to the member that wrote them.
+//! with [`always`], and a follower's writes are forwarded to the leader (see "Why every member can
+//! run it" above).
 //!
 //! Each time it becomes active it rebuilds: it folds the whole `metrics` topic, then compares the
 //! result with the rows. On every later change it folds the `metrics` events past its cursor and
@@ -213,12 +235,25 @@ impl HealthConfig {
     }
 }
 
-/// One folded sample, with the `es-id` and `ingested_at` of the event that carried it.
+/// One folded sample, with the `es-id`, `ingested_at` and `delete_after` of the event that
+/// carried it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folded {
     pub sample: Sample,
     pub id: Uuid,
     pub ingested_at: i64,
+    /// When storage may evict the event, in milliseconds since the Unix epoch on the leader's
+    /// clock; `None` when it is never evicted.
+    pub delete_after: Option<i64>,
+}
+
+impl Folded {
+    /// Whether storage may already have evicted this sample's event, measured against `now`, an
+    /// `ingested_at`. Storage evicts a row whose `delete_after` is below the cutoff, never one
+    /// at it.
+    fn expired(&self, now: i64) -> bool {
+        self.delete_after.is_some_and(|at| at < now)
+    }
 }
 
 /// The samples folded so far: each node's latest, the latest leader view, and the nodes that it
@@ -251,7 +286,13 @@ impl HealthFold {
     /// for another group is ignored. A leader view counts only in a sample whose role is leader,
     /// and one from an older term than the one held is ignored: a deposed leader's last sample
     /// can still reach the new leader.
-    pub fn fold(&mut self, sample: Sample, id: Uuid, ingested_at: i64) {
+    ///
+    /// Then drops every held sample whose `delete_after` is below the newest `ingested_at`
+    /// folded, so that the fold holds what a rebuild from storage would read (see the module
+    /// doc, "Why every member can run it"). A node with no sample left is dropped from
+    /// [`Self::latest`] and [`Self::removed`]. An expired leader view is no longer held, and
+    /// [`Self::removed`] is emptied with it.
+    pub fn fold(&mut self, sample: Sample, id: Uuid, ingested_at: i64, delete_after: Option<i64>) {
         if sample.group_id != self.group_id {
             return;
         }
@@ -260,6 +301,7 @@ impl HealthFold {
             sample,
             id,
             ingested_at,
+            delete_after,
         };
         let node_id = folded.sample.node_id;
         if folded.sample.leader_view.is_some()
@@ -284,6 +326,28 @@ impl HealthFold {
             }
         }
         self.latest.insert(node_id, folded);
+        self.expire();
+    }
+
+    /// Drops every held sample that storage may already have evicted, measured against the
+    /// newest `ingested_at` folded.
+    fn expire(&mut self) {
+        let Some(now) = self.newest_at else {
+            return;
+        };
+        self.latest.retain(|_, folded| !folded.expired(now));
+        // When samples share one TTL, every earlier leader sample has expired too, so a rebuild
+        // would hold no leader view and would leave no node out of the membership.
+        if self
+            .leader
+            .as_ref()
+            .is_some_and(|leader| leader.expired(now))
+        {
+            self.leader = None;
+            self.removed.clear();
+        }
+        let latest = &self.latest;
+        self.removed.retain(|node, _| latest.contains_key(node));
     }
 
     /// Each node's latest own sample.
@@ -607,7 +671,7 @@ impl Follow {
             };
             match Sample::decode(&event.body) {
                 Ok(sample) => {
-                    fold.fold(sample, id, event.ingested_at);
+                    fold.fold(sample, id, event.ingested_at, event.delete_after);
                     folded = true;
                 }
                 Err(e) => {
@@ -615,8 +679,8 @@ impl Follow {
                 }
             }
         };
-        self.metrics_cursor =
-            read_all(node, METRICS_TOPIC, self.metrics_cursor, source_index, each).await?;
+        let read_page = |after| node.read_after(Some(METRICS_TOPIC), after, PAGE);
+        self.metrics_cursor = read_all(read_page, self.metrics_cursor, source_index, each).await?;
         if !(folded || self.recheck) || self.fold.newest_at().is_none() {
             return Ok(());
         }
@@ -722,17 +786,21 @@ fn row_health(group_id: GroupId, node_id: NodeId, body: &[u8]) -> Option<NodeHea
     Some(record.health)
 }
 
-/// Pages through `topic` past `after`, up to and including log index `up_to`, handing each event
-/// to `each`. Returns the position of the last event handed over, or `after` when there was none.
-async fn read_all(
-    node: &EventSorcererNode,
-    topic: &str,
+/// Pages past `after` with `read_page`, which returns at most [`PAGE`] events past a position,
+/// and hands each event up to and including log index `up_to` to `each`. Returns the position of
+/// the last event handed over, or `after` when there was none.
+async fn read_all<F, Page>(
+    mut read_page: F,
     mut after: Option<Position>,
     up_to: u64,
     mut each: impl FnMut(StoredEvent),
-) -> anyhow::Result<Option<Position>> {
+) -> anyhow::Result<Option<Position>>
+where
+    F: FnMut(Option<Position>) -> Page,
+    Page: std::future::Future<Output = anyhow::Result<Vec<StoredEvent>>>,
+{
     loop {
-        let page = node.read_after(Some(topic), after, PAGE).await?;
+        let page = read_page(after).await?;
         let full = page.len() as u64 == PAGE;
         for event in page {
             if event.log_index > up_to {
@@ -824,7 +892,7 @@ mod tests {
     fn feed(fold: &mut HealthFold, sample: Sample) {
         let at = sample.sampled_at;
         let event = event_id(&sample);
-        fold.fold(sample, event, at);
+        fold.fold(sample, event, at, None);
     }
 
     fn header<'a>(part: &'a Part<'_>, name: &str) -> Option<&'a str> {
@@ -841,6 +909,7 @@ mod tests {
             sample(3, 601_000, Role::Follower),
             Uuid::from_u128(3),
             1_100,
+            None,
         );
 
         assert_eq!(
@@ -994,6 +1063,127 @@ mod tests {
 
         assert_eq!(fold.removed(), &BTreeMap::from([(id(4), leader_id)]));
         assert!(!fold.health().contains_key(&id(4)));
+    }
+
+    const TTL: i64 = 60_000;
+
+    /// Like [`feed`], with a `delete_after` of [`TTL`] past the sample's `ingested_at`.
+    fn feed_expiring(fold: &mut HealthFold, sample: Sample) {
+        let at = sample.sampled_at;
+        let event = event_id(&sample);
+        fold.fold(sample, event, at, Some(at + TTL));
+    }
+
+    #[test]
+    fn a_sample_is_dropped_once_its_delete_after_is_below_the_newest_ingested_at() {
+        let mut running = HealthFold::new(GROUP, config());
+        feed_expiring(&mut running, leader_sample(1_000, &[], &[(2, 0), (3, 0)]));
+        feed_expiring(&mut running, sample(3, 1_000, Role::Follower));
+        // At its `delete_after`, storage keeps the sample, and so does the fold.
+        feed_expiring(&mut running, leader_sample(61_000, &[], &[(2, 0), (3, 0)]));
+        assert_eq!(running.health()[&id(3)].role, Some(Role::Follower));
+
+        let last = leader_sample(61_001, &[], &[(2, 0), (3, 0)]);
+        feed_expiring(&mut running, last.clone());
+        assert!(!running.latest().contains_key(&id(3)));
+        // The leader still names node 3, so it keeps a row, with no role of its own.
+        assert_eq!(running.health()[&id(3)].role, None);
+
+        // A projector that rebuilt after storage evicted the old samples reads only the last one.
+        let mut rebuilt = HealthFold::new(GROUP, config());
+        feed_expiring(&mut rebuilt, last);
+        assert_eq!(running.health(), rebuilt.health());
+        assert_eq!(running.removed(), rebuilt.removed());
+        assert_eq!(running.newest_at(), rebuilt.newest_at());
+    }
+
+    #[test]
+    fn an_expired_leader_view_is_dropped_with_the_nodes_it_left_out() {
+        let mut running = HealthFold::new(GROUP, config());
+        feed_expiring(&mut running, leader_sample(1_000, &[], &[]));
+        // Node 4 is outside the membership, and its samples never expire.
+        feed(&mut running, sample(4, 1_500, Role::Learner));
+        assert!(running.removed().contains_key(&id(4)));
+
+        let last = sample(2, 61_001, Role::Follower);
+        feed_expiring(&mut running, last.clone());
+        assert!(running.removed().is_empty());
+        let rows = HealthRows {
+            live: [id(4)].into(),
+            ..HealthRows::default()
+        };
+        assert!(
+            running
+                .writes(&rows, 9)
+                .iter()
+                .all(|part| part.headers.get(bundle::ES_EVENT_KIND)
+                    != Some(topic::PROJECTION_ENTRY_DELETED)),
+            "no leader view is held, so nothing is tombstoned"
+        );
+
+        let mut rebuilt = HealthFold::new(GROUP, config());
+        feed(&mut rebuilt, sample(4, 1_500, Role::Learner));
+        feed_expiring(&mut rebuilt, last);
+        assert_eq!(running.health(), rebuilt.health());
+        assert_eq!(running.removed(), rebuilt.removed());
+    }
+
+    /// A stored `metrics.sampled` event at `log_index`, with an empty body.
+    fn stored(log_index: u64) -> StoredEvent {
+        StoredEvent {
+            id: log_index.to_string(),
+            log_index,
+            part: 0,
+            topic: METRICS_TOPIC.to_string(),
+            event_kind: METRICS_SAMPLED.to_string(),
+            headers: Vec::new(),
+            span: bundle::PartSpan::new(0, 0, 0).unwrap(),
+            body: Vec::new(),
+            ingested_at: 0,
+            delete_after: None,
+        }
+    }
+
+    /// Reads `events` past `after` from `read_all`, with `read_page` paging through them as
+    /// `read_after` does, and returns the cursor and the log index of each event handed over.
+    async fn read_up_to(
+        events: &[StoredEvent],
+        after: Option<Position>,
+        up_to: u64,
+    ) -> (Option<Position>, Vec<u64>) {
+        let read_page = |after: Option<Position>| {
+            let page: Vec<StoredEvent> = events
+                .iter()
+                .filter(|event| after.is_none_or(|after| (event.log_index, event.part) > after))
+                .take(PAGE as usize)
+                .cloned()
+                .collect();
+            async move { Ok(page) }
+        };
+        let mut seen = Vec::new();
+        let cursor = read_all(read_page, after, up_to, |event| seen.push(event.log_index))
+            .await
+            .unwrap();
+        (cursor, seen)
+    }
+
+    #[tokio::test]
+    async fn read_all_stops_at_up_to_and_resumes_from_its_cursor() {
+        // More than a page, so that the bound falls on the second page.
+        let events: Vec<StoredEvent> = (1..=PAGE + 10).map(stored).collect();
+
+        let (cursor, seen) = read_up_to(&events, None, PAGE + 5).await;
+        assert_eq!(seen, (1..=PAGE + 5).collect::<Vec<_>>());
+        assert_eq!(cursor, Some((PAGE + 5, 0)));
+
+        let (cursor, seen) = read_up_to(&events, cursor, PAGE + 10).await;
+        assert_eq!(seen, (PAGE + 6..=PAGE + 10).collect::<Vec<_>>());
+        assert_eq!(cursor, Some((PAGE + 10, 0)));
+
+        // A bound below the next event hands nothing over and keeps the cursor.
+        let (cursor, seen) = read_up_to(&events[3..], Some((2, 0)), 3).await;
+        assert!(seen.is_empty());
+        assert_eq!(cursor, Some((2, 0)));
     }
 
     #[test]

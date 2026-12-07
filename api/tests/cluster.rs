@@ -4193,9 +4193,10 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
 }
 
 /// `api::metrics::start` on every member of a three-node group, as `main` runs it: each
-/// follower's samples and health rows reach the leader over the real `POST /events/v1/{group}`
-/// route, and the members' health projectors declare the `health` projection type and keep a
-/// row for every member in it.
+/// follower's samples reach the leader over the real `POST /events/v1/{group}` route, and the
+/// members' health projectors declare the `health` projection type and keep a row for every
+/// member in it. The leader's own projector can write every row here, so
+/// `a_followers_health_projector_writes_through_the_leader` checks the followers' writes.
 #[tokio::test]
 async fn every_member_reports_metrics_and_projects_their_health() {
     use event_sorcerer_sdk::storage::projection::ProjectionWrite;
@@ -4435,6 +4436,139 @@ async fn every_member_reports_metrics_and_projects_their_health() {
     })
     .await
     .expect("the restarted projector reports a stopped follower down");
+}
+
+/// The emitter on every member, and the health projector on one follower only: the follower's
+/// declaration of the `health` projection type and its health rows reach the leader over the
+/// real `POST /events/v1/{group}` route.
+#[tokio::test]
+async fn a_followers_health_projector_writes_through_the_leader() {
+    use api::metrics::HttpForwarder;
+    use event_sorcerer_sdk::topic::ProjectionType;
+    use event_sorcerer_sdk_metrics::always;
+    use event_sorcerer_sdk_metrics::spawn_emitter;
+    use event_sorcerer_sdk_metrics::spawn_health_projector;
+    use event_sorcerer_sdk_metrics::EmitterConfig;
+    use event_sorcerer_sdk_metrics::HealthConfig;
+    use event_sorcerer_sdk_metrics::HealthRecord;
+    use event_sorcerer_sdk_metrics::MetricsForwarder;
+    use event_sorcerer_sdk_metrics::Status;
+    use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = [
+        spawn_node(19406, &dir.path().join("a"), "/raft").await,
+        spawn_node(19407, &dir.path().join("b"), "/raft").await,
+        spawn_node(19408, &dir.path().join("c"), "/raft").await,
+    ];
+    nodes[0]
+        .node
+        .bootstrap(
+            nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.id,
+                        EsNode::new(n.base_url.clone()).expect("valid RAFT URL"),
+                    )
+                })
+                .collect(),
+        )
+        .await
+        .expect("bootstrap");
+    let leader = agreed_leader(&nodes.iter().collect::<Vec<_>>()).await;
+    let term = leader.node.metrics().current_term;
+    let follower = nodes
+        .iter()
+        .find(|n| n.id != leader.id)
+        .expect("a follower");
+
+    let group_id = leader.node.group_id;
+    let part = |kind: &'static str, id: String, body: &str| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id);
+        headers.push(bundle::ES_TOPIC, group_id.to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(headers, body.as_bytes().to_vec())
+    };
+    let response = leader
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                part(group_config::GROUP_CREATED, group_id.to_string(), "{}"),
+                part(
+                    topic::TOPIC_CREATED,
+                    Uuid::now_v7().to_string(),
+                    r#"{"name":"es_topics","asProjection":true}"#,
+                ),
+            ],
+        ))
+        .await
+        .expect("the group's first entry");
+    let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
+    assert_eq!(outcomes, [Outcome::Applied, Outcome::Applied]);
+
+    let interval = Duration::from_millis(500);
+    let forwarder = |node: &Arc<EventSorcererNode>| -> Arc<dyn MetricsForwarder> {
+        Arc::new(HttpForwarder::new(node.clone()).expect("forwarder"))
+    };
+    let _emitters: Vec<_> = nodes
+        .iter()
+        .map(|n| {
+            spawn_emitter(
+                n.node.clone(),
+                forwarder(&n.node),
+                EmitterConfig::every(interval),
+            )
+        })
+        .collect();
+    let _projector = spawn_health_projector(
+        follower.node.clone(),
+        forwarder(&follower.node),
+        HealthConfig::for_interval(interval),
+        always(),
+    );
+
+    let health_type = ProjectionType::new(HEALTH_TOPIC).expect("a projection type name");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let declared = leader
+                .node
+                .projection_type_of(HEALTH_TOPIC)
+                .await
+                .expect("lookup");
+            if declared.is_some() {
+                let rows = leader
+                    .node
+                    .read_projection_page(&health_type, None, 100)
+                    .await
+                    .expect("read the health projection");
+                let up = rows
+                    .iter()
+                    .map(|row| HealthRecord::decode(&row.body).expect("health row decodes"))
+                    .filter(|record| {
+                        record.health.status == Status::Up && record.health.role.is_some()
+                    })
+                    .count();
+                if up == nodes.len() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the follower's projector declares health and writes a row for every member");
+
+    // The rows came through the leader's publish route only if the follower never led.
+    assert_eq!(leader.node.metrics().current_term, term, "the term changed");
+    assert_eq!(
+        follower.node.metrics().current_leader,
+        Some(leader.id),
+        "the follower stayed a follower"
+    );
 }
 
 /// Metrics run from the moment a group has a leader, but write nothing until the group is

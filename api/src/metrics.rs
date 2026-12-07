@@ -1,6 +1,8 @@
 //! `api`'s side of `event-sorcerer-sdk-metrics`: the reference [`MetricsForwarder`] over HTTP, and
 //! starting the emitter and the health projector for one hosted group.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +13,7 @@ use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk_metrics::always;
 use event_sorcerer_sdk_metrics::spawn_emitter;
 use event_sorcerer_sdk_metrics::spawn_health_projector;
+use event_sorcerer_sdk_metrics::AlreadyReported;
 use event_sorcerer_sdk_metrics::EmitterConfig;
 use event_sorcerer_sdk_metrics::EmitterHandle;
 use event_sorcerer_sdk_metrics::HealthConfig;
@@ -31,11 +34,17 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// that the leader serves `api`'s routes at that scheme, host and port, with no path prefix.
 ///
 /// The leader's publish route applies `--allowed-event-kinds`, so a narrowed list must include
-/// `metrics.sampled` for followers' samples to land.
+/// `metrics.sampled` for followers' samples to land, and the health projector's kinds
+/// (`projection-entry.upserted`, `projection-entry.deleted` and `topic.created`) for followers'
+/// health rows to land. A refused follower write is dropped, and the leader's own projector,
+/// which submits locally and so skips that check, still writes the rows. The first refusal is
+/// logged as a warning; later ones fail as [`AlreadyReported`], which callers log quietly.
 pub struct HttpForwarder {
     node: Arc<EventSorcererNode>,
     local: LocalForwarder,
     client: reqwest::Client,
+    /// Whether a refusal by the leader's allow-list has been logged.
+    refusal_reported: AtomicBool,
 }
 
 impl HttpForwarder {
@@ -47,6 +56,7 @@ impl HttpForwarder {
             local: LocalForwarder::new(node.clone()),
             node,
             client,
+            refusal_reported: AtomicBool::new(false),
         })
     }
 
@@ -105,7 +115,16 @@ impl HttpForwarder {
         {
             return Err(NoLeader.into());
         }
-        anyhow::bail!("{url} answered {status}: {text}")
+        let message = format!("{url} answered {status}: {text}");
+        // The leader's allow-list refuses the same kinds on every delivery, so only the first
+        // refusal is a warning.
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && text.contains(crate::routes::KIND_NOT_ALLOWED)
+            && self.refusal_reported.swap(true, Ordering::Relaxed)
+        {
+            return Err(AlreadyReported(message).into());
+        }
+        anyhow::bail!(message)
     }
 }
 
@@ -183,10 +202,8 @@ pub struct GroupMetrics {
 /// on each sample as its `es-ttl` unless it is `None`) and the health projector.
 ///
 /// Every member runs the projector, and both pieces write through the same [`HttpForwarder`], so
-/// that a follower's samples and health rows reach the leader. This is safe because `upsert_row`
-/// drops any row write whose `es-source-index` is not newer than the stored row's, and a row
-/// holds nothing local to the member that computed it: two members that have applied the same
-/// index fold the same samples and write the same rows, so the most up-to-date verdict wins.
+/// that a follower's samples and health rows reach the leader. [`event_sorcerer_sdk_metrics::health`]
+/// explains why projectors on several members do not fight over the rows.
 pub fn start(
     node: Arc<EventSorcererNode>,
     interval: Duration,

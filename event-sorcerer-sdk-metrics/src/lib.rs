@@ -37,6 +37,7 @@ pub use emitter::EmitterConfig;
 pub use emitter::EmitterHandle;
 pub use forwarder::check_outcomes;
 pub use forwarder::is_routine;
+pub use forwarder::AlreadyReported;
 pub use forwarder::LocalForwarder;
 pub use forwarder::MetricsForwarder;
 pub use forwarder::NoLeader;

@@ -90,11 +90,10 @@ The reasons:
 - **The health projector runs on every member.** (Amended 2026-12-07; it previously ran only
   while its node led.) `api` starts it with `always()`, and a follower's row writes are
   forwarded to the leader over the same `HttpForwarder` as its samples. Running it on several
-  members is safe: the ordering guard in `upsert_row` drops a row write whose
-  `es-source-index` is not newer than the stored row's, and a row holds nothing local to the
-  member that computed it. Each catch-up folds only the `metrics` events at or below the
-  index it stamps, so two members that stamp the same index write the same rows, and the
-  verdict from the member that has applied the most wins.
+  members is safe because the rows that a projector writes depend only on the log up to the
+  index that it stamps on them, so the ordering guard in `upsert_row` keeps the verdict of the
+  member that has applied the most. The module doc of `event_sorcerer_sdk_metrics::health`
+  ("Why every member can run it") gives the argument and its two short-lived gaps.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
   has no samples and no health rows. Metrics are for monitoring and troubleshooting groups

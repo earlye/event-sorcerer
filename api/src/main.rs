@@ -81,9 +81,10 @@ async fn main() -> anyhow::Result<()> {
                  checkpoint policy still compacts it"
             );
         }
-        // Opt-in metrics (`event-sorcerer-sdk-metrics`): every member samples itself, and the
-        // leader also keeps the group's `health` projection, one row per node. That needs the
-        // group's topic registry; without one the projector logs a warning and writes nothing.
+        // Opt-in metrics (`event-sorcerer-sdk-metrics`): every member samples itself and runs the
+        // projector for the group's `health` projection, one row per node; followers forward
+        // their writes to the leader. That needs the group's topic registry; without one the
+        // projector logs a warning and writes nothing.
         // The handles stop both when dropped, so they are kept for the life of the process.
         if args.metrics_interval_secs > 0 {
             let interval = Duration::from_secs(args.metrics_interval_secs);
@@ -134,6 +135,18 @@ async fn main() -> anyhow::Result<()> {
                 "--allowed-event-kinds does not include metrics.sampled, so the leader refuses \
                  followers' metrics samples; their health then comes only from the leader's \
                  replication view, with no role or term"
+            );
+        }
+        let health_kinds = [
+            event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED,
+            event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED,
+            event_sorcerer_sdk::topic::TOPIC_CREATED,
+        ];
+        if args.metrics_interval_secs > 0 && !health_kinds.iter().all(|kind| allowed.allows(kind)) {
+            tracing::warn!(
+                "--allowed-event-kinds does not include every kind that the health projector \
+                 writes ({health_kinds:?}), so the leader refuses followers' health writes; \
+                 they are dropped, and the leader's own projector still keeps the health rows"
             );
         }
     } else {
