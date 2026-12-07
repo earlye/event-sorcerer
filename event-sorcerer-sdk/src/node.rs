@@ -536,7 +536,8 @@ impl EventSorcererNode {
     /// membership, voters and learners, each on a task of its own. A push that fails, or that
     /// finds [`MAX_PUSHES_IN_FLIGHT`] pushes already waiting on its member, is logged and not
     /// retried. That member then lacks the rows until it next installs a checkpoint, which
-    /// happens only when it falls behind the log that the leader keeps.
+    /// happens only when the leader has already discarded log entries that the member still
+    /// needs.
     fn push_bypassed(&self, rows: Vec<(ProjectionType, ProjectionRow)>) {
         let row_count = rows.len();
         let types = rows
@@ -1592,7 +1593,7 @@ mod tests {
         ProjectionType::new("widgets").expect("name")
     }
 
-    /// Decision 6: whether a part bypasses is read from the registry applied when the bundle
+    /// Whether a part bypasses is read from the registry that is applied when the bundle
     /// arrives. A write to `widgets` in the same bundle as the `topic.created` that declares it
     /// with `consensus: bypass` goes through the log, and its row has no `es-consensus` header.
     #[tokio::test]
@@ -1659,15 +1660,28 @@ mod tests {
             .expect("read")
             .is_none());
 
+        // More than `es-ingested-at` and `es-governing-ttl` take.
+        const STAMP_ROOM: usize = 128;
+        let log_before = node.metrics().last_log_index;
         let fits_id = uuid::Uuid::now_v7().to_string();
-        node.submit(message(vec![widget(&fits_id, vec![b'x'; 3968])]))
-            .await
-            .expect("room for the stamps");
-        assert!(node
+        node.submit(message(vec![widget(
+            &fits_id,
+            vec![b'x'; 4096 - STAMP_ROOM],
+        )]))
+        .await
+        .expect("room for the stamps");
+        let row = node
             .read_projection_row(&widgets(), &fits_id)
             .await
             .expect("read")
-            .is_some());
+            .expect("stored");
+        let headers: bundle::Headers = serde_json::from_slice(&row.headers).expect("headers");
+        assert_eq!(
+            headers.get(bundle::ES_CONSENSUS),
+            Some(bundle::ES_CONSENSUS_BYPASS),
+            "the write took the bypass path"
+        );
+        assert_eq!(node.metrics().last_log_index, log_before);
     }
 
     /// The leader proposes the client's bytes as sent, with only its stamp headers prepended, so

@@ -9,10 +9,12 @@ each follower over a peer route outside the log, on a best-effort
 basis. A follower that misses a push gets the row back at its next
 checkpoint install, because a checkpoint carries every row in the
 leader's projection tables. A follower installs a checkpoint only when
-it falls behind the log that the leader keeps, so until then it lacks
-the row. An install also replaces rows that were pushed after the
-leader built that checkpoint. Rows that the old leader had not yet
-pushed can be lost when the leader changes.
+the leader has already discarded log entries that the follower still
+needs, so until then it lacks the row. An install also removes rows
+that were pushed to the follower after the leader built that
+checkpoint, and the follower lacks those rows until its next install.
+Rows that the old leader had not yet pushed can be lost when the
+leader changes.
 
 Settled while grilling
 `issues/issue-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`
@@ -42,6 +44,9 @@ Settled while grilling
 - Bypassed rows are durable only on members that received them, and
   are lost on a leader change if the push had not reached the new
   leader.
+- A follower that installs a checkpoint loses the rows that were
+  pushed to it after the leader built that checkpoint, until its next
+  install.
 - The push is the `bypassed` peer route. Its body is framed as
   `docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`
   describes: a digest of the stored rows without their bodies, then

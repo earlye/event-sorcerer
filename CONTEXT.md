@@ -123,9 +123,11 @@ the leader stores without proposing it. It skips the RAFT log but not
 the leader: the leader stamps it, stores it through the ordering guard,
 and pushes the stored row to each follower outside the log, on a
 best-effort basis. A follower that misses a push gets the row back at
-its next checkpoint install, which happens only when it falls behind
-the log that the leader keeps; until then it lacks the row. A leader
-change can lose rows that were not yet pushed. The server marks each
+its next checkpoint install, which happens only when the leader has
+already discarded log entries that the follower still needs; until
+then it lacks the row. An install also removes rows that were pushed
+after the leader built that checkpoint. A leader change can lose rows
+that were not yet pushed. The server marks each
 row that a bypassed write stores with the header `es-consensus: bypass`;
 a client must not send that header. A write in the same bundle as the
 `topic.created` that declares its type goes through the log, and so
