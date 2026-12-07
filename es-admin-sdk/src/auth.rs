@@ -1,0 +1,231 @@
+//! Authentication and authorization at the admin UI's own HTTP boundary.
+//!
+//! This follows `vision.md#authn-authz-design`: authenticate outside, authorize inside. The
+//! embedder supplies a [`TokenResolver`] that turns a bearer token into a [`SecurityContext`].
+//! [`authenticate`] calls it once per request, with no caching across requests, and every route
+//! of the admin UI requires the [`ADMIN_ROLE`]. A handler that needs the caller's roles reads the
+//! resolved [`SecurityContext`] from the request extensions rather than resolving the token again.
+//!
+//! # Where the token comes from
+//!
+//! The token is read from the first of these that the request carries:
+//!
+//! 1. an `Authorization: Bearer <token>` header;
+//! 2. an [`TOKEN_QUERY`] query parameter (`?access_token=<token>`, as RFC 6750 section 2.3 names
+//!    it);
+//! 3. a [`TOKEN_COOKIE`] cookie.
+//!
+//! A browser cannot set an `Authorization` header on a page navigation or on a WebSocket upgrade,
+//! so the header alone would leave the page shell and the live-update socket unusable from a
+//! browser. Opening the shell once with `?access_token=` makes the response set the token as an
+//! `HttpOnly`, `SameSite=Strict` cookie. The browser then sends that cookie on later navigations
+//! and on the `htmx-ext-ws` upgrade, which is same-origin. The cookie has no `Path` attribute, so
+//! it defaults to the directory of the URL that set it (the mount prefix when the shell is opened
+//! as `{prefix}/`), and no `Secure` attribute, so that it also works over plain HTTP in
+//! development; a deployment behind TLS should terminate it in front of this router.
+//!
+//! A token in a query string can end up in proxy and server logs, which is why it is accepted only
+//! as a way to set the cookie, and why a request that carries the header uses the header.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use axum::extract::Request;
+use axum::extract::State;
+use axum::http::header;
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::IntoResponse;
+use axum::response::Response;
+
+/// The role that every admin UI route requires.
+pub const ADMIN_ROLE: &str = "admin";
+
+/// The cookie that carries the bearer token for a browser.
+pub const TOKEN_COOKIE: &str = "es_admin_token";
+
+/// The query parameter that carries the bearer token, and sets [`TOKEN_COOKIE`].
+pub const TOKEN_QUERY: &str = "access_token";
+
+/// What a caller is allowed to do: for now, an opaque set of role strings.
+///
+/// It wraps the set, rather than being one, so that it can carry something richer later without
+/// changing every signature that takes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecurityContext {
+    roles: BTreeSet<String>,
+}
+
+impl SecurityContext {
+    /// A context that holds exactly `roles`.
+    pub fn from_roles<I, S>(roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        SecurityContext {
+            roles: roles.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Whether the context holds `role`.
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.contains(role)
+    }
+
+    /// The roles, in sorted order.
+    pub fn roles(&self) -> impl Iterator<Item = &str> {
+        self.roles.iter().map(String::as_str)
+    }
+}
+
+/// Turns a bearer token into the [`SecurityContext`] of whoever holds it.
+///
+/// The embedder supplies the implementation. [`authenticate`] calls it once for each request, so
+/// an implementation that reads its mapping afresh each time sees changes without a restart.
+/// Any `Fn(&str) -> Result<SecurityContext, ResolveError>` is a resolver.
+pub trait TokenResolver: Send + Sync + 'static {
+    fn resolve(&self, token: &str) -> Result<SecurityContext, ResolveError>;
+}
+
+impl<F> TokenResolver for F
+where
+    F: Fn(&str) -> Result<SecurityContext, ResolveError> + Send + Sync + 'static,
+{
+    fn resolve(&self, token: &str) -> Result<SecurityContext, ResolveError> {
+        self(token)
+    }
+}
+
+/// Why a [`TokenResolver`] did not resolve a token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    /// The token is not one that the resolver knows. The request is answered with 401.
+    UnknownToken,
+    /// The resolver could not decide, for example because its mapping could not be read. The
+    /// request is answered with 500, and the reason is logged rather than sent.
+    Failed(String),
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResolveError::UnknownToken => f.write_str("the bearer token is not recognised"),
+            ResolveError::Failed(why) => write!(f, "could not resolve the bearer token: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// Middleware that requires a bearer token whose [`SecurityContext`] holds [`ADMIN_ROLE`].
+///
+/// It answers 401 when the request carries no token or the resolver does not know it, 403 when
+/// the context lacks [`ADMIN_ROLE`], and 500 when the resolver fails. Otherwise it inserts the
+/// [`SecurityContext`] into the request extensions and runs the handler. The module
+/// documentation says where the token is read from.
+pub async fn authenticate(
+    State(resolver): State<Arc<dyn TokenResolver>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some((token, source)) = bearer_token(&request) else {
+        return unauthorized("this route needs a bearer token");
+    };
+    let context = match resolver.resolve(&token) {
+        Ok(context) => context,
+        Err(ResolveError::UnknownToken) => {
+            return unauthorized("the bearer token is not recognised")
+        }
+        Err(e @ ResolveError::Failed(_)) => {
+            tracing::error!(error = %e, "token resolution failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not check the bearer token",
+            )
+                .into_response();
+        }
+    };
+    if !context.has_role(ADMIN_ROLE) {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("this route needs the {ADMIN_ROLE:?} role"),
+        )
+            .into_response();
+    }
+    request.extensions_mut().insert(context);
+    let mut response = next.run(request).await;
+    if source == Source::Query {
+        match token_cookie(&token) {
+            Some(cookie) => {
+                response.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+            None => tracing::warn!(
+                "the bearer token from {TOKEN_QUERY} cannot be stored in a cookie; the browser \
+                 will need it in the query string again"
+            ),
+        }
+    }
+    response
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Header,
+    Query,
+    Cookie,
+}
+
+/// The request's bearer token and where it was found. A request with an `Authorization` header
+/// uses that header, even when it is not a bearer token.
+fn bearer_token(request: &Request) -> Option<(String, Source)> {
+    let headers = request.headers();
+    if let Some(value) = headers.get(header::AUTHORIZATION) {
+        let token = value.to_str().ok()?.strip_prefix("Bearer ")?.trim();
+        return (!token.is_empty()).then(|| (token.to_owned(), Source::Header));
+    }
+    let from_query = request.uri().query().and_then(|query| {
+        form_urlencoded::parse(query.as_bytes())
+            .find(|(name, _)| name == TOKEN_QUERY)
+            .map(|(_, value)| value.into_owned())
+    });
+    if let Some(token) = from_query.filter(|token| !token.is_empty()) {
+        return Some((token, Source::Query));
+    }
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == TOKEN_COOKIE)
+        .map(|(_, value)| value.to_owned())
+        .filter(|token| !token.is_empty())
+        .map(|token| (token, Source::Cookie))
+}
+
+/// The `Set-Cookie` value that stores `token`, or `None` when `token` has a character that a
+/// cookie value cannot hold (RFC 6265 section 4.1.1).
+fn token_cookie(token: &str) -> Option<HeaderValue> {
+    let storable = token
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b';' | b'\\'));
+    if !storable {
+        return None;
+    }
+    HeaderValue::from_str(&format!(
+        "{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Strict"
+    ))
+    .ok()
+}
+
+fn unauthorized(why: &'static str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        why,
+    )
+        .into_response()
+}

@@ -1,0 +1,114 @@
+//! The admin UI's one connection to the event-sorcerer instance it administers.
+//!
+//! [`Upstream::connect`] opens an `event-sorcerer-client-sdk` [`Connection`] in the background and
+//! retries until it succeeds. Views share that one connection; it covers every group on the
+//! instance (`docs/adr/0012-one-multiplexed-websocket-per-client.md`).
+//!
+//! The connection is unauthenticated: `event-sorcerer-client-sdk` has no way to present
+//! credentials yet, so the instance sees the admin UI as an anonymous client, whatever the browser
+//! user's [`SecurityContext`](crate::SecurityContext) holds.
+//!
+//! [`UpstreamStatus`] reports only whether [`connect`] has succeeded. `event-sorcerer-client-sdk`
+//! does not expose the state of an open connection, so a connection that is later lost still
+//! reads as [`UpstreamStatus::Connected`]; the loss shows up as errors from the calls made on it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use event_sorcerer_client_sdk::connect;
+use event_sorcerer_client_sdk::ConnectError;
+use event_sorcerer_client_sdk::Connection;
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
+
+const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Where the connection to the instance stands.
+#[derive(Clone)]
+pub enum UpstreamStatus {
+    /// The first attempt has not finished.
+    Connecting,
+    /// The last attempt failed with this error; another follows.
+    Retrying(ConnectError),
+    /// The instance URL is not usable, so no further attempt is made.
+    Failed(ConnectError),
+    /// [`connect`] succeeded with this connection.
+    Connected(Connection),
+}
+
+/// A handle on the connection to the instance. Cheap to clone; every clone shares the connection.
+/// The background attempts stop when the last clone is dropped.
+#[derive(Clone)]
+pub struct Upstream {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    status: Arc<watch::Sender<UpstreamStatus>>,
+    task: AbortHandle,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Upstream {
+    /// Starts connecting to the instance at `instance_url`, in the background. `instance_url` is
+    /// what [`connect`] takes, such as `http://localhost:9001`. Must be called inside a tokio
+    /// runtime.
+    pub fn connect(instance_url: impl Into<String>) -> Self {
+        let status = Arc::new(watch::Sender::new(UpstreamStatus::Connecting));
+        let task = tokio::spawn(keep_connecting(instance_url.into(), status.clone()));
+        Upstream {
+            inner: Arc::new(Inner {
+                status,
+                task: task.abort_handle(),
+            }),
+        }
+    }
+
+    /// The current status.
+    pub fn status(&self) -> UpstreamStatus {
+        self.inner.status.borrow().clone()
+    }
+
+    /// The connection, once [`connect`] has succeeded.
+    pub fn connection(&self) -> Option<Connection> {
+        match &*self.inner.status.borrow() {
+            UpstreamStatus::Connected(connection) => Some(connection.clone()),
+            _ => None,
+        }
+    }
+
+    /// A receiver that sees each change of status.
+    pub fn watch(&self) -> watch::Receiver<UpstreamStatus> {
+        self.inner.status.subscribe()
+    }
+}
+
+async fn keep_connecting(instance_url: String, status: Arc<watch::Sender<UpstreamStatus>>) {
+    let mut delay = FIRST_RETRY_DELAY;
+    loop {
+        match connect(&instance_url).await {
+            Ok(connection) => {
+                tracing::info!(%instance_url, "connected to the instance");
+                status.send_replace(UpstreamStatus::Connected(connection));
+                return;
+            }
+            Err(e @ ConnectError::InvalidUrl(_)) => {
+                tracing::error!(error = %e, "cannot connect to the instance");
+                status.send_replace(UpstreamStatus::Failed(e));
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(%instance_url, error = %e, retry_in = ?delay, "cannot connect to the instance");
+                status.send_replace(UpstreamStatus::Retrying(e));
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+            }
+        }
+    }
+}

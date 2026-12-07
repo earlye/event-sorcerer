@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · event-sorcerer admin</title>
+  <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.11/dist/htmx.min.js"
+          integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"
+          crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/htmx-ext-ws@2.0.4/dist/ws.min.js"
+          integrity="sha384-1RwI/nvUSrMRuNj7hX1+27J8XDdCoSLf0EjEyF69nacuWyiJYoQ/j39RT1mSnd2G"
+          crossorigin="anonymous"></script>
+</head>
+<body hx-ext="ws" ws-connect="{{prefix}}/ws/v1">
+  <header>
+    <a href="{{prefix}}/">event-sorcerer admin</a>
+    <nav id="es-nav">
+      <ul>
+        {{#each nav}}
+        <li><a href="{{../prefix}}/{{path}}">{{label}}</a></li>
+        {{/each}}
+      </ul>
+    </nav>
+    {{> status upstream}}
+  </header>
+  <main id="es-view">
+    {{> @partial-block}}
+  </main>
+</body>
+</html>

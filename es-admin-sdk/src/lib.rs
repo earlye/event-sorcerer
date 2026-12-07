@@ -1,0 +1,228 @@
+//! The event-sorcerer admin UI, as a router that an embedder mounts wherever it likes.
+//!
+//! The admin UI is an ordinary client of an event-sorcerer instance: it reaches the instance
+//! through `event-sorcerer-client-sdk` over HTTP and WebSocket, never through the engine. Like
+//! `event-sorcerer-sdk`'s `raft_router`, [`AdminUi::into_router`] returns a standalone `Router`
+//! whose routes are relative to wherever the caller `.nest()`s it, and has no opinion on the port,
+//! the prefix or the hosting. `es-admin-service` is the binary that hosts it.
+//!
+//! # Routes
+//!
+//! - `GET /` renders the page shell: the base layout, with navigation to each mounted [`View`],
+//!   the upstream status, and an empty `<main id="es-view">` region ([`VIEW_TARGET_ID`]).
+//! - `GET /ws/v1` is the browser's live-update socket. The [`live`] module says what it relays.
+//! - `/{path}/...` for each [`View`] mounted with [`AdminUi::mount`].
+//!
+//! Every route, including each view's, requires a bearer token whose [`SecurityContext`] holds
+//! [`ADMIN_ROLE`]; the [`auth`] module describes how the token is found and checked.
+//!
+//! # Adding a view
+//!
+//! A view, such as the Events tab or the generic projection view, is a `Router` of its own plus a
+//! navigation label. Build it with the [`Upstream`] handle, to read from the instance, and the
+//! [`Fragments`] handle, to push live HTML to the browser, both taken from the [`AdminUi`] before
+//! mounting:
+//!
+//! ```no_run
+//! # use std::sync::Arc;
+//! # use es_admin_sdk::{AdminUi, ResolveError, SecurityContext, Upstream, View};
+//! # async fn example() {
+//! let resolver = Arc::new(|_: &str| Ok::<_, ResolveError>(SecurityContext::from_roles(["admin"])));
+//! let admin = AdminUi::new(Upstream::connect("http://localhost:9001"), resolver);
+//! let fragments = admin.fragments().clone();
+//! let events = axum::Router::new().route(
+//!     "/",
+//!     axum::routing::get(move || async move {
+//!         fragments.send(r#"<div id="es-view" hx-swap-oob="innerHTML">events</div>"#);
+//!         "ok"
+//!     }),
+//! );
+//! let router = admin.mount(View::new("Events", "events", events)).into_router();
+//! # }
+//! ```
+
+pub mod auth;
+pub mod live;
+mod templates;
+mod upstream;
+
+use std::sync::Arc;
+
+use axum::extract::OriginalUri;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::http::Uri;
+use axum::response::Html;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+
+pub use auth::ResolveError;
+pub use auth::SecurityContext;
+pub use auth::TokenResolver;
+pub use auth::ADMIN_ROLE;
+pub use live::Fragments;
+pub use live::STATUS_TARGET_ID;
+pub use live::VIEW_TARGET_ID;
+pub use upstream::Upstream;
+pub use upstream::UpstreamStatus;
+
+use templates::NavEntry;
+use templates::ShellPage;
+use templates::StatusView;
+use templates::Templates;
+
+/// The path of the browser's live-update socket, relative to the mount point.
+pub const LIVE_PATH: &str = "/ws/v1";
+
+/// A view that the admin UI links to from its navigation, with the routes that serve it.
+pub struct View {
+    label: String,
+    path: String,
+    router: Router,
+}
+
+impl View {
+    /// A view labelled `label` in the navigation, whose `router` is nested at `/{path}`.
+    ///
+    /// # Panics
+    ///
+    /// If `path` is empty, contains `/`, or is `ws`, which the live-update socket uses.
+    pub fn new(label: impl Into<String>, path: impl Into<String>, router: Router) -> Self {
+        let path = path.into();
+        assert!(
+            !path.is_empty() && !path.contains('/') && path != "ws",
+            "a view's path must be one segment other than \"ws\", not {path:?}"
+        );
+        View {
+            label: label.into(),
+            path,
+            router,
+        }
+    }
+}
+
+/// Builds the admin UI's router. See the crate documentation.
+pub struct AdminUi {
+    resolver: Arc<dyn TokenResolver>,
+    upstream: Upstream,
+    fragments: Fragments,
+    views: Vec<View>,
+}
+
+impl AdminUi {
+    /// An admin UI that reads from `upstream` and admits the callers that `resolver` gives
+    /// [`ADMIN_ROLE`].
+    pub fn new(upstream: Upstream, resolver: Arc<dyn TokenResolver>) -> Self {
+        AdminUi {
+            resolver,
+            upstream,
+            fragments: Fragments::new(),
+            views: Vec::new(),
+        }
+    }
+
+    /// The connection to the instance, for a view to read from.
+    pub fn upstream(&self) -> &Upstream {
+        &self.upstream
+    }
+
+    /// The handle that sends HTML fragments to every open browser socket.
+    pub fn fragments(&self) -> &Fragments {
+        &self.fragments
+    }
+
+    /// Adds `view` to the navigation and nests its router at `/{path}`, in the order mounted.
+    pub fn mount(mut self, view: View) -> Self {
+        self.views.push(view);
+        self
+    }
+
+    /// The router, with every route behind [`auth::authenticate`].
+    ///
+    /// # Panics
+    ///
+    /// If two views share a path, as `Router::nest` does.
+    pub fn into_router(self) -> Router {
+        let nav = self
+            .views
+            .iter()
+            .map(|view| NavEntry {
+                label: view.label.clone(),
+                path: view.path.clone(),
+            })
+            .collect();
+        let shared = Shared {
+            templates: Templates::new(),
+            upstream: self.upstream,
+            fragments: self.fragments,
+            nav: Arc::new(nav),
+        };
+        let mut router = Router::new()
+            .route("/", get(shell))
+            .route(LIVE_PATH, get(live::upgrade))
+            .with_state(shared);
+        for view in self.views {
+            router = router.nest(&format!("/{}", view.path), view.router);
+        }
+        router.layer(axum::middleware::from_fn_with_state(
+            self.resolver,
+            auth::authenticate,
+        ))
+    }
+}
+
+/// What the admin UI's own handlers share.
+#[derive(Clone)]
+pub(crate) struct Shared {
+    templates: Templates,
+    upstream: Upstream,
+    fragments: Fragments,
+    nav: Arc<Vec<NavEntry>>,
+}
+
+async fn shell(
+    State(shared): State<Shared>,
+    OriginalUri(original): OriginalUri,
+    uri: Uri,
+) -> Response {
+    let page = ShellPage {
+        title: "Home",
+        prefix: mount_prefix(original.path(), uri.path()),
+        nav: &shared.nav,
+        upstream: StatusView::new(&shared.upstream.status(), false),
+    };
+    match shared.templates.shell(&page) {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot render the page shell");
+            (StatusCode::INTERNAL_SERVER_ERROR, "cannot render the page").into_response()
+        }
+    }
+}
+
+/// The path that the router is mounted at, with no trailing slash, from the request's path as the
+/// client sent it (`original`) and as the router saw it (`inner`). `Router::nest` routes both
+/// `{prefix}` and `{prefix}/` to an inner `/`.
+fn mount_prefix<'a>(original: &'a str, inner: &str) -> &'a str {
+    let prefix = match original.strip_suffix(inner) {
+        Some(prefix) => prefix,
+        None if inner == "/" => original,
+        None => "",
+    };
+    prefix.trim_end_matches('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mount_prefix;
+
+    #[test]
+    fn mount_prefix_strips_the_inner_path() {
+        assert_eq!(mount_prefix("/", "/"), "");
+        assert_eq!(mount_prefix("/admin/", "/"), "/admin");
+        assert_eq!(mount_prefix("/admin", "/"), "/admin");
+        assert_eq!(mount_prefix("/a/b/", "/"), "/a/b");
+    }
+}
