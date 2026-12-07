@@ -24,3 +24,9 @@ no tombstones.
 
 - `event-sorcerer-sdk/src/ttl.rs`, `event-sorcerer-sdk/src/storage/demux.rs`
 - `docs/adr/0005-log-driven-ttl-eviction.md`
+
+## Grill Log
+
+### 2026-12-07
+
+- Q: What is an event tombstone for, given that events have no ordering guard? — A: Two things: dedup (a tombstone keeps the event's `id`, so Gate 2 keeps refusing a resubmitted event until the second TTL) and telling subscribers that the event expired.
