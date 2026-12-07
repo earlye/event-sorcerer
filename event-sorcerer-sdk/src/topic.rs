@@ -172,7 +172,7 @@ pub fn is_core_topic(name: &str) -> bool {
     name == REGISTRY_TYPE || name == crate::evict::EVICT_TOPIC
 }
 
-/// Is `name` in the [`CORE_NAMESPACE`], as `es.{name}`? This holds for topics and for table
+/// Does `name` start with `es.`, the [`CORE_NAMESPACE`] and the separator? This holds for topics and for table
 /// names alike: the registry's table `es.topics_projections` is in it.
 pub fn is_in_core_namespace(name: &str) -> bool {
     name.split_once(NAMESPACE_SEPARATOR)
@@ -423,10 +423,11 @@ pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
         let decoded = match part.headers.get(bundle::ES_EVENT_KIND) {
             Some(TOPIC_CREATED) => TopicCreatedBody::decode(&part.body).map(drop),
             Some(TOPIC_CHANGED) => TopicChangedBody::decode(&part.body).map(drop),
-            // A missing `es-topic` is refused by Gate 1's structural checks.
+            // A missing or empty `es-topic` is refused by Gate 1's structural checks.
             _ => part
                 .headers
                 .get(bundle::ES_TOPIC)
+                .filter(|topic| !topic.is_empty())
                 .map_or(Ok(()), check_topic_name),
         };
         if let Err(e) = decoded {

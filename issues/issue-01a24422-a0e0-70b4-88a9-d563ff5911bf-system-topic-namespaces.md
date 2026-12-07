@@ -33,8 +33,9 @@ The decision is recorded in
 - **Plain topics** accept any non-empty string, except a name under
   `es.` that is not a core topic (`es.evict`, `es.topics`). The check
   runs on `topic.created` and `topic.changed` bodies and on the
-  `es-topic` of every event that `apply()` stores, so that publishing
-  cannot auto-create a registry row in the core's namespace.
+  `es-topic` of every other event, at Gate 1 on the leader and again
+  when `apply()` stores it, so that publishing cannot auto-create a
+  registry row in the core's namespace.
 - **SQL names projection tables by quoted identifiers.** The table for
   `metrics.health` is `"metrics.health_projections"`.
   `ProjectionType::table()` returns a `ProjectionTable` whose `Display`
@@ -57,7 +58,8 @@ The decision is recorded in
 ## Relevant files
 
 - `check_projection_type_name`, `check_topic_name`, `is_core_topic`,
-  `ProjectionTable` and `quote_identifier` in
+  `is_in_core_namespace`, `gate_one_checks`, `ProjectionTable` and
+  `quote_identifier` in
   `event-sorcerer-sdk/src/topic.rs`.
 - `create_sql` and the other statements in
   `event-sorcerer-sdk/src/storage/projection.rs`.

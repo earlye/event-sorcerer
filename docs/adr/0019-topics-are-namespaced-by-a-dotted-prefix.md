@@ -63,7 +63,8 @@ was already named `es.evict`, a plain topic that accepts any string.
    starts with `es.` is refused unless it is one of the core's own
    topics (`es.evict`, `es.topics`). The check runs on the names in
    `topic.created` and `topic.changed` bodies and on the `es-topic` of
-   every event that `apply()` stores, so that publishing to
+   every other event, at Gate 1 on the leader and again when `apply()`
+   stores it, so that publishing to
    `es.anything` cannot auto-create a registry row in the core's
    namespace.
 5. **Tables are named by quoted identifiers.** The table for

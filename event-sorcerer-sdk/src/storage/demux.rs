@@ -3884,21 +3884,16 @@ mod tests {
         );
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         assert!(has_table(&db, "metrics.health_projections"));
-        // A matching declaration runs the `IF NOT EXISTS` statements again and is a no-op.
-        let outcomes = apply(
-            &db,
-            3,
-            &stamped(
-                non_atomic(vec![created(2, "metrics.health", true, Some(100))]),
-                None,
-            ),
-        );
-        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         let health = ProjectionType::new("metrics.health").expect("name");
+        // A checkpoint install (`projection::install_from_staging`) runs the `IF NOT EXISTS`
+        // statements again on a table that may already exist; they must find the dotted table.
+        let tx = db.blocking_begin().expect("begin");
+        projection::create_table(&tx, &health).expect("create the existing table again");
+        tx.commit().expect("commit");
 
         let outcomes = apply(
             &db,
-            4,
+            3,
             &stamped(
                 non_atomic(vec![projection_entry(
                     topic::PROJECTION_ENTRY_UPSERTED,
@@ -3940,7 +3935,7 @@ mod tests {
         chunk
             .headers
             .set(bundle::ES_INGESTED_AT, cutoff.to_string());
-        let result = apply(&db, 5, &bundle::encode(&chunk));
+        let result = apply(&db, 4, &bundle::encode(&chunk));
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
         let conn = db.blocking_read().expect("read guard");
         assert_eq!(projection::count_rows(&conn, &health).expect("count"), 0);

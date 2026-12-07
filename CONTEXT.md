@@ -54,8 +54,8 @@ and they bootstrap differently. **As a stream** it is just the string
 Gate 2 writes into the event store's `topic` column: any non-empty
 string works, except a name under `es.` that is not one of the core's
 own topics (see **Namespace**). Nothing checks it against a registry,
-so a topic comes into existence by being published to. **As registry metadata** it is a row in the
-**topic registry**, the reserved `es.topics` projection that
+so a topic comes into existence by being published to. **As registry
+metadata** it is a row in the **topic registry**, the reserved `es.topics` projection that
 `topic.created` and `topic.changed` maintain. The row carries the
 topic's name, whether it is a projection type, and its TTL. The first
 sense needs no bootstrap. The second does: only the group's first
@@ -85,7 +85,7 @@ _Avoid_: `"es.ttl"` — the fixed-string label TTL chunks used to carry,
 retired in favour of the group-topic.
 
 **Namespace**:
-The part of a topic's name before its one dot: `{namespace}.{name}`
+The part of a topic's name before its first dot: `{namespace}.{name}`
 (ADR 0019). It keeps topics that different crates ship from colliding,
 such as the metrics crate's `metrics.health` and an application's own
 `health`. A name without a dot is in the user's **default

@@ -102,9 +102,10 @@ fn a_dotted_quoted_table_is_created_written_read_and_dropped() {
 }
 
 /// The product creates a projection table with `IF NOT EXISTS`, in one
-/// multi-statement string, and runs it again whenever a matching declaration
-/// is applied as a no-op. The second run must find the dotted table and index
-/// and do nothing.
+/// multi-statement string, and runs it again on a table that may already
+/// exist when a checkpoint's rows are installed
+/// (`projection::install_from_staging`). The second run must find the dotted
+/// table and index and do nothing.
 #[test]
 fn if_not_exists_finds_a_dotted_quoted_table() {
     let scratch = Scratch::new("quoted-dotted-table-if-not-exists");
