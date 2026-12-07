@@ -1458,10 +1458,9 @@ pub enum RecalcCursor {
     Projection(Option<String>),
 }
 
-const RECALC_COLUMNS: &str =
-    "log_index, part, request_id, topic, as_projection, mode, ttl_millis, \
-                              tombstone_ttl_millis, delete_after, tombstone_purge_after, \
-                              cursor_log_index, cursor_part, cursor_id";
+const RECALC_COLUMNS: &str = "log_index, part, request_id, topic, as_projection, mode, \
+    ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after, \
+    cursor_log_index, cursor_part, cursor_id";
 
 fn recalc_conversion(why: impl std::fmt::Display) -> LimboError {
     LimboError::ConversionError(format!("es_ttl_recalcs: {why}"))
@@ -1593,7 +1592,10 @@ pub fn first_recalc(conn: &Conn) -> Result<Option<OngoingRecalc>, LimboError> {
 }
 
 /// The ongoing TTL recalculation recorded at this position, if any.
-pub fn recalc(conn: &Conn, log_index: u64, part: u32) -> Result<Option<OngoingRecalc>, LimboError> {
+pub fn recalc(
+    conn: &Conn,
+    (log_index, part): Position,
+) -> Result<Option<OngoingRecalc>, LimboError> {
     Ok(select_recalcs(
         conn,
         "WHERE log_index = ? AND part = ?",
@@ -1637,7 +1639,7 @@ pub fn set_recalc_projection_cursor(
 }
 
 /// Remove the TTL recalculation recorded at this position.
-pub fn delete_recalc(conn: &Conn, log_index: u64, part: u32) -> Result<(), LimboError> {
+pub fn delete_recalc(conn: &Conn, (log_index, part): Position) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(
         "DELETE FROM es_ttl_recalcs WHERE log_index = ? AND part = ?",
     )?)?;
@@ -2078,5 +2080,52 @@ mod tests {
             ..EventRange::default()
         };
         assert_eq!(ids_in_range(&db, length_max), vec!["1.0", "2.0"]);
+    }
+
+    /// A recalculation row whose cursor is half null, or does not match the kind of topic, is a
+    /// storage error rather than a cursor that quietly restarts the recalculation.
+    #[test]
+    fn a_malformed_recalculation_cursor_is_a_conversion_error() {
+        for (as_projection, cursor_log_index, cursor_part, cursor_id, expected) in [
+            (0, "1", "NULL", "NULL", "the cursor is half null"),
+            (
+                0,
+                "NULL",
+                "NULL",
+                "'row'",
+                "the cursor does not match the kind of topic",
+            ),
+            (
+                1,
+                "1",
+                "0",
+                "NULL",
+                "the cursor does not match the kind of topic",
+            ),
+        ] {
+            let db = store_with(&[]);
+            let tx = db.blocking_begin().expect("begin");
+            tx.execute(
+                Sql::new(format!(
+                    "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) VALUES \
+                     (5, 0, 'request', 't', {as_projection}, 'relative', 1000, NULL, NULL, NULL, \
+                      {cursor_log_index}, {cursor_part}, {cursor_id})"
+                ))
+                .expect("sql"),
+            )
+            .expect("insert");
+            tx.commit().expect("commit");
+
+            let err = read_recalcs(&db.blocking_read().expect("read guard"))
+                .expect_err("a malformed cursor must not read");
+
+            match err {
+                LimboError::ConversionError(message) => assert!(
+                    message.contains(expected),
+                    "{message:?} should contain {expected:?}"
+                ),
+                other => panic!("expected a ConversionError, got {other:?}"),
+            }
+        }
     }
 }

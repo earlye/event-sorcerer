@@ -1038,9 +1038,9 @@ fn apply_topic_changed(
 ///
 /// - events, relative: `ingested_at + min(es-ttl, ttl, governing)`, where `es-ttl` is read from
 ///   the event's stored headers and the governing TTL is the one stamped on this chunk's entry;
-/// - events, absolute: `min(deleteAfter, ingested_at + governing)`. An events topic's
-///   recalculation always has a `deleteAfter`, because `tombstonePurgeAfter`, the only other
-///   field, needs a projection type; one without it would have nothing to set, so it completes;
+/// - events, absolute: `min(deleteAfter, ingested_at + governing)`. Decoding makes sure that an
+///   events topic's absolute recalculation has a `deleteAfter`, because `tombstonePurgeAfter`
+///   needs a projection type. If one ever lacked it, the chunk would change nothing and complete;
 /// - projection rows, relative: `upserted_at + ttl` for a live row and
 ///   `upserted_at + tombstone ttl` for a tombstone, not capped by the governing TTL, as at upsert;
 /// - projection rows, absolute: `deleteAfter` for a live row and `tombstonePurgeAfter` for a
@@ -1067,7 +1067,7 @@ fn run_ttl_recalc_chunk(
             "too many parts to give this chunk's completion a position".to_string(),
         ));
     };
-    let Some(recalc) = event_store::recalc(conn, body.recalc_log_index, body.recalc_part)? else {
+    let Some(recalc) = event_store::recalc(conn, (body.recalc_log_index, body.recalc_part))? else {
         return Ok(Outcome::Applied);
     };
     let picked = match &recalc.cursor {
@@ -1079,7 +1079,7 @@ fn run_ttl_recalc_chunk(
     if picked >= body.max_rows {
         return Ok(Outcome::Applied);
     }
-    event_store::delete_recalc(conn, recalc.log_index, recalc.part)?;
+    event_store::delete_recalc(conn, (recalc.log_index, recalc.part))?;
     let completed = ttl::TtlRecalcCompletedBody {
         request: recalc.request_id.clone(),
         name: recalc.topic.clone(),
@@ -1115,12 +1115,21 @@ fn recalc_events(
     after: Option<event_store::Position>,
     max_rows: u64,
 ) -> Result<u64, LimboError> {
-    if let RecalcTarget::Absolute {
-        delete_after: None, ..
-    } = recalc.target
-    {
-        return Ok(0);
+    /// What an events chunk sets: the topic TTL to recompute from, or a fixed `deleteAfter`.
+    enum EventsTarget {
+        Relative(Option<i64>),
+        Absolute(i64),
     }
+    let target = match recalc.target {
+        RecalcTarget::Relative { ttl_millis, .. } => EventsTarget::Relative(ttl_millis),
+        RecalcTarget::Absolute {
+            delete_after: Some(delete_after),
+            ..
+        } => EventsTarget::Absolute(delete_after),
+        RecalcTarget::Absolute {
+            delete_after: None, ..
+        } => return Ok(0),
+    };
     let page = event_store::recalc_events_page(
         conn,
         &recalc.topic,
@@ -1133,8 +1142,8 @@ fn recalc_events(
     };
     let picked = page.len() as u64;
     for event in page {
-        let delete_after = match recalc.target {
-            RecalcTarget::Relative { ttl_millis, .. } => {
+        let delete_after = match target {
+            EventsTarget::Relative(ttl_millis) => {
                 let requested = serde_json::from_slice::<Headers>(&event.headers)
                     .map_err(|e| e.to_string())
                     .and_then(|headers| requested_ttl(&headers));
@@ -1142,6 +1151,9 @@ fn recalc_events(
                     Ok(requested) => requested,
                     Err(e) => {
                         tracing::warn!(
+                            topic = %recalc.topic,
+                            recalc_log_index = recalc.log_index,
+                            recalc_part = recalc.part,
                             event = %event.id,
                             error = %e,
                             "stored es-ttl unreadable; delete_after left as is"
@@ -1152,16 +1164,10 @@ fn recalc_events(
                 effective_ttl(effective_ttl(requested, ttl_millis), entry.governing_ttl)
                     .map(|ttl| event.ingested_at.saturating_add(ttl))
             }
-            RecalcTarget::Absolute {
-                delete_after: Some(delete_after),
-                ..
-            } => Some(match entry.governing_ttl {
+            EventsTarget::Absolute(delete_after) => Some(match entry.governing_ttl {
                 Some(governing) => delete_after.min(event.ingested_at.saturating_add(governing)),
                 None => delete_after,
             }),
-            RecalcTarget::Absolute {
-                delete_after: None, ..
-            } => unreachable!("returned above"),
         };
         event_store::set_delete_after(conn, &event.id, delete_after)?;
     }
@@ -1183,23 +1189,34 @@ fn recalc_projection_rows(
     max_rows: u64,
 ) -> Result<u64, LimboError> {
     let projection_type = match ProjectionType::new(recalc.topic.as_str()) {
-        Ok(projection_type) if projection::table_exists_for(conn, &projection_type)? => {
-            projection_type
-        }
-        _ => {
+        Ok(projection_type) => projection_type,
+        Err(reason) => {
             tracing::warn!(
                 topic = recalc.topic,
-                "ttl recalculation names no projection table; completing without recomputing"
+                %reason,
+                "ttl recalculation names no projection type; completing without recomputing"
             );
             return Ok(0);
         }
     };
+    if !projection::table_exists_for(conn, &projection_type)? {
+        tracing::warn!(
+            topic = recalc.topic,
+            "ttl recalculation's projection table is missing; completing without recomputing"
+        );
+        return Ok(0);
+    }
     let classes = match recalc.target {
-        RecalcTarget::Relative { .. } => (true, true),
+        RecalcTarget::Relative { .. } => projection::RowClasses::All,
         RecalcTarget::Absolute {
             delete_after,
             tombstone_purge_after,
-        } => (delete_after.is_some(), tombstone_purge_after.is_some()),
+        } => match (delete_after.is_some(), tombstone_purge_after.is_some()) {
+            (true, true) => projection::RowClasses::All,
+            (true, false) => projection::RowClasses::Live,
+            (false, true) => projection::RowClasses::Tombstones,
+            (false, false) => return Ok(0),
+        },
     };
     let page = projection::recalc_page(
         conn,
@@ -1414,6 +1431,9 @@ struct Report<'a> {
 /// position. If a client already published an event with that id, the report is dropped as a
 /// duplicate, the same on every member, and each member logs a warning with the outcome. Returns
 /// whether the report was stored.
+///
+/// The entry has no bytes for the report, so they go in `written`, and come out again if it was
+/// not stored.
 fn store_report(
     conn: &Conn,
     entry: Entry,
@@ -1432,8 +1452,10 @@ fn store_report(
     );
     headers.push(bundle::CONTENT_TYPE, "application/json");
     let part = Part::new(headers, report.body);
-    let outcome = store_written(conn, entry, written, report.position, part, writes)?;
+    let span = written.append(&part);
+    let outcome = store_event(conn, entry, report.position as usize, part, span, writes)?;
     if outcome != Outcome::Applied {
+        written.unappend();
         tracing::warn!(
             request = report.request,
             id,
@@ -1443,25 +1465,6 @@ fn store_report(
         );
     }
     Ok(outcome == Outcome::Applied)
-}
-
-/// Store `part`, an event that `apply()` writes itself at `position` of this entry, through
-/// `store_event` like a client's event. Its bytes go in `written`, since the entry has none for
-/// it, and come out again if it was not stored. Returns the outcome.
-fn store_written(
-    conn: &Conn,
-    entry: Entry,
-    written: &mut Written,
-    position: u32,
-    part: Part<'static>,
-    writes: &mut Vec<ProjectionWrite>,
-) -> Result<Outcome, LimboError> {
-    let span = written.append(&part);
-    let outcome = store_event(conn, entry, position as usize, part, span, writes)?;
-    if outcome != Outcome::Applied {
-        written.unappend();
-    }
-    Ok(outcome)
 }
 
 /// The sum of `deleted` over the progress events linked to `request`.
@@ -5944,6 +5947,9 @@ mod tests {
 
     /// A relative recalculation whose body has no `tombstoneTtlMillis` keeps the type's current
     /// tombstone TTL, and recomputes tombstones from it.
+    ///
+    /// The tombstone is written under a tombstone TTL of 5_000, and a plain `topic.changed` then
+    /// raises it to 7_000 without touching the tombstone, so only the recalculation can move it.
     #[test]
     fn a_relative_recalculation_keeps_the_current_tombstone_ttl() {
         let db = store_with_widgets_and_tombstone_ttl(Some(60_000), Some(5_000));
@@ -5956,6 +5962,24 @@ mod tests {
         apply_parts(
             &db,
             4,
+            vec![control(
+                14,
+                topic::TOPIC_CHANGED,
+                serde_json::json!({
+                    "name": "widgets",
+                    "ttlMillis": 60_000,
+                    "tombstoneTtlMillis": 7_000,
+                }),
+            )],
+        );
+        assert_eq!(
+            stored_widget(&db, 10).expect("tombstone").delete_after,
+            Some(INGESTED_AT + 1_000 + 5_000),
+            "a plain topic.changed leaves the tombstone alone"
+        );
+        apply_parts(
+            &db,
+            5,
             vec![recalculating(
                 15,
                 "widgets",
@@ -5968,13 +5992,13 @@ mod tests {
             recalcs(&db)[0].target,
             RecalcTarget::Relative {
                 ttl_millis: Some(10_000),
-                tombstone_ttl_millis: Some(5_000),
+                tombstone_ttl_millis: Some(7_000),
             }
         );
-        recalc_chunk(&db, 5, 4, 10, None);
+        recalc_chunk(&db, 6, 5, 10, None);
         assert_eq!(
             stored_widget(&db, 10).expect("tombstone").delete_after,
-            Some(INGESTED_AT + 1_000 + 5_000)
+            Some(INGESTED_AT + 1_000 + 7_000)
         );
         assert_eq!(recalcs(&db), vec![]);
     }

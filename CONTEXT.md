@@ -341,13 +341,13 @@ after the `topic.changed` event's position `(log_index, part)` already
 have the new TTL and are left alone; rows from earlier parts of its
 entry are recalculated. Like an **Ongoing purge**, an ongoing
 recalculation is replicated state (`es_ttl_recalcs`), recorded in the
-same `apply()` as its `topic.changed`. The leader's TTL loop works through ongoing
-recalculations one at a time, in log order, by proposing
-`topic.ttl_recalc_chunk` entries that name the recalculation and carry
-no values. The chunk that finds fewer rows than its bound removes the
-recalculation and stores `topic.ttl_recalc_completed` on the
-group-topic. Every new value derives from the log and the stored rows,
-never from a member's clock (**Log-anchored**).
+same `apply()` as its `topic.changed`. The leader's TTL loop works
+through ongoing recalculations one at a time, in log order, by
+proposing `topic.ttl_recalc_chunk` entries that name the recalculation
+and carry no values. The chunk that finds fewer rows than its bound
+removes the recalculation and stores `topic.ttl_recalc_completed` on
+the group-topic. Every new value derives from the log and the stored
+rows, never from a member's clock (**Log-anchored**).
 
 **Ack / Nack**:
 The two outcomes a subscriber reports for a delivered event — ack

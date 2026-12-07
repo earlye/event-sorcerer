@@ -420,9 +420,20 @@ pub struct RecalcRow {
     pub tombstone: bool,
 }
 
+/// Which rows of a projection type a TTL recalculation recomputes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowClasses {
+    /// Live rows and tombstones.
+    All,
+    /// Live rows only.
+    Live,
+    /// Tombstones only.
+    Tombstones,
+}
+
 /// The next rows of `projection_type` that a TTL recalculation recomputes: at most `limit` rows
-/// whose id is after `after` and whose `(upserted_log_index, upserted_part)` is below `bound`, in
-/// id order. `live` and `tombstones` say which rows to include. `bound` is the position of the
+/// of `classes` whose id is after `after` and whose `(upserted_log_index, upserted_part)` is below
+/// `bound`, in id order. `bound` is the position of the
 /// `topic.changed`: a row written at or after it already has the new TTL, so it is left out.
 ///
 /// A plain bounded `SELECT`; the caller computes each row's new `delete_after` and writes it with
@@ -432,15 +443,14 @@ pub fn recalc_page(
     projection_type: &ProjectionType,
     after: Option<&str>,
     (bound_log_index, bound_part): (u64, u32),
-    (live, tombstones): (bool, bool),
+    classes: RowClasses,
     limit: u64,
 ) -> Result<Vec<RecalcRow>, LimboError> {
     refuse_registry(projection_type)?;
-    let class = match (live, tombstones) {
-        (true, true) => "",
-        (true, false) => " AND deleted_by IS NULL",
-        (false, true) => " AND deleted_by IS NOT NULL",
-        (false, false) => return Ok(Vec::new()),
+    let class = match classes {
+        RowClasses::All => "",
+        RowClasses::Live => " AND deleted_by IS NULL",
+        RowClasses::Tombstones => " AND deleted_by IS NOT NULL",
     };
     let after_clause = if after.is_some() { " AND id > ?4" } else { "" };
     let mut stmt = conn.prepare(Sql::new(format!(

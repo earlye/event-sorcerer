@@ -304,8 +304,10 @@ impl RecalcMode {
 /// A `topic.changed` body's `recalculateExisting`: `{ "mode": "relative" }`, or
 /// `{ "mode": "absolute", "deleteAfter"?, "tombstonePurgeAfter"? }`.
 ///
-/// In relative mode, live rows are recomputed from the new `ttlMillis`, and projection tombstones
-/// from the resulting tombstone TTL. In absolute mode, `deleteAfter` applies to live rows (every
+/// In relative mode, each row is recomputed from its own base time as if it were written under
+/// the new TTLs: an event gets `ingested_at + min(es-ttl, ttlMillis, governing TTL)`, a live
+/// projection row `upserted_at + ttlMillis`, and a tombstone `upserted_at` plus the resulting
+/// tombstone TTL. In absolute mode, `deleteAfter` applies to live rows (every
 /// event, and live projection rows) and `tombstonePurgeAfter` to projection tombstones, which only
 /// a projection type has. Both are epoch milliseconds, and an absent one leaves that class of rows
 /// alone.
