@@ -658,27 +658,7 @@ impl Follow {
 
         let fold = &mut self.fold;
         let mut folded = false;
-        let each = |event: StoredEvent| {
-            if event.event_kind != METRICS_SAMPLED {
-                return;
-            }
-            let id = match event.id.parse::<Uuid>() {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!(group = %node.group_id, id = event.id, error = %e, "skipping a metrics sample whose es-id is not a UUID");
-                    return;
-                }
-            };
-            match Sample::decode(&event.body) {
-                Ok(sample) => {
-                    fold.fold(sample, id, event.ingested_at, event.delete_after);
-                    folded = true;
-                }
-                Err(e) => {
-                    tracing::warn!(group = %node.group_id, id = event.id, error = %e, "skipping an undecodable metrics sample; its node's health may read as down")
-                }
-            }
-        };
+        let each = |event: StoredEvent| folded |= fold_event(fold, &event);
         let read_page = |after| node.read_after(Some(METRICS_TOPIC), after, PAGE);
         self.metrics_cursor = read_all(read_page, self.metrics_cursor, source_index, each).await?;
         if !(folded || self.recheck) || self.fold.newest_at().is_none() {
@@ -784,6 +764,32 @@ fn row_health(group_id: GroupId, node_id: NodeId, body: &[u8]) -> Option<NodeHea
         return None;
     }
     Some(record.health)
+}
+
+/// Folds `event`, read from the `metrics` topic, into `fold` with its `es-id`, `ingested_at` and
+/// `delete_after`. Returns whether it folded a sample: an event of another kind is skipped, and
+/// one whose `es-id` is not a UUID or whose body does not decode is skipped with a warning.
+fn fold_event(fold: &mut HealthFold, event: &StoredEvent) -> bool {
+    if event.event_kind != METRICS_SAMPLED {
+        return false;
+    }
+    let id = match event.id.parse::<Uuid>() {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(group = %fold.group_id, id = event.id, error = %e, "skipping a metrics sample whose es-id is not a UUID");
+            return false;
+        }
+    };
+    match Sample::decode(&event.body) {
+        Ok(sample) => {
+            fold.fold(sample, id, event.ingested_at, event.delete_after);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(group = %fold.group_id, id = event.id, error = %e, "skipping an undecodable metrics sample; its node's health may read as down");
+            false
+        }
+    }
 }
 
 /// Pages past `after` with `read_page`, which returns at most [`PAGE`] events past a position,
@@ -1142,6 +1148,35 @@ mod tests {
             ingested_at: 0,
             delete_after: None,
         }
+    }
+
+    /// `sample` as a stored `metrics.sampled` event, ingested at its `sampled_at` and evicted
+    /// [`TTL`] later.
+    fn stored_sample(log_index: u64, sample: &Sample) -> StoredEvent {
+        StoredEvent {
+            id: event_id(sample).to_string(),
+            body: serde_json::to_vec(sample).unwrap(),
+            ingested_at: sample.sampled_at,
+            delete_after: Some(sample.sampled_at + TTL),
+            ..stored(log_index)
+        }
+    }
+
+    #[test]
+    fn fold_event_folds_a_stored_sample_with_its_delete_after() {
+        let mut fold = HealthFold::new(GROUP, config());
+        assert!(fold_event(
+            &mut fold,
+            &stored_sample(1, &sample(3, 1_000, Role::Follower))
+        ));
+        assert!(fold.latest().contains_key(&id(3)));
+
+        // Past node 3's `delete_after`, so its sample expires.
+        assert!(fold_event(
+            &mut fold,
+            &stored_sample(2, &leader_sample(61_001, &[], &[(2, 0), (3, 0)]))
+        ));
+        assert!(!fold.latest().contains_key(&id(3)));
     }
 
     /// Reads `events` past `after` from `read_all`, with `read_page` paging through them as
