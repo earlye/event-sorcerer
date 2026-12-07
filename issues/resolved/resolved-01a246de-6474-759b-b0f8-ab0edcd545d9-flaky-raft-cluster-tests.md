@@ -11,17 +11,14 @@ passes.
 
 - **PR #57, run 47487391930, head 10dde59.**
   `add_learner_checks_that_it_can_reach_the_learner` failed. Its last
-  `add-learner` call (around `cluster.rs:2948@10dde59`) got 503 with the body
-  `has to forward request to: None, None`. So at that moment the 3-node raft
+  `add-learner` call
+  (`cluster.rs add_learner_checks_that_it_can_reach_the_learner() :2948@10dde59`)
+  got 503 with the body `has to forward request to: None, None`. So at that moment the 3-node raft
   group had no known leader. The other 48 cluster tests passed. When the job
   was rerun with no code change, all 49 passed.
 - **Main's own CI has failed on other tests in the same file:**
   - `every_member_compacts_its_log_past_a_completed_purge`, run 47472074717;
   - `three_node_convergence_and_leader_failover`, run 47411407982.
-- **PR #58, run 47537544469, head c20904b.**
-  `voter_routes_refuse_a_stranger_every_voter_and_an_empty_array` failed at
-  `cluster.rs:2617@c20904b` with 503 and the same body,
-  `has to forward request to: None, None`. PR #58 does not change `cluster.rs`.
 - PR #57 is not the cause. Its only change to `cluster.rs` passes a new grace
   argument to `router(...)`, and only the `/ws` routes use that value.
 

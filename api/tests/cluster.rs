@@ -276,18 +276,8 @@ async fn three_node_convergence_and_leader_failover() {
         "cluster/init failed: {init_status}"
     );
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if nodes[0].node.metrics().current_leader.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no leader elected within timeout");
-
-    let leader_id = nodes[0].node.metrics().current_leader.expect("leader");
+    let members = nodes.iter().collect::<Vec<_>>();
+    let leader_id = agreed_leader(&members).await.id;
     let leader_idx = nodes
         .iter()
         .position(|n| n.id == leader_id)
@@ -305,11 +295,14 @@ async fn three_node_convergence_and_leader_failover() {
         "a write to a non-leader node should be rejected, not silently accepted"
     );
 
-    let resp = nodes[leader_idx]
-        .node
-        .submit_bundle(one_event(b"hello"))
+    let (resp, leader) = submit_on_leader(&members, one_event(b"hello"))
         .await
         .expect("submit");
+    let leader_id = leader.id;
+    let leader_idx = nodes
+        .iter()
+        .position(|n| n.id == leader_id)
+        .expect("leader is one of our 3 nodes");
     assert!(resp.index > 0);
     assert_eq!(resp.parts.len(), 1);
 
@@ -987,18 +980,7 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
         "cluster/init failed: {init_status}"
     );
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if nodes[0].node.metrics().current_leader.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no leader elected within timeout");
-
-    let leader_id = nodes[0].node.metrics().current_leader.expect("leader");
+    let leader_id = agreed_leader(&nodes.iter().collect::<Vec<_>>()).await.id;
     let leader_idx = nodes
         .iter()
         .position(|n| n.id == leader_id)
@@ -1986,23 +1968,8 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
         spawn_node(19812, &dir.path().join("b"), "/raft").await,
         spawn_node(19813, &dir.path().join("c"), "/raft").await,
     ];
-    let members = nodes
-        .iter()
-        .map(|n| n.node.self_as_member())
-        .collect::<std::collections::BTreeMap<_, _>>();
-    nodes[0].node.bootstrap(members).await.expect("bootstrap");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if nodes[0].node.metrics().current_leader.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no leader elected within timeout");
-    let leader_id = nodes[0].node.metrics().current_leader.expect("leader");
-    let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
+    let members = nodes.iter().collect::<Vec<_>>();
+    bootstrap_group(&members).await;
 
     // R <- A <- B under `physical`, and X linking to A under `logical` only. R's self-link is
     // under a key the purge does not follow.
@@ -2012,64 +1979,57 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
         Uuid::now_v7(),
         Uuid::now_v7(),
     );
-    leader
-        .node
-        .submit_bundle(Bundle::single(linked_event(r, b"R", "unrelated", r)))
-        .await
-        .expect("submit root");
-    leader
-        .node
-        .submit_bundle(Bundle::single(linked_event(a, b"A", "physical", r)))
-        .await
-        .expect("submit A");
-    leader
-        .node
-        .submit_bundle(Bundle::new(
+    submit_on_leader(
+        &members,
+        Bundle::single(linked_event(r, b"R", "unrelated", r)),
+    )
+    .await
+    .expect("submit root");
+    submit_on_leader(
+        &members,
+        Bundle::single(linked_event(a, b"A", "physical", r)),
+    )
+    .await
+    .expect("submit A");
+    submit_on_leader(
+        &members,
+        Bundle::new(
             Headers::new(),
             vec![
                 linked_event(b, b"B", "physical", a),
                 linked_event(x, b"X", "logical", a),
             ],
-        ))
-        .await
-        .expect("submit B and X");
+        ),
+    )
+    .await
+    .expect("submit B and X");
 
     let request = Uuid::now_v7().to_string();
-    let response = leader
-        .node
-        .submit_bundle(evict::request_bundle(
+    let (response, _) = submit_on_leader(
+        &members,
+        evict::request_bundle(
             request.clone(),
             &evict::EvictRequestBody::new(r.to_string(), "physical"),
-        ))
-        .await
-        .expect("submit the request");
+        ),
+    )
+    .await
+    .expect("submit the request");
     assert_eq!(response.parts[0].outcome, Outcome::Applied);
 
     // Every member records the purge from the request's own entry, before any chunk exists.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut recorded = 0;
-            for n in &nodes {
-                recorded += n.node.ongoing_purges().await.expect("purges").len();
-            }
-            if recorded == nodes.len() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    wait_for_purge_on_every_member(&nodes).await;
+
+    // The pass proposes two chunks. If the leader changes between them, the repeat proposes only
+    // the chunk that remains, so the pass's count is not checked here; the tallies below show
+    // both chunks.
+    let (_, leader) = on_leader(&members, |leader| async move {
+        PurgeManager::new(leader.node.clone())
+            .with_max_events(2)
+            .run_once()
+            .await
     })
     .await
-    .expect("the purge was not recorded on every member");
-
-    let proposed = PurgeManager::new(leader.node.clone())
-        .with_max_events(2)
-        .run_once()
-        .await
-        .expect("purge pass");
-    assert_eq!(
-        proposed, 2,
-        "B and A in one chunk, then R and completion in the next"
-    );
+    .expect("purge pass");
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -2234,31 +2194,38 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
     for (port, root) in [19831, 19832, 19833].iter().zip(&roots) {
         nodes.push(spawn_node(*port, root, "/raft").await);
     }
-    let leader = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await;
+    let members = nodes.iter().collect::<Vec<_>>();
+    bootstrap_group(&members).await;
 
     let (r, a) = (Uuid::now_v7(), Uuid::now_v7());
-    leader
-        .node
-        .submit_bundle(Bundle::single(linked_event(r, b"R", "unrelated", r)))
-        .await
-        .expect("submit root");
-    leader
-        .node
-        .submit_bundle(Bundle::single(linked_event(a, b"A", "physical", r)))
-        .await
-        .expect("submit A");
-    leader
-        .node
-        .submit_bundle(evict::request_bundle(
+    submit_on_leader(
+        &members,
+        Bundle::single(linked_event(r, b"R", "unrelated", r)),
+    )
+    .await
+    .expect("submit root");
+    submit_on_leader(
+        &members,
+        Bundle::single(linked_event(a, b"A", "physical", r)),
+    )
+    .await
+    .expect("submit A");
+    submit_on_leader(
+        &members,
+        evict::request_bundle(
             Uuid::now_v7().to_string(),
             &evict::EvictRequestBody::new(r.to_string(), "physical"),
-        ))
-        .await
-        .expect("submit the request");
-    let proposed = PurgeManager::new(leader.node.clone())
-        .run_once()
-        .await
-        .expect("purge pass");
+        ),
+    )
+    .await
+    .expect("submit the request");
+    // Wait until every member records the purge, so that a leader elected from here on has it.
+    wait_for_purge_on_every_member(&nodes).await;
+    let (proposed, leader) = on_leader(&members, |leader| async move {
+        PurgeManager::new(leader.node.clone()).run_once().await
+    })
+    .await
+    .expect("purge pass");
     assert_eq!(proposed, 1, "one chunk empties the chain");
 
     let completed_at = leader
@@ -2276,7 +2243,8 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
             "nothing has compacted the log yet"
         );
     }
-    // Only the leader is sure to have applied the completion; a follower may still report none.
+    // Only the leader that ran the pass is sure to have applied the completion; a follower may
+    // still report none.
     let report = eviction_cleanup_over_http(&leader.addr).await;
     assert!(
         report["purged_through"].as_u64() < Some(completed_at),
@@ -2356,6 +2324,24 @@ async fn bootstrap_group<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
     agreed_leader(nodes).await
 }
 
+/// Waits until every node in `nodes` records exactly one ongoing purge.
+async fn wait_for_purge_on_every_member(nodes: &[TestNode]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut every = true;
+            for n in nodes {
+                every &= n.node.ongoing_purges().await.expect("purges").len() == 1;
+            }
+            if every {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the purge was not recorded on every member");
+}
+
 /// Waits until every node in `nodes` names the same leader, and that leader is one of them.
 async fn agreed_leader<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -2374,6 +2360,103 @@ async fn agreed_leader<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
     })
     .await
     .expect("the nodes never agreed on a leader among themselves")
+}
+
+/// How long the `*_on_leader` helpers keep repeating a request that reached a node that was no
+/// longer the leader. Each attempt can also wait up to 15 s in [`agreed_leader`], which panics on
+/// its own, so this is not an upper bound on the whole call.
+const LEADER_RETRY_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Whether `error` is openraft's refusal of a write because this node is not the leader. openraft
+/// commits nothing for such a write, so it is safe to repeat it on the current leader.
+fn is_forward_to_leader(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<RaftError<Uuid, ClientWriteError<Uuid, EsNode>>>(),
+        Some(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))
+    )
+}
+
+/// Runs `request` on the leader that every node in `nodes` names, and returns its result together
+/// with that leader.
+///
+/// On a loaded CI runner a follower can miss enough heartbeats to start an election at any time,
+/// so the leader that a test found earlier may have stepped down by the time it sends a write.
+/// While `not_the_leader` says that the result is such a refusal, this waits until the nodes agree
+/// on a leader again and repeats `request` there, until `LEADER_RETRY_DEADLINE` runs out.
+///
+/// When `request` makes more than one write and a later one is refused, the earlier ones stay
+/// committed, and the repeat starts from the state that they left; a caller that does this must
+/// not depend on what the repeat returns.
+async fn retry_on_leader<'a, R, Fut>(
+    nodes: &[&'a TestNode],
+    mut request: impl FnMut(&'a TestNode) -> Fut,
+    not_the_leader: impl Fn(&R) -> bool,
+) -> (R, &'a TestNode)
+where
+    Fut: std::future::Future<Output = R>,
+{
+    let deadline = tokio::time::Instant::now() + LEADER_RETRY_DEADLINE;
+    loop {
+        let leader = agreed_leader(nodes).await;
+        let result = request(leader).await;
+        if !not_the_leader(&result) || tokio::time::Instant::now() >= deadline {
+            return (result, leader);
+        }
+        eprintln!(
+            "node {} refused the request as not the leader; retrying",
+            leader.id
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// [`retry_on_leader`] for a request that fails with openraft's `ForwardToLeader` when the node
+/// is not the leader.
+async fn on_leader<'a, T, Fut>(
+    nodes: &[&'a TestNode],
+    request: impl FnMut(&'a TestNode) -> Fut,
+) -> anyhow::Result<(T, &'a TestNode)>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let (result, leader) = retry_on_leader(
+        nodes,
+        request,
+        |result: &anyhow::Result<T>| matches!(result, Err(e) if is_forward_to_leader(e)),
+    )
+    .await;
+    result.map(|value| (value, leader))
+}
+
+/// Submits `bundle` on the current leader of `nodes`; see [`retry_on_leader`].
+async fn submit_on_leader<'a>(
+    nodes: &[&'a TestNode],
+    bundle: Bundle<'static>,
+) -> anyhow::Result<(event_sorcerer_sdk::types::AppResponse, &'a TestNode)> {
+    on_leader(nodes, |leader| leader.node.submit_bundle(bundle.clone())).await
+}
+
+/// [`post_admin`] on the leader that every node in `nodes` names, repeated by
+/// [`retry_on_leader`] while the node that it reaches answers that it is not the leader (a 307, or
+/// a 503 when it knows no leader address). Returns the status, the response text, and the node
+/// that answered.
+async fn post_admin_on_leader<'a>(
+    nodes: &[&'a TestNode],
+    op: &str,
+    body: &impl serde::Serialize,
+) -> (reqwest::StatusCode, String, &'a TestNode) {
+    let ((status, text), leader) = retry_on_leader(
+        nodes,
+        |leader| post_admin(&leader.addr, op, body),
+        |(status, text): &(reqwest::StatusCode, String)| {
+            matches!(
+                *status,
+                reqwest::StatusCode::TEMPORARY_REDIRECT | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ) && text.contains("has to forward request to")
+        },
+    )
+    .await;
+    (status, text, leader)
 }
 
 /// POSTs a JSON body to one of `addr`'s admin routes for `GROUP`, `/cluster/{GROUP}/{op}`, and
@@ -2809,7 +2892,8 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     let a = spawn_node(19174, &dir.path().join("a"), "/raft").await;
     let b = spawn_node(19175, &dir.path().join("b"), "/raft").await;
     let c = spawn_node(19176, &dir.path().join("c"), "/raft").await;
-    let leader = bootstrap_group(&[&a, &b, &c]).await;
+    let group = [&a, &b, &c];
+    bootstrap_group(&group).await;
 
     for (base_url, expected) in [
         (
@@ -2826,20 +2910,20 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
         ),
         ("not a url", reqwest::StatusCode::UNPROCESSABLE_ENTITY),
     ] {
-        let (status, body) = post_admin(
-            &leader.addr,
+        let (status, body, leader) = post_admin_on_leader(
+            &group,
             "add-learner",
             &serde_json::json!({ "id": Uuid::now_v7(), "base_url": base_url }),
         )
         .await;
         assert_eq!(status, expected, "{base_url}: {body}");
+        assert_eq!(learners(leader), std::collections::BTreeSet::new());
     }
-    assert_eq!(learners(leader), std::collections::BTreeSet::new());
 
     // Nothing listens at this URL.
     let nobody = Uuid::now_v7();
-    let (status, body) = post_admin(
-        &leader.addr,
+    let (status, body, _) = post_admin_on_leader(
+        &group,
         "add-learner",
         &serde_json::json!({ "id": nobody, "base_url": "http://127.0.0.1:19177/raft" }),
     )
@@ -2855,11 +2939,13 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     // answers, so only the preflight's time limit ends the request.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let silent_url = format!("http://{}/raft", silent.local_addr().expect("addr"));
+    // Wait for the leader first, so that the time limit below measures only the request.
+    agreed_leader(&group).await;
     let started = std::time::Instant::now();
-    let (status, body) = tokio::time::timeout(
+    let (status, body, _) = tokio::time::timeout(
         Duration::from_secs(8),
-        post_admin(
-            &leader.addr,
+        post_admin_on_leader(
+            &group,
             "add-learner",
             &serde_json::json!({ "id": Uuid::now_v7(), "base_url": silent_url }),
         ),
@@ -2876,8 +2962,8 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     // `a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id`).
     let other = spawn_node(19178, &dir.path().join("other"), "/raft").await;
     let mismatched = Uuid::now_v7();
-    let (status, body) = post_admin(
-        &leader.addr,
+    let (status, body, leader) = post_admin_on_leader(
+        &group,
         "add-learner",
         &serde_json::json!({ "id": mismatched, "base_url": other.base_url }),
     )
@@ -2898,8 +2984,8 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     // `/rafts`, so every RAFT request from the leader gets a 404.
     let mut wrong_prefix = other.base_url.clone();
     wrong_prefix.set_path(&format!("/rafts/{GROUP}"));
-    let (status, body) = post_admin(
-        &leader.addr,
+    let (status, body, leader) = post_admin_on_leader(
+        &group,
         "add-learner",
         &serde_json::json!({ "id": other.id, "base_url": wrong_prefix }),
     )
@@ -2914,8 +3000,8 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     assert_eq!(learners(leader), [other.id].into_iter().collect());
 
     // The right base_url does not replace the one recorded first.
-    let (status, body) = post_admin(
-        &leader.addr,
+    let (status, body, leader) = post_admin_on_leader(
+        &group,
         "add-learner",
         &serde_json::json!({ "id": other.id, "base_url": other.base_url }),
     )
@@ -2939,8 +3025,8 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
     let right = spawn_node_as(mismatched, 19140, &dir.path().join("right"), "/raft")
         .await
         .expect("spawn a node as the refused id");
-    let (status, body) = post_admin(
-        &leader.addr,
+    let (status, body, leader) = post_admin_on_leader(
+        &group,
         "add-learner",
         &serde_json::json!({ "id": mismatched, "base_url": right.base_url }),
     )
