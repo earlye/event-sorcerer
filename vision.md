@@ -436,10 +436,11 @@ This decomposes into at least four largely independent axes, not one:
    guard, and pushes the stored row to each follower outside the log,
    on a best-effort basis; the leader is the only writer, so MVCC is
    not needed. A follower that misses a push gets the row back at its
-   next checkpoint install, and a leader change can lose rows that
-   were not yet pushed. The row carries `es-consensus: bypass`
-   (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`,
-   `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`).
+   next checkpoint install, which happens only when it falls behind
+   the leader's log, and a leader change can lose rows that were not
+   yet pushed. The row carries `es-consensus: bypass`. See
+   `docs/adr/0010-topics-and-projection-types-are-one-concept.md` and
+   `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`.
 
 Axes 1-3 are orthogonal, so the interesting middle points matter as
 much as the two extremes — quorum-acknowledged but not `fsync`'d

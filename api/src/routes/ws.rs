@@ -90,11 +90,11 @@
 //! sent as a document shaped like the `projection-entry.upserted` that wrote it
 //! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;
-//! each carries `es-meta-sub`. A row, upsert or delete that a bypassed write made also carries
-//! `es-consensus: bypass` (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`):
-//! a row and an upsert carry it among their stored headers, and a delete as its own header. The
-//! feed holds a bypassed write once the member stores it, whether the member is the leader that
-//! took the write or a follower that the leader pushed it to. A row can arrive more than once, from the current rows and from the
+//! each carries `es-meta-sub`. Documents for a bypassed write also carry `es-consensus: bypass`
+//! (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`). For a row or an upsert
+//! it is one of the stored headers; for a delete it is added as its own header. The leader
+//! announces a bypassed write after it stores it, and each follower announces it after storing
+//! the leader's push. A row can arrive more than once, from the current rows and from the
 //! feed. The client applies each document in the order it arrives, and skips an upsert whose
 //! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
 //! The registry type, `es_topics`, works the same way: each `topic.created`, `topic.changed` and
@@ -187,6 +187,7 @@ use event_sorcerer_sdk::storage::checkpoint;
 use event_sorcerer_sdk::storage::event_store::end_of;
 use event_sorcerer_sdk::storage::event_store::Position;
 use event_sorcerer_sdk::storage::event_store::Until;
+use event_sorcerer_sdk::storage::projection::mark_bypassed;
 use event_sorcerer_sdk::storage::projection::ProjectionRow;
 use event_sorcerer_sdk::storage::projection::ProjectionWrite;
 use event_sorcerer_sdk::storage::registry;
@@ -1256,7 +1257,7 @@ impl RowStream {
                     );
                     headers.push(bundle::ES_DELETED_BY, deleted_by.clone());
                     if *bypassed {
-                        headers.push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
+                        mark_bypassed(&mut headers);
                     }
                     out.push(entry_document(&self.id, &headers, &[]));
                 }

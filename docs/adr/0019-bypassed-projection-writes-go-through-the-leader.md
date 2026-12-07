@@ -8,7 +8,10 @@ through the `es-source-index` ordering guard, then pushes the row to
 each follower over a peer route outside the log, on a best-effort
 basis. A follower that misses a push gets the row back at its next
 checkpoint install, because a checkpoint carries every row in the
-leader's projection tables. Rows that the old leader had not yet
+leader's projection tables. A follower installs a checkpoint only when
+it falls behind the log that the leader keeps, so until then it lacks
+the row. An install also replaces rows that were pushed after the
+leader built that checkpoint. Rows that the old leader had not yet
 pushed can be lost when the leader changes.
 
 Settled while grilling

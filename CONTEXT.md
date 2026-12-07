@@ -114,19 +114,23 @@ that topic, like any other event, and a client reads it — or subscribes
 to it — as that topic's entries. A write replaces the entity's current
 state rather than adding to a history. It goes through consensus unless
 its projection type opts out.
-
-**Bypassed write**:
-A write to a projection type registered with `consensus: bypass`. It
-skips the RAFT log but not the leader: the leader stamps it, stores it
-through the ordering guard, and pushes the stored row to each follower
-outside the log, on a best-effort basis. A follower that misses a push
-gets the row back at its next checkpoint install, and a leader change
-can lose rows that were not yet pushed. A bypassed write carries the
-header `es-consensus: bypass`. TTL expiry of a bypassed row still goes
-through the log, so the resulting tombstone is not a bypassed write.
-_Avoid_: "unreplicated write" (it is replicated, just not through the log)
 _Avoid_: snapshot (retired — see Flagged ambiguities); "projection
 type" as something separate from a topic
+
+**Bypassed write**:
+A write to a projection type registered with `consensus: bypass` that
+the leader stores without proposing it. It skips the RAFT log but not
+the leader: the leader stamps it, stores it through the ordering guard,
+and pushes the stored row to each follower outside the log, on a
+best-effort basis. A follower that misses a push gets the row back at
+its next checkpoint install, which happens only when it falls behind
+the log that the leader keeps; until then it lacks the row. A leader
+change can lose rows that were not yet pushed. The server marks each
+row that a bypassed write stores with the header `es-consensus: bypass`;
+a client must not send that header. A write in the same bundle as the
+`topic.created` that declares its type goes through the log, and so
+does TTL expiry of a bypassed row; neither is a bypassed write.
+_Avoid_: "unreplicated write" (it is replicated, just not through the log)
 
 **Left-view**:
 What a subscriber to a projection type is told when an entity it was

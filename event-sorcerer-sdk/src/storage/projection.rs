@@ -76,8 +76,9 @@ impl ProjectionRow {
     }
 }
 
-/// Adds the header that marks a stored row as made by a bypassed write.
-pub(crate) fn mark_bypassed(headers: &mut Headers) {
+/// Adds the header that marks a stored row, or a `/ws/v1` document for one, as made by a
+/// bypassed write.
+pub fn mark_bypassed(headers: &mut Headers) {
     headers.push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
 }
 

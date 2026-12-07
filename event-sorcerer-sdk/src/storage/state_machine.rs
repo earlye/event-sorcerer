@@ -196,8 +196,8 @@ impl StateMachineStore {
     /// Stores rows of bypassed writes that the leader pushed, through the ordering guard and
     /// without recomputing anything, in one transaction, and announces each row that won the
     /// guard once it commits. A row whose type has no table here, because this member has not
-    /// applied the type's `topic.created`, stores none of them: the error names the type, and the
-    /// next checkpoint install brings the rows.
+    /// applied the type's `topic.created`, stores none of them: the error names the type, and
+    /// this member lacks the rows until it next installs a checkpoint.
     pub(crate) async fn store_pushed(
         &self,
         rows: Vec<(ProjectionType, ProjectionRow)>,

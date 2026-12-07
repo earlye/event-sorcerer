@@ -130,8 +130,8 @@ async fn vote(
 }
 
 /// Stores the rows of a bypassed write that the leader pushed, outside the log. Answers 204 once
-/// they are stored, 400 for a body that does not decode, and 409 when a row's type has no table
-/// here yet, in which case none is stored.
+/// they are stored, 400 for a body that does not decode, 409 when a row's type has no table here
+/// yet, in which case none is stored, and 500 when storing fails.
 async fn bypassed(
     State(node): State<Arc<EventSorcererNode>>,
     body: Bytes,

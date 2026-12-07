@@ -42,8 +42,8 @@ This ADR records how they were settled (grill of 2026-11-29).
    `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`:
    a bypassed write still goes to the leader, which is the only member
    that stores it through the guard and then pushes the row to the
-   followers. With one writer, the guard needs no MVCC, so the MVCC
-   claim above is not needed for bypass to work.
+   followers. Because the leader is the only writer, the guard stays
+   correct without MVCC.
 2. **An applied `projection-entry.upserted` writes only to
    `{type}_projections`, never to `es_events`.** `es_events` is the
    topic event window, with event-window TTL and point lookup. Writing
