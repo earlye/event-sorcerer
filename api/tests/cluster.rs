@@ -1456,6 +1456,88 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
     );
 }
 
+/// A large recalculation proposes at most the per-pass bound of chunks, so the eviction sweeps
+/// still get their turn, and the next pass carries on where it stopped.
+#[tokio::test]
+async fn a_ttl_pass_bounds_its_recalculation_chunks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19712, &dir.path().join("a"), None).await;
+
+    let declared = node
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({
+                        "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
+                        "asProjection": true,
+                    }),
+                ),
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({ "name": "orders" }),
+                ),
+            ],
+        ))
+        .await
+        .expect("declare the topics");
+    assert!(
+        declared.parts.iter().all(|p| p.outcome == Outcome::Applied),
+        "{declared:?}"
+    );
+    for _ in 0..3 {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, "orders");
+        node.node
+            .submit_bundle(Bundle::single(Part::new(headers, b"x".to_vec())))
+            .await
+            .expect("submit");
+    }
+    let changed = node
+        .node
+        .submit_bundle(Bundle::single(topic_control(
+            &node.node,
+            event_sorcerer_sdk::topic::TOPIC_CHANGED,
+            serde_json::json!({
+                "name": "orders",
+                "ttlMillis": null,
+                "recalculateExisting": { "mode": "absolute", "deleteAfter": 4_000_000_000_000i64 },
+            }),
+        )))
+        .await
+        .expect("submit topic.changed");
+    assert_eq!(changed.parts[0].outcome, Outcome::Applied);
+
+    let manager = || {
+        TtlManager::new(node.node.clone())
+            .with_max_events(1)
+            .with_max_chunks_per_pass(2)
+    };
+    assert_eq!(manager().run_once().await.expect("first pass"), 2);
+    assert_eq!(
+        node.node
+            .ongoing_ttl_recalcs()
+            .await
+            .expect("recalcs")
+            .len(),
+        1,
+        "two chunks of one event cannot finish three events"
+    );
+
+    manager().run_once().await.expect("second pass");
+    assert_eq!(
+        node.node.ongoing_ttl_recalcs().await.expect("recalcs"),
+        vec![],
+        "the next pass finishes the recalculation"
+    );
+}
+
 /// Clients see the `duplicate` and `rejected` per-part outcomes through the publish answer.
 ///
 /// A Gate 2 rejection is a *successful* publish carrying a per-part verdict. The `rejected` error

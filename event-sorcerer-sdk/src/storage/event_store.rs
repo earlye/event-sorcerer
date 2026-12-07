@@ -1462,11 +1462,12 @@ const RECALC_COLUMNS: &str = "log_index, part, request_id, topic, as_projection,
     ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after, \
     cursor_log_index, cursor_part, cursor_id";
 
-fn recalc_conversion(why: impl std::fmt::Display) -> LimboError {
-    LimboError::ConversionError(format!("es_ttl_recalcs: {why}"))
-}
-
 fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
+    let log_index = row.get::<i64>(0)? as u64;
+    let part = row.get::<i64>(1)? as u32;
+    let recalc_conversion = |why: &str| {
+        LimboError::ConversionError(format!("es_ttl_recalcs row ({log_index}, {part}): {why}"))
+    };
     let mode: String = row.get(5)?;
     let target = match RecalcMode::parse(&mode) {
         Some(RecalcMode::Relative) => RecalcTarget::Relative {
@@ -1477,7 +1478,7 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
             delete_after: nullable_int_at(row, 8)?,
             tombstone_purge_after: nullable_int_at(row, 9)?,
         },
-        None => return Err(recalc_conversion(format!("unknown mode {mode:?}"))),
+        None => return Err(recalc_conversion(&format!("unknown mode {mode:?}"))),
     };
     let cursor_position = match (nullable_int_at(row, 10)?, nullable_int_at(row, 11)?) {
         (Some(log_index), Some(part)) => Some((log_index as u64, part as u32)),
@@ -1488,7 +1489,7 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
         Value::Null => None,
         Value::Text(text) => Some(text.as_str().to_string()),
         other => {
-            return Err(recalc_conversion(format!(
+            return Err(recalc_conversion(&format!(
                 "cursor_id is {other:?}, expected text or null"
             )))
         }
@@ -1503,8 +1504,8 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
         }
     };
     Ok(OngoingRecalc {
-        log_index: row.get::<i64>(0)? as u64,
-        part: row.get::<i64>(1)? as u32,
+        log_index,
+        part,
         request_id: row.get::<String>(2)?,
         topic: row.get::<String>(3)?,
         target,

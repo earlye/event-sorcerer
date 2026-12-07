@@ -335,20 +335,20 @@ The retroactive change of stored rows' `delete_after` that a
 `topic.changed` with `recalculateExisting` requests. `relative` mode
 recomputes each row from its own base time (an event's `ingested_at`,
 a projection row's `upserted_at`) and the new TTLs; `absolute` mode
-sets fixed timestamps (`deleteAfter` for live rows (an event's capped
-by the governing TTL), and `tombstonePurgeAfter` for projection
-tombstones). Rows written at or after the `topic.changed` event's
-position `(log_index, part)` already have the new TTL and are left
-alone; rows from earlier parts of its entry are recalculated. Like an
-**Ongoing purge**, an ongoing recalculation is replicated state
-(`es_ttl_recalcs`), recorded in the same `apply()` as its
-`topic.changed`. The leader's TTL loop works through ongoing
-recalculations one at a time, in log order, by proposing
-`topic.ttl_recalc_chunk` entries that name the recalculation and carry
-no values. The chunk that finds fewer rows than its bound removes the
-recalculation and stores `topic.ttl_recalc_completed` on the
-group-topic. Every new value derives from the log and the stored rows,
-never from a member's clock (**Log-anchored**).
+sets fixed timestamps: `deleteAfter` for events and live projection
+rows, and `tombstonePurgeAfter` for projection tombstones. An event's
+new `delete_after` is capped by the governing TTL. Rows written at or
+after the `topic.changed` event's position `(log_index, part)` already
+have the new TTL and are left alone; rows from earlier parts of its
+entry are recalculated. Like an **Ongoing purge**, an ongoing
+recalculation is replicated state (`es_ttl_recalcs`), recorded in the
+same `apply()` as its `topic.changed`. The leader's TTL loop works
+through ongoing recalculations one at a time, in log order, by
+proposing `topic.ttl_recalc_chunk` entries that name the recalculation
+and carry no values. The chunk that finds fewer rows than its bound
+removes the recalculation and stores `topic.ttl_recalc_completed` on
+the group-topic. Every new value derives from the log and the stored
+rows, never from a member's clock (**Log-anchored**).
 
 **Ack / Nack**:
 The two outcomes a subscriber reports for a delivered event — ack

@@ -319,15 +319,15 @@ impl TtlManager {
     /// finished is applied as a no-op. Recalculations run one after another in log order. A
     /// rejected chunk, or a recalculation row that cannot be read, is logged and ends the
     /// recalculation proposals for this pass, but not the pass: the eviction sweeps still run, so
-    /// a recalculation that cannot progress does not stop eviction. A not-leader error still
-    /// propagates, because [`Self::run`] relies on it to tell that this member is a follower.
+    /// a recalculation that cannot progress does not stop eviction. A not-leader error from
+    /// proposing a chunk still propagates, because [`Self::run`] relies on it to tell that this
+    /// member is a follower.
     async fn recalculate(&self) -> anyhow::Result<usize> {
         let mut proposed = 0;
         while proposed < self.max_chunks_per_pass {
             let recalc = match self.node.first_ttl_recalc().await {
                 Ok(Some(recalc)) => recalc,
                 Ok(None) => break,
-                Err(e) if is_not_leader(&e) => return Err(e),
                 Err(e) => {
                     tracing::warn!(
                         error = %e,

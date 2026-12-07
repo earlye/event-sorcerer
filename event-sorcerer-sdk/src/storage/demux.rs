@@ -5610,11 +5610,13 @@ mod tests {
                 non_atomic(vec![
                     created(1, "metrics", false, Some(1_000)),
                     event(&id(10), "metrics", "e"),
+                    with_ttl(event(&id(11), "metrics", "own es-ttl"), 500),
                 ]),
                 None,
             ),
         );
         assert_eq!(delete_after_of(&db, 10), Some(INGESTED_AT + 1_000));
+        assert_eq!(delete_after_of(&db, 11), Some(INGESTED_AT + 500));
         apply(
             &db,
             3,
@@ -5631,6 +5633,11 @@ mod tests {
         );
         recalc_chunk(&db, 4, 3, 10, None);
         assert_eq!(delete_after_of(&db, 10), None);
+        assert_eq!(
+            delete_after_of(&db, 11),
+            Some(INGESTED_AT + 500),
+            "an event's own es-ttl still applies once the topic TTL is cleared"
+        );
         assert_eq!(recalcs(&db), vec![]);
     }
 
