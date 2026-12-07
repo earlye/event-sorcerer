@@ -430,10 +430,16 @@ This decomposes into at least four largely independent axes, not one:
    tune *how*; this one skips it, which is why it is its own axis rather
    than an extreme point on one of them. A bypassed write is the one
    stated exception to "all projection state is apply-visible"; the
-   conditional-ordering guard (Projections) still orders it, and
-   row-granular MVCC means concurrent bypassed writes to different
-   entities do not contend. Nothing implements this axis yet
-   (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
+   conditional-ordering guard (Projections) still orders it. The
+   setting is fixed by the type's `topic.created`. A bypassed write
+   still goes to the leader, which stamps it, stores it through the
+   guard, and pushes the stored row to each follower outside the log,
+   on a best-effort basis; the leader is the only writer, so MVCC is
+   not needed. A follower that misses a push gets the row back at its
+   next checkpoint install, and a leader change can lose rows that
+   were not yet pushed. The row carries `es-consensus: bypass`
+   (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`,
+   `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`).
 
 Axes 1-3 are orthogonal, so the interesting middle points matter as
 much as the two extremes — quorum-acknowledged but not `fsync`'d

@@ -39,3 +39,8 @@ Settled while grilling
 - Bypassed rows are durable only on members that received them, and
   are lost on a leader change if the push had not reached the new
   leader.
+- The push is the `bypassed` peer route. Its body is framed as
+  `docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md`
+  describes: a digest of the stored rows without their bodies, then
+  one part per row holding its body. A follower stores the push in one
+  transaction, or not at all when a row's type has no table there yet.
