@@ -16,7 +16,8 @@
 //! - [`spawn_health_projector`] folds the `metrics` topic into each node's current health and
 //!   keeps one row per node in the `health` projection, which it declares itself ([`health`]
 //!   documents the rows). It needs the group's topic registry, and writes nothing without it. The
-//!   embedder decides where it runs, for example only while its node leads ([`while_leader`]).
+//!   embedder decides where it runs: on every member ([`always`]), with a forwarder that reaches
+//!   the leader, or only while its node leads ([`while_leader`]).
 //!
 //! Neither the emitter nor the health projector writes anything until its node has applied the
 //! group's `bootstrapped` fact, which `apply()` records with the group's first application

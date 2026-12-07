@@ -26,10 +26,13 @@
 //!   the `es-id` of the held leader sample.
 //!
 //! Every write's `es-source-index` is the projector's `last_applied` raft index at the time of
-//! the write. Each write is itself a later log entry, so the index grows across writes, rebuilds
-//! and leader changes, and the SDK's ordering guard does not drop a newer verdict. A new leader
-//! that has not yet applied its predecessor's last write may have its first writes refused. It
-//! then reads the rows again and rewrites them once it catches up. A node's own sample index
+//! the write, and the fold behind it holds exactly the `metrics` events at or below that index:
+//! events applied after `last_applied` was read wait for the next catch-up. So two projectors
+//! that stamp the same index write the same rows, whichever member they run on.
+//! Each write is itself a later log entry, so the index grows across writes, rebuilds and
+//! leader changes, and the SDK's ordering guard does not drop a newer verdict. A projector that
+//! has not yet applied another member's last write may have its writes refused. It then reads
+//! the rows again and rewrites them once it catches up. A node's own sample index
 //! would not work: an `Up` and a later `Down` can come from the same sample, and the guard would
 //! drop the `Down`. Nothing looks up the log entry at that index, so it does not matter if that
 //! entry has since expired.
@@ -45,8 +48,10 @@
 //!
 //! The projector is External tier: it turns the metrics events it has observed into state as of
 //! that moment, so it can run anywhere that can read the group. Where it runs is the embedder's
-//! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]; `api` runs it on every node
-//! with [`while_leader`], so that normally only the leader writes.
+//! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]; `api` runs it on every member
+//! with [`always`], and a follower's writes are forwarded to the leader. Projectors on different
+//! members do not conflict: the SDK's ordering guard keeps the row with the highest
+//! `es-source-index`, and rows hold nothing local to the member that wrote them.
 //!
 //! Each time it becomes active it rebuilds: it folds the whole `metrics` topic, then compares the
 //! result with the rows. On every later change it folds the `metrics` events past its cursor and
@@ -571,7 +576,9 @@ impl Follow {
     }
 
     /// Makes sure that `health` is a projection type, then folds every `metrics` event past the
-    /// cursor and writes the rows that changed, each with `source_index`.
+    /// cursor up to log index `source_index`, and writes the rows that changed, each with
+    /// `source_index`. Events past `source_index` are left for the next catch-up, so that the
+    /// rows written match the index stamped on them.
     async fn catch_up(
         &mut self,
         node: &EventSorcererNode,
@@ -587,7 +594,7 @@ impl Follow {
 
         let fold = &mut self.fold;
         let mut folded = false;
-        self.metrics_cursor = read_all(node, METRICS_TOPIC, self.metrics_cursor, |event| {
+        let each = |event: StoredEvent| {
             if event.event_kind != METRICS_SAMPLED {
                 return;
             }
@@ -603,10 +610,13 @@ impl Follow {
                     fold.fold(sample, id, event.ingested_at);
                     folded = true;
                 }
-                Err(e) => tracing::warn!(group = %node.group_id, id = event.id, error = %e, "skipping an undecodable metrics sample; its node's health may read as down"),
+                Err(e) => {
+                    tracing::warn!(group = %node.group_id, id = event.id, error = %e, "skipping an undecodable metrics sample; its node's health may read as down")
+                }
             }
-        })
-        .await?;
+        };
+        self.metrics_cursor =
+            read_all(node, METRICS_TOPIC, self.metrics_cursor, source_index, each).await?;
         if !(folded || self.recheck) || self.fold.newest_at().is_none() {
             return Ok(());
         }
@@ -712,18 +722,22 @@ fn row_health(group_id: GroupId, node_id: NodeId, body: &[u8]) -> Option<NodeHea
     Some(record.health)
 }
 
-/// Pages through `topic` past `after`, handing each event to `each`. Returns the position of the
-/// last event read, or `after` when there was none.
+/// Pages through `topic` past `after`, up to and including log index `up_to`, handing each event
+/// to `each`. Returns the position of the last event handed over, or `after` when there was none.
 async fn read_all(
     node: &EventSorcererNode,
     topic: &str,
     mut after: Option<Position>,
+    up_to: u64,
     mut each: impl FnMut(StoredEvent),
 ) -> anyhow::Result<Option<Position>> {
     loop {
         let page = node.read_after(Some(topic), after, PAGE).await?;
         let full = page.len() as u64 == PAGE;
         for event in page {
+            if event.log_index > up_to {
+                return Ok(after);
+            }
             after = Some((event.log_index, event.part));
             each(event);
         }

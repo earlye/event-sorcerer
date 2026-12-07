@@ -75,8 +75,8 @@ The reasons:
   node that leaves the membership gets a tombstone instead of a row. Projection types need the
   topic registry, so a group whose bootstrap bundle did not declare `es_topics` has no health
   projection; the projector logs a warning and writes nothing there.
-- **A rebuild folds whatever samples remain.** Each time a node becomes leader, its health
-  projector re-reads the `metrics` topic that remains and compares the result with the rows of
+- **A rebuild folds whatever samples remain.** Each time a projector becomes active, it
+  re-reads the `metrics` topic that remains and compares the result with the rows of
   the `health` projection. Its verdicts depend only on each node's latest sample and on samples
   from the last few intervals, so samples older than 14 days do not change them. A node with no
   sample left is judged from a fresh leader view if the membership still names it, and its row
@@ -84,9 +84,17 @@ The reasons:
   is tombstoned. Each write's `es-source-index` is the
   projector's `last_applied` index, not a sample's. Each write is itself a later log entry, so
   the index grows across writes, rebuilds and leader changes, and the ordering guard does not
-  drop a newer verdict. A new leader that has not yet applied its predecessor's last write may
+  drop a newer verdict. A projector that has not yet applied another member's last write may
   have its first writes refused. It then reads the rows again and rewrites them once it
   catches up.
+- **The health projector runs on every member.** (Amended 2026-12-07; it previously ran only
+  while its node led.) `api` starts it with `always()`, and a follower's row writes are
+  forwarded to the leader over the same `HttpForwarder` as its samples. Running it on several
+  members is safe: the ordering guard in `upsert_row` drops a row write whose
+  `es-source-index` is not newer than the stored row's, and a row holds nothing local to the
+  member that computed it. Each catch-up folds only the `metrics` events at or below the
+  index it stamps, so two members that stamp the same index write the same rows, and the
+  verdict from the member that has applied the most wins.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
   has no samples and no health rows. Metrics are for monitoring and troubleshooting groups

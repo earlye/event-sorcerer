@@ -8,9 +8,9 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::EventSorcererNode;
+use event_sorcerer_sdk_metrics::always;
 use event_sorcerer_sdk_metrics::spawn_emitter;
 use event_sorcerer_sdk_metrics::spawn_health_projector;
-use event_sorcerer_sdk_metrics::while_leader;
 use event_sorcerer_sdk_metrics::EmitterConfig;
 use event_sorcerer_sdk_metrics::EmitterHandle;
 use event_sorcerer_sdk_metrics::HealthConfig;
@@ -180,14 +180,13 @@ pub struct GroupMetrics {
 }
 
 /// Starts, for `node`'s group, the emitter (sampling every `interval`, and stamping `sample_ttl`
-/// on each sample as its `es-ttl` unless it is `None`) and the health projector, which is active
-/// only while this node leads.
+/// on each sample as its `es-ttl` unless it is `None`) and the health projector.
 ///
-/// The emitter writes through an [`HttpForwarder`], so that a follower's samples reach the
-/// leader. The projector writes through a [`LocalForwarder`]: only the leader's projector should
-/// write the `health` projection, so if this node loses leadership mid-write, the write fails as
-/// routine `ForwardToLeader` instead of being relayed to the new leader as rows that its
-/// projector did not decide on.
+/// Every member runs the projector, and both pieces write through the same [`HttpForwarder`], so
+/// that a follower's samples and health rows reach the leader. This is safe because `upsert_row`
+/// drops any row write whose `es-source-index` is not newer than the stored row's, and a row
+/// holds nothing local to the member that computed it: two members that have applied the same
+/// index fold the same samples and write the same rows, so the most up-to-date verdict wins.
 pub fn start(
     node: Arc<EventSorcererNode>,
     interval: Duration,
@@ -199,12 +198,12 @@ pub fn start(
         ..EmitterConfig::every(interval)
     };
     Ok(GroupMetrics {
-        _emitter: spawn_emitter(node.clone(), forwarder, emitter),
+        _emitter: spawn_emitter(node.clone(), forwarder.clone(), emitter),
         _health: spawn_health_projector(
-            node.clone(),
-            Arc::new(LocalForwarder::new(node)),
+            node,
+            forwarder,
             HealthConfig::for_interval(interval),
-            while_leader(),
+            always(),
         ),
     })
 }

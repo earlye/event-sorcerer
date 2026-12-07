@@ -4193,11 +4193,11 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
 }
 
 /// `api::metrics::start` on every member of a three-node group, as `main` runs it: each
-/// follower's samples reach the leader over the real `POST /events/v1/{group}` route, and the
-/// leader's health projector declares the `health` projection type and keeps a row for every
-/// member in it.
+/// follower's samples and health rows reach the leader over the real `POST /events/v1/{group}`
+/// route, and the members' health projectors declare the `health` projection type and keep a
+/// row for every member in it.
 #[tokio::test]
-async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
+async fn every_member_reports_metrics_and_projects_their_health() {
     use event_sorcerer_sdk::storage::projection::ProjectionWrite;
     use event_sorcerer_sdk::topic;
     use event_sorcerer_sdk::topic::ProjectionType;
