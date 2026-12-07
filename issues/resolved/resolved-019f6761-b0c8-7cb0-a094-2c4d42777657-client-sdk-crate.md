@@ -299,6 +299,30 @@ claims):
 
 ## Next steps
 
+**Current plan (2026-12-04, see that Grill Log entry).** Hand-write the
+Rust thin wire client. `pdd-orchestrate` is dropped, and this issue is
+not blocked by `cross-language-sdk-generation`. The events and
+projections APIs are both resolved. The work, in one PR:
+
+1. Extract `event-sorcerer-sdk/src/bundle/` into a new
+   `event-sorcerer-wire` crate. `event-sorcerer-sdk` depends on it, `api`
+   uses it through `event_sorcerer_sdk::bundle`, and it holds the closed
+   list of system kinds.
+2. Reject published kinds under `es.subscription.` in `validate.rs`,
+   unconditionally.
+3. Add a `client-sdk` crate: `connect(instance_url) -> Connection`
+   over `GET /ws/v1`, `send_events`, `subscribe`, `ack`/`nack`, the
+   `Event` builder, and the `Meta`/`System`/`User` event union. A
+   `Subscription` is consumed as a `Stream`, through `notify_to`, or by
+   polling `pending_event()`. `api/src/routes/ws.rs` documents the
+   socket protocol.
+
+The apprentice tiers are out of scope here; see
+`issue-01a244b0-7971-...-ephemeral-apprentice-tier.md` and
+`issue-01a244b0-7974-...-durable-apprentice-tier.md`.
+
+The paragraph below is the 2026-07-27 plan, kept for history.
+
 **Superseded 2026-07-27** (see Grill Log): no longer hand-rolling Rust
 first. Blocked-by `issue-019f6ce8-...-cross-language-sdk-generation.md`
 — this issue's design work (the Grill Log below) now serves as the
@@ -449,3 +473,84 @@ This closes out `client-sdk-crate`'s design work.
   archived to `issues/resolved/`, or whether the issue file stays the
   reference. Leaning toward promoting it, not yet confirmed — resume
   here.
+
+### 2026-12-04
+
+- Q: With the events and projections APIs resolved but generation
+  still open, what should this issue deliver? — A: Drop
+  `pdd-orchestrate`. It was an external tool being built elsewhere, and
+  it did not turn out well. Hand-write the Rust `client-sdk` instead,
+  reversing the 2026-07-27 decision. This issue is no longer blocked by
+  `cross-language-sdk-generation`.
+- Q: Where does `client-sdk` get the codec? It lives today in
+  `event-sorcerer-sdk/src/bundle/` (`Bundle`, the `es-*` header
+  constants, `document.rs`, `validate.rs`), not in a wire crate. — A:
+  Extract `bundle` into a new `event-sorcerer-wire` crate as part of
+  this issue, as the 2026-07-16 entry planned. `event-sorcerer-sdk`,
+  `api` and `client-sdk` all depend on it, so a thin client never
+  compiles turso or openraft.
+- Q: Which tier does this issue build? — A: The thin wire client only:
+  `connect(instance_url) -> Connection`, `send_events` over the
+  socket's `publish`/`published`, `subscribe` with the three
+  consumption idioms, `ack`/`nack`, and the `Event` builder. No local
+  stream, and no `es-positions` entry of its own. The two apprentice
+  tiers are tracked separately:
+  `issue-01a244b0-7971-...-ephemeral-apprentice-tier.md` and
+  `issue-01a244b0-7974-...-durable-apprentice-tier.md`.
+- Q: The socket sends control documents per subscription (`caught-up`,
+  `current-rows`, `end`, `error`) as well as events. Should
+  `Subscription` yield an enum of deliveries, or keep
+  `Stream<Item = Event>` with side-channel status? — A (user's
+  proposal): neither; control documents are events whose kinds are
+  system-defined. `Event` is a discriminated union:
+  `Meta(MetaEvent)` (control documents, not in the log: no `es-id`,
+  log index, `es-positions` or ingested-at), `System(SystemEvent)` and
+  `User(UserEvent)`. Each has its own kind newtype. `MetaKind` is
+  `es.subscription.{caught-up,current-rows,end,error}`. `SystemKind` is
+  a closed list kept in `event-sorcerer-wire` (`topic.created`,
+  `topic.changed`, `projection-entry.upserted`/`.deleted`,
+  `metrics.sampled`, `group.created`, `group.configured`, `es.evict`;
+  corrected 2026-12-05: there is no `es.evict`, the eviction kinds are
+  `events.evict_*`).
+  `UserKind(String)` rejects every meta and system kind. Conditions
+  agreed with it:
+  - `validate.rs` rejects published kinds under `es.subscription.`
+    unconditionally, as it already rejects `es-meta-` headers, so a
+    meta event can't be forged. This is not part of the optional
+    allow-list.
+  - `send_events`, `ack` and `nack` take `System | User` only, so a
+    meta event can't be sent back by the replicator or anyone else.
+    That is enforced at compile time. Clients still publish system
+    kinds, such as projection writes.
+  - The wire is unchanged: the server keeps sending `es-meta-op`
+    documents, and `client-sdk` maps them to `MetaEvent`s.
+  - `Subscription` yields `Result<Event, ConnectionError>`. `Err` is
+    only for losing the socket, and the stream ends after the
+    `es.subscription.end` event.
+  - Accepted limitation: a system kind added later decodes as a
+    `UserEvent` on an older client.
+- Settled without a separate question: no standalone
+  `client-sdk-spec.md`. It existed to feed `pdd-orchestrate`. The
+  hand-written crate's rustdoc is the reference, and a later JS client
+  is ported from it.
+
+### 2026-12-05
+
+- Q: Where do acks go? A self-review found that the crate's example
+  acked its own acks forever: an ack was a user event of kind `ack` on
+  the acked event's topic, so every subscriber to that topic received
+  it. — A: On the reserved per-group topic `es.acks`, not on the acked
+  event's topic. `ack` and `nack` become system kinds. Gate 1 enforces
+  the topic in both directions: an `ack` or `nack` must be on
+  `es.acks`, and `es.acks` accepts only those two kinds. Acking an ack
+  is refused (`PublishError::AckOfAck`), and `notify_to` publishes only
+  the follow-ons when its callback acks an ack. `es.acks` exists in
+  every group without being declared, as `es.evict` does. The user
+  rejected two alternatives: leaving ack/nack out of the crate until
+  durable consumers exist (the agent's recommendation), and filtering
+  acks out on the client side. The user's reason: `es.acks` does not
+  rule out durability, and it breaks the loop. Recorded in
+  `docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`. An ack
+  records which event it acks, not which consumer sent it; consumer
+  identity, redelivery on nack and ack durability are tracked in
+  `issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`.

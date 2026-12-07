@@ -52,6 +52,16 @@ now this issue's *first* generated target, generated directly.
 
 ## Next steps
 
+**Changed 2026-12-04** (from grilling `client-sdk-crate`).
+`pdd-orchestrate` is dropped: it was an external tool that was being built
+elsewhere, and it did not turn out well. The Rust `client-sdk` is
+hand-written in `client-sdk-crate`, and this issue no longer blocks it.
+That hand-written crate is the reference that a JavaScript client is
+ported or generated from. There will be no standalone
+`client-sdk-spec.md`, so the open question at the end of the Grill Log
+below is closed. Whether to keep LLM-driven generation for other
+languages at all is still open. The text below predates this change.
+
 **Blocked-by** the events API / projections API / `event-sorcerer-wire`
 crate existing (inherited transitively from `client-sdk-crate`, since
 this issue now produces that crate's actual deliverables). **Blocking**

@@ -1,11 +1,13 @@
-pub mod bundle;
+/// The wire codec, which lives in the `event-sorcerer-wire` crate.
+pub use event_sorcerer_wire as bundle;
 pub mod evict;
 pub mod group_config;
 pub mod network;
 pub mod node;
 pub mod routes;
 pub mod storage;
-pub mod topic;
+/// Topic control events and projection-type names, from the `event-sorcerer-wire` crate.
+pub use event_sorcerer_wire::topic;
 pub mod ttl;
 pub mod types;
 

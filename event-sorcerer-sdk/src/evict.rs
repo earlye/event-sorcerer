@@ -29,15 +29,9 @@ use crate::ttl::{is_not_leader, DEFAULT_MAX_EVENTS, MAX_MAX_EVENTS};
 use crate::types::Outcome;
 use anyhow::bail;
 
-/// The request: purge one chain. Stored.
-pub const EVENTS_EVICT_IMMEDIATELY: &str = "events.evict_immediately";
-/// One bounded step of a purge. Applied and discarded, never stored, like a TTL chunk.
-pub const EVENTS_EVICT_CHUNK: &str = "events.evict_chunk";
-/// Written by a chunk that deleted something. Stored.
-pub const EVENTS_EVICT_PROGRESS: &str = "events.evict_progress";
-/// Written by the chunk that left the chain empty, after that chunk's progress event if it deleted
-/// anything. Stored.
-pub const EVENTS_EVICT_COMPLETED: &str = "events.evict_completed";
+pub use crate::bundle::kinds::{
+    EVENTS_EVICT_CHUNK, EVENTS_EVICT_COMPLETED, EVENTS_EVICT_IMMEDIATELY, EVENTS_EVICT_PROGRESS,
+};
 
 /// The reserved topic that requests, progress and completion events are stored in, and the label
 /// on a chunk.
