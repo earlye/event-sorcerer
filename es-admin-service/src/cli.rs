@@ -39,3 +39,32 @@ impl Cli {
         Ok((!prefix.is_empty()).then_some(prefix))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+
+    fn with_prefix(prefix: &str) -> Cli {
+        Cli {
+            http_addr: "127.0.0.1:0".into(),
+            instance_url: "http://127.0.0.1:1".into(),
+            tokens_file: "tokens.yml".into(),
+            mount_prefix: prefix.into(),
+        }
+    }
+
+    #[test]
+    fn the_mount_prefix_loses_its_trailing_slashes() {
+        assert_eq!(with_prefix("/").mount_prefix().unwrap(), None);
+        assert_eq!(with_prefix("///").mount_prefix().unwrap(), None);
+        assert_eq!(
+            with_prefix("/admin/").mount_prefix().unwrap(),
+            Some("/admin")
+        );
+        assert_eq!(
+            with_prefix("/admin").mount_prefix().unwrap(),
+            Some("/admin")
+        );
+        assert!(with_prefix("admin").mount_prefix().is_err());
+    }
+}

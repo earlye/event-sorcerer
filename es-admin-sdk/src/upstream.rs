@@ -21,6 +21,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use event_sorcerer_client_sdk::check_instance_url;
 use event_sorcerer_client_sdk::connect;
 use event_sorcerer_client_sdk::ConnectError;
 use event_sorcerer_client_sdk::Connection;
@@ -74,6 +75,14 @@ impl Upstream {
                 task: task.abort_handle(),
             }),
         }
+    }
+
+    /// Checks that `instance_url` is one that [`Upstream::connect`] can use, without connecting:
+    /// that it parses and has an `http`, `https`, `ws` or `wss` scheme. An embedder can call this
+    /// at startup, so that a URL that would only ever reach [`UpstreamStatus::Failed`] stops it
+    /// instead. It does not check that the instance is reachable.
+    pub fn check_url(instance_url: &str) -> Result<(), ConnectError> {
+        check_instance_url(instance_url)
     }
 
     /// The current status.

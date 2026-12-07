@@ -11,22 +11,31 @@
 //! The token is read from the first of these that the request carries:
 //!
 //! 1. an `Authorization: Bearer <token>` header (the scheme name is not case-sensitive);
-//! 2. on `GET /`, the page shell only, an [`TOKEN_QUERY`] query parameter
-//!    (`?access_token=<token>`, as RFC 6750 section 2.3 names it);
+//! 2. a [`TOKEN_QUERY`] query parameter (`?access_token=<token>`, as RFC 6750 section 2.3 names
+//!    it), on `GET /` (the page shell) only;
 //! 3. a [`TOKEN_COOKIE`] cookie.
 //!
 //! A request that carries any `Authorization` header is checked against that header only. If the
 //! header is not a non-empty `Bearer` token, the request is answered with 401, and the query
 //! parameter and the cookie are not consulted. On any route other than `GET /`, the query
-//! parameter is ignored, so a URL that carries the token grants nothing beyond the page shell.
+//! parameter is ignored. This limits where the token appears in a URL, not what it grants:
+//! opening the shell with it sets a cookie that authenticates every route.
 //!
 //! A browser cannot set an `Authorization` header on a page navigation or on a WebSocket upgrade,
 //! so the header alone would leave the page shell and the live-update socket unusable from a
 //! browser. Opening the shell once with `?access_token=` makes the response set the token as an
 //! `HttpOnly`, `SameSite=Strict` cookie. The browser then sends that cookie on later navigations
-//! and on the `htmx-ext-ws` upgrade, which is same-origin. The cookie has no `Path` attribute, so
-//! it defaults to the directory of the URL that set it (the mount prefix when the shell is opened
-//! as `{prefix}/`).
+//! and on the `htmx-ext-ws` upgrade. The cookie has no `Path` attribute, so it defaults to the
+//! directory of the URL that set it (the mount prefix when the shell is opened as `{prefix}/`).
+//!
+//! `SameSite` does not separate ports on one host, and cookies are not scoped by port, so the
+//! browser also sends the cookie for a page served from another port of the same host. WebSocket
+//! upgrades are not covered by CORS, so the live-update socket refuses an upgrade whose `Origin`
+//! does not match the request's `Host` ([`crate::live`] says more).
+//!
+//! A token that a cookie cannot hold (one with a space, `"`, `,`, `;`, `\` or a byte that is not
+//! printable ASCII) is refused with 400 when it arrives in the query, because the browser could
+//! not use the socket or the navigation links afterwards.
 //!
 //! The cookie has no `Secure` attribute, so that it also works over plain HTTP in development.
 //! Without `Secure`, a browser also sends the cookie over plain HTTP to the same host. A
@@ -135,7 +144,8 @@ impl std::error::Error for ResolveError {}
 /// Middleware that requires a bearer token whose [`SecurityContext`] holds [`ADMIN_ROLE`].
 ///
 /// It answers 401 when the request carries no token or the resolver does not know it, 403 when
-/// the context lacks [`ADMIN_ROLE`], and 500 when the resolver fails. Otherwise it inserts the
+/// the context lacks [`ADMIN_ROLE`], 400 when a query token cannot be stored in a cookie, and 500
+/// when the resolver fails. Otherwise it inserts the
 /// [`SecurityContext`] into the request extensions and runs the handler. The module
 /// documentation says where the token is read from.
 pub async fn authenticate(
@@ -167,18 +177,26 @@ pub async fn authenticate(
         )
             .into_response();
     }
+    let cookie = match source {
+        Source::Query => match token_cookie(&token) {
+            Some(cookie) => Some(cookie),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "the {TOKEN_QUERY} token cannot be stored in a cookie; send it in an \
+                         Authorization header instead"
+                    ),
+                )
+                    .into_response()
+            }
+        },
+        Source::Header | Source::Cookie => None,
+    };
     request.extensions_mut().insert(context);
     let mut response = next.run(request).await;
-    if source == Source::Query {
-        match token_cookie(&token) {
-            Some(cookie) => {
-                response.headers_mut().append(header::SET_COOKIE, cookie);
-            }
-            None => tracing::warn!(
-                "the bearer token from {TOKEN_QUERY} cannot be stored in a cookie; the browser \
-                 will need it in the query string again"
-            ),
-        }
+    if let Some(cookie) = cookie {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
     }
     response
 }

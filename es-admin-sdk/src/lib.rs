@@ -19,9 +19,9 @@
 //!
 //! # Adding a view
 //!
-//! A view is a `Router` of its own plus a navigation label. Build it with the [`Upstream`] handle, to read from the instance, and the
-//! [`Fragments`] handle, to push live HTML to the browser, both taken from the [`AdminUi`] before
-//! mounting:
+//! A view is a `Router` of its own plus a navigation label. Build it with the [`Upstream`] handle,
+//! to read from the instance, and the [`Fragments`] handle, to push live HTML to the browser, both
+//! taken from the [`AdminUi`] before mounting:
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -76,6 +76,15 @@ use templates::Templates;
 /// The path of the browser's live-update socket, relative to the mount point.
 pub const LIVE_PATH: &str = "/ws/v1";
 
+/// The first segment of [`LIVE_PATH`], which no view may use as its path.
+fn live_segment() -> &'static str {
+    LIVE_PATH
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or_default()
+}
+
 /// A view that the admin UI links to from its navigation, with the routes that serve it.
 pub struct View {
     label: String,
@@ -89,19 +98,22 @@ impl View {
     /// # Panics
     ///
     /// Unless `path` is one non-empty segment made only of ASCII letters, digits, `-`, `_` and
-    /// `.`, other than `.`, `..`, and `ws`, which the live-update socket uses. Anything else could
-    /// be read by the router as a capture or a wildcard, or would break the navigation link.
+    /// `.`, other than `.`, `..`, and the first segment of [`LIVE_PATH`] (`ws`), which the
+    /// live-update socket uses. Anything else could be read by the router as a capture or a
+    /// wildcard, or would break the navigation link.
     pub fn new(label: impl Into<String>, path: impl Into<String>, router: Router) -> Self {
         let path = path.into();
+        let live_segment = live_segment();
         let usable = !path.is_empty()
             && path
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            && !matches!(path.as_str(), "." | ".." | "ws");
+            && !matches!(path.as_str(), "." | "..")
+            && path != live_segment;
         assert!(
             usable,
             "a view's path must be one segment of ASCII letters, digits, '-', '_' and '.', other \
-             than \".\", \"..\" and \"ws\", not {path:?}"
+             than \".\", \"..\" and {live_segment:?}, not {path:?}"
         );
         View {
             label: label.into(),
@@ -142,16 +154,21 @@ impl AdminUi {
     }
 
     /// Adds `view` to the navigation and nests its router at `/{path}`, in the order mounted.
+    ///
+    /// # Panics
+    ///
+    /// If a view is already mounted at the same path.
     pub fn mount(mut self, view: View) -> Self {
+        assert!(
+            !self.views.iter().any(|v| v.path == view.path),
+            "a view is already mounted at {:?}",
+            view.path
+        );
         self.views.push(view);
         self
     }
 
     /// The router, with every route behind [`auth::authenticate`].
-    ///
-    /// # Panics
-    ///
-    /// If two views share a path, as `Router::nest` does.
     pub fn into_router(self) -> Router {
         let nav = self
             .views
@@ -225,6 +242,7 @@ fn mount_prefix<'a>(original: &'a str, inner: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::mount_prefix;
+    use super::AdminUi;
     use super::View;
 
     #[test]
@@ -236,6 +254,19 @@ mod tests {
             let result = std::panic::catch_unwind(|| View::new("x", bad, axum::Router::new()));
             assert!(result.is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[tokio::test]
+    async fn mounting_two_views_at_one_path_panics() {
+        let resolver = std::sync::Arc::new(|_: &str| {
+            Ok::<_, crate::ResolveError>(crate::SecurityContext::default())
+        });
+        let admin = AdminUi::new(crate::Upstream::connect("http://127.0.0.1:1"), resolver)
+            .mount(View::new("A", "events", axum::Router::new()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            admin.mount(View::new("B", "events", axum::Router::new()))
+        }));
+        assert!(result.is_err(), "the second view was mounted");
     }
 
     #[test]

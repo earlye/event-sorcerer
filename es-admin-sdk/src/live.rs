@@ -12,11 +12,22 @@
 //!
 //! On connect, and on every change, the socket also sends the upstream status element
 //! ([`STATUS_TARGET_ID`]).
+//!
+//! The upgrade is refused with 403 when the request carries an `Origin` header whose host and port
+//! differ from its `Host` header. The cookie that authenticates the socket is not scoped by port,
+//! and WebSocket upgrades are not covered by CORS, so without this check a page on another port of
+//! the same host could open the socket with the admin's cookie. A request with no `Origin` does
+//! not come from a browser page, and is allowed. Behind a reverse proxy, the proxy must pass the
+//! browser's `Host` through unchanged, or every upgrade from a browser is refused.
 
 use axum::extract::ws::Message;
 use axum::extract::ws::WebSocket;
 use axum::extract::State;
 use axum::extract::WebSocketUpgrade;
+use axum::http::header;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::response::Response;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -31,7 +42,7 @@ pub const VIEW_TARGET_ID: &str = "es-view";
 /// The `id` of the element that shows the upstream status.
 pub const STATUS_TARGET_ID: &str = "es-upstream-status";
 
-/// How many fragments a socket can fall behind before it starts to miss them.
+/// How many fragments a socket can fall behind before it is closed.
 const FRAGMENT_BACKLOG: usize = 256;
 
 /// Sends HTML fragments to every browser that has the admin UI open. Cheap to clone.
@@ -60,8 +71,40 @@ impl Fragments {
     }
 }
 
-pub(crate) async fn upgrade(State(shared): State<Shared>, upgrade: WebSocketUpgrade) -> Response {
+pub(crate) async fn upgrade(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if !same_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            "the Origin of this upgrade does not match its Host",
+        )
+            .into_response();
+    }
     upgrade.on_upgrade(move |socket| relay(socket, shared))
+}
+
+/// Whether the request has no `Origin`, or one whose host and port equal its `Host`, ignoring
+/// ASCII case. The scheme is not compared, so that a proxy that terminates TLS need not rewrite
+/// either header.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let origin = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.split_once("://"))
+        .map(|(_, authority)| authority);
+    let host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok());
+    match (origin, host) {
+        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(host),
+        _ => false,
+    }
 }
 
 async fn relay(mut socket: WebSocket, shared: Shared) {
@@ -80,8 +123,9 @@ async fn relay(mut socket: WebSocket, shared: Shared) {
                     }
                 }
                 Err(RecvError::Lagged(missed)) => {
-                    // Close, so that `htmx-ext-ws` reconnects and the browser is sent the status
-                    // again, rather than showing a view that silently missed swaps.
+                    // Close, so that `htmx-ext-ws` reconnects and the status element is sent
+                    // again. The fragments that this socket missed are not sent again, so a view
+                    // that cannot tolerate gaps must re-render itself on reconnect.
                     tracing::warn!(missed, "a browser socket fell behind; closing it");
                     return;
                 }
@@ -115,4 +159,40 @@ async fn send_status(
         .status(&StatusView::new(status, true))
         .map_err(|e| tracing::error!(error = %e, "cannot render the upstream status"))?;
     socket.send(Message::Text(html)).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::header;
+    use axum::http::HeaderMap;
+
+    use super::same_origin;
+
+    fn headers(origin: Option<&str>, host: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        if let Some(host) = host {
+            headers.insert(header::HOST, host.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn the_origin_must_match_the_host() {
+        let host = Some("127.0.0.1:9100");
+        assert!(same_origin(&headers(None, host)));
+        assert!(same_origin(&headers(Some("http://127.0.0.1:9100"), host)));
+        assert!(same_origin(&headers(Some("https://127.0.0.1:9100"), host)));
+        assert!(same_origin(&headers(
+            Some("https://Admin.Example"),
+            Some("admin.example")
+        )));
+        assert!(!same_origin(&headers(Some("http://127.0.0.1:8080"), host)));
+        assert!(!same_origin(&headers(Some("http://127.0.0.1"), host)));
+        assert!(!same_origin(&headers(Some("http://evil.example"), host)));
+        assert!(!same_origin(&headers(Some("null"), host)));
+        assert!(!same_origin(&headers(Some("http://127.0.0.1:9100"), None)));
+    }
 }

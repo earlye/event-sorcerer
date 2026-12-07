@@ -23,6 +23,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     let prefix = args.mount_prefix()?;
     let resolver = YamlTokens::load(args.tokens_file.clone())?;
+    Upstream::check_url(&args.instance_url).context("checking --instance-url")?;
     let upstream = Upstream::connect(args.instance_url.clone());
     let admin = AdminUi::new(upstream, Arc::new(resolver)).into_router();
     let app = match prefix {

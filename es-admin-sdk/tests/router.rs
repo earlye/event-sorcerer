@@ -238,6 +238,25 @@ async fn a_query_token_is_ignored_outside_the_shell() {
 }
 
 #[tokio::test]
+async fn a_query_token_that_a_cookie_cannot_hold_is_a_bad_request() {
+    let anyone = |_: &str| -> Result<SecurityContext, ResolveError> {
+        Ok(SecurityContext::from_roles(["admin"]))
+    };
+    let (app, _) = app_with(Arc::new(anyone));
+    let response = get_from(app, "/admin/?access_token=a%3B%20Domain%3Devil", &[]).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+
+    let (app, _) = app_with(Arc::new(anyone));
+    let response = get_from(app, "/admin/?access_token=plain-token", &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::SET_COOKIE],
+        "es_admin_token=plain-token; HttpOnly; SameSite=Strict"
+    );
+}
+
+#[tokio::test]
 async fn a_failing_resolver_is_a_server_error_that_does_not_leak_the_reason() {
     let failing = |_: &str| -> Result<SecurityContext, ResolveError> {
         Err(ResolveError::Failed("secret path /etc/x".into()))
@@ -270,13 +289,20 @@ where
     }
 }
 
-#[tokio::test]
-async fn an_admin_socket_gets_the_status_then_view_fragments() {
+/// Serves the admin UI on a free local port, and returns its address and [`Fragments`] handle.
+async fn serve() -> (std::net::SocketAddr, Fragments) {
     let (app, fragments) = app_with(Arc::new(resolve));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, fragments)
+}
 
+/// An upgrade request for the live socket at `addr` with the admin cookie and `origin`.
+fn socket_request(
+    addr: std::net::SocketAddr,
+    origin: &str,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
     let mut request = format!("ws://{addr}/admin/ws/v1")
         .into_client_request()
         .unwrap();
@@ -284,6 +310,30 @@ async fn an_admin_socket_gets_the_status_then_view_fragments() {
         header::COOKIE,
         "es_admin_token=admin-token".parse().unwrap(),
     );
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, origin.parse().unwrap());
+    request
+}
+
+#[tokio::test]
+async fn a_socket_from_another_origin_is_forbidden() {
+    let (addr, _) = serve().await;
+    let error = tokio_tungstenite::connect_async(socket_request(addr, "http://evil.example"))
+        .await
+        .expect_err("the upgrade was accepted");
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN)
+        }
+        other => panic!("expected an HTTP error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_admin_socket_gets_the_status_then_view_fragments() {
+    let (addr, fragments) = serve().await;
+    let request = socket_request(addr, &format!("http://{addr}"));
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
 
     let status = next_text(&mut socket).await;
