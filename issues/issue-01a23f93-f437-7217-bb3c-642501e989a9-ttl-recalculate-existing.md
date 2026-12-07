@@ -97,3 +97,17 @@ Constraints that are already settled:
   without it, because there are no production databases today.
   Rejected: leaving projections out of scope, and supporting absolute
   mode only.
+- Q: What is the wire format, and how are tombstones handled? — A:
+  `recalculateExisting` is an object with a `mode`. Example:
+  `{ "name": "orders", "ttlMillis": 86400000, "recalculateExisting":
+  { "mode": "absolute", "deleteAfter": 1767225600000 } }`. An absent
+  `recalculateExisting` behaves as today. In `relative` mode, live rows
+  are recomputed from the new `ttlMillis`, and projection tombstones
+  from the resulting tombstone TTL. `absolute` mode carries
+  `deleteAfter` (live rows: all events rows and live projection rows)
+  and `tombstonePurgeAfter` (projection tombstones only; allowed only
+  on a projection type, like `tombstoneTtlMillis`). Both are epoch
+  milliseconds. Each is optional, but at least one is required. An
+  absent field leaves that class of rows alone, and `null` is
+  rejected. For events, the absolute value is still capped per row at
+  `ingested_at + governing`. `relative` mode refuses both fields.
