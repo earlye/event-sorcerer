@@ -102,7 +102,11 @@
 //! sent as a document shaped like the `projection-entry.upserted` that wrote it
 //! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;
-//! each carries `es-meta-sub`. A row can arrive more than once, from the current rows and from the
+//! each carries `es-meta-sub`. Documents for a bypassed write also carry `es-consensus: bypass`
+//! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). For a row or an upsert
+//! it is one of the stored headers; for a delete it is added as its own header. The leader
+//! announces a bypassed write after it stores it, and each follower announces it after storing
+//! the leader's push. A row can arrive more than once, from the current rows and from the
 //! feed. The client applies each document in the order it arrives, and skips an upsert whose
 //! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
 //! The registry type, `es_topics`, works the same way: each `topic.created`, `topic.changed` and
@@ -222,6 +226,7 @@ use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::end_of;
 use event_sorcerer_sdk::storage::event_store::Position;
 use event_sorcerer_sdk::storage::event_store::Until;
+use event_sorcerer_sdk::storage::projection::mark_bypassed;
 use event_sorcerer_sdk::storage::projection::ProjectionRow;
 use event_sorcerer_sdk::storage::projection::ProjectionWrite;
 use event_sorcerer_sdk::storage::registry;
@@ -236,6 +241,7 @@ use futures::stream::SplitStream;
 use futures::SinkExt;
 use futures::StreamExt;
 use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
@@ -484,10 +490,11 @@ struct Connection {
     /// Where [`Self::step`] starts looking for a subscription with work, so that each gets a turn.
     /// It counts [`Self::subs`] first, then [`Self::row_subs`].
     turn: usize,
-    /// Notified when `last_applied` moves in any watched group.
+    /// Notified when `last_applied` moves in any watched group, or when a watched group's live
+    /// feed of projection writes receives a write.
     applied: Arc<Notify>,
-    /// One task per group that a subscription has named, forwarding `last_applied` changes to
-    /// [`Self::applied`].
+    /// One task per group that a subscription has named, forwarding `last_applied` changes and
+    /// projection writes to [`Self::applied`].
     watchers: BTreeMap<GroupId, JoinHandle<()>>,
     /// The live feed of each group that a topic subscription is in, from which
     /// [`Self::pass_registry_writes`] passes registry writes to the group's topic subscriptions.
@@ -825,18 +832,34 @@ impl Connection {
 
     /// Starts forwarding `last_applied` changes in `node`'s group, unless that is already done.
     /// It also notifies when the group's raft stops, and once more when its metrics channel
-    /// closes, so that the group's subscriptions see that it has stopped.
+    /// closes, so that the group's subscriptions see that it has stopped. It also notifies on
+    /// each write to the group's live feed of projection writes: a bypassed write
+    /// (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`) is stored without
+    /// moving `last_applied`, and a row subscription must still wake to send it.
     fn watch(&mut self, node: &EventSorcererNode) {
         self.watchers.entry(node.group_id).or_insert_with(|| {
             let notify = self.applied.clone();
             let mut metrics = node.raft.metrics();
+            let mut writes = node.projection_writes();
             tokio::spawn(async move {
                 let mut last = metrics.borrow_and_update().last_applied;
-                while metrics.changed().await.is_ok() {
-                    let current = metrics.borrow_and_update();
-                    if current.last_applied != last || current.running_state.is_err() {
-                        last = current.last_applied;
-                        notify.notify_one();
+                let mut writes_open = true;
+                loop {
+                    tokio::select! {
+                        changed = metrics.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let current = metrics.borrow_and_update();
+                            if current.last_applied != last || current.running_state.is_err() {
+                                last = current.last_applied;
+                                notify.notify_one();
+                            }
+                        }
+                        write = writes.recv(), if writes_open => match write {
+                            Ok(_) | Err(RecvError::Lagged(_)) => notify.notify_one(),
+                            Err(RecvError::Closed) => writes_open = false,
+                        },
                     }
                 }
                 notify.notify_one();
@@ -1351,6 +1374,7 @@ impl RowStream {
                     id,
                     source_index,
                     deleted_by,
+                    bypassed,
                 } if *projection_type == self.projection_type && row_sent(&self.phase, id) => {
                     let mut headers = topics::projection_entry_headers(
                         projection_type,
@@ -1359,6 +1383,9 @@ impl RowStream {
                         *source_index,
                     );
                     headers.push(bundle::ES_DELETED_BY, deleted_by.clone());
+                    if *bypassed {
+                        mark_bypassed(&mut headers);
+                    }
                     out.push(entry_document(&self.id, &headers, &[]));
                 }
                 ProjectionWrite::Replaced => {
@@ -1850,6 +1877,7 @@ mod tests {
                         id: "orders".to_string(),
                         source_index: 1,
                         deleted_by: "x".to_string(),
+                        bypassed: false,
                     },
                     registry_upserted(registry(), "other", projection),
                     registry_upserted(registry(), "orders", events),

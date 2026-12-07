@@ -160,7 +160,7 @@ has the reasons.
   covers plugin verdicts on auto-create.
 - `issues/issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`
   covers declared fields, indexes and unique keys.
-- `issues/issue-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`
+- `issues/resolved/resolved-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`
   (filed by projections-api) covers the per-type `consensus: bypass`
   opt-out.
 

@@ -56,17 +56,18 @@ nothing checks it against a registry, so a topic comes into existence
 by being published to. **As registry metadata** it is a row in the
 **topic registry**, the reserved `es_topics` projection that
 `topic.created` and `topic.changed` maintain. The row carries the
-topic's name, whether it is a projection type, and its TTL. The first
+topic's name, whether it is a projection type, its TTL, and for a
+projection type whether its writes bypass consensus. The first
 sense needs no bootstrap. The second does: only the group's first
 application entry, normally its bootstrap bundle, can declare the
 registry, and a group whose first entry does not declare it never has
 registry rows (ADR 0013).
 A `topic.created` for a topic that already has a row is Applied as a
-no-op when its `asProjection`, `ttlMillis` and `tombstoneTtlMillis`
-match the row exactly. Nothing is stored and the row does not change.
-One whose attributes differ is Rejected; `topic.changed` is how a
-topic's TTLs change. So a writer can declare its topic each time it
-starts. The exception is `es_topics`, which only the group's first
+no-op when its `asProjection`, `ttlMillis`, `tombstoneTtlMillis` and
+`consensus` match the row exactly. Nothing is stored and the row does
+not change. One whose attributes differ is Rejected; `topic.changed` is
+how a topic's TTLs change. So a writer can declare its topic each time
+it starts. The exception is `es_topics`, which only the group's first
 entry can declare (ADR 0013).
 A third case is a control submission that
 names a real topic but is never stored in it. A TTL chunk is today's
@@ -116,6 +117,23 @@ its projection type opts out.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "projection
 type" as something separate from a topic
 
+**Bypassed write**:
+A write to a projection type registered with `consensus: bypass` that
+the leader stores without proposing it. It skips the RAFT log but not
+the leader: the leader stamps it, stores it through the ordering guard,
+and pushes the stored row to each follower outside the log, on a
+best-effort basis. A follower that misses a push gets the row back at
+its next checkpoint install, which happens only when the leader has
+already discarded log entries that the follower still needs; until
+then it lacks the row. An install also removes rows that were pushed
+after the leader built that checkpoint. A leader change can lose rows
+that were not yet pushed. The server marks each row that a bypassed
+write stores with the header `es-consensus: bypass`; a client must not
+send that header. A write in the same bundle as the
+`topic.created` that declares its type goes through the log, and so
+does TTL expiry of a bypassed row; neither is a bypassed write.
+_Avoid_: "unreplicated write" (it is replicated, just not through the log)
+
 **Left-view**:
 What a subscriber to a projection type is told when an entity it was
 watching stops matching that subscription's filter: the entity still
@@ -142,13 +160,14 @@ _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
 **Tombstone**:
 What a `projection-entry.deleted` leaves in place of a projection row:
-the delete's `es-source-index` and `es-deleted-by`, with no headers or
-body. A row that passes its type's `ttlMillis` becomes one too, keeping
-the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as its
-`es-deleted-by` (ADR 0018). A tombstone lets the ordering guard refuse
-a stale upsert that arrives after the delete or the expiry. Readers
-never see it; checkpoints carry it. It expires by its type's
-`tombstoneTtlMillis`, or never.
+the delete's `es-source-index` and `es-deleted-by`, with no body and
+no headers, except `es-consensus: bypass` when the delete was a
+**Bypassed write**. A row that passes its type's `ttlMillis` becomes
+one too, keeping the row's own `es-source-index`, with
+`ES_TTL_TIME_CHECK` as its `es-deleted-by` (ADR 0018). A tombstone
+lets the ordering guard refuse a stale upsert that arrives after the
+delete or the expiry. Readers never see it; checkpoints carry it. It
+expires by its type's `tombstoneTtlMillis`, or never.
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's
@@ -434,9 +453,10 @@ read: everything that is a deterministic function of the log prefix.
 The line is **what the log determined**, not where the bytes physically
 live. An event's body and headers arrived through the log, so they are
 apply-visible wherever a member happened to store them — including in a
-file. All projection state is apply-visible regardless of placement
+file. Projection state is apply-visible regardless of placement
 tier, since a projection write is itself an ordinary event
-(`projection-entry.upserted`) demuxed by `apply()`. What is *not*
+(`projection-entry.upserted`) demuxed by `apply()`. The one exception
+is a **Bypassed write**, which never reaches `apply()`. What is *not*
 apply-visible is how this member stored things and what else is
 happening to it: paths, mounts, inodes, permissions, size-on-disk,
 mtime, storage shape (exploded vs. compact), the orphan-reaper's
