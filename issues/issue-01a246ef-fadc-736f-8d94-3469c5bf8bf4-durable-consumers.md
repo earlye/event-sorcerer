@@ -55,3 +55,18 @@ holds it.
 - `event-sorcerer-client-sdk/src/event.rs` — `AckOrNack`.
 - `vision.md` — "Event handlers: ack, nack, and atomic follow-on
   events", and "Durability tiers, per topic".
+
+## Grill Log
+
+### 2026-12-07
+
+- Q: Is this one issue, or should it be split? — A: Split. This issue
+  covers a consumer name chosen by the client, acks that carry it, a
+  per-consumer position kept as a projection derived from `es.acks`,
+  a subscribe option that resumes from that position, and whether a
+  bare ack can skip `es.acks`. Nack redelivery, backoff, parking,
+  consumer groups that share work, and idempotent follow-ons on a
+  retry move to a follow-up issue. Redelivery needs the server to push
+  events on its own (timers, leader-only work, a parking place), which
+  is new server-driven behaviour; positions are derived state built on
+  mechanisms that already exist.
