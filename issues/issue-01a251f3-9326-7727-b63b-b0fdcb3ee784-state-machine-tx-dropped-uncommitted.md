@@ -19,7 +19,33 @@ It was seen on 2026-12-07 while trying out the admin-ui scaffold branch
 any node code, so the warning probably also appears on `main`, but nobody
 has checked that.
 
+## Root cause hypothesis
+
+A quick code search, not yet confirmed by a run, points at
+`discard_stale_checkpoint` in `state_machine.rs`. It opens a write
+transaction only to read the checkpoint residue. When the staging area is
+not stale, which is the normal case, it returns `Ok(None)` without
+committing or calling `rollback()`, so the `Drop` impl logs the warning. The
+evict loop calls it on every tick on every member, through
+`clean_up_evicted_copies`, so an idle node logs it about once per tick.
+
+If that holds, the warning is noise, because nothing was written. The noise
+does hide the same warning on real failure paths, where a `?` drops a `Tx`
+after a failed statement. The callers still log those errors.
+
+Likely fix: call `tx.rollback()` on the not-stale branch, or use a read
+transaction there.
+
+The early return arrived with the evicted-copies cleanup in `250ae8b`
+(2026-12-02), so the noise probably started then.
+
 ## Relevant files
 
 - `event-sorcerer-sdk/src/storage/turso_db.rs:740-760@7cbc204`: the `Drop`
   impl for `Tx`, which logs the warning and rolls back.
+- `event-sorcerer-sdk/src/storage/mod.rs:74@7cbc204`: where the handle gets
+  the `"state machine"` label.
+- `event-sorcerer-sdk/src/state_machine.rs:467-471@7cbc204`: the suspected
+  early return in `discard_stale_checkpoint`.
+- `event-sorcerer-sdk/src/node.rs:1150@7cbc204` and
+  `event-sorcerer-sdk/src/evict.rs:272-278@7cbc204`: the per-tick call path.
