@@ -63,6 +63,12 @@ pub async fn connect(instance_url: &str) -> Result<Connection, ConnectError> {
     })
 }
 
+/// Checks that `instance_url` is one that [`connect`] can use, without connecting. It fails with
+/// [`ConnectError::InvalidUrl`] in exactly the cases where [`connect`] would.
+pub fn check_instance_url(instance_url: &str) -> Result<(), ConnectError> {
+    socket_url(instance_url).map(drop)
+}
+
 /// The WebSocket's URL for the instance at `instance_url`.
 fn socket_url(instance_url: &str) -> Result<url::Url, ConnectError> {
     let invalid = |why: String| ConnectError::InvalidUrl(format!("{instance_url:?}: {why}"));
@@ -815,7 +821,12 @@ mod tests {
         }
         for bad in ["ftp://h", "not a url"] {
             assert!(matches!(socket_url(bad), Err(ConnectError::InvalidUrl(_))));
+            assert!(matches!(
+                check_instance_url(bad),
+                Err(ConnectError::InvalidUrl(_))
+            ));
         }
+        assert_eq!(check_instance_url("http://localhost:8080"), Ok(()));
     }
 
     #[test]
