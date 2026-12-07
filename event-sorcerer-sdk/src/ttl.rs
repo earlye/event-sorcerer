@@ -1,5 +1,7 @@
 //! Log-anchored TTL eviction: the two chunk event kinds, and the client loop
-//! that proposes them.
+//! that proposes them. The same loop also proposes the chunks of ongoing TTL
+//! recalculations ([`TOPIC_TTL_RECALC_CHUNK`]), which a
+//! `topic.changed { recalculateExisting }` starts.
 //!
 //! Routine eviction is not a local sweep. It is an ordinary event carrying a
 //! leader-stamped cutoff, so every member executes the same chunk at the same
@@ -28,7 +30,7 @@ use openraft::error::RaftError;
 
 use crate::bundle::{self, Bundle, Headers, Part};
 use crate::node::EventSorcererNode;
-use crate::storage::event_store::{self, Probe};
+use crate::storage::event_store::{self, OngoingRecalc, Probe};
 use crate::topic::projection_table;
 use crate::types::{GroupId, Node, NodeId, Outcome};
 
@@ -36,6 +38,11 @@ use crate::types::{GroupId, Node, NodeId, Outcome};
 pub const EVENTS_TTL_CHUNK: &str = "events.ttl_chunk";
 /// Evict from one projection type's table.
 pub const PROJECTION_ENTRY_TTL_CHUNK: &str = "projection-entry.ttl_chunk";
+/// One bounded step of an ongoing TTL recalculation (`es_ttl_recalcs`). Applied and discarded,
+/// never stored, like an eviction chunk.
+pub const TOPIC_TTL_RECALC_CHUNK: &str = "topic.ttl_recalc_chunk";
+/// Written on the group-topic by the recalculation chunk that finishes its recalculation. Stored.
+pub const TOPIC_TTL_RECALC_COMPLETED: &str = "topic.ttl_recalc_completed";
 
 /// How many rows one chunk may remove.
 ///
@@ -143,6 +150,74 @@ pub fn chunk_bundle<'a>(group: GroupId, event_kind: &'a str, body: &TtlChunkBody
     Bundle::single(Part::new(headers, body.encode()))
 }
 
+/// A [`TOPIC_TTL_RECALC_CHUNK`] body. It names the recalculation by the position of its
+/// `topic.changed` event and carries no values, so a client that forges one can only advance a
+/// recalculation that is already recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtlRecalcChunkBody {
+    pub recalc_log_index: u64,
+    pub recalc_part: u32,
+    /// The chunk's bound, clamped as [`TtlChunkBody::decode`] clamps `max_events`.
+    #[serde(default = "default_max_events")]
+    pub max_rows: u64,
+}
+
+impl TtlRecalcChunkBody {
+    /// The next chunk for this ongoing recalculation.
+    pub fn for_recalc(recalc: &OngoingRecalc, max_rows: u64) -> Self {
+        Self {
+            recalc_log_index: recalc.log_index,
+            recalc_part: recalc.part,
+            max_rows,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a chunk body is always serializable")
+    }
+
+    /// Parse a chunk body, clamping `max_rows` into `1..=MAX_MAX_EVENTS` exactly as
+    /// [`TtlChunkBody::decode`] does and for the same reasons.
+    pub fn decode(body: &[u8]) -> Result<Self, String> {
+        let raw: Self = serde_json::from_slice(body)
+            .map_err(|e| format!("malformed {TOPIC_TTL_RECALC_CHUNK} body: {e}"))?;
+        Ok(Self {
+            max_rows: raw.max_rows.clamp(1, MAX_MAX_EVENTS),
+            ..raw
+        })
+    }
+}
+
+/// A [`TOPIC_TTL_RECALC_COMPLETED`] body: the `es-id` of the `topic.changed` whose
+/// recalculation finished, its topic, and its position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtlRecalcCompletedBody {
+    pub request: String,
+    pub name: String,
+    pub recalc_log_index: u64,
+    pub recalc_part: u32,
+}
+
+impl TtlRecalcCompletedBody {
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a completion body is always serializable")
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(body)
+            .map_err(|e| format!("malformed {TOPIC_TTL_RECALC_COMPLETED} body: {e}"))
+    }
+}
+
+/// Build the one-event bundle that carries a recalculation chunk, on the group-topic.
+pub fn recalc_chunk_bundle(group: GroupId, body: &TtlRecalcChunkBody) -> Bundle<'static> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, TOPIC_TTL_RECALC_CHUNK);
+    headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, group.to_string());
+    Bundle::single(Part::new(headers, body.encode()))
+}
+
 /// The client loop that proposes eviction chunks.
 ///
 /// Deliberately a client, not a background writer inside the state machine.
@@ -198,8 +273,12 @@ impl TtlManager {
     /// stamped on the entry. A member whose clock runs ahead of the leader's can
     /// therefore propose a chunk that removes nothing; the per-pass bound keeps
     /// that cheap, and it resolves itself as the leader's clock advances.
+    ///
+    /// Before the sweeps, it proposes chunks for the ongoing TTL recalculations, oldest first
+    /// ([`Self::recalculate`]), so the rows that a recalculation makes due are evicted in the
+    /// same pass.
     pub async fn run_once(&self) -> anyhow::Result<usize> {
-        let mut proposed = 0;
+        let mut proposed = self.recalculate().await?;
         proposed += self
             .sweep(
                 EVENTS_TTL_CHUNK,
@@ -229,6 +308,39 @@ impl TtlManager {
             proposed += self
                 .sweep(PROJECTION_ENTRY_TTL_CHUNK, table, Some(name))
                 .await?;
+        }
+        Ok(proposed)
+    }
+
+    /// Propose chunks for the oldest ongoing TTL recalculation while this member's
+    /// `es_ttl_recalcs` holds one, up to the per-pass bound. Returns how many it proposed.
+    ///
+    /// The read is advisory, like the probe: a chunk for a recalculation that has already
+    /// finished is applied as a no-op. Recalculations run one after another in log order. A
+    /// rejected chunk ends the pass with an error, as in `crate::evict::PurgeManager`.
+    async fn recalculate(&self) -> anyhow::Result<usize> {
+        let mut proposed = 0;
+        while proposed < self.max_chunks_per_pass {
+            let Some(recalc) = self.node.first_ttl_recalc().await? else {
+                break;
+            };
+            let body = TtlRecalcChunkBody::for_recalc(&recalc, self.max_events);
+            let response = self
+                .node
+                .submit_bundle(recalc_chunk_bundle(self.node.group_id, &body))
+                .await?;
+            proposed += 1;
+            if let Some(reason) = response.parts.iter().find_map(|part| match &part.outcome {
+                Outcome::Rejected(reason) => Some(reason),
+                _ => None,
+            }) {
+                anyhow::bail!(
+                    "ttl recalculation chunk for topic {:?} at ({}, {}) was rejected: {reason}",
+                    recalc.topic,
+                    recalc.log_index,
+                    recalc.part
+                );
+            }
         }
         Ok(proposed)
     }
@@ -326,4 +438,34 @@ pub(crate) fn is_not_leader(error: &anyhow::Error) -> bool {
         error.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>(),
         Some(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recalculation chunk's bound is clamped like a TTL chunk's, and its body names only the
+    /// recalculation.
+    #[test]
+    fn a_recalc_chunk_bound_is_clamped_and_the_body_carries_no_values() {
+        let decode = |max: &str| {
+            TtlRecalcChunkBody::decode(
+                format!(r#"{{"recalc_log_index":4,"recalc_part":1,"max_rows":{max}}}"#).as_bytes(),
+            )
+            .expect("decode")
+            .max_rows
+        };
+        assert_eq!(decode("0"), 1);
+        assert_eq!(decode("18446744073709551615"), MAX_MAX_EVENTS);
+        assert_eq!(decode("5"), 5);
+        assert_eq!(
+            TtlRecalcChunkBody::decode(br#"{"recalc_log_index":4,"recalc_part":1}"#),
+            Ok(TtlRecalcChunkBody {
+                recalc_log_index: 4,
+                recalc_part: 1,
+                max_rows: DEFAULT_MAX_EVENTS,
+            })
+        );
+        assert!(TtlRecalcChunkBody::decode(br#"{"recalc_log_index":4}"#).is_err());
+    }
 }

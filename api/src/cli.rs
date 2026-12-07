@@ -209,15 +209,17 @@ pub struct Cli {
     pub subscription_lag_limit: u64,
 
     /// How often this node runs a TTL eviction pass for each group, in seconds. Zero disables
-    /// it.
+    /// it. Each pass first proposes chunks for the group's ongoing TTL recalculations
+    /// (`topic.changed { recalculateExisting }`), then its eviction chunks.
     ///
     /// Every member may run the loop; only the leader gets anywhere, since proposing a chunk is
     /// an ordinary write. A follower's pass is refused with `ForwardToLeader` and stays quiet.
     #[arg(long, env = "EVENT_SORCERER_TTL_INTERVAL_SECS", default_value_t = 30)]
     pub ttl_interval_secs: u64,
 
-    /// Rows one eviction chunk may remove. Larger trades a longer applier stall for fewer log
-    /// entries; the value is reasoned about but unmeasured.
+    /// Rows one eviction chunk may remove, and one TTL recalculation chunk may update. Larger
+    /// trades a longer applier stall for fewer log entries; the value is reasoned about but
+    /// unmeasured.
     ///
     /// Bounded here as well as clamped at apply time, because the apply-time clamp is a safety
     /// floor and ceiling rather than a correction: `0` would clamp *up* to 1 and quietly reduce
@@ -293,7 +295,8 @@ pub struct Cli {
     ///
     /// The default, `*`, accepts every kind, including the kinds that only the cluster itself
     /// should produce (`events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
-    /// `events.evict_progress`, `events.evict_completed`). A deployment that takes writes from
+    /// `events.evict_progress`, `events.evict_completed`, `topic.ttl_recalc_chunk`,
+    /// `topic.ttl_recalc_completed`). A deployment that takes writes from
     /// untrusted clients should list the kinds those clients may publish. The TTL and purge
     /// loops do not go through this route, so narrowing the list does not affect them. See
     /// `docs/adr/0009-publish-checks-are-optional-middleware.md`.

@@ -16,7 +16,7 @@ use turso_core::LimboError;
 
 use crate::bundle::{self, Headers};
 use crate::storage::event_store::table_exists;
-use crate::storage::projection::{self, ProjectionRow, ProjectionWrite};
+use crate::storage::projection::{self, ProjectionRow, ProjectionWrite, WrittenBy};
 use crate::storage::turso_db::Conn;
 use crate::topic::{ProjectionType, REGISTRY_TABLE};
 
@@ -108,8 +108,9 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
     }))
 }
 
-/// Writes `row` as the registry row for `row.name`, with `source_index` as its source index, and
-/// appends the write to `writes`, so that subscribers to the registry type hear of it.
+/// Writes `row` as the registry row for `row.name`, written by `written_by`, whose log index is
+/// also its source index, and appends the write to `writes`, so that subscribers to the registry
+/// type hear of it.
 ///
 /// Writes without the ordering guard. `apply()` makes every registry write, in log order, and a
 /// guard on the log index would turn the second of two writes in one entry, such as a
@@ -118,7 +119,7 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
 pub(crate) fn write(
     conn: &Conn,
     row: &RegistryRow,
-    source_index: u64,
+    written_by: WrittenBy,
     writes: &mut Vec<ProjectionWrite>,
 ) -> Result<(), LimboError> {
     let mut headers = Headers::new();
@@ -129,11 +130,13 @@ pub(crate) fn write(
         .map_err(|e| LimboError::ConversionError(format!("registry row body: {e}")))?;
     let row = ProjectionRow {
         id: row.name.clone(),
-        source_index,
+        source_index: written_by.log_index,
         headers,
         body,
         delete_after: None,
         deleted_by: None,
+        upserted_at: written_by.at,
+        upserted_log_index: written_by.log_index,
     };
     let projection_type = ProjectionType::registry();
     projection::put_row(conn, &projection_type, row.clone())?;
@@ -185,6 +188,8 @@ mod tests {
             body: body.to_vec(),
             delete_after: None,
             deleted_by: None,
+            upserted_at: 0,
+            upserted_log_index: 1,
         }
     }
 

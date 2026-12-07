@@ -17,9 +17,11 @@ use crate::bundle::{self, Bundle};
 /// the group-topic. `tombstoneTtlMillis` is allowed only with `asProjection: true`.
 pub const TOPIC_CREATED: &str = "topic.created";
 
-/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the
-/// group-topic. A `null` `ttlMillis` clears the TTL. An absent `tombstoneTtlMillis` keeps the
-/// tombstone TTL and a `null` one clears it; it is allowed only on a projection type.
+/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis?,
+/// recalculateExisting? }`, published on the group-topic. A `null` `ttlMillis` clears the TTL. An
+/// absent `tombstoneTtlMillis` keeps the tombstone TTL and a `null` one clears it; it is allowed
+/// only on a projection type. A [`RecalculateExisting`] also changes the `delete_after` of the
+/// rows already stored, through [`crate::ttl::TOPIC_TTL_RECALC_CHUNK`] entries.
 pub const TOPIC_CHANGED: &str = "topic.changed";
 
 /// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
@@ -263,6 +265,102 @@ pub struct TopicChangedBody {
         skip_serializing_if = "Option::is_none"
     )]
     pub tombstone_ttl_millis: Option<Option<i64>>,
+    /// Absent means the change applies only to rows written after it. `null` is refused.
+    #[serde(
+        default,
+        deserialize_with = "present_not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recalculate_existing: Option<RecalculateExisting>,
+}
+
+/// How a `topic.changed` recalculates the `delete_after` of the rows already stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecalcMode {
+    /// Recompute each row from the new TTLs and the row's own base time.
+    Relative,
+    /// Set fixed epoch-millisecond timestamps.
+    Absolute,
+}
+
+impl RecalcMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Relative => "relative",
+            Self::Absolute => "absolute",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "relative" => Some(Self::Relative),
+            "absolute" => Some(Self::Absolute),
+            _ => None,
+        }
+    }
+}
+
+/// A `topic.changed` body's `recalculateExisting`: `{ "mode": "relative" }`, or
+/// `{ "mode": "absolute", "deleteAfter"?, "tombstonePurgeAfter"? }`.
+///
+/// In relative mode, live rows are recomputed from the new `ttlMillis`, and projection tombstones
+/// from the resulting tombstone TTL. In absolute mode, `deleteAfter` applies to live rows (every
+/// event, and live projection rows) and `tombstonePurgeAfter` to projection tombstones, which only
+/// a projection type has. Both are epoch milliseconds, and an absent one leaves that class of rows
+/// alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecalculateExisting {
+    pub mode: RecalcMode,
+    #[serde(
+        default,
+        deserialize_with = "present_not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delete_after: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "present_not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tombstone_purge_after: Option<i64>,
+}
+
+impl RecalculateExisting {
+    /// Relative mode refuses both timestamps. Absolute mode needs at least one, and each must be
+    /// non-negative.
+    fn check(&self) -> Result<(), String> {
+        match self.mode {
+            RecalcMode::Relative => {
+                if self.delete_after.is_some() || self.tombstone_purge_after.is_some() {
+                    return Err(
+                        "recalculateExisting in relative mode takes neither deleteAfter \
+                                nor tombstonePurgeAfter"
+                            .to_string(),
+                    );
+                }
+            }
+            RecalcMode::Absolute => {
+                if self.delete_after.is_none() && self.tombstone_purge_after.is_none() {
+                    return Err("recalculateExisting in absolute mode needs deleteAfter, \
+                                tombstonePurgeAfter, or both"
+                        .to_string());
+                }
+                for (field, value) in [
+                    ("deleteAfter", self.delete_after),
+                    ("tombstonePurgeAfter", self.tombstone_purge_after),
+                ] {
+                    if value.is_some_and(|value| value < 0) {
+                        return Err(format!(
+                            "{field} must be a non-negative epoch-millisecond timestamp"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Makes a field required while still accepting `null`: serde treats a missing `Option` field as
@@ -277,28 +375,58 @@ fn present_nullable<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<i64
     Option::<i64>::deserialize(d).map(Some)
 }
 
+/// An optional field that refuses `null`: with `default`, an absent field is `None`, and a present
+/// one must hold a value.
+fn present_not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 impl TopicChangedBody {
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a topic body is always serializable")
     }
 
     /// Parses and checks a body; the error is a rejection reason. Refuses a body that is not
-    /// `{ name, ttlMillis, tombstoneTtlMillis? }`, an empty name, and a `ttlMillis` or
-    /// `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`. Whether the topic is a projection type,
-    /// which `tombstoneTtlMillis` needs, is the registry's to say, so `apply()` checks it.
+    /// `{ name, ttlMillis, tombstoneTtlMillis?, recalculateExisting? }`, an empty name, a
+    /// `ttlMillis` or `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`, and a
+    /// `recalculateExisting` that [`RecalculateExisting::check`] refuses. Whether the topic is a
+    /// projection type, which `tombstoneTtlMillis` and `tombstonePurgeAfter` need, is the
+    /// registry's to say, so `apply()` checks it ([`Self::needs_projection_type`]).
     pub fn decode(body: &[u8]) -> Result<Self, String> {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CHANGED} body: {e}"))?;
         check_topic_name(&body.name)?;
         check_ttl_millis("ttlMillis", body.ttl_millis)?;
         check_ttl_millis("tombstoneTtlMillis", body.tombstone_ttl_millis.flatten())?;
+        if let Some(recalc) = &body.recalculate_existing {
+            recalc.check()?;
+        }
         Ok(body)
+    }
+
+    /// The first field of the body that only a projection type takes, if any.
+    pub fn needs_projection_type(&self) -> Option<&'static str> {
+        if self.tombstone_ttl_millis.is_some() {
+            return Some("tombstoneTtlMillis");
+        }
+        self.recalculate_existing
+            .as_ref()
+            .and_then(|recalc| recalc.tombstone_purge_after)
+            .map(|_| "tombstonePurgeAfter")
     }
 }
 
 /// The reason for refusing a `tombstoneTtlMillis` on a topic that is not a projection type.
 pub fn not_a_projection_type(name: &str) -> String {
-    format!("tombstoneTtlMillis needs a projection type, and topic {name:?} is not one")
+    field_needs_projection_type("tombstoneTtlMillis", name)
+}
+
+/// The reason for refusing `field`, which only a projection type takes, on topic `name`, which is
+/// not one.
+pub fn field_needs_projection_type(field: &str, name: &str) -> String {
+    format!("{field} needs a projection type, and topic {name:?} is not one")
 }
 
 /// A plain topic's name may be any non-empty string.
@@ -448,6 +576,7 @@ mod tests {
                 name: "orders".to_string(),
                 ttl_millis: None,
                 tombstone_ttl_millis: None,
+                recalculate_existing: None,
             })
         );
         for (body, tombstone_ttl_millis) in [
@@ -483,6 +612,64 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(bad)
             );
+        }
+    }
+
+    #[test]
+    fn recalculate_existing_is_checked() {
+        let decode = |recalc: &str| {
+            TopicChangedBody::decode(
+                format!(r#"{{"name":"orders","ttlMillis":5,"recalculateExisting":{recalc}}}"#)
+                    .as_bytes(),
+            )
+        };
+        assert_eq!(
+            decode(r#"{"mode":"relative"}"#).map(|b| b.recalculate_existing),
+            Ok(Some(RecalculateExisting {
+                mode: RecalcMode::Relative,
+                delete_after: None,
+                tombstone_purge_after: None,
+            }))
+        );
+        assert_eq!(
+            decode(r#"{"mode":"absolute","deleteAfter":1767225600000}"#)
+                .map(|b| b.recalculate_existing),
+            Ok(Some(RecalculateExisting {
+                mode: RecalcMode::Absolute,
+                delete_after: Some(1_767_225_600_000),
+                tombstone_purge_after: None,
+            }))
+        );
+        assert_eq!(
+            decode(r#"{"mode":"absolute","tombstonePurgeAfter":2}"#)
+                .map(|b| b.recalculate_existing.and_then(|r| r.tombstone_purge_after)),
+            Ok(Some(2))
+        );
+        let both = decode(r#"{"mode":"absolute","deleteAfter":1,"tombstonePurgeAfter":2}"#)
+            .expect("both fields");
+        assert_eq!(both.needs_projection_type(), Some("tombstonePurgeAfter"));
+        assert_eq!(
+            decode(r#"{"mode":"absolute","deleteAfter":1}"#)
+                .expect("deleteAfter only")
+                .needs_projection_type(),
+            None
+        );
+        // An encoded body decodes to itself.
+        assert_eq!(TopicChangedBody::decode(&both.encode()), Ok(both));
+        for bad in [
+            "null",
+            r#"{}"#,
+            r#"{"mode":"sideways"}"#,
+            r#"{"mode":"relative","deleteAfter":1}"#,
+            r#"{"mode":"relative","tombstonePurgeAfter":1}"#,
+            r#"{"mode":"absolute"}"#,
+            r#"{"mode":"absolute","deleteAfter":null}"#,
+            r#"{"mode":"absolute","deleteAfter":1,"tombstonePurgeAfter":null}"#,
+            r#"{"mode":"absolute","deleteAfter":-1}"#,
+            r#"{"mode":"absolute","deleteAfter":1,"extra":true}"#,
+            r#""relative""#,
+        ] {
+            assert!(decode(bad).is_err(), "{bad}");
         }
     }
 

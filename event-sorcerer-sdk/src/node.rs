@@ -52,6 +52,7 @@ use crate::storage::checkpoint::ReceiveError;
 use crate::storage::checkpoint::Staged;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::projection::ProjectionRow;
@@ -448,9 +449,12 @@ impl EventSorcererNode {
     ///
     /// Neither this nor [`Self::submit`] refuses cluster-internal event kinds:
     /// `events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
-    /// `events.evict_progress` and `events.evict_completed`. Only the cluster itself should
-    /// produce these. A bundle carrying one from a client has the same effect as one the cluster
-    /// proposed, so it can evict data early or fake a purge's record. A caller that passes
+    /// `events.evict_progress`, `events.evict_completed`, `topic.ttl_recalc_chunk` and
+    /// `topic.ttl_recalc_completed`. Only the cluster itself should produce these. A bundle
+    /// carrying one from a client has the same effect as one the cluster proposed, so it can evict
+    /// data early, advance a recorded TTL recalculation, or fake a purge's or a recalculation's
+    /// record. A `topic.ttl_recalc_chunk` names a recalculation and carries no values, so it
+    /// cannot set any `delete_after` that the recalculation would not set. A caller that passes
     /// untrusted input must filter them out first, for example with the `api` crate's
     /// event-kind allow-list layer. See `docs/adr/0009-publish-checks-are-optional-middleware.md`.
     /// `events.evict_immediately` is not on this list: clients may publish it, and the SDK does
@@ -659,6 +663,17 @@ impl EventSorcererNode {
     /// The purge loop's read: the oldest ongoing purge, if any. Advisory, like [`Self::probe`].
     pub async fn first_purge(&self) -> anyhow::Result<Option<OngoingPurge>> {
         self.state_machine.first_purge().await
+    }
+
+    /// Every ongoing TTL recalculation this member has recorded, in log order.
+    pub async fn ongoing_ttl_recalcs(&self) -> anyhow::Result<Vec<OngoingRecalc>> {
+        self.state_machine.read_recalcs().await
+    }
+
+    /// The TTL loop's read: the oldest ongoing TTL recalculation, if any. Advisory, like
+    /// [`Self::probe`].
+    pub async fn first_ttl_recalc(&self) -> anyhow::Result<Option<OngoingRecalc>> {
+        self.state_machine.first_recalc().await
     }
 
     /// Initializes a pristine cluster with the given member set (which may be just this node,
