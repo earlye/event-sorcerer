@@ -69,3 +69,23 @@ Constraints that are already settled:
 - `event-sorcerer-sdk/src/storage/demux.rs` (`run_chunk`, `effective_ttl`)
 - `docs/adr/0005-log-driven-ttl-eviction.md`, `docs/adr/0008-chain-purge.md`
 - `turso-conformance/tests/claim_bounded_eviction_chunk.rs`
+
+## Grill Log
+
+### 2026-12-06
+
+- Q: Relative mode must respect each row's own `es-ttl`, but `es-ttl`
+  is stored only in the `headers` blob, and the governing TTL at
+  ingestion is not stored. How should the chunk compute the new
+  `delete_after`? — A: In Rust, row by row. The chunk selects up to n
+  rows by cursor with a plain bounded `SELECT`. `apply()` parses each
+  row's `es-ttl` from `headers`, computes `ingested_at + min(es-ttl,
+  new topic ttl, governing)`, and runs `UPDATE ... WHERE id = ?` for
+  each row. The governing ceiling is the one stamped on the chunk's own
+  log entry. That value is deterministic, and it is the current ceiling
+  rather than the one at ingestion. This approach avoids the
+  `UPDATE ... WHERE id IN (SELECT ... LIMIT)` form, so no new
+  turso-conformance claim is needed. Rejected: a `requested_ttl` column
+  plus a backfill (more schema and migration work), and ignoring
+  `es-ttl` (lengthening a topic TTL would keep rows longer than their
+  producer asked for).
