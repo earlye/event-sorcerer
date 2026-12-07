@@ -333,7 +333,11 @@ leader resumes from the replicated list.
 The two outcomes a subscriber reports for a delivered event — ack
 means "handled," nack means "not handled, redeliver it." Either
 outcome may carry follow-on events, committed atomically with the
-ack/nack itself, never as a separate call.
+ack/nack itself, never as a separate call. An ack or nack is an event
+of system kind `ack` or `nack` on the group's reserved topic
+`es.acks`, never on the acked event's topic, and it links to the
+acked event under `acks`. An ack or nack cannot itself be acked
+(`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`).
 
 **Follow-on event**:
 An event a subscriber's handler emits while reacting to a delivered

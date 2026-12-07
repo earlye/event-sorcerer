@@ -579,8 +579,22 @@ fn storage(e: impl std::fmt::Display) -> ReceiveError {
     ReceiveError::Storage(e.to_string())
 }
 
-/// What a checkpoint reads from each document.
-impl Document {
+/// What a checkpoint reads from each document. A trait, because [`Document`] belongs to the
+/// wire crate.
+trait CheckpointDocument: Sized {
+    fn meta(&self, name: &str) -> Result<&str, ReceiveError>;
+    fn parsed<T: std::str::FromStr>(&self, name: &str) -> Result<T, ReceiveError>;
+    fn json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T, ReceiveError>;
+    fn stored_headers(&self) -> Headers<'static>;
+    fn projection_row(
+        self,
+        types: &[ProjectionType],
+    ) -> Result<(ProjectionType, ProjectionRow), ReceiveError>;
+    fn bundle(self) -> Result<BundleRow, ReceiveError>;
+    fn event(self, stored_in: &BundleRow) -> Result<EventRow, ReceiveError>;
+}
+
+impl CheckpointDocument for Document {
     fn meta(&self, name: &str) -> Result<&str, ReceiveError> {
         self.headers
             .get(name)

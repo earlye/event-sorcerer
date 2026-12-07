@@ -1,0 +1,919 @@
+//! [`Connection`], [`Subscription`], and the task that drives the socket.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::task::Context;
+use std::task::Poll;
+
+use event_sorcerer_wire::document::Document;
+use event_sorcerer_wire::kinds::is_ack_kind;
+use event_sorcerer_wire::GroupId;
+use futures::SinkExt;
+use futures::Stream;
+use futures::StreamExt;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::WebSocketStream;
+use uuid::Uuid;
+
+use crate::event::AckOrNack;
+use crate::event::Event;
+use crate::event::LogEvent;
+use crate::event::MetaEvent;
+use crate::event::Publishable;
+use crate::event::ServerError;
+use crate::kind::LogKind;
+use crate::protocol;
+use crate::protocol::Incoming;
+use crate::protocol::Published;
+
+/// Opens a connection to the instance at `instance_url`, over its `GET /ws/v1` WebSocket.
+///
+/// `instance_url` is the instance's base address, such as `http://localhost:8080`. The scheme may
+/// be `http`, `https`, `ws` or `wss`; `http` connects over `ws` and `https` over `wss`. A path is
+/// kept as a prefix, so `https://example.com/es` connects to `wss://example.com/es/ws/v1`.
+///
+/// One connection carries every publish and subscription for every group that the instance
+/// holds. It must be called inside a tokio runtime, because it starts a task that drives the
+/// socket. The socket closes when the [`Connection`], its clones and every [`Subscription`] on it
+/// have been dropped.
+pub async fn connect(instance_url: &str) -> Result<Connection, ConnectError> {
+    let url = socket_url(instance_url)?;
+    let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .map_err(|e| ConnectError::Failed(e.to_string()))?;
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let lost = Arc::new(OnceLock::new());
+    tokio::spawn(drive(socket, receiver, lost.clone()));
+    Ok(Connection {
+        shared: Arc::new(Shared {
+            commands,
+            next_id: AtomicU64::new(1),
+            lost,
+        }),
+    })
+}
+
+/// The WebSocket's URL for the instance at `instance_url`.
+fn socket_url(instance_url: &str) -> Result<url::Url, ConnectError> {
+    let invalid = |why: String| ConnectError::InvalidUrl(format!("{instance_url:?}: {why}"));
+    let mut url = url::Url::parse(instance_url).map_err(|e| invalid(e.to_string()))?;
+    let scheme = match url.scheme() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        other => {
+            return Err(invalid(format!(
+                "the scheme {other:?} is not http(s) or ws(s)"
+            )))
+        }
+    };
+    url.set_scheme(scheme)
+        .map_err(|()| invalid(format!("cannot use the scheme {scheme:?}")))?;
+    let path = format!("{}/ws/v1", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// One WebSocket to one instance. Cheap to clone; every clone shares the socket.
+#[derive(Clone)]
+pub struct Connection {
+    shared: Arc<Shared>,
+}
+
+/// What a [`Connection`] and its [`Subscription`]s share.
+struct Shared {
+    commands: mpsc::UnboundedSender<Command>,
+    next_id: AtomicU64,
+    /// Why the connection was lost, once it has been. [`drive`] sets it, so that a call made
+    /// after the loss gets the reason too, not only the calls that were waiting at the time.
+    lost: Arc<OnceLock<ConnectionError>>,
+}
+
+impl Shared {
+    /// Why the connection was lost: the reason [`drive`] recorded, or else
+    /// [`ConnectionError::Closed`].
+    fn lost(&self) -> ConnectionError {
+        self.lost.get().cloned().unwrap_or(ConnectionError::Closed)
+    }
+
+    /// A request or subscription id that is not used again on this connection.
+    fn next_id(&self, prefix: char) -> String {
+        format!("{prefix}{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    async fn send_events(
+        &self,
+        group: GroupId,
+        events: Vec<Publishable>,
+    ) -> Result<Published, PublishError> {
+        if events.is_empty() {
+            return Err(PublishError::NoEvents);
+        }
+        let req = self.next_id('r');
+        let document = protocol::publish_document(&req, group, &events);
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Publish {
+                req,
+                document,
+                reply,
+            })
+            .map_err(|_| PublishError::Connection(self.lost()))?;
+        answer
+            .await
+            .map_err(|_| PublishError::Connection(self.lost()))?
+    }
+
+    /// Publishes `ack_or_nack` about event `acked`, on `es.acks`, followed by `follow_ons`, as one
+    /// bundle.
+    async fn reply(
+        &self,
+        group: GroupId,
+        ack_or_nack: AckOrNack,
+        acked: Uuid,
+        follow_ons: Vec<Publishable>,
+    ) -> Result<Published, PublishError> {
+        let mut events = Vec::with_capacity(follow_ons.len() + 1);
+        events.push(ack_or_nack.event(acked));
+        events.extend(follow_ons);
+        self.send_events(group, events).await
+    }
+}
+
+impl Connection {
+    /// Publishes `events` to `group`, and waits for the server's answer.
+    ///
+    /// One event is sent as itself, and more as one bundle, which the group commits as one log
+    /// entry. A bundle is atomic: if the group rejects any of its events, it rejects them all.
+    /// [`Published`] says what became of each event, in order.
+    ///
+    /// A bundle that the group rejects as it applies the entry still returns `Ok`, with
+    /// [`Outcome::Rejected`](crate::Outcome::Rejected) on each part.
+    /// [`Published::into_result`] turns that into [`PublishError::Rejected`].
+    ///
+    /// Fails with [`PublishError::NoEvents`] if `events` is empty, with
+    /// [`PublishError::Refused`] if the server answers with an `error`, with
+    /// [`PublishError::BadReply`] if its answer cannot be read, and with
+    /// [`PublishError::Connection`] if the connection is lost first. After a lost connection, an
+    /// unreadable answer or an [`ErrorCode::Internal`](crate::ErrorCode::Internal) refusal, the
+    /// publish may or may not have committed. Publishing the same events again is safe: the
+    /// server reports an event whose `es-id` it already stored as
+    /// [`Outcome::Duplicate`](crate::Outcome::Duplicate). A projection write shares its entity's
+    /// `es-id` and is never a duplicate; sending it again is safe because a write whose source
+    /// index does not outrank the stored row changes nothing.
+    pub async fn send_events(
+        &self,
+        group: GroupId,
+        events: Vec<Publishable>,
+    ) -> Result<Published, PublishError> {
+        self.shared.send_events(group, events).await
+    }
+
+    /// Subscribes to `scope` in `group`: to the events of one topic or of every topic in the
+    /// group, or to the rows of one projection type.
+    ///
+    /// An events subscription delivers the events committed after its starting point (see
+    /// [`SubscribeOptions`]), in log order, then [`MetaEvent::CaughtUp`], then each new event as
+    /// it is committed. It ends with [`MetaEvent::End`] when it reaches a bound, or with
+    /// [`MetaEvent::Error`] if it fails, such as for a group that the instance does not hold.
+    ///
+    /// A [`Scope::Projection`] subscription delivers the type's current rows instead, between
+    /// [`MetaEvent::CurrentRows`] and [`MetaEvent::CaughtUp`], then each write to them. A type
+    /// that the instance does not know yet has no rows, and its writes follow once it is created.
+    /// Such a subscription takes no bounds; the server ends it with an error if `options` has any.
+    ///
+    /// A scope of the wrong kind, such as [`Scope::Topic`] for a projection type, ends with
+    /// [`ErrorCode::WrongKind`](crate::ErrorCode::WrongKind), at once or when the topic becomes
+    /// the other kind.
+    ///
+    /// Fails only if the connection has already been lost.
+    pub fn subscribe(
+        &self,
+        group: GroupId,
+        scope: impl Into<Scope>,
+        options: SubscribeOptions,
+    ) -> Result<Subscription, ConnectionError> {
+        let id = self.shared.next_id('s');
+        let document = protocol::subscribe_document(&id, group, &scope.into(), &options);
+        let (deliveries, queue) = mpsc::unbounded_channel();
+        self.shared
+            .commands
+            .send(Command::Subscribe {
+                sub: id.clone(),
+                document,
+                deliveries,
+            })
+            .map_err(|_| self.shared.lost())?;
+        Ok(Subscription {
+            id,
+            group,
+            shared: self.shared.clone(),
+            queue,
+        })
+    }
+}
+
+/// What a subscription covers: the events of one topic or of every topic in its group, or the
+/// rows of one projection type. A `&str` or `String` converts to [`Scope::Topic`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The events of one topic, which must not be a projection type.
+    Topic(String),
+    /// The rows of the projection type of this name.
+    Projection(String),
+    /// The events of every topic in the group, projection types' rows excepted.
+    WholeGroup,
+}
+
+impl From<&str> for Scope {
+    fn from(topic: &str) -> Scope {
+        Scope::Topic(topic.to_string())
+    }
+}
+
+impl From<String> for Scope {
+    fn from(topic: String) -> Scope {
+        Scope::Topic(topic)
+    }
+}
+
+/// Where a subscription starts and ends. The default starts at the start of the log and never
+/// ends. The first bound reached ends the subscription.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubscribeOptions {
+    /// Start after this point in the log, instead of at its start.
+    pub since: Option<Since>,
+    /// End at this point.
+    pub until: Option<Until>,
+    /// End after this many events have been delivered. Meta events do not count. `Some(0)` ends
+    /// the subscription at once.
+    pub length: Option<u64>,
+}
+
+/// A point in a group's log to start a subscription after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Since {
+    /// The log index of an entry.
+    pub index: u64,
+    /// A part of that entry. `None` means after the whole entry. To resume after the last event
+    /// delivered, give that event's [`LogEvent::log_index`] and [`LogEvent::part`], because an
+    /// entry can hold several events.
+    pub part: Option<u32>,
+}
+
+/// Where a subscription ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    /// After the events of the entry at this log index.
+    Index(u64),
+    /// At the first event ingested after this time, which is not delivered.
+    Time(chrono::DateTime<chrono::Utc>),
+}
+
+type Delivery = Result<Event, ConnectionError>;
+
+/// One subscription on a [`Connection`].
+///
+/// Its events arrive in one queue, which can be read in three ways:
+///
+/// - the [`Stream`] that `Subscription` implements, which yields `Ok` events, ends after the
+///   [`MetaEvent::End`] or [`MetaEvent::Error`] that ends the subscription, and yields one `Err`
+///   and then ends if the connection is lost;
+/// - [`Subscription::notify_to`], which takes the subscription and calls a function with each
+///   event from a task of its own;
+/// - [`Subscription::pending_event`], which takes the next event if one has arrived, without
+///   waiting.
+///
+/// The queue has no size limit: this crate reads the socket as fast as the server sends, however
+/// slowly the subscription is read, and the events wait in memory. So a slow reader does not
+/// cause [`ErrorCode::Lagged`](crate::ErrorCode::Lagged). The server can still end the
+/// subscription with it if the group commits faster than the server can send; resume as
+/// [`ServerError::log_index`] describes.
+///
+/// Dropping a `Subscription` unsubscribes, unless it has already ended.
+pub struct Subscription {
+    id: String,
+    group: GroupId,
+    shared: Arc<Shared>,
+    queue: mpsc::UnboundedReceiver<Delivery>,
+}
+
+impl Subscription {
+    /// The subscription's id on its connection, `es-meta-sub` on the wire.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The group that the subscription is in.
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The next event, if one has arrived. Returns at once either way; `None` means that nothing
+    /// is waiting, or that the subscription has ended and every event has been taken.
+    pub fn pending_event(&mut self) -> Option<Delivery> {
+        self.queue.try_recv().ok()
+    }
+
+    /// Acknowledges `acked`, a [`SystemEvent`](crate::SystemEvent) or
+    /// [`UserEvent`](crate::UserEvent) that this subscription delivered: it was handled.
+    /// `follow_ons` are published in the same bundle, after the ack, so that they commit with it
+    /// or not at all.
+    ///
+    /// The ack is an event in the subscription's group, on the reserved topic
+    /// [`ACKS_TOPIC`](crate::ACKS_TOPIC), described on [`AckOrNack`]. A subscription to `acked`'s
+    /// topic does not deliver it; a subscription to `es.acks` or to the whole group does. The ack
+    /// names `acked`, but not this subscriber. Each call publishes a new ack event, so calling it
+    /// again after a lost connection, an unreadable answer or an
+    /// [`ErrorCode::Internal`](crate::ErrorCode::Internal) refusal can log a second ack.
+    ///
+    /// A [`MetaEvent`] cannot be acknowledged, because it is not in any log. Nor can an event
+    /// without a [`LogEvent::log_index`], such as a projection row or a built event: this fails
+    /// with [`PublishError::NotInLog`] without publishing anything. Nor can an ack or a nack:
+    /// this fails with [`PublishError::AckOfAck`] without publishing anything.
+    pub async fn ack<K: LogKind>(
+        &self,
+        acked: &LogEvent<K>,
+        follow_ons: Vec<Publishable>,
+    ) -> Result<Published, PublishError> {
+        self.reply(AckOrNack::Ack, acked, follow_ons).await
+    }
+
+    /// Reports that `acked` was not handled, as [`Subscription::ack`] reports that it was.
+    pub async fn nack<K: LogKind>(
+        &self,
+        acked: &LogEvent<K>,
+        follow_ons: Vec<Publishable>,
+    ) -> Result<Published, PublishError> {
+        self.reply(AckOrNack::Nack, acked, follow_ons).await
+    }
+
+    async fn reply<K: LogKind>(
+        &self,
+        ack_or_nack: AckOrNack,
+        acked: &LogEvent<K>,
+        follow_ons: Vec<Publishable>,
+    ) -> Result<Published, PublishError> {
+        let id = in_log(acked).ok_or(PublishError::NotInLog)?;
+        if is_ack_kind(acked.kind().name()) {
+            return Err(PublishError::AckOfAck);
+        }
+        self.shared
+            .reply(self.group, ack_or_nack, id, follow_ons)
+            .await
+    }
+
+    /// Calls `callback` with each event, from a task of its own, until the subscription ends.
+    ///
+    /// For a [`SystemEvent`](crate::SystemEvent) or [`UserEvent`](crate::UserEvent), the callback
+    /// may return `Some((ack_or_nack, follow_ons))`, and the task then publishes them as
+    /// [`Subscription::ack`] or [`Subscription::nack`] would, waiting for the answer before it
+    /// takes the next event. For a [`MetaEvent`], for an event without a
+    /// [`LogEvent::log_index`] such as a projection row, and for an ack or a nack, there is
+    /// nothing to acknowledge, so only `follow_ons` are published, if there are any. `None`
+    /// publishes nothing.
+    ///
+    /// The task owns the subscription, so nothing else can read its events. The returned
+    /// [`Notifier`] completes with `Ok(())` after [`MetaEvent::End`]. It completes with `Err`
+    /// ([`NotifyError`]) after the callback has seen a [`MetaEvent::Error`], if the connection is
+    /// lost, if a publish fails, or if the group rejects a published bundle
+    /// ([`PublishError::Rejected`]); the subscription is then dropped, which unsubscribes. If
+    /// publishing what the callback returned for `End` or `Error` fails, the `Notifier` ends with
+    /// [`NotifyError::Publish`] instead of `Ok(())` or [`NotifyError::Subscription`].
+    /// Dropping the `Notifier` stops the task and unsubscribes. Must be called inside a tokio
+    /// runtime.
+    pub fn notify_to<F>(mut self, mut callback: F) -> Notifier
+    where
+        F: FnMut(Event) -> Option<(AckOrNack, Vec<Publishable>)> + Send + 'static,
+    {
+        let task = tokio::spawn(async move {
+            while let Some(delivery) = self.next().await {
+                let event = delivery.map_err(NotifyError::Connection)?;
+                // How the subscription ends, if this event ends it, and what can be acked.
+                let (ending, acked) = match &event {
+                    Event::Meta(MetaEvent::End) => (Some(Ok(())), None),
+                    Event::Meta(MetaEvent::Error(error)) => {
+                        (Some(Err(NotifyError::Subscription(error.clone()))), None)
+                    }
+                    Event::Meta(_) => (None, None),
+                    Event::System(e) if is_ack_kind(e.kind().as_str()) => (None, None),
+                    Event::System(e) => (None, in_log(e)),
+                    Event::User(e) => (None, in_log(e)),
+                };
+                match (callback(event), acked) {
+                    (Some((ack_or_nack, follow_ons)), Some(id)) => {
+                        self.shared
+                            .reply(self.group, ack_or_nack, id, follow_ons)
+                            .await?
+                            .into_result()?;
+                    }
+                    (Some((_, follow_ons)), None) if !follow_ons.is_empty() => {
+                        self.shared
+                            .send_events(self.group, follow_ons)
+                            .await?
+                            .into_result()?;
+                    }
+                    _ => {}
+                }
+                if let Some(ending) = ending {
+                    return ending;
+                }
+            }
+            // The queue ended without `End`, `Error` or a connection error, so the task that
+            // drives the socket stopped without saying why.
+            Err(NotifyError::Connection(ConnectionError::Closed))
+        });
+        Notifier { task }
+    }
+}
+
+/// The id of `event`, if it is in a log.
+fn in_log<K: LogKind>(event: &LogEvent<K>) -> Option<Uuid> {
+    event.log_index().map(|_| event.id())
+}
+
+impl Stream for Subscription {
+    type Item = Delivery;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Delivery>> {
+        self.get_mut().queue.poll_recv(cx)
+    }
+}
+
+/// The task that [`Subscription::notify_to`] starts. Await it to learn how the task ended.
+/// Dropping it stops the task, which drops the subscription and so unsubscribes.
+#[derive(Debug)]
+#[must_use = "dropping a Notifier stops its task and unsubscribes"]
+pub struct Notifier {
+    task: JoinHandle<Result<(), NotifyError>>,
+}
+
+/// Why a [`Notifier`]'s task ended with an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotifyError {
+    /// The server ended the subscription with [`MetaEvent::Error`]. The callback saw it first.
+    Subscription(ServerError),
+    /// The connection was lost while the task waited for an event. If it is lost while a publish
+    /// waits for its answer, the task ends with `Publish(PublishError::Connection(_))` instead,
+    /// because that publish may have committed.
+    Connection(ConnectionError),
+    /// Publishing what the callback returned failed, or the group rejected it
+    /// ([`PublishError::Rejected`]).
+    Publish(PublishError),
+}
+
+impl From<PublishError> for NotifyError {
+    fn from(error: PublishError) -> NotifyError {
+        NotifyError::Publish(error)
+    }
+}
+
+impl fmt::Display for NotifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotifyError::Subscription(error) => {
+                write!(f, "the server ended the subscription: {error}")
+            }
+            NotifyError::Connection(e) => e.fmt(f),
+            NotifyError::Publish(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NotifyError {}
+
+impl Future for Notifier {
+    type Output = Result<(), NotifyError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.task)
+            .poll(cx)
+            .map(|joined| match joined {
+                Ok(result) => result,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                // Only a runtime that is shutting down cancels the task while the `Notifier` lives.
+                Err(_) => Err(NotifyError::Connection(ConnectionError::Closed)),
+            })
+    }
+}
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // If the connection is gone, there is nothing to unsubscribe from.
+        let _ = self.shared.commands.send(Command::Unsubscribe {
+            sub: std::mem::take(&mut self.id),
+        });
+    }
+}
+
+impl fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subscription")
+            .field("id", &self.id)
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why [`connect`] failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectError {
+    /// The instance URL does not parse, or its scheme is not `http`, `https`, `ws` or `wss`.
+    InvalidUrl(String),
+    /// The connection or the WebSocket handshake failed.
+    Failed(String),
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectError::InvalidUrl(why) => write!(f, "invalid instance URL {why}"),
+            ConnectError::Failed(why) => write!(f, "could not connect: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+/// The connection was lost. Every subscription on it ends, and every publish waiting on it fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionError {
+    /// The connection closed, or had already closed.
+    Closed,
+    /// The server closed the connection with this close code and reason. The server uses 1009
+    /// for a message over its size limit, and 1011 when it fails.
+    ClosedByServer { code: u16, reason: String },
+    /// Reading or writing the socket failed.
+    Failed(String),
+    /// The server sent something that this crate cannot read, so this crate closed the
+    /// connection.
+    Protocol(String),
+}
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectionError::Closed => f.write_str("the connection is closed"),
+            ConnectionError::ClosedByServer { code, reason } => {
+                write!(f, "the server closed the connection ({code}): {reason}")
+            }
+            ConnectionError::Failed(why) => write!(f, "the connection failed: {why}"),
+            ConnectionError::Protocol(why) => {
+                write!(f, "the server broke the protocol: {why}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConnectionError {}
+
+/// Why a publish failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishError {
+    /// There were no events to publish.
+    NoEvents,
+    /// An ack or nack was asked for an event that is not in a log, such as a projection row or
+    /// a built event. Nothing was published.
+    NotInLog,
+    /// An ack or nack was asked for an event that is itself an ack or a nack. Nothing was
+    /// published. Refusing it keeps a subscriber that acks everything it receives, such as a
+    /// whole-group subscriber, which also receives `es.acks`, from acking acks without end.
+    AckOfAck,
+    /// The server answered the publish with an `error`. Nothing was committed, except after an
+    /// [`ErrorCode::Internal`](crate::ErrorCode::Internal) error, which the server can send after
+    /// the commit. Publishing the same events again is safe either way. Calling
+    /// [`Subscription::ack`] again after an `internal` error can log a second ack, because each
+    /// call makes a new ack event.
+    Refused(ServerError),
+    /// The server answered, but this crate cannot read the answer. The publish may have
+    /// committed.
+    BadReply(String),
+    /// The connection was lost before the server answered. The publish may have committed.
+    Connection(ConnectionError),
+    /// The group rejected at least one event as it applied the entry. Only
+    /// [`Published::into_result`] returns it, and [`Subscription::notify_to`] through it.
+    Rejected(Published),
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PublishError::NoEvents => f.write_str("there are no events to publish"),
+            PublishError::NotInLog => {
+                f.write_str("only an event that is in a log can be acked or nacked")
+            }
+            PublishError::AckOfAck => f.write_str("an ack or a nack cannot be acked or nacked"),
+            PublishError::Rejected(published) => match published.rejected() {
+                Some(part) => write!(
+                    f,
+                    "the group rejected event {}: {:?}",
+                    part.id, part.outcome
+                ),
+                None => f.write_str("the group rejected the publish"),
+            },
+            PublishError::Refused(error) => write!(f, "the server refused the publish: {error}"),
+            PublishError::BadReply(why) => write!(f, "the server's answer is unreadable: {why}"),
+            PublishError::Connection(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+/// What a [`Connection`] or [`Subscription`] asks of the task that drives the socket.
+enum Command {
+    Publish {
+        req: String,
+        document: Vec<u8>,
+        reply: oneshot::Sender<Result<Published, PublishError>>,
+    },
+    Subscribe {
+        sub: String,
+        document: Vec<u8>,
+        deliveries: mpsc::UnboundedSender<Delivery>,
+    },
+    Unsubscribe {
+        sub: String,
+    },
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Writes what `commands` asks for to the socket, and hands each document that the server sends
+/// to the publish or subscription that it is for. When the connection is lost, fails every
+/// waiting publish and ends every subscription with the reason. When every [`Connection`] and
+/// [`Subscription`] has been dropped, closes the socket.
+///
+/// It records the reason in `lost_reason` rather than holding the [`Shared`], which would keep the
+/// command channel, and so the socket, open for as long as this task runs.
+async fn drive(
+    socket: Socket,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    lost_reason: Arc<OnceLock<ConnectionError>>,
+) {
+    let (mut sink, mut incoming) = socket.split();
+    let mut router = Router::default();
+    let lost = loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    let _ = sink.send(Message::Close(None)).await;
+                    return;
+                };
+                if let Some(document) = router.register(command) {
+                    if let Err(e) = sink.send(Message::Binary(document)).await {
+                        break ConnectionError::Failed(e.to_string());
+                    }
+                }
+            }
+            message = incoming.next() => match message {
+                None => break ConnectionError::Closed,
+                Some(Err(e)) => break ConnectionError::Failed(e.to_string()),
+                Some(Ok(Message::Binary(bytes))) => {
+                    if let Err(why) = router.route(&bytes) {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break ConnectionError::Protocol(why);
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    break match frame {
+                        Some(frame) => ConnectionError::ClosedByServer {
+                            code: frame.code.into(),
+                            reason: frame.reason.into_owned(),
+                        },
+                        None => ConnectionError::Closed,
+                    };
+                }
+                // The server sends no text, and tungstenite answers pings itself.
+                Some(Ok(_)) => {}
+            },
+        }
+    };
+    tracing::warn!(error = %lost, "the event-sorcerer connection was lost");
+    // Before the channel closes, so that a send that fails from now on finds the reason.
+    let _ = lost_reason.set(lost.clone());
+    commands.close();
+    while let Ok(command) = commands.try_recv() {
+        router.register(command);
+    }
+    router.fail(&lost);
+}
+
+/// Who is waiting for which documents.
+#[derive(Default)]
+struct Router {
+    publishes: HashMap<String, oneshot::Sender<Result<Published, PublishError>>>,
+    subs: HashMap<String, mpsc::UnboundedSender<Delivery>>,
+}
+
+impl Router {
+    /// Records who waits for the answer to `command`, and returns the document to send for it,
+    /// if any.
+    fn register(&mut self, command: Command) -> Option<Vec<u8>> {
+        match command {
+            Command::Publish {
+                req,
+                document,
+                reply,
+            } => {
+                self.publishes.insert(req, reply);
+                Some(document)
+            }
+            Command::Subscribe {
+                sub,
+                document,
+                deliveries,
+            } => {
+                self.subs.insert(sub, deliveries);
+                Some(document)
+            }
+            // A subscription that has already ended needs no unsubscribe.
+            Command::Unsubscribe { sub } => self
+                .subs
+                .remove(&sub)
+                .map(|_| protocol::unsubscribe_document(&sub)),
+        }
+    }
+
+    /// Hands one document from the server to whoever waits for it. `Err` if the document breaks
+    /// the protocol. A document for a subscription that has been dropped is discarded.
+    fn route(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let doc = Document::parse(bytes)?;
+        match protocol::read(&doc)? {
+            Incoming::Published { req, published } => {
+                if let Some(reply) = self.publishes.remove(&req) {
+                    let _ = reply.send(published.map_err(PublishError::BadReply));
+                }
+            }
+            Incoming::Refused { req, error } => {
+                if let Some(reply) = self.publishes.remove(&req) {
+                    let _ = reply.send(Err(PublishError::Refused(error)));
+                }
+            }
+            Incoming::Delivery { sub, event } => {
+                let ends = matches!(event, Event::Meta(MetaEvent::End | MetaEvent::Error(_)));
+                if let Some(deliveries) = self.subs.get(&sub) {
+                    let _ = deliveries.send(Ok(event));
+                }
+                if ends {
+                    self.subs.remove(&sub);
+                }
+            }
+            Incoming::Ignored(why) => {
+                tracing::debug!(why, "ignored a document from the server");
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails every waiting publish, and ends every subscription, with `lost`.
+    fn fail(&mut self, lost: &ConnectionError) {
+        for (_, reply) in self.publishes.drain() {
+            let _ = reply.send(Err(PublishError::Connection(lost.clone())));
+        }
+        for (_, deliveries) in self.subs.drain() {
+            let _ = deliveries.send(Err(lost.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_socket_url_keeps_the_host_and_path_and_switches_the_scheme() {
+        for (given, expected) in [
+            ("http://localhost:8080", "ws://localhost:8080/ws/v1"),
+            ("http://localhost:8080/", "ws://localhost:8080/ws/v1"),
+            ("https://example.com/es/", "wss://example.com/es/ws/v1"),
+            ("ws://h/x?y=1#z", "ws://h/x/ws/v1"),
+            ("wss://h", "wss://h/ws/v1"),
+        ] {
+            assert_eq!(
+                socket_url(given).expect(given).as_str(),
+                expected,
+                "{given}"
+            );
+        }
+        for bad in ["ftp://h", "not a url"] {
+            assert!(matches!(socket_url(bad), Err(ConnectError::InvalidUrl(_))));
+        }
+    }
+
+    #[test]
+    fn a_subscription_stops_routing_after_its_end() {
+        let mut router = Router::default();
+        let (deliveries, mut queue) = mpsc::unbounded_channel();
+        router.register(Command::Subscribe {
+            sub: "s1".to_string(),
+            document: Vec::new(),
+            deliveries,
+        });
+        router.route(&control("end", "s1")).expect("routes");
+        assert_eq!(queue.try_recv(), Ok(Ok(Event::Meta(MetaEvent::End))));
+        assert!(router.subs.is_empty());
+        // The sender is gone, so the stream ends.
+        assert_eq!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+        // An unsubscribe after the end sends nothing.
+        assert_eq!(
+            router.register(Command::Unsubscribe {
+                sub: "s1".to_string()
+            }),
+            None
+        );
+    }
+
+    fn control(op: &str, sub: &str) -> Vec<u8> {
+        let mut meta = event_sorcerer_wire::Headers::new();
+        meta.push("es-meta-op", op.to_string());
+        meta.push("es-meta-sub", sub.to_string());
+        let mut out = Vec::new();
+        event_sorcerer_wire::document::write_document(
+            &mut out,
+            &event_sorcerer_wire::Headers::new(),
+            &meta,
+            &[],
+        );
+        out
+    }
+
+    #[test]
+    fn dropping_a_live_subscription_unsubscribes_and_late_documents_are_discarded() {
+        let mut router = Router::default();
+        let (deliveries, _queue) = mpsc::unbounded_channel();
+        router.register(Command::Subscribe {
+            sub: "s1".to_string(),
+            document: Vec::new(),
+            deliveries,
+        });
+        let unsubscribe = router
+            .register(Command::Unsubscribe {
+                sub: "s1".to_string(),
+            })
+            .expect("an unsubscribe document");
+        let doc = Document::parse(&unsubscribe).expect("a document");
+        assert_eq!(doc.headers.get("es-meta-op"), Some("unsubscribe"));
+        assert_eq!(doc.headers.get("es-meta-sub"), Some("s1"));
+        assert!(router.subs.is_empty());
+
+        // The server may still have documents in flight for it.
+        let mut event = Vec::new();
+        let mut headers = event_sorcerer_wire::Headers::new();
+        headers.push("es-event-kind", "k");
+        headers.push("es-id", Uuid::now_v7().to_string());
+        headers.push("es-topic", "t");
+        let mut meta = event_sorcerer_wire::Headers::new();
+        meta.push("es-meta-sub", "s1");
+        event_sorcerer_wire::document::write_document(&mut event, &headers, &meta, &[]);
+        assert_eq!(router.route(&event), Ok(()));
+        assert_eq!(router.route(&control("end", "s1")), Ok(()));
+    }
+
+    #[test]
+    fn losing_the_connection_fails_publishes_and_ends_subscriptions() {
+        let mut router = Router::default();
+        let (reply, answer) = oneshot::channel();
+        router.register(Command::Publish {
+            req: "r1".to_string(),
+            document: Vec::new(),
+            reply,
+        });
+        let (deliveries, mut queue) = mpsc::unbounded_channel();
+        router.register(Command::Subscribe {
+            sub: "s1".to_string(),
+            document: Vec::new(),
+            deliveries,
+        });
+        router.fail(&ConnectionError::Closed);
+        assert_eq!(
+            answer.blocking_recv(),
+            Ok(Err(PublishError::Connection(ConnectionError::Closed)))
+        );
+        assert_eq!(queue.try_recv(), Ok(Err(ConnectionError::Closed)));
+        assert_eq!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+}

@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["event-sorcerer-sdk", "event-sorcerer-sdk-metrics", "api"]
+members = [
+    "event-sorcerer-wire",
+    "event-sorcerer-sdk",
+    "event-sorcerer-sdk-metrics",
+    "api",
+    "event-sorcerer-client-sdk",
+]
 # Deliberately excluded, not a member: its claim tests are expected to be red
 # until each pinned turso behaviour holds. See
 # docs/adr/0003-turso-conformance-crate.md.

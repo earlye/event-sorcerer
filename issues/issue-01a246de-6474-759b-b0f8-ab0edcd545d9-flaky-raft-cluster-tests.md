@@ -18,6 +18,10 @@ passes.
 - **Main's own CI has failed on other tests in the same file:**
   - `every_member_compacts_its_log_past_a_completed_purge`, run 47472074717;
   - `three_node_convergence_and_leader_failover`, run 47411407982.
+- **PR #58, run 47537544469, head c20904b.**
+  `voter_routes_refuse_a_stranger_every_voter_and_an_empty_array` failed at
+  `cluster.rs:2617@c20904b` with 503 and the same body,
+  `has to forward request to: None, None`. PR #58 does not change `cluster.rs`.
 - PR #57 is not the cause. Its only change to `cluster.rs` passes a new grace
   argument to `router(...)`, and only the `/ws` routes use that value.
 
