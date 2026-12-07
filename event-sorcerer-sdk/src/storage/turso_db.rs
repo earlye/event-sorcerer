@@ -252,14 +252,14 @@ fn connect(storage: &Storage) -> anyhow::Result<GroupDb> {
     Ok(GroupDb::new(Box::new(conn), connect))
 }
 
-/// The topic registry's table before ADR 0019 moved the registry into the core's namespace. A
+/// The topic registry's table before ADR 0020 moved the registry into the core's namespace. A
 /// store that holds it predates that change, which has no migration.
 const PRE_NAMESPACE_REGISTRY_TABLE: &str = "es_topics_projections";
 
 fn refusal(storage: &Storage, found: &BTreeSet<String>, tables: &[&str]) -> anyhow::Error {
     let hint = if found.contains(PRE_NAMESPACE_REGISTRY_TABLE) {
         format!(
-            ". {PRE_NAMESPACE_REGISTRY_TABLE} is the topic registry from before ADR 0019 (now \
+            ". {PRE_NAMESPACE_REGISTRY_TABLE} is the topic registry from before ADR 0020 (now \
              {}); this store predates that change and must be wiped",
             crate::topic::REGISTRY_TABLE
         )
@@ -1258,7 +1258,7 @@ mod tests {
         assert!(!err.to_string().contains("must be wiped"), "{err}");
     }
 
-    /// A store written before ADR 0019 holds the old registry table. The refusal names it and
+    /// A store written before ADR 0020 holds the old registry table. The refusal names it and
     /// says that the store must be wiped, since there is no migration.
     #[test]
     fn a_db_holding_the_registry_from_before_namespaces_is_refused_with_a_hint() {

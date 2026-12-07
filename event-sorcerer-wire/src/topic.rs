@@ -3,34 +3,20 @@
 //! table. Everything here reads only its arguments, so Gate 1 and `apply()` reach the same
 //! verdict from the same bytes.
 //!
-//! The registry state that these events maintain is in `crate::storage::registry`, and the
-//! projection tables are in `crate::storage::projection`. The registry is the projection type
+//! The registry state that these events maintain is in `event_sorcerer_sdk::storage::registry`,
+//! and the projection tables are in `event_sorcerer_sdk::storage::projection`. The registry is the projection type
 //! [`REGISTRY_TYPE`], which only a group's first application entry, normally its bootstrap
 //! bundle, can declare (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::bundle::validate::{Rejection, MAX_TTL_MILLIS};
-use crate::bundle::{self, Bundle};
+use crate as bundle;
+use crate::validate::{Rejection, MAX_TTL_MILLIS};
+use crate::Bundle;
 
-/// Declares a topic: `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis? }`, published on
-/// the group-topic. `tombstoneTtlMillis` is allowed only with `asProjection: true`.
-pub const TOPIC_CREATED: &str = "topic.created";
-
-/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the
-/// group-topic. A `null` `ttlMillis` clears the TTL. An absent `tombstoneTtlMillis` keeps the
-/// tombstone TTL and a `null` one clears it; it is allowed only on a projection type.
-pub const TOPIC_CHANGED: &str = "topic.changed";
-
-/// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
-/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its headers and body are the entity.
-pub const PROJECTION_ENTRY_UPSERTED: &str = "projection-entry.upserted";
-
-/// Replaces the row for its `es-id` in its `es-topic`'s projection table with a tombstone, under
-/// the [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored, and it needs
-/// [`bundle::ES_DELETED_BY`]. The tombstone keeps the delete's source index, so a later upsert
-/// with a lower one is a no-op, and readers never see it.
-pub const PROJECTION_ENTRY_DELETED: &str = "projection-entry.deleted";
+pub use crate::kinds::{
+    PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED, TOPIC_CHANGED, TOPIC_CREATED,
+};
 
 /// The headers that a stored projection row leaves out, because every read of the row writes
 /// them again from the row itself (`api`'s `topics::projection_entry_headers`).
@@ -80,7 +66,7 @@ pub fn deleted_by(headers: &bundle::Headers) -> Result<String, String> {
 }
 
 /// The separator between a topic's namespace and its name: `{namespace}.{name}`
-/// (`docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`). A name without one is in the
+/// (`docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`). A name without one is in the
 /// user's default namespace.
 pub const NAMESPACE_SEPARATOR: char = '.';
 
@@ -165,12 +151,13 @@ pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Is `name` one of the core's own topics in the [`CORE_NAMESPACE`]: the registry, or the evict
-/// topic (`crate::evict::EVICT_TOPIC`)? Every core topic under `es.` belongs here. One that is
-/// never declared also belongs in `undeclared_core_topic` in `storage::demux`, which lists the
-/// topics that never get a registry row.
+/// Is `name` one of the core's own topics in the [`CORE_NAMESPACE`]: the registry, the evict
+/// topic ([`crate::kinds::EVICT_TOPIC`]) or the acks topic ([`crate::kinds::ACKS_TOPIC`])? Every
+/// core topic under `es.` belongs here. One that is never declared also belongs in
+/// `undeclared_core_topic` in `event_sorcerer_sdk::storage::demux`, which lists the topics that
+/// never get a registry row.
 pub fn is_core_topic(name: &str) -> bool {
-    name == REGISTRY_TYPE || name == crate::evict::EVICT_TOPIC
+    name == REGISTRY_TYPE || name == crate::kinds::EVICT_TOPIC || name == crate::kinds::ACKS_TOPIC
 }
 
 /// Does `name` start with `es.`, the [`CORE_NAMESPACE`] and the separator? This holds for
@@ -450,7 +437,7 @@ pub fn registry_after_first_entry() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::{Headers, Part};
+    use crate::{Headers, Part};
 
     #[test]
     fn projection_type_names_follow_the_pattern_and_avoid_the_reserved_prefix() {
@@ -562,6 +549,7 @@ mod tests {
             br#"{"name":"es_x"}"#,
             br#"{"name":"es"}"#,
             br#"{"name":"es.evict"}"#,
+            br#"{"name":"es.acks"}"#,
         ] {
             assert!(
                 TopicCreatedBody::decode(good).is_ok(),
@@ -664,8 +652,8 @@ mod tests {
         assert_eq!(
             scopes,
             vec![
-                crate::bundle::validate::VerdictScope::Part(0),
-                crate::bundle::validate::VerdictScope::Part(1)
+                crate::validate::VerdictScope::Part(0),
+                crate::validate::VerdictScope::Part(1)
             ]
         );
     }
@@ -684,6 +672,7 @@ mod tests {
             vec![
                 event("es.orders"),
                 event("es.evict"),
+                event("es.acks"),
                 event("es_orders"),
                 event("metrics.samples"),
             ],
@@ -692,6 +681,6 @@ mod tests {
             .into_iter()
             .map(|r| r.scope)
             .collect();
-        assert_eq!(scopes, vec![crate::bundle::validate::VerdictScope::Part(0)]);
+        assert_eq!(scopes, vec![crate::validate::VerdictScope::Part(0)]);
     }
 }

@@ -268,6 +268,10 @@ Owned jointly with `event-bundle-mechanism`, which owns the bundle half.
   identity `apply()`, which has no plugin concept at all.
 - openraft 0.9.24 `src/raft/trigger.rs`, `src/config/config.rs` —
   `trigger().snapshot()`, `purge_log(upto)`, `SnapshotPolicy`.
+- `issues/deferred/deferred-01a23f93-...-topic-auto-create-plugin-verdicts.md`
+  — deferred until this issue lands. A plugin verdict on topic
+  auto-create must run in `apply()`, so it needs the replicated plugin
+  set, frozen for each entry, that this issue defines.
 
 ## Open questions
 

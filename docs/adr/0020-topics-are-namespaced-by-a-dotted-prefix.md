@@ -84,7 +84,7 @@ was already named `es.evict`, a plain topic that accepts any string.
    table, as it does one under `es_`.
 7. **A crate claims its namespace by its name, by convention.** The
    metrics crate uses `metrics`. The name rule does not enforce which
-   crate may use which namespace. See ADR 0020.
+   crate may use which namespace. See ADR 0021.
 8. **No migration.** No deployed group must keep loading old data, so
    an old store or checkpoint that holds `es_topics` need not load.
 

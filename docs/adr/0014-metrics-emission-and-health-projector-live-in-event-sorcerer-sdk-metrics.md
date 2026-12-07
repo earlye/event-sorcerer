@@ -10,7 +10,7 @@ The "current health" projector lives in the same crate, beside the emitter, as a
 piece. It stays External tier. Our `api` only starts both pieces for each group it hosts and
 serves the projection through its ordinary routes.
 
-Amended by `docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`:
+Amended by `docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`:
 the crate's topics are now in its own namespace, `metrics`. The samples
 topic is `metrics.samples` and the health projection type is
 `metrics.health`. The rest of this ADR still says `metrics` and

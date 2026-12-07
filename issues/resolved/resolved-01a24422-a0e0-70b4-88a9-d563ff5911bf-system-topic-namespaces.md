@@ -14,7 +14,7 @@ community crates and user crates have the same problem, so each needs a
 namespace of its own.
 
 The decision is recorded in
-`docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`.
+`docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`.
 
 ## Decided plan
 
@@ -61,7 +61,7 @@ The decision is recorded in
 - `check_projection_type_name`, `check_topic_name`, `is_core_topic`,
   `is_in_core_namespace`, `gate_one_checks`, `ProjectionTable` and
   `quote_identifier` in
-  `event-sorcerer-sdk/src/topic.rs`.
+  `event-sorcerer-wire/src/topic.rs`.
 - `create_sql` and the other statements in
   `event-sorcerer-sdk/src/storage/projection.rs`.
 - `count` and `probe` in `event-sorcerer-sdk/src/storage/event_store.rs`.
@@ -70,7 +70,7 @@ The decision is recorded in
 - `event-sorcerer-sdk-metrics/src/health.rs` (`HEALTH_TOPIC`) and
   `event-sorcerer-sdk-metrics/src/sample.rs` (`METRICS_TOPIC`).
 - `dev-single/bootstrap.bundle` and `dev-cluster/bootstrap.bundle`.
-- `docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`, which
+- `docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`, which
   amends ADR 0010, ADR 0013 and ADR 0014.
 
 ## Grill Log
@@ -89,4 +89,4 @@ The decision is recorded in
 
 ### 2026-12-07
 
-- Q: Namespace ownership is only a convention — enforce it? — A: No; convention is fine, recorded in ADR 0020. Rejected: registry-recorded owners, UUID namespaces. Enforcement, if ever needed, belongs in access control, as Postgres does with schemas.
+- Q: Namespace ownership is only a convention — enforce it? — A: No; convention is fine, recorded in ADR 0021. Rejected: registry-recorded owners, UUID namespaces. Enforcement, if ever needed, belongs in access control, as Postgres does with schemas.

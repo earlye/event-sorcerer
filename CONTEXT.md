@@ -87,7 +87,7 @@ retired in favour of the group-topic.
 
 **Namespace**:
 The part of a topic's name before its first dot: `{namespace}.{name}`
-(ADR 0019). It keeps topics that different crates ship from colliding,
+(ADR 0020). It keeps topics that different crates ship from colliding,
 such as the metrics crate's `metrics.health` and an application's own
 `health`. A name without a dot is in the user's **default
 namespace**. `es` is the core's namespace: the topic registry
@@ -97,7 +97,7 @@ segment; everything that names a topic still carries one string. A
 projection type's name has at most one dot, and its table keeps the
 dot (`"metrics.health_projections"`, a quoted identifier). A crate
 claims its namespace by its name, by convention; nothing enforces it
-(ADR 0020).
+(ADR 0021).
 _Avoid_: `es_` as a namespace — `es_` is the prefix of the core's
 tables, such as `es_events`, and is reserved, but the core's topics
 are in `es.`.
@@ -356,7 +356,11 @@ leader resumes from the replicated list.
 The two outcomes a subscriber reports for a delivered event — ack
 means "handled," nack means "not handled, redeliver it." Either
 outcome may carry follow-on events, committed atomically with the
-ack/nack itself, never as a separate call.
+ack/nack itself, never as a separate call. An ack or nack is an event
+of system kind `ack` or `nack` on the group's reserved topic
+`es.acks`, never on the acked event's topic, and it links to the
+acked event under `acks`. An ack or nack cannot itself be acked
+(`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`).
 
 **Follow-on event**:
 An event a subscriber's handler emits while reacting to a delivered

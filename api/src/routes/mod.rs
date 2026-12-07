@@ -8,10 +8,13 @@ pub use event_kinds::EventKindAllowList;
 pub use event_kinds::ALLOW_ALL;
 pub(crate) use events::NOT_THE_LEADER;
 pub use ws::DEFAULT_SUBSCRIPTION_LAG_LIMIT;
+pub use ws::DEFAULT_WS_UNTIL_GRACE;
+pub use ws::DEFAULT_WS_UNTIL_GRACE_MILLIS;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::time::Duration;
 
 use axum::async_trait;
 use axum::body::Body;
@@ -190,12 +193,16 @@ impl FromRequestParts<Groups> for GroupNode {
 ///
 /// `subscription_lag_limit` is how many events a live WebSocket subscription may fall behind
 /// before it is dropped with `lagged`; [`DEFAULT_SUBSCRIPTION_LAG_LIMIT`] is the default.
+///
+/// `ws_until_grace` is how long past a time `until` a WebSocket subscription waits for an event
+/// stamped after it before it ends anyway; [`DEFAULT_WS_UNTIL_GRACE`] is the default.
 pub fn router(
     groups: Groups,
     raft_prefix: &str,
     max_bundle_bytes: Option<usize>,
     event_kinds: Option<EventKindAllowList>,
     subscription_lag_limit: u64,
+    ws_until_grace: Duration,
 ) -> Router {
     let event_kinds = event_kinds.map(Arc::new);
     let mut app = Router::new()
@@ -206,6 +213,7 @@ pub fn router(
             max_bundle_bytes,
             event_kinds,
             subscription_lag_limit,
+            ws_until_grace,
         ))
         .with_state(groups.clone());
     for node in groups.nodes() {

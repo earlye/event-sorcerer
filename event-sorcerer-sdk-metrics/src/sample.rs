@@ -49,7 +49,7 @@ use serde::Serialize;
 pub const METRICS_TOPIC: &str = "metrics.samples";
 
 /// The event kind of one sample.
-pub const METRICS_SAMPLED: &str = "metrics.sampled";
+pub use event_sorcerer_sdk::bundle::kinds::METRICS_SAMPLED;
 
 /// How long the emitter asks each sample to be kept by default: 14 days.
 pub const DEFAULT_SAMPLE_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);

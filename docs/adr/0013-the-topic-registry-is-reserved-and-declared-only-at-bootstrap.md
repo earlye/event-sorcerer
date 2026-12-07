@@ -13,7 +13,7 @@ is a RAFT entry that carries a bundle. Blank entries and membership
 entries are not application entries, so the entries that
 `initialize()` and leader elections write do not count.
 
-Amended by `docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`:
+Amended by `docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`:
 the registry is now `es.topics`, in the core's namespace `es`, and its
 table is `"es.topics_projections"`, a quoted identifier. The `es_`
 prefix stays reserved, to protect core table names such as

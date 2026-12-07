@@ -93,7 +93,7 @@ This ADR records how they were settled (grill of 2026-11-29).
    - `/projections/v1` is dropped. Topic metadata needs no route of its
      own, because the `es_topics` registry is itself a projection type
      (ADR 0013). Amended by
-     `docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`: the
+     `docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`: the
      registry is now `es.topics`, a projection type's name may carry a
      namespace (`ns.name`), and SQL names its table as a quoted
      identifier.
