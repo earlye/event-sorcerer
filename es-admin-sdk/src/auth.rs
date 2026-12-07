@@ -178,9 +178,8 @@ pub async fn authenticate(
             .into_response();
     }
     let cookie = match source {
-        Source::Query => match token_cookie(&token) {
-            Some(cookie) => Some(cookie),
-            None => {
+        Source::Query => {
+            let Some(cookie) = token_cookie(&token) else {
                 return (
                     StatusCode::BAD_REQUEST,
                     format!(
@@ -188,9 +187,10 @@ pub async fn authenticate(
                          Authorization header instead"
                     ),
                 )
-                    .into_response()
-            }
-        },
+                    .into_response();
+            };
+            Some(cookie)
+        }
         Source::Header | Source::Cookie => None,
     };
     request.extensions_mut().insert(context);
@@ -220,17 +220,15 @@ fn bearer_token(request: &Request) -> Option<(String, Source)> {
             .then(|| (token.to_owned(), Source::Header));
     }
     let is_shell = request.method() == Method::GET && matches!(request.uri().path(), "/" | "");
-    let from_query = request
-        .uri()
-        .query()
-        .filter(|_| is_shell)
-        .and_then(|query| {
+    if is_shell {
+        let from_query = request.uri().query().and_then(|query| {
             form_urlencoded::parse(query.as_bytes())
                 .find(|(name, _)| name == TOKEN_QUERY)
                 .map(|(_, value)| value.into_owned())
         });
-    if let Some(token) = from_query.filter(|token| !token.is_empty()) {
-        return Some((token, Source::Query));
+        if let Some(token) = from_query.filter(|token| !token.is_empty()) {
+            return Some((token, Source::Query));
+        }
     }
     headers
         .get_all(header::COOKIE)

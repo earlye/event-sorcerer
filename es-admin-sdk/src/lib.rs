@@ -21,7 +21,17 @@
 //!
 //! A view is a `Router` of its own plus a navigation label. Build it with the [`Upstream`] handle,
 //! to read from the instance, and the [`Fragments`] handle, to push live HTML to the browser, both
-//! taken from the [`AdminUi`] before mounting:
+//! taken from the [`AdminUi`] before mounting.
+//!
+//! A view's routes answer their own requests with their own HTML. Each navigation link carries
+//! `hx-get` and an `hx-target` that selects the `<main id="es-view">` region ([`VIEW_TARGET_ID`]),
+//! so a click fetches the view's route with HTMX and swaps the response into that region. The
+//! route should therefore return a fragment for that region, not a whole page. The link's `href` also points
+//! at the route, so a browser without JavaScript, or a link opened in a new tab, loads the same
+//! HTML as a page of its own, without the shell around it. The address bar stays on the shell.
+//!
+//! [`Fragments::send`] reaches every open browser. Use it for changes that every viewer should
+//! see, such as an upstream event, not to answer one request:
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -29,13 +39,12 @@
 //! # async fn example() {
 //! let resolver = Arc::new(|_: &str| Ok::<_, ResolveError>(SecurityContext::from_roles(["admin"])));
 //! let admin = AdminUi::new(Upstream::connect("http://localhost:9001"), resolver);
-//! let fragments = admin.fragments().clone();
+//! // A task that watches the instance would use this to append to every open list, with
+//! // `fragments.send(r#"<ul id="events-list" hx-swap-oob="beforeend"><li>...</li></ul>"#)`.
+//! let _fragments = admin.fragments().clone();
 //! let events = axum::Router::new().route(
 //!     "/",
-//!     axum::routing::get(move || async move {
-//!         fragments.send(r#"<div id="es-view" hx-swap-oob="innerHTML">events</div>"#);
-//!         "ok"
-//!     }),
+//!     axum::routing::get(|| async { axum::response::Html(r#"<ul id="events-list"></ul>"#) }),
 //! );
 //! let router = admin.mount(View::new("Events", "events", events)).into_router();
 //! # }

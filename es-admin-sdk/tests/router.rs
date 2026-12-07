@@ -130,7 +130,9 @@ async fn an_admin_gets_the_shell() {
     assert!(html.contains("htmx.org@"), "{html}");
     assert!(html.contains("htmx-ext-ws@"), "{html}");
     assert!(
-        html.contains(r#"<a href="/admin/events">Events</a>"#),
+        html.contains(
+            r##"<a href="/admin/events" hx-get="/admin/events" hx-target="#es-view">Events</a>"##
+        ),
         "{html}"
     );
 }

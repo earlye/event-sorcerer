@@ -17,7 +17,7 @@
     <nav id="es-nav">
       <ul>
         {{#each nav}}
-        <li><a href="{{../prefix}}/{{path}}">{{label}}</a></li>
+        <li><a href="{{../prefix}}/{{path}}" hx-get="{{../prefix}}/{{path}}" hx-target="#es-view">{{label}}</a></li>
         {{/each}}
       </ul>
     </nav>

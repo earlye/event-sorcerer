@@ -35,8 +35,11 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::templates::StatusView;
 use crate::Shared;
 
-/// The `id` of the `<main>` element that holds the current view. A view swaps its content in with
-/// `<div id="es-view" hx-swap-oob="innerHTML">...</div>`, or targets an element inside it.
+/// The `id` of the `<main>` element that holds the current view. A navigation link swaps the
+/// HTML that the view's route returns into it, with `hx-get` and `hx-target`. A fragment sent
+/// with [`Fragments::send`] reaches every open browser, so an out-of-band swap that targets this
+/// `id` replaces the region in every browser at once. A live update should instead target an
+/// element that the view rendered inside it.
 pub const VIEW_TARGET_ID: &str = "es-view";
 
 /// The `id` of the element that shows the upstream status.
@@ -77,6 +80,12 @@ pub(crate) async fn upgrade(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if !same_origin(&headers) {
+        tracing::warn!(
+            origin = ?headers.get(header::ORIGIN),
+            host = ?headers.get(header::HOST),
+            "refused a live-update socket whose Origin does not match its Host; a reverse proxy \
+             must pass the browser's Host through unchanged"
+        );
         return (
             StatusCode::FORBIDDEN,
             "the Origin of this upgrade does not match its Host",
