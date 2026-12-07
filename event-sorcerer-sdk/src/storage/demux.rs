@@ -1909,7 +1909,10 @@ mod tests {
         let Outcome::Rejected(reason) = &result[0].outcome else {
             panic!("expected a rejection, got {:?}", result[0]);
         };
-        assert!(reason.contains("must match"), "{reason}");
+        assert!(
+            reason.contains("must be name or namespace.name"),
+            "{reason}"
+        );
         assert_eq!(stored(&db).len(), 1, "the event store must be intact");
     }
 
