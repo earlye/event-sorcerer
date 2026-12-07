@@ -4,7 +4,7 @@
 //! # Wire format
 //!
 //! Each binary message is exactly one MIME document of
-//! `docs/adr/0011-checkpoints-stream-as-mime-documents.md` (`event_sorcerer_sdk::bundle::document`),
+//! `docs/adr/0011-checkpoints-stream-as-mime-documents.md` (`event_sorcerer_wire::document`),
 //! `Content-Length` included. A text message is answered with an `error` and otherwise ignored,
 //! because event bodies can be arbitrary bytes. Control travels in `es-meta-` headers:
 //!
@@ -66,17 +66,29 @@
 //! decided by the subscription's delivery stage ([`stage`]).
 //!
 //! The first bound reached ends the subscription with `end`: `until` (a log index, inclusive, or
-//! an RFC 3339 time, which ends the subscription at the first event ingested after it), or
-//! `length` events delivered. A subscription that falls more than `subscription_lag_limit` events
-//! behind after `caught-up` is sent `error` with code `lagged`, and is dropped. The error carries
-//! an `es-meta-log-index` and `es-meta-part`: those of the last event delivered or, if none was,
-//! where the subscription started (a `since` without `es-meta-since-part` gives part
-//! 4294967295, which means after the whole entry). Both are absent only when the subscription
-//! started at the start of the log and delivered nothing. The client resumes by subscribing with
-//! those values as `es-meta-since` and `es-meta-since-part`, because the last event delivered can
-//! be partway through an entry. Lag is measured only when a live read returns a full page of
-//! [`PAGE`] events, so a subscription fewer than [`PAGE`] events behind is never dropped, whatever
-//! the limit.
+//! an RFC 3339 time), or `length` events delivered. A time `until` is compared with each event's
+//! `es-ingested-at`, which the leader stamps before the entry commits. It ends the subscription
+//! at the first event stamped after it, or at its deadline, whichever comes first. The deadline
+//! is when this instance's clock passes `until` plus `until_grace` (`--ws-until-grace-millis`).
+//! At the deadline, the server reads once more, at least up to the `last_applied` of that moment,
+//! sends the events stamped at or before `until`, and then sends `end`. Without the deadline, a
+//! subscription on a quiet topic would wait for an event that never comes. The grace period gives
+//! an event that was stamped just before `until` time to commit, and covers a leader clock that
+//! runs behind this one; an event that takes longer, or a larger clock difference, can still be
+//! missed. A grace of zero ends the subscription as soon as the clock passes `until`. A
+//! subscription whose deadline has already passed when it starts ends right after its history,
+//! with no `caught-up`. The server turns the deadline into a timer once, when the subscription
+//! starts, so a change to the wall clock after that does not move it.
+//!
+//! A subscription that falls more than `subscription_lag_limit` events behind after `caught-up`
+//! is sent `error` with code `lagged`, and is dropped. The error carries an `es-meta-log-index`
+//! and `es-meta-part`: those of the last event delivered or, if none was, where the subscription
+//! started (a `since` without `es-meta-since-part` gives part 4294967295, which means after the
+//! whole entry). Both are absent only when the subscription started at the start of the log and
+//! delivered nothing. The client resumes by subscribing with those values as `es-meta-since` and
+//! `es-meta-since-part`, because the last event delivered can be partway through an entry. Lag is
+//! measured only when a live read returns a full page of [`PAGE`] events, so a subscription fewer
+//! than [`PAGE`] events behind is never dropped, whatever the limit.
 //!
 //! # Projection types
 //!
@@ -141,7 +153,10 @@
 //! code `sub-in-use`, so that an `error` always ends what it names.
 //!
 //! Each connection submits its publishes one at a time, in the order that they arrive, on a task
-//! of its own, so a slow commit does not hold up deliveries.
+//! of its own, so a slow commit does not hold up deliveries. Publishes on one connection therefore
+//! commit in the order sent. A client that needs more throughput can bundle events into one
+//! publish, open another connection, or use `POST /events/v1/{group}`, which runs requests in
+//! parallel. There is no ordering between connections, nor between `POST` requests.
 //!
 //! # Wrong kind
 //!
@@ -177,9 +192,33 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::document;
 use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
+use event_sorcerer_sdk::bundle::socket::CODE;
+use event_sorcerer_sdk::bundle::socket::DELETE_AFTER;
+use event_sorcerer_sdk::bundle::socket::GROUP;
+use event_sorcerer_sdk::bundle::socket::INGESTED_AT;
+use event_sorcerer_sdk::bundle::socket::KIND;
+use event_sorcerer_sdk::bundle::socket::KIND_EVENTS;
+use event_sorcerer_sdk::bundle::socket::KIND_PROJECTIONS;
+use event_sorcerer_sdk::bundle::socket::LENGTH;
+use event_sorcerer_sdk::bundle::socket::LOG_INDEX;
+use event_sorcerer_sdk::bundle::socket::OP;
+use event_sorcerer_sdk::bundle::socket::OP_CAUGHT_UP;
+use event_sorcerer_sdk::bundle::socket::OP_CURRENT_ROWS;
+use event_sorcerer_sdk::bundle::socket::OP_END;
+use event_sorcerer_sdk::bundle::socket::OP_ERROR;
+use event_sorcerer_sdk::bundle::socket::OP_PUBLISH;
+use event_sorcerer_sdk::bundle::socket::OP_PUBLISHED;
+use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBE;
+use event_sorcerer_sdk::bundle::socket::OP_UNSUBSCRIBE;
+use event_sorcerer_sdk::bundle::socket::PART;
+use event_sorcerer_sdk::bundle::socket::REQ;
+use event_sorcerer_sdk::bundle::socket::SINCE;
+use event_sorcerer_sdk::bundle::socket::SINCE_PART;
+use event_sorcerer_sdk::bundle::socket::SUB;
+use event_sorcerer_sdk::bundle::socket::TOPIC;
+use event_sorcerer_sdk::bundle::socket::UNTIL;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
-use event_sorcerer_sdk::storage::checkpoint;
 use event_sorcerer_sdk::storage::event_store::end_of;
 use event_sorcerer_sdk::storage::event_store::Position;
 use event_sorcerer_sdk::storage::event_store::Until;
@@ -212,21 +251,16 @@ mod stage;
 
 use stage::DeliveryStage;
 
-const OP: &str = "es-meta-op";
-const SUB: &str = "es-meta-sub";
-const REQ: &str = "es-meta-req";
-const GROUP: &str = "es-meta-group";
-const KIND: &str = "es-meta-kind";
-const TOPIC: &str = "es-meta-topic";
-const SINCE: &str = "es-meta-since";
-const SINCE_PART: &str = "es-meta-since-part";
-const UNTIL: &str = "es-meta-until";
-const LENGTH: &str = "es-meta-length";
-const CODE: &str = "es-meta-code";
-
 /// The default for `subscription_lag_limit`: how many events a live subscription may fall behind
 /// before it is dropped with `lagged`.
 pub const DEFAULT_SUBSCRIPTION_LAG_LIMIT: u64 = 10_000;
+
+/// The default for `--ws-until-grace-millis`: how long past a time `until` a subscription waits
+/// for an event stamped after it before it ends anyway.
+pub const DEFAULT_WS_UNTIL_GRACE_MILLIS: u64 = 5_000;
+
+/// [`DEFAULT_WS_UNTIL_GRACE_MILLIS`] as a [`Duration`], for [`router`].
+pub const DEFAULT_WS_UNTIL_GRACE: Duration = Duration::from_millis(DEFAULT_WS_UNTIL_GRACE_MILLIS);
 
 /// Events, or rows, per store read for one subscription.
 const PAGE: u64 = 64;
@@ -304,17 +338,20 @@ struct Settings {
     max_bundle_bytes: Option<usize>,
     event_kinds: Option<Arc<EventKindAllowList>>,
     lag_limit: u64,
+    until_grace: Duration,
 }
 
 pub fn router(
     max_bundle_bytes: Option<usize>,
     event_kinds: Option<Arc<EventKindAllowList>>,
     subscription_lag_limit: u64,
+    until_grace: Duration,
 ) -> Router<Groups> {
     let settings = Settings {
         max_bundle_bytes,
         event_kinds,
         lag_limit: subscription_lag_limit,
+        until_grace,
     };
     Router::new().route(
         "/ws/v1",
@@ -504,9 +541,9 @@ impl Connection {
             }
         };
         let result = match doc.headers.get(OP) {
-            Some("subscribe") => self.subscribe(&doc).await,
-            Some("unsubscribe") => self.unsubscribe(&doc),
-            Some("publish") => self.publish(&doc, publish_tx).await,
+            Some(OP_SUBSCRIBE) => self.subscribe(&doc).await,
+            Some(OP_UNSUBSCRIBE) => self.unsubscribe(&doc),
+            Some(OP_PUBLISH) => self.publish(&doc, publish_tx).await,
             Some(other) => Err(error_document(
                 Code::Malformed,
                 None,
@@ -635,12 +672,26 @@ impl Connection {
             Some(topic) => Box::new(stage::Topic(topic.to_string())),
             None => Box::new(stage::WholeGroup),
         };
+        let deadline = match range.until {
+            Some(Until::IngestedAt(until)) => {
+                let wait = time_to_deadline(until, self.settings.until_grace, now_millis());
+                if wait.is_zero() {
+                    Some(Deadline::Reached(applied_index(&node)))
+                } else {
+                    // Guards against overflow; the wait is capped at `i64::MAX` milliseconds, so
+                    // on common platforms this is always `Some`.
+                    Instant::now().checked_add(wait).map(Deadline::At)
+                }
+            }
+            Some(Until::Index(_)) | None => None,
+        };
         self.watch(&node);
         self.subs.push(Subscription {
             id: id.to_string(),
             node,
             stage,
             until: range.until,
+            deadline,
             remaining: range.length,
             cursor,
             resume_after: cursor,
@@ -840,7 +891,7 @@ impl Connection {
     }
 
     fn wake_at(&self) -> Option<Instant> {
-        self.subs.iter().filter_map(|sub| sub.stage.wake_at()).min()
+        self.subs.iter().filter_map(Subscription::wake_at).min()
     }
 
     /// One step of one subscription that has work, taking turns. Cancel-safe: until the store
@@ -878,10 +929,21 @@ impl Connection {
         out
     }
 
-    /// Runs every stage whose wake-up time has come.
+    /// Marks each deadline that has come as reached, and runs every stage whose wake-up time has
+    /// come.
     fn wake(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         self.subs.retain_mut(|sub| {
+            if matches!(sub.deadline, Some(Deadline::At(at)) if at <= now) {
+                let applied = sub.applied();
+                tracing::debug!(
+                    subscription = %sub.id,
+                    group = %sub.node.group_id,
+                    ?applied,
+                    "time `until` deadline reached; the subscription ends after this index"
+                );
+                sub.deadline = Some(Deadline::Reached(applied));
+            }
             if sub.stage.wake_at().is_none_or(|at| at > now) {
                 return true;
             }
@@ -897,6 +959,8 @@ struct Subscription {
     node: Arc<EventSorcererNode>,
     stage: Box<dyn DeliveryStage>,
     until: Option<Until>,
+    /// When a time `until` ends the subscription if no event stamped after it has arrived first.
+    deadline: Option<Deadline>,
     /// How many more events `length` allows, if it was given. Never zero: a `length` of zero is
     /// answered with `end` at once, and the subscription ends when the count reaches zero.
     remaining: Option<u64>,
@@ -912,14 +976,56 @@ struct Subscription {
     kind_guard: Option<KindGuard>,
 }
 
+/// The deadline of a subscription with a time `until`: the local clock passing `until` plus the
+/// grace period. See the module doc.
+#[derive(Clone, Copy)]
+enum Deadline {
+    /// Not reached yet. The connection wakes at this instant.
+    At(Instant),
+    /// Reached when `last_applied` was this index (`None` if nothing was applied yet). The
+    /// subscription reads at least up to this index, then ends.
+    Reached(Option<u64>),
+}
+
+/// How long from `now` until the deadline of a time `until`, or zero if the deadline has passed.
+/// `until` and `now` are milliseconds since the epoch.
+fn time_to_deadline(until: i64, grace: Duration, now: i64) -> Duration {
+    let grace = i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
+    let wait = until.saturating_add(grace).saturating_sub(now);
+    Duration::from_millis(u64::try_from(wait).unwrap_or(0))
+}
+
+/// The local wall clock, in milliseconds since the epoch, as `es-ingested-at` is stamped.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The index of the last entry that `node` has applied.
+fn applied_index(node: &EventSorcererNode) -> Option<u64> {
+    node.raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .map(|log_id| log_id.index)
+}
+
 impl Subscription {
     fn applied(&self) -> Option<u64> {
-        self.node
-            .raft
-            .metrics()
-            .borrow()
-            .last_applied
-            .map(|log_id| log_id.index)
+        applied_index(&self.node)
+    }
+
+    /// When the connection must next call [`Connection::wake`] for this subscription: the
+    /// earlier of its stage's wake-up time and its deadline.
+    fn wake_at(&self) -> Option<Instant> {
+        let deadline = match self.deadline {
+            Some(Deadline::At(at)) => Some(at),
+            Some(Deadline::Reached(_)) | None => None,
+        };
+        self.stage.wake_at().into_iter().chain(deadline).min()
     }
 
     /// Has the group's raft stopped?
@@ -932,9 +1038,14 @@ impl Subscription {
         applied.is_some_and(|applied| self.cursor < Some(end_of(applied)))
     }
 
-    /// Has the cursor passed an index `until` without an event to show it?
+    /// Has the cursor passed an index `until` without an event to show it, or the index that
+    /// `last_applied` had when the deadline was reached?
     fn bounded(&self) -> bool {
         matches!(self.until, Some(Until::Index(until)) if self.cursor >= Some(end_of(until)))
+            || matches!(
+                self.deadline,
+                Some(Deadline::Reached(applied)) if self.cursor >= applied.map(end_of)
+            )
     }
 
     fn has_work(&self) -> bool {
@@ -965,7 +1076,7 @@ impl Subscription {
         if !self.behind(applied) {
             if !self.caught_up {
                 self.caught_up = true;
-                out.push(sub_document("caught-up", &self.id));
+                out.push(sub_document(OP_CAUGHT_UP, &self.id));
             }
             return (out, false);
         }
@@ -1042,19 +1153,17 @@ impl Subscription {
 
     fn lagged(&self, lag_limit: u64) -> Vec<u8> {
         let mut meta = Headers::new();
-        meta.push(OP, "error");
+        meta.push(OP, OP_ERROR);
         meta.push(CODE, Code::Lagged.as_str());
         meta.push(SUB, self.id.clone());
         if let Some((index, part)) = self.resume_after {
-            meta.push(checkpoint::LOG_INDEX, index.to_string());
-            meta.push(checkpoint::PART, part.to_string());
+            meta.push(LOG_INDEX, index.to_string());
+            meta.push(PART, part.to_string());
         }
         let message = format!(
             "subscription {:?} fell more than {lag_limit} events behind; resubscribe with {SINCE} \
              and {SINCE_PART} set to this error's {} and {}, or without them if it has none",
-            self.id,
-            checkpoint::LOG_INDEX,
-            checkpoint::PART,
+            self.id, LOG_INDEX, PART,
         );
         text_document(meta, &message)
     }
@@ -1182,7 +1291,7 @@ impl RowStream {
         let mut finished_rows = false;
         if let Some(page) = page {
             if matches!(self.phase, RowPhase::Rows { after: None }) {
-                out.push(sub_document("current-rows", &self.id));
+                out.push(sub_document(OP_CURRENT_ROWS, &self.id));
             }
             for row in page {
                 out.push(upserted_document(&self.id, &self.projection_type, row)?);
@@ -1200,7 +1309,7 @@ impl RowStream {
         // When `drain` has started the rows again, that pass sends its own `current-rows` and
         // `caught-up`.
         if finished_rows && matches!(self.phase, RowPhase::Live) {
-            out.push(sub_document("caught-up", &self.id));
+            out.push(sub_document(OP_CAUGHT_UP, &self.id));
         }
         Ok(())
     }
@@ -1303,8 +1412,8 @@ impl Kind {
 
     fn as_str(self) -> &'static str {
         match self {
-            Kind::Events => "events",
-            Kind::Projections => "projections",
+            Kind::Events => KIND_EVENTS,
+            Kind::Projections => KIND_PROJECTIONS,
         }
     }
 
@@ -1550,11 +1659,11 @@ fn event_document(sub: &str, group: GroupId, event: &StoredEvent) -> anyhow::Res
         headers.push(bundle::ES_HOP_COUNT, "0");
     }
     let mut meta = Headers::new();
-    meta.push(checkpoint::LOG_INDEX, event.log_index.to_string());
-    meta.push(checkpoint::PART, event.part.to_string());
-    meta.push(checkpoint::INGESTED_AT, event.ingested_at.to_string());
+    meta.push(LOG_INDEX, event.log_index.to_string());
+    meta.push(PART, event.part.to_string());
+    meta.push(INGESTED_AT, event.ingested_at.to_string());
     if let Some(delete_after) = event.delete_after {
-        meta.push(checkpoint::DELETE_AFTER, delete_after.to_string());
+        meta.push(DELETE_AFTER, delete_after.to_string());
     }
     meta.push(SUB, sub.to_string());
     let mut out = Vec::new();
@@ -1567,7 +1676,7 @@ fn published_document(req: &str, group: GroupId, parts: &[Part]) -> Vec<u8> {
     let mut headers = Headers::new();
     headers.push(bundle::CONTENT_TYPE, content_type);
     let mut meta = Headers::new();
-    meta.push(OP, "published");
+    meta.push(OP, OP_PUBLISHED);
     meta.push(REQ, req.to_string());
     meta.push(GROUP, group.to_string());
     let mut out = Vec::new();
@@ -1576,12 +1685,12 @@ fn published_document(req: &str, group: GroupId, parts: &[Part]) -> Vec<u8> {
 }
 
 fn end_document(sub: &str) -> Vec<u8> {
-    sub_document("end", sub)
+    sub_document(OP_END, sub)
 }
 
 fn error_document(code: Code, about: Option<About>, message: &str) -> Vec<u8> {
     let mut meta = Headers::new();
-    meta.push(OP, "error");
+    meta.push(OP, OP_ERROR);
     meta.push(CODE, code.as_str());
     match about {
         Some(About::Sub(sub)) => meta.push(SUB, sub.to_string()),
@@ -1630,6 +1739,32 @@ mod tests {
         assert!(!row_sent(&after_m, "m0"));
         assert!(!row_sent(&after_m, "z"));
         assert!(row_sent(&RowPhase::Live, "z"));
+    }
+
+    /// The deadline is `until` plus the grace period; once it has passed, the wait is zero, and
+    /// values at the ends of the range do not overflow.
+    #[test]
+    fn time_to_deadline_is_until_plus_grace_from_now() {
+        let grace = Duration::from_millis(500);
+        assert_eq!(
+            time_to_deadline(10_000, grace, 9_000),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            time_to_deadline(10_000, grace, 10_400),
+            Duration::from_millis(100)
+        );
+        assert_eq!(time_to_deadline(10_000, grace, 10_500), Duration::ZERO);
+        assert_eq!(time_to_deadline(10_000, grace, 20_000), Duration::ZERO);
+        assert_eq!(
+            time_to_deadline(10_000, Duration::ZERO, 10_000),
+            Duration::ZERO
+        );
+        assert_eq!(
+            time_to_deadline(i64::MAX, Duration::MAX, 0),
+            Duration::from_millis(i64::MAX as u64)
+        );
+        assert_eq!(time_to_deadline(i64::MIN, grace, i64::MAX), Duration::ZERO);
     }
 
     /// `es-meta-kind` takes exactly `events` and `projections`.

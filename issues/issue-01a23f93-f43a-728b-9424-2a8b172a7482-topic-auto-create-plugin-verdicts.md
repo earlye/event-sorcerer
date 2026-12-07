@@ -19,7 +19,7 @@ an earlier part of the same bundle created.
 Gate 2 has no plugin, topic or authz verdicts yet
 (see the outcome list in `event-sorcerer-sdk/src/types.rs`). Gate 1's `BundleValidator` is
 leader-local and advisory, and a part-scoped verdict at Gate 1 still
-fails the whole submission (`VerdictScope` in `event-sorcerer-sdk/src/bundle/validate.rs`).
+fails the whole submission (`VerdictScope` in `event-sorcerer-wire/src/validate.rs`).
 
 ## Open
 

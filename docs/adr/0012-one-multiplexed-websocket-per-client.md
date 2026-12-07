@@ -62,6 +62,38 @@ exists so that compaction requested by the subscriber (for example, at most one 
 `es-id` every 2 seconds for a phone on a weak link) can be added later without changing the
 protocol's shape.
 
+<a name="time-until-deadline"></a>
+A subscription bounded by a time `until` (`es-meta-until`) ends with `end` at the first event
+stamped after `until`, or when the clock of the server that holds the subscription passes `until`
+plus a grace period, whichever comes first. When the clock passes that deadline, the server reads
+once more, at least up to the `last_applied` of that moment, sends the events stamped at or before
+`until`, and then sends `end`. `until` is compared with `es-ingested-at`, which is the leader's
+clock reading when it stamps an entry, and that happens before the entry commits. A plain timer
+that fired at `until` itself could drop events that belong in the range, in two ways: an entry
+stamped just before `until` may still be going through consensus, and the clock of the server that
+holds the subscription may run ahead of the leader's. The grace period covers both cases up to its
+length. It is set by `--ws-until-grace-millis`
+(`EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS`), 5000 by default. Zero means no grace period, so the
+subscription ends as soon as the clock passes `until`. An event that takes longer than the grace
+period to commit, or a clock difference larger than it, can still be missed, and on a quiet
+topic `end` arrives one grace period after `until`. We rejected keeping the earlier rule, which
+ended the subscription only when an event stamped after `until` arrived and left clients to
+apply their own timeout: on a quiet topic that event may never arrive, and a client that waits
+for `end` waits forever.
+
+## Publishes on one connection run in order
+
+Publishes on one connection run one at a time, so they commit in the order that the client sent
+them. A slow commit does not hold up deliveries, because the publishes run on a task of their
+own. A client that needs more throughput can:
+
+- bundle events into one publish, which takes one round trip and is atomic;
+- open another connection, with no ordering between the connections;
+- use `POST /events/v1/{group}`, which runs requests in parallel, with no ordering between them.
+
+In every case, network round-trip time bounds the throughput. A possible later optimization is
+to hand publishes to raft in order without waiting for each one to commit.
+
 ## Considered options
 
 - **One WebSocket per topic** (the earlier design). This is simpler, because frames need no
