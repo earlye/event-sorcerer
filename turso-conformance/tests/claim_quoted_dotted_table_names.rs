@@ -101,6 +101,34 @@ fn a_dotted_quoted_table_is_created_written_read_and_dropped() {
     );
 }
 
+/// The product creates a projection table with `IF NOT EXISTS`, in one
+/// multi-statement string, and runs it again whenever a matching declaration
+/// is applied as a no-op. The second run must find the dotted table and index
+/// and do nothing.
+#[test]
+fn if_not_exists_finds_a_dotted_quoted_table() {
+    let scratch = Scratch::new("quoted-dotted-table-if-not-exists");
+    let conn = open_mvcc(&scratch.db_path()).expect("open");
+    let create = r#"CREATE TABLE IF NOT EXISTS "metrics.health_projections" (
+             id TEXT PRIMARY KEY,
+             delete_after INTEGER,
+             body TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS "metrics.health_projections_delete_after_id"
+             ON "metrics.health_projections" (delete_after, id)"#;
+    conn.execute(create).expect("first create");
+    conn.execute(create)
+        .expect("second create must be a no-op, not 'already exists'");
+    assert_eq!(
+        single_i64(
+            &conn,
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'metrics.%'"
+        ),
+        2,
+        "one table and one index"
+    );
+}
+
 /// The schema is parsed again from `sqlite_master` when the db is reopened,
 /// so the stored `CREATE` statements must parse too.
 #[test]

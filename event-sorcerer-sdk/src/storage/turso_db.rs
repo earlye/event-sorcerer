@@ -73,17 +73,17 @@ pub enum Freshness {
 }
 
 /// The prefix that marks event-sorcerer's core tables. A table under neither this prefix nor
-/// [`CORE_NAMESPACE_PREFIX`] (a projection table that `apply()` creates, say) is not ours to
-/// police.
+/// the core's namespace (a user projection type's table, say) is not ours to police.
 const CORE_PREFIX: &str = "es_";
 
 /// The prefix of the core's projection tables, which are in the core's namespace: the topic
-/// registry's `es.topics_projections`.
+/// registry's `es.topics_projections`. For messages only; [`is_core_table`] asks
+/// `crate::topic::is_in_core_namespace`.
 const CORE_NAMESPACE_PREFIX: &str = "es.";
 
-/// Is `table` under [`CORE_PREFIX`] or [`CORE_NAMESPACE_PREFIX`]?
+/// Is `table` under [`CORE_PREFIX`] or in the core's namespace?
 fn is_core_table(table: &str) -> bool {
-    table.starts_with(CORE_PREFIX) || table.starts_with(CORE_NAMESPACE_PREFIX)
+    table.starts_with(CORE_PREFIX) || crate::topic::is_in_core_namespace(table)
 }
 
 /// Core tables that `apply()` or a checkpoint receive creates when it first needs them, so a db
@@ -252,10 +252,24 @@ fn connect(storage: &Storage) -> anyhow::Result<GroupDb> {
     Ok(GroupDb::new(Box::new(conn), connect))
 }
 
+/// The topic registry's table before ADR 0019 moved the registry into the core's namespace. A
+/// store that holds it predates that change, which has no migration.
+const PRE_NAMESPACE_REGISTRY_TABLE: &str = "es_topics_projections";
+
 fn refusal(storage: &Storage, found: &BTreeSet<String>, tables: &[&str]) -> anyhow::Error {
+    let hint = if found.contains(PRE_NAMESPACE_REGISTRY_TABLE) {
+        format!(
+            ". {PRE_NAMESPACE_REGISTRY_TABLE} is the topic registry from before ADR 0019 (now \
+             {}); this store predates that change and must be wiped",
+            crate::topic::REGISTRY_TABLE
+        )
+    } else {
+        String::new()
+    };
     anyhow::anyhow!(
         "{:?} holds tables {found:?}: not empty, and not all of {tables:?} with no other \
-         {CORE_PREFIX}* or {CORE_NAMESPACE_PREFIX}* table; refusing to treat it as this group's db",
+         {CORE_PREFIX}* or {CORE_NAMESPACE_PREFIX}* table; refusing to treat it as this group's \
+         db{hint}",
         storage.name
     )
 }
@@ -1241,6 +1255,21 @@ mod tests {
 
         let err = open_group(&storage).expect_err("an unknown es. table must not open");
         assert!(err.to_string().contains("es.foo_projections"), "{err}");
+        assert!(!err.to_string().contains("must be wiped"), "{err}");
+    }
+
+    /// A store written before ADR 0019 holds the old registry table. The refusal names it and
+    /// says that the store must be wiped, since there is no migration.
+    #[test]
+    fn a_db_holding_the_registry_from_before_namespaces_is_refused_with_a_hint() {
+        let storage = scratch_storage();
+        open_group(&storage).expect("create");
+        prepopulate(&storage, "CREATE TABLE es_topics_projections (x)");
+
+        let err = open_group(&storage).expect_err("the old registry table must not open");
+        let message = err.to_string();
+        assert!(message.contains("es_topics_projections"), "{message}");
+        assert!(message.contains("must be wiped"), "{message}");
     }
 
     /// A namespaced projection table is not ours to police.

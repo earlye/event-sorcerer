@@ -603,6 +603,8 @@ fn apply_projection_entry(
 
 /// Is `topic` the group-topic or the evict topic (`evict::EVICT_TOPIC`)? Both exist without being
 /// declared: they never get a registry row, so they never get a topic TTL.
+/// `crate::topic::is_core_topic` lists the core's topics under `es.`; a new core topic belongs
+/// in both lists.
 fn undeclared_core_topic(group: GroupId, topic: &str) -> bool {
     topic == group.to_string() || topic == evict::EVICT_TOPIC
 }
@@ -3617,6 +3619,11 @@ mod tests {
                     created(5, "Any Plain Name", false, None),
                     created(6, "sqlite", true, None),
                     created(7, "sqlite_stat", true, None),
+                    created(8, "es.widgets", true, None),
+                    created(9, "es.widgets", false, None),
+                    created(10, "a.b.c", true, None),
+                    created(11, "sqlite.x", true, None),
+                    created(12, "metrics.health", true, None),
                 ]),
                 None,
             ),
@@ -3624,9 +3631,13 @@ mod tests {
         let verdicts = verdicts(&outcomes);
         assert!(verdicts[..4].iter().all(rejected), "{verdicts:?}");
         assert_eq!(verdicts[4], Outcome::Applied);
-        assert!(verdicts[5..].iter().all(rejected), "{verdicts:?}");
+        assert!(verdicts[5..11].iter().all(rejected), "{verdicts:?}");
+        assert_eq!(verdicts[11], Outcome::Applied);
         assert!(!has_table(&db, "es_widgets_projections"));
+        assert!(!has_table(&db, "es.widgets_projections"));
+        assert_eq!(registry_row(&db, "es.widgets"), None);
         assert!(registry_row(&db, "Any Plain Name").is_some());
+        assert!(has_table(&db, "metrics.health_projections"));
     }
 
     #[test]
@@ -3835,8 +3846,8 @@ mod tests {
         assert_eq!(delete_after(&db, 18), None);
     }
 
-    /// The core's namespace holds only the core's own topics, so an event in any other topic
-    /// under `es.` would claim a piece of it.
+    /// Only the core's own topics may be under `es.`, so an event in any other `es.` topic is
+    /// refused and creates no registry row.
     #[test]
     fn an_event_in_the_core_namespace_is_rejected_unless_its_topic_is_the_cores() {
         let db = store_with_registry();
@@ -3867,17 +3878,27 @@ mod tests {
             &db,
             2,
             &stamped(
-                non_atomic(vec![created(1, "metrics.health", true, None)]),
+                non_atomic(vec![created(1, "metrics.health", true, Some(100))]),
                 None,
             ),
         );
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         assert!(has_table(&db, "metrics.health_projections"));
+        // A matching declaration runs the `IF NOT EXISTS` statements again and is a no-op.
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(
+                non_atomic(vec![created(2, "metrics.health", true, Some(100))]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         let health = ProjectionType::new("metrics.health").expect("name");
 
         let outcomes = apply(
             &db,
-            3,
+            4,
             &stamped(
                 non_atomic(vec![projection_entry(
                     topic::PROJECTION_ENTRY_UPSERTED,
@@ -3901,9 +3922,14 @@ mod tests {
             1
         );
         drop(conn);
+        let cutoff = INGESTED_AT + 101;
         assert_eq!(
-            probe(&db, "metrics.health_projections", i64::MAX),
+            probe(&db, "metrics.health_projections", INGESTED_AT + 100),
             event_store::Probe::Quiet
+        );
+        assert_eq!(
+            probe(&db, "metrics.health_projections", cutoff),
+            event_store::Probe::Expired
         );
 
         let mut chunk = crate::ttl::chunk_bundle(
@@ -3911,9 +3937,30 @@ mod tests {
             crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
             &crate::ttl::TtlChunkBody::projection("metrics.health", 10),
         );
-        chunk.headers.set(bundle::ES_INGESTED_AT, "500");
-        let result = apply(&db, 4, &bundle::encode(&chunk));
+        chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, cutoff.to_string());
+        let result = apply(&db, 5, &bundle::encode(&chunk));
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        let conn = db.blocking_read().expect("read guard");
+        assert_eq!(projection::count_rows(&conn, &health).expect("count"), 0);
+        assert_eq!(
+            projection::count_stored_rows(&conn, &health).expect("count"),
+            1,
+            "the expired row is now a tombstone"
+        );
+    }
+
+    /// `probe` binds the existence check and quotes the query, so a name that is not an
+    /// identifier finds no table and runs nothing.
+    #[test]
+    fn probe_treats_a_hostile_table_name_as_a_missing_table() {
+        let db = store();
+        assert_eq!(
+            probe(&db, r#"es_events"; DROP TABLE es_events--"#, i64::MAX),
+            event_store::Probe::NoSuchTable
+        );
+        assert!(has_table(&db, event_store::EVENTS_TABLE));
     }
 
     #[test]

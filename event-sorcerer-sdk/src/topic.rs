@@ -87,11 +87,11 @@ pub const NAMESPACE_SEPARATOR: char = '.';
 /// The core's namespace. Only the core's own topics may be in it ([`is_core_topic`]).
 pub const CORE_NAMESPACE: &str = "es";
 
-/// The topic registry's projection type, in the core's namespace. [`ProjectionType::registry`]
-/// is the only way to name it.
+/// The topic registry's projection type, in the core's namespace. Only
+/// [`ProjectionType::registry`] and [`ProjectionType::new_or_registry`] name it.
 pub const REGISTRY_TYPE: &str = "es.topics";
 
-/// The topic registry's table, `projection_table(REGISTRY_TYPE)`. Unquoted, as `sqlite_schema`
+/// The topic registry's table, `projection_table(REGISTRY_TYPE)`. Unquoted, as `sqlite_master`
 /// names it; [`ProjectionTable`]'s `Display` gives the quoted identifier for SQL.
 pub const REGISTRY_TABLE: &str = "es.topics_projections";
 
@@ -102,7 +102,7 @@ pub const PROJECTION_TABLE_SUFFIX: &str = "_projections";
 pub const MAX_PROJECTION_TYPE_LEN: usize = 63;
 
 /// The name of the table that holds `projection_type`'s rows: `{projection_type}_projections`,
-/// unquoted, as `sqlite_schema` names it. A namespaced type's table has a dot in its name
+/// unquoted, as `sqlite_master` names it. A namespaced type's table has a dot in its name
 /// (`metrics.health_projections`), so SQL must name it through [`ProjectionType::table`], which
 /// quotes it.
 ///
@@ -166,9 +166,17 @@ pub fn check_projection_type_name(name: &str) -> Result<(), String> {
 }
 
 /// Is `name` one of the core's own topics in the [`CORE_NAMESPACE`]: the registry, or the evict
-/// topic (`crate::evict::EVICT_TOPIC`)?
+/// topic (`crate::evict::EVICT_TOPIC`)? `undeclared_core_topic` in `storage::demux` lists the
+/// core topics that are not auto-created; a new core topic belongs in both lists.
 pub fn is_core_topic(name: &str) -> bool {
     name == REGISTRY_TYPE || name == crate::evict::EVICT_TOPIC
+}
+
+/// Is `name` in the [`CORE_NAMESPACE`], as `es.{name}`? This holds for topics and for table
+/// names alike: the registry's table `es.topics_projections` is in it.
+pub fn is_in_core_namespace(name: &str) -> bool {
+    name.split_once(NAMESPACE_SEPARATOR)
+        .is_some_and(|(namespace, _)| namespace == CORE_NAMESPACE)
 }
 
 /// Checks a plain topic's name, as a `topic.created` or `topic.changed` body or a stored event's
@@ -178,10 +186,7 @@ pub fn check_topic_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("a topic name must not be empty".to_string());
     }
-    let in_core_namespace = name
-        .strip_prefix(CORE_NAMESPACE)
-        .is_some_and(|rest| rest.starts_with(NAMESPACE_SEPARATOR));
-    if in_core_namespace && !is_core_topic(name) {
+    if is_in_core_namespace(name) && !is_core_topic(name) {
         return Err(format!(
             "topic {name:?} is in the {CORE_NAMESPACE} namespace, which is reserved for the core's \
              own topics"
@@ -192,7 +197,7 @@ pub fn check_topic_name(name: &str) -> Result<(), String> {
 
 /// The table of a [`ProjectionType`]. Its `Display` is the table's quoted SQL identifier, such as
 /// `"metrics.health_projections"`, so that `format!` interpolates it safely; [`Self::name`] is
-/// the name as `sqlite_schema` holds it.
+/// the name as `sqlite_master` holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectionTable(String);
 
@@ -257,7 +262,7 @@ impl ProjectionType {
     }
 
     /// The table that holds this type's rows; see [`projection_table`]. Interpolate it into SQL
-    /// with `format!`, which quotes it.
+    /// with `format!`; its `Display` is the quoted identifier.
     pub fn table(&self) -> ProjectionTable {
         ProjectionTable(projection_table(&self.0))
     }
@@ -405,7 +410,9 @@ fn check_ttl_millis(field: &str, ttl: Option<i64>) -> Result<(), String> {
 }
 
 /// Gate 1's checks on the topic control events in `bundle`: each `topic.created` and
-/// `topic.changed` body must decode.
+/// `topic.changed` body must decode. Every other part's `es-topic` must pass
+/// [`check_topic_name`], so that the leader refuses an event under `es.` before it takes a log
+/// entry; `apply()` checks it again for entries that never passed Gate 1.
 ///
 /// Whether a `topic.created` of [`REGISTRY_TYPE`] may be declared is not checked here. It
 /// depends on whether the entry will be the group's first application entry, which only
@@ -416,7 +423,11 @@ pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
         let decoded = match part.headers.get(bundle::ES_EVENT_KIND) {
             Some(TOPIC_CREATED) => TopicCreatedBody::decode(&part.body).map(drop),
             Some(TOPIC_CHANGED) => TopicChangedBody::decode(&part.body).map(drop),
-            _ => Ok(()),
+            // A missing `es-topic` is refused by Gate 1's structural checks.
+            _ => part
+                .headers
+                .get(bundle::ES_TOPIC)
+                .map_or(Ok(()), check_topic_name),
         };
         if let Err(e) = decoded {
             out.push(Rejection::part(index, e));
@@ -655,5 +666,30 @@ mod tests {
                 crate::bundle::validate::VerdictScope::Part(1)
             ]
         );
+    }
+
+    #[test]
+    fn gate_one_refuses_an_event_in_the_core_namespace_unless_its_topic_is_the_cores() {
+        let event = |topic: &str| {
+            let mut headers = Headers::new();
+            headers.push(bundle::ES_EVENT_KIND, "order.placed".to_string());
+            headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+            headers.push(bundle::ES_TOPIC, topic.to_string());
+            Part::new(headers, b"{}".to_vec())
+        };
+        let bundle = Bundle::new(
+            Headers::new(),
+            vec![
+                event("es.orders"),
+                event("es.evict"),
+                event("es_orders"),
+                event("metrics.samples"),
+            ],
+        );
+        let scopes: Vec<_> = gate_one_checks(&bundle)
+            .into_iter()
+            .map(|r| r.scope)
+            .collect();
+        assert_eq!(scopes, vec![crate::bundle::validate::VerdictScope::Part(0)]);
     }
 }

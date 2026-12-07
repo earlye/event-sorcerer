@@ -408,14 +408,14 @@ impl HealthFold {
 pub struct HealthRows {
     /// The health in each row that holds its own node's health in this group.
     pub health: BTreeMap<NodeId, NodeHealth>,
-    /// Every live row whose id is a node id, including the rows left out of `metrics.health`.
+    /// Every live row whose id is a node id, including the rows left out of [`Self::health`].
     pub live: BTreeSet<NodeId>,
 }
 
 impl HealthRows {
     /// Adds one row of the `metrics.health` projection, read back with `id` and `body`. A row whose
     /// id is not a node id is skipped with a warning. Every other row goes into `live`, and into
-    /// `metrics.health` too when it holds its own node's health in `group_id`.
+    /// [`Self::health`] too when it holds its own node's health in `group_id`.
     pub fn add(&mut self, group_id: GroupId, id: &str, body: &[u8]) {
         let node_id = match id.parse::<NodeId>() {
             Ok(node_id) => node_id,
@@ -1180,7 +1180,7 @@ mod tests {
         let leader = leader_sample(1_000, &[], &[]);
         let deleted_by = event_id(&leader);
         feed(&mut fold, leader);
-        // Node 4's row names another group, so `read_rows` leaves it out of `metrics.health`.
+        // Node 4's row names another group, so `read_rows` leaves it out of `rows.health`.
         let mut rows = HealthRows::from(fold.health());
         rows.live.insert(id(4));
 

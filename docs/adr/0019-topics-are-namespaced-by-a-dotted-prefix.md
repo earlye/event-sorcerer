@@ -100,9 +100,9 @@ was already named `es.evict`, a plain topic that accepts any string.
   attached databases, checkpoints would have to span several files,
   and Turso's support for `ATTACH` is uncertain.
 - **Mapping the dot to `__` in table names** (`metrics__health_projections`).
-  Rejected so that a table's name matches its type's name. Quoted
-  identifiers cost only the discipline of quoting, which one helper
-  carries.
+  Rejected so that a table's name matches its type's name. With quoted
+  identifiers, every SQL statement has to quote the name, and
+  `quote_identifier` does that in one place.
 - **A non-reserved prefix convention, such as `metrics_*`.** Rejected.
   Future system crates, community crates and user crates each need a
   namespace of their own, and a naming convention cannot keep them

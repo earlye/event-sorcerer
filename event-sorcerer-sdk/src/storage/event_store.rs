@@ -793,7 +793,8 @@ fn row_at(row: &turso_core::Row, first: usize) -> Result<EventRow, LimboError> {
     })
 }
 
-/// How many rows `table` holds. `table` is the unquoted name; this quotes it.
+/// How many rows `table` holds. `table` is the unquoted name, such as
+/// `crate::topic::ProjectionTable::name()`, never its quoted `Display`; this quotes it.
 pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT count(*) FROM {}",
@@ -1214,8 +1215,9 @@ pub enum Probe {
 /// This runs *outside* `apply()`, so it may simply report a missing table, where a chunk inside
 /// `apply()` has to fold it into a deterministic rejection.
 ///
-/// `table` is the unquoted name, such as a namespaced type's `metrics.health_projections`. The
-/// existence check binds it, and the query that follows quotes it.
+/// `table` is the unquoted name, such as a namespaced type's `metrics.health_projections`
+/// (`crate::topic::ProjectionTable::name()`, never its quoted `Display`). The existence check
+/// binds it, and the query that follows quotes it.
 pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
     if !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);

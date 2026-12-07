@@ -51,10 +51,10 @@ introducing a second concept.
 The stream an event publishes into, named by its `es-topic` header —
 always required, never absent. A topic exists in two distinct senses,
 and they bootstrap differently. **As a stream** it is just the string
-Gate 2 writes into the event store's `topic` column: any string works,
-except a name under `es.` that is not one of the core's own topics
-(see **Namespace**). Nothing checks it against a registry, so a topic comes into existence
-by being published to. **As registry metadata** it is a row in the
+Gate 2 writes into the event store's `topic` column: any non-empty
+string works, except a name under `es.` that is not one of the core's
+own topics (see **Namespace**). Nothing checks it against a registry,
+so a topic comes into existence by being published to. **As registry metadata** it is a row in the
 **topic registry**, the reserved `es.topics` projection that
 `topic.created` and `topic.changed` maintain. The row carries the
 topic's name, whether it is a projection type, and its TTL. The first
@@ -70,7 +70,8 @@ topic's TTLs change. So a writer can declare its topic each time it
 starts. The exception is `es.topics`, which only the group's first
 entry can declare (ADR 0013).
 A topic's name carries its **namespace** (below): `metrics.health` is
-the topic `health` in namespace `metrics`.
+a topic in namespace `metrics`, and its full name, dot included, is
+what every header, row and route carries.
 A third case is a control submission that
 names a real topic but is never stored in it. A TTL chunk is today's
 only instance: its `es-topic` is the group-topic, a real stream, but
