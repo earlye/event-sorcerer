@@ -16,7 +16,14 @@
 
 use std::fmt;
 
-use crate::topic::PROJECTION_ENTRY_UPSERTED;
+use crate::kinds::is_ack_kind;
+use crate::kinds::is_subscription_kind;
+use crate::kinds::ACK;
+use crate::kinds::ACKS_TOPIC;
+use crate::kinds::NACK;
+use crate::kinds::PROJECTION_ENTRY_DELETED;
+use crate::kinds::PROJECTION_ENTRY_UPSERTED;
+use crate::kinds::SUBSCRIPTION_KIND_PREFIX;
 
 use super::Bundle;
 use super::Headers;
@@ -414,9 +421,10 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
 /// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`] other than
 /// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`] or
-/// [`super::ES_CONSENSUS`], and that no `projection-entry.upserted` carries [`ES_DELETED_BY`].
-/// Adding a check here cannot change how an existing log entry replays. A new check goes here,
-/// not in [`structural_checks`].
+/// [`super::ES_CONSENSUS`], that no `projection-entry.upserted` carries [`ES_DELETED_BY`], that
+/// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], and that a part is of kind [`ACK`] or
+/// [`NACK`] exactly when it is on [`ACKS_TOPIC`]. Adding a check here cannot change how an
+/// existing log entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
@@ -433,6 +441,32 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
         }
 
         let kind = part.headers.get(ES_EVENT_KIND);
+        // Reserved for the WebSocket's subscription control documents, which a client reads as
+        // events of these kinds. Unconditional, like the `es-meta-` header prefix, and not part
+        // of the optional allow-list, so that no logged event can pass for one.
+        if kind.is_some_and(|kind| is_subscription_kind(kind.trim())) {
+            out.push(Rejection::part(
+                index,
+                format!("{ES_EVENT_KIND} is under the reserved prefix {SUBSCRIPTION_KIND_PREFIX}"),
+            ));
+        }
+        // Acks live on their own reserved topic, and that topic holds nothing else, so that a
+        // subscriber to the acked event's topic never receives an ack. Unconditional, like the
+        // rule above.
+        if let Some(kind) = kind {
+            let on_acks_topic = part.headers.get(ES_TOPIC) == Some(ACKS_TOPIC);
+            if is_ack_kind(kind) && !on_acks_topic {
+                out.push(Rejection::part(
+                    index,
+                    format!("{ES_EVENT_KIND} {kind} is accepted only on topic {ACKS_TOPIC}"),
+                ));
+            } else if on_acks_topic && !is_ack_kind(kind) {
+                out.push(Rejection::part(
+                    index,
+                    format!("topic {ACKS_TOPIC} accepts only kinds {ACK} and {NACK}"),
+                ));
+            }
+        }
         if kind.is_some_and(crate::topic::is_projection_entry) {
             if let Err(e) = crate::topic::source_index(&part.headers) {
                 out.push(Rejection::part(index, e));
@@ -456,7 +490,7 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                 ));
             }
         }
-        if kind == Some(crate::topic::PROJECTION_ENTRY_DELETED) {
+        if kind == Some(PROJECTION_ENTRY_DELETED) {
             match crate::topic::deleted_by(&part.headers) {
                 Err(e) => out.push(Rejection::part(index, e)),
                 Ok(deleted_by) if deleted_by == super::ES_TTL_TIME_CHECK => {
@@ -648,8 +682,8 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::Headers;
-    use crate::bundle::Part;
+    use crate::Headers;
+    use crate::Part;
 
     fn good_part() -> Part<'static> {
         let mut headers = Headers::new();
@@ -668,7 +702,7 @@ mod tests {
     }
 
     fn submission(raw: &[u8]) -> Vec<String> {
-        let (_, spans) = crate::bundle::decode_with_spans(raw).expect("decode");
+        let (_, spans) = crate::decode_with_spans(raw).expect("decode");
         submission_checks(raw, &spans)
             .iter()
             .map(|r| r.to_string())
@@ -881,6 +915,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rejects_a_part_kind_under_the_reserved_subscription_prefix() {
+        for kind in ["es.subscription.caught-up", "es.subscription.anything"] {
+            let mut part = good_part();
+            part.headers.set(ES_EVENT_KIND, kind);
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert_eq!(report.len(), 1, "{report}");
+            assert!(
+                report.to_string().contains("part 1: es-event-kind")
+                    && report
+                        .to_string()
+                        .contains("reserved prefix es.subscription."),
+                "{report}"
+            );
+        }
+        let mut near = good_part();
+        near.headers.set(ES_EVENT_KIND, "es.subscriptions");
+        assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
+    }
+
+    fn ack_part(kind: &'static str, topic: &'static str) -> Part<'static> {
+        let mut part = good_part();
+        part.headers.set(ES_EVENT_KIND, kind);
+        part.headers.set(ES_TOPIC, topic);
+        part
+    }
+
+    #[test]
+    fn rejects_an_ack_or_nack_off_the_acks_topic() {
+        for kind in ["ack", "nack"] {
+            let part = ack_part(kind, "orders");
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert_eq!(report.len(), 1, "{report}");
+            assert!(
+                report.to_string().contains("part 1: es-event-kind")
+                    && report
+                        .to_string()
+                        .contains("accepted only on topic es.acks"),
+                "{report}"
+            );
+        }
+        for kind in ["ack", "nack"] {
+            let checked = check(&Bundle::single(ack_part(kind, "es.acks")));
+            assert!(checked.is_ok(), "{checked:?}");
+        }
+        let near = ack_part("acks", "orders");
+        assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
+    }
+
+    #[test]
+    fn rejects_any_other_kind_on_the_acks_topic() {
+        for kind in ["test.happened", "acks", "topic.created"] {
+            let part = ack_part(kind, "es.acks");
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert!(
+                report
+                    .rejections()
+                    .iter()
+                    .any(|r| r.scope == VerdictScope::Part(1)
+                        && r.reason
+                            .contains("topic es.acks accepts only kinds ack and nack")),
+                "{report}"
+            );
+        }
+        let near = ack_part("test.happened", "es.ack");
+        assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
+    }
+
     /// An unwrapped single event arrives with both kinds of header flattened together, but
     /// `decode` splits them by role before validation ever sees them — so an outer-only header on
     /// a part is always misplaced, with no exemption. The previous exemption keyed off
@@ -890,7 +995,7 @@ mod tests {
     fn an_unwrapped_event_validates_after_decode_splits_its_headers() {
         let raw = b"es-atomic: true\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
 es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
-        let bundle = crate::bundle::decode(raw).expect("decode");
+        let bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
     }
 
@@ -913,17 +1018,13 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     fn structural_checks_pass_on_a_stamped_re_encoded_bundle() {
         let raw = b"es-atomic: false\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
 es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
-        let mut bundle = crate::bundle::decode(raw).expect("decode");
+        let mut bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok());
 
-        bundle
-            .headers
-            .set(crate::bundle::ES_INGESTED_AT, "1757548800000");
-        bundle
-            .headers
-            .set(crate::bundle::ES_GOVERNING_TTL, "7776000000");
-        let encoded = crate::bundle::encode(&bundle);
-        let replicated = crate::bundle::decode(&encoded).expect("decode");
+        bundle.headers.set(crate::ES_INGESTED_AT, "1757548800000");
+        bundle.headers.set(crate::ES_GOVERNING_TTL, "7776000000");
+        let encoded = crate::encode(&bundle);
+        let replicated = crate::decode(&encoded).expect("decode");
 
         assert!(
             structural_checks(&replicated).is_empty(),
@@ -1059,10 +1160,10 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     fn an_unwrapped_event_carries_es_get_duplicate_position_on_the_outer_message() {
         let raw = b"es-get-duplicate-position: false\r\nes-event-kind: test.happened\r\n\
 es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
-        let bundle = crate::bundle::decode(raw).expect("decode");
+        let bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
         assert!(!bundle.gets_duplicate_position());
-        assert!(crate::bundle::decode(b"es-event-kind: k\r\n\r\n")
+        assert!(crate::decode(b"es-event-kind: k\r\n\r\n")
             .expect("decode")
             .gets_duplicate_position());
     }
@@ -1241,21 +1342,18 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         part.headers.set(ES_EVENT_KIND, kind.to_string());
         if let Some(source_index) = source_index {
             part.headers
-                .push(crate::bundle::ES_SOURCE_INDEX, source_index.to_string());
+                .push(crate::ES_SOURCE_INDEX, source_index.to_string());
         }
-        if kind == crate::topic::PROJECTION_ENTRY_DELETED {
-            part.headers.push(
-                crate::bundle::ES_DELETED_BY,
-                uuid::Uuid::now_v7().to_string(),
-            );
+        if kind == PROJECTION_ENTRY_DELETED {
+            part.headers
+                .push(crate::ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
         }
         part
     }
 
     #[test]
     fn a_projection_delete_needs_a_uuid_deleted_by_and_an_upsert_may_not_carry_one() {
-        use crate::bundle::ES_DELETED_BY;
-        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        use crate::ES_DELETED_BY;
         for bad in [None, Some(""), Some("not-a-uuid"), Some("42")] {
             let mut part = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
             part.headers.set(ES_EVENT_KIND, PROJECTION_ENTRY_DELETED);
@@ -1291,13 +1389,13 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     /// delete may not claim it, in any spelling that parses to it.
     #[test]
     fn a_projection_delete_may_not_claim_the_ttl_time_check() {
-        use crate::bundle::{ES_DELETED_BY, ES_TTL_TIME_CHECK};
+        use crate::ES_TTL_TIME_CHECK;
         for claimed in [
             ES_TTL_TIME_CHECK.to_string(),
             ES_TTL_TIME_CHECK.to_ascii_uppercase(),
             ES_TTL_TIME_CHECK.replace('-', ""),
         ] {
-            let mut part = projection_entry(crate::topic::PROJECTION_ENTRY_DELETED, Some("1"));
+            let mut part = projection_entry(PROJECTION_ENTRY_DELETED, Some("1"));
             part.headers.set(ES_DELETED_BY, claimed.clone());
             let report = check(&Bundle::single(part.clone())).expect_err("should reject");
             assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
@@ -1313,7 +1411,6 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
 
     #[test]
     fn a_projection_write_may_not_carry_a_ttl() {
-        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
         for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
             let mut part = projection_entry(kind, Some("1"));
             part.headers.push(ES_TTL, "1000");
@@ -1338,8 +1435,8 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     /// `es-consensus`.
     #[test]
     fn a_projection_write_may_not_carry_es_consensus() {
-        use crate::bundle::{ES_CONSENSUS, ES_CONSENSUS_BYPASS};
         use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        use crate::{ES_CONSENSUS, ES_CONSENSUS_BYPASS};
         for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
             let mut part = projection_entry(kind, Some("1"));
             part.headers.push(ES_CONSENSUS, ES_CONSENSUS_BYPASS);
@@ -1356,15 +1453,13 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.
     #[test]
     fn structural_checks_do_not_require_deleted_by() {
-        let mut part = projection_entry(crate::topic::PROJECTION_ENTRY_UPSERTED, Some("1"));
-        part.headers
-            .set(ES_EVENT_KIND, crate::topic::PROJECTION_ENTRY_DELETED);
+        let mut part = projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1"));
+        part.headers.set(ES_EVENT_KIND, PROJECTION_ENTRY_DELETED);
         assert!(structural_checks(&Bundle::single(part)).is_empty());
     }
 
     #[test]
     fn a_projection_entry_needs_a_non_negative_integer_source_index() {
-        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
         for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
             for good in ["0", "42", &i64::MAX.to_string()] {
                 let bundle = Bundle::single(projection_entry(kind, Some(good)));
@@ -1383,7 +1478,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
                 let report = check(&bundle).expect_err("should reject");
                 assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
                 assert!(
-                    reasons(&report)[0].contains(crate::bundle::ES_SOURCE_INDEX),
+                    reasons(&report)[0].contains(crate::ES_SOURCE_INDEX),
                     "{kind} {bad:?}"
                 );
             }
@@ -1394,10 +1489,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     /// logged entry, so requiring it there would change how an existing log applies.
     #[test]
     fn structural_checks_do_not_require_a_source_index() {
-        let bundle = Bundle::single(projection_entry(
-            crate::topic::PROJECTION_ENTRY_UPSERTED,
-            None,
-        ));
+        let bundle = Bundle::single(projection_entry(PROJECTION_ENTRY_UPSERTED, None));
         assert!(structural_checks(&bundle).is_empty());
     }
 }

@@ -32,10 +32,7 @@ use crate::storage::event_store::{self, Probe};
 use crate::topic::projection_table;
 use crate::types::{GroupId, Node, NodeId, Outcome};
 
-/// Evict from the event store.
-pub const EVENTS_TTL_CHUNK: &str = "events.ttl_chunk";
-/// Evict from one projection type's table.
-pub const PROJECTION_ENTRY_TTL_CHUNK: &str = "projection-entry.ttl_chunk";
+pub use crate::bundle::kinds::{EVENTS_TTL_CHUNK, PROJECTION_ENTRY_TTL_CHUNK};
 
 /// How many rows one chunk may remove.
 ///

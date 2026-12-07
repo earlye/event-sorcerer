@@ -148,6 +148,7 @@ async fn main() -> anyhow::Result<()> {
         Some(max_bundle_bytes),
         event_kinds,
         args.subscription_lag_limit,
+        Duration::from_millis(args.ws_until_grace_millis),
     );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);

@@ -18,11 +18,7 @@ use crate::bundle::validate::MAX_TTL_MILLIS;
 use crate::bundle::Part;
 use crate::types::GroupId;
 
-/// Sets one configuration key. Stored like any event, and upserts its key when it lands.
-pub const GROUP_CONFIGURED: &str = "group.configured";
-
-/// Records a group's creation. Its `es-id` is the group's own id; nothing in the SDK reads it.
-pub const GROUP_CREATED: &str = "group.created";
+pub use crate::bundle::kinds::{GROUP_CONFIGURED, GROUP_CREATED};
 
 /// The group's governing TTL ceiling, in milliseconds as a decimal string. Unset means unlimited.
 pub const GOVERNING_TTL_KEY: &str = "governing-ttl-millis";

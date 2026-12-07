@@ -12,7 +12,7 @@
 //! `append` takes the framed body that [`crate::network::frame`] describes; `vote` takes JSON.
 //! `bypassed` takes the rows of a bypassed write that the leader pushes to its followers, outside
 //! the log, framed the same way
-//! (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`).
+//! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
 //! `GET checkpoint` is the handshake of a checkpoint transfer, and `POST checkpoint` takes the
 //! stream, read as it arrives (`crate::storage::checkpoint` describes both). A body that cannot
 //! be decoded is answered with 400, which the sender reports to openraft as a network error.

@@ -1,3 +1,10 @@
+//! The wire codec that `event-sorcerer-sdk` and `event-sorcerer-client-sdk` depend on: the bundle
+//! format, the MIME documents of checkpoints and the WebSocket ([`document`]), Gate 1 ([`validate`]),
+//! the topic control events ([`topic`]), the closed list of system event kinds ([`kinds`]) and
+//! the names that the client WebSocket uses ([`socket`]).
+//! It does not depend on the engine, so a thin client never compiles turso or openraft.
+//! `event_sorcerer_sdk::bundle` re-exports this crate, which is how `api` uses it.
+//!
 //! The bundle wire format: a **bundle** is one multipart MIME message carrying 1 or more
 //! events, and is applied as exactly one RAFT log entry. See
 //! `issues/resolved/resolved-019f8c19-...-event-bundle-mechanism.md` for the design this
@@ -25,7 +32,13 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub mod document;
+pub mod kinds;
+pub mod socket;
+pub mod topic;
 pub mod validate;
+
+/// A group's id. `event_sorcerer_sdk::types::GroupId` is the same type.
+pub type GroupId = uuid::Uuid;
 
 /// The envelope's own media type, deliberately **not** `multipart/mixed`.
 ///
@@ -74,11 +87,11 @@ pub const ES_TTL: &str = "es-ttl";
 /// Per-event, required on every `projection-entry.upserted` and `projection-entry.deleted` part:
 /// the position of the source event that the write was derived from, a non-negative integer. It
 /// orders writes to one entity: a write whose source index does not exceed the stored row's is a
-/// no-op (`crate::storage::projection`).
+/// no-op (`event_sorcerer_sdk::storage::projection`).
 pub const ES_SOURCE_INDEX: &str = "es-source-index";
 /// Per-event, required on every `projection-entry.deleted` part: the id of the source event that
 /// triggered the delete, a UUID. The projector supplies it, and the delete's tombstone keeps it
-/// (`crate::storage::projection`). It is not an `es-links` entry, because a link names a local
+/// (`event_sorcerer_sdk::storage::projection`). It is not an `es-links` entry, because a link names a local
 /// event (ADR 0001). Gate 1 rejects it on `projection-entry.upserted`; other kinds ignore it.
 pub const ES_DELETED_BY: &str = "es-deleted-by";
 /// The [`ES_DELETED_BY`] of a tombstone that the TTL time check left: a projection TTL chunk
@@ -91,7 +104,7 @@ pub const ES_DELETED_BY: &str = "es-deleted-by";
 pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
 /// [`ES_CONSENSUS_BYPASS`] on a stored projection row or tombstone that a write made without
 /// going through the RAFT log (a **Bypassed write**,
-/// `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`), and so present wherever
+/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`), and so present wherever
 /// that row is read (`GET`, `/ws/v1`, pushes, checkpoints). Absent means that the write went
 /// through consensus. The server sets it; Gate 1 refuses it on a projection write, and it means
 /// nothing on any other event.
@@ -110,7 +123,7 @@ pub const ES_LINK_KEY: &str = "es-link-key";
 pub const CONTENT_TYPE: &str = "content-type";
 
 /// Reserved for the store's own bookkeeping, which a checkpoint carries beside each event's
-/// stored headers (`crate::storage::checkpoint`). [`validate`] rejects a part with any header
+/// stored headers (`event_sorcerer_sdk::storage::checkpoint`). [`validate`] rejects a part with any header
 /// under this prefix, so that a follower can tell the two apart by name alone.
 pub const ES_META_PREFIX: &str = "es-meta-";
 
@@ -154,7 +167,7 @@ pub const PART_ONLY_HEADERS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct PositionEntry {
-    pub group: crate::types::GroupId,
+    pub group: GroupId,
     pub index: u64,
     pub part: u32,
     pub topic: String,
@@ -355,6 +368,9 @@ pub enum BundleError {
     },
     /// The envelope declared itself multipart but contained no parts at all.
     EmptyBundle,
+    /// [`decode_mixed`] was given a `Content-Type` that is not `multipart/mixed` with a
+    /// boundary.
+    NotMixed(String),
 }
 
 impl fmt::Display for BundleError {
@@ -371,6 +387,10 @@ impl fmt::Display for BundleError {
             Self::UnterminatedBody => write!(f, "multipart body has no closing delimiter"),
             Self::MalformedPart { part, reason } => write!(f, "part {part}: {reason}"),
             Self::EmptyBundle => write!(f, "multipart bundle contains no parts"),
+            Self::NotMixed(content_type) => write!(
+                f,
+                "content-type {content_type:?} is not {MIXED_MEDIA_TYPE} with a boundary"
+            ),
         }
     }
 }
@@ -382,9 +402,13 @@ impl std::error::Error for BundleError {}
 /// Returns `None` for any other media type, including `multipart/mixed` — see
 /// [`ENVELOPE_MEDIA_TYPE`] for why that distinction is load-bearing rather than cosmetic.
 pub fn parse_envelope_boundary(content_type: &str) -> Option<String> {
+    boundary_of(content_type, ENVELOPE_MEDIA_TYPE)
+}
+
+/// The `boundary` parameter of `content_type`, if its media type is `media_type`.
+fn boundary_of(content_type: &str, media_type: &str) -> Option<String> {
     let mut params = content_type.split(';');
-    let media_type = params.next()?.trim();
-    if !media_type.eq_ignore_ascii_case(ENVELOPE_MEDIA_TYPE) {
+    if !params.next()?.trim().eq_ignore_ascii_case(media_type) {
         return None;
     }
     params.find_map(|param| {
@@ -418,7 +442,7 @@ pub fn compose_message(headers: &Headers, body: &[u8]) -> Vec<u8> {
 /// own `Content-Type` to the *part*, where it survives untouched.
 ///
 /// Together with [`decode`] this gives `decode(encode(b)).parts == b.parts`, and outer headers
-/// preserved except for `Content-Type`. [`crate::EventSorcererNode::submit_bundle`] depends on
+/// preserved except for `Content-Type`. `event_sorcerer_sdk::EventSorcererNode::submit_bundle` depends on
 /// that: Gate 1 judges the parsed bundle, so the encoded entry that every member applies must
 /// parse back to the same parts.
 pub fn encode(bundle: &Bundle) -> Vec<u8> {
@@ -453,6 +477,26 @@ pub fn encode_mixed(parts: &[Part]) -> (String, Vec<u8>) {
     let mut body = Vec::new();
     write_parts(&mut body, parts, &boundary);
     (format!("{MIXED_MEDIA_TYPE}; boundary={boundary}"), body)
+}
+
+/// Encodes `parts` as the body of a bundle envelope, for a transport that carries the outer
+/// headers apart from the body, such as a WebSocket `publish` document. Returns the
+/// `Content-Type` value, which names [`ENVELOPE_MEDIA_TYPE`] and carries the boundary, and the
+/// body. [`compose_message`] of the two, under that `Content-Type`, is what [`encode`] gives.
+pub fn encode_envelope_body(parts: &[Part]) -> (String, Vec<u8>) {
+    let boundary = choose_boundary(parts);
+    let mut body = Vec::new();
+    write_parts(&mut body, parts, &boundary);
+    (format!("{ENVELOPE_MEDIA_TYPE}; boundary={boundary}"), body)
+}
+
+/// Decodes a `multipart/mixed` body, such as a publish response or a topic read, into its parts.
+/// `content_type` must name [`MIXED_MEDIA_TYPE`] and carry its boundary. Zero parts decode as an
+/// empty list. The parts borrow from `body` as [`decode`]'s do.
+pub fn decode_mixed<'a>(content_type: &str, body: &'a [u8]) -> Result<Vec<Part<'a>>, BundleError> {
+    let boundary = boundary_of(content_type, MIXED_MEDIA_TYPE)
+        .ok_or_else(|| BundleError::NotMixed(content_type.to_string()))?;
+    split_parts(body, &boundary).map(|(parts, _)| parts)
 }
 
 /// Each part as a delimiter, its header block, a blank line and its body, then the close
@@ -671,7 +715,7 @@ pub fn prepend_headers(headers: &Headers, message: &[u8]) -> Vec<u8> {
 /// Appends `part` to `out` as a header block, a blank line and its body, and returns where it
 /// lies. `apply()` uses this for an event that it writes itself, which has no bytes of its own in
 /// the log entry.
-pub(crate) fn append_part(out: &mut Vec<u8>, part: &Part) -> PartSpan {
+pub fn append_part(out: &mut Vec<u8>, part: &Part) -> PartSpan {
     let start = out.len();
     write_headers(out, &part.headers);
     out.extend_from_slice(b"\r\n");
@@ -1525,6 +1569,32 @@ and this epilogue is ignored\r\n";
             CONTENT_TYPE,
             format!("{ENVELOPE_MEDIA_TYPE}; boundary={boundary}"),
         );
+        let message = compose_message(&headers, &body);
+        assert_eq!(decode(&message).expect("decode").parts, parts);
+    }
+
+    #[test]
+    fn decode_mixed_reads_what_encode_mixed_writes() {
+        let mut first = part("a", b"first");
+        first.headers.push(CONTENT_TYPE, "text/plain");
+        let parts = vec![first, part("b", b"--not-a-delimiter\r\nsecond")];
+        let (content_type, body) = encode_mixed(&parts);
+        assert_eq!(decode_mixed(&content_type, &body).expect("decode"), parts);
+
+        let (content_type, body) = encode_mixed(&[]);
+        assert_eq!(decode_mixed(&content_type, &body).expect("decode"), vec![]);
+        assert_eq!(
+            decode_mixed("text/plain", &body),
+            Err(BundleError::NotMixed("text/plain".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_envelope_body_composed_with_its_content_type_decodes_to_its_parts() {
+        let parts = vec![part("a", b"first"), part("b", b"second")];
+        let (content_type, body) = encode_envelope_body(&parts);
+        let mut headers = Headers::new();
+        headers.push(CONTENT_TYPE, content_type);
         let message = compose_message(&headers, &body);
         assert_eq!(decode(&message).expect("decode").parts, parts);
     }

@@ -43,6 +43,10 @@ continues.
 - `issues/issue-019f68f4-...-publish-path-abuse-mitigation.md` — the
   larger, still-deferred live-revocation/anomaly-detection concern
   this issue deliberately doesn't solve.
+- `issues/deferred/deferred-01a23f93-...-topic-auto-create-plugin-verdicts.md`
+  — partly deferred on this issue. An RBAC verdict on topic auto-create
+  runs at Gate 2, so it needs the actor inside the logged bytes. That
+  conflicts with authz as a layer above the SDK that is not replicated.
 
 ## Next steps
 

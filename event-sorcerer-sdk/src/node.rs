@@ -499,7 +499,7 @@ impl EventSorcererNode {
     }
 
     /// Stores a bypassed write on this member, which must be the leader, outside the log
-    /// (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`). Refuses with
+    /// (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Refuses with
     /// openraft's own `ForwardToLeader`, as a proposal on a follower is refused, when this node is
     /// not the leader.
     ///

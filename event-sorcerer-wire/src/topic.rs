@@ -3,35 +3,20 @@
 //! table. Everything here reads only its arguments, so Gate 1 and `apply()` reach the same
 //! verdict from the same bytes.
 //!
-//! The registry state that these events maintain is in `crate::storage::registry`, and the
-//! projection tables are in `crate::storage::projection`. The registry is the projection type
+//! The registry state that these events maintain is in `event_sorcerer_sdk::storage::registry`,
+//! and the projection tables are in `event_sorcerer_sdk::storage::projection`. The registry is the projection type
 //! [`REGISTRY_TYPE`], which only a group's first application entry, normally its bootstrap
 //! bundle, can declare (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::bundle::validate::{Rejection, MAX_TTL_MILLIS};
-use crate::bundle::{self, Bundle};
+use crate as bundle;
+use crate::validate::{Rejection, MAX_TTL_MILLIS};
+use crate::Bundle;
 
-/// Declares a topic: `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis?, consensus? }`,
-/// published on the group-topic. `tombstoneTtlMillis` and `consensus` are allowed only with
-/// `asProjection: true`.
-pub const TOPIC_CREATED: &str = "topic.created";
-
-/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the
-/// group-topic. A `null` `ttlMillis` clears the TTL. An absent `tombstoneTtlMillis` keeps the
-/// tombstone TTL and a `null` one clears it; it is allowed only on a projection type.
-pub const TOPIC_CHANGED: &str = "topic.changed";
-
-/// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
-/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its headers and body are the entity.
-pub const PROJECTION_ENTRY_UPSERTED: &str = "projection-entry.upserted";
-
-/// Replaces the row for its `es-id` in its `es-topic`'s projection table with a tombstone, under
-/// the [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored, and it needs
-/// [`bundle::ES_DELETED_BY`]. The tombstone keeps the delete's source index, so a later upsert
-/// with a lower one is a no-op, and readers never see it.
-pub const PROJECTION_ENTRY_DELETED: &str = "projection-entry.deleted";
+pub use crate::kinds::{
+    PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED, TOPIC_CHANGED, TOPIC_CREATED,
+};
 
 /// The headers that a stored projection row leaves out, because every read of the row writes
 /// them again from the row itself (`api`'s `topics::projection_entry_headers`).
@@ -179,7 +164,7 @@ impl std::fmt::Display for ProjectionType {
 
 /// Whether writes to a projection type go through the RAFT log (`required`, the default) or skip
 /// it (`bypass`: each write is a **Bypassed write**; ADR 0010 decision 1 and
-/// `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`). Set by `topic.created`
+/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Set by `topic.created`
 /// and never changed afterwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -389,7 +374,7 @@ pub fn registry_after_first_entry() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::{Headers, Part};
+    use crate::{Headers, Part};
 
     #[test]
     fn projection_type_names_follow_the_pattern_and_avoid_the_reserved_prefix() {
@@ -574,8 +559,8 @@ mod tests {
         assert_eq!(
             scopes,
             vec![
-                crate::bundle::validate::VerdictScope::Part(0),
-                crate::bundle::validate::VerdictScope::Part(1)
+                crate::validate::VerdictScope::Part(0),
+                crate::validate::VerdictScope::Part(1)
             ]
         );
     }

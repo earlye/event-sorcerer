@@ -39,7 +39,7 @@ This ADR records how they were settled (grill of 2026-11-29).
    opt-out is a separate question, tracked in
    `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
    Amended by
-   `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`:
+   `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`:
    a bypassed write still goes to the leader, which is the only member
    that stores it through the guard and then pushes the row to the
    followers. Because the leader is the only writer, the guard stays
@@ -166,7 +166,7 @@ This ADR records how they were settled (grill of 2026-11-29).
   `es-source-index` guard; `GET /topics/v1/{group}/{topic}[/entry/{id}]`
   reads a projection type's rows; and a `/ws/v1` subscription to a
   projection type sends its current rows and then its live writes. The
-  `consensus: bypass` opt-out of decision 1 is built as ADR 0019
+  `consensus: bypass` opt-out of decision 1 is built as ADR 0020
   describes. Not built: `?query=` filtering with
   `projection-entry.left-view` from decision 3
   (`issue-019f6c0c-...-query-filter-grammar.md`).

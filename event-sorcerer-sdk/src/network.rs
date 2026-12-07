@@ -392,7 +392,7 @@ const BYPASSED: &str = "bypassed";
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pushes `body`, a framed `bypassed` body ([`frame::encode_bypassed`]), to member `target` at
-/// `node`, outside openraft (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`).
+/// `node`, outside openraft (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
 /// The push is best-effort: the caller only logs a failure, and the follower lacks the rows until
 /// it next installs a checkpoint.
 pub(crate) async fn push_bypassed(
