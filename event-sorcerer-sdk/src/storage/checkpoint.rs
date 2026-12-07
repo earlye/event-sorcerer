@@ -47,6 +47,7 @@
 //! es-meta-projection-deleted-by: <uuid>                present only on a tombstone
 //! es-meta-projection-upserted-at: <ms>
 //! es-meta-projection-upserted-log-index: <n>
+//! es-meta-projection-upserted-part: <n>
 //!
 //! <the row's body, verbatim>
 //! Content-Length: 0                                    the end document
@@ -167,6 +168,7 @@ pub const SOURCE_INDEX: &str = "es-meta-source-index";
 pub const DELETED_BY: &str = "es-meta-projection-deleted-by";
 pub const UPSERTED_AT: &str = "es-meta-projection-upserted-at";
 pub const UPSERTED_LOG_INDEX: &str = "es-meta-projection-upserted-log-index";
+pub const UPSERTED_PART: &str = "es-meta-projection-upserted-part";
 
 /// Bundles, with their events, per item of the leader's stream, and per read of its view; and
 /// projection rows per item.
@@ -412,6 +414,7 @@ impl Source {
                 }
                 meta.push(UPSERTED_AT, row.upserted_at.to_string());
                 meta.push(UPSERTED_LOG_INDEX, row.upserted_log_index.to_string());
+                meta.push(UPSERTED_PART, row.upserted_part.to_string());
                 write_document(&mut out, &stored, &meta, &row.body);
             }
             return Ok(Some((out, next)));
@@ -650,6 +653,7 @@ impl Document {
             deleted_by: self.headers.get(DELETED_BY).map(str::to_string),
             upserted_at: self.parsed(UPSERTED_AT)?,
             upserted_log_index: self.parsed(UPSERTED_LOG_INDEX)?,
+            upserted_part: self.parsed(UPSERTED_PART)?,
         };
         Ok((projection_type, row))
     }

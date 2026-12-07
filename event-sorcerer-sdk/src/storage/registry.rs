@@ -137,6 +137,7 @@ pub(crate) fn write(
         deleted_by: None,
         upserted_at: written_by.at,
         upserted_log_index: written_by.log_index,
+        upserted_part: written_by.part,
     };
     let projection_type = ProjectionType::registry();
     projection::put_row(conn, &projection_type, row.clone())?;
@@ -190,6 +191,7 @@ mod tests {
             deleted_by: None,
             upserted_at: 0,
             upserted_log_index: 1,
+            upserted_part: 0,
         }
     }
 

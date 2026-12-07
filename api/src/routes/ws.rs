@@ -1682,6 +1682,7 @@ mod tests {
                 deleted_by: None,
                 upserted_at: 0,
                 upserted_log_index: 1,
+                upserted_part: 0,
             },
         }
     }
@@ -1782,6 +1783,7 @@ mod tests {
             deleted_by: None,
             upserted_at: 0,
             upserted_log_index: 1,
+            upserted_part: 0,
         }
     }
 

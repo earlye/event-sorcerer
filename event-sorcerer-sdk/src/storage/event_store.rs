@@ -1402,8 +1402,8 @@ pub fn replace_purges(conn: &Conn, purges: &[OngoingPurge]) -> Result<(), LimboE
 /// Inserted in the same `apply()` that stores its `topic.changed { recalculateExisting }`, and
 /// removed in the `apply()` of the `topic.ttl_recalc_chunk` that finds fewer rows left than its
 /// bound. `(log_index, part)` is the `topic.changed` event's position, so ordering by it is log
-/// order, and the log index is also the bound: rows written at or after it already have the new
-/// TTL. The cursor says where the next chunk starts: `cursor_position` for an events topic, and
+/// order, and the position is also the upper bound: rows written at or after it already have the
+/// new TTL, and rows from earlier parts of the same entry do not. The cursor says where the next chunk starts: `cursor_position` for an events topic, and
 /// `cursor_id` for a projection type. Both are `None` until the first chunk runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OngoingRecalc {
@@ -1601,35 +1601,44 @@ pub struct RecalcEvent {
 }
 
 /// The next events of `topic` that a TTL recalculation recomputes: at most `limit` events whose
-/// log index is below `bound` and whose position is after `after`, in position order. An event
-/// stored at or after `bound` already has the new TTL, so it is left out.
+/// position is below `bound`, the `topic.changed`'s own position, and after `after`, in position
+/// order. An event stored at or after `bound` already has the new TTL, so it is left out.
 ///
 /// A plain bounded `SELECT`, served by the `(topic, log_index)` index; the caller computes each
 /// event's new `delete_after` and writes it with [`set_delete_after`].
 pub fn recalc_events_page(
     conn: &Conn,
     topic: &str,
-    bound: u64,
+    (bound_log_index, bound_part): Position,
     after: Option<Position>,
     limit: u64,
 ) -> Result<Vec<RecalcEvent>, LimboError> {
     let after_clause = if after.is_some() {
-        " AND (log_index > ?4 OR (log_index = ?5 AND part > ?6))"
+        " AND (log_index > ?6 OR (log_index = ?7 AND part > ?8))"
     } else {
         ""
     };
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT id, log_index, part, headers, ingested_at FROM es_events \
-          WHERE topic = ?1 AND log_index < ?2{after_clause} \
-          ORDER BY log_index, part LIMIT ?3"
+          WHERE topic = ?1 \
+            AND (log_index < ?2 OR (log_index = ?3 AND part < ?4)){after_clause} \
+          ORDER BY log_index, part LIMIT ?5"
     ))?)?;
     stmt.bind_at(position(1), Value::build_text(topic.to_string()))?;
-    stmt.bind_at(position(2), Value::from_i64(saturating_i64(bound)))?;
-    stmt.bind_at(position(3), Value::from_i64(saturating_i64(limit)))?;
+    stmt.bind_at(
+        position(2),
+        Value::from_i64(saturating_i64(bound_log_index)),
+    )?;
+    stmt.bind_at(
+        position(3),
+        Value::from_i64(saturating_i64(bound_log_index)),
+    )?;
+    stmt.bind_at(position(4), Value::from_i64(bound_part as i64))?;
+    stmt.bind_at(position(5), Value::from_i64(saturating_i64(limit)))?;
     if let Some((log_index, part)) = after {
-        stmt.bind_at(position(4), Value::from_i64(saturating_i64(log_index)))?;
-        stmt.bind_at(position(5), Value::from_i64(saturating_i64(log_index)))?;
-        stmt.bind_at(position(6), Value::from_i64(part as i64))?;
+        stmt.bind_at(position(6), Value::from_i64(saturating_i64(log_index)))?;
+        stmt.bind_at(position(7), Value::from_i64(saturating_i64(log_index)))?;
+        stmt.bind_at(position(8), Value::from_i64(part as i64))?;
     }
     let mut out = Vec::new();
     stmt.run_with_row_callback(|row| {

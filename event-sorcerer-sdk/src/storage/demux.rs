@@ -302,11 +302,12 @@ struct Entry {
 }
 
 impl Entry {
-    /// This entry, as the writer that a projection row records.
-    fn written_by(&self) -> WrittenBy {
+    /// Part `index` of this entry, as the writer that a projection row records.
+    fn written_by(&self, index: usize) -> WrittenBy {
         WrittenBy {
             at: self.ingested_at,
             log_index: self.log_index,
+            part: index as u32,
         }
     }
 }
@@ -339,7 +340,7 @@ fn apply_part(
     // ADR 0010 decision 2: a projection write goes only to its type's table, never to the event
     // store, so it has no dedup and no link edges.
     if topic::is_projection_entry(kind) {
-        return apply_projection_entry(conn, entry, part, writes).map(discarded);
+        return apply_projection_entry(conn, entry, index, part, writes).map(discarded);
     }
 
     // A chain purge request is stored like any event, and records its ongoing purge in the same
@@ -369,7 +370,7 @@ fn apply_part(
         return run_events_chunk(conn, entry, &part, written).map(discarded);
     }
     if kind == ttl::PROJECTION_ENTRY_TTL_CHUNK {
-        return run_projection_chunk(conn, entry, &part, writes).map(discarded);
+        return run_projection_chunk(conn, entry, index, &part, writes).map(discarded);
     }
     if kind == ttl::TOPIC_TTL_RECALC_CHUNK {
         return run_ttl_recalc_chunk(conn, entry, index, &part, written, writes).map(discarded);
@@ -492,7 +493,7 @@ fn store_event(
                 ttl_millis: None,
                 tombstone_ttl_millis: None,
             },
-            entry.written_by(),
+            entry.written_by(index),
             writes,
         )?;
     }
@@ -531,6 +532,7 @@ fn requested_ttl(headers: &Headers) -> Result<Option<i64>, String> {
 fn apply_projection_entry(
     conn: &Conn,
     entry: Entry,
+    index: usize,
     part: Part<'_>,
     writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
@@ -577,7 +579,7 @@ fn apply_projection_entry(
             source_index,
             &deleted_by,
             delete_after,
-            entry.written_by(),
+            entry.written_by(index),
         )? {
             writes.push(ProjectionWrite::Deleted {
                 projection_type,
@@ -611,6 +613,7 @@ fn apply_projection_entry(
         deleted_by: None,
         upserted_at: entry.ingested_at,
         upserted_log_index: entry.log_index,
+        upserted_part: index as u32,
     };
     if projection::upsert_row(conn, &projection_type, row.clone())? {
         writes.push(ProjectionWrite::Upserted {
@@ -674,6 +677,7 @@ fn run_events_chunk(
 fn run_projection_chunk(
     conn: &Conn,
     entry: Entry,
+    index: usize,
     part: &Part,
     writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
@@ -701,7 +705,7 @@ fn run_projection_chunk(
             entry.ingested_at,
             body.max_events,
             tombstone_ttl_millis,
-            entry.log_index,
+            (entry.log_index, index as u32),
         )? {
             Ok(mut expired) => {
                 writes.append(&mut expired);
@@ -907,7 +911,7 @@ fn apply_topic_created(
                 ttl_millis: body.ttl_millis,
                 tombstone_ttl_millis: body.tombstone_ttl_millis,
             },
-            entry.written_by(),
+            entry.written_by(index),
             writes,
         )?;
     }
@@ -1006,14 +1010,15 @@ fn apply_topic_changed(
                 },
             )?;
         }
-        registry::write(conn, &changed, entry.written_by(), writes)?;
+        registry::write(conn, &changed, entry.written_by(index), writes)?;
     }
     Ok(outcome)
 }
 
 /// Run one chunk of an ongoing TTL recalculation: recompute the `delete_after` of at most
-/// `max_rows` rows of its topic, after its cursor and written before its `topic.changed`, and
-/// move the cursor past them.
+/// `max_rows` rows of its topic, after its cursor and written before its `topic.changed`'s
+/// position `(log_index, part)`, and move the cursor past them. Rows from earlier parts of the
+/// `topic.changed`'s own entry were written before the change, so they are recomputed.
 ///
 /// The rows are picked with a plain bounded `SELECT` in cursor order: `(log_index, part)` for an
 /// events topic ([`event_store::recalc_events_page`]), and `id` for a projection type
@@ -1100,7 +1105,7 @@ fn recalc_events(
     let page = event_store::recalc_events_page(
         conn,
         &recalc.topic,
-        recalc.log_index,
+        (recalc.log_index, recalc.part),
         recalc.cursor_position,
         max_rows,
     )?;
@@ -1171,7 +1176,7 @@ fn recalc_projection_rows(
         conn,
         &projection_type,
         recalc.cursor_id.as_deref(),
-        recalc.log_index,
+        (recalc.log_index, recalc.part),
         classes,
         max_rows,
     )?;
@@ -1977,6 +1982,7 @@ mod tests {
                     deleted_by: None,
                     upserted_at: 0,
                     upserted_log_index: 0,
+                    upserted_part: 0,
                 },
             )
             .expect("seed");
@@ -3800,6 +3806,7 @@ mod tests {
                     deleted_by: None,
                     upserted_at: 0,
                     upserted_log_index: 0,
+                    upserted_part: 0,
                 },
             )
             .expect("put");
@@ -4916,6 +4923,7 @@ mod tests {
                 deleted_by: Some(bundle::ES_TTL_TIME_CHECK.to_string()),
                 upserted_at: cutoff,
                 upserted_log_index: 3,
+                upserted_part: 0,
             })
         );
 
@@ -5288,11 +5296,28 @@ mod tests {
         max_rows: u64,
         governing_ttl: Option<i64>,
     ) -> Vec<PartOutcome> {
+        recalc_chunk_at(
+            db,
+            log_index,
+            (recalc_log_index, 0),
+            max_rows,
+            governing_ttl,
+        )
+    }
+
+    /// [`recalc_chunk`], for the recalculation at `(recalc_log_index, recalc_part)`.
+    fn recalc_chunk_at(
+        db: &Handle,
+        log_index: u64,
+        (recalc_log_index, recalc_part): (u64, u32),
+        max_rows: u64,
+        governing_ttl: Option<i64>,
+    ) -> Vec<PartOutcome> {
         let chunk = ttl::recalc_chunk_bundle(
             GroupId::nil(),
             &ttl::TtlRecalcChunkBody {
                 recalc_log_index,
-                recalc_part: 0,
+                recalc_part,
                 max_rows,
             },
         );
@@ -5327,9 +5352,10 @@ mod tests {
     }
 
     /// Relative mode recomputes each event from its own `ingested_at` and `es-ttl`, the new topic
-    /// TTL, and the governing TTL stamped on the chunk's entry. Events stored at or after the
-    /// `topic.changed` entry's log index are left alone, the earlier parts of that same entry
-    /// included. The chunk that finds fewer events than its bound completes the recalculation.
+    /// TTL, and the governing TTL stamped on the chunk's entry. The bound is the `topic.changed`'s
+    /// own position: events from earlier parts of its entry are recalculated, and events at or
+    /// after it, later parts of the same entry included, are left alone. The chunk that finds
+    /// fewer events than its bound completes the recalculation.
     #[test]
     fn a_relative_recalculation_respects_es_ttl_and_the_governing_ttl() {
         let db = store_with_registry();
@@ -5367,11 +5393,12 @@ mod tests {
                         serde_json::json!({ "mode": "relative" }),
                         serde_json::json!({}),
                     ),
+                    with_ttl(event(&id(16), "metrics", "later in that entry"), 10_000),
                 ]),
                 None,
             ),
         );
-        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 2]);
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 3]);
         assert_eq!(
             recalcs(&db),
             vec![OngoingRecalc {
@@ -5416,8 +5443,13 @@ mod tests {
         assert_eq!(delete_after_of(&db, 12), Some(INGESTED_AT + 2_000));
         assert_eq!(
             delete_after_of(&db, 13),
-            Some(INGESTED_AT + 1_000),
-            "an event in the topic.changed entry is left alone"
+            Some(INGESTED_AT + 2_000),
+            "an earlier part of the topic.changed entry is recalculated"
+        );
+        assert_eq!(
+            delete_after_of(&db, 16),
+            Some(INGESTED_AT + 3_000),
+            "a later part of the topic.changed entry is left alone"
         );
         assert_eq!(
             delete_after_of(&db, 14),
@@ -5648,11 +5680,18 @@ mod tests {
             ),
         );
         let row = stored_widget(&db, 10).expect("row");
-        assert_eq!((row.upserted_at, row.upserted_log_index), (5_000, 2));
+        assert_eq!(
+            (row.upserted_at, row.upserted_log_index, row.upserted_part),
+            (5_000, 2, 0)
+        );
         let tombstone = stored_widget(&db, 11).expect("tombstone");
         assert_eq!(
-            (tombstone.upserted_at, tombstone.upserted_log_index),
-            (6_000, 3)
+            (
+                tombstone.upserted_at,
+                tombstone.upserted_log_index,
+                tombstone.upserted_part
+            ),
+            (6_000, 3, 1)
         );
 
         apply(&db, 4, &bundle::encode(&widgets_chunk(7_000, 10)));
@@ -5719,8 +5758,9 @@ mod tests {
     }
 
     /// Absolute mode sets `deleteAfter` on live rows and `tombstonePurgeAfter` on tombstones, and
-    /// leaves a class alone when its field is absent. Rows written at or after the
-    /// `topic.changed` keep the TTL they were written with.
+    /// leaves a class alone when its field is absent. The bound is the `topic.changed`'s own
+    /// position: a row from an earlier part of its entry is recalculated, and rows written at or
+    /// after it, a later part of the same entry included, keep the TTL they were written with.
     #[test]
     fn an_absolute_recalculation_sets_projection_rows_and_tombstones() {
         let db = store_with_widgets_and_tombstone_ttl(Some(60_000), Some(5_000));
@@ -5729,18 +5769,33 @@ mod tests {
         apply_parts(
             &db,
             4,
-            vec![recalculating(
-                15,
-                "widgets",
-                Some(60_000),
-                serde_json::json!({ "mode": "absolute", "deleteAfter": 777 }),
-                serde_json::json!({}),
-            )],
+            vec![
+                upserted(13, 1, "{}"),
+                recalculating(
+                    15,
+                    "widgets",
+                    Some(60_000),
+                    serde_json::json!({ "mode": "absolute", "deleteAfter": 777 }),
+                    serde_json::json!({}),
+                ),
+                upserted(14, 1, "{}"),
+            ],
         );
         apply_parts(&db, 5, vec![upserted(12, 1, "{}")]);
-        recalc_chunk(&db, 6, 4, 1, None);
-        recalc_chunk(&db, 7, 4, 1, None);
+        for log_index in 6..=8 {
+            recalc_chunk_at(&db, log_index, (4, 1), 1, None);
+        }
         assert_eq!(stored_widget(&db, 10).expect("row").delete_after, Some(777));
+        assert_eq!(
+            stored_widget(&db, 13).expect("earlier part").delete_after,
+            Some(777),
+            "a row from an earlier part of the topic.changed entry is recalculated"
+        );
+        assert_eq!(
+            stored_widget(&db, 14).expect("later part").delete_after,
+            Some(INGESTED_AT + 60_000),
+            "a row from a later part of the topic.changed entry is left alone"
+        );
         assert_eq!(
             stored_widget(&db, 11).expect("tombstone").delete_after,
             Some(INGESTED_AT + 5_000),
@@ -5755,7 +5810,7 @@ mod tests {
 
         apply_parts(
             &db,
-            8,
+            9,
             vec![recalculating(
                 16,
                 "widgets",
@@ -5764,7 +5819,7 @@ mod tests {
                 serde_json::json!({}),
             )],
         );
-        recalc_chunk(&db, 9, 8, 10, None);
+        recalc_chunk(&db, 10, 9, 10, None);
         assert_eq!(stored_widget(&db, 10).expect("row").delete_after, Some(777));
         assert_eq!(
             stored_widget(&db, 11).expect("tombstone").delete_after,

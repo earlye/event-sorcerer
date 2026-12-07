@@ -1969,6 +1969,7 @@ pub(crate) mod tests {
             deleted_by: (n == 5).then(|| uuid::Uuid::from_bytes([n; 16]).to_string()),
             upserted_at: i64::from(n) * 1_000,
             upserted_log_index: u64::from(n) * 10,
+            upserted_part: u32::from(n),
         }
     }
 

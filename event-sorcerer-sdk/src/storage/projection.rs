@@ -16,11 +16,11 @@
 //! ([`expire`], ADR 0018), and a tombstone that passes the type's tombstone TTL is deleted.
 //!
 //! A table has an `id` primary key and a nullable `delete_after`, indexed with `id` for
-//! [`expire`]'s `(delete_after, id)` order. Every row also records `upserted_at` and
-//! `upserted_log_index`: the ingestion stamp and log index of the entry that last wrote it, an
-//! upsert, a delete or an expiry. A `topic.changed { recalculateExisting }` recomputes a row's
-//! `delete_after` from `upserted_at`, and leaves alone the rows written at or after its own log
-//! index ([`recalc_page`]).
+//! [`expire`]'s `(delete_after, id)` order. Every row also records `upserted_at`,
+//! `upserted_log_index` and `upserted_part`: the ingestion stamp of the entry that last wrote it,
+//! an upsert, a delete or an expiry, and the position of the part that did. A
+//! `topic.changed { recalculateExisting }` recomputes a row's `delete_after` from `upserted_at`,
+//! and leaves alone the rows written at or after its own position ([`recalc_page`]).
 //!
 //! Every function that names a projection table takes a [`ProjectionType`], whose name has been
 //! checked, so the table name it interpolates is always a plain identifier.
@@ -57,18 +57,19 @@ pub struct ProjectionRow {
     pub upserted_at: i64,
     /// The log index of the entry that wrote the row.
     pub upserted_log_index: u64,
+    /// The part of that entry that wrote the row.
+    pub upserted_part: u32,
 }
 
 impl ProjectionRow {
-    /// The tombstone for row `id`, left by `deleted_by` and expiring at `delete_after`, written
-    /// by the entry at `upserted_log_index` stamped `upserted_at`.
+    /// The tombstone for row `id`, left by `deleted_by`, expiring at `delete_after`, and written
+    /// by `written_by`.
     fn tombstone(
         id: String,
         source_index: u64,
         deleted_by: &str,
         delete_after: Option<i64>,
-        upserted_at: i64,
-        upserted_log_index: u64,
+        written_by: WrittenBy,
     ) -> Self {
         Self {
             id,
@@ -77,8 +78,9 @@ impl ProjectionRow {
             body: Vec::new(),
             delete_after,
             deleted_by: Some(deleted_by.to_string()),
-            upserted_at,
-            upserted_log_index,
+            upserted_at: written_by.at,
+            upserted_log_index: written_by.log_index,
+            upserted_part: written_by.part,
         }
     }
 }
@@ -174,7 +176,8 @@ fn create_sql(table: &str) -> String {
              delete_after INTEGER, \
              deleted_by TEXT, \
              upserted_at INTEGER NOT NULL, \
-             upserted_log_index INTEGER NOT NULL \
+             upserted_log_index INTEGER NOT NULL, \
+             upserted_part INTEGER NOT NULL \
          ); \
          CREATE INDEX IF NOT EXISTS {table}_delete_after_id ON {table} (delete_after, id);"
     )
@@ -227,7 +230,7 @@ pub(crate) fn put_row(
     row: ProjectionRow,
 ) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT OR REPLACE INTO {} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO {} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         projection_type.table()
     ))?)?;
     for (index, value) in row_values(row)?.into_iter().enumerate() {
@@ -237,7 +240,7 @@ pub(crate) fn put_row(
 }
 
 /// The values of [`ROW_COLUMNS`], in order.
-fn row_values(row: ProjectionRow) -> Result<[Value; 8], LimboError> {
+fn row_values(row: ProjectionRow) -> Result<[Value; 9], LimboError> {
     Ok([
         Value::build_text(row.id),
         source_index_value(row.source_index)?,
@@ -247,6 +250,7 @@ fn row_values(row: ProjectionRow) -> Result<[Value; 8], LimboError> {
         deleted_by_value(row.deleted_by),
         Value::from_i64(row.upserted_at),
         Value::from_i64(row.upserted_log_index as i64),
+        Value::from_i64(row.upserted_part as i64),
     ])
 }
 
@@ -274,12 +278,13 @@ pub fn upsert_row(
     Ok(true)
 }
 
-/// The entry that writes a row: its ingestion stamp and its log index, which the row records as
-/// `upserted_at` and `upserted_log_index`.
+/// The part that writes a row: its entry's ingestion stamp and its position, which the row
+/// records as `upserted_at`, `upserted_log_index` and `upserted_part`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WrittenBy {
     pub at: i64,
     pub log_index: u64,
+    pub part: u32,
 }
 
 /// Replaces row `id` with a tombstone that records `source_index` and `deleted_by`, expires at
@@ -309,8 +314,7 @@ pub fn delete_row(
             source_index,
             deleted_by,
             delete_after,
-            written_by.at,
-            written_by.log_index,
+            written_by,
         ),
     )?;
     Ok(true)
@@ -342,8 +346,9 @@ impl std::fmt::Display for NoSuchTable {
 /// or never, and is returned as a [`ProjectionWrite::Deleted`] in that order. A tombstone is
 /// deleted and not returned. The rows are picked before any is changed, so a chunk never deletes
 /// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
-/// yet due at this cutoff. A new tombstone records `cutoff` as its `upserted_at` and `log_index`,
-/// the chunk's own, as its `upserted_log_index`: its `delete_after` derives from them.
+/// yet due at this cutoff. A new tombstone records `cutoff` as its `upserted_at` and
+/// `(log_index, part)`, the chunk's own position, as its `upserted_log_index` and
+/// `upserted_part`: its `delete_after` derives from them.
 ///
 /// A missing table is a [`NoSuchTable`]. Passing the registry's own type is an error, not a
 /// rejection, so a caller inside `apply()` must refuse the registry first, as
@@ -354,7 +359,7 @@ pub fn expire(
     cutoff: i64,
     max_events: u64,
     tombstone_ttl_millis: Option<i64>,
-    log_index: u64,
+    (log_index, part): (u64, u32),
 ) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
     refuse_registry(projection_type)?;
     let table = projection_type.table();
@@ -394,8 +399,11 @@ pub fn expire(
                 source_index,
                 bundle::ES_TTL_TIME_CHECK,
                 tombstone_delete_after,
-                cutoff,
-                log_index,
+                WrittenBy {
+                    at: cutoff,
+                    log_index,
+                    part,
+                },
             ),
         )?;
         writes.push(ProjectionWrite::Deleted {
@@ -417,9 +425,9 @@ pub struct RecalcRow {
 }
 
 /// The next rows of `projection_type` that a TTL recalculation recomputes: at most `limit` rows
-/// whose id is after `after` and whose `upserted_log_index` is below `bound`, in id order. `live`
-/// and `tombstones` say which rows to include. A row written at or after `bound` already has the
-/// new TTL, so it is left out.
+/// whose id is after `after` and whose `(upserted_log_index, upserted_part)` is below `bound`, in
+/// id order. `live` and `tombstones` say which rows to include. `bound` is the position of the
+/// `topic.changed`: a row written at or after it already has the new TTL, so it is left out.
 ///
 /// A plain bounded `SELECT`; the caller computes each row's new `delete_after` and writes it with
 /// [`set_delete_after`]. The registry's own type is refused.
@@ -427,7 +435,7 @@ pub fn recalc_page(
     conn: &Conn,
     projection_type: &ProjectionType,
     after: Option<&str>,
-    bound: u64,
+    (bound_log_index, bound_part): (u64, u32),
     (live, tombstones): (bool, bool),
     limit: u64,
 ) -> Result<Vec<RecalcRow>, LimboError> {
@@ -438,10 +446,11 @@ pub fn recalc_page(
         (false, true) => " AND deleted_by IS NOT NULL",
         (false, false) => return Ok(Vec::new()),
     };
-    let after_clause = if after.is_some() { " AND id > ?3" } else { "" };
+    let after_clause = if after.is_some() { " AND id > ?5" } else { "" };
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT id, upserted_at, deleted_by FROM {} \
-          WHERE upserted_log_index < ?2{class}{after_clause} \
+          WHERE (upserted_log_index < ?2 \
+                 OR (upserted_log_index = ?3 AND upserted_part < ?4)){class}{after_clause} \
           ORDER BY id LIMIT ?1",
         projection_type.table()
     ))?)?;
@@ -449,12 +458,12 @@ pub fn recalc_page(
         position(1),
         Value::from_i64(i64::try_from(limit).unwrap_or(i64::MAX)),
     )?;
-    stmt.bind_at(
-        position(2),
-        Value::from_i64(i64::try_from(bound).unwrap_or(i64::MAX)),
-    )?;
+    let bound_log_index = Value::from_i64(i64::try_from(bound_log_index).unwrap_or(i64::MAX));
+    stmt.bind_at(position(2), bound_log_index.clone())?;
+    stmt.bind_at(position(3), bound_log_index)?;
+    stmt.bind_at(position(4), Value::from_i64(bound_part as i64))?;
     if let Some(after) = after {
-        stmt.bind_at(position(3), Value::build_text(after.to_string()))?;
+        stmt.bind_at(position(5), Value::build_text(after.to_string()))?;
     }
     let mut out = Vec::new();
     stmt.run_with_row_callback(|row| {
@@ -487,7 +496,8 @@ pub fn set_delete_after(
 }
 
 const ROW_COLUMNS: &str =
-    "id, source_index, headers, body, delete_after, deleted_by, upserted_at, upserted_log_index";
+    "id, source_index, headers, body, delete_after, deleted_by, upserted_at, upserted_log_index, \
+     upserted_part";
 
 /// The condition that leaves tombstones out.
 const LIVE: &str = "deleted_by IS NULL";
@@ -528,6 +538,7 @@ fn row_at(row: &turso_core::Row, first: usize) -> Result<ProjectionRow, LimboErr
         deleted_by,
         upserted_at: row.get::<i64>(first + 6)?,
         upserted_log_index: row.get::<i64>(first + 7)? as u64,
+        upserted_part: row.get::<i64>(first + 8)? as u32,
     })
 }
 
@@ -638,6 +649,7 @@ pub fn create_staging(conn: &Conn) -> Result<(), LimboError> {
              deleted_by TEXT, \
              upserted_at INTEGER NOT NULL, \
              upserted_log_index INTEGER NOT NULL, \
+             upserted_part INTEGER NOT NULL, \
              PRIMARY KEY (projection_type, id) \
          )"
     ))?)
@@ -654,7 +666,7 @@ pub fn stage(
     let mut stmt = conn.prepare(Sql::new(format!(
         "INSERT OR REPLACE INTO {STAGING_TABLE} \
              (projection_type, {ROW_COLUMNS}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ))?)?;
     stmt.bind_at(
         position(1),
@@ -732,6 +744,7 @@ mod tests {
             deleted_by: None,
             upserted_at: 0,
             upserted_log_index: 0,
+            upserted_part: 0,
         }
     }
 
@@ -740,6 +753,7 @@ mod tests {
     const BY: WrittenBy = WrittenBy {
         at: 0,
         log_index: 0,
+        part: 0,
     };
 
     #[test]

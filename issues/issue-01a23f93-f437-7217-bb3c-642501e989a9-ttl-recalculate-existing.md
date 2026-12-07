@@ -72,8 +72,9 @@ content-type: application/json
 ### Schema
 
 - `{type}_projections` gains `upserted_at` (the upsert entry's
-  `ingested_at`) and `upserted_log_index`. There are no production
-  databases, so old rows need no fallback.
+  `ingested_at`), `upserted_log_index` and `upserted_part`: the
+  position `(log_index, part)` of the part that wrote the row. There are
+  no production databases, so old rows need no fallback.
 - A new `es_ttl_recalcs` table holds one row for each ongoing
   recalculation.
   - Its key is `(log_index, part)` of the `topic.changed` entry.
@@ -96,12 +97,16 @@ content-type: application/json
     and stores `topic.ttl_recalc_completed`, as `events.evict_completed`
     does for purges.
 - **Cursor and upper bound:**
+  - The upper bound is the `topic.changed` event's own position
+    `(log_index, part)`. Rows from earlier parts of the same bundle
+    were ingested before the change, so they are recalculated.
   - Events use the cursor `(log_index, part)` within the topic, with
     the existing `(topic, log_index)` index. Rows at or after the
-    `topic.changed` entry's log index are skipped, because they already
-    have the new TTL.
-  - Projections use a cursor by `id`. Rows whose `upserted_log_index`
-    is at or after the bound are skipped.
+    `topic.changed` event's position `(log_index, part)` are skipped,
+    because they already have the new TTL.
+  - Projections use a cursor by `id`. Rows whose
+    `(upserted_log_index, upserted_part)` is at or after the bound
+    position are skipped.
 - **Proposer:** `TtlManager::run_once` proposes recalculation chunks
   first, oldest row first, and then runs its eviction sweeps in the
   same pass. Rows that a recalculation makes due are evicted in that
@@ -187,3 +192,11 @@ content-type: application/json
   older one. Rejected: a sibling `RecalcManager` (more code, and still
   no wake), and cancelling older recalculations (needs per-field
   logic).
+
+### 2026-12-07
+
+- Correction: the upper bound is the `topic.changed` event's position
+  `(log_index, part)`, not its log index alone, because rows from
+  earlier parts of the same bundle were ingested before the change and
+  must be recalculated. Projection rows gain `upserted_part` so that
+  they can be bounded on the pair.
