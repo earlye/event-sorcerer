@@ -1,4 +1,4 @@
-# Give system topics a namespace or a reserved prefix
+# Give topics a namespace, as a dotted prefix in their name
 
 ## Context
 
@@ -7,34 +7,68 @@ Raised during the grill of
 which kept the health projection's name as `health` for now.
 
 The metrics crate (`event-sorcerer-sdk-metrics`, ADR 0014, External tier)
-writes two topics with plain names: `metrics` (samples) and `health` (the
+wrote two topics with plain names: `metrics` (samples) and `health` (the
 health projection). A user's application could want its own topic named
-`metrics` or `health`, and the two would collide.
+`metrics` or `health`, and the two would collide. Future system crates,
+community crates and user crates have the same problem, so each needs a
+namespace of its own.
 
-The user asked whether system projections should use a prefix such as
-`es_health`, or whether topics need a `{ namespace }` attribute.
+The decision is recorded in
+`docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`.
 
-- `es_*` and `sqlite_*` are reserved for the core by the topic-name rule
-  (`check_projection_type_name` and `check_topic_name` in `event-sorcerer-sdk/src/topic.rs`). The metrics crate is not
-  core, so `es_health` would blur what that reservation means and would
-  need an exception to the rule.
-- A `{ namespace }` attribute on topics would solve the collision properly,
-  but it touches the registry schema, the name rule, and the
-  `/topics/v1/{group}/{topic}` routes.
-- A cheaper choice is a non-reserved prefix convention, such as
-  `metrics_*` (for example `metrics_health`).
+## Decided plan
 
-Whatever is decided applies to both `metrics` and `health`.
+- **The namespace is part of the name**, as `{namespace}.{name}` (for
+  example `metrics.health`). A name without a dot is in the user's
+  default namespace. `es` is the core's namespace. The `es-topic`
+  header, the registry key, the event store's `topic` column and the
+  `/topics/v1/{group}/{topic}` routes keep a single string.
+- **Projection-type names** are `name` or `ns.name`, with at most one
+  dot. Each segment matches `^[a-z][a-z0-9_]*$`, and the whole name is
+  at most 63 characters (`MAX_PROJECTION_TYPE_LEN`). The reserved
+  prefixes (`es`/`es_*` and `sqlite`/`sqlite_*`) apply to the namespace
+  of a dotted name and to an undotted name itself, so that no user type
+  can name a table under `es_`, `es.` or `sqlite_`. Only
+  `ProjectionType::registry()` names the registry.
+- **Plain topics** accept any non-empty string, except a name under
+  `es.` that is not a core topic (`es.evict`, `es.topics`). The check
+  runs on `topic.created` and `topic.changed` bodies and on the
+  `es-topic` of every event that `apply()` stores, so that publishing
+  cannot auto-create a registry row in the core's namespace.
+- **SQL names projection tables by quoted identifiers.** The table for
+  `metrics.health` is `"metrics.health_projections"`.
+  `ProjectionType::table()` returns a `ProjectionTable` whose `Display`
+  is the quoted identifier; `event_store::count` and
+  `event_store::probe` quote the unquoted names that they take.
+  `turso-conformance/tests/claim_quoted_dotted_table_names.rs` pins
+  that Turso treats a quoted name with a dot as one identifier.
+- **The registry moves into the core's namespace**: `es_topics` becomes
+  `es.topics`, with the table `"es.topics_projections"`. Both dev
+  bootstrap bundles declare `es.topics`. The db freshness check treats
+  tables under `es.` as core tables, as it does those under `es_`.
+- **The metrics crate's topics** become `metrics.samples`
+  (`METRICS_TOPIC`) and `metrics.health` (`HEALTH_TOPIC`). A crate
+  claims its namespace by its name, by convention; the name rule does
+  not enforce it.
+- **No migration or compatibility shim.** A store written before the
+  change holds `es_topics_projections`, an `es_` table that the new
+  build does not know, so the freshness check refuses to open it.
 
 ## Relevant files
 
-- `check_projection_type_name` and `check_topic_name` in `event-sorcerer-sdk/src/topic.rs` — topic-name rule and reserved
-  prefixes.
-- `event-sorcerer-sdk-metrics/src/health.rs` — `HEALTH_TOPIC`.
-- `event-sorcerer-sdk-metrics/src/sample.rs` — the `metrics` topic name.
-- `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
-- `docs/adr/0010-*.md` — topics and projection types are one concept.
-- `docs/adr/0013-*.md` — the reserved topic registry.
+- `check_projection_type_name`, `check_topic_name`, `is_core_topic`,
+  `ProjectionTable` and `quote_identifier` in
+  `event-sorcerer-sdk/src/topic.rs`.
+- `create_sql` and the other statements in
+  `event-sorcerer-sdk/src/storage/projection.rs`.
+- `count` and `probe` in `event-sorcerer-sdk/src/storage/event_store.rs`.
+- `store_event` in `event-sorcerer-sdk/src/storage/demux.rs`.
+- `classify_schema` in `event-sorcerer-sdk/src/storage/turso_db.rs`.
+- `event-sorcerer-sdk-metrics/src/health.rs` (`HEALTH_TOPIC`) and
+  `event-sorcerer-sdk-metrics/src/sample.rs` (`METRICS_TOPIC`).
+- `dev-single/bootstrap.bundle` and `dev-cluster/bootstrap.bundle`.
+- `docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`, which
+  amends ADR 0010, ADR 0013 and ADR 0014.
 
 ## Grill Log
 

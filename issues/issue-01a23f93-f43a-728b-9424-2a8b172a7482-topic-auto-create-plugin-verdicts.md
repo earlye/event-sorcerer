@@ -7,7 +7,7 @@ Split out of
 by its 2026-12-03 grill.
 
 Publishing to an unknown topic creates the topic. When the group has a
-topic registry (`es_topics`, table `es_topics_projections`), `apply()`
+topic registry (`es.topics`, table `"es.topics_projections"`), `apply()`
 writes a registry row for it. The settled design says that the
 safeguard is a plugin verdict, not a requirement to declare the topic
 first. For example, an RBAC plugin may say "this actor may not create

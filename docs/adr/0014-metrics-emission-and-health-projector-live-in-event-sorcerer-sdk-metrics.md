@@ -10,6 +10,12 @@ The "current health" projector lives in the same crate, beside the emitter, as a
 piece. It stays External tier. Our `api` only starts both pieces for each group it hosts and
 serves the projection through its ordinary routes.
 
+Amended by `docs/adr/0019-topics-are-namespaced-by-a-dotted-prefix.md`:
+the crate's topics are now in its own namespace, `metrics`. The samples
+topic is `metrics.samples` and the health projection type is
+`metrics.health`. The rest of this ADR still says `metrics` and
+`health`, and `es_topics` for the registry, which is now `es.topics`.
+
 The first version needs no new hook in the SDK: `node.raft` (openraft's metrics watch channel),
 `node.submit_bundle()` and `node.read_after()` are public. A hook trait is
 added only for values that the public API cannot see, such as storage write rates.
