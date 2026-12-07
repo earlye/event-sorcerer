@@ -17,7 +17,7 @@ Rows that the old leader had not yet pushed can be lost when the
 leader changes.
 
 Settled while grilling
-`issues/issue-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`
+`issues/resolved/resolved-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`
 (2026-12-05).
 
 ## Considered Options
