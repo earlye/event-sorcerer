@@ -973,7 +973,8 @@ mod tests {
                 "{report}"
             );
         }
-        let near = ack_part("test.happened", "es.ack");
+        // Not `es.ack`: every other name under `es.` is refused as reserved for the core.
+        let near = ack_part("test.happened", "acks");
         assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
     }
 
