@@ -41,3 +41,18 @@ ordered correctly. That has not been checked.
 - `event-sorcerer-sdk-metrics/src/health.rs` — `ActivePredicate`,
   `while_leader()`, `always()`, `spawn_health_projector`.
 - `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md`
+
+## Grill Log
+
+### 2026-12-07
+
+- Q: Where should the projector run, and how do its writes reach the
+  leader? — A: On every member, with `always()`, writing through
+  `HttpForwarder` (the emitter's path). The apply-side guard in `upsert_row`
+  (`event-sorcerer-sdk/src/storage/projection.rs`) already drops any write
+  whose `es-source-index` is not newer than the stored row's, and
+  `store_projection_entry` (`demux.rs`) already treats that as the ordinary
+  race between projector replicas. Rows carry no projector-node data, so the
+  doc comment's reason for leader-only no longer holds. Rejected: computing
+  on every member but writing only while leading, which saves write traffic
+  but leaves followers computing verdicts they never publish.
