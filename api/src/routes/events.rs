@@ -29,6 +29,13 @@
 //! limits, the allow-list, Gate 1) is a 400, or a 413 for a body over the transport limit, and
 //! nothing reaches the RAFT log. A member that is not the leader answers 503.
 //!
+//! A bundle of projection writes to types registered with `consensus: bypass` is a bypassed
+//! write (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`): the leader stores
+//! it without proposing it and answers once it has committed locally, with the same response
+//! parts. Like a consensus write, it must go to the leader, and any other member answers 503. A
+//! bundle that mixes such parts with any other part is a 400 that names the bypass parts, even
+//! with `es-atomic: false`.
+//!
 //! `es-get-duplicate-position` stays in the replicated entry, as `es-atomic` does. It is an outer
 //! header, so no stored event carries it, and `apply()` ignores it.
 

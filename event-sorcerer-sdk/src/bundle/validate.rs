@@ -413,8 +413,9 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// ([`crate::topic::gate_one_checks`]), that every projection write
 /// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
 /// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`] other than
-/// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`], and that no
-/// `projection-entry.upserted` carries [`ES_DELETED_BY`]. Adding a check here cannot change how
+/// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`] or
+/// [`super::ES_CONSENSUS`], and that no `projection-entry.upserted` carries [`ES_DELETED_BY`].
+/// Adding a check here cannot change how
 /// an existing log entry replays. A new check goes here, not in
 /// [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
@@ -443,6 +444,15 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                     format!(
                         "{ES_TTL} is not accepted on a projection write: a row's lifetime comes \
                          from its projection type"
+                    ),
+                ));
+            }
+            if part.headers.contains(super::ES_CONSENSUS) {
+                out.push(Rejection::part(
+                    index,
+                    format!(
+                        "{} is set by the server on a bypassed write and must not be supplied",
+                        super::ES_CONSENSUS
                     ),
                 ));
             }
@@ -1323,6 +1333,25 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         let mut ordinary = good_part();
         ordinary.headers.push(ES_TTL, "1000");
         assert!(check(&Bundle::single(ordinary)).is_ok());
+    }
+
+    /// Only the server marks a row as a bypassed write, so a projection write may not carry
+    /// `es-consensus`.
+    #[test]
+    fn a_projection_write_may_not_carry_es_consensus() {
+        use crate::bundle::{ES_CONSENSUS, ES_CONSENSUS_BYPASS};
+        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
+            let mut part = projection_entry(kind, Some("1"));
+            part.headers.push(ES_CONSENSUS, ES_CONSENSUS_BYPASS);
+            let report = check(&Bundle::single(part.clone())).expect_err("should reject");
+            assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+            assert!(reasons(&report)[0].contains(ES_CONSENSUS), "{kind}");
+            assert!(
+                structural_checks(&Bundle::single(part)).is_empty(),
+                "{kind}"
+            );
+        }
     }
 
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.

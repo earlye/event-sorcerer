@@ -484,6 +484,7 @@ fn store_event(
                 as_projection: false,
                 ttl_millis: None,
                 tombstone_ttl_millis: None,
+                consensus: topic::Consensus::Required,
             },
             log_index,
             writes,
@@ -493,29 +494,53 @@ fn store_event(
 }
 
 /// Apply a `projection-entry.upserted` or `projection-entry.deleted` to its topic's projection
-/// table, under the ordering guard, and append the change to `writes` if it made one.
+/// table, under the ordering guard, and append the change to `writes` if it made one. See
+/// [`store_projection_entry`] for what it writes and when it is rejected.
 ///
-/// Rejected when [`bundle::ES_SOURCE_INDEX`] is missing or malformed, or a delete's
-/// [`bundle::ES_DELETED_BY`] is, which Gate 1 already refuses; when the topic is not a projection
-/// type; and when it is the registry, which only the topic control events write. A write that
-/// loses the guard is Applied and changes nothing: it is the ordinary race between projector
-/// replicas, and harmless because every upsert replaces the whole entity.
-///
-/// An upserted row keeps the part's headers other than [`topic::REBUILT_HEADERS`], which every
-/// read writes again, and expires at the entry's ingestion stamp plus the topic's TTL, if it has
-/// one. The group's governing TTL is the event-window ceiling and does not apply
-/// (`vision.md#two-ttls`). A delete leaves a tombstone, which expires at the entry's ingestion
-/// stamp plus the type's tombstone TTL, or never when the type has none, whatever its TTL.
+/// A write to a type with `consensus: bypass` that reaches the log is applied like any other, and
+/// its row does not carry [`bundle::ES_CONSENSUS`]. The leader sends such a write through the log
+/// when its registry did not yet list the type as `bypass` as the bundle arrived.
 fn apply_projection_entry(
     conn: &Conn,
     entry: Entry,
     part: Part<'_>,
     writes: &mut Vec<ProjectionWrite>,
 ) -> Result<Outcome, LimboError> {
+    Ok(
+        match store_projection_entry(conn, entry.ingested_at, part, false, writes)? {
+            Ok(_) => Outcome::Applied,
+            Err(reason) => Outcome::Rejected(reason),
+        },
+    )
+}
+
+/// Store a projection write in its topic's projection table, under the ordering guard, stamped
+/// at `ingested_at`. When it changes the table, the change is appended to `writes` and the stored
+/// row, live or a tombstone, is returned with its type. The error is a rejection reason.
+///
+/// Rejected when [`bundle::ES_SOURCE_INDEX`] is missing or malformed, or a delete's
+/// [`bundle::ES_DELETED_BY`] is, which Gate 1 already refuses; when the topic is not a projection
+/// type; and when it is the registry, which only the topic control events write. A write that
+/// loses the guard changes nothing and is not a rejection: it is the ordinary race between
+/// projector replicas, and harmless because every upsert replaces the whole entity.
+///
+/// An upserted row keeps the part's headers other than [`topic::REBUILT_HEADERS`], which every
+/// read writes again, and expires at `ingested_at` plus the topic's TTL, if it has one. The
+/// group's governing TTL is the event-window ceiling and does not apply (`vision.md#two-ttls`). A
+/// delete leaves a tombstone, which expires at `ingested_at` plus the type's tombstone TTL, or
+/// never when the type has none, whatever its TTL. When `bypassed`, the row or tombstone also
+/// carries [`bundle::ES_CONSENSUS`].
+fn store_projection_entry(
+    conn: &Conn,
+    ingested_at: i64,
+    part: Part<'_>,
+    bypassed: bool,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<Result<Option<(ProjectionType, ProjectionRow)>, String>, LimboError> {
     let kind = part.headers.get(bundle::ES_EVENT_KIND).unwrap_or_default();
     let source_index = match topic::source_index(&part.headers) {
         Ok(source_index) => source_index,
-        Err(e) => return Ok(Outcome::Rejected(e)),
+        Err(e) => return Ok(Err(e)),
     };
     let topic = part.headers.get(bundle::ES_TOPIC).unwrap_or_default();
     let Some(registry::TopicEntry {
@@ -525,12 +550,12 @@ fn apply_projection_entry(
         ..
     }) = registry::lookup(conn, topic)?
     else {
-        return Ok(Outcome::Rejected(format!(
+        return Ok(Err(format!(
             "{kind} needs a projection type, and topic {topic:?} is not one"
         )));
     };
     if projection_type.is_registry() {
-        return Ok(Outcome::Rejected(format!(
+        return Ok(Err(format!(
             "{projection_type} is written only by {} and {}",
             topic::TOPIC_CREATED,
             topic::TOPIC_CHANGED
@@ -542,58 +567,117 @@ fn apply_projection_entry(
         .unwrap_or_default()
         .to_string();
 
-    if kind == topic::PROJECTION_ENTRY_DELETED {
+    let row = if kind == topic::PROJECTION_ENTRY_DELETED {
         let deleted_by = match topic::deleted_by(&part.headers) {
             Ok(deleted_by) => deleted_by,
-            Err(e) => return Ok(Outcome::Rejected(e)),
+            Err(e) => return Ok(Err(e)),
         };
-        let delete_after = tombstone_ttl_millis.map(|ttl| entry.ingested_at.saturating_add(ttl));
-        if projection::delete_row(
-            conn,
-            &projection_type,
-            &id,
+        let delete_after = tombstone_ttl_millis.map(|ttl| ingested_at.saturating_add(ttl));
+        ProjectionRow::tombstone(id, source_index, &deleted_by, delete_after, bypassed)
+    } else {
+        let mut kept = Headers::new();
+        for (name, value) in part.headers.iter() {
+            let rebuilt = topic::REBUILT_HEADERS
+                .iter()
+                .any(|rebuilt| name.eq_ignore_ascii_case(rebuilt));
+            if !rebuilt {
+                kept.push(name.to_string(), value.to_string());
+            }
+        }
+        if bypassed {
+            projection::mark_bypassed(&mut kept);
+        }
+        let headers = match serde_json::to_vec(&kept) {
+            Ok(headers) => headers,
+            Err(e) => return Ok(Err(format!("headers are not encodable: {e}"))),
+        };
+        ProjectionRow {
+            id,
             source_index,
-            &deleted_by,
-            delete_after,
-        )? {
-            writes.push(ProjectionWrite::Deleted {
-                projection_type,
-                id,
-                source_index,
-                deleted_by,
-            });
+            headers,
+            body: part.body.into_owned(),
+            delete_after: ttl_millis.map(|ttl| ingested_at.saturating_add(ttl)),
+            deleted_by: None,
         }
-        return Ok(Outcome::Applied);
+    };
+    if !projection::upsert_row(conn, &projection_type, row.clone())? {
+        return Ok(Ok(None));
     }
+    writes.push(ProjectionWrite::stored(
+        projection_type.clone(),
+        row.clone(),
+        bypassed,
+    ));
+    Ok(Ok(Some((projection_type, row))))
+}
 
-    let mut kept = Headers::new();
-    for (name, value) in part.headers.iter() {
-        let rebuilt = topic::REBUILT_HEADERS
-            .iter()
-            .any(|rebuilt| name.eq_ignore_ascii_case(rebuilt));
-        if !rebuilt {
-            kept.push(name.to_string(), value.to_string());
+/// Store a bundle of bypassed writes on the leader, outside the log, inside `tx`
+/// (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`). Every part must be a
+/// projection write to a type with `consensus: bypass`, and `bundle` must carry the leader's
+/// stamps; the node's publish path checks the one and adds the other.
+///
+/// Each part is stored as [`store_projection_entry`] stores it, with [`bundle::ES_CONSENSUS`].
+/// `es-atomic` governs rejections as it does in `apply()`: in an atomic bundle, one rejected part
+/// rolls back every part. Appends to `writes` the changes to announce once `tx` commits, and
+/// returns the response, which reports `index` as its log index, with the rows that changed, to
+/// push to the followers.
+pub(crate) fn store_bypassed(
+    tx: &mut Tx,
+    index: u64,
+    bundle: Bundle<'_>,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<(AppResponse, Vec<(ProjectionType, ProjectionRow)>), LimboError> {
+    let ingested_at = match outer_millis(&bundle, bundle::ES_INGESTED_AT) {
+        Ok(Some(at)) => at,
+        Ok(None) => {
+            return Err(LimboError::InternalError(format!(
+                "a bypassed write has no {}",
+                bundle::ES_INGESTED_AT
+            )))
         }
-    }
-    let headers = match serde_json::to_vec(&kept) {
-        Ok(headers) => headers,
-        Err(e) => return Ok(Outcome::Rejected(format!("headers are not encodable: {e}"))),
+        Err(reason) => return Err(LimboError::InternalError(reason)),
     };
-    let row = ProjectionRow {
-        id,
-        source_index,
-        headers,
-        body: part.body.into_owned(),
-        delete_after: ttl_millis.map(|ttl| entry.ingested_at.saturating_add(ttl)),
-        deleted_by: None,
-    };
-    if projection::upsert_row(conn, &projection_type, row.clone())? {
-        writes.push(ProjectionWrite::Upserted {
-            projection_type,
-            row,
+    let atomic = bundle.is_atomic();
+    let savepoint = tx.savepoint()?;
+    let mut outcomes = Vec::with_capacity(bundle.parts.len());
+    let mut first_rejection = None;
+    let mut part_writes = Vec::new();
+    let mut stored = Vec::new();
+    for (part_index, part) in bundle.parts.into_iter().enumerate() {
+        let outcome =
+            match store_projection_entry(&savepoint, ingested_at, part, true, &mut part_writes)? {
+                Ok(row) => {
+                    stored.extend(row);
+                    Outcome::Applied
+                }
+                Err(reason) => {
+                    first_rejection.get_or_insert((part_index, reason.clone()));
+                    Outcome::Rejected(reason)
+                }
+            };
+        outcomes.push(PartOutcome {
+            part: part_index as u32,
+            stored: false,
+            outcome,
         });
     }
-    Ok(Outcome::Applied)
+    let (parts, stored) = match first_rejection {
+        Some((part, reason)) if atomic => {
+            savepoint.rollback()?;
+            (rolled_back(outcomes, part, &reason), Vec::new())
+        }
+        _ => {
+            savepoint.release()?;
+            writes.append(&mut part_writes);
+            (outcomes, stored)
+        }
+    };
+    let response = AppResponse {
+        index,
+        ingested_at: Some(ingested_at),
+        parts,
+    };
+    Ok((response, stored))
 }
 
 /// Is `topic` the group-topic or the evict topic (`evict::EVICT_TOPIC`)? Both exist without being
@@ -801,9 +885,9 @@ fn on_group_topic(group: GroupId, part: &Part, kind: &str, name: &str) -> Result
 ///   once;
 /// - `asProjection: true` needs a loaded registry;
 /// - a topic that already has a registry row cannot be created again with other attributes. A
-///   `topic.created` whose `asProjection`, `ttlMillis` and `tombstoneTtlMillis` all match the
-///   row is Applied as a no-op: nothing is stored, and the row keeps its source index. A writer
-///   can therefore declare its topic each time it starts. The exception is
+///   `topic.created` whose `asProjection`, `ttlMillis`, `tombstoneTtlMillis` and `consensus` all
+///   match the row is Applied as a no-op: nothing is stored, and the row keeps its source index.
+///   A writer can therefore declare its topic each time it starts. The exception is
 ///   [`topic::REGISTRY_TYPE`], which only the group's first entry can declare (ADR 0013).
 ///
 /// When the event lands, `asProjection: true` creates the type's table, and if the registry is
@@ -853,7 +937,8 @@ fn apply_topic_created(
         if let Some(existing) = registry::read_loaded(conn, &body.name)? {
             let same = existing.as_projection == projection_type.is_some()
                 && existing.ttl_millis == body.ttl_millis
-                && existing.tombstone_ttl_millis == body.tombstone_ttl_millis;
+                && existing.tombstone_ttl_millis == body.tombstone_ttl_millis
+                && existing.consensus == body.consensus;
             if same {
                 // Applied, but not stored.
                 return Ok((Outcome::Applied, false));
@@ -880,6 +965,7 @@ fn apply_topic_created(
                 as_projection: projection_type.is_some(),
                 ttl_millis: body.ttl_millis,
                 tombstone_ttl_millis: body.tombstone_ttl_millis,
+                consensus: body.consensus,
             },
             entry.log_index,
             writes,
@@ -1740,6 +1826,7 @@ mod tests {
             id: id.to_string(),
             source_index,
             deleted_by: bundle::ES_TTL_TIME_CHECK.to_string(),
+            bypassed: false,
         };
         assert_eq!(writes, vec![tombstone("a", 1), tombstone("c", 3)]);
         let conn = db.blocking_read().expect("read guard");
@@ -3256,6 +3343,7 @@ mod tests {
                 as_projection: true,
                 ttl_millis: None,
                 tombstone_ttl_millis: None,
+                consensus: topic::Consensus::Required,
             })
         );
         assert_eq!(registry_source_index(&db, topic::REGISTRY_TYPE), Some(1));
@@ -3318,6 +3406,7 @@ mod tests {
                 as_projection: true,
                 ttl_millis: None,
                 tombstone_ttl_millis: None,
+                consensus: topic::Consensus::Required,
             })
         );
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
@@ -3391,6 +3480,7 @@ mod tests {
                 as_projection: true,
                 ttl_millis: Some(60_000),
                 tombstone_ttl_millis: Some(5_000),
+                consensus: topic::Consensus::Required,
             })
         );
     }
@@ -3647,6 +3737,7 @@ mod tests {
                 as_projection: true,
                 ttl_millis: Some(60_000),
                 tombstone_ttl_millis: None,
+                consensus: topic::Consensus::Required,
             })
         );
 
@@ -3850,6 +3941,7 @@ mod tests {
                 as_projection: false,
                 ttl_millis: None,
                 tombstone_ttl_millis: None,
+                consensus: topic::Consensus::Required,
             })
         );
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
@@ -4495,6 +4587,7 @@ mod tests {
                 id: id(10),
                 source_index: 6,
                 deleted_by: deleted_by(),
+                bypassed: false,
             }]
         );
         assert_eq!(stored(&db), events_before);
@@ -4603,6 +4696,7 @@ mod tests {
             id: id(entity),
             source_index,
             deleted_by: bundle::ES_TTL_TIME_CHECK.to_string(),
+            bypassed: false,
         }
     }
 
@@ -4664,6 +4758,149 @@ mod tests {
             apply_announcing(&db, 5, &bundle::encode(&widgets_chunk(cutoff + 5_001, 10)));
         assert_eq!(writes, vec![]);
         assert_eq!(stored_widget(&db, 10), None);
+    }
+
+    /// A store with the registry and `widgets` declared with `consensus: bypass` and `ttl`.
+    fn store_with_bypassed_widgets(ttl: Option<i64>) -> Handle {
+        let db = store();
+        let mut parts = bootstrap();
+        parts.push(control(
+            1,
+            topic::TOPIC_CREATED,
+            serde_json::json!({
+                "name": "widgets",
+                "asProjection": true,
+                "ttlMillis": ttl,
+                "consensus": "bypass",
+            }),
+        ));
+        let outcomes = apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 3]);
+        db
+    }
+
+    /// Stores `parts` as one bypassed write, stamped at [`INGESTED_AT`], as the leader does.
+    fn store_bypassed_parts(
+        db: &Handle,
+        parts: Vec<Part<'static>>,
+    ) -> (AppResponse, Vec<(ProjectionType, ProjectionRow)>) {
+        let mut bundle = non_atomic(parts);
+        bundle
+            .headers
+            .set(bundle::ES_INGESTED_AT, INGESTED_AT.to_string());
+        let mut tx = db.blocking_begin().expect("begin");
+        let stored = store_bypassed(&mut tx, 1, bundle, &mut Vec::new()).expect("store");
+        tx.commit().expect("commit");
+        stored
+    }
+
+    fn consensus_header(row: &ProjectionRow) -> Option<String> {
+        let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
+        headers.get(bundle::ES_CONSENSUS).map(str::to_string)
+    }
+
+    /// `consensus` is part of the registry row, left out of its body when it is `required`, and
+    /// part of the comparison that makes a repeated `topic.created` a no-op.
+    #[test]
+    fn consensus_is_stored_in_the_registry_row_and_compared_on_re_create() {
+        let db = store_with_bypassed_widgets(None);
+        assert_eq!(
+            registry_row(&db, "widgets").map(|row| row.consensus),
+            Some(topic::Consensus::Bypass)
+        );
+        let body = |name: &str| {
+            projection::read_row(
+                &db.blocking_read().expect("read guard"),
+                &ProjectionType::registry(),
+                name,
+            )
+            .expect("read")
+            .expect("row")
+            .body
+        };
+        let widgets: serde_json::Value = serde_json::from_slice(&body("widgets")).expect("json");
+        assert_eq!(widgets["consensus"], "bypass");
+        let registry: serde_json::Value =
+            serde_json::from_slice(&body(topic::REGISTRY_TYPE)).expect("json");
+        assert!(registry.get("consensus").is_none(), "{registry}");
+        let entry = registry::lookup(&db.blocking_read().expect("read guard"), "widgets")
+            .expect("lookup")
+            .expect("entry");
+        assert_eq!(entry.consensus, topic::Consensus::Bypass);
+
+        let with_consensus = |n: u8, consensus: &str| {
+            control(
+                n,
+                topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": "widgets",
+                    "asProjection": true,
+                    "ttlMillis": null,
+                    "consensus": consensus,
+                }),
+            )
+        };
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![
+                    with_consensus(2, "bypass"),
+                    with_consensus(3, "required"),
+                ]),
+                None,
+            ),
+        );
+        assert_eq!(outcomes[0].outcome, Outcome::Applied);
+        assert!(!outcomes[0].stored);
+        assert!(rejected(&outcomes[1].outcome), "{outcomes:?}");
+        assert_eq!(
+            registry_row(&db, "widgets").map(|row| row.consensus),
+            Some(topic::Consensus::Bypass)
+        );
+        // A bypass type cannot be re-created without the field either.
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(Bundle::single(created(4, "widgets", true, None)), None),
+        );
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+    }
+
+    /// A write to a bypass type that reaches the log is applied as any other, and its row does
+    /// not carry `es-consensus`, which marks only a write that skipped the log.
+    #[test]
+    fn a_logged_write_to_a_bypass_type_is_applied_without_the_header() {
+        let db = store_with_bypassed_widgets(None);
+        let (outcomes, writes) = apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(consensus_header(&widget(&db, 10).expect("row")), None);
+    }
+
+    /// A bypassed write's row takes its `delete_after` from the stamp, carries `es-consensus`,
+    /// and expires through the log like any other row. The tombstone that expiry leaves went
+    /// through the log, so it carries no `es-consensus` and is announced as a delete that was not
+    /// bypassed.
+    #[test]
+    fn a_bypassed_row_expires_through_the_log_without_the_header() {
+        let db = store_with_bypassed_widgets(Some(100));
+        let (response, stored) = store_bypassed_parts(&db, vec![upserted(10, 5, "five")]);
+        assert_eq!(verdicts(&response.parts), vec![Outcome::Applied]);
+        assert_eq!(stored.len(), 1);
+        let row = widget(&db, 10).expect("row");
+        assert_eq!(consensus_header(&row).as_deref(), Some("bypass"));
+        assert_eq!(row.delete_after, Some(INGESTED_AT + 100));
+
+        let (result, writes) = apply_announcing(
+            &db,
+            2,
+            &bundle::encode(&widgets_chunk(INGESTED_AT + 101, 10)),
+        );
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        assert_eq!(writes, vec![expired(10, 5)]);
+        let tombstone = stored_widget(&db, 10).expect("tombstone");
+        assert_eq!(tombstone.headers, b"[]");
     }
 
     /// Without a tombstone TTL, the tombstone that expiry leaves is kept forever, as a delete's

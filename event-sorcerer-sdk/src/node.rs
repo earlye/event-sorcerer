@@ -61,6 +61,7 @@ use crate::storage::Link;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
 use crate::storage::StoredEvent;
+use crate::topic::Consensus;
 use crate::topic::ProjectionType;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
@@ -188,6 +189,9 @@ pub struct EventSorcererNode {
     /// How many [`crate::evict::PurgeManager::run`] loops are running on this node. While none
     /// is, nothing takes the cleanup step here.
     cleanup_loops: AtomicUsize,
+    /// Pushes the rows of bypassed writes to the followers. openraft owns the RAFT network's
+    /// client, so pushes have their own.
+    push_client: reqwest::Client,
 }
 
 /// Counts one running cleanup loop on a node until it is dropped, which happens when the loop's
@@ -328,6 +332,7 @@ impl EventSorcererNode {
             validators: Vec::new(),
             cleanup_requests: std::sync::Mutex::default(),
             cleanup_loops: AtomicUsize::new(0),
+            push_client: reqwest::Client::new(),
         })
     }
 
@@ -416,12 +421,136 @@ impl EventSorcererNode {
     ///
     /// See [`Self::submit_bundle`] for why Gate 1 runs before the stamps are added, and for the
     /// event kinds that neither path refuses.
+    ///
+    /// A bundle whose parts are all projection writes to types with `consensus: bypass` is a
+    /// bypassed write and is not proposed; see [`Self::submit_bypassed`]. A bundle that mixes such
+    /// parts with any other part is refused with a [`RejectionReport`] that names each bypass
+    /// part, whatever its `es-atomic`. Which types bypass is read from the registry that this
+    /// member has applied when the bundle arrives, so a write to a type that a `topic.created` in
+    /// the same bundle declares goes through the log.
     pub async fn submit_decoded(&self, submission: Submission<'_>) -> anyhow::Result<AppResponse> {
         let Submission { message, bundle } = submission;
         self.gate_one(&bundle)?;
+        if self.is_bypassed(&bundle).await? {
+            return self.submit_bypassed(bundle).await;
+        }
         let stamps = self.stamps().await?;
         self.propose(bundle::prepend_headers(&stamps, message))
             .await
+    }
+
+    /// Is `bundle` a bypassed write: is every part a projection write to a type that the applied
+    /// registry lists with `consensus: bypass`? Refuses a bundle in which only some parts are.
+    async fn is_bypassed(&self, bundle: &Bundle<'_>) -> anyhow::Result<bool> {
+        let mut bypass_types: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut bypassed = Vec::new();
+        for (index, part) in bundle.parts.iter().enumerate() {
+            if !part
+                .headers
+                .get(bundle::ES_EVENT_KIND)
+                .is_some_and(crate::topic::is_projection_entry)
+            {
+                continue;
+            }
+            let topic = part.headers.get(bundle::ES_TOPIC).unwrap_or_default();
+            let bypass = match bypass_types.get(topic) {
+                Some(bypass) => *bypass,
+                None => {
+                    let bypass = self
+                        .lookup_topic(topic)
+                        .await?
+                        .is_some_and(|entry| entry.consensus == Consensus::Bypass);
+                    bypass_types.insert(topic, bypass);
+                    bypass
+                }
+            };
+            if bypass {
+                bypassed.push((index, topic));
+            }
+        }
+        if bypassed.is_empty() {
+            return Ok(false);
+        }
+        if bypassed.len() == bundle.parts.len() {
+            return Ok(true);
+        }
+        let rejections = bypassed
+            .into_iter()
+            .map(|(index, topic)| {
+                Rejection::part(
+                    index,
+                    format!(
+                        "projection type {topic:?} has consensus \"bypass\", so its writes cannot \
+                         share a bundle with parts that go through consensus"
+                    ),
+                )
+            })
+            .collect();
+        Err(RejectionReport::new(rejections).into())
+    }
+
+    /// Stores a bypassed write on this member, which must be the leader, outside the log
+    /// (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`). Refuses with
+    /// openraft's own `ForwardToLeader`, as a proposal on a follower is refused, when this node is
+    /// not the leader.
+    ///
+    /// The bundle is stamped as a proposal is ([`Self::stamps`]) and stored in one local
+    /// transaction, following `es-atomic`. Each part's row or tombstone carries
+    /// `es-consensus: bypass`, and each write that wins the ordering guard is announced on the
+    /// projection feed once the transaction commits. The rows that changed are then pushed to
+    /// every other member, on a best-effort basis, without waiting for the pushes.
+    async fn submit_bypassed(&self, mut bundle: Bundle<'_>) -> anyhow::Result<AppResponse> {
+        self.require_leader()?;
+        for (name, value) in self.stamps().await?.iter() {
+            bundle.headers.set(name.to_string(), value.to_string());
+        }
+        let (response, rows) = self.state_machine.store_bypassed(bundle).await?;
+        if !rows.is_empty() {
+            self.push_bypassed(rows);
+        }
+        Ok(response)
+    }
+
+    /// Pushes `rows`, which a bypassed write stored here, to every other member of the current
+    /// membership, voters and learners, each on a task of its own. A push that fails is logged
+    /// and not retried: the member gets the rows back at its next checkpoint install.
+    fn push_bypassed(&self, rows: Vec<(ProjectionType, ProjectionRow)>) {
+        let body = match crate::network::frame::encode_bypassed(rows) {
+            Ok(body) => Bytes::from(body),
+            Err(e) => {
+                tracing::error!(group = %self.group_id, error = %e, "failed to encode a push of a bypassed write");
+                return;
+            }
+        };
+        let metrics = self.metrics();
+        for (&target, node) in metrics.membership_config.membership().nodes() {
+            if target == self.id {
+                continue;
+            }
+            let client = self.push_client.clone();
+            let node = node.clone();
+            let body = body.clone();
+            let group = self.group_id;
+            tokio::spawn(async move {
+                if let Err(e) = crate::network::push_bypassed(&client, target, &node, body).await {
+                    tracing::warn!(
+                        %group,
+                        member = %target,
+                        error = %e,
+                        "a bypassed write did not reach a member; its next checkpoint install brings the rows"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Stores the rows of a bypassed write that the leader pushed; see the `bypassed` peer route
+    /// (`crate::routes`). The error is a refusal reason: a row's type has no table here yet.
+    pub(crate) async fn store_pushed(
+        &self,
+        rows: Vec<(ProjectionType, ProjectionRow)>,
+    ) -> anyhow::Result<Result<(), String>> {
+        self.state_machine.store_pushed(rows).await
     }
 
     /// Runs Gate 1, stamps the bundle, and proposes it as one RAFT log entry.

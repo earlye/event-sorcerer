@@ -90,6 +90,9 @@ pub struct AppRequest {
 /// `index` is the bundle's address component — `(group, index)` addresses the bundle, and
 /// `(group, index, part)` addresses an event within it (see `CONTEXT.md`, Event position). It
 /// is held once here rather than repeated per part, since one bundle is one entry.
+///
+/// A bypassed write has no entry. Its response reports, as `index`, the last log index that the
+/// leader had applied when it stored the write, and no part of it is stored in the event store.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppResponse {
     pub index: u64,

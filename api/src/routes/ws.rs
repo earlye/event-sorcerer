@@ -90,7 +90,11 @@
 //! sent as a document shaped like the `projection-entry.upserted` that wrote it
 //! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;
-//! each carries `es-meta-sub`. A row can arrive more than once, from the current rows and from the
+//! each carries `es-meta-sub`. A row, upsert or delete that a bypassed write made also carries
+//! `es-consensus: bypass` (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`):
+//! a row and an upsert carry it among their stored headers, and a delete as its own header. The
+//! feed holds a bypassed write once the member stores it, whether the member is the leader that
+//! took the write or a follower that the leader pushed it to. A row can arrive more than once, from the current rows and from the
 //! feed. The client applies each document in the order it arrives, and skips an upsert whose
 //! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
 //! The registry type, `es_topics`, works the same way: each `topic.created`, `topic.changed` and
@@ -1242,6 +1246,7 @@ impl RowStream {
                     id,
                     source_index,
                     deleted_by,
+                    bypassed,
                 } if *projection_type == self.projection_type && row_sent(&self.phase, id) => {
                     let mut headers = topics::projection_entry_headers(
                         projection_type,
@@ -1250,6 +1255,9 @@ impl RowStream {
                         *source_index,
                     );
                     headers.push(bundle::ES_DELETED_BY, deleted_by.clone());
+                    if *bypassed {
+                        headers.push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
+                    }
                     out.push(entry_document(&self.id, &headers, &[]));
                 }
                 ProjectionWrite::Replaced => {
@@ -1715,6 +1723,7 @@ mod tests {
                         id: "orders".to_string(),
                         source_index: 1,
                         deleted_by: "x".to_string(),
+                        bypassed: false,
                     },
                     registry_upserted(registry(), "other", projection),
                     registry_upserted(registry(), "orders", events),

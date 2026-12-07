@@ -10,6 +10,9 @@
 //! peers (see `issue-019f628c-...-sdk-mountable-raft-router.md`'s Grill Log).
 //!
 //! `append` takes the framed body that [`crate::network::frame`] describes; `vote` takes JSON.
+//! `bypassed` takes the rows of a bypassed write that the leader pushes to its followers, outside
+//! the log, framed the same way
+//! (`docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`).
 //! `GET checkpoint` is the handshake of a checkpoint transfer, and `POST checkpoint` takes the
 //! stream, read as it arrives (`crate::storage::checkpoint` describes both). A body that cannot
 //! be decoded is answered with 400, which the sender reports to openraft as a network error.
@@ -72,6 +75,7 @@ pub fn raft_router(node: Arc<EventSorcererNode>) -> Router {
         .route("/append", post(append))
         .route("/vote", post(vote))
         .route("/checkpoint", get(staged_checkpoint).post(checkpoint))
+        .route("/bypassed", post(bypassed))
         .route_layer(axum::middleware::from_fn_with_state(
             node.clone(),
             require_target_member,
@@ -123,6 +127,27 @@ async fn vote(
     Json(req): Json<VoteRequest<uuid::Uuid>>,
 ) -> Json<Result<VoteResponse<uuid::Uuid>, openraft::error::RaftError<uuid::Uuid>>> {
     Json(node.raft.vote(req).await)
+}
+
+/// Stores the rows of a bypassed write that the leader pushed, outside the log. Answers 204 once
+/// they are stored, 400 for a body that does not decode, and 409 when a row's type has no table
+/// here yet, in which case none is stored.
+async fn bypassed(
+    State(node): State<Arc<EventSorcererNode>>,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let rows = frame::decode_bypassed(body).map_err(bad_frame("bypassed"))?;
+    match node.store_pushed(rows).await {
+        Ok(Ok(())) => Ok(StatusCode::NO_CONTENT),
+        Ok(Err(reason)) => {
+            tracing::info!(%reason, "refused a push of a bypassed write");
+            Err((StatusCode::CONFLICT, format!("bypassed: {reason}")))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to store a push of a bypassed write");
+            Err((StatusCode::INTERNAL_SERVER_ERROR, format!("bypassed: {e}")))
+        }
+    }
 }
 
 /// The handshake: the checkpoint that this member has staged, if any.

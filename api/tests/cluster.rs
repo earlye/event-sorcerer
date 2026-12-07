@@ -30,6 +30,7 @@ use event_sorcerer_sdk::group_config;
 use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::storage::StoredEvent;
+use event_sorcerer_sdk::topic;
 use event_sorcerer_sdk::ttl::TtlChunkBody;
 use event_sorcerer_sdk::ttl::TtlManager;
 use event_sorcerer_sdk::ttl::PROJECTION_ENTRY_TTL_CHUNK;
@@ -4505,4 +4506,205 @@ async fn without_a_topic_registry_the_health_projector_stays_idle() {
             .any(|e| e.topic == HEALTH_TOPIC || e.event_kind == topic::TOPIC_CREATED),
         "the projector wrote nothing"
     );
+}
+
+/// Declares the registry and `widgets` as a projection type with `consensus: bypass`, as the
+/// group's first entry.
+async fn declare_bypassed_widgets(addr: &str) {
+    let created = |body: serde_json::Value| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
+        headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, GROUP.to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(headers, body.to_string().into_bytes())
+    };
+    common::post_applied(
+        addr,
+        GROUP,
+        &[
+            created(serde_json::json!({ "name": topic::REGISTRY_TYPE, "asProjection": true })),
+            created(serde_json::json!({
+                "name": common::WIDGETS,
+                "asProjection": true,
+                "consensus": "bypass",
+            })),
+        ],
+    )
+    .await;
+}
+
+/// POSTs `parts` as one bundle to `GROUP` on `addr`, with `outer` as request headers, and
+/// returns the status and body, whatever the status.
+async fn post_parts(
+    addr: &str,
+    outer: &[(&str, &str)],
+    parts: &[Part<'_>],
+) -> (reqwest::StatusCode, String) {
+    let (content_type, body) = bundle::encode_mixed(parts);
+    let content_type =
+        content_type.replacen(bundle::MIXED_MEDIA_TYPE, bundle::ENVELOPE_MEDIA_TYPE, 1);
+    let mut request = reqwest::Client::new()
+        .post(format!("http://{addr}/events/v1/{GROUP}"))
+        .header(bundle::CONTENT_TYPE, content_type)
+        .body(body);
+    for (name, value) in outer {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.expect("post the bundle");
+    let status = response.status();
+    (status, response.text().await.expect("response body"))
+}
+
+/// Waits until `node` holds row `id` of `widgets` with `body`.
+async fn wait_for_widget(
+    node: &TestNode,
+    id: &str,
+    body: &[u8],
+) -> event_sorcerer_sdk::storage::projection::ProjectionRow {
+    let widgets = topic::ProjectionType::new(common::WIDGETS).expect("name");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(row) = node
+                .node
+                .read_projection_row(&widgets, id)
+                .await
+                .expect("read row")
+            {
+                if row.body == body {
+                    break row;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("member {} never stored widget {id}", node.id))
+}
+
+fn stored_consensus(
+    row: &event_sorcerer_sdk::storage::projection::ProjectionRow,
+) -> Option<String> {
+    let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
+    headers.get(bundle::ES_CONSENSUS).map(str::to_string)
+}
+
+/// Bypassed writes end to end on three members (ADR 0019): the leader stores a write to a
+/// `consensus: bypass` type without proposing it and pushes the row to each follower, where a
+/// `/ws/v1` subscription hears the upsert and the delete with `es-consensus: bypass`. A follower
+/// answers 503 to a bypassed write, and a bundle that mixes a bypass part with another part is
+/// refused with 400 even when it is not atomic. A bundle of only bypass parts lands whole on
+/// every member.
+#[tokio::test]
+async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = Vec::new();
+    for port in [19621, 19622, 19623] {
+        nodes.push(spawn_node(port, &dir.path().join(port.to_string()), "/raft").await);
+    }
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+    let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
+    let followers: Vec<&TestNode> = nodes.iter().filter(|n| n.id != leader_id).collect();
+    declare_bypassed_widgets(&leader.addr).await;
+    let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while followers.iter().any(|f| applied(f) < applied(leader)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the followers never applied the declaration");
+
+    let mut socket = common::connect(&followers[0].addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", &group),
+            ("es-meta-topic", common::WIDGETS),
+        ],
+    )
+    .await;
+    for expected in ["current-rows", "caught-up"] {
+        let document = common::receive(&mut socket).await;
+        assert_eq!(common::op(&document), expected, "{:?}", document.headers);
+    }
+
+    let log_before = leader.node.metrics().last_log_index;
+    let id = Uuid::now_v7().to_string();
+    common::post_applied(&leader.addr, GROUP, &[common::upserted(&id, 1, "a")]).await;
+    assert_eq!(
+        leader.node.metrics().last_log_index,
+        log_before,
+        "a bypassed write was proposed"
+    );
+    let row = wait_for_widget(leader, &id, b"a").await;
+    assert_eq!(stored_consensus(&row).as_deref(), Some("bypass"));
+    for follower in &followers {
+        assert_eq!(wait_for_widget(follower, &id, b"a").await, row);
+    }
+    let upserted = common::receive(&mut socket).await;
+    assert_eq!(common::op(&upserted), "event", "{:?}", upserted.headers);
+    assert_eq!(upserted.headers.get(bundle::ES_ID), Some(id.as_str()));
+    assert_eq!(upserted.headers.get(bundle::ES_CONSENSUS), Some("bypass"));
+    assert_eq!(&upserted.body[..], b"a");
+
+    common::post_applied(&leader.addr, GROUP, &[common::deleted(&id, 2)]).await;
+    let deleted = common::receive(&mut socket).await;
+    assert_eq!(
+        deleted.headers.get(bundle::ES_EVENT_KIND),
+        Some(topic::PROJECTION_ENTRY_DELETED),
+        "{:?}",
+        deleted.headers
+    );
+    assert_eq!(deleted.headers.get(bundle::ES_ID), Some(id.as_str()));
+    assert_eq!(deleted.headers.get(bundle::ES_CONSENSUS), Some("bypass"));
+
+    let (status, body) = post_parts(
+        &followers[0].addr,
+        &[],
+        &[common::upserted(&Uuid::now_v7().to_string(), 1, "b")],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let mut ordinary = Headers::new();
+    ordinary.push(bundle::ES_EVENT_KIND, "test.happened");
+    ordinary.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    ordinary.push(bundle::ES_TOPIC, "cluster-test");
+    let (status, body) = post_parts(
+        &leader.addr,
+        &[(bundle::ES_ATOMIC, "false")],
+        &[
+            Part::new(ordinary, b"x".to_vec()),
+            common::upserted(&Uuid::now_v7().to_string(), 1, "c"),
+        ],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("part 1") && body.contains(common::WIDGETS),
+        "{body}"
+    );
+    assert!(!body.contains("part 0"), "{body}");
+
+    let ids = common::sorted_ids(2);
+    common::post_applied(
+        &leader.addr,
+        GROUP,
+        &[
+            common::upserted(&ids[0], 1, "first"),
+            common::upserted(&ids[1], 1, "second"),
+        ],
+    )
+    .await;
+    for node in &nodes {
+        wait_for_widget(node, &ids[0], b"first").await;
+        wait_for_widget(node, &ids[1], b"second").await;
+    }
+    for node in &nodes {
+        node.kill().await;
+    }
 }

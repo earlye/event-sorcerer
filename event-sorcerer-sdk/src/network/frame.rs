@@ -1,4 +1,4 @@
-//! The body of the `append` RAFT peer RPC. See
+//! The bodies of the `append` RAFT peer RPC and of the `bypassed` peer route. See
 //! `docs/adr/0015-raft-peer-rpc-is-a-binary-digest-plus-raw-parts.md` for why this is not JSON.
 //! A checkpoint does not use this frame; see `crate::storage::checkpoint`.
 //!
@@ -13,7 +13,9 @@
 //! `prev_log_id`, `leader_commit`, and each entry's log id, kind and payload length. One part
 //! follows for each payload the digest names, in order: one per `Normal` entry. A `Blank` entry
 //! has no payload, and a `Membership` entry is small and rare, so it travels inside the digest
-//! instead.
+//! instead. For `bypassed`, the digest holds each row of one bypassed write without its body (its
+//! type, id, source index, stored headers, `delete_after` and `deleted_by`), and one part follows
+//! for each row, holding its body ([`ROW_BODY_CONTENT_TYPE`]).
 //!
 //! Every length is known before the bytes it describes, so decoding never scans a payload for a
 //! delimiter. Each part's own headers repeat its type and length, so that a body dumped to a file
@@ -37,6 +39,8 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::storage::projection::ProjectionRow;
+use crate::topic::ProjectionType;
 use crate::types::AppRequest;
 use crate::types::Node;
 use crate::types::NodeId;
@@ -45,6 +49,10 @@ use crate::types::TypeConfig;
 /// The type of a bundle part: a complete MIME message, which may carry 8-bit and binary bodies
 /// (RFC 6532). The bytes are `AppRequest::message`, unchanged.
 pub const BUNDLE_CONTENT_TYPE: &str = "message/global";
+
+/// The type of a pushed row's body part in a `bypassed` body: the row's stored body, unchanged.
+/// The row's own content type is among its headers, in the digest.
+pub const ROW_BODY_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// The `Content-Type` of a whole framed request body.
 pub const BODY_CONTENT_TYPE: &str = "application/octet-stream";
@@ -236,6 +244,72 @@ pub fn decode_append(body: Bytes) -> Result<AppendEntriesRequest<TypeConfig>, Fr
         entries,
         leader_commit: digest.leader_commit,
     })
+}
+
+/// The rows of one bypassed write, as the leader pushes them to a follower, each without its
+/// body. One part follows for each row, in order, holding the row's body.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BypassedDigest {
+    pub rows: Vec<RowDigest>,
+}
+
+/// One stored projection row, live or a tombstone, without its body. The fields are those of
+/// [`ProjectionRow`], with the row's type, and the body's length in place of the body.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RowDigest {
+    pub projection_type: String,
+    pub id: String,
+    pub source_index: u64,
+    /// The row's stored headers, JSON-encoded, as the leader stored them.
+    pub headers: Vec<u8>,
+    pub delete_after: Option<i64>,
+    pub deleted_by: Option<String>,
+    pub body_len: u64,
+}
+
+/// Builds a `bypassed` body from the rows that one bypassed write stored on the leader.
+pub fn encode_bypassed(rows: Vec<(ProjectionType, ProjectionRow)>) -> Result<Vec<u8>, FrameError> {
+    let mut digests = Vec::with_capacity(rows.len());
+    let mut parts = Vec::with_capacity(rows.len());
+    for (projection_type, row) in rows {
+        digests.push(RowDigest {
+            projection_type: projection_type.name().to_string(),
+            id: row.id,
+            source_index: row.source_index,
+            headers: row.headers,
+            delete_after: row.delete_after,
+            deleted_by: row.deleted_by,
+            body_len: row.body.len() as u64,
+        });
+        parts.push((ROW_BODY_CONTENT_TYPE, Bytes::from(row.body)));
+    }
+    encode(&BypassedDigest { rows: digests }, &parts)
+}
+
+/// Reads a `bypassed` body. A row whose type is not a projection-type name, or is the registry,
+/// is malformed: the registry is written only through the log.
+pub fn decode_bypassed(body: Bytes) -> Result<Vec<(ProjectionType, ProjectionRow)>, FrameError> {
+    let mut reader = Reader::new(body);
+    let digest: BypassedDigest = reader.digest()?;
+    let mut rows = Vec::with_capacity(digest.rows.len());
+    for row in digest.rows {
+        let projection_type =
+            ProjectionType::new(row.projection_type).map_err(FrameError::Malformed)?;
+        let body = reader.part(ROW_BODY_CONTENT_TYPE, row.body_len)?;
+        rows.push((
+            projection_type,
+            ProjectionRow {
+                id: row.id,
+                source_index: row.source_index,
+                headers: row.headers,
+                body: body.to_vec(),
+                delete_after: row.delete_after,
+                deleted_by: row.deleted_by,
+            },
+        ));
+    }
+    reader.finish()?;
+    Ok(rows)
 }
 
 /// Decodes only the digest at the front of a framed body, for logging or for inspecting a body
@@ -471,6 +545,60 @@ mod tests {
         };
         let body_range = body.as_ptr() as usize..body.as_ptr() as usize + body.len();
         assert!(body_range.contains(&(first.message.as_ptr() as usize)));
+    }
+
+    fn pushed_rows() -> Vec<(ProjectionType, ProjectionRow)> {
+        let widgets = ProjectionType::new("widgets").expect("name");
+        vec![
+            (
+                widgets.clone(),
+                ProjectionRow {
+                    id: "a".to_string(),
+                    source_index: 5,
+                    headers: br#"[["es-consensus","bypass"]]"#.to_vec(),
+                    body: b"Content-Length: 1\r\n\r\n\x00\xff".to_vec(),
+                    delete_after: Some(99),
+                    deleted_by: None,
+                },
+            ),
+            (
+                widgets,
+                ProjectionRow::tombstone("b".to_string(), 6, "deleter", None, true),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_bypassed_push_round_trips() {
+        let rows = pushed_rows();
+        let body = encode_bypassed(rows.clone()).expect("encode");
+        let digest: BypassedDigest = read_digest(&body).expect("digest");
+        assert_eq!(digest.rows.len(), 2);
+        assert_eq!(digest.rows[1].body_len, 0);
+        assert_eq!(decode_bypassed(Bytes::from(body)).expect("decode"), rows);
+        assert_eq!(
+            decode_bypassed(Bytes::from(encode_bypassed(vec![]).expect("encode"))).expect("decode"),
+            vec![]
+        );
+    }
+
+    /// The registry is written only through the log, so a push may not name it, and every
+    /// truncation of a push is refused.
+    #[test]
+    fn a_bypassed_push_to_the_registry_or_cut_short_is_refused() {
+        let mut rows = pushed_rows();
+        rows[0].0 = ProjectionType::registry();
+        let body = encode_bypassed(rows).expect("encode");
+        let err = decode_bypassed(Bytes::from(body)).expect_err("the registry");
+        assert!(matches!(err, FrameError::Malformed(_)), "{err}");
+
+        let body = encode_bypassed(pushed_rows()).expect("encode");
+        for len in 0..body.len() {
+            assert!(
+                decode_bypassed(Bytes::copy_from_slice(&body[..len])).is_err(),
+                "cut at {len}"
+            );
+        }
     }
 
     #[test]
