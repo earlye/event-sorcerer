@@ -69,9 +69,12 @@ Enforcement was judged not worth its cost now.
 ## Consequences
 
 - **Two crates that pick the same name share a namespace.** Their
-  topics can collide, as they could before ADR 0020. Choosing the
-  crate's own name as its namespace makes this unlikely, because crate
-  names are already unique on crates.io.
+  topics can collide, as they could before ADR 0020. A crate should
+  pick a distinctive namespace, typically derived from its own name,
+  but nothing guarantees that the namespace is unique. A namespace is
+  not the crate's name: `event-sorcerer-sdk-metrics` uses `metrics`,
+  and a namespace may not contain the hyphens that crate names often
+  do.
 - **An application can write to a crate's topics.** For example, it can
   publish to `metrics.samples`. A crate that must not trust such events
   has to check them itself until access control over topics exists.
