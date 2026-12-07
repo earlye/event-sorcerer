@@ -28,10 +28,11 @@ after the watchdog's event still orders correctly.
 ## Blocked by
 
 - `issues/issue-01a246e2-e7dd-70c6-9ab7-86d2de4d3103-health-projector-leader-only.md`:
-  the health projector runs only on the leader (`while_leader()` in
-  `api/src/metrics.rs`), which was not intended. Who posts the watchdog
-  event, and whether the leader's own sample already acts as the tick,
-  depend on where the projector runs.
+  resolved. As of that issue's branch, every member runs the health
+  projector with `always()` and writes through `HttpForwarder`
+  (`api/src/metrics.rs:260@0f5a388`), not
+  only the leader. Who posts the watchdog event, and whether the leader's
+  own sample already acts as the tick, can now be decided on that basis.
 
 ## Related
 
