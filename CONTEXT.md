@@ -163,11 +163,11 @@ What a `projection-entry.deleted` leaves in place of a projection row:
 the delete's `es-source-index` and `es-deleted-by`, with no body and
 no headers, except `es-consensus: bypass` when the delete was a
 **Bypassed write**. A row that passes its type's `ttlMillis` becomes
-one too, keeping the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as its
-`es-deleted-by` (ADR 0018). A tombstone lets the ordering guard refuse
-a stale upsert that arrives after the delete or the expiry. Readers
-never see it; checkpoints carry it. It expires by its type's
-`tombstoneTtlMillis`, or never.
+one too, keeping the row's own `es-source-index`, with
+`ES_TTL_TIME_CHECK` as its `es-deleted-by` (ADR 0018). A tombstone
+lets the ordering guard refuse a stale upsert that arrives after the
+delete or the expiry. Readers never see it; checkpoints carry it. It
+expires by its type's `tombstoneTtlMillis`, or never.
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's
