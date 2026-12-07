@@ -56,3 +56,23 @@ ordered correctly. That has not been checked.
   doc comment's reason for leader-only no longer holds. Rejected: computing
   on every member but writing only while leading, which saves write traffic
   but leaves followers computing verdicts they never publish.
+- Q: `catch_up` captures `last_applied` before paging the `metrics` topic,
+  so a projector can fold events past the index it stamps; two members can
+  then submit different rows at the same `es-source-index` and the first to
+  commit wins. Fix here or separately? — A: Fix in this PR if cheap: bound
+  the read so nothing past the stamped index is folded, or stamp the index
+  of the last event actually folded. If neither is simple, split it into
+  its own issue instead of growing this PR.
+- Defaults accepted without objection: rewrite the doc comment on `start`,
+  and amend ADR 0014 in place (no new ADR) to say the projector runs on
+  every member and why that is safe.
+
+## Plan (post-grill)
+
+1. `api/src/metrics.rs` `start`: use `always()` and `HttpForwarder` for the
+   projector (share the emitter's forwarder); rewrite the doc comment.
+2. `event-sorcerer-sdk-metrics/src/health.rs`: make the folded prefix agree
+   with the stamped `es-source-index` (see above), or split out.
+3. Amend ADR 0014's leader-activation wording.
+4. Remove `while_leader()` if nothing uses it any more, or keep it if it is
+   public SDK surface that embedders may want.
