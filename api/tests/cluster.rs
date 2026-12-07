@@ -1328,6 +1328,134 @@ async fn a_configured_but_unbuilt_projection_type_proposes_nothing() {
     assert!(node.node.read_events().await.expect("read").is_empty());
 }
 
+/// A `topic.created` or `topic.changed` with `body`, on the group-topic of `node`.
+fn topic_control(
+    node: &EventSorcererNode,
+    kind: &'static str,
+    body: serde_json::Value,
+) -> Part<'static> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, kind);
+    headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, node.group_id.to_string());
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    Part::new(headers, body.to_string().into_bytes())
+}
+
+/// One TTL pass runs every recalculation to completion, oldest first, and then evicts the rows
+/// that the recalculations made due.
+///
+/// `orders` gets two absolute recalculations: the first sets a `deleteAfter` in the past, the
+/// second one far in the future. Taken oldest first, the second wins and the events survive;
+/// taken newest first, they would be evicted. `metrics` gets one recalculation into the past, and
+/// its event must be gone after the same pass, which fails if the sweeps run before the
+/// recalculations.
+#[tokio::test]
+async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19709, &dir.path().join("a"), None).await;
+    let far_future = 4_000_000_000_000i64;
+
+    let declared = node
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({
+                        "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
+                        "asProjection": true,
+                    }),
+                ),
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({ "name": "orders" }),
+                ),
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({ "name": "metrics" }),
+                ),
+            ],
+        ))
+        .await
+        .expect("declare the topics");
+    assert!(
+        declared.parts.iter().all(|p| p.outcome == Outcome::Applied),
+        "{declared:?}"
+    );
+
+    for topic in ["orders", "orders", "metrics"] {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, topic);
+        node.node
+            .submit_bundle(Bundle::single(Part::new(
+                headers,
+                topic.as_bytes().to_vec(),
+            )))
+            .await
+            .expect("submit");
+    }
+
+    for (topic, delete_after) in [("orders", 1), ("orders", far_future), ("metrics", 1)] {
+        let changed = node
+            .node
+            .submit_bundle(Bundle::single(topic_control(
+                &node.node,
+                event_sorcerer_sdk::topic::TOPIC_CHANGED,
+                serde_json::json!({
+                    "name": topic,
+                    "ttlMillis": null,
+                    "recalculateExisting": { "mode": "absolute", "deleteAfter": delete_after },
+                }),
+            )))
+            .await
+            .expect("submit topic.changed");
+        assert_eq!(changed.parts[0].outcome, Outcome::Applied);
+    }
+    assert_eq!(
+        node.node
+            .ongoing_ttl_recalcs()
+            .await
+            .expect("recalcs")
+            .len(),
+        3
+    );
+
+    TtlManager::new(node.node.clone())
+        .run_once()
+        .await
+        .expect("pass");
+
+    assert_eq!(
+        node.node.ongoing_ttl_recalcs().await.expect("recalcs"),
+        vec![],
+        "one pass runs every recalculation to completion"
+    );
+    let stored: Vec<(String, Option<i64>)> = node
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .filter(|e| e.event_kind == "test.happened")
+        .map(|e| (e.topic, e.delete_after))
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            ("orders".to_string(), Some(far_future)),
+            ("orders".to_string(), Some(far_future)),
+        ],
+        "the later recalculation of orders wins, and metrics is evicted in the same pass"
+    );
+}
+
 /// Clients see the `duplicate` and `rejected` per-part outcomes through the publish answer.
 ///
 /// A Gate 2 rejection is a *successful* publish carrying a per-part verdict. The `rejected` error

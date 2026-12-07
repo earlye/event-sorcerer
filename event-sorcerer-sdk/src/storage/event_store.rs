@@ -1402,9 +1402,9 @@ pub fn replace_purges(conn: &Conn, purges: &[OngoingPurge]) -> Result<(), LimboE
 /// Inserted in the same `apply()` that stores its `topic.changed { recalculateExisting }`, and
 /// removed in the `apply()` of the `topic.ttl_recalc_chunk` that finds fewer rows left than its
 /// bound. `(log_index, part)` is the `topic.changed` event's position, so ordering by it is log
-/// order, and the position is also the upper bound: rows written at or after it already have the
-/// new TTL, and rows from earlier parts of the same entry do not. The cursor says where the next chunk starts: `cursor_position` for an events topic, and
-/// `cursor_id` for a projection type. Both are `None` until the first chunk runs.
+/// order, and the position is also the upper bound: rows written at or after it already have
+/// the new TTL, while rows from earlier parts of the same entry were written before the change
+/// and are recalculated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OngoingRecalc {
     pub log_index: u64,
@@ -1412,20 +1412,50 @@ pub struct OngoingRecalc {
     /// The `topic.changed` event's `es-id`.
     pub request_id: String,
     pub topic: String,
-    /// Whether the topic is a projection type, whose rows are in its projection table rather
-    /// than in `es_events`.
-    pub as_projection: bool,
-    pub mode: RecalcMode,
-    /// The topic's TTL after the change, which relative mode applies.
-    pub ttl_millis: Option<i64>,
-    /// The projection type's tombstone TTL after the change, which relative mode applies.
-    pub tombstone_ttl_millis: Option<i64>,
-    /// Absolute mode's `deleteAfter`.
-    pub delete_after: Option<i64>,
-    /// Absolute mode's `tombstonePurgeAfter`.
-    pub tombstone_purge_after: Option<i64>,
-    pub cursor_position: Option<Position>,
-    pub cursor_id: Option<String>,
+    /// What the recalculation sets.
+    pub target: RecalcTarget,
+    /// Where the next chunk starts, and whether the rows are events or projection rows.
+    pub cursor: RecalcCursor,
+}
+
+/// What a TTL recalculation sets, by mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecalcTarget {
+    /// Recompute each row from its base time and the TTLs after the change.
+    Relative {
+        /// The topic's TTL after the change.
+        ttl_millis: Option<i64>,
+        /// The projection type's tombstone TTL after the change.
+        tombstone_ttl_millis: Option<i64>,
+    },
+    /// Set fixed timestamps. An absent one leaves that class of rows alone.
+    Absolute {
+        /// `deleteAfter`, for events and live projection rows.
+        delete_after: Option<i64>,
+        /// `tombstonePurgeAfter`, for projection tombstones.
+        tombstone_purge_after: Option<i64>,
+    },
+}
+
+impl RecalcTarget {
+    pub fn mode(&self) -> RecalcMode {
+        match self {
+            Self::Relative { .. } => RecalcMode::Relative,
+            Self::Absolute { .. } => RecalcMode::Absolute,
+        }
+    }
+}
+
+/// Where a TTL recalculation's next chunk starts. The variant says which table holds the rows,
+/// so a chunk cannot move the cursor that the other kind of topic reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecalcCursor {
+    /// An events topic: the position of the last event recomputed, `None` before the first chunk.
+    Events(Option<Position>),
+    /// A projection type: the id of the last row recomputed, `None` before the first chunk.
+    Projection(Option<String>),
 }
 
 const RECALC_COLUMNS: &str =
@@ -1433,22 +1463,44 @@ const RECALC_COLUMNS: &str =
                               tombstone_ttl_millis, delete_after, tombstone_purge_after, \
                               cursor_log_index, cursor_part, cursor_id";
 
+fn recalc_conversion(why: impl std::fmt::Display) -> LimboError {
+    LimboError::ConversionError(format!("es_ttl_recalcs: {why}"))
+}
+
 fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
     let mode: String = row.get(5)?;
-    let mode = RecalcMode::parse(&mode).ok_or_else(|| {
-        LimboError::ConversionError(format!("es_ttl_recalcs has an unknown mode {mode:?}"))
-    })?;
+    let target = match RecalcMode::parse(&mode) {
+        Some(RecalcMode::Relative) => RecalcTarget::Relative {
+            ttl_millis: nullable_int_at(row, 6)?,
+            tombstone_ttl_millis: nullable_int_at(row, 7)?,
+        },
+        Some(RecalcMode::Absolute) => RecalcTarget::Absolute {
+            delete_after: nullable_int_at(row, 8)?,
+            tombstone_purge_after: nullable_int_at(row, 9)?,
+        },
+        None => return Err(recalc_conversion(format!("unknown mode {mode:?}"))),
+    };
     let cursor_position = match (nullable_int_at(row, 10)?, nullable_int_at(row, 11)?) {
         (Some(log_index), Some(part)) => Some((log_index as u64, part as u32)),
-        _ => None,
+        (None, None) => None,
+        _ => return Err(recalc_conversion("the cursor is half null")),
     };
     let cursor_id = match row.get::<&Value>(12)? {
         Value::Null => None,
         Value::Text(text) => Some(text.as_str().to_string()),
         other => {
-            return Err(LimboError::ConversionError(format!(
+            return Err(recalc_conversion(format!(
                 "cursor_id is {other:?}, expected text or null"
             )))
+        }
+    };
+    let cursor = match (row.get::<i64>(4)? != 0, cursor_position, cursor_id) {
+        (false, position, None) => RecalcCursor::Events(position),
+        (true, None, id) => RecalcCursor::Projection(id),
+        _ => {
+            return Err(recalc_conversion(
+                "the cursor does not match the kind of topic",
+            ))
         }
     };
     Ok(OngoingRecalc {
@@ -1456,14 +1508,8 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
         part: row.get::<i64>(1)? as u32,
         request_id: row.get::<String>(2)?,
         topic: row.get::<String>(3)?,
-        as_projection: row.get::<i64>(4)? != 0,
-        mode,
-        ttl_millis: nullable_int_at(row, 6)?,
-        tombstone_ttl_millis: nullable_int_at(row, 7)?,
-        delete_after: nullable_int_at(row, 8)?,
-        tombstone_purge_after: nullable_int_at(row, 9)?,
-        cursor_position,
-        cursor_id,
+        target,
+        cursor,
     })
 }
 
@@ -1480,24 +1526,35 @@ pub fn insert_recalc(conn: &Conn, recalc: &OngoingRecalc) -> Result<(), LimboErr
         "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ))?)?;
+    let (ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after) =
+        match recalc.target {
+            RecalcTarget::Relative {
+                ttl_millis,
+                tombstone_ttl_millis,
+            } => (ttl_millis, tombstone_ttl_millis, None, None),
+            RecalcTarget::Absolute {
+                delete_after,
+                tombstone_purge_after,
+            } => (None, None, delete_after, tombstone_purge_after),
+        };
+    let (as_projection, cursor_position, cursor_id) = match &recalc.cursor {
+        RecalcCursor::Events(position) => (false, *position, None),
+        RecalcCursor::Projection(id) => (true, None, id.as_deref()),
+    };
     let values = [
         Value::from_i64(recalc.log_index as i64),
         Value::from_i64(recalc.part as i64),
         Value::build_text(recalc.request_id.clone()),
         Value::build_text(recalc.topic.clone()),
-        Value::from_i64(recalc.as_projection as i64),
-        Value::build_text(recalc.mode.as_str().to_string()),
-        nullable_int(recalc.ttl_millis),
-        nullable_int(recalc.tombstone_ttl_millis),
-        nullable_int(recalc.delete_after),
-        nullable_int(recalc.tombstone_purge_after),
-        nullable_int(
-            recalc
-                .cursor_position
-                .map(|(log_index, _)| log_index as i64),
-        ),
-        nullable_int(recalc.cursor_position.map(|(_, part)| part as i64)),
-        nullable_text(recalc.cursor_id.as_deref()),
+        Value::from_i64(as_projection as i64),
+        Value::build_text(recalc.target.mode().as_str().to_string()),
+        nullable_int(ttl_millis),
+        nullable_int(tombstone_ttl_millis),
+        nullable_int(delete_after),
+        nullable_int(tombstone_purge_after),
+        nullable_int(cursor_position.map(|(log_index, _)| log_index as i64)),
+        nullable_int(cursor_position.map(|(_, part)| part as i64)),
+        nullable_text(cursor_id),
     ];
     for (index, value) in values.into_iter().enumerate() {
         stmt.bind_at(position(index + 1), value)?;
@@ -1545,29 +1602,37 @@ pub fn recalc(conn: &Conn, log_index: u64, part: u32) -> Result<Option<OngoingRe
     .pop())
 }
 
-/// Move the cursor of the TTL recalculation recorded at this position.
-pub fn set_recalc_cursor(
+/// Move the events cursor of the TTL recalculation recorded at `(log_index, part)` to `cursor`.
+pub fn set_recalc_events_cursor(
     conn: &Conn,
-    log_index: u64,
-    part: u32,
-    cursor_position: Option<Position>,
-    cursor_id: Option<&str>,
+    (log_index, part): Position,
+    cursor: Position,
 ) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(
-        "UPDATE es_ttl_recalcs SET cursor_log_index = ?, cursor_part = ?, cursor_id = ? \
-          WHERE log_index = ? AND part = ?",
+        "UPDATE es_ttl_recalcs SET cursor_log_index = ?, cursor_part = ? \
+          WHERE log_index = ? AND part = ? AND as_projection = 0",
     )?)?;
-    stmt.bind_at(
-        position(1),
-        nullable_int(cursor_position.map(|(log_index, _)| log_index as i64)),
-    )?;
-    stmt.bind_at(
-        position(2),
-        nullable_int(cursor_position.map(|(_, part)| part as i64)),
-    )?;
-    stmt.bind_at(position(3), nullable_text(cursor_id))?;
-    stmt.bind_at(position(4), Value::from_i64(log_index as i64))?;
-    stmt.bind_at(position(5), Value::from_i64(part as i64))?;
+    stmt.bind_at(position(1), Value::from_i64(cursor.0 as i64))?;
+    stmt.bind_at(position(2), Value::from_i64(cursor.1 as i64))?;
+    stmt.bind_at(position(3), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(4), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Move the projection cursor of the TTL recalculation recorded at `(log_index, part)` to row
+/// `cursor`.
+pub fn set_recalc_projection_cursor(
+    conn: &Conn,
+    (log_index, part): Position,
+    cursor: &str,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_ttl_recalcs SET cursor_id = ? \
+          WHERE log_index = ? AND part = ? AND as_projection = 1",
+    )?)?;
+    stmt.bind_at(position(1), Value::build_text(cursor.to_string()))?;
+    stmt.bind_at(position(2), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(3), Value::from_i64(part as i64))?;
     stmt.run_ignore_rows()
 }
 
@@ -1614,31 +1679,26 @@ pub fn recalc_events_page(
     limit: u64,
 ) -> Result<Vec<RecalcEvent>, LimboError> {
     let after_clause = if after.is_some() {
-        " AND (log_index > ?6 OR (log_index = ?7 AND part > ?8))"
+        " AND (log_index > ?5 OR (log_index = ?5 AND part > ?6))"
     } else {
         ""
     };
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT id, log_index, part, headers, ingested_at FROM es_events \
           WHERE topic = ?1 \
-            AND (log_index < ?2 OR (log_index = ?3 AND part < ?4)){after_clause} \
-          ORDER BY log_index, part LIMIT ?5"
+            AND (log_index < ?2 OR (log_index = ?2 AND part < ?3)){after_clause} \
+          ORDER BY log_index, part LIMIT ?4"
     ))?)?;
     stmt.bind_at(position(1), Value::build_text(topic.to_string()))?;
     stmt.bind_at(
         position(2),
         Value::from_i64(saturating_i64(bound_log_index)),
     )?;
-    stmt.bind_at(
-        position(3),
-        Value::from_i64(saturating_i64(bound_log_index)),
-    )?;
-    stmt.bind_at(position(4), Value::from_i64(bound_part as i64))?;
-    stmt.bind_at(position(5), Value::from_i64(saturating_i64(limit)))?;
+    stmt.bind_at(position(3), Value::from_i64(bound_part as i64))?;
+    stmt.bind_at(position(4), Value::from_i64(saturating_i64(limit)))?;
     if let Some((log_index, part)) = after {
-        stmt.bind_at(position(6), Value::from_i64(saturating_i64(log_index)))?;
-        stmt.bind_at(position(7), Value::from_i64(saturating_i64(log_index)))?;
-        stmt.bind_at(position(8), Value::from_i64(part as i64))?;
+        stmt.bind_at(position(5), Value::from_i64(saturating_i64(log_index)))?;
+        stmt.bind_at(position(6), Value::from_i64(part as i64))?;
     }
     let mut out = Vec::new();
     stmt.run_with_row_callback(|row| {

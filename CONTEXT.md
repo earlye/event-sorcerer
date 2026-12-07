@@ -339,9 +339,9 @@ sets fixed timestamps (`deleteAfter` for live rows,
 `tombstonePurgeAfter` for projection tombstones). Rows written at or
 after the `topic.changed` event's position `(log_index, part)` already
 have the new TTL and are left alone; rows from earlier parts of its
-entry are recalculated. Like an **Ongoing purge**, an ongoing recalculation is replicated
-state (`es_ttl_recalcs`), recorded in the same `apply()` as its
-`topic.changed`. The leader's TTL loop works through ongoing
+entry are recalculated. Like an **Ongoing purge**, an ongoing
+recalculation is replicated state (`es_ttl_recalcs`), recorded in the
+same `apply()` as its `topic.changed`. The leader's TTL loop works through ongoing
 recalculations one at a time, in log order, by proposing
 `topic.ttl_recalc_chunk` entries that name the recalculation and carry
 no values. The chunk that finds fewer rows than its bound removes the

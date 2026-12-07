@@ -1921,17 +1921,36 @@ pub(crate) mod tests {
                     )]),
                 ),
                 entry(4, chunk(3)),
+                // An events topic too, whose cursor is a position.
+                entry(5, leader_stamped(vec![event(20, "a"), event(21, "b")])),
+                entry(
+                    6,
+                    leader_stamped(vec![recalculating(
+                        6,
+                        "snapshot-test",
+                        serde_json::json!({ "mode": "absolute", "deleteAfter": 5 }),
+                    )]),
+                ),
+                entry(7, chunk(6)),
             ])
             .await
             .expect("apply");
         assert_eq!(responses[2].parts[0].outcome, Outcome::Applied);
+        assert_eq!(responses[5].parts[0].outcome, Outcome::Applied);
         let expected = source.read_recalcs().await.expect("read recalcs");
-        assert_eq!(expected.len(), 1);
-        assert_eq!((expected[0].log_index, expected[0].part), (3, 0));
+        let positions: Vec<_> = expected.iter().map(|r| (r.log_index, r.part)).collect();
+        assert_eq!(positions, vec![(3, 0), (6, 0)]);
         assert_eq!(
-            expected[0].cursor_id,
-            Some(uuid::Uuid::from_bytes([1; 16]).to_string()),
-            "the first chunk moved the cursor"
+            expected[0].cursor,
+            crate::storage::event_store::RecalcCursor::Projection(Some(
+                uuid::Uuid::from_bytes([1; 16]).to_string()
+            )),
+            "the first chunk moved the projection cursor"
+        );
+        assert_eq!(
+            expected[1].cursor,
+            crate::storage::event_store::RecalcCursor::Events(Some((5, 0))),
+            "the first chunk moved the events cursor"
         );
 
         // The target starts with a recalculation of its own, which the install must replace.

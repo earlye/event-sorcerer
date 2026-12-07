@@ -218,7 +218,7 @@ pub fn recalc_chunk_bundle(group: GroupId, body: &TtlRecalcChunkBody) -> Bundle<
     Bundle::single(Part::new(headers, body.encode()))
 }
 
-/// The client loop that proposes eviction chunks.
+/// The client loop that proposes eviction chunks, and the chunks of ongoing TTL recalculations.
 ///
 /// Deliberately a client, not a background writer inside the state machine.
 /// Eviction is triggered by an entry in the log, so the thing that decides *when*
@@ -264,8 +264,9 @@ impl TtlManager {
         self
     }
 
-    /// One pass: propose chunks while this member can still see expired rows,
-    /// up to the per-pass bound. Returns how many chunks it proposed.
+    /// One pass: propose chunks for the ongoing TTL recalculations, then eviction chunks while
+    /// this member can still see expired rows, each up to the per-pass bound. Returns how many
+    /// chunks it proposed.
     ///
     /// The probe reads this member's own clock and its own copy of the store,
     /// which is sound precisely because it is advisory: it decides only whether
@@ -274,9 +275,8 @@ impl TtlManager {
     /// therefore propose a chunk that removes nothing; the per-pass bound keeps
     /// that cheap, and it resolves itself as the leader's clock advances.
     ///
-    /// Before the sweeps, it proposes chunks for the ongoing TTL recalculations, oldest first
-    /// ([`Self::recalculate`]), so the rows that a recalculation makes due are evicted in the
-    /// same pass.
+    /// Recalculating first ([`Self::recalculate`]) means that the rows a recalculation makes due
+    /// are evicted in the same pass.
     pub async fn run_once(&self) -> anyhow::Result<usize> {
         let mut proposed = self.recalculate().await?;
         proposed += self
@@ -317,7 +317,9 @@ impl TtlManager {
     ///
     /// The read is advisory, like the probe: a chunk for a recalculation that has already
     /// finished is applied as a no-op. Recalculations run one after another in log order. A
-    /// rejected chunk ends the pass with an error, as in `crate::evict::PurgeManager`.
+    /// rejected chunk is logged and ends the recalculation proposals for this pass, but not the
+    /// pass: the eviction sweeps still run, so a recalculation that cannot progress does not stop
+    /// eviction.
     async fn recalculate(&self) -> anyhow::Result<usize> {
         let mut proposed = 0;
         while proposed < self.max_chunks_per_pass {
@@ -334,12 +336,14 @@ impl TtlManager {
                 Outcome::Rejected(reason) => Some(reason),
                 _ => None,
             }) {
-                anyhow::bail!(
-                    "ttl recalculation chunk for topic {:?} at ({}, {}) was rejected: {reason}",
-                    recalc.topic,
-                    recalc.log_index,
-                    recalc.part
+                tracing::warn!(
+                    topic = %recalc.topic,
+                    log_index = recalc.log_index,
+                    part = recalc.part,
+                    %reason,
+                    "ttl recalculation chunk rejected; this recalculation is not progressing"
                 );
+                break;
             }
         }
         Ok(proposed)

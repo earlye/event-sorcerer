@@ -329,8 +329,10 @@ pub struct RecalculateExisting {
 
 impl RecalculateExisting {
     /// Relative mode refuses both timestamps. Absolute mode needs at least one, and each must be
-    /// non-negative.
-    fn check(&self) -> Result<(), String> {
+    /// non-negative. [`TopicChangedBody::decode`] refuses a body that fails this, and
+    /// [`TopicChangedBody::encode`] asserts it in debug builds, since the fields are public and a
+    /// struct literal can build any shape.
+    pub fn check(&self) -> Result<(), String> {
         match self.mode {
             RecalcMode::Relative => {
                 if self.delete_after.is_some() || self.tombstone_purge_after.is_some() {
@@ -384,7 +386,12 @@ fn present_not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl TopicChangedBody {
+    /// Encodes the body. Debug builds assert that its `recalculateExisting` passes
+    /// [`RecalculateExisting::check`], since every member would reject one that does not.
     pub fn encode(&self) -> Vec<u8> {
+        if let Some(recalc) = &self.recalculate_existing {
+            debug_assert_eq!(recalc.check(), Ok(()), "an invalid recalculateExisting");
+        }
         serde_json::to_vec(self).expect("a topic body is always serializable")
     }
 

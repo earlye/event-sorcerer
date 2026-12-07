@@ -332,7 +332,8 @@ impl std::fmt::Display for NoSuchTable {
     }
 }
 
-/// One projection TTL chunk over `projection_type`'s table, against the leader-stamped `cutoff`
+/// One projection TTL chunk over `projection_type`'s table, run by the chunk part `written_by`,
+/// against a `cutoff` that is the chunk entry's leader-stamped ingestion time, `written_by.at`
 /// (ADR 0005), with the type's TTL handled as ADR 0018 decides.
 ///
 /// It takes at most `max_events` rows whose `delete_after` is below `cutoff`, in
@@ -346,9 +347,8 @@ impl std::fmt::Display for NoSuchTable {
 /// or never, and is returned as a [`ProjectionWrite::Deleted`] in that order. A tombstone is
 /// deleted and not returned. The rows are picked before any is changed, so a chunk never deletes
 /// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
-/// yet due at this cutoff. A new tombstone records `cutoff` as its `upserted_at` and
-/// `(log_index, part)`, the chunk's own position, as its `upserted_log_index` and
-/// `upserted_part`: its `delete_after` derives from them.
+/// yet due at this cutoff. A new tombstone records `written_by`, the chunk's own stamp and
+/// position, since its `delete_after` derives from them.
 ///
 /// A missing table is a [`NoSuchTable`]. Passing the registry's own type is an error, not a
 /// rejection, so a caller inside `apply()` must refuse the registry first, as
@@ -356,12 +356,12 @@ impl std::fmt::Display for NoSuchTable {
 pub fn expire(
     conn: &Conn,
     projection_type: &ProjectionType,
-    cutoff: i64,
+    written_by: WrittenBy,
     max_events: u64,
     tombstone_ttl_millis: Option<i64>,
-    (log_index, part): (u64, u32),
 ) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
     refuse_registry(projection_type)?;
+    let cutoff = written_by.at;
     let table = projection_type.table();
     if !table_exists(conn, &table)? {
         return Ok(Err(NoSuchTable(table)));
@@ -399,11 +399,7 @@ pub fn expire(
                 source_index,
                 bundle::ES_TTL_TIME_CHECK,
                 tombstone_delete_after,
-                WrittenBy {
-                    at: cutoff,
-                    log_index,
-                    part,
-                },
+                written_by,
             ),
         )?;
         writes.push(ProjectionWrite::Deleted {
@@ -446,11 +442,11 @@ pub fn recalc_page(
         (false, true) => " AND deleted_by IS NOT NULL",
         (false, false) => return Ok(Vec::new()),
     };
-    let after_clause = if after.is_some() { " AND id > ?5" } else { "" };
+    let after_clause = if after.is_some() { " AND id > ?4" } else { "" };
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT id, upserted_at, deleted_by FROM {} \
           WHERE (upserted_log_index < ?2 \
-                 OR (upserted_log_index = ?3 AND upserted_part < ?4)){class}{after_clause} \
+                 OR (upserted_log_index = ?2 AND upserted_part < ?3)){class}{after_clause} \
           ORDER BY id LIMIT ?1",
         projection_type.table()
     ))?)?;
@@ -458,12 +454,13 @@ pub fn recalc_page(
         position(1),
         Value::from_i64(i64::try_from(limit).unwrap_or(i64::MAX)),
     )?;
-    let bound_log_index = Value::from_i64(i64::try_from(bound_log_index).unwrap_or(i64::MAX));
-    stmt.bind_at(position(2), bound_log_index.clone())?;
-    stmt.bind_at(position(3), bound_log_index)?;
-    stmt.bind_at(position(4), Value::from_i64(bound_part as i64))?;
+    stmt.bind_at(
+        position(2),
+        Value::from_i64(i64::try_from(bound_log_index).unwrap_or(i64::MAX)),
+    )?;
+    stmt.bind_at(position(3), Value::from_i64(bound_part as i64))?;
     if let Some(after) = after {
-        stmt.bind_at(position(5), Value::build_text(after.to_string()))?;
+        stmt.bind_at(position(4), Value::build_text(after.to_string()))?;
     }
     let mut out = Vec::new();
     stmt.run_with_row_callback(|row| {
