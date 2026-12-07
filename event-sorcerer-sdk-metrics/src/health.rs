@@ -1,17 +1,18 @@
-//! The "current health" projector: reads a group's `metrics` topic and keeps one row per node in
-//! the group's `health` projection.
+//! The "current health" projector: reads a group's `metrics.samples` topic and keeps one row per
+//! node in the group's `metrics.health` projection.
 //!
 //! # Where the rows go
 //!
-//! `health` is a projection type (`CONTEXT.md`, Projection). Each time the projector becomes
-//! active it looks `health` up in the topic registry:
+//! `metrics.health` is a projection type (`CONTEXT.md`, Projection). Each time the projector
+//! becomes active it looks `metrics.health` up in the topic registry:
 //!
 //! - when the registry has no row for it, the projector submits
-//!   `topic.created { name: "health", asProjection: true }` on the group-topic, with no
+//!   `topic.created { name: "metrics.health", asProjection: true }` on the group-topic, with no
 //!   `ttlMillis` and no `tombstoneTtlMillis`, and looks again;
-//! - when the group has no registry, or `health` is a plain topic, it logs one warning and writes
-//!   nothing until it next becomes active. Only a group's first application entry can declare
-//!   the registry, so a group bootstrapped without one never has a `health` projection.
+//! - when the group has no registry, or `metrics.health` is a plain topic, it logs one warning and
+//!   writes nothing until it next becomes active. Only a group's first application entry can
+//!   declare the registry, so a group bootstrapped without one never has a `metrics.health`
+//!   projection.
 //!
 //! A `topic.created` that matches the registry row exactly is Applied as a no-op, so two
 //! projectors that both see no row yet do no harm.
@@ -48,9 +49,9 @@
 //! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]; `api` runs it on every node
 //! with [`while_leader`], so that normally only the leader writes.
 //!
-//! Each time it becomes active it rebuilds: it folds the whole `metrics` topic, then compares the
-//! result with the rows. On every later change it folds the `metrics` events past its cursor and
-//! compares again. Its cursor is kept in memory only.
+//! Each time it becomes active it rebuilds: it folds the whole `metrics.samples` topic, then
+//! compares the result with the rows. On every later change it folds the `metrics.samples` events
+//! past its cursor and compares again. Its cursor is kept in memory only.
 //!
 //! The SDK has no subscription API yet, so the projector learns about new events the way
 //! `api`'s WebSocket does: it waits for `last_applied` to change on `node.raft.metrics()`, then
@@ -89,7 +90,7 @@ use crate::sample::METRICS_TOPIC;
 use crate::MetricsForwarder;
 
 /// The projection type that holds one health row per node, in each group.
-pub const HEALTH_TOPIC: &str = "health";
+pub const HEALTH_TOPIC: &str = "metrics.health";
 
 /// The default for [`HealthConfig::lagging_after`].
 pub const DEFAULT_LAGGING_ENTRIES: u64 = 1_000;
@@ -118,7 +119,7 @@ pub struct NodeHealth {
     pub current_leader: Option<NodeId>,
 }
 
-/// The body of one node's row in the `health` projection.
+/// The body of one node's row in the `metrics.health` projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthRecord {
     #[serde(flatten)]
@@ -156,7 +157,7 @@ pub fn tombstone(node_id: NodeId, deleted_by: Uuid, source_index: u64) -> Part<'
     Part::new(headers, Vec::new())
 }
 
-/// The `topic.created` that declares `health` as a projection type in `group_id`, with no
+/// The `topic.created` that declares `metrics.health` as a projection type in `group_id`, with no
 /// `ttlMillis` and no `tombstoneTtlMillis`.
 fn health_declaration(group_id: GroupId) -> Part<'static> {
     let body = TopicCreatedBody {
@@ -366,8 +367,8 @@ impl HealthFold {
             .collect()
     }
 
-    /// The writes that bring `rows`, the live rows of the `health` projection, up to date: an
-    /// upsert for each node whose health differs from its row, and a tombstone over each live
+    /// The writes that bring `rows`, the live rows of the `metrics.health` projection, up to date:
+    /// an upsert for each node whose health differs from its row, and a tombstone over each live
     /// row, valid or not, whose node the held leader view does not count as a member. The view
     /// counts whether or not it is fresh, because membership does not go stale. A tombstone's
     /// `es-deleted-by` is the node's `es-id` in [`Self::removed`], or the held leader sample's
@@ -402,19 +403,19 @@ impl HealthFold {
     }
 }
 
-/// The live rows of the `health` projection.
+/// The live rows of the `metrics.health` projection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HealthRows {
     /// The health in each row that holds its own node's health in this group.
     pub health: BTreeMap<NodeId, NodeHealth>,
-    /// Every live row whose id is a node id, including the rows left out of `health`.
+    /// Every live row whose id is a node id, including the rows left out of `metrics.health`.
     pub live: BTreeSet<NodeId>,
 }
 
 impl HealthRows {
-    /// Adds one row of the `health` projection, read back with `id` and `body`. A row whose id
-    /// is not a node id is skipped with a warning. Every other row goes into `live`, and into
-    /// `health` too when it holds its own node's health in `group_id`.
+    /// Adds one row of the `metrics.health` projection, read back with `id` and `body`. A row whose
+    /// id is not a node id is skipped with a warning. Every other row goes into `live`, and into
+    /// `metrics.health` too when it holds its own node's health in `group_id`.
     pub fn add(&mut self, group_id: GroupId, id: &str, body: &[u8]) {
         let node_id = match id.parse::<NodeId>() {
             Ok(node_id) => node_id,
@@ -468,8 +469,8 @@ impl Drop for HealthProjectorHandle {
 }
 
 /// Starts the health projector for `node`'s group. It reads through `node` and writes the
-/// `health` projection through `forwarder`, while `active` holds. Opt-in: nothing in the SDK
-/// calls this.
+/// `metrics.health` projection through `forwarder`, while `active` holds. Opt-in: nothing in the
+/// SDK calls this.
 ///
 /// It reads and writes nothing until `node` has applied its group's bootstrap fact
 /// ([`crate::bootstrap`]).
@@ -533,20 +534,20 @@ async fn run(
     }
 }
 
-/// Whether the `health` projection type is ready to write, as far as this activation knows.
+/// Whether the `metrics.health` projection type is ready to write, as far as this activation knows.
 enum Declared {
     /// Not checked yet, or the declaration has not landed yet.
     Pending,
     Ready(ProjectionType),
-    /// The group has no registry, or `health` is a plain topic. A warning has been logged.
+    /// The group has no registry, or `metrics.health` is a plain topic. A warning has been logged.
     Idle,
 }
 
-/// The projector's state while it is active. It starts empty and reads the `metrics` topic from
-/// the beginning on its first catch-up.
+/// The projector's state while it is active. It starts empty and reads the `metrics.samples` topic
+/// from the beginning on its first catch-up.
 struct Follow {
     fold: HealthFold,
-    /// The position of the last `metrics` event read.
+    /// The position of the last `metrics.samples` event read.
     metrics_cursor: Option<Position>,
     declared: Declared,
     /// `last_applied` when the topics were last read; `Some(None)` for an empty log, `None`
@@ -569,8 +570,8 @@ impl Follow {
         }
     }
 
-    /// Makes sure that `health` is a projection type, then folds every `metrics` event past the
-    /// cursor and writes the rows that changed, each with `source_index`.
+    /// Makes sure that `metrics.health` is a projection type, then folds every `metrics.samples`
+    /// event past the cursor and writes the rows that changed, each with `source_index`.
     async fn catch_up(
         &mut self,
         node: &EventSorcererNode,
@@ -620,8 +621,8 @@ impl Follow {
     }
 }
 
-/// Looks `health` up in the registry, and declares it as a projection type when the registry has
-/// no row for it.
+/// Looks `metrics.health` up in the registry, and declares it as a projection type when the
+/// registry has no row for it.
 async fn declare(
     node: &EventSorcererNode,
     forwarder: &dyn MetricsForwarder,
@@ -665,8 +666,8 @@ async fn declare(
     })
 }
 
-/// The live rows of the `health` projection: the id of every row whose id is a node id, and the
-/// health of every such row whose body decodes to that node's health in `node`'s group.
+/// The live rows of the `metrics.health` projection: the id of every row whose id is a node id, and
+/// the health of every such row whose body decodes to that node's health in `node`'s group.
 async fn read_rows(
     node: &EventSorcererNode,
     projection_type: &ProjectionType,
@@ -688,10 +689,10 @@ async fn read_rows(
     }
 }
 
-/// The health that `node_id`'s row of the `health` projection holds, or `None`, with a warning,
-/// when the row is not a health row for `group_id`. A row that is left out counts as missing, so
-/// the projector rewrites it if the node still has health to report. If the node is outside the
-/// held leader view's membership, the projector still tombstones the row.
+/// The health that `node_id`'s row of the `metrics.health` projection holds, or `None`, with a
+/// warning, when the row is not a health row for `group_id`. A row that is left out counts as
+/// missing, so the projector rewrites it if the node still has health to report. If the node is
+/// outside the held leader view's membership, the projector still tombstones the row.
 fn row_health(group_id: GroupId, node_id: NodeId, body: &[u8]) -> Option<NodeHealth> {
     let record = match HealthRecord::decode(body) {
         Ok(record) => record,
@@ -1179,7 +1180,7 @@ mod tests {
         let leader = leader_sample(1_000, &[], &[]);
         let deleted_by = event_id(&leader);
         feed(&mut fold, leader);
-        // Node 4's row names another group, so `read_rows` leaves it out of `health`.
+        // Node 4's row names another group, so `read_rows` leaves it out of `metrics.health`.
         let mut rows = HealthRows::from(fold.health());
         rows.live.insert(id(4));
 

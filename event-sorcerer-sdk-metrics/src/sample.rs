@@ -46,7 +46,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// The topic that metrics samples are written to, in each group.
-pub const METRICS_TOPIC: &str = "metrics";
+pub const METRICS_TOPIC: &str = "metrics.samples";
 
 /// The event kind of one sample.
 pub const METRICS_SAMPLED: &str = "metrics.sampled";
