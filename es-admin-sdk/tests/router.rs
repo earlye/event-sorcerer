@@ -48,7 +48,7 @@ fn app_with(resolver: Arc<dyn TokenResolver>) -> (Router, Fragments) {
     let router = admin
         .mount(View::new("Events", "events", events))
         .into_router();
-    (Router::new().nest("/admin", router), fragments)
+    (Router::new().nest_service("/admin", router), fragments)
 }
 
 fn app() -> Router {

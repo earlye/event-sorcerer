@@ -27,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
     let upstream = Upstream::connect(args.instance_url.clone());
     let admin = AdminUi::new(upstream, Arc::new(resolver)).into_router();
     let app = match prefix {
-        Some(prefix) => axum::Router::new().nest(prefix, admin),
+        Some(prefix) => axum::Router::new().nest_service(prefix, admin),
         None => admin,
     };
 

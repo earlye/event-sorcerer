@@ -3,8 +3,11 @@
 //! The admin UI is an ordinary client of an event-sorcerer instance: it reaches the instance
 //! through `event-sorcerer-client-sdk` over HTTP and WebSocket, never through the engine. Like
 //! `event-sorcerer-sdk`'s `raft_router`, [`AdminUi::into_router`] returns a standalone `Router`
-//! whose routes are relative to wherever the caller `.nest()`s it, and has no opinion on the port,
+//! whose routes are relative to wherever the caller mounts it, and has no opinion on the port,
 //! the prefix or the hosting. `es-admin-service` is the binary that hosts it.
+//!
+//! Mount it with `Router::nest_service`, not `Router::nest`. In axum 0.7, `nest` routes only
+//! `{prefix}` to the shell, so `{prefix}/` would be a 404 that never reaches the token check.
 //!
 //! # Routes
 //!
@@ -237,8 +240,8 @@ async fn shell(
 }
 
 /// The path that the router is mounted at, with no trailing slash, from the request's path as the
-/// client sent it (`original`) and as the router saw it (`inner`). `Router::nest` routes both
-/// `{prefix}` and `{prefix}/` to an inner `/`.
+/// client sent it (`original`) and as the router saw it (`inner`). `Router::nest_service` routes
+/// both `{prefix}` and `{prefix}/` to an inner `/`.
 fn mount_prefix<'a>(original: &'a str, inner: &str) -> &'a str {
     let prefix = match original.strip_suffix(inner) {
         Some(prefix) => prefix,
