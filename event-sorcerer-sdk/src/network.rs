@@ -13,6 +13,9 @@
 //! successful response is JSON: responses are small and carry no payload. An error status
 //! carries a plain-text reason.
 //!
+//! The leader also pushes the rows of each bypassed write to its followers, outside openraft
+//! ([`push_bypassed`]), as a framed body.
+//!
 //! Every request, framed or JSON, names the member id that openraft addressed it to, in the
 //! [`ES_TARGET_MEMBER`] header, and a peer that is not that member answers 421. See
 //! `crate::routes` for why.
@@ -381,6 +384,45 @@ type SendError = StreamingError<TypeConfig, Fatal<NodeId>>;
 
 /// The route that a checkpoint goes to.
 const CHECKPOINT: &str = "checkpoint";
+
+/// The route that the rows of a bypassed write are pushed to.
+const BYPASSED: &str = "bypassed";
+
+/// How long the leader waits for a follower to store a push of a bypassed write.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pushes `body`, a framed `bypassed` body ([`frame::encode_bypassed`]), to member `target` at
+/// `node`, outside openraft (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
+/// The push is best-effort: the caller only logs a failure, and the follower lacks the rows until
+/// it next installs a checkpoint.
+pub(crate) async fn push_bypassed(
+    client: &reqwest::Client,
+    target: NodeId,
+    node: &Node,
+    body: bytes::Bytes,
+) -> anyhow::Result<()> {
+    let url = format!(
+        "{}/{BYPASSED}",
+        node.base_url().as_str().trim_end_matches('/')
+    );
+    let resp = client
+        .post(url)
+        .header(ES_TARGET_MEMBER, target.to_string())
+        .header(reqwest::header::CONTENT_TYPE, frame::BODY_CONTENT_TYPE)
+        .timeout(PUSH_TIMEOUT)
+        .body(body)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
+        anyhow::bail!("member {target} answered HTTP {status} to {BYPASSED}: {body}");
+    }
+    Ok(())
+}
 
 /// How long a handshake after a dropped connection may take: the follower's idle limit, which
 /// may pass before it notices the drop, and time to commit what arrived. A drop noticed during

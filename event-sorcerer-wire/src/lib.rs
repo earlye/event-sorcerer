@@ -102,6 +102,15 @@ pub const ES_DELETED_BY: &str = "es-deleted-by";
 /// does not refuse it as an `es-id`, so a client can name an event with it, but a delete that
 /// names that event is then refused.
 pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
+/// [`ES_CONSENSUS_BYPASS`] on a stored projection row or tombstone that a write made without
+/// going through the RAFT log (a **Bypassed write**,
+/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`), and so present wherever
+/// that row is read (`GET`, `/ws/v1`, pushes, checkpoints). Absent means that the write went
+/// through consensus. The server sets it; Gate 1 refuses it on a projection write, and it means
+/// nothing on any other event.
+pub const ES_CONSENSUS: &str = "es-consensus";
+/// The one value of [`ES_CONSENSUS`].
+pub const ES_CONSENSUS_BYPASS: &str = "bypass";
 
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
 /// `rejected`.

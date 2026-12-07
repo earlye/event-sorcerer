@@ -35,11 +35,15 @@ This ADR records how they were settled (grill of 2026-11-29).
    they are ordered by the same `es-source-index` conditional upsert as
    every other projection write (`vision.md#conditional-ordering-guard`),
    and turso's row-granular MVCC means that concurrent bypassed writes
-   to different entities of one type do not contend. Nothing
-   implements the opt-out yet
-   (`issue-01a23f8a-...-per-type-consensus-bypass.md`). A per-write
+   to different entities of one type do not contend. A per-write
    opt-out is a separate question, tracked in
    `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
+   Amended by
+   `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`:
+   a bypassed write still goes to the leader, which is the only member
+   that stores it through the guard and then pushes the row to the
+   followers. Because the leader is the only writer, the guard stays
+   correct without MVCC.
 2. **An applied `projection-entry.upserted` writes only to
    `{type}_projections`, never to `es_events`.** `es_events` is the
    topic event window, with event-window TTL and point lookup. Writing
@@ -93,7 +97,7 @@ This ADR records how they were settled (grill of 2026-11-29).
    - `/projections/v1` is dropped. Topic metadata needs no route of its
      own, because the `es_topics` registry is itself a projection type
      (ADR 0013). Amended by
-     `docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`: the
+     `docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`: the
      registry is now `es.topics`, a projection type's name may carry a
      namespace (`ns.name`), and SQL names its table as a quoted
      identifier.
@@ -165,9 +169,8 @@ This ADR records how they were settled (grill of 2026-11-29).
   `projection-entry.deleted` to `{type}_projections` only, under the
   `es-source-index` guard; `GET /topics/v1/{group}/{topic}[/entry/{id}]`
   reads a projection type's rows; and a `/ws/v1` subscription to a
-  projection type sends its current rows and then its live writes. Not
-  built: the `consensus: bypass` opt-out of decision 1
-  (`issue-01a23f8a-...-per-type-consensus-bypass.md`), and `?query=`
-  filtering with `projection-entry.left-view` from decision 3
-  (`issue-019f6c0c-...-query-filter-grammar.md`). Every projection write
-  goes through consensus.
+  projection type sends its current rows and then its live writes. The
+  `consensus: bypass` opt-out of decision 1 is built as ADR 0020
+  describes. Not built: `?query=` filtering with
+  `projection-entry.left-view` from decision 3
+  (`issue-019f6c0c-...-query-filter-grammar.md`).

@@ -34,6 +34,7 @@ use futures::Stream;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
+use crate::bundle::Bundle;
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
 use crate::storage::checkpoint::ReceiveError;
@@ -171,6 +172,52 @@ impl StateMachineStore {
         for write in writes {
             let _ = self.projection_writes.send(Arc::new(write));
         }
+    }
+
+    /// Stores a bundle of bypassed writes on the leader, in one transaction of its own, and
+    /// announces what changed once it commits; see [`demux::store_bypassed`]. The response
+    /// reports the last log index applied here as its index, since a bypassed write has no log
+    /// entry. Returns the rows that changed, for the leader to push to its followers.
+    pub(crate) async fn store_bypassed(
+        &self,
+        bundle: Bundle<'_>,
+    ) -> anyhow::Result<(AppResponse, Vec<(ProjectionType, ProjectionRow)>)> {
+        let mut tx = self.db.begin().await?;
+        let index = read_sm_meta::<LogId<NodeId>>(&tx, META_LAST_APPLIED_LOG)
+            .map_err(unbox)?
+            .map_or(0, |log_id| log_id.index);
+        let mut writes = Vec::new();
+        let stored = demux::store_bypassed(&mut tx, index, bundle, &mut writes)?;
+        tx.commit()?;
+        self.announce(writes);
+        Ok(stored)
+    }
+
+    /// Stores rows of bypassed writes that the leader pushed, through the ordering guard and
+    /// without recomputing anything, in one transaction, and announces each row that won the
+    /// guard once it commits. A row whose type has no table here, because this member has not
+    /// applied the type's `topic.created`, stores none of them: the error names the type, and
+    /// this member lacks the rows until it next installs a checkpoint.
+    pub(crate) async fn store_pushed(
+        &self,
+        rows: Vec<(ProjectionType, ProjectionRow)>,
+    ) -> anyhow::Result<Result<(), String>> {
+        let tx = self.db.begin().await?;
+        let mut writes = Vec::new();
+        for (projection_type, row) in rows {
+            if !projection::table_exists_for(&tx, &projection_type)? {
+                tx.rollback()?;
+                return Ok(Err(format!(
+                    "projection type {projection_type} has no table on this member"
+                )));
+            }
+            if projection::upsert_row(&tx, &projection_type, row.clone())? {
+                writes.push(ProjectionWrite::stored(projection_type, row, true));
+            }
+        }
+        tx.commit()?;
+        self.announce(writes);
+        Ok(Ok(()))
     }
 
     /// Waits for any other checkpoint receive to finish. Hold the guard across
@@ -1820,6 +1867,276 @@ pub(crate) mod tests {
         headers.push(bundle::ES_ID, id.to_string());
         headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
         Part::new(headers, body.to_string().into_bytes())
+    }
+
+    /// A bootstrap bundle that declares the registry and `widgets`, a projection type with
+    /// `consensus: bypass` and a TTL of one minute.
+    fn declaring_bypassed_widgets() -> Vec<u8> {
+        leader_stamped(vec![
+            control(
+                uuid::Uuid::nil(),
+                crate::group_config::GROUP_CREATED,
+                serde_json::json!({}),
+            ),
+            control(
+                uuid::Uuid::from_bytes([100; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({ "name": crate::topic::REGISTRY_TYPE, "asProjection": true }),
+            ),
+            control(
+                uuid::Uuid::from_bytes([101; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": "widgets",
+                    "asProjection": true,
+                    "ttlMillis": 60_000,
+                    "consensus": "bypass",
+                }),
+            ),
+        ])
+    }
+
+    /// A projection write of `kind` to widget `n`, at `source_index`.
+    fn widget_write(kind: &'static str, n: u8, source_index: u64) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, "widgets");
+        headers.push(bundle::ES_SOURCE_INDEX, source_index.to_string());
+        if kind == crate::topic::PROJECTION_ENTRY_DELETED {
+            headers.push(
+                bundle::ES_DELETED_BY,
+                uuid::Uuid::from_bytes([9; 16]).to_string(),
+            );
+        }
+        headers.push(bundle::CONTENT_TYPE, "text/plain");
+        Part::new(headers, format!("widget {n}").into_bytes())
+    }
+
+    /// A bundle of `parts`, stamped at 1 000 000 as the leader stamps a bypassed write.
+    fn bypassed_bundle(atomic: bool, parts: Vec<Part<'static>>) -> Bundle<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_INGESTED_AT, "1000000");
+        headers.push(bundle::ES_ATOMIC, atomic.to_string());
+        Bundle::new(headers, parts)
+    }
+
+    fn drain(feed: &mut broadcast::Receiver<Arc<ProjectionWrite>>) -> Vec<ProjectionWrite> {
+        let mut out = Vec::new();
+        while let Ok(write) = feed.try_recv() {
+            out.push((*write).clone());
+        }
+        out
+    }
+
+    fn consensus_header(row: &ProjectionRow) -> Option<String> {
+        let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
+        headers.get(bundle::ES_CONSENSUS).map(str::to_string)
+    }
+
+    /// The leader stores a bypassed write in one transaction outside the log: each row and
+    /// tombstone carries `es-consensus: bypass` and the `delete_after` that the stamp gives,
+    /// each write that wins the guard is announced, and the stored rows come back for the push.
+    /// The response reports the last applied log index.
+    #[tokio::test]
+    async fn the_leader_stores_and_announces_a_bypassed_write() {
+        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        let mut store = open(&scratch_storage());
+        store
+            .apply([entry(1, declaring_bypassed_widgets())])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        let mut feed = store.projection_writes();
+
+        let (response, pushed) = store
+            .store_bypassed(bypassed_bundle(
+                true,
+                vec![
+                    widget_write(PROJECTION_ENTRY_UPSERTED, 1, 5),
+                    widget_write(PROJECTION_ENTRY_DELETED, 2, 5),
+                ],
+            ))
+            .await
+            .expect("store");
+        assert_eq!(response.index, 1);
+        assert_eq!(response.ingested_at, Some(1_000_000));
+        assert!(
+            response
+                .parts
+                .iter()
+                .all(|p| p.outcome == Outcome::Applied && !p.stored),
+            "{response:?}"
+        );
+        let stored = rows_of(&store, "widgets").await.expect("table");
+        assert_eq!(
+            pushed,
+            stored
+                .iter()
+                .map(|row| (widgets.clone(), row.clone()))
+                .collect::<Vec<_>>()
+        );
+        let (upserted, tombstone) = (&stored[0], &stored[1]);
+        assert_eq!(consensus_header(upserted).as_deref(), Some("bypass"));
+        assert_eq!(consensus_header(tombstone).as_deref(), Some("bypass"));
+        assert_eq!(upserted.delete_after, Some(1_060_000));
+        assert_eq!(upserted.body, b"widget 1");
+        assert!(tombstone.deleted_by.is_some());
+        assert_eq!(
+            drain(&mut feed),
+            vec![
+                ProjectionWrite::stored(widgets.clone(), upserted.clone(), true),
+                ProjectionWrite::stored(widgets.clone(), tombstone.clone(), true),
+            ]
+        );
+        // A write that loses the guard is applied, stores nothing, and is neither announced nor
+        // pushed.
+        let (response, pushed) = store
+            .store_bypassed(bypassed_bundle(
+                true,
+                vec![widget_write(PROJECTION_ENTRY_UPSERTED, 1, 4)],
+            ))
+            .await
+            .expect("store");
+        assert_eq!(response.parts[0].outcome, Outcome::Applied);
+        assert_eq!(pushed, vec![]);
+        assert_eq!(drain(&mut feed), vec![]);
+        assert_eq!(rows_of(&store, "widgets").await.expect("table"), stored);
+    }
+
+    /// `es-atomic` governs a bypassed write's rejections as it does a logged entry's: one
+    /// rejected part rolls back every part of an atomic bundle, and only itself in a non-atomic
+    /// one.
+    #[tokio::test]
+    async fn a_bypassed_write_follows_es_atomic() {
+        use crate::topic::{PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED};
+        let mut store = open(&scratch_storage());
+        store
+            .apply([entry(1, declaring_bypassed_widgets())])
+            .await
+            .expect("apply");
+        let mut feed = store.projection_writes();
+        let parts = || {
+            let mut no_deleted_by = widget_write(PROJECTION_ENTRY_DELETED, 2, 5);
+            no_deleted_by.headers = {
+                let mut headers = Headers::new();
+                for (name, value) in no_deleted_by.headers.iter() {
+                    if name != bundle::ES_DELETED_BY {
+                        headers.push(name.to_string(), value.to_string());
+                    }
+                }
+                headers
+            };
+            vec![widget_write(PROJECTION_ENTRY_UPSERTED, 1, 5), no_deleted_by]
+        };
+
+        let (response, pushed) = store
+            .store_bypassed(bypassed_bundle(true, parts()))
+            .await
+            .expect("store");
+        assert!(
+            response
+                .parts
+                .iter()
+                .all(|p| matches!(p.outcome, Outcome::Rejected(_))),
+            "{response:?}"
+        );
+        assert_eq!(pushed, vec![]);
+        assert_eq!(drain(&mut feed), vec![]);
+        assert_eq!(rows_of(&store, "widgets").await, Some(vec![]));
+
+        let (response, pushed) = store
+            .store_bypassed(bypassed_bundle(false, parts()))
+            .await
+            .expect("store");
+        assert_eq!(response.parts[0].outcome, Outcome::Applied);
+        assert!(matches!(response.parts[1].outcome, Outcome::Rejected(_)));
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(drain(&mut feed).len(), 1);
+        assert_eq!(rows_of(&store, "widgets").await.map(|r| r.len()), Some(1));
+    }
+
+    /// A follower stores pushed rows as the leader sent them, through the guard, in one
+    /// transaction, and announces each row that wins it, a tombstone as a bypassed delete. A row
+    /// whose type has no table here stores none of the push.
+    #[tokio::test]
+    async fn a_follower_stores_a_push_through_the_guard_and_announces_it() {
+        let mut store = open(&scratch_storage());
+        store
+            .apply([entry(1, declaring_bypassed_widgets())])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        let mut feed = store.projection_writes();
+        let live = |n: u8, source_index: u64| {
+            let mut headers = Headers::new();
+            crate::storage::projection::mark_bypassed(&mut headers);
+            ProjectionRow {
+                id: uuid::Uuid::from_bytes([n; 16]).to_string(),
+                source_index,
+                headers: serde_json::to_vec(&headers).expect("headers"),
+                body: format!("widget {n} at {source_index}").into_bytes(),
+                delete_after: Some(42),
+                deleted_by: None,
+            }
+        };
+        let tombstone = ProjectionRow::tombstone(
+            uuid::Uuid::from_bytes([2; 16]).to_string(),
+            7,
+            "deleter",
+            None,
+            true,
+        );
+
+        store
+            .store_pushed(vec![
+                (widgets.clone(), live(1, 5)),
+                (widgets.clone(), tombstone.clone()),
+            ])
+            .await
+            .expect("store")
+            .expect("stored");
+        assert_eq!(
+            rows_of(&store, "widgets").await,
+            Some(vec![live(1, 5), tombstone.clone()])
+        );
+        assert_eq!(
+            drain(&mut feed),
+            vec![
+                ProjectionWrite::Upserted {
+                    projection_type: widgets.clone(),
+                    row: live(1, 5),
+                },
+                ProjectionWrite::Deleted {
+                    projection_type: widgets.clone(),
+                    id: tombstone.id.clone(),
+                    source_index: 7,
+                    deleted_by: "deleter".to_string(),
+                    bypassed: true,
+                },
+            ]
+        );
+
+        // A push that loses the guard stores nothing and is not announced.
+        store
+            .store_pushed(vec![(widgets.clone(), live(1, 5))])
+            .await
+            .expect("store")
+            .expect("stored");
+        assert_eq!(drain(&mut feed), vec![]);
+
+        let gadgets = ProjectionType::new("gadgets").expect("name");
+        let refused = store
+            .store_pushed(vec![(widgets.clone(), live(1, 9)), (gadgets, live(3, 1))])
+            .await
+            .expect("store")
+            .expect_err("gadgets has no table");
+        assert!(refused.contains("gadgets"), "{refused}");
+        assert_eq!(drain(&mut feed), vec![]);
+        assert_eq!(
+            rows_of(&store, "widgets").await,
+            Some(vec![live(1, 5), tombstone])
+        );
     }
 
     /// A bootstrap bundle that declares the registry, and `projection_types` after it.

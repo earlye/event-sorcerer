@@ -3,8 +3,8 @@
 //!
 //! A row is one entity, stored as an unstructured MIME document: its headers (JSON-encoded, as
 //! `es_events` stores them) and its body. `source_index` orders writes to one entity: a write
-//! whose source index does not exceed the stored row's is a no-op ([`upsert_row`],
-//! [`delete_row`]). That is safe only because every write replaces the whole entity.
+//! whose source index does not exceed the stored row's is a no-op ([`upsert_row`]). That is safe
+//! only because every write replaces the whole entity.
 //!
 //! A delete leaves a **tombstone**: a row whose `deleted_by` is set, which keeps the delete's
 //! source index so that the guard refuses a stale upsert that arrives after it. A newer upsert
@@ -48,22 +48,29 @@ pub struct ProjectionRow {
     /// `None` means never evict.
     pub delete_after: Option<i64>,
     /// Set only on a tombstone: the `es-deleted-by` of the delete that left it. A tombstone's
-    /// headers are an empty list and its body is empty.
+    /// body is empty, and its headers are an empty list, or only [`bundle::ES_CONSENSUS`] when a
+    /// bypassed write left it.
     pub deleted_by: Option<String>,
 }
 
 impl ProjectionRow {
-    /// The tombstone for row `id`, left by `deleted_by` and expiring at `delete_after`.
-    fn tombstone(
+    /// The tombstone for row `id`, left by `deleted_by` and expiring at `delete_after`. `bypassed`
+    /// says whether the delete was a bypassed write.
+    pub(crate) fn tombstone(
         id: String,
         source_index: u64,
         deleted_by: &str,
         delete_after: Option<i64>,
+        bypassed: bool,
     ) -> Self {
+        let mut headers = Headers::new();
+        if bypassed {
+            mark_bypassed(&mut headers);
+        }
         Self {
             id,
             source_index,
-            headers: b"[]".to_vec(),
+            headers: serde_json::to_vec(&headers).expect("headers are always serializable"),
             body: Vec::new(),
             delete_after,
             deleted_by: Some(deleted_by.to_string()),
@@ -71,31 +78,66 @@ impl ProjectionRow {
     }
 }
 
+/// Adds the header that marks a stored row, or a `/ws/v1` document for one, as made by a
+/// bypassed write.
+pub fn mark_bypassed(headers: &mut Headers) {
+    headers.push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
+}
+
 /// A change to the projection tables, as the state machine announces it to live subscribers once
-/// the transaction that made it commits: by `apply()`, or by a checkpoint install (`Replaced`).
-/// A write that lost the ordering guard changed nothing, so it is not announced. A live row that
-/// a projection TTL chunk turns into a tombstone is announced as `Deleted` ([`expire`]); a
-/// tombstone that the chunk deletes is not announced, because subscribers never hold tombstones.
+/// the transaction that made it commits: by `apply()`, by a bypassed write, or by a checkpoint
+/// install (`Replaced`). A bypassed write is announced by the leader after it stores the write,
+/// and by each follower after it stores the leader's push. A write that lost the ordering guard
+/// changed nothing, so it is not announced. A live row that a projection TTL chunk turns into a
+/// tombstone is announced as `Deleted` ([`expire`]); a tombstone that the chunk deletes is not
+/// announced, because subscribers never hold tombstones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectionWrite {
     /// A `projection-entry.upserted`, or a registry write by a topic control event or a topic
-    /// auto-create, wrote `row`.
+    /// auto-create, wrote `row`. A bypassed upsert's row carries [`bundle::ES_CONSENSUS`] in its
+    /// headers.
     Upserted {
         projection_type: ProjectionType,
         row: ProjectionRow,
     },
     /// A `projection-entry.deleted` left a tombstone for row `id`, whether or not a live row was
     /// there before it, or a projection TTL chunk turned live row `id` into a tombstone, with
-    /// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`.
+    /// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`. `bypassed` says whether the delete was a
+    /// bypassed write; a TTL chunk's never is.
     Deleted {
         projection_type: ProjectionType,
         id: String,
         source_index: u64,
         deleted_by: String,
+        bypassed: bool,
     },
     /// A checkpoint install replaced every projection table, so a subscriber must read the
     /// current rows again.
     Replaced,
+}
+
+impl ProjectionWrite {
+    /// The write that storing `row` of `projection_type` made: `Deleted` for a tombstone,
+    /// `Upserted` otherwise.
+    pub(crate) fn stored(
+        projection_type: ProjectionType,
+        row: ProjectionRow,
+        bypassed: bool,
+    ) -> Self {
+        match row.deleted_by {
+            Some(deleted_by) => ProjectionWrite::Deleted {
+                projection_type,
+                id: row.id,
+                source_index: row.source_index,
+                deleted_by,
+                bypassed,
+            },
+            None => ProjectionWrite::Upserted {
+                projection_type,
+                row,
+            },
+        }
+    }
 }
 
 fn position(index: usize) -> std::num::NonZeroUsize {
@@ -226,9 +268,11 @@ pub(crate) fn put_row(
     stmt.run_ignore_rows()
 }
 
-/// Writes `row` in place of the stored row with its id, under the ordering guard: if a stored
-/// row, live or a tombstone, has a source index at or above `row.source_index`, nothing is
-/// written. Returns whether the row was written. A row that replaces a tombstone is live again.
+/// Writes `row`, live or a tombstone, in place of the stored row with its id, under the ordering
+/// guard: if a stored row, live or a tombstone, has a source index at or above
+/// `row.source_index`, nothing is written. Returns whether the row was written. A live row that
+/// replaces a tombstone is live again. A tombstone for an id with no stored row is written too,
+/// so that a stale upsert that arrives later is refused.
 ///
 /// The decision reads the stored row first rather than relying on a rows-changed count, so it
 /// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
@@ -247,32 +291,6 @@ pub fn upsert_row(
         return Ok(false);
     }
     put_row(conn, projection_type, row)?;
-    Ok(true)
-}
-
-/// Replaces row `id` with a tombstone that records `source_index` and `deleted_by` and expires
-/// at `delete_after`, under the ordering guard: if a stored row, live or a tombstone, has a
-/// source index at or above `source_index`, nothing is written. Returns whether the tombstone
-/// was written. An id with no stored row gets a tombstone too, so that a stale upsert that
-/// arrives later is refused. The registry's own type is refused.
-pub fn delete_row(
-    conn: &Conn,
-    projection_type: &ProjectionType,
-    id: &str,
-    source_index: u64,
-    deleted_by: &str,
-    delete_after: Option<i64>,
-) -> Result<bool, LimboError> {
-    refuse_registry(projection_type)?;
-    if stored_source_index(conn, projection_type, id)?.is_some_and(|stored| stored >= source_index)
-    {
-        return Ok(false);
-    }
-    put_row(
-        conn,
-        projection_type,
-        ProjectionRow::tombstone(id.to_string(), source_index, deleted_by, delete_after),
-    )?;
     Ok(true)
 }
 
@@ -352,6 +370,7 @@ pub fn expire(
                 source_index,
                 bundle::ES_TTL_TIME_CHECK,
                 tombstone_delete_after,
+                false,
             ),
         )?;
         writes.push(ProjectionWrite::Deleted {
@@ -359,6 +378,7 @@ pub fn expire(
             id,
             source_index,
             deleted_by: bundle::ES_TTL_TIME_CHECK.to_string(),
+            bypassed: false,
         });
     }
     Ok(Ok(writes))
@@ -611,6 +631,25 @@ mod tests {
 
     const DELETED_BY: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 
+    /// A guarded delete through [`upsert_row`], as `apply()` makes one.
+    fn delete_row(
+        conn: &Conn,
+        projection_type: &ProjectionType,
+        id: &str,
+        source_index: u64,
+        deleted_by: &str,
+        delete_after: Option<i64>,
+    ) -> Result<bool, LimboError> {
+        let tombstone = ProjectionRow::tombstone(
+            id.to_string(),
+            source_index,
+            deleted_by,
+            delete_after,
+            false,
+        );
+        upsert_row(conn, projection_type, tombstone)
+    }
+
     #[test]
     fn the_guard_refuses_writes_that_do_not_outrank_the_stored_row() {
         let db = store();
@@ -673,6 +712,42 @@ mod tests {
         assert!(!upsert_row(&tx, &ty, row("missing", 3, "stale")).expect("stale"));
         assert_eq!(read_row(&tx, &ty, "missing").expect("read"), None);
         tx.commit().expect("commit");
+    }
+
+    /// A bypassed delete's tombstone stores `es-consensus: bypass` in its headers, and is
+    /// announced as a bypassed `Deleted`; any other tombstone's headers are an empty list.
+    #[test]
+    fn a_bypassed_tombstone_carries_the_consensus_header() {
+        let decoded = |row: &ProjectionRow| -> Headers<'static> {
+            serde_json::from_slice(&row.headers).expect("headers")
+        };
+        let bypassed = ProjectionRow::tombstone("a".to_string(), 3, DELETED_BY, None, true);
+        assert_eq!(
+            decoded(&bypassed).get(bundle::ES_CONSENSUS),
+            Some(bundle::ES_CONSENSUS_BYPASS)
+        );
+        let logged = ProjectionRow::tombstone("a".to_string(), 3, DELETED_BY, None, false);
+        assert_eq!(logged.headers, b"[]");
+
+        let ty = ProjectionType::new("widgets").expect("name");
+        assert_eq!(
+            ProjectionWrite::stored(ty.clone(), bypassed, true),
+            ProjectionWrite::Deleted {
+                projection_type: ty.clone(),
+                id: "a".to_string(),
+                source_index: 3,
+                deleted_by: DELETED_BY.to_string(),
+                bypassed: true,
+            }
+        );
+        let live = row("b", 1, "one");
+        assert_eq!(
+            ProjectionWrite::stored(ty.clone(), live.clone(), true),
+            ProjectionWrite::Upserted {
+                projection_type: ty,
+                row: live,
+            }
+        );
     }
 
     /// Reads and counts leave tombstones out, and paging past them still returns full pages.

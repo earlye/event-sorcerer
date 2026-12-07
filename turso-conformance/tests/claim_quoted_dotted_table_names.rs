@@ -7,7 +7,7 @@
 //! A topic's namespace is part of its name (`metrics.health`), and its
 //! projection table is `{name}_projections`, so every namespaced projection
 //! type's table has a dot in its name
-//! (`docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`). SQLite
+//! (`docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`). SQLite
 //! treats `"a.b"` as one identifier and `a.b` as table `b` of schema `a`.
 //! Turso's parser is its own, so this is pinned rather than assumed.
 

@@ -1,7 +1,7 @@
 # Which crate owns a namespace is a convention, not enforced
 
 A topic's namespace is the text before the dot in its name
-(`docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`). Only the
+(`docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`). Only the
 core's `es` namespace is enforced. For every other namespace, which
 crate owns it is a convention: a crate claims its namespace by using
 its own crate name, so the metrics crate uses `metrics`. Nothing stops
@@ -10,7 +10,7 @@ that is accepted. If enforcement is ever needed, it belongs in access
 control over topics, not in the name format or in the registry's
 naming rules.
 
-This clarifies `docs/adr/0020-topics-are-namespaced-by-a-dotted-prefix.md`
+This clarifies `docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`
 (decision 7).
 
 Settled while reviewing PR #62 for
@@ -21,15 +21,15 @@ Settled while reviewing PR #62 for
 
 The goal of namespaces was that system crates, community crates and
 user crates each get a namespace of their own, so that their topics do
-not collide. ADR 0020 gives each topic a namespace through its name
+not collide. ADR 0021 gives each topic a namespace through its name
 and rejects a plain prefix convention because "a naming convention
-cannot keep them apart". A reader of ADR 0020 could therefore assume
+cannot keep them apart". A reader of ADR 0021 could therefore assume
 that the namespace of each crate is unique by enforcement.
 
 It is not. The name rule and `check_topic_name` enforce only the
 core's namespace: a topic under `es.` is refused unless it is one of
 the core's own. Any other namespace is open to anyone who publishes to
-it or declares a projection type in it. What ADR 0020 adds over a
+it or declares a projection type in it. What ADR 0021 adds over a
 prefix convention is a namespace that the name format recognises and
 that the core's namespace is protected within; it does not add an
 owner for each namespace.
@@ -43,7 +43,7 @@ owner for each namespace.
    publish to `metrics.health` or declare a projection type in the
    `metrics` namespace. The core accepts this.
 3. **Only `es` is enforced**, by the projection-type name rule and by
-   `check_topic_name`, as ADR 0020 describes.
+   `check_topic_name`, as ADR 0021 describes.
 4. **Enforcement, if ever needed, belongs in access control.** Postgres
    works the same way: it has schemas as namespaces, but it decides who
    may use a schema through grants, not through the names of schemas
@@ -69,7 +69,7 @@ Enforcement was judged not worth its cost now.
 ## Consequences
 
 - **Two crates that pick the same name share a namespace.** Their
-  topics can collide, as they could before ADR 0020. A crate should
+  topics can collide, as they could before ADR 0021. A crate should
   pick a distinctive namespace, typically derived from its own name,
   but nothing guarantees that the namespace is unique. A namespace is
   not the crate's name: `event-sorcerer-sdk-metrics` uses `metrics`,

@@ -165,6 +165,7 @@ fn health_declaration(group_id: GroupId) -> Part<'static> {
         as_projection: true,
         ttl_millis: None,
         tombstone_ttl_millis: None,
+        consensus: topic::Consensus::Required,
     };
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
