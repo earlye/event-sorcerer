@@ -433,8 +433,8 @@ pub enum RowClasses {
 
 /// The next rows of `projection_type` that a TTL recalculation recomputes: at most `limit` rows
 /// of `classes` whose id is after `after` and whose `(upserted_log_index, upserted_part)` is below
-/// `bound`, in id order. `bound` is the position of the
-/// `topic.changed`: a row written at or after it already has the new TTL, so it is left out.
+/// `bound`, in id order. `bound` is the position of the `topic.changed`: a row written at or
+/// after it already has the new TTL, so it is left out.
 ///
 /// A plain bounded `SELECT`; the caller computes each row's new `delete_after` and writes it with
 /// [`set_delete_after`]. The registry's own type is refused.
@@ -442,15 +442,15 @@ pub fn recalc_page(
     conn: &Conn,
     projection_type: &ProjectionType,
     after: Option<&str>,
-    (bound_log_index, bound_part): (u64, u32),
+    (bound_log_index, bound_part): event_store::Position,
     classes: RowClasses,
     limit: u64,
 ) -> Result<Vec<RecalcRow>, LimboError> {
     refuse_registry(projection_type)?;
     let class = match classes {
-        RowClasses::All => "",
-        RowClasses::Live => " AND deleted_by IS NULL",
-        RowClasses::Tombstones => " AND deleted_by IS NOT NULL",
+        RowClasses::All => String::new(),
+        RowClasses::Live => format!(" AND {LIVE}"),
+        RowClasses::Tombstones => format!(" AND NOT ({LIVE})"),
     };
     let after_clause = if after.is_some() { " AND id > ?4" } else { "" };
     let mut stmt = conn.prepare(Sql::new(format!(

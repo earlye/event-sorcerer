@@ -1038,9 +1038,10 @@ fn apply_topic_changed(
 ///
 /// - events, relative: `ingested_at + min(es-ttl, ttl, governing)`, where `es-ttl` is read from
 ///   the event's stored headers and the governing TTL is the one stamped on this chunk's entry;
-/// - events, absolute: `min(deleteAfter, ingested_at + governing)`. Decoding makes sure that an
-///   events topic's absolute recalculation has a `deleteAfter`, because `tombstonePurgeAfter`
-///   needs a projection type. If one ever lacked it, the chunk would change nothing and complete;
+/// - events, absolute: `min(deleteAfter, ingested_at + governing)`. Applying the `topic.changed`
+///   makes sure that an events topic's absolute recalculation has a `deleteAfter`: `check()` needs
+///   at least one timestamp, and `apply()` refuses `tombstonePurgeAfter` on a topic that is not a
+///   projection type. If one ever lacked it, the chunk would change nothing and complete;
 /// - projection rows, relative: `upserted_at + ttl` for a live row and
 ///   `upserted_at + tombstone ttl` for a tombstone, not capped by the governing TTL, as at upsert;
 /// - projection rows, absolute: `deleteAfter` for a live row and `tombstonePurgeAfter` for a
@@ -1231,25 +1232,28 @@ fn recalc_projection_rows(
     };
     let picked = page.len() as u64;
     for row in page {
-        let delete_after = match (&recalc.target, row.tombstone) {
-            (RecalcTarget::Relative { ttl_millis, .. }, false) => {
-                ttl_millis.map(|ttl| row.upserted_at.saturating_add(ttl))
+        let delete_after = match recalc.target {
+            RecalcTarget::Relative {
+                ttl_millis,
+                tombstone_ttl_millis,
+            } => {
+                let ttl = if row.tombstone {
+                    tombstone_ttl_millis
+                } else {
+                    ttl_millis
+                };
+                ttl.map(|ttl| row.upserted_at.saturating_add(ttl))
             }
-            (
-                RecalcTarget::Relative {
-                    tombstone_ttl_millis,
-                    ..
-                },
-                true,
-            ) => tombstone_ttl_millis.map(|ttl| row.upserted_at.saturating_add(ttl)),
-            (RecalcTarget::Absolute { delete_after, .. }, false) => *delete_after,
-            (
-                RecalcTarget::Absolute {
-                    tombstone_purge_after,
-                    ..
-                },
-                true,
-            ) => *tombstone_purge_after,
+            RecalcTarget::Absolute {
+                delete_after,
+                tombstone_purge_after,
+            } => {
+                if row.tombstone {
+                    tombstone_purge_after
+                } else {
+                    delete_after
+                }
+            }
         };
         projection::set_delete_after(conn, &projection_type, &row.id, delete_after)?;
     }
@@ -5724,6 +5728,9 @@ mod tests {
 
     /// A recalculation larger than one chunk moves its cursor chunk by chunk, and only the chunk
     /// that finds fewer rows than its bound completes it.
+    ///
+    /// The events span two entries, so the second chunk resumes in a later entry at a part number
+    /// below the cursor's: a cursor clause that compared parts across entries would skip them.
     #[test]
     fn a_recalculation_advances_its_cursor_across_chunks() {
         let db = store_with_registry();
@@ -5736,13 +5743,21 @@ mod tests {
             &db,
             3,
             &stamped(
-                non_atomic((10..15).map(|n| event(&id(n), "orders", "e")).collect()),
+                non_atomic((10..12).map(|n| event(&id(n), "orders", "e")).collect()),
                 None,
             ),
         );
         apply(
             &db,
             4,
+            &stamped(
+                non_atomic((12..15).map(|n| event(&id(n), "orders", "e")).collect()),
+                None,
+            ),
+        );
+        apply(
+            &db,
+            5,
             &stamped(
                 non_atomic(vec![recalculating(
                     15,
@@ -5760,17 +5775,17 @@ mod tests {
                 .count()
         };
 
-        recalc_chunk(&db, 5, 4, 2, None);
+        recalc_chunk(&db, 6, 5, 2, None);
         assert_eq!(changed(&db), 2);
         assert_eq!(recalcs(&db)[0].cursor, RecalcCursor::Events(Some((3, 1))));
         assert_eq!(recalc_completions(&db), vec![]);
 
-        recalc_chunk(&db, 6, 4, 2, None);
+        recalc_chunk(&db, 7, 5, 2, None);
         assert_eq!(changed(&db), 4);
-        assert_eq!(recalcs(&db)[0].cursor, RecalcCursor::Events(Some((3, 3))));
+        assert_eq!(recalcs(&db)[0].cursor, RecalcCursor::Events(Some((4, 1))));
         assert_eq!(recalc_completions(&db), vec![]);
 
-        recalc_chunk(&db, 7, 4, 2, None);
+        recalc_chunk(&db, 8, 5, 2, None);
         assert_eq!(changed(&db), 5);
         assert_eq!(recalcs(&db), vec![]);
         assert_eq!(recalc_completions(&db).len(), 1);
@@ -6077,5 +6092,46 @@ mod tests {
         );
         assert_eq!(recalcs(&db), vec![]);
         assert_eq!(recalc_completions(&db).len(), 2);
+
+        // Both fields at once: live rows and tombstones each get their own value, one row per
+        // chunk, and a row written after the bound keeps its TTL.
+        apply_parts(
+            &db,
+            11,
+            vec![recalculating(
+                18,
+                "widgets",
+                Some(60_000),
+                serde_json::json!({
+                    "mode": "absolute",
+                    "deleteAfter": 999,
+                    "tombstonePurgeAfter": 1111,
+                }),
+                serde_json::json!({}),
+            )],
+        );
+        apply_parts(&db, 12, vec![upserted(19, 1, "{}")]);
+        for log_index in 13..=18 {
+            recalc_chunk(&db, log_index, 11, 1, None);
+        }
+        for n in [10, 12, 13, 14] {
+            assert_eq!(
+                stored_widget(&db, n).expect("row").delete_after,
+                Some(999),
+                "live row {n}"
+            );
+        }
+        assert_eq!(
+            stored_widget(&db, 11).expect("tombstone").delete_after,
+            Some(1111)
+        );
+        assert_eq!(
+            stored_widget(&db, 19)
+                .expect("row after the bound")
+                .delete_after,
+            Some(INGESTED_AT + 60_000)
+        );
+        assert_eq!(recalcs(&db), vec![]);
+        assert_eq!(recalc_completions(&db).len(), 3);
     }
 }

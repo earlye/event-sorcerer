@@ -1592,16 +1592,8 @@ pub fn first_recalc(conn: &Conn) -> Result<Option<OngoingRecalc>, LimboError> {
 }
 
 /// The ongoing TTL recalculation recorded at this position, if any.
-pub fn recalc(
-    conn: &Conn,
-    (log_index, part): Position,
-) -> Result<Option<OngoingRecalc>, LimboError> {
-    Ok(select_recalcs(
-        conn,
-        "WHERE log_index = ? AND part = ?",
-        Some((log_index, part)),
-    )?
-    .pop())
+pub fn recalc(conn: &Conn, key: Position) -> Result<Option<OngoingRecalc>, LimboError> {
+    Ok(select_recalcs(conn, "WHERE log_index = ? AND part = ?", Some(key))?.pop())
 }
 
 /// Move the events cursor of the TTL recalculation recorded at `(log_index, part)` to `cursor`.

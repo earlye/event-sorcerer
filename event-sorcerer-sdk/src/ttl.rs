@@ -32,7 +32,7 @@ use crate::bundle::{self, Bundle, Headers, Part};
 use crate::node::EventSorcererNode;
 use crate::storage::event_store::{self, OngoingRecalc, Probe};
 use crate::topic::projection_table;
-use crate::types::{GroupId, Node, NodeId, Outcome};
+use crate::types::{AppResponse, GroupId, Node, NodeId, Outcome};
 
 /// Evict from the event store.
 pub const EVENTS_TTL_CHUNK: &str = "events.ttl_chunk";
@@ -317,14 +317,24 @@ impl TtlManager {
     ///
     /// The read is advisory, like the probe: a chunk for a recalculation that has already
     /// finished is applied as a no-op. Recalculations run one after another in log order. A
-    /// rejected chunk is logged and ends the recalculation proposals for this pass, but not the
-    /// pass: the eviction sweeps still run, so a recalculation that cannot progress does not stop
-    /// eviction.
+    /// rejected chunk, or a recalculation row that cannot be read, is logged and ends the
+    /// recalculation proposals for this pass, but not the pass: the eviction sweeps still run, so
+    /// a recalculation that cannot progress does not stop eviction. A not-leader error still
+    /// propagates, because [`Self::run`] relies on it to tell that this member is a follower.
     async fn recalculate(&self) -> anyhow::Result<usize> {
         let mut proposed = 0;
         while proposed < self.max_chunks_per_pass {
-            let Some(recalc) = self.node.first_ttl_recalc().await? else {
-                break;
+            let recalc = match self.node.first_ttl_recalc().await {
+                Ok(Some(recalc)) => recalc,
+                Ok(None) => break,
+                Err(e) if is_not_leader(&e) => return Err(e),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "ttl recalculation row unreadable; recalculations are not progressing"
+                    );
+                    break;
+                }
             };
             let body = TtlRecalcChunkBody::for_recalc(&recalc, self.max_events);
             let response = self
@@ -332,10 +342,7 @@ impl TtlManager {
                 .submit_bundle(recalc_chunk_bundle(self.node.group_id, &body))
                 .await?;
             proposed += 1;
-            if let Some(reason) = response.parts.iter().find_map(|part| match &part.outcome {
-                Outcome::Rejected(reason) => Some(reason),
-                _ => None,
-            }) {
+            if let Some(reason) = first_rejection(&response) {
                 tracing::warn!(
                     topic = %recalc.topic,
                     log_index = recalc.log_index,
@@ -386,10 +393,7 @@ impl TtlManager {
             // A chunk that commits and is then *rejected* by Gate 2 comes back `Ok`, so without
             // this the reason the demux constructed is read by nobody, and the loop re-probes and
             // re-proposes the same doomed entry every interval forever.
-            if let Some(reason) = response.parts.iter().find_map(|part| match &part.outcome {
-                Outcome::Rejected(reason) => Some(reason),
-                _ => None,
-            }) {
+            if let Some(reason) = first_rejection(&response) {
                 tracing::warn!(%table, %reason, "ttl chunk rejected; this table is not being evicted");
                 break;
             }
@@ -434,6 +438,14 @@ impl TtlManager {
             }
         }
     }
+}
+
+/// The reason of the first part of `response` that was rejected, if any.
+fn first_rejection(response: &AppResponse) -> Option<&String> {
+    response.parts.iter().find_map(|part| match &part.outcome {
+        Outcome::Rejected(reason) => Some(reason),
+        _ => None,
+    })
 }
 
 /// Is this the ordinary "you are not the leader" refusal?

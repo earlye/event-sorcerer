@@ -280,7 +280,7 @@ pub struct TopicChangedBody {
 pub enum RecalcMode {
     /// Recompute each row from the new TTLs and the row's own base time.
     Relative,
-    /// Set fixed epoch-millisecond timestamps.
+    /// Set fixed epoch-millisecond timestamps. An event's is capped by the governing TTL.
     Absolute,
 }
 
@@ -307,9 +307,9 @@ impl RecalcMode {
 /// In relative mode, each row is recomputed from its own base time as if it were written under
 /// the new TTLs: an event gets `ingested_at + min(es-ttl, ttlMillis, governing TTL)`, a live
 /// projection row `upserted_at + ttlMillis`, and a tombstone `upserted_at` plus the resulting
-/// tombstone TTL. In absolute mode, `deleteAfter` applies to live rows (every
-/// event, and live projection rows) and `tombstonePurgeAfter` to projection tombstones, which only
-/// a projection type has. Both are epoch milliseconds, and an absent one leaves that class of rows
+/// tombstone TTL. In absolute mode, an event gets `min(deleteAfter, ingested_at + governing TTL)`,
+/// a live projection row `deleteAfter`, and a tombstone `tombstonePurgeAfter`, which only a
+/// projection type has. Both are epoch milliseconds, and an absent one leaves that class of rows
 /// alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
