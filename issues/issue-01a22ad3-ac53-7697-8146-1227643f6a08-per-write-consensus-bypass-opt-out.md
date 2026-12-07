@@ -34,3 +34,12 @@ Revisit once a projection write path exists.
   — `es-source-index` conditional upsert.
 - `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   — Durability tiers axes.
+
+## Grill Log
+
+### 2026-12-07
+
+- Q: May a single write bypass consensus on a type registered
+  `consensus: required` (or force consensus on a `bypass` type)?
+  — A: No. `required` and `bypass` stay absolute. Instead, add a third
+  type setting, `consensus: optional`, under which each write chooses.
