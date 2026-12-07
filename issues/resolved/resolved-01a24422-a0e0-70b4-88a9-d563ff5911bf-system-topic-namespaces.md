@@ -86,3 +86,7 @@ The decision is recorded in
 - Q: SQLite has no namespaces short of `ATTACH DATABASE`. Use `ATTACH`, quoted identifiers, or a `__` prefix mapping in table names? — A: Quoted identifiers. The table is literally `"ns.name_projections"`, so every SQL statement that names a projection table must quote it. `ATTACH` was ruled out: SQLite does not commit atomically across attached files in WAL mode, the default limit is 10 attached databases, checkpoints would span several files, and Turso's support is uncertain. The `__` mapping was rejected so that table names match type names.
 - Q: Move the core registry into the `es` namespace (`es_topics` → `es.topics`)? — A: Yes. Every core topic other than the group-topic (a UUID) is then under `es.`; the `es_` prefix rule remains only to protect core table names such as `es_events`. Bootstrap bundles, registry constants and tests change.
 - Q (stated assumptions, not objected to): Migration, and the metrics crate's names? — A: No migration or compatibility shim; no deployed group must keep loading old data. The metrics crate's topics become `metrics.samples` and `metrics.health`. A crate claims its namespace by its name, by convention; the name rule does not enforce that.
+
+### 2026-12-07
+
+- Q: Namespace ownership is only a convention — enforce it? — A: No; convention is fine, recorded in ADR 0020. Rejected: registry-recorded owners, UUID namespaces. Enforcement, if ever needed, belongs in access control, as Postgres does with schemas.

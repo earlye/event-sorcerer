@@ -96,7 +96,8 @@ topic may be. The namespace is not a separate field, header or route
 segment; everything that names a topic still carries one string. A
 projection type's name has at most one dot, and its table keeps the
 dot (`"metrics.health_projections"`, a quoted identifier). A crate
-claims its namespace by its name, by convention; nothing enforces it.
+claims its namespace by its name, by convention; nothing enforces it
+(ADR 0020).
 _Avoid_: `es_` as a namespace — `es_` is the prefix of the core's
 tables, such as `es_events`, and is reserved, but the core's topics
 are in `es.`.
