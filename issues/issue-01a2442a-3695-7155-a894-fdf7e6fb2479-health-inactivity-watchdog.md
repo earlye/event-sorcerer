@@ -27,8 +27,8 @@ after the watchdog's event still orders correctly.
 
 ## Blocked by
 
-- `issues/issue-01a246e2-e7dd-70c6-9ab7-86d2de4d3103-health-projector-leader-only.md`:
-  resolved. As of that issue's branch, every member runs the health
+- `issues/resolved/resolved-01a246e2-e7dd-70c6-9ab7-86d2de4d3103-health-projector-leader-only.md`:
+  resolved. Every member runs the health
   projector with `always()` and writes through `HttpForwarder`
   (`api/src/metrics.rs:260@0f5a388`), not
   only the leader. Who posts the watchdog event, and whether the leader's
