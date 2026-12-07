@@ -603,8 +603,8 @@ fn apply_projection_entry(
 
 /// Is `topic` the group-topic or the evict topic (`evict::EVICT_TOPIC`)? Both exist without being
 /// declared: they never get a registry row, so they never get a topic TTL.
-/// `crate::topic::is_core_topic` lists the core's topics under `es.`; a new core topic belongs
-/// in both lists.
+/// `crate::topic::is_core_topic` lists every core topic under `es.`. A new one that is never
+/// declared belongs in both lists.
 fn undeclared_core_topic(group: GroupId, topic: &str) -> bool {
     topic == group.to_string() || topic == evict::EVICT_TOPIC
 }

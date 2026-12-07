@@ -55,9 +55,10 @@ Gate 2 writes into the event store's `topic` column: any non-empty
 string works, except a name under `es.` that is not one of the core's
 own topics (see **Namespace**). Nothing checks it against a registry,
 so a topic comes into existence by being published to. **As registry
-metadata** it is a row in the **topic registry**, the reserved `es.topics` projection that
-`topic.created` and `topic.changed` maintain. The row carries the
-topic's name, whether it is a projection type, and its TTL. The first
+metadata** it is a row in the **topic registry**, the reserved
+`es.topics` projection that `topic.created` and `topic.changed`
+maintain. The row carries the topic's name, whether it is a projection
+type, and its TTL. The first
 sense needs no bootstrap. The second does: only the group's first
 application entry, normally its bootstrap bundle, can declare the
 registry, and a group whose first entry does not declare it never has

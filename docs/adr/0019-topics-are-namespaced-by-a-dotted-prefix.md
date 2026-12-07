@@ -57,7 +57,8 @@ was already named `es.evict`, a plain topic that accepts any string.
    `es.` or `sqlite_`. The segment after a namespace is not checked:
    `metrics.es_x` is allowed, because its table
    `metrics.es_x_projections` is not under any reserved prefix. Only
-   the core names the registry, through `ProjectionType::registry`.
+   the core names the registry, through `ProjectionType::registry` and
+   `ProjectionType::new_or_registry`.
 4. **Plain topics stay free-form, except in the core's namespace.**
    A plain topic's name is still any non-empty string, but a name that
    starts with `es.` is refused unless it is one of the core's own

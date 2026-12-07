@@ -29,7 +29,8 @@ The decision is recorded in
   prefixes (`es`/`es_*` and `sqlite`/`sqlite_*`) apply to the namespace
   of a dotted name and to an undotted name itself, so that no user type
   can name a table under `es_`, `es.` or `sqlite_`. Only
-  `ProjectionType::registry()` names the registry.
+  `ProjectionType::registry()` and `ProjectionType::new_or_registry()`
+  name the registry.
 - **Plain topics** accept any non-empty string, except a name under
   `es.` that is not a core topic (`es.evict`, `es.topics`). The check
   runs on `topic.created` and `topic.changed` bodies and on the

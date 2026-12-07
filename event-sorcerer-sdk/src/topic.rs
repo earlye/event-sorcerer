@@ -166,14 +166,15 @@ pub fn check_projection_type_name(name: &str) -> Result<(), String> {
 }
 
 /// Is `name` one of the core's own topics in the [`CORE_NAMESPACE`]: the registry, or the evict
-/// topic (`crate::evict::EVICT_TOPIC`)? `undeclared_core_topic` in `storage::demux` lists the
-/// core topics that are not auto-created; a new core topic belongs in both lists.
+/// topic (`crate::evict::EVICT_TOPIC`)? Every core topic under `es.` belongs here. One that is
+/// never declared also belongs in `undeclared_core_topic` in `storage::demux`, which lists the
+/// topics that never get a registry row.
 pub fn is_core_topic(name: &str) -> bool {
     name == REGISTRY_TYPE || name == crate::evict::EVICT_TOPIC
 }
 
-/// Does `name` start with `es.`, the [`CORE_NAMESPACE`] and the separator? This holds for topics and for table
-/// names alike: the registry's table `es.topics_projections` is in it.
+/// Does `name` start with `es.`, the [`CORE_NAMESPACE`] and the separator? This holds for
+/// topics and for table names alike: the registry's table `es.topics_projections` is in it.
 pub fn is_in_core_namespace(name: &str) -> bool {
     name.split_once(NAMESPACE_SEPARATOR)
         .is_some_and(|(namespace, _)| namespace == CORE_NAMESPACE)
