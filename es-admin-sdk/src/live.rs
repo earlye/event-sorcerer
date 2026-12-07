@@ -62,7 +62,8 @@ impl Fragments {
     }
 
     /// Sends `html` to every open socket. It should be one or more elements that each carry
-    /// `hx-swap-oob` and the `id` of the element they replace, such as [`VIEW_TARGET_ID`]. A
+    /// `hx-swap-oob` and the `id` of an element that a view rendered, such as a list that it
+    /// appends to. Not [`VIEW_TARGET_ID`], which would replace the view in every open browser. A
     /// socket that falls too far behind is closed, and `htmx-ext-ws` opens a new one; the
     /// fragments that it missed are not sent again. With no socket open, the fragment is dropped.
     pub fn send(&self, html: impl Into<String>) {

@@ -30,6 +30,9 @@ use tokio::task::AbortHandle;
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// How long one attempt may take. Without it, an instance that accepts the TCP connection but
+/// never finishes the WebSocket handshake would hold the status at "connecting" forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where the connection to the instance stands.
 #[derive(Clone)]
@@ -107,7 +110,14 @@ impl Upstream {
 async fn keep_connecting(instance_url: String, status: watch::Sender<UpstreamStatus>) {
     let mut delay = FIRST_RETRY_DELAY;
     loop {
-        match connect(&instance_url).await {
+        let attempt = tokio::time::timeout(CONNECT_TIMEOUT, connect(&instance_url))
+            .await
+            .unwrap_or_else(|_| {
+                Err(ConnectError::Failed(format!(
+                    "no answer within {CONNECT_TIMEOUT:?}"
+                )))
+            });
+        match attempt {
             Ok(connection) => {
                 tracing::info!(%instance_url, "connected to the instance");
                 status.send_replace(UpstreamStatus::Connected(connection));

@@ -5,7 +5,7 @@
 //!   connects to the live-update socket, and holds the navigation, the upstream status and the
 //!   `<main id="es-view">` region. A page fills it with `{{#> layout}}...{{/layout}}`.
 //! - `status` is the upstream status element, rendered into the layout and, with
-//!   `hx-swap-oob`, sent over the socket when the status changes.
+//!   `hx-swap-oob`, sent over the socket when a socket opens and whenever the status changes.
 //! - `shell` is the page at `/`.
 
 use std::sync::Arc;

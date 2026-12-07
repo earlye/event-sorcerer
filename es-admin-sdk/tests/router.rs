@@ -345,8 +345,8 @@ async fn an_admin_socket_gets_the_status_then_view_fragments() {
     );
     assert!(status.contains(r#"hx-swap-oob="true""#), "{status}");
 
-    let fragment = format!(r#"<div id="{VIEW_TARGET_ID}" hx-swap-oob="innerHTML">hello</div>"#);
-    fragments.send(fragment.clone());
+    let fragment = r#"<ul id="events-list" hx-swap-oob="beforeend"><li>hello</li></ul>"#;
+    fragments.send(fragment);
     // The upstream status can change (from connecting to retrying) in between; skip those.
     loop {
         let text = next_text(&mut socket).await;
@@ -356,4 +356,27 @@ async fn an_admin_socket_gets_the_status_then_view_fragments() {
         assert_eq!(text, fragment);
         break;
     }
+}
+
+#[tokio::test]
+async fn an_open_socket_gets_the_status_again_when_it_changes() {
+    // Nothing listens on the upstream port, so each failed attempt sends a new `Retrying` status,
+    // even when the one before it was `Retrying` too.
+    let (addr, _) = serve().await;
+    let request = socket_request(addr, &format!("http://{addr}"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    let first = next_text(&mut socket).await;
+    assert!(
+        first.contains(&format!(r#"id="{STATUS_TARGET_ID}""#)),
+        "{first}"
+    );
+
+    let next = next_text(&mut socket).await;
+    assert!(
+        next.contains(&format!(r#"id="{STATUS_TARGET_ID}""#)),
+        "{next}"
+    );
+    assert!(next.contains(r#"hx-swap-oob="true""#), "{next}");
+    assert!(next.contains(r#"data-state="retrying""#), "{next}");
 }
