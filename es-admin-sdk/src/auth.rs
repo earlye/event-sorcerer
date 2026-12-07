@@ -10,10 +10,15 @@
 //!
 //! The token is read from the first of these that the request carries:
 //!
-//! 1. an `Authorization: Bearer <token>` header;
-//! 2. an [`TOKEN_QUERY`] query parameter (`?access_token=<token>`, as RFC 6750 section 2.3 names
-//!    it);
+//! 1. an `Authorization: Bearer <token>` header (the scheme name is not case-sensitive);
+//! 2. on `GET /`, the page shell only, an [`TOKEN_QUERY`] query parameter
+//!    (`?access_token=<token>`, as RFC 6750 section 2.3 names it);
 //! 3. a [`TOKEN_COOKIE`] cookie.
+//!
+//! A request that carries any `Authorization` header is checked against that header only. If the
+//! header is not a non-empty `Bearer` token, the request is answered with 401, and the query
+//! parameter and the cookie are not consulted. On any route other than `GET /`, the query
+//! parameter is ignored, so a URL that carries the token grants nothing beyond the page shell.
 //!
 //! A browser cannot set an `Authorization` header on a page navigation or on a WebSocket upgrade,
 //! so the header alone would leave the page shell and the live-update socket unusable from a
@@ -21,11 +26,17 @@
 //! `HttpOnly`, `SameSite=Strict` cookie. The browser then sends that cookie on later navigations
 //! and on the `htmx-ext-ws` upgrade, which is same-origin. The cookie has no `Path` attribute, so
 //! it defaults to the directory of the URL that set it (the mount prefix when the shell is opened
-//! as `{prefix}/`), and no `Secure` attribute, so that it also works over plain HTTP in
-//! development; a deployment behind TLS should terminate it in front of this router.
+//! as `{prefix}/`).
 //!
-//! A token in a query string can end up in proxy and server logs, which is why it is accepted only
-//! as a way to set the cookie, and why a request that carries the header uses the header.
+//! The cookie has no `Secure` attribute, so that it also works over plain HTTP in development.
+//! Without `Secure`, a browser also sends the cookie over plain HTTP to the same host. A
+//! deployment should terminate TLS in front of this router and either refuse plain HTTP or add
+//! `Secure` to the cookie in the proxy.
+//!
+//! A token in a query string can end up in proxy and server logs, which is why the query
+//! parameter is accepted only on the page shell, as the way to set the cookie. The shell does not
+//! redirect, so the URL that carries the token also stays in the address bar and in the browser
+//! history; treat that URL as the token itself.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -35,6 +46,7 @@ use axum::extract::Request;
 use axum::extract::State;
 use axum::http::header;
 use axum::http::HeaderValue;
+use axum::http::Method;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
@@ -46,7 +58,7 @@ pub const ADMIN_ROLE: &str = "admin";
 /// The cookie that carries the bearer token for a browser.
 pub const TOKEN_COOKIE: &str = "es_admin_token";
 
-/// The query parameter that carries the bearer token, and sets [`TOKEN_COOKIE`].
+/// The query parameter that carries the bearer token on `GET /`, and sets [`TOKEN_COOKIE`].
 pub const TOKEN_QUERY: &str = "access_token";
 
 /// What a caller is allowed to do: for now, an opaque set of role strings.
@@ -179,18 +191,26 @@ enum Source {
 }
 
 /// The request's bearer token and where it was found. A request with an `Authorization` header
-/// uses that header, even when it is not a bearer token.
+/// uses that header, even when it is not a bearer token. The query parameter counts only on
+/// `GET /`, the page shell.
 fn bearer_token(request: &Request) -> Option<(String, Source)> {
     let headers = request.headers();
     if let Some(value) = headers.get(header::AUTHORIZATION) {
-        let token = value.to_str().ok()?.strip_prefix("Bearer ")?.trim();
-        return (!token.is_empty()).then(|| (token.to_owned(), Source::Header));
+        let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+        let token = token.trim();
+        return (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
+            .then(|| (token.to_owned(), Source::Header));
     }
-    let from_query = request.uri().query().and_then(|query| {
-        form_urlencoded::parse(query.as_bytes())
-            .find(|(name, _)| name == TOKEN_QUERY)
-            .map(|(_, value)| value.into_owned())
-    });
+    let is_shell = request.method() == Method::GET && matches!(request.uri().path(), "/" | "");
+    let from_query = request
+        .uri()
+        .query()
+        .filter(|_| is_shell)
+        .and_then(|query| {
+            form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == TOKEN_QUERY)
+                .map(|(_, value)| value.into_owned())
+        });
     if let Some(token) = from_query.filter(|token| !token.is_empty()) {
         return Some((token, Source::Query));
     }

@@ -9,7 +9,8 @@
 //! # Routes
 //!
 //! - `GET /` renders the page shell: the base layout, with navigation to each mounted [`View`],
-//!   the upstream status, and an empty `<main id="es-view">` region ([`VIEW_TARGET_ID`]).
+//!   the upstream status, and a `<main id="es-view">` region ([`VIEW_TARGET_ID`]) that holds a
+//!   placeholder until a view swaps its content in.
 //! - `GET /ws/v1` is the browser's live-update socket. The [`live`] module says what it relays.
 //! - `/{path}/...` for each [`View`] mounted with [`AdminUi::mount`].
 //!
@@ -18,8 +19,7 @@
 //!
 //! # Adding a view
 //!
-//! A view, such as the Events tab or the generic projection view, is a `Router` of its own plus a
-//! navigation label. Build it with the [`Upstream`] handle, to read from the instance, and the
+//! A view is a `Router` of its own plus a navigation label. Build it with the [`Upstream`] handle, to read from the instance, and the
 //! [`Fragments`] handle, to push live HTML to the browser, both taken from the [`AdminUi`] before
 //! mounting:
 //!
@@ -88,12 +88,20 @@ impl View {
     ///
     /// # Panics
     ///
-    /// If `path` is empty, contains `/`, or is `ws`, which the live-update socket uses.
+    /// Unless `path` is one non-empty segment made only of ASCII letters, digits, `-`, `_` and
+    /// `.`, other than `.`, `..`, and `ws`, which the live-update socket uses. Anything else could
+    /// be read by the router as a capture or a wildcard, or would break the navigation link.
     pub fn new(label: impl Into<String>, path: impl Into<String>, router: Router) -> Self {
         let path = path.into();
+        let usable = !path.is_empty()
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && !matches!(path.as_str(), "." | ".." | "ws");
         assert!(
-            !path.is_empty() && !path.contains('/') && path != "ws",
-            "a view's path must be one segment other than \"ws\", not {path:?}"
+            usable,
+            "a view's path must be one segment of ASCII letters, digits, '-', '_' and '.', other \
+             than \".\", \"..\" and \"ws\", not {path:?}"
         );
         View {
             label: label.into(),
@@ -217,6 +225,18 @@ fn mount_prefix<'a>(original: &'a str, inner: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::mount_prefix;
+    use super::View;
+
+    #[test]
+    fn a_view_path_must_be_a_plain_segment() {
+        for good in ["events", "projection-view", "v1.2", "a_b"] {
+            View::new("x", good, axum::Router::new());
+        }
+        for bad in ["", "ws", ".", "..", "a/b", ":id", "*rest", "a b", "?x", "é"] {
+            let result = std::panic::catch_unwind(|| View::new("x", bad, axum::Router::new()));
+            assert!(result.is_err(), "{bad:?} was accepted");
+        }
+    }
 
     #[test]
     fn mount_prefix_strips_the_inner_path() {

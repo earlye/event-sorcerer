@@ -1,7 +1,8 @@
 //! The admin UI's one connection to the event-sorcerer instance it administers.
 //!
 //! [`Upstream::connect`] opens an `event-sorcerer-client-sdk` [`Connection`] in the background and
-//! retries until it succeeds. Views share that one connection; it covers every group on the
+//! retries until it succeeds, or until the instance URL turns out to be unusable
+//! ([`UpstreamStatus::Failed`]). Views share that one connection; it covers every group on the
 //! instance (`docs/adr/0012-one-multiplexed-websocket-per-client.md`).
 //!
 //! The connection is unauthenticated: `event-sorcerer-client-sdk` has no way to present
@@ -10,7 +11,12 @@
 //!
 //! [`UpstreamStatus`] reports only whether [`connect`] has succeeded. `event-sorcerer-client-sdk`
 //! does not expose the state of an open connection, so a connection that is later lost still
-//! reads as [`UpstreamStatus::Connected`]; the loss shows up as errors from the calls made on it.
+//! reads as [`UpstreamStatus::Connected`]; the loss shows up only as a
+//! [`ConnectionError`](event_sorcerer_client_sdk::ConnectionError) from the calls made on it.
+//!
+//! Nothing reconnects after such a loss: [`Upstream`] keeps the lost connection, and the admin UI
+//! has to be restarted (for `es-admin-service`, the process) to reach the instance again, for
+//! example after the instance restarts.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +51,7 @@ pub struct Upstream {
 }
 
 struct Inner {
-    status: Arc<watch::Sender<UpstreamStatus>>,
+    status: watch::Sender<UpstreamStatus>,
     task: AbortHandle,
 }
 
@@ -60,7 +66,7 @@ impl Upstream {
     /// what [`connect`] takes, such as `http://localhost:9001`. Must be called inside a tokio
     /// runtime.
     pub fn connect(instance_url: impl Into<String>) -> Self {
-        let status = Arc::new(watch::Sender::new(UpstreamStatus::Connecting));
+        let status = watch::Sender::new(UpstreamStatus::Connecting);
         let task = tokio::spawn(keep_connecting(instance_url.into(), status.clone()));
         Upstream {
             inner: Arc::new(Inner {
@@ -89,7 +95,7 @@ impl Upstream {
     }
 }
 
-async fn keep_connecting(instance_url: String, status: Arc<watch::Sender<UpstreamStatus>>) {
+async fn keep_connecting(instance_url: String, status: watch::Sender<UpstreamStatus>) {
     let mut delay = FIRST_RETRY_DELAY;
     loop {
         match connect(&instance_url).await {
@@ -110,5 +116,26 @@ async fn keep_connecting(instance_url: String, status: Arc<watch::Sender<Upstrea
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unusable_url_fails_without_retrying() {
+        let upstream = Upstream::connect("not a url");
+        let mut status = upstream.watch();
+        let failed = tokio::time::timeout(
+            Duration::from_secs(5),
+            status.wait_for(|s| matches!(s, UpstreamStatus::Failed(ConnectError::InvalidUrl(_)))),
+        )
+        .await;
+        assert!(
+            matches!(failed, Ok(Ok(_))),
+            "the status never became Failed"
+        );
+        assert!(upstream.connection().is_none());
     }
 }

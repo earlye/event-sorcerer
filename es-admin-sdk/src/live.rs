@@ -49,8 +49,8 @@ impl Fragments {
 
     /// Sends `html` to every open socket. It should be one or more elements that each carry
     /// `hx-swap-oob` and the `id` of the element they replace, such as [`VIEW_TARGET_ID`]. A
-    /// socket that has fallen too far behind skips the fragments that it missed; with no socket
-    /// open, the fragment is dropped.
+    /// socket that falls too far behind is closed, and `htmx-ext-ws` opens a new one; the
+    /// fragments that it missed are not sent again. With no socket open, the fragment is dropped.
     pub fn send(&self, html: impl Into<String>) {
         let _ = self.sender.send(html.into());
     }
@@ -80,7 +80,10 @@ async fn relay(mut socket: WebSocket, shared: Shared) {
                     }
                 }
                 Err(RecvError::Lagged(missed)) => {
-                    tracing::warn!(missed, "a browser socket fell behind and skipped fragments");
+                    // Close, so that `htmx-ext-ws` reconnects and the browser is sent the status
+                    // again, rather than showing a view that silently missed swaps.
+                    tracing::warn!(missed, "a browser socket fell behind; closing it");
+                    return;
                 }
                 Err(RecvError::Closed) => return,
             },

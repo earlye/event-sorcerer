@@ -3,6 +3,7 @@ mod tokens;
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use clap::Parser;
 use es_admin_sdk::AdminUi;
 use es_admin_sdk::Upstream;
@@ -29,7 +30,9 @@ async fn main() -> anyhow::Result<()> {
         None => admin,
     };
 
-    let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
+    let listener = tokio::net::TcpListener::bind(&args.http_addr)
+        .await
+        .with_context(|| format!("binding the admin UI to {}", args.http_addr))?;
     tracing::info!(
         "serving the admin UI at http://{}{}/",
         args.http_addr,

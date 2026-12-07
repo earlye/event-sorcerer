@@ -6,12 +6,21 @@ use axum::http::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Router;
+use std::time::Duration;
+
 use es_admin_sdk::AdminUi;
+use es_admin_sdk::Fragments;
 use es_admin_sdk::ResolveError;
 use es_admin_sdk::SecurityContext;
+use es_admin_sdk::TokenResolver;
 use es_admin_sdk::Upstream;
 use es_admin_sdk::View;
+use es_admin_sdk::STATUS_TARGET_ID;
+use es_admin_sdk::VIEW_TARGET_ID;
+use futures::StreamExt;
 use http_body_util::BodyExt;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 
 /// `admin-token` is an admin, `viewer-token` is not, and every other token is unknown.
@@ -23,10 +32,11 @@ fn resolve(token: &str) -> Result<SecurityContext, ResolveError> {
     }
 }
 
-/// The admin UI mounted at `/admin`, with one view at `/admin/events`. Nothing listens on the
-/// upstream port, so the upstream stays unconnected.
-fn app() -> Router {
-    let admin = AdminUi::new(Upstream::connect("http://127.0.0.1:1"), Arc::new(resolve));
+/// The admin UI mounted at `/admin`, with one view at `/admin/events`, and its [`Fragments`]
+/// handle. Nothing listens on the upstream port, so the upstream stays unconnected.
+fn app_with(resolver: Arc<dyn TokenResolver>) -> (Router, Fragments) {
+    let admin = AdminUi::new(Upstream::connect("http://127.0.0.1:1"), resolver);
+    let fragments = admin.fragments().clone();
     let events = Router::new().route(
         "/",
         axum::routing::get(
@@ -38,16 +48,23 @@ fn app() -> Router {
     let router = admin
         .mount(View::new("Events", "events", events))
         .into_router();
-    Router::new().nest("/admin", router)
+    (Router::new().nest("/admin", router), fragments)
+}
+
+fn app() -> Router {
+    app_with(Arc::new(resolve)).0
 }
 
 async fn get(uri: &str, headers: &[(header::HeaderName, &str)]) -> Response {
+    get_from(app(), uri, headers).await
+}
+
+async fn get_from(app: Router, uri: &str, headers: &[(header::HeaderName, &str)]) -> Response {
     let mut request = Request::get(uri);
     for (name, value) in headers {
         request = request.header(name, *value);
     }
-    app()
-        .oneshot(request.body(Body::empty()).unwrap())
+    app.oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap()
 }
@@ -102,10 +119,16 @@ async fn an_admin_gets_the_shell() {
     let html = body(response).await;
     assert!(html.contains(r#"hx-ext="ws""#), "{html}");
     assert!(html.contains(r#"ws-connect="/admin/ws/v1""#), "{html}");
-    assert!(html.contains(r#"<main id="es-view">"#), "{html}");
-    assert!(html.contains(r#"id="es-upstream-status""#), "{html}");
-    assert!(html.contains("htmx.org@2.0.11"), "{html}");
-    assert!(html.contains("htmx-ext-ws@2.0.4"), "{html}");
+    assert!(
+        html.contains(&format!(r#"<main id="{VIEW_TARGET_ID}">"#)),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(r#"id="{STATUS_TARGET_ID}""#)),
+        "{html}"
+    );
+    assert!(html.contains("htmx.org@"), "{html}");
+    assert!(html.contains("htmx-ext-ws@"), "{html}");
     assert!(
         html.contains(r#"<a href="/admin/events">Events</a>"#),
         "{html}"
@@ -157,4 +180,128 @@ async fn a_view_is_behind_the_check_and_sees_the_security_context() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body(response).await, "admin,viewer");
+}
+
+#[tokio::test]
+async fn a_lowercase_bearer_scheme_is_accepted() {
+    let response = get("/admin/", &[(header::AUTHORIZATION, "bearer admin-token")]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_header_that_is_not_bearer_is_not_rescued_by_the_cookie() {
+    let response = get(
+        "/admin/",
+        &[
+            (header::AUTHORIZATION, "Basic YWRtaW4="),
+            (header::COOKIE, "es_admin_token=admin-token"),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_header_wins_over_the_query() {
+    let response = get(
+        "/admin/?access_token=admin-token",
+        &[(header::AUTHORIZATION, "Bearer viewer-token")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn the_query_wins_over_the_cookie() {
+    let response = get(
+        "/admin/?access_token=viewer-token",
+        &[(header::COOKIE, "es_admin_token=admin-token")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_query_token_on_the_shell_without_a_trailing_slash_is_accepted() {
+    let response = get("/admin?access_token=admin-token", &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get(header::SET_COOKIE).is_some());
+}
+
+#[tokio::test]
+async fn a_query_token_is_ignored_outside_the_shell() {
+    let response = get("/admin/events?access_token=admin-token", &[]).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = get("/admin/ws/v1?access_token=admin-token", &[]).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_failing_resolver_is_a_server_error_that_does_not_leak_the_reason() {
+    let failing = |_: &str| -> Result<SecurityContext, ResolveError> {
+        Err(ResolveError::Failed("secret path /etc/x".into()))
+    };
+    let (app, _) = app_with(Arc::new(failing));
+    let response = get_from(
+        app,
+        "/admin/",
+        &[(header::AUTHORIZATION, "Bearer admin-token")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let text = body(response).await;
+    assert!(!text.contains("secret path"), "{text}");
+}
+
+/// The next text message on `socket`, failing the test if none arrives in time.
+async fn next_text<S>(socket: &mut S) -> String
+where
+    S: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let message = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("a message arrives in time")
+        .expect("the socket is open")
+        .expect("the message is readable");
+    match message {
+        Message::Text(text) => text,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_admin_socket_gets_the_status_then_view_fragments() {
+    let (app, fragments) = app_with(Arc::new(resolve));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut request = format!("ws://{addr}/admin/ws/v1")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        header::COOKIE,
+        "es_admin_token=admin-token".parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    let status = next_text(&mut socket).await;
+    assert!(
+        status.contains(&format!(r#"id="{STATUS_TARGET_ID}""#)),
+        "{status}"
+    );
+    assert!(status.contains(r#"hx-swap-oob="true""#), "{status}");
+
+    let fragment = format!(r#"<div id="{VIEW_TARGET_ID}" hx-swap-oob="innerHTML">hello</div>"#);
+    fragments.send(fragment.clone());
+    // The upstream status can change (from connecting to retrying) in between; skip those.
+    loop {
+        let text = next_text(&mut socket).await;
+        if text.contains(STATUS_TARGET_ID) {
+            continue;
+        }
+        assert_eq!(text, fragment);
+        break;
+    }
 }

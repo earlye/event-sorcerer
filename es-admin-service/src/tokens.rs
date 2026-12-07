@@ -25,16 +25,14 @@ impl YamlTokens {
     /// A resolver over the file at `path`. Reads the file once now, so that a missing or malformed
     /// file stops the service at startup rather than failing every request.
     pub fn load(path: PathBuf) -> anyhow::Result<Self> {
-        read(&path)
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("loading the tokens file {}", path.display()))?;
+        read(&path)?;
         Ok(YamlTokens { path })
     }
 }
 
 impl TokenResolver for YamlTokens {
     fn resolve(&self, token: &str) -> Result<SecurityContext, ResolveError> {
-        let tokens = read(&self.path).map_err(ResolveError::Failed)?;
+        let tokens = read(&self.path).map_err(|e| ResolveError::Failed(format!("{e:#}")))?;
         tokens
             .get(token)
             .map(SecurityContext::from_roles)
@@ -42,9 +40,11 @@ impl TokenResolver for YamlTokens {
     }
 }
 
-fn read(path: &std::path::Path) -> Result<HashMap<String, Vec<String>>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_yaml_ng::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+fn read(path: &std::path::Path) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading the tokens file {}", path.display()))?;
+    serde_yaml_ng::from_str(&text)
+        .with_context(|| format!("parsing the tokens file {}", path.display()))
 }
 
 #[cfg(test)]

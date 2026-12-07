@@ -9,7 +9,8 @@
 # topic registry, es_topics, which only a bootstrap bundle can declare.
 #
 # The admin UI is at http://127.0.0.1:9100/admin/?access_token=dev-admin-token; the token comes
-# from ./admin-tokens.yml, and opening that URL once stores it in a cookie.
+# from ./admin-tokens.yml, and opening that URL once stores it in a cookie. The admin UI does not
+# reconnect when it loses its connection to the node, so restart `admin` after restarting `node`.
 procs:
   node:
     shell: >-

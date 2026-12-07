@@ -826,10 +826,12 @@ dependencies = [
  "axum",
  "event-sorcerer-client-sdk",
  "form_urlencoded",
+ "futures",
  "handlebars",
  "http-body-util",
  "serde",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tracing",
 ]
