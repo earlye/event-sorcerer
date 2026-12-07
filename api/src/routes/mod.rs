@@ -4,9 +4,9 @@ mod events;
 mod topics;
 mod ws;
 
+pub(crate) use event_kinds::kind_not_allowed;
 pub use event_kinds::EventKindAllowList;
 pub use event_kinds::ALLOW_ALL;
-pub(crate) use event_kinds::KIND_NOT_ALLOWED;
 pub(crate) use events::NOT_THE_LEADER;
 pub use ws::DEFAULT_SUBSCRIPTION_LAG_LIMIT;
 pub use ws::DEFAULT_WS_UNTIL_GRACE;

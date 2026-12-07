@@ -282,10 +282,10 @@ impl HealthFold {
         }
     }
 
-    /// Folds one sample, in log order, with the `es-id` and `ingested_at` of its event. A sample
-    /// for another group is ignored. A leader view counts only in a sample whose role is leader,
-    /// and one from an older term than the one held is ignored: a deposed leader's last sample
-    /// can still reach the new leader.
+    /// Folds one sample, in log order, with the `es-id`, `ingested_at` and `delete_after` of its
+    /// event. A sample for another group is ignored. A leader view counts only in a sample whose
+    /// role is leader, and one from an older term than the one held is ignored: a deposed
+    /// leader's last sample can still reach the new leader.
     ///
     /// Then drops every held sample whose `delete_after` is below the newest `ingested_at`
     /// folded, so that the fold holds what a rebuild from storage would read (see the module

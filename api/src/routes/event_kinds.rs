@@ -15,9 +15,11 @@ use wildmatch::WildMatch;
 /// The pattern that allows every kind. The reference `api`'s default list is this one pattern.
 pub const ALLOW_ALL: &str = "*";
 
-/// How each refused part's reason ends. `crate::metrics::HttpForwarder` matches it to tell a
-/// refusal by the leader's allow-list from other 400s.
-pub(crate) const KIND_NOT_ALLOWED: &str = "is not allowed";
+/// The reason given for a part refused because of its `kind`. `crate::metrics::HttpForwarder`
+/// looks for it in a 400 to tell which of its kinds the leader's allow-list refused.
+pub(crate) fn kind_not_allowed(kind: &str) -> String {
+    format!("event kind {kind:?} is not allowed")
+}
 
 /// Glob patterns (`*` and `?`, as [`WildMatch`] reads them) for the event kinds that a client may
 /// publish. A bundle is refused whole if any of its parts carries a kind that no pattern matches.
@@ -49,9 +51,7 @@ impl EventKindAllowList {
             .enumerate()
             .filter_map(|(index, part)| {
                 let kind = part.headers.get(bundle::ES_EVENT_KIND)?;
-                (!self.allows(kind)).then(|| {
-                    Rejection::part(index, format!("event kind {kind:?} {KIND_NOT_ALLOWED}"))
-                })
+                (!self.allows(kind)).then(|| Rejection::part(index, kind_not_allowed(kind)))
             })
             .collect();
         if refused.is_empty() {

@@ -1,9 +1,9 @@
 //! `api`'s side of `event-sorcerer-sdk-metrics`: the reference [`MetricsForwarder`] over HTTP, and
 //! starting the emitter and the health projector for one hosted group.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use event_sorcerer_sdk::bundle;
@@ -37,14 +37,52 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// `metrics.sampled` for followers' samples to land, and the health projector's kinds
 /// (`projection-entry.upserted`, `projection-entry.deleted` and `topic.created`) for followers'
 /// health rows to land. A refused follower write is dropped, and the leader's own projector,
-/// which submits locally and so skips that check, still writes the rows. The first refusal is
-/// logged as a warning; later ones fail as [`AlreadyReported`], which callers log quietly.
+/// which submits locally and so skips that check, still writes the rows. The first refusal of
+/// each kind is logged as a warning; a later refusal that names only kinds already refused fails
+/// as [`AlreadyReported`], which callers log quietly. See [`RefusedKinds`].
 pub struct HttpForwarder {
     node: Arc<EventSorcererNode>,
     local: LocalForwarder,
     client: reqwest::Client,
-    /// Whether a refusal by the leader's allow-list has been logged.
-    refusal_reported: AtomicBool,
+    refused: RefusedKinds,
+}
+
+/// The event kinds that a leader's allow-list has refused, so that each one is warned about
+/// once rather than on every delivery.
+///
+/// The set never shrinks, even when the leader changes: a kind that one leader refused and a
+/// later leader also refuses is not warned about again. The emitter and the health projector
+/// write different kinds, so a refusal of one writer's kinds does not hide the other's.
+#[derive(Default)]
+struct RefusedKinds(Mutex<HashSet<String>>);
+
+impl RefusedKinds {
+    /// Whether a delivery of a bundle carrying `kinds`, answered with `status` and `text`, was a
+    /// refusal by the allow-list that names only kinds already refused. Records every kind that
+    /// `text` names as refused.
+    fn already_reported<'a>(
+        &self,
+        status: reqwest::StatusCode,
+        text: &str,
+        kinds: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        if status != reqwest::StatusCode::BAD_REQUEST {
+            return false;
+        }
+        let mut refused = kinds
+            .into_iter()
+            .filter(|kind| text.contains(&crate::routes::kind_not_allowed(kind)))
+            .peekable();
+        if refused.peek().is_none() {
+            return false;
+        }
+        let mut reported = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // `count` visits every refused kind, so each new one is recorded.
+        refused
+            .filter(|kind| reported.insert(kind.to_string()))
+            .count()
+            == 0
+    }
 }
 
 impl HttpForwarder {
@@ -56,7 +94,7 @@ impl HttpForwarder {
             local: LocalForwarder::new(node.clone()),
             node,
             client,
-            refusal_reported: AtomicBool::new(false),
+            refused: RefusedKinds::default(),
         })
     }
 
@@ -99,14 +137,11 @@ impl HttpForwarder {
             );
             return Ok(());
         }
-        let text: String = response
+        let full_text = response
             .text()
             .await
-            .unwrap_or_else(|e| format!("<body unreadable: {e}>"))
-            .trim()
-            .chars()
-            .take(500)
-            .collect();
+            .unwrap_or_else(|e| format!("<body unreadable: {e}>"));
+        let text: String = full_text.trim().chars().take(500).collect();
         // `submission_error` answers 503 "not the leader" when that node no longer leads, so this
         // node's view of the leader is out of date, which is routine during a leader change. Any
         // other 503 (a group refused on that instance, a proxy) is a fault.
@@ -116,12 +151,14 @@ impl HttpForwarder {
             return Err(NoLeader.into());
         }
         let message = format!("{url} answered {status}: {text}");
-        // The leader's allow-list refuses the same kinds on every delivery, so only the first
-        // refusal is a warning.
-        if status == reqwest::StatusCode::BAD_REQUEST
-            && text.contains(crate::routes::KIND_NOT_ALLOWED)
-            && self.refusal_reported.swap(true, Ordering::Relaxed)
-        {
+        // A leader's allow-list refuses the same kinds on every delivery, so only a refusal that
+        // names a kind not refused before is a warning. Matching on the whole body, not the
+        // truncated `text`, keeps a long list of refused parts from hiding a kind.
+        let kinds = bundle
+            .parts
+            .iter()
+            .filter_map(|part| part.headers.get(bundle::ES_EVENT_KIND));
+        if self.refused.already_reported(status, &full_text, kinds) {
             return Err(AlreadyReported(message).into());
         }
         anyhow::bail!(message)
@@ -248,6 +285,51 @@ mod tests {
         let recomposed = bundle::compose_message(&outer, body);
         let decoded = bundle::decode(&recomposed).expect("decodes");
         assert_eq!(decoded.parts, original.parts);
+    }
+
+    #[test]
+    fn each_refused_kind_is_reported_once() {
+        let bad = reqwest::StatusCode::BAD_REQUEST;
+        let refusal = |kinds: &[&str]| {
+            kinds
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| format!("part {i}: {}", crate::routes::kind_not_allowed(kind)))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let sampled = "metrics.sampled";
+        let upserted = "projection-entry.upserted";
+        let deleted = "projection-entry.deleted";
+        let refused = RefusedKinds::default();
+
+        // The first refusal of a kind warns; later ones are quiet.
+        assert!(!refused.already_reported(bad, &refusal(&[upserted]), [upserted]));
+        assert!(refused.already_reported(bad, &refusal(&[upserted]), [upserted]));
+
+        // A refusal of the other writer's kind still warns once.
+        assert!(!refused.already_reported(bad, &refusal(&[sampled]), [sampled]));
+        assert!(refused.already_reported(bad, &refusal(&[sampled]), [sampled]));
+
+        // A refusal that adds a new kind to known ones warns, and records it.
+        let both = refusal(&[upserted, deleted]);
+        assert!(!refused.already_reported(bad, &both, [upserted, deleted]));
+        assert!(refused.already_reported(bad, &both, [upserted, deleted]));
+
+        // A kind the bundle carries but the response does not name is not recorded.
+        let fresh = RefusedKinds::default();
+        assert!(!fresh.already_reported(bad, &refusal(&[upserted]), [upserted, deleted]));
+        assert!(!fresh.already_reported(bad, &refusal(&[deleted]), [deleted]));
+
+        // Other 400s, and the same text with another status, are never already reported.
+        for _ in 0..2 {
+            assert!(!refused.already_reported(bad, "part 0: bad ttl", [upserted]));
+            assert!(!refused.already_reported(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                &refusal(&[upserted]),
+                [upserted]
+            ));
+        }
     }
 
     #[test]
