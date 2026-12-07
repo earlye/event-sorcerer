@@ -64,10 +64,10 @@ registry, and a group whose first entry does not declare it never has
 registry rows (ADR 0013).
 A `topic.created` for a topic that already has a row is Applied as a
 no-op when its `asProjection`, `ttlMillis`, `tombstoneTtlMillis` and
-`consensus` match the row exactly. Nothing is stored and the row does not change.
-One whose attributes differ is Rejected; `topic.changed` is how a
-topic's TTLs change. So a writer can declare its topic each time it
-starts. The exception is `es_topics`, which only the group's first
+`consensus` match the row exactly. Nothing is stored and the row does
+not change. One whose attributes differ is Rejected; `topic.changed` is
+how a topic's TTLs change. So a writer can declare its topic each time
+it starts. The exception is `es_topics`, which only the group's first
 entry can declare (ADR 0013).
 A third case is a control submission that
 names a real topic but is never stored in it. A TTL chunk is today's
@@ -127,9 +127,9 @@ its next checkpoint install, which happens only when the leader has
 already discarded log entries that the follower still needs; until
 then it lacks the row. An install also removes rows that were pushed
 after the leader built that checkpoint. A leader change can lose rows
-that were not yet pushed. The server marks each
-row that a bypassed write stores with the header `es-consensus: bypass`;
-a client must not send that header. A write in the same bundle as the
+that were not yet pushed. The server marks each row that a bypassed
+write stores with the header `es-consensus: bypass`; a client must not
+send that header. A write in the same bundle as the
 `topic.created` that declares its type goes through the log, and so
 does TTL expiry of a bypassed row; neither is a bypassed write.
 _Avoid_: "unreplicated write" (it is replicated, just not through the log)
@@ -162,8 +162,8 @@ _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 What a `projection-entry.deleted` leaves in place of a projection row:
 the delete's `es-source-index` and `es-deleted-by`, with no body and
 no headers, except `es-consensus: bypass` when the delete was a
-**Bypassed write**. A row that passes its type's `ttlMillis` becomes one too, keeping
-the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as its
+**Bypassed write**. A row that passes its type's `ttlMillis` becomes
+one too, keeping the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as its
 `es-deleted-by` (ADR 0018). A tombstone lets the ordering guard refuse
 a stale upsert that arrives after the delete or the expiry. Readers
 never see it; checkpoints carry it. It expires by its type's

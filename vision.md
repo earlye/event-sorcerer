@@ -438,8 +438,8 @@ This decomposes into at least four largely independent axes, not one:
    not needed. A follower that misses a push gets the row back at its
    next checkpoint install, which happens only when the leader has
    already discarded log entries that the follower still needs, and a
-   leader change can lose rows that were not
-   yet pushed. The row carries `es-consensus: bypass`. See
+   leader change can lose rows that were not yet pushed. The row
+   carries `es-consensus: bypass`. See
    `docs/adr/0010-topics-and-projection-types-are-one-concept.md` and
    `docs/adr/0019-bypassed-projection-writes-go-through-the-leader.md`.
 
