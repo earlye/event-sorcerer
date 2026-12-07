@@ -1,0 +1,25 @@
+[package]
+name = "event-sorcerer-client-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+# The thin wire client for a remote instance. It depends on the wire codec, never on the engine
+# (`event-sorcerer-sdk`), so that it does not compile turso or openraft.
+[dependencies]
+event-sorcerer-wire = { path = "../event-sorcerer-wire" }
+tokio = { version = "1", features = ["rt", "sync", "macros", "net"] }
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+futures = "0.3"
+uuid = { version = "1", features = ["v7", "serde"] }
+serde_json = "1"
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+tracing = "0.1"
+
+[dev-dependencies]
+api = { path = "../api" }
+event-sorcerer-sdk = { path = "../event-sorcerer-sdk" }
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tempfile = "3"

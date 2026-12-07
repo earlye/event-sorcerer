@@ -208,6 +208,22 @@ pub struct Cli {
     )]
     pub subscription_lag_limit: u64,
 
+    /// How long past a time `es-meta-until` a WebSocket subscription waits, in milliseconds,
+    /// before it ends without an event stamped after `until`.
+    ///
+    /// Such a subscription ends at the first event stamped after `until`, or when this
+    /// instance's clock passes `until` plus this grace period, whichever comes first. The grace
+    /// period gives an event that was stamped just before `until` time to commit, and covers a
+    /// leader clock that runs behind this one; an event slower than that, or a larger clock
+    /// difference, can still be missed. Zero ends the subscription as soon as the clock passes
+    /// `until`.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",
+        default_value_t = routes::DEFAULT_WS_UNTIL_GRACE_MILLIS,
+    )]
+    pub ws_until_grace_millis: u64,
+
     /// How often this node runs a TTL eviction pass for each group, in seconds. Zero disables
     /// it. Each pass first proposes chunks for the group's ongoing TTL recalculations
     /// (`topic.changed { recalculateExisting }`), then its eviction chunks.
@@ -557,6 +573,15 @@ mod tests {
         assert_eq!(cli.election_timeout_min_millis, 300);
         assert_eq!(cli.election_timeout_max_millis, 600);
         assert_eq!(cli.allowed_event_kinds, ["*"]);
+        assert_eq!(cli.ws_until_grace_millis, 5_000);
+    }
+
+    #[test]
+    fn a_zero_ws_until_grace_is_accepted() {
+        let mut args = base();
+        args.extend(["--ws-until-grace-millis", "0"]);
+        let cli = Cli::try_parse_from(args).expect("zero is allowed");
+        assert_eq!(cli.ws_until_grace_millis, 0);
     }
 
     #[test]

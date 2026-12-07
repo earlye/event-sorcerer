@@ -9,7 +9,7 @@
 //! `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
 //!
 //! A row's id is the topic's name, and its body is the JSON document
-//! `{ "name", "asProjection", "ttlMillis", "tombstoneTtlMillis"? }` (`RegistryRow`).
+//! `{ "name", "asProjection", "ttlMillis", "tombstoneTtlMillis"?, "consensus"? }` (`RegistryRow`).
 
 use serde::{Deserialize, Serialize};
 use turso_core::LimboError;
@@ -18,7 +18,7 @@ use crate::bundle::{self, Headers};
 use crate::storage::event_store::table_exists;
 use crate::storage::projection::{self, ProjectionRow, ProjectionWrite, WrittenBy};
 use crate::storage::turso_db::Conn;
-use crate::topic::{ProjectionType, REGISTRY_TABLE};
+use crate::topic::{Consensus, ProjectionType, REGISTRY_TABLE};
 
 /// A registry row's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +32,9 @@ pub(crate) struct RegistryRow {
     /// type has one, and the body leaves it out when it is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tombstone_ttl_millis: Option<i64>,
+    /// Left out of the body when it is [`Consensus::Required`].
+    #[serde(default, skip_serializing_if = "Consensus::is_required")]
+    pub consensus: Consensus,
 }
 
 /// A topic's registry entry, as [`lookup`] returns it.
@@ -46,6 +49,9 @@ pub struct TopicEntry {
     /// How long a tombstone of the projection type is kept, in milliseconds, `None` meaning
     /// forever. Independent of `ttl_millis`.
     pub tombstone_ttl_millis: Option<i64>,
+    /// Whether writes to the projection type skip the RAFT log. Always
+    /// [`Consensus::Required`] for a topic that is not a projection type.
+    pub consensus: Consensus,
 }
 
 impl TopicEntry {
@@ -105,6 +111,7 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
         projection_type,
         ttl_millis: row.ttl_millis,
         tombstone_ttl_millis: row.tombstone_ttl_millis,
+        consensus: row.consensus,
     }))
 }
 

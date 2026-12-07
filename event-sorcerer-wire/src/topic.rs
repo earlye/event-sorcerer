@@ -3,36 +3,20 @@
 //! table. Everything here reads only its arguments, so Gate 1 and `apply()` reach the same
 //! verdict from the same bytes.
 //!
-//! The registry state that these events maintain is in `crate::storage::registry`, and the
-//! projection tables are in `crate::storage::projection`. The registry is the projection type
+//! The registry state that these events maintain is in `event_sorcerer_sdk::storage::registry`,
+//! and the projection tables are in `event_sorcerer_sdk::storage::projection`. The registry is the projection type
 //! [`REGISTRY_TYPE`], which only a group's first application entry, normally its bootstrap
 //! bundle, can declare (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::bundle::validate::{Rejection, MAX_TTL_MILLIS};
-use crate::bundle::{self, Bundle};
+use crate as bundle;
+use crate::validate::{Rejection, MAX_TTL_MILLIS};
+use crate::Bundle;
 
-/// Declares a topic: `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis? }`, published on
-/// the group-topic. `tombstoneTtlMillis` is allowed only with `asProjection: true`.
-pub const TOPIC_CREATED: &str = "topic.created";
-
-/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis?,
-/// recalculateExisting? }`, published on the group-topic. A `null` `ttlMillis` clears the TTL. An
-/// absent `tombstoneTtlMillis` keeps the tombstone TTL and a `null` one clears it; it is allowed
-/// only on a projection type. A [`RecalculateExisting`] also changes the `delete_after` of the
-/// rows already stored, through [`crate::ttl::TOPIC_TTL_RECALC_CHUNK`] entries.
-pub const TOPIC_CHANGED: &str = "topic.changed";
-
-/// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
-/// [`bundle::ES_SOURCE_INDEX`] ordering guard. Its headers and body are the entity.
-pub const PROJECTION_ENTRY_UPSERTED: &str = "projection-entry.upserted";
-
-/// Replaces the row for its `es-id` in its `es-topic`'s projection table with a tombstone, under
-/// the [`bundle::ES_SOURCE_INDEX`] ordering guard. Its body is ignored, and it needs
-/// [`bundle::ES_DELETED_BY`]. The tombstone keeps the delete's source index, so a later upsert
-/// with a lower one is a no-op, and readers never see it.
-pub const PROJECTION_ENTRY_DELETED: &str = "projection-entry.deleted";
+pub use crate::kinds::{
+    PROJECTION_ENTRY_DELETED, PROJECTION_ENTRY_UPSERTED, TOPIC_CHANGED, TOPIC_CREATED,
+};
 
 /// The headers that a stored projection row leaves out, because every read of the row writes
 /// them again from the row itself (`api`'s `topics::projection_entry_headers`).
@@ -178,6 +162,24 @@ impl std::fmt::Display for ProjectionType {
     }
 }
 
+/// Whether writes to a projection type go through the RAFT log (`required`, the default) or skip
+/// it (`bypass`: each write is a **Bypassed write**; ADR 0010 decision 1 and
+/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Set by `topic.created`
+/// and never changed afterwards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Consensus {
+    #[default]
+    Required,
+    Bypass,
+}
+
+impl Consensus {
+    pub fn is_required(&self) -> bool {
+        *self == Consensus::Required
+    }
+}
+
 /// A `topic.created` event's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -192,6 +194,9 @@ pub struct TopicCreatedBody {
     /// ingestion. Absent or `null` means forever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tombstone_ttl_millis: Option<i64>,
+    /// Absent means [`Consensus::Required`].
+    #[serde(default, skip_serializing_if = "Consensus::is_required")]
+    pub consensus: Consensus,
 }
 
 impl TopicCreatedBody {
@@ -201,11 +206,12 @@ impl TopicCreatedBody {
 
     /// Parses and checks a body; the error is a rejection reason. Refuses:
     ///
-    /// - a body that is not `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis? }`, or has
-    ///   other fields;
+    /// - a body that is not `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis?, consensus? }`,
+    ///   or has other fields;
     /// - an empty name;
     /// - a `ttlMillis` or `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`;
-    /// - a `tombstoneTtlMillis` without `asProjection: true`;
+    /// - a `tombstoneTtlMillis`, or `consensus: "bypass"`, without `asProjection: true`;
+    /// - `consensus: "bypass"` on [`REGISTRY_TYPE`];
     /// - with `asProjection: true`, a name that [`ProjectionType::new_or_registry`] refuses;
     /// - [`REGISTRY_TYPE`] without `asProjection: true`.
     ///
@@ -219,6 +225,19 @@ impl TopicCreatedBody {
         check_ttl_millis("tombstoneTtlMillis", body.tombstone_ttl_millis)?;
         if body.tombstone_ttl_millis.is_some() && !body.as_projection {
             return Err(not_a_projection_type(&body.name));
+        }
+        if body.consensus == Consensus::Bypass {
+            if !body.as_projection {
+                return Err(format!(
+                    "consensus \"bypass\" needs a projection type, and topic {:?} is not one",
+                    body.name
+                ));
+            }
+            if body.name == REGISTRY_TYPE {
+                return Err(format!(
+                    "{REGISTRY_TYPE} is written only through the log and cannot bypass consensus"
+                ));
+            }
         }
         let projection_type = if body.as_projection {
             Some(ProjectionType::new_or_registry(body.name.as_str())?)
@@ -234,6 +253,7 @@ impl TopicCreatedBody {
             projection_type,
             ttl_millis: body.ttl_millis,
             tombstone_ttl_millis: body.tombstone_ttl_millis,
+            consensus: body.consensus,
         })
     }
 }
@@ -246,13 +266,14 @@ pub struct TopicCreated {
     pub projection_type: Option<ProjectionType>,
     pub ttl_millis: Option<i64>,
     pub tombstone_ttl_millis: Option<i64>,
+    pub consensus: Consensus,
 }
 
 /// A `topic.changed` event's body. `ttl_millis` is required; `None` clears the TTL.
 /// `tombstone_ttl_millis` is optional: `None` keeps the tombstone TTL, and `Some(None)` clears it.
 ///
-/// There is no `asProjection` field: it cannot change after `topic.created`, and a body that
-/// carries one is refused rather than ignored.
+/// There is no `asProjection` or `consensus` field: neither can change after `topic.created`, and
+/// a body that carries one is refused rather than ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TopicChangedBody {
@@ -488,7 +509,7 @@ pub fn registry_after_first_entry() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::{Headers, Part};
+    use crate::{Headers, Part};
 
     #[test]
     fn projection_type_names_follow_the_pattern_and_avoid_the_reserved_prefix() {
@@ -543,6 +564,7 @@ mod tests {
                 projection_type: None,
                 ttl_millis: None,
                 tombstone_ttl_millis: None,
+                consensus: Consensus::Required,
             })
         );
         assert_eq!(
@@ -554,9 +576,27 @@ mod tests {
                 projection_type: Some(ProjectionType::new("orders").expect("valid")),
                 ttl_millis: Some(5),
                 tombstone_ttl_millis: Some(7),
+                consensus: Consensus::Required,
             })
         );
         assert!(TopicCreatedBody::decode(br#"{"name":"es_topics","asProjection":true}"#).is_ok());
+        for (body, consensus) in [
+            (
+                &br#"{"name":"orders","asProjection":true,"consensus":"bypass"}"#[..],
+                Consensus::Bypass,
+            ),
+            (
+                br#"{"name":"orders","asProjection":true,"consensus":"required"}"#,
+                Consensus::Required,
+            ),
+        ] {
+            assert_eq!(
+                TopicCreatedBody::decode(body).map(|created| created.consensus),
+                Ok(consensus),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
         for bad in [
             &br#"{"name":""}"#[..],
             br#"{"name":"Orders","asProjection":true}"#,
@@ -567,6 +607,10 @@ mod tests {
             br#"{"name":"orders","tombstoneTtlMillis":5}"#,
             br#"{"name":"orders","asProjection":false,"tombstoneTtlMillis":5}"#,
             br#"{"name":"orders","fields":{}}"#,
+            br#"{"name":"orders","consensus":"bypass"}"#,
+            br#"{"name":"orders","asProjection":false,"consensus":"bypass"}"#,
+            br#"{"name":"es_topics","asProjection":true,"consensus":"bypass"}"#,
+            br#"{"name":"orders","asProjection":true,"consensus":"maybe"}"#,
             b"not json",
         ] {
             assert!(
@@ -613,6 +657,7 @@ mod tests {
         for bad in [
             &br#"{"name":"orders"}"#[..],
             br#"{"name":"orders","ttlMillis":1,"asProjection":true}"#,
+            br#"{"name":"orders","ttlMillis":1,"consensus":"required"}"#,
             br#"{"name":"orders","ttlMillis":-5}"#,
             br#"{"name":"orders","ttlMillis":null,"tombstoneTtlMillis":-5}"#,
         ] {
@@ -708,8 +753,8 @@ mod tests {
         assert_eq!(
             scopes,
             vec![
-                crate::bundle::validate::VerdictScope::Part(0),
-                crate::bundle::validate::VerdictScope::Part(1)
+                crate::validate::VerdictScope::Part(0),
+                crate::validate::VerdictScope::Part(1)
             ]
         );
     }

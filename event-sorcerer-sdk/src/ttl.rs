@@ -34,15 +34,10 @@ use crate::storage::event_store::{self, OngoingRecalc, Probe};
 use crate::topic::projection_table;
 use crate::types::{AppResponse, GroupId, Node, NodeId, Outcome};
 
-/// Evict from the event store.
-pub const EVENTS_TTL_CHUNK: &str = "events.ttl_chunk";
-/// Evict from one projection type's table.
-pub const PROJECTION_ENTRY_TTL_CHUNK: &str = "projection-entry.ttl_chunk";
-/// One bounded step of an ongoing TTL recalculation (`es_ttl_recalcs`). Applied and discarded,
-/// never stored, like an eviction chunk.
-pub const TOPIC_TTL_RECALC_CHUNK: &str = "topic.ttl_recalc_chunk";
-/// Written on the group-topic by the recalculation chunk that finishes its recalculation. Stored.
-pub const TOPIC_TTL_RECALC_COMPLETED: &str = "topic.ttl_recalc_completed";
+pub use crate::bundle::kinds::{
+    EVENTS_TTL_CHUNK, PROJECTION_ENTRY_TTL_CHUNK, TOPIC_TTL_RECALC_CHUNK,
+    TOPIC_TTL_RECALC_COMPLETED,
+};
 
 /// How many rows one chunk may remove.
 ///

@@ -430,10 +430,18 @@ This decomposes into at least four largely independent axes, not one:
    tune *how*; this one skips it, which is why it is its own axis rather
    than an extreme point on one of them. A bypassed write is the one
    stated exception to "all projection state is apply-visible"; the
-   conditional-ordering guard (Projections) still orders it, and
-   row-granular MVCC means concurrent bypassed writes to different
-   entities do not contend. Nothing implements this axis yet
-   (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
+   conditional-ordering guard (Projections) still orders it. The
+   setting is fixed by the type's `topic.created`. A bypassed write
+   still goes to the leader, which stamps it, stores it through the
+   guard, and pushes the stored row to each follower outside the log,
+   on a best-effort basis; the leader is the only writer, so MVCC is
+   not needed. A follower that misses a push gets the row back at its
+   next checkpoint install, which happens only when the leader has
+   already discarded log entries that the follower still needs, and a
+   leader change can lose rows that were not yet pushed. The row
+   carries `es-consensus: bypass`. See
+   `docs/adr/0010-topics-and-projection-types-are-one-concept.md` and
+   `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`.
 
 Axes 1-3 are orthogonal, so the interesting middle points matter as
 much as the two extremes — quorum-acknowledged but not `fsync`'d
@@ -1359,9 +1367,16 @@ nicety.
   Also settled: the wire-format codec (the `es-*` header/`multipart`
   encode-decode logic already flagged as needing to be shared between
   `client-sdk` and `api`) becomes its own fourth crate depended on by
-  both, rather than duplicated — `event-sorcerer-sdk` deliberately does
+  both, rather than duplicated — ~~`event-sorcerer-sdk` deliberately does
   not depend on it, staying wire-agnostic per its own existing design
-  principle.
+  principle.~~ **Superseded, while re-grilling `client-sdk-crate`
+  (2026-12-04):** the codec already lived in `event-sorcerer-sdk`, whose
+  log entries are bundles, so it moved out into `event-sorcerer-wire`,
+  and `event-sorcerer-sdk` and `client-sdk` depend on it (`api` uses it
+  through `event-sorcerer-sdk`'s re-export). The
+  wire crate depends on neither turso nor openraft, so a thin client
+  compiles neither. The Rust thin client is the
+  `event-sorcerer-client-sdk` crate.
 - **`client-sdk`/`api` wire-protocol versioning.** If `client-sdk` is
   ever distributed independently of a specific `api` version (a
   third-party integrator on an older SDK talking to a newer server),
@@ -1935,11 +1950,27 @@ With one or more, the server sends `end` for that subscription once the
 bound is reached — useful for a one-shot bounded read (the admin UI's
 Linear event history view paging through a fixed window). If more than
 one bound is given, whichever is reached first ends the subscription.
-`length` counts delivered events, and an index `until` is inclusive. A
-time `until` ends the subscription at the first event ingested after
-that time. The connection stays open after `end`, and a client can end
-a subscription early with `unsubscribe`, which is also answered with
-`end`.
+`length` counts delivered events, and an index `until` is inclusive. The
+connection stays open after `end`, and a client can end a subscription
+early with `unsubscribe`, which is also answered with `end`.
+
+<a name="time-until-ends"></a>
+**A time `until` ends at the first event past it, or at a deadline.**
+The subscription ends at the first event ingested after `until`, or
+when the clock of the server that holds the subscription passes `until`
+plus a grace period (`--ws-until-grace-millis`, 5000 by default),
+whichever comes first. At the deadline, the server reads once more, at
+least up to the `last_applied` of that moment, sends the events
+ingested at or before `until`, and then sends `end`. Without the
+deadline, a subscription on a quiet topic would never end. The grace
+period exists because `es-ingested-at` is the leader's clock reading,
+taken before the entry commits: a timer at `until` itself would drop an
+entry that is still going through consensus, or one stamped by a leader
+whose clock runs behind the clock of the server that holds the
+subscription. An entry that takes longer than the grace period, or a
+larger clock difference, can still be missed. Zero turns the grace
+period off
+(`docs/adr/0012-one-multiplexed-websocket-per-client.md#time-until-deadline`).
 
 **A slow subscriber is dropped, not buffered without bound.** Beyond
 TCP there is no flow control. A subscription that falls more than a
@@ -2125,6 +2156,16 @@ choice** (Durability tiers) — an ack bundled with follow-ons has no
 such choice, since the follow-ons are real domain events that must be
 durable and ordered regardless.
 
+**Acks live on the reserved per-group topic `es.acks`, not on the
+acked event's topic** (`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`).
+`ack` and `nack` are system kinds. Gate 1 accepts them only on
+`es.acks` and accepts nothing else there, so a subscriber to the acked
+event's topic never receives the ack, and a handler that acks
+everything it receives cannot ack its own acks. The follow-ons in the
+bundle stay on their own topics. An ack names the event it acks, not
+the consumer that sent it; naming the consumer is left to durable
+consumers (`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`).
+
 **Demuxing a bundle is governed by two independent, orthogonal knobs —
 not one combined policy** (matching this vision's existing practice of
 decomposing tradeoffs into orthogonal axes rather than one conflated
@@ -2180,6 +2221,17 @@ that follows four topics therefore uses one socket, not four. Plain
 `GET` reads and `POST` publishes stay available beside it for a client
 that does not want a connection at all.
 
+<a name="publishes-run-in-order"></a>
+**Publishes on one connection run one at a time, so they commit in the
+order sent.** A client that needs more throughput can bundle events
+into one publish (one round trip, and atomic), open another connection
+(with no ordering between connections), or use `POST
+/events/v1/{group}`, which runs requests in parallel and does not order
+them. Network round-trip time bounds the throughput in every case. A
+possible later optimization is to hand publishes to raft in order
+without waiting for each one to commit
+(`docs/adr/0012-one-multiplexed-websocket-per-client.md`).
+
 ## Event handlers: ack, nack, and atomic follow-on events
 
 Subscribers don't just read the event stream — many of them need to
@@ -2230,6 +2282,7 @@ reopen the no-in-core-business-logic non-goal: the core's job is only
 to make ack/nack-plus-emit atomic, not to decide what any handler
 emits.
 
+<a name="nack-redelivery-follow-on-idempotency"></a>
 **Open, not yet resolved:** if a nack triggers redelivery (the
 subscriber sees the same event again later), and the handler emitted
 follow-on events atomically with that earlier nack, does the retry

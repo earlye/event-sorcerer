@@ -62,6 +62,7 @@ use crate::storage::Link;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
 use crate::storage::StoredEvent;
+use crate::topic::Consensus;
 use crate::topic::ProjectionType;
 use crate::types::AppRequest;
 use crate::types::AppResponse;
@@ -189,7 +190,17 @@ pub struct EventSorcererNode {
     /// How many [`crate::evict::PurgeManager::run`] loops are running on this node. While none
     /// is, nothing takes the cleanup step here.
     cleanup_loops: AtomicUsize,
+    /// Pushes the rows of bypassed writes to the followers. openraft owns the RAFT network's
+    /// client, so pushes have their own.
+    push_client: reqwest::Client,
+    /// One semaphore per member, holding [`MAX_PUSHES_IN_FLIGHT`] permits, so that a member that
+    /// hangs cannot make the leader hold an unbounded number of pushes.
+    push_slots: std::sync::Mutex<BTreeMap<NodeId, Arc<tokio::sync::Semaphore>>>,
 }
+
+/// How many pushes of bypassed writes may wait on one member at once. A push beyond this is
+/// dropped and logged, as a push that fails is.
+const MAX_PUSHES_IN_FLIGHT: usize = 64;
 
 /// Counts one running cleanup loop on a node until it is dropped, which happens when the loop's
 /// task ends or is aborted.
@@ -329,6 +340,8 @@ impl EventSorcererNode {
             validators: Vec::new(),
             cleanup_requests: std::sync::Mutex::default(),
             cleanup_loops: AtomicUsize::new(0),
+            push_client: reqwest::Client::new(),
+            push_slots: std::sync::Mutex::default(),
         })
     }
 
@@ -404,7 +417,7 @@ impl EventSorcererNode {
     }
 
     /// Runs Gate 1 on a client's checked submission, stamps it, and proposes it as one RAFT log
-    /// entry.
+    /// entry, unless it is a bypassed write (below).
     ///
     /// The message is not re-encoded. The stamp headers are prepended to the bytes that the
     /// client sent ([`bundle::prepend_headers`]), so the log entry holds those bytes exactly, and
@@ -417,12 +430,189 @@ impl EventSorcererNode {
     ///
     /// See [`Self::submit_bundle`] for why Gate 1 runs before the stamps are added, and for the
     /// event kinds that neither path refuses.
+    ///
+    /// A bundle whose parts are all projection writes to types with `consensus: bypass` is a
+    /// bypassed write and is not proposed; see [`Self::submit_bypassed`]. A bundle that mixes such
+    /// parts with any other part is refused with a [`RejectionReport`] that names each bypass
+    /// part, whatever its `es-atomic`. Which types bypass is read from the registry that this
+    /// member has applied when the bundle arrives, so a write to a type that a `topic.created` in
+    /// the same bundle declares goes through the log.
     pub async fn submit_decoded(&self, submission: Submission<'_>) -> anyhow::Result<AppResponse> {
         let Submission { message, bundle } = submission;
         self.gate_one(&bundle)?;
+        if self.check_bypass(&bundle).await? {
+            return self.submit_bypassed(bundle, message.len()).await;
+        }
         let stamps = self.stamps().await?;
         self.propose(bundle::prepend_headers(&stamps, message))
             .await
+    }
+
+    /// Returns whether `bundle` is a bypassed write: whether every part is a projection write to
+    /// a type that the applied registry lists with `consensus: bypass`. A bundle in which only
+    /// some parts are is refused with a [`RejectionReport`] that names each bypass part.
+    async fn check_bypass(&self, bundle: &Bundle<'_>) -> anyhow::Result<bool> {
+        let mut bypass_types: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut bypassed = Vec::new();
+        for (index, part) in bundle.parts.iter().enumerate() {
+            if !part
+                .headers
+                .get(bundle::ES_EVENT_KIND)
+                .is_some_and(crate::topic::is_projection_entry)
+            {
+                continue;
+            }
+            let topic = part.headers.get(bundle::ES_TOPIC).unwrap_or_default();
+            let bypass = match bypass_types.get(topic) {
+                Some(bypass) => *bypass,
+                None => {
+                    let bypass = self
+                        .lookup_topic(topic)
+                        .await?
+                        .is_some_and(|entry| entry.consensus == Consensus::Bypass);
+                    bypass_types.insert(topic, bypass);
+                    bypass
+                }
+            };
+            if bypass {
+                bypassed.push((index, topic));
+            }
+        }
+        if bypassed.is_empty() {
+            return Ok(false);
+        }
+        if bypassed.len() == bundle.parts.len() {
+            return Ok(true);
+        }
+        let rejections = bypassed
+            .into_iter()
+            .map(|(index, topic)| {
+                Rejection::part(
+                    index,
+                    format!(
+                        "projection type {topic:?} has consensus \"bypass\", so its writes cannot \
+                         share a bundle with parts that go through consensus"
+                    ),
+                )
+            })
+            .collect();
+        Err(RejectionReport::new(rejections).into())
+    }
+
+    /// Stores a bypassed write on this member, which must be the leader, outside the log
+    /// (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Refuses with
+    /// openraft's own `ForwardToLeader`, as a proposal on a follower is refused, when this node is
+    /// not the leader.
+    ///
+    /// The bundle is stamped as a proposal is ([`Self::stamps`]) and stored in one local
+    /// transaction, following `es-atomic`. Each part's row or tombstone carries
+    /// `es-consensus: bypass`, and each write that wins the ordering guard is announced on the
+    /// projection feed once the transaction commits. The rows that changed are then pushed to
+    /// every other member, on a best-effort basis, without waiting for the pushes.
+    ///
+    /// The byte limit applies as it does to a proposal: to `message_len`, the length of the
+    /// client's message, plus the stamp headers that a proposal would prepend.
+    async fn submit_bypassed(
+        &self,
+        mut bundle: Bundle<'_>,
+        message_len: usize,
+    ) -> anyhow::Result<AppResponse> {
+        self.require_leader()?;
+        let stamps = self.stamps().await?;
+        let stamped_len = bundle::prepend_headers(&stamps, &[]).len() + message_len;
+        if let Some(rejection) = check_encoded_size(stamped_len, &self.limits) {
+            return Err(RejectionReport::single(rejection).into());
+        }
+        for (name, value) in stamps.iter() {
+            bundle.headers.set(name.to_string(), value.to_string());
+        }
+        let (response, rows) = self.state_machine.store_bypassed(bundle).await?;
+        if !rows.is_empty() {
+            self.push_bypassed(rows);
+        }
+        Ok(response)
+    }
+
+    /// Pushes `rows`, which a bypassed write stored here, to every other member of the current
+    /// membership, voters and learners, each on a task of its own. A push that fails, or that
+    /// finds [`MAX_PUSHES_IN_FLIGHT`] pushes already waiting on its member, is logged and not
+    /// retried. That member then lacks the rows until it next installs a checkpoint, which
+    /// happens only when the leader has already discarded log entries that the member still
+    /// needs.
+    fn push_bypassed(&self, rows: Vec<(ProjectionType, ProjectionRow)>) {
+        let row_count = rows.len();
+        let types = rows
+            .iter()
+            .map(|(ty, _)| ty.name())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = match crate::network::frame::encode_bypassed(rows) {
+            Ok(body) => Bytes::from(body),
+            Err(e) => {
+                tracing::error!(
+                    group = %self.group_id,
+                    rows = row_count,
+                    types,
+                    error = %e,
+                    "failed to encode a push of a bypassed write"
+                );
+                return;
+            }
+        };
+        let metrics = self.metrics();
+        for (&target, node) in metrics.membership_config.membership().nodes() {
+            if target == self.id {
+                continue;
+            }
+            let slots = self
+                .push_slots
+                .lock()
+                .expect("push slots lock")
+                .entry(target)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_PUSHES_IN_FLIGHT)))
+                .clone();
+            let Ok(permit) = slots.try_acquire_owned() else {
+                tracing::warn!(
+                    group = %self.group_id,
+                    member = %target,
+                    rows = row_count,
+                    types,
+                    "a bypassed write was not pushed, because {MAX_PUSHES_IN_FLIGHT} pushes are \
+                     already waiting on the member; it lacks the rows until it installs a checkpoint"
+                );
+                continue;
+            };
+            let client = self.push_client.clone();
+            let node = node.clone();
+            let body = body.clone();
+            let group = self.group_id;
+            let types = types.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = crate::network::push_bypassed(&client, target, &node, body).await {
+                    tracing::warn!(
+                        %group,
+                        member = %target,
+                        rows = row_count,
+                        types,
+                        error = %e,
+                        "a bypassed write did not reach a member; it lacks the rows until it \
+                         installs a checkpoint"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Stores the rows of a bypassed write that the leader pushed; see the `bypassed` peer route
+    /// (`crate::routes`). The error is a refusal reason: a row's type has no table here yet.
+    pub(crate) async fn store_pushed(
+        &self,
+        rows: Vec<(ProjectionType, ProjectionRow)>,
+    ) -> anyhow::Result<Result<(), String>> {
+        self.state_machine.store_pushed(rows).await
     }
 
     /// Runs Gate 1, stamps the bundle, and proposes it as one RAFT log entry.
@@ -1362,6 +1552,151 @@ mod tests {
             CleanupStep::Snapshot,
             "the purge through 10 has landed"
         );
+    }
+
+    /// Bootstraps `node` as a group of one and waits until it leads.
+    async fn lead_alone(node: &EventSorcererNode) {
+        node.bootstrap(BTreeMap::from([node.self_as_member()]))
+            .await
+            .expect("bootstrap");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while node.metrics().current_leader.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("single member did not become leader");
+    }
+
+    /// A `topic.created` part for projection type `name`, with `consensus: bypass` when
+    /// `bypass`.
+    fn declared(group: GroupId, name: &str, bypass: bool) -> bundle::Part<'static> {
+        let mut body = serde_json::json!({ "name": name, "asProjection": true });
+        if bypass {
+            body["consensus"] = "bypass".into();
+        }
+        let mut headers = bundle::Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, crate::topic::TOPIC_CREATED);
+        headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, group.to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        bundle::Part::new(headers, body.to_string().into_bytes())
+    }
+
+    /// A `projection-entry.upserted` of entity `id` of `widgets`.
+    fn widget(id: &str, body: Vec<u8>) -> bundle::Part<'static> {
+        let mut headers = bundle::Headers::new();
+        headers.push(
+            bundle::ES_EVENT_KIND,
+            crate::topic::PROJECTION_ENTRY_UPSERTED,
+        );
+        headers.push(bundle::ES_ID, id.to_string());
+        headers.push(bundle::ES_TOPIC, "widgets");
+        headers.push(bundle::ES_SOURCE_INDEX, "1");
+        headers.push(bundle::CONTENT_TYPE, "text/plain");
+        bundle::Part::new(headers, body)
+    }
+
+    fn message(parts: Vec<bundle::Part<'static>>) -> Vec<u8> {
+        bundle::encode(&Bundle {
+            headers: bundle::Headers::new(),
+            parts,
+        })
+    }
+
+    fn widgets() -> ProjectionType {
+        ProjectionType::new("widgets").expect("name")
+    }
+
+    /// Whether a part bypasses is read from the registry that is applied when the bundle
+    /// arrives. A write to `widgets` in the same bundle as the `topic.created` that declares it
+    /// with `consensus: bypass` goes through the log, and its row has no `es-consensus` header.
+    #[tokio::test]
+    async fn a_write_in_the_bundle_that_declares_its_bypass_type_goes_through_the_log() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        lead_alone(&node).await;
+        let log_before = node.metrics().last_log_index;
+
+        let id = uuid::Uuid::now_v7().to_string();
+        node.submit(message(vec![
+            declared(node.group_id, crate::topic::REGISTRY_TYPE, false),
+            declared(node.group_id, "widgets", true),
+            widget(&id, b"a".to_vec()),
+        ]))
+        .await
+        .expect("submit");
+
+        assert!(
+            node.metrics().last_log_index > log_before,
+            "the bundle was not proposed"
+        );
+        let row = node
+            .read_projection_row(&widgets(), &id)
+            .await
+            .expect("read")
+            .expect("stored");
+        let headers: bundle::Headers = serde_json::from_slice(&row.headers).expect("headers");
+        assert_eq!(headers.get(bundle::ES_CONSENSUS), None);
+    }
+
+    /// A bypassed write is held to the byte limit as a proposal is: the client's message plus
+    /// the stamps that a proposal would prepend. A message that fits only without the stamps is
+    /// refused, and nothing is stored.
+    #[tokio::test]
+    async fn a_bypassed_write_is_held_to_the_byte_limit_with_its_stamps() {
+        let at_limit_id = uuid::Uuid::now_v7().to_string();
+        let at_limit = message(vec![widget(&at_limit_id, vec![b'x'; 4096])]);
+        let node = open(RaftTimeouts::default())
+            .await
+            .expect("open")
+            .with_limits(SubmissionLimits {
+                max_encoded_bytes: Some(at_limit.len()),
+                max_parts: None,
+            });
+        lead_alone(&node).await;
+        node.submit(message(vec![
+            declared(node.group_id, crate::topic::REGISTRY_TYPE, false),
+            declared(node.group_id, "widgets", true),
+        ]))
+        .await
+        .expect("declare");
+
+        let error = node
+            .submit(at_limit)
+            .await
+            .expect_err("the stamps take it over the limit");
+        let report = error
+            .downcast_ref::<RejectionReport>()
+            .expect("a rejection");
+        assert!(report.to_string().contains("-byte limit"), "{report}");
+        assert!(node
+            .read_projection_row(&widgets(), &at_limit_id)
+            .await
+            .expect("read")
+            .is_none());
+
+        // More than `es-ingested-at` and `es-governing-ttl` take.
+        const STAMP_ROOM: usize = 128;
+        let log_before = node.metrics().last_log_index;
+        let fits_id = uuid::Uuid::now_v7().to_string();
+        node.submit(message(vec![widget(
+            &fits_id,
+            vec![b'x'; 4096 - STAMP_ROOM],
+        )]))
+        .await
+        .expect("room for the stamps");
+        let row = node
+            .read_projection_row(&widgets(), &fits_id)
+            .await
+            .expect("read")
+            .expect("stored");
+        let headers: bundle::Headers = serde_json::from_slice(&row.headers).expect("headers");
+        assert_eq!(
+            headers.get(bundle::ES_CONSENSUS),
+            Some(bundle::ES_CONSENSUS_BYPASS),
+            "the write took the bypass path"
+        );
+        assert_eq!(node.metrics().last_log_index, log_before);
     }
 
     /// The leader proposes the client's bytes as sent, with only its stamp headers prepended, so

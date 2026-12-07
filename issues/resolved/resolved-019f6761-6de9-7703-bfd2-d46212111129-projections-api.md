@@ -142,7 +142,7 @@ Registry API that this builds on:
 Out of scope, tracked elsewhere: `?query=` filtering, `order by`, and
 `left-view` (`issue-019f6c0c-...-query-filter-grammar.md`); per-type
 `consensus: bypass`
-(`issue-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`);
+(`resolved/resolved-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`);
 indexed or unique projected fields
 (`issue-01a23f93-f43c-71b9-b6b6-b2c7db9d224f-projection-schema.md`).
 
