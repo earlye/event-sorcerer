@@ -80,4 +80,5 @@ Enforcement was judged not worth its cost now.
   has to check them itself until access control over topics exists.
 - **Adding enforcement later does not change topic names.** It would
   be added as access control, so existing names and tables stay as
-  they are.
+  they are. That work is tracked, deferred, in
+  `issues/deferred/deferred-01a25169-45b3-7995-81f4-296242ba38e8-namespace-access-control.md`.

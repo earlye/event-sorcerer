@@ -13,10 +13,10 @@ is. Code references are as of main 62cbb62.
   `LocalForwarder`. The emitter, by contrast, writes through an
   `HttpForwarder`, so that a follower's samples reach the leader.
 - The doc comment on `start` gives the current reason: only the leader's
-  projector should write the `health` projection. If a node loses leadership
-  mid-write, the write should fail as a routine `ForwardToLeader` rather than
-  reach the new leader as rows that the new leader's projector did not decide
-  on.
+  projector should write the `metrics.health` projection. If a node loses
+  leadership mid-write, the write should fail as a routine `ForwardToLeader`
+  rather than reach the new leader as rows that the new leader's projector
+  did not decide on.
 - `while_leader()` and `always()` are defined in
   `event-sorcerer-sdk-metrics/src/health.rs` (around lines 446-453), next to
   the `ActivePredicate` type.

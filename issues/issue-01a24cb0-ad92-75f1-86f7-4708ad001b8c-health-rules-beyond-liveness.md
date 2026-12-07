@@ -16,7 +16,7 @@ its RAM".
 - The rules need a format, which includes deciding where thresholds are
   configured.
 - A broken rule needs a way to report its verdict. Two ideas: a `Degraded`
-  status on the node's `health` row, or separate alert events.
+  status on the node's `metrics.health` row, or separate alert events.
 
 Neither the rule format nor the verdict is decided.
 
