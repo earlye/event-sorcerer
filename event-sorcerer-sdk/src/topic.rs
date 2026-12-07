@@ -133,8 +133,8 @@ fn is_reserved(segment: &str, prefix: &str) -> bool {
 /// storage engine reserves for its tables. Since the table name starts with that segment, no
 /// user type can name a table under `es_`, `es.` or `sqlite_`. The name after a namespace is not
 /// checked for these prefixes: `metrics.es_x` names the table `metrics.es_x_projections`.
-/// [`REGISTRY_TYPE`] is refused here too; [`ProjectionType::registry`] is the only way to name
-/// it.
+/// [`REGISTRY_TYPE`] is refused here too; only [`ProjectionType::registry`] and
+/// [`ProjectionType::new_or_registry`] name it.
 pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     let (namespace, local) = match name.split_once(NAMESPACE_SEPARATOR) {
         Some((namespace, local)) => (Some(namespace), local),
