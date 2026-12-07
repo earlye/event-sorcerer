@@ -79,3 +79,12 @@ part is unknown.
 - `issues/issue-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`
   — related: the raft timeouts, including the heartbeat, are per-member
   flags today.
+
+## Grill Log
+
+### 2026-12-07
+
+- Q: Is this a production problem or a test problem? — A: A test problem. There
+  is no production deployment; CI is the only place this runs. The slow-link
+  argument (3 MiB at 100 Mbit/s takes longer than the 100 ms timeout) does not
+  apply to anything that runs today.
