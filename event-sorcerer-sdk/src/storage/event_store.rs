@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
 use crate::storage::turso_db::{Conn, Prepared, Sql};
+use crate::topic::quote_identifier;
 
 use crate::bundle::{self, Headers, PartSpan};
 
@@ -792,9 +793,12 @@ fn row_at(row: &turso_core::Row, first: usize) -> Result<EventRow, LimboError> {
     })
 }
 
-/// How many rows `table` holds.
+/// How many rows `table` holds. `table` is the unquoted name; this quotes it.
 pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM {table}"))?)?;
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT count(*) FROM {}",
+        quote_identifier(table)
+    ))?)?;
     let mut count = 0;
     stmt.run_with_row_callback(|row| {
         count = row.get::<i64>(0)? as u64;
@@ -1064,18 +1068,6 @@ pub fn links_to(
     Ok(out)
 }
 
-/// Reject anything that is not a plain SQL identifier.
-///
-/// A chunk's target table is interpolated rather than bound, because SQL cannot
-/// bind an identifier — and `projection-entry.ttl_chunk` takes its target from
-/// the event body, so the name arrives from a client. The check is deterministic
-/// on every member, being a function of the entry's own bytes.
-fn is_plain_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Does this table exist?
 ///
 /// Reading `sqlite_master` for a table *name* is apply-visible: every table this
@@ -1207,7 +1199,7 @@ pub enum Probe {
     Expired,
     /// The table is there and has nothing to evict.
     Quiet,
-    /// No such table, or a name that could never be one.
+    /// No such table.
     NoSuchTable,
 }
 
@@ -1221,13 +1213,19 @@ pub enum Probe {
 ///
 /// This runs *outside* `apply()`, so it may simply report a missing table, where a chunk inside
 /// `apply()` has to fold it into a deterministic rejection.
+///
+/// `table` is the unquoted name, such as a namespaced type's `metrics.health_projections`. The
+/// existence check binds it, and the query that follows quotes it.
 pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
-    if !is_plain_identifier(table) || !table_exists(conn, table)? {
+    if !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);
     }
     let mut found = any_row(
         conn,
-        &format!("SELECT 1 FROM {table} WHERE delete_after < {cutoff} LIMIT 1"),
+        &format!(
+            "SELECT 1 FROM {} WHERE delete_after < {cutoff} LIMIT 1",
+            quote_identifier(table)
+        ),
     )?;
     // An events chunk also deals with bundles whose unstored parts are due (see [`chunk`]), so
     // one of those is work for it too.

@@ -396,6 +396,11 @@ fn store_event(
         .get(bundle::ES_TOPIC)
         .unwrap_or_default()
         .to_string();
+    // A topic in the core's namespace that is not one of the core's own would otherwise be
+    // auto-created in the registry, and the namespace would no longer be the core's alone.
+    if let Err(e) = topic::check_topic_name(&topic) {
+        return Ok(Outcome::Rejected(e));
+    }
 
     // Dedup is read-then-insert rather than inferred from a rows-changed count,
     // so the outcome is decided by apply-visible state rather than by an engine
@@ -3324,7 +3329,10 @@ mod tests {
         let lookup = registry::lookup(&db.blocking_read().expect("read guard"), "orders")
             .expect("lookup")
             .expect("an entry");
-        assert_eq!(lookup.table().as_deref(), Some("orders_projections"));
+        assert_eq!(
+            lookup.table().as_ref().map(topic::ProjectionTable::name),
+            Some("orders_projections")
+        );
 
         let outcomes = apply(
             &db,
@@ -3825,6 +3833,87 @@ mod tests {
         assert_eq!(delete_after(&db, 14), Some(INGESTED_AT + 1_000));
         assert_eq!(delete_after(&db, 16), Some(INGESTED_AT + 200));
         assert_eq!(delete_after(&db, 18), None);
+    }
+
+    /// The core's namespace holds only the core's own topics, so an event in any other topic
+    /// under `es.` would claim a piece of it.
+    #[test]
+    fn an_event_in_the_core_namespace_is_rejected_unless_its_topic_is_the_cores() {
+        let db = store_with_registry();
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![
+                    event(&id(1), "es.orders", "not the core's"),
+                    event(&id(2), evict::EVICT_TOPIC, "the core's"),
+                    event(&id(3), "es_orders", "not in the namespace"),
+                ]),
+                None,
+            ),
+        );
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+        assert_eq!(outcomes[1].outcome, Outcome::Applied);
+        assert_eq!(outcomes[2].outcome, Outcome::Applied);
+        assert_eq!(registry_row(&db, "es.orders"), None);
+    }
+
+    /// A namespaced projection type's table has a dot in its name, so every statement that names
+    /// it must quote it.
+    #[test]
+    fn a_namespaced_projection_type_is_declared_written_read_and_expired() {
+        let db = store_with_registry();
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![created(1, "metrics.health", true, None)]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert!(has_table(&db, "metrics.health_projections"));
+        let health = ProjectionType::new("metrics.health").expect("name");
+
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(
+                non_atomic(vec![projection_entry(
+                    topic::PROJECTION_ENTRY_UPSERTED,
+                    "metrics.health",
+                    1,
+                    1,
+                    "healthy",
+                )]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        let conn = db.blocking_read().expect("read guard");
+        let row = projection::read_row(&conn, &health, &id(1))
+            .expect("read row")
+            .expect("a row");
+        assert_eq!(row.body, b"healthy");
+        assert_eq!(projection::count_rows(&conn, &health).expect("count"), 1);
+        assert_eq!(
+            projection::count_stored_rows(&conn, &health).expect("count"),
+            1
+        );
+        drop(conn);
+        assert_eq!(
+            probe(&db, "metrics.health_projections", i64::MAX),
+            event_store::Probe::Quiet
+        );
+
+        let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection("metrics.health", 10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "500");
+        let result = apply(&db, 4, &bundle::encode(&chunk));
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
     }
 
     #[test]

@@ -4174,7 +4174,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true}"#,
                 ),
             ],
         ))
@@ -4390,7 +4390,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true}"#,
                 ),
             ],
         ))
