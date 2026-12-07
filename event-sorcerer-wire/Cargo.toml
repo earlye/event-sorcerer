@@ -1,0 +1,18 @@
+[package]
+name = "event-sorcerer-wire"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+# The wire codec that `event-sorcerer-sdk` and `client-sdk` depend on (`api` uses it through
+# `event-sorcerer-sdk`). It must not depend on
+# the engine (turso, openraft), so that a thin client never compiles them.
+[dependencies]
+uuid = { version = "1", features = ["v7", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

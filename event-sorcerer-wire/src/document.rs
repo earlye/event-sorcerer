@@ -4,7 +4,7 @@
 //! of every document. A part may carry a `content-length` of its own, so a later one belongs to
 //! the content, not the framing.
 //!
-//! Checkpoint streams (`crate::storage::checkpoint`) and the `api` crate's WebSocket
+//! Checkpoint streams (`event_sorcerer_sdk::storage::checkpoint`) and the `api` crate's WebSocket
 //! (`docs/adr/0012-one-multiplexed-websocket-per-client.md`) both use this one writer and reader.
 
 use bytes::Buf;

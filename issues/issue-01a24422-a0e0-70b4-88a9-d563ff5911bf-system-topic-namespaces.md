@@ -15,7 +15,7 @@ The user asked whether system projections should use a prefix such as
 `es_health`, or whether topics need a `{ namespace }` attribute.
 
 - `es_*` and `sqlite_*` are reserved for the core by the topic-name rule
-  (`check_projection_type_name` and `check_topic_name` in `event-sorcerer-sdk/src/topic.rs`). The metrics crate is not
+  (`check_projection_type_name` and `check_topic_name` in `event-sorcerer-wire/src/topic.rs`). The metrics crate is not
   core, so `es_health` would blur what that reservation means and would
   need an exception to the rule.
 - A `{ namespace }` attribute on topics would solve the collision properly,
@@ -28,7 +28,7 @@ Whatever is decided applies to both `metrics` and `health`.
 
 ## Relevant files
 
-- `check_projection_type_name` and `check_topic_name` in `event-sorcerer-sdk/src/topic.rs` — topic-name rule and reserved
+- `check_projection_type_name` and `check_topic_name` in `event-sorcerer-wire/src/topic.rs` — topic-name rule and reserved
   prefixes.
 - `event-sorcerer-sdk-metrics/src/health.rs` — `HEALTH_TOPIC`.
 - `event-sorcerer-sdk-metrics/src/sample.rs` — the `metrics` topic name.

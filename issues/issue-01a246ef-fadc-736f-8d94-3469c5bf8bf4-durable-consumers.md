@@ -1,0 +1,57 @@
+# Durable consumers
+
+## Context
+
+Spun out of the client SDK work
+(`issues/resolved/resolved-019f6761-b0c8-7cb0-a094-2c4d42777657-client-sdk-crate.md`,
+Grill Log 2026-12-05). There, acks and nacks moved to the reserved
+per-group topic `es.acks`
+(`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`). An ack
+today is a record that some subscriber handled an event. The server
+gives it no meaning: nothing redelivers on a nack, nothing tracks a
+consumer's progress, and an ack does not say which consumer sent it.
+Consumer identity was explicitly left out of scope there; this issue
+holds it.
+
+## Questions to settle
+
+- **A named, durable consumer.** What names a consumer, and who
+  assigns the name? Does a consumer outlive one WebSocket
+  subscription, so that a reconnecting client resumes where it left
+  off rather than from `since`? Where does the server keep a
+  consumer's position, and is that position itself derived from
+  `es.acks`?
+- **How an ack names its consumer.** Acks on `es.acks` record only
+  the acked event, under the `acks` link. A durable consumer needs its
+  acks to say who sent them: a link, a header, or a field in the body.
+  Decide which, and whether Gate 1 checks it. Two consumers that ack
+  the same event must be told apart.
+- **What a nack redelivers.** Redelivered to whom (the same consumer,
+  or any member of a consumer group), when (at once, after a delay,
+  after a backoff), and how many times before the event is parked.
+  Decide whether redelivery is server-driven or left to the client
+  that reads `es.acks`.
+- **Per-subscription ack durability.** `vision.md#per-subscription-ack-durability`
+  says that consumers of one topic can want very different answers to
+  "how durable does my ack need to be". Decide whether a bare ack (no
+  follow-ons) must be published to `es.acks` at all, or can update a
+  consumer's position directly, and how a consumer chooses.
+- **Idempotent follow-ons on a retry.** `vision.md#nack-redelivery-follow-on-idempotency`
+  leaves open whether a handler that emitted follow-ons with a nack
+  re-emits them when the event is redelivered. Reusing the follow-on's
+  `es-id` on the retry would make the second publish a duplicate, but
+  this has not been worked through.
+
+## Relevant files
+
+- `event-sorcerer-wire/src/kinds.rs` — `ACK`, `NACK`, `ACKS_TOPIC`,
+  `ACKED_LINK`.
+- `event-sorcerer-wire/src/validate.rs` — `gate_one_only_checks`, which
+  holds the `es.acks` rules.
+- `event-sorcerer-sdk/src/storage/demux.rs` — `undeclared_core_topic`,
+  which makes `es.acks` exist without being declared.
+- `event-sorcerer-client-sdk/src/connection.rs` — `Subscription::ack`,
+  `Subscription::nack`, `Subscription::notify_to`.
+- `event-sorcerer-client-sdk/src/event.rs` — `AckOrNack`.
+- `vision.md` — "Event handlers: ack, nack, and atomic follow-on
+  events", and "Durability tiers, per topic".

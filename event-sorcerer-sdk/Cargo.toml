@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+event-sorcerer-wire = { path = "../event-sorcerer-wire" }
 openraft = { version = "0.9.24", features = ["serde", "storage-v2", "generic-snapshot-data"] }
 turso_core = { git = "https://github.com/earlye-forks/turso.git" }
 uuid = { version = "1", features = ["v7", "serde"] }
