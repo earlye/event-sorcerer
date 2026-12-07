@@ -46,3 +46,14 @@ A side agent raised this during PR #63, and the user asked to track it.
   the ordering guard. The guard is a read in Rust followed by a write.
   The conformance claim says that concurrent writers would need it in
   one SQL statement (`turso-conformance/tests/claim_conditional_upsert.rs`).
+
+## Grill Log
+
+### 2026-12-07
+
+- Q: What does this run deliver: a baseline benchmark only, the
+  benchmark plus the single-statement ordering guard, the full MVCC
+  change, or no code? — A: The benchmark plus the single-statement
+  ordering guard (`upsert_row` moves to `INSERT … ON CONFLICT(id) DO
+  UPDATE … WHERE`). Enabling MVCC and giving each consumer its own
+  connection stay out of scope.
