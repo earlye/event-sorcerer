@@ -89,3 +89,11 @@ Constraints that are already settled:
   plus a backfill (more schema and migration work), and ignoring
   `es-ttl` (lengthening a topic TTL would keep rows longer than their
   producer asked for).
+- Q: Should this issue cover projection-entry TTL
+  (`{type}_projections`), whose rows have no `ingested_at` or
+  `log_index`? — A: Yes, both modes. Add an `upserted_at` column to
+  `{type}_projections`, set from the upsert entry's `ingested_at`, as
+  the base time for relative mode. No fallback is needed for rows
+  without it, because there are no production databases today.
+  Rejected: leaving projections out of scope, and supporting absolute
+  mode only.
