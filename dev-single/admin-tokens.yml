@@ -1,0 +1,2 @@
+# Development bearer tokens for es-admin-service: token -> roles. Read again on every request.
+dev-admin-token: [admin]
