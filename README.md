@@ -4,9 +4,10 @@
 
 - Rust 1.90 or later. The `roaring` crate, which `turso_core` depends on,
   requires rustc 1.90, so older toolchains fail to build both the workspace
-  and `turso-conformance/`. Run `rustup update stable`, or use `cargo +stable`
-  if your default toolchain is pinned to an older version. CI builds with the
-  latest stable toolchain.
+  and `turso-conformance/`. `rust-toolchain.toml` selects the stable
+  toolchain in this repo, whatever your default is, so if the build reports
+  an older rustc, run `rustup update stable`. CI builds with the latest
+  stable toolchain.
 - [`just`](https://github.com/casey/just) for the recipes in `justfile`.
 
 ## Building and testing
