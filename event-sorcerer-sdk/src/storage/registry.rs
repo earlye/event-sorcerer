@@ -63,6 +63,13 @@ pub fn keeps_tombstones(tombstone_ttl_millis: i64) -> bool {
     tombstone_ttl_millis != 0
 }
 
+/// The tombstone TTL of `topic`. A topic that the registry does not list, or any topic while
+/// the registry is not loaded, keeps no tombstones, so its TTL is `0`
+/// (`docs/adr/0021-ttl-expiry-tombstones-an-event.md`, decision 8).
+pub fn tombstone_ttl_millis(conn: &Conn, topic: &str) -> Result<i64, LimboError> {
+    Ok(read(conn, topic)?.map_or(0, |row| row.tombstone_ttl_millis))
+}
+
 /// Is the registry loaded: has `es_topics` been declared?
 pub fn is_loaded(conn: &Conn) -> Result<bool, LimboError> {
     table_exists(conn, REGISTRY_TABLE)

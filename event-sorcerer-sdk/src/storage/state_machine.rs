@@ -218,8 +218,7 @@ impl StateMachineStore {
                     "projection type {projection_type} has no table on this member"
                 )));
             }
-            let tombstone_ttl_millis = registry::lookup(&tx, projection_type.name())?
-                .map_or(0, |topic| topic.tombstone_ttl_millis);
+            let tombstone_ttl_millis = registry::tombstone_ttl_millis(&tx, projection_type.name())?;
             if projection::write_row(&tx, &projection_type, row.clone(), tombstone_ttl_millis)? {
                 writes.push(ProjectionWrite::stored(projection_type, row, true));
             }

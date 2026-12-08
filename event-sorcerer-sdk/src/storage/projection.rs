@@ -102,8 +102,8 @@ pub enum ProjectionWrite {
         row: ProjectionRow,
     },
     /// A `projection-entry.deleted` left a tombstone for row `id`, whether or not a live row was
-    /// there before it, or removed the row when its type keeps no tombstones. Or a projection TTL
-    /// chunk turned live row `id` into a tombstone, or removed it, with
+    /// there before it, or, when its type keeps no tombstones, removed the row if there was one.
+    /// Or a projection TTL chunk turned live row `id` into a tombstone, or removed it, with
     /// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`. `bypassed` says whether the delete was a
     /// bypassed write; a TTL chunk's never is.
     Deleted {
@@ -279,7 +279,7 @@ pub(crate) fn put_row(
 /// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
 /// guard as Applied. The registry's own type is refused, and so are headers that are not
 /// JSON-encoded headers or that use a reserved `es-meta-` name.
-pub fn upsert_row(
+fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,

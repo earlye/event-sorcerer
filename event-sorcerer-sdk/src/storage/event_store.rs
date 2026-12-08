@@ -1151,8 +1151,8 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 ///
 /// The pick (the `id IN (…)` subselect) has the spelling that
 /// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures; the statement around it
-/// is a `SELECT`, and the writes that follow go one id at a time. Neither half of
-/// the pick's spelling is cosmetic. **Bounded**, because the chunk runs on the single serial
+/// is a `SELECT`, and the writes that follow go one id at a time. Two properties of the pick
+/// matter. **Bounded**, because the chunk runs on the single serial
 /// applier, and an unbounded `DELETE` after a TTL reduction stalls the log for
 /// its whole duration. **Ordered by `(delete_after, id)`**, because members may
 /// legitimately differ in physical storage shape — so an unordered `LIMIT n`

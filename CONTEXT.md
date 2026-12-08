@@ -63,9 +63,9 @@ bypass consensus. Both TTLs are required on every topic: a
 cannot remove either. There is no "never" value; a very large value,
 up to `i64::MAX`, means "in effect never" for the topic itself (an
 event's `es-ttl` or the governing TTL can still expire it), and every
-sum with a TTL saturates. A topic that a publish auto-creates gets `ttlMillis =
-i64::MAX` and `tombstoneTtlMillis = 0` (ADR 0021). The first
-sense needs no bootstrap. The second does: only the group's first
+sum with a TTL saturates. A topic that a publish auto-creates gets
+`ttlMillis = i64::MAX` and `tombstoneTtlMillis = 0` (ADR 0021). The
+first sense needs no bootstrap. The second does: only the group's first
 application entry, normally its bootstrap bundle, can declare the
 registry, and a group whose first entry does not declare it never has
 registry rows (ADR 0013).

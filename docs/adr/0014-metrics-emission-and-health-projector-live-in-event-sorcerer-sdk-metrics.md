@@ -73,9 +73,9 @@ The reasons:
   and tombstones are in effect never evicted, unless `health` was already declared with other
   TTLs. A row is written only when a node's health changes, so a TTL could delete the only
   row of a node that stays healthy. A node that leaves the membership gets a tombstone
-  instead of a row. Projection types need the
-  topic registry, so a group whose bootstrap bundle did not declare `es_topics` has no health
-  projection; the projector logs a warning and writes nothing there.
+  instead of a row. Projection types need the topic registry, so a group whose bootstrap
+  bundle did not declare `es_topics` has no health projection; the projector logs a warning
+  and writes nothing there.
 - **A rebuild folds whatever samples remain.** Each time a node becomes leader, its health
   projector re-reads the `metrics` topic that remains and compares the result with the rows of
   the `health` projection. Its verdicts depend only on each node's latest sample and on samples

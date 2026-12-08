@@ -733,7 +733,7 @@ fn run_events_chunk(
         entry.ingested_at,
         body.max_events,
         entry.log_index,
-        |topic| Ok(registry::read(conn, topic)?.map_or(0, |row| row.tombstone_ttl_millis)),
+        |topic| registry::tombstone_ttl_millis(conn, topic),
     )?;
     written.purged.extend(purged);
     Ok(Outcome::Applied)
@@ -765,8 +765,7 @@ fn run_projection_chunk(
         Ok(projection_type) => projection_type,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let tombstone_ttl_millis = registry::lookup(conn, projection_type.name())?
-        .map_or(0, |topic| topic.tombstone_ttl_millis);
+    let tombstone_ttl_millis = registry::tombstone_ttl_millis(conn, projection_type.name())?;
     Ok(
         match projection::expire(
             conn,

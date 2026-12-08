@@ -15,8 +15,11 @@ to interested subscribers and is never recorded. A stored announcement would
 itself need a TTL, and the user wants to avoid that.
 
 This deliberately differs from projections. A projection row's expiry is
-announced by a stored `projection-entry.deleted` write
-(`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
+announced on the subscription feed as a `projection-entry.deleted`, and
+the row's tombstone is stored
+(`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`). The feed
+announcement is itself not stored; what events lack is a write path that
+carries one.
 
 ## Open questions
 
