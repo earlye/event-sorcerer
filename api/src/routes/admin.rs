@@ -242,6 +242,8 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 ///    is a 504, and the learner stays recorded. If this node stops being the leader during the
 ///    wait, the answer is a 307 or 503 as in step 1, but the learner may already be recorded;
 ///    repeating the request on the new leader resumes the wait.
+// An axum handler error must implement `IntoResponse`, which `Box<Response>` does not.
+#[allow(clippy::result_large_err)]
 async fn add_learner(
     GroupNode(node): GroupNode,
     Json(req): Json<AddLearnerReq>,
@@ -312,6 +314,8 @@ async fn check_learner(
 /// or to the member that `current_leader` in `/cluster/{group}/metrics` names. A former leader
 /// that removed its own id is no longer the leader and may not know the new one, so it can
 /// answer 503; read `current_leader` from a remaining member instead.
+// An axum handler error must implement `IntoResponse`, which `Box<Response>` does not.
+#[allow(clippy::result_large_err)]
 async fn remove_voters(
     GroupNode(node): GroupNode,
     Json(ids): Json<BTreeSet<Uuid>>,
@@ -339,6 +343,8 @@ async fn remove_voters(
 /// `/cluster/{group}/metrics` shows two configs, and a retry completes the change. A follower
 /// that knows the leader answers 307 to the same route on the leader, so send every retry there,
 /// or to the member that `current_leader` in `/cluster/{group}/metrics` names.
+// An axum handler error must implement `IntoResponse`, which `Box<Response>` does not.
+#[allow(clippy::result_large_err)]
 async fn promote_learners(
     GroupNode(node): GroupNode,
     Json(ids): Json<BTreeSet<Uuid>>,
