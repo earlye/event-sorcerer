@@ -3,7 +3,7 @@
 //! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
 //!
 //! Ignored, so that `just test` does not run it. Run it with `just bench`. Two
-//! environment variables change its shape:
+//! environment variables configure it:
 //!
 //! - `ES_BENCH_WRITERS`: concurrent writers per mode (default 16);
 //! - `ES_BENCH_SECS`: how long each mode runs, in seconds (default 10).
@@ -14,6 +14,9 @@
 //! in-process, so no client HTTP hop is measured. A bypassed write returns once
 //! the leader has stored it; its pushes to the followers run afterwards and are
 //! not part of its latency.
+//!
+//! The run prints warnings to stderr, so it shows when the leader drops a push
+//! to a follower because `MAX_PUSHES_IN_FLIGHT` pushes are already waiting.
 //!
 //! Each writer owns one entity and upserts it with a rising `es-source-index`,
 //! so every write wins the ordering guard. A type's `consensus` cannot change
@@ -49,7 +52,8 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
         Ok(value) => value
             .parse()
             .unwrap_or_else(|_| panic!("{name}={value:?} is not a valid value")),
-        Err(_) => default,
+        Err(std::env::VarError::NotPresent) => default,
+        Err(e) => panic!("{name}: {e}"),
     }
 }
 
@@ -85,7 +89,9 @@ async fn spawn_member(group: GroupId, dir: &std::path::Path) -> Arc<EventSorcere
     );
     let app = event_sorcerer_sdk::raft_router(node.clone());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("member RAFT server exited: {e}");
+        }
     });
     node
 }
@@ -149,19 +155,24 @@ struct Run {
     elapsed: Duration,
     /// The latency of each write whose part was applied.
     latencies: Vec<Duration>,
+    /// The writes whose `submit` returned an error, such as a lost leader.
     failed: usize,
+    /// The first error of each writer that had one.
+    first_errors: Vec<String>,
 }
 
-/// The `p`th percentile of sorted `values`, by the nearest-rank method.
+/// The `p`th percentile of sorted, non-empty `values`, by the nearest-rank
+/// method.
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
-    if sorted.is_empty() {
-        return Duration::ZERO;
-    }
     let rank = (p / 100.0 * sorted.len() as f64).ceil() as usize;
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
 /// Runs `writers` writers against `projection_type` on `leader` for `duration`.
+///
+/// Every writer owns its own entity, so a part that is not `Applied` means that
+/// the benchmark itself is wrong, and the writer panics. An error from `submit`
+/// is a cluster problem: it is counted, and the writer's first one is kept.
 async fn drive(
     leader: &Arc<EventSorcererNode>,
     mode: &'static str,
@@ -178,6 +189,7 @@ async fn drive(
                 let id = uuid::Uuid::now_v7().to_string();
                 let mut latencies = Vec::new();
                 let mut failed = 0;
+                let mut first_error = None;
                 let mut source_index = 0;
                 while Instant::now() < deadline {
                     source_index += 1;
@@ -186,34 +198,46 @@ async fn drive(
                         .submit(message(vec![upserted(projection_type, &id, source_index)]))
                         .await;
                     match result {
-                        Ok(response)
-                            if response
-                                .parts
-                                .iter()
-                                .all(|p| matches!(p.outcome, Outcome::Applied)) =>
-                        {
-                            latencies.push(sent.elapsed())
+                        Ok(response) => {
+                            let outcomes: Vec<_> =
+                                response.parts.iter().map(|p| &p.outcome).collect();
+                            assert!(
+                                outcomes.iter().all(|o| matches!(o, Outcome::Applied)),
+                                "{mode}: a write to the writer's own entity was not applied: \
+                                 {outcomes:?}"
+                            );
+                            latencies.push(sent.elapsed());
                         }
-                        _ => failed += 1,
+                        Err(e) => {
+                            failed += 1;
+                            first_error.get_or_insert_with(|| format!("{e:#}"));
+                        }
                     }
                 }
-                (latencies, failed)
+                (latencies, failed, first_error)
             })
         })
         .collect();
     let mut latencies = Vec::new();
     let mut failed = 0;
+    let mut first_errors = Vec::new();
     for task in tasks {
-        let (mine, my_failed) = task.await.expect("writer task");
+        let (mine, my_failed, my_first_error) = task.await.expect("writer task");
         latencies.extend(mine);
         failed += my_failed;
+        first_errors.extend(my_first_error);
     }
     latencies.sort();
+    assert!(
+        !latencies.is_empty(),
+        "{mode}: no write was applied; first errors: {first_errors:?}"
+    );
     Run {
         mode,
         elapsed: started.elapsed(),
         latencies,
         failed,
+        first_errors,
     }
 }
 
@@ -224,6 +248,7 @@ fn millis(d: Duration) -> f64 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a benchmark; run it with `just bench`"]
 async fn projection_write_throughput_required_vs_bypass() {
+    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
     let writers = env_or("ES_BENCH_WRITERS", DEFAULT_WRITERS);
     let duration = Duration::from_secs(env_or("ES_BENCH_SECS", DEFAULT_SECS));
 
@@ -236,7 +261,7 @@ async fn projection_write_throughput_required_vs_bypass() {
         members.push(spawn_member(group, &member_dir).await);
     }
     let leader = bootstrap(&members).await;
-    leader
+    let declarations = leader
         .submit(message(vec![
             declared(group, topic::REGISTRY_TYPE, false),
             declared(group, REQUIRED_TYPE, false),
@@ -244,6 +269,11 @@ async fn projection_write_throughput_required_vs_bypass() {
         ]))
         .await
         .expect("declare the projection types");
+    let outcomes: Vec<_> = declarations.parts.iter().map(|p| &p.outcome).collect();
+    assert!(
+        outcomes.iter().all(|o| matches!(o, Outcome::Applied)),
+        "the projection types were not all declared: {outcomes:?}"
+    );
 
     let runs = [
         drive(&leader, "required", REQUIRED_TYPE, writers, duration).await,
@@ -269,6 +299,11 @@ async fn projection_write_throughput_required_vs_bypass() {
             millis(percentile(&run.latencies, 99.0)),
             run.failed,
         );
+    }
+    for run in &runs {
+        for error in &run.first_errors {
+            println!("{} failure: {error}", run.mode);
+        }
     }
     println!();
 

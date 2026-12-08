@@ -97,11 +97,10 @@ connection. Two questions follow:
 
 ## Next steps
 
-1. Read the baseline numbers from `just bench` in the resolved issue. If
-   bypass is not clearly faster than required, the shared connection is
-   the likely limit, and MVCC with per-consumer connections is worth
-   trying. If bypass is already clearly faster, decide whether the gain
-   from MVCC is worth turso's experimental status.
+1. The baseline in the resolved issue shows that bypass does about 22%
+   more writes per second than required (2,344 vs 1,925; p99 9.0 ms vs
+   13.8 ms). Decide whether testing MVCC is worth turso's experimental
+   status.
 2. Prototype MVCC behind a switch: `PRAGMA journal_mode = mvcc`, one
    connection per consumer from `GroupDb::handle()`, and `BEGIN
    CONCURRENT` for bypassed writes. Run `just bench` against it and

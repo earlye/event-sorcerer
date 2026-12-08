@@ -194,3 +194,33 @@ fn returning_reports_only_the_writes_that_landed() {
     );
     assert_eq!(rows(&conn), vec![row("a", 6, "six")]);
 }
+
+/// `RETURNING` inside an open transaction, as `upsert_row` runs it inside
+/// `apply()`: a fresh insert and a newer write each return their row, a stale
+/// write returns nothing, and the batch commits with only the writes that
+/// landed.
+#[test]
+fn returning_reports_only_the_writes_that_landed_inside_a_transaction() {
+    let (_scratch, conn) = setup("conditional-upsert-returning-transaction");
+    upsert(&conn, "a", 5, "five");
+
+    conn.execute("BEGIN").expect("begin");
+    assert_eq!(
+        upsert_returning(&conn, "b", 1, "b1"),
+        vec!["b".to_string()],
+        "a fresh insert inside a transaction returned no RETURNING row"
+    );
+    assert_eq!(
+        upsert_returning(&conn, "a", 4, "stale"),
+        Vec::<String>::new(),
+        "a stale DO UPDATE inside a transaction returned a RETURNING row"
+    );
+    assert_eq!(
+        upsert_returning(&conn, "a", 6, "six"),
+        vec!["a".to_string()],
+        "a newer DO UPDATE inside a transaction returned no RETURNING row"
+    );
+    conn.execute("COMMIT").expect("commit");
+
+    assert_eq!(rows(&conn), vec![row("a", 6, "six"), row("b", 1, "b1")]);
+}

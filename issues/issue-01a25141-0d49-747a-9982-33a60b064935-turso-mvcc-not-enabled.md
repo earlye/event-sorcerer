@@ -68,8 +68,9 @@ A side agent raised this during PR #63, and the user asked to track it.
    cluster, drives one projection type with N concurrent writers for a
    fixed time under `consensus: required` and then `consensus: bypass`,
    and prints writes per second with p50/p99 latency.
-3. **Record the baseline.** Run `just bench` once locally (a one-time
-   exception to the "only fmt/clippy locally" rule) and put the
+3. **Record the baseline.** Run `just bench` once locally. Tests
+   normally run only in CI, but this benchmark is ignored there, so
+   someone has to run it by hand to get the first numbers. Put the
    numbers in this issue's resolution and the PR body.
 4. **File a follow-up issue** for the MVCC decision: enabling
    `journal_mode = mvcc`, one connection per consumer, turso's
@@ -99,9 +100,8 @@ mode, release build:
 | bypass   | 23,463 | 2,344    | 6.7    | 9.0    | 0      |
 
 Bypass gets about 22% more writes per second. The benchmark installs
-no log subscriber, so it would not show the leader's warning when it
-drops pushes to a follower (`MAX_PUSHES_IN_FLIGHT`). These numbers do
-not show whether any pushes were dropped.
+no log subscriber, so these numbers cannot show whether the leader
+dropped any pushes to followers (`MAX_PUSHES_IN_FLIGHT`).
 
 ## Grill Log
 
@@ -130,6 +130,5 @@ not show whether any pushes were dropped.
   latency. Three members, because one member has no network hop and
   would hide most of what bypass saves.
 - Q: Who runs the benchmark to record the first numbers? — A: Run
-  `just bench` once locally, as a one-time exception to the "only
-  fmt/clippy locally" rule, and record the numbers in the resolved
+  `just bench` once locally, and record the numbers in the resolved
   issue and the PR body.

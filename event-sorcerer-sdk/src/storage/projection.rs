@@ -25,7 +25,7 @@ use turso_core::{LimboError, Value};
 
 use crate::bundle::{self, Headers};
 use crate::storage::event_store::{self, table_exists};
-use crate::storage::turso_db::{Conn, Sql};
+use crate::storage::turso_db::{Conn, Prepared, Sql};
 use crate::topic::ProjectionType;
 
 /// The rows of a checkpoint's projection tables that this member is receiving, until a checkpoint
@@ -237,13 +237,29 @@ pub(crate) fn put_row(
         "INSERT OR REPLACE INTO {} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?)",
         projection_type.table()
     ))?)?;
+    bind_row(&mut stmt, row)?;
+    stmt.run_ignore_rows()
+}
+
+/// Binds `row` to the six placeholders of a statement that lists [`ROW_COLUMNS`] in that order.
+fn bind_row(stmt: &mut Prepared<'_>, row: ProjectionRow) -> Result<(), LimboError> {
     stmt.bind_at(position(1), Value::build_text(row.id))?;
     stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
     stmt.bind_at(position(3), Value::Blob(row.headers))?;
     stmt.bind_at(position(4), Value::Blob(row.body))?;
     stmt.bind_at(position(5), delete_after_value(row.delete_after))?;
-    stmt.bind_at(position(6), deleted_by_value(row.deleted_by))?;
-    stmt.run_ignore_rows()
+    stmt.bind_at(position(6), deleted_by_value(row.deleted_by))
+}
+
+/// The `SET` list of an upsert that replaces every column in [`ROW_COLUMNS`] except `id` with the
+/// incoming value, so that the list cannot drift from the columns that are inserted.
+fn set_every_column() -> String {
+    ROW_COLUMNS
+        .split(", ")
+        .filter(|column| *column != "id")
+        .map(|column| format!("{column} = excluded.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Writes `row`, live or a tombstone, in place of the stored row with its id, under the ordering
@@ -253,11 +269,12 @@ pub(crate) fn put_row(
 /// so that a stale upsert that arrives later is refused.
 ///
 /// The guard and the write are one `INSERT … ON CONFLICT(id) DO UPDATE … WHERE` statement, so no
-/// other writer can change the row between the comparison and the write. Whether the row was
-/// written is whether the statement's `RETURNING` produced a row, which depends only on
-/// apply-visible state; the turso wrapper does not expose a rows-changed count, and nothing here
-/// relies on one. The conformance test `turso-conformance/tests/claim_conditional_upsert.rs`
-/// pins that a skipped `DO UPDATE` returns no row. A caller inside `apply()` reports a write that
+/// other writer can change the row between the comparison and the write. Returns true when
+/// `RETURNING` produces a row, which depends only on apply-visible state. The turso wrapper does
+/// not expose a rows-changed count. The conformance test
+/// `turso-conformance/tests/claim_conditional_upsert.rs` pins that a skipped `DO UPDATE` returns
+/// no row (that test opens its connection with MVCC on; the product does not enable it yet). A
+/// caller inside `apply()` reports a write that
 /// loses the guard as Applied. The registry's own type is refused, and so are headers that are
 /// not JSON-encoded headers or that use a reserved `es-meta-` name.
 pub fn upsert_row(
@@ -270,21 +287,12 @@ pub fn upsert_row(
     let table = projection_type.table();
     let mut stmt = conn.prepare(Sql::new(format!(
         "INSERT INTO {table} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(id) DO UPDATE SET \
-             source_index = excluded.source_index, \
-             headers = excluded.headers, \
-             body = excluded.body, \
-             delete_after = excluded.delete_after, \
-             deleted_by = excluded.deleted_by \
+         ON CONFLICT(id) DO UPDATE SET {set} \
          WHERE excluded.source_index > {table}.source_index \
-         RETURNING id"
+         RETURNING id",
+        set = set_every_column()
     ))?)?;
-    stmt.bind_at(position(1), Value::build_text(row.id))?;
-    stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
-    stmt.bind_at(position(3), Value::Blob(row.headers))?;
-    stmt.bind_at(position(4), Value::Blob(row.body))?;
-    stmt.bind_at(position(5), delete_after_value(row.delete_after))?;
-    stmt.bind_at(position(6), deleted_by_value(row.deleted_by))?;
+    bind_row(&mut stmt, row)?;
     let mut written = false;
     stmt.run_with_row_callback(|_| {
         written = true;
@@ -657,25 +665,25 @@ mod tests {
         create_table(&tx, &ty).expect("create");
         assert!(table_exists_for(&tx, &ty).expect("exists"));
 
-        assert!(upsert_row(&tx, &ty, row("a", 5, "five")).expect("first write"));
+        let five = row("a", 5, "five");
+        assert!(upsert_row(&tx, &ty, five.clone()).expect("first write"));
         assert!(!upsert_row(&tx, &ty, row("a", 5, "same index")).expect("equal"));
         assert!(!upsert_row(&tx, &ty, row("a", 4, "older")).expect("older"));
-        assert_eq!(
-            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
-            Some(b"five".to_vec())
-        );
-        assert!(upsert_row(&tx, &ty, row("a", 6, "six")).expect("newer"));
-        assert_eq!(
-            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
-            Some(b"six".to_vec())
-        );
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(five));
+
+        // Every column of the newer row differs from the stored one, so a column that the update
+        // leaves out would show up as a mismatch.
+        let six = ProjectionRow {
+            headers: br#"[["x-color","blue"]]"#.to_vec(),
+            delete_after: Some(42),
+            ..row("a", 6, "six")
+        };
+        assert!(upsert_row(&tx, &ty, six.clone()).expect("newer"));
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(six.clone()));
 
         assert!(!delete_row(&tx, &ty, "a", 6, DELETED_BY, None).expect("equal delete"));
         assert!(!delete_row(&tx, &ty, "a", 5, DELETED_BY, None).expect("older delete"));
-        assert_eq!(
-            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
-            Some(b"six".to_vec())
-        );
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(six));
         assert!(delete_row(&tx, &ty, "a", 7, DELETED_BY, None).expect("newer delete"));
         assert_eq!(read_row(&tx, &ty, "a").expect("read"), None);
         tx.commit().expect("commit");
@@ -693,7 +701,7 @@ mod tests {
 
         assert!(upsert_row(&tx, &ty, row("a", 5, "five")).expect("write"));
         assert!(delete_row(&tx, &ty, "a", 7, DELETED_BY, Some(99)).expect("delete"));
-        let tombstone = &read_stored_rows(&tx, &ty, None, 10).expect("stored")[0];
+        let tombstone = read_stored_rows(&tx, &ty, None, 10).expect("stored")[0].clone();
         assert_eq!(tombstone.source_index, 7);
         assert_eq!(tombstone.deleted_by.as_deref(), Some(DELETED_BY));
         assert_eq!(tombstone.delete_after, Some(99));
@@ -702,10 +710,19 @@ mod tests {
         assert!(!upsert_row(&tx, &ty, row("a", 6, "stale")).expect("stale"));
         assert!(!upsert_row(&tx, &ty, row("a", 7, "equal")).expect("equal"));
         assert_eq!(read_row(&tx, &ty, "a").expect("read"), None);
-        assert!(upsert_row(&tx, &ty, row("a", 8, "eight")).expect("newer"));
-        let live = read_row(&tx, &ty, "a").expect("read").expect("live again");
-        assert_eq!(live.body, b"eight");
-        assert_eq!(live.deleted_by, None);
+        assert_eq!(
+            read_stored_rows(&tx, &ty, None, 10).expect("stored"),
+            vec![tombstone]
+        );
+
+        // The revived row must not keep the tombstone's `delete_after`, or the TTL sweep would
+        // evict a live row.
+        let eight = ProjectionRow {
+            headers: br#"[["x-color","blue"]]"#.to_vec(),
+            ..row("a", 8, "eight")
+        };
+        assert!(upsert_row(&tx, &ty, eight.clone()).expect("newer"));
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(eight));
 
         assert!(delete_row(&tx, &ty, "missing", 9, DELETED_BY, None).expect("missing delete"));
         assert!(!upsert_row(&tx, &ty, row("missing", 3, "stale")).expect("stale"));
