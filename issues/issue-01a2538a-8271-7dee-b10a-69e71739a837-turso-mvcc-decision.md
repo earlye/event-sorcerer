@@ -97,9 +97,9 @@ connection. Two questions follow:
 
 ## Next steps
 
-1. The baseline in the resolved issue shows that bypass does about 22%
-   more writes per second than required (2,344 vs 1,925; p99 9.0 ms vs
-   13.8 ms). Decide whether testing MVCC is worth turso's experimental
+1. The baseline in the resolved issue (three runs) shows that bypass
+   does 15–31% more writes per second than required (about 2,230–2,340
+   vs 1,700–1,960), with a lower p99 (9–10 ms vs 13–18 ms). Decide whether testing MVCC is worth turso's experimental
    status.
 2. Prototype MVCC behind a switch: `PRAGMA journal_mode = mvcc`, one
    connection per consumer from `GroupDb::handle()`, and `BEGIN

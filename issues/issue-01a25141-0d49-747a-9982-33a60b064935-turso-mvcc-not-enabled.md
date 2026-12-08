@@ -94,14 +94,20 @@ A side agent raised this during PR #63, and the user asked to track it.
 Baseline, Apple M4 Max (16 cores), 3 members, 16 writers, 10 s per
 mode, release build:
 
-| mode     | writes | writes/s | p50 ms | p99 ms | failed |
-|----------|--------|----------|--------|--------|--------|
-| required | 19,269 | 1,925    | 8.0    | 13.8   | 0      |
-| bypass   | 23,463 | 2,344    | 6.7    | 9.0    | 0      |
+| run | mode     | writes | writes/s | p50 ms | p99 ms | failed |
+|-----|----------|--------|----------|--------|--------|--------|
+| 1   | required | 19,269 | 1,925    | 8.0    | 13.8   | 0      |
+| 1   | bypass   | 23,463 | 2,344    | 6.7    | 9.0    | 0      |
+| 2   | required | 17,020 | 1,701    | 8.8    | 17.9   | 0      |
+| 2   | bypass   | 22,344 | 2,233    | 7.1    | 10.3   | 0      |
+| 3   | required | 19,602 | 1,959    | 7.9    | 13.1   | 0      |
+| 3   | bypass   | 22,609 | 2,259    | 6.9    | 10.0   | 0      |
 
-Bypass gets about 22% more writes per second. The benchmark installs
-no log subscriber, so these numbers cannot show whether the leader
-dropped any pushes to followers (`MAX_PUSHES_IN_FLIGHT`).
+Bypass gets 15–31% more writes per second than required, and its p99
+latency is lower in every run. Runs 2 and 3 installed a warn-level log
+subscriber. Neither printed the leader's warning for dropped pushes to
+followers (`MAX_PUSHES_IN_FLIGHT`); the only warnings were openraft
+election messages at startup. Run 1 had no subscriber.
 
 ## Grill Log
 
