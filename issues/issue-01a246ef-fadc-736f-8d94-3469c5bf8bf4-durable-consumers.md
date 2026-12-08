@@ -85,3 +85,10 @@ holds it.
   that it parses as a UUID of any version and that it appears only on
   `ack`/`nack`. The client SDK adds it when a subscription is opened
   for a consumer.
+- Q: Where does a consumer's position live, and what is it? — A: In
+  the reserved projection `es.consumers`, one row per consumer UUID,
+  maintained in `apply()` from acks that carry `es-consumer`. The
+  position is the highest acked group-log position and only moves
+  forward; a nack does not move it; an ack of an event not in the log
+  changes nothing. Recorded as
+  `docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`.
