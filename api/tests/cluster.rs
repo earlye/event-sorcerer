@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use api::cli::GroupSpec;
+use api::metrics::HealthProjector;
 use api::routes::EventKindAllowList;
 use api::routes::Groups;
 use axum::response::IntoResponse as _;
@@ -4192,13 +4193,13 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     );
 }
 
-/// `api::metrics::start` on every member of a three-node group, as `main` runs it: each
-/// follower's samples reach the leader over the real `POST /events/v1/{group}` route, and the
-/// members' health projectors declare the `health` projection type and keep a row for every
-/// member in it. The leader's own projector can write every row here, so
-/// `a_followers_health_projector_writes_through_the_leader` checks the followers' writes.
+/// `api::metrics::start` on every member of a three-node group, as `main` runs it with the
+/// default `--health-projector when-leader`: each follower's samples reach the leader over the
+/// real `POST /events/v1/{group}` route, and the leader's health projector declares the `health`
+/// projection type and keeps a row for every member in it.
+/// `a_followers_health_projector_writes_through_the_leader` covers a follower run with `on`.
 #[tokio::test]
-async fn every_member_reports_metrics_and_projects_their_health() {
+async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     use event_sorcerer_sdk::storage::projection::ProjectionWrite;
     use event_sorcerer_sdk::topic;
     use event_sorcerer_sdk::topic::ProjectionType;
@@ -4240,6 +4241,7 @@ async fn every_member_reports_metrics_and_projects_their_health() {
                     n.node.clone(),
                     Duration::from_millis(500),
                     Some(event_sorcerer_sdk_metrics::DEFAULT_SAMPLE_TTL),
+                    HealthProjector::default(),
                 )
                 .expect("start")
             })
@@ -4438,20 +4440,13 @@ async fn every_member_reports_metrics_and_projects_their_health() {
     .expect("the restarted projector reports a stopped follower down");
 }
 
-/// The emitter on every member, and the health projector on one follower only: the follower's
-/// declaration of the `health` projection type and its health rows reach the leader over the
-/// real `POST /events/v1/{group}` route.
+/// `api::metrics::start` on every member, with `--health-projector on` for one follower and
+/// `off` for the other members: the follower's declaration of the `health` projection type and
+/// its health rows reach the leader over the real `POST /events/v1/{group}` route.
 #[tokio::test]
 async fn a_followers_health_projector_writes_through_the_leader() {
-    use api::metrics::HttpForwarder;
     use event_sorcerer_sdk::topic::ProjectionType;
-    use event_sorcerer_sdk_metrics::always;
-    use event_sorcerer_sdk_metrics::spawn_emitter;
-    use event_sorcerer_sdk_metrics::spawn_health_projector;
-    use event_sorcerer_sdk_metrics::EmitterConfig;
-    use event_sorcerer_sdk_metrics::HealthConfig;
     use event_sorcerer_sdk_metrics::HealthRecord;
-    use event_sorcerer_sdk_metrics::MetricsForwarder;
     use event_sorcerer_sdk_metrics::Status;
     use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
 
@@ -4510,26 +4505,18 @@ async fn a_followers_health_projector_writes_through_the_leader() {
     let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
     assert_eq!(outcomes, [Outcome::Applied, Outcome::Applied]);
 
-    let interval = Duration::from_millis(500);
-    let forwarder = |node: &Arc<EventSorcererNode>| -> Arc<dyn MetricsForwarder> {
-        Arc::new(HttpForwarder::new(node.clone()).expect("forwarder"))
-    };
-    let _emitters: Vec<_> = nodes
+    let _metrics: Vec<_> = nodes
         .iter()
         .map(|n| {
-            spawn_emitter(
-                n.node.clone(),
-                forwarder(&n.node),
-                EmitterConfig::every(interval),
-            )
+            let health = if n.id == follower.id {
+                HealthProjector::On
+            } else {
+                HealthProjector::Off
+            };
+            api::metrics::start(n.node.clone(), Duration::from_millis(500), None, health)
+                .expect("start")
         })
         .collect();
-    let _projector = spawn_health_projector(
-        follower.node.clone(),
-        forwarder(&follower.node),
-        HealthConfig::for_interval(interval),
-        always(),
-    );
 
     let health_type = ProjectionType::new(HEALTH_TOPIC).expect("a projection type name");
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -4582,8 +4569,13 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
 
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19404, &dir.path().join("a"), None).await;
-    let _metrics = api::metrics::start(node.node.clone(), Duration::from_millis(100), None)
-        .expect("start metrics");
+    let _metrics = api::metrics::start(
+        node.node.clone(),
+        Duration::from_millis(100),
+        None,
+        HealthProjector::default(),
+    )
+    .expect("start metrics");
 
     // Ten sampling intervals with a leader and no entry: before the gate, the first sample
     // became the group's first entry here.
@@ -4682,8 +4674,13 @@ async fn without_a_topic_registry_the_health_projector_stays_idle() {
         .expect("submit the bootstrap bundle");
     let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
     assert_eq!(outcomes, [Outcome::Applied]);
-    let _metrics = api::metrics::start(node.node.clone(), Duration::from_millis(100), None)
-        .expect("start metrics");
+    let _metrics = api::metrics::start(
+        node.node.clone(),
+        Duration::from_millis(100),
+        None,
+        HealthProjector::default(),
+    )
+    .expect("start metrics");
 
     let samples = |events: &[StoredEvent]| {
         events

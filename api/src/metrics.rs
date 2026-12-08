@@ -13,6 +13,7 @@ use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk_metrics::always;
 use event_sorcerer_sdk_metrics::spawn_emitter;
 use event_sorcerer_sdk_metrics::spawn_health_projector;
+use event_sorcerer_sdk_metrics::while_leader;
 use event_sorcerer_sdk_metrics::AlreadyReported;
 use event_sorcerer_sdk_metrics::EmitterConfig;
 use event_sorcerer_sdk_metrics::EmitterHandle;
@@ -36,8 +37,9 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// The leader's publish route applies `--allowed-event-kinds`, so a narrowed list must include
 /// `metrics.sampled` for followers' samples to land, and the health projector's kinds
 /// (`projection-entry.upserted`, `projection-entry.deleted` and `topic.created`) for followers'
-/// health rows to land. A refused follower write is dropped, and the leader's own projector,
-/// which submits locally and so skips that check, still writes the rows. The first refusal of
+/// health rows to land (only followers run with `--health-projector on` post those). A refused
+/// follower write is dropped. A projector that runs on the leader submits locally, so it skips
+/// that check and still writes the rows. The first refusal of
 /// each kind is logged as a warning; a later refusal that names only kinds already refused fails
 /// as [`AlreadyReported`], which callers log quietly. See [`RefusedKinds`].
 pub struct HttpForwarder {
@@ -229,36 +231,65 @@ fn split_message(message: &[u8]) -> anyhow::Result<(HeaderLines<'_>, &[u8])> {
     Ok((headers, &message[end + 4..]))
 }
 
+/// Where this node runs a group's health projector: the value of `--health-projector`.
+///
+/// Several nodes may run the projector at once without fighting over its rows;
+/// [`event_sorcerer_sdk_metrics::health`] ("Why several members can run it") explains why.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HealthProjector {
+    /// Run it on this node whatever its role. While this node follows, its writes are forwarded
+    /// to the leader.
+    On,
+    /// Do not run it on this node.
+    Off,
+    /// Run it only while this node leads the group.
+    #[default]
+    WhenLeader,
+}
+
 /// The metrics pieces running for one group. Dropping it stops them.
 pub struct GroupMetrics {
     _emitter: EmitterHandle,
-    _health: HealthProjectorHandle,
+    _health: Option<HealthProjectorHandle>,
 }
 
 /// Starts, for `node`'s group, the emitter (sampling every `interval`, and stamping `sample_ttl`
-/// on each sample as its `es-ttl` unless it is `None`) and the health projector.
+/// on each sample as its `es-ttl` unless it is `None`) and, as `health` says, the health
+/// projector: always for [`HealthProjector::On`], only while `node` leads for
+/// [`HealthProjector::WhenLeader`], and not at all for [`HealthProjector::Off`].
 ///
-/// Every member runs the projector, and both pieces write through the same [`HttpForwarder`], so
-/// that a follower's samples and health rows reach the leader. [`event_sorcerer_sdk_metrics::health`]
-/// explains why projectors on several members do not fight over the rows.
+/// Both pieces write through the same [`HttpForwarder`]. It submits locally while `node` leads,
+/// and otherwise posts to the leader, so a follower's samples, and its health rows under `On`,
+/// reach the leader. A `WhenLeader` write that races a loss of leadership is posted to the new
+/// leader, where the `es-source-index` guard keeps it from replacing a newer row.
+/// [`event_sorcerer_sdk_metrics::health`] explains why projectors on several members do not
+/// fight over the rows.
 pub fn start(
     node: Arc<EventSorcererNode>,
     interval: Duration,
     sample_ttl: Option<Duration>,
+    health: HealthProjector,
 ) -> anyhow::Result<GroupMetrics> {
     let forwarder: Arc<dyn MetricsForwarder> = Arc::new(HttpForwarder::new(node.clone())?);
     let emitter = EmitterConfig {
         sample_ttl,
         ..EmitterConfig::every(interval)
     };
+    let active = match health {
+        HealthProjector::On => Some(always()),
+        HealthProjector::WhenLeader => Some(while_leader()),
+        HealthProjector::Off => None,
+    };
     Ok(GroupMetrics {
         _emitter: spawn_emitter(node.clone(), forwarder.clone(), emitter),
-        _health: spawn_health_projector(
-            node,
-            forwarder,
-            HealthConfig::for_interval(interval),
-            always(),
-        ),
+        _health: active.map(|active| {
+            spawn_health_projector(
+                node,
+                forwarder,
+                HealthConfig::for_interval(interval),
+                active,
+            )
+        }),
     })
 }
 

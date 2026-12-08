@@ -34,7 +34,7 @@
 //! `Down`. Nothing looks up the log entry at that index, so it does not matter if that entry has
 //! since expired.
 //!
-//! # Why every member can run it
+//! # Why several members can run it
 //!
 //! Projectors on several members write the same rows without fighting over them, because the
 //! rows that a projector writes depend only on the log up to the index that it stamps on them:
@@ -71,9 +71,10 @@
 //!
 //! The projector is External tier: it turns the metrics events it has observed into state as of
 //! that moment, so it can run anywhere that can read the group. Where it runs is the embedder's
-//! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]; `api` runs it on every member
-//! with [`always`], and a follower's writes are forwarded to the leader (see "Why every member can
-//! run it" above).
+//! choice. [`spawn_health_projector`] takes an [`ActivePredicate`]. `api` chooses it per node
+//! with `--health-projector`: by default [`while_leader`], or [`always`], in which case a
+//! follower's writes are forwarded to the leader (see "Why several members can run it" above).
+//! Several nodes, or a follower and the leader, may run it at once.
 //!
 //! Each time it becomes active it rebuilds: it folds the whole `metrics` topic, then compares the
 //! result with the rows. On every later change it folds the `metrics` events past its cursor and
@@ -289,7 +290,7 @@ impl HealthFold {
     ///
     /// Then drops every held sample whose `delete_after` is below the newest `ingested_at`
     /// folded, so that the fold holds what a rebuild from storage would read (see the module
-    /// doc, "Why every member can run it"). A node with no sample left is dropped from
+    /// doc, "Why several members can run it"). A node with no sample left is dropped from
     /// [`Self::latest`] and [`Self::removed`]. An expired leader view is no longer held, and
     /// [`Self::removed`] is emptied with it.
     pub fn fold(&mut self, sample: Sample, id: Uuid, ingested_at: i64, delete_after: Option<i64>) {

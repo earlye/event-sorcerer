@@ -81,16 +81,22 @@ async fn main() -> anyhow::Result<()> {
                  checkpoint policy still compacts it"
             );
         }
-        // Opt-in metrics (`event-sorcerer-sdk-metrics`): every member samples itself and runs the
-        // projector for the group's `health` projection, one row per node; followers forward
-        // their writes to the leader. That needs the group's topic registry; without one the
-        // projector logs a warning and writes nothing.
+        // Opt-in metrics (`event-sorcerer-sdk-metrics`): every member samples itself, and runs
+        // the projector for the group's `health` projection (one row per node) where
+        // `--health-projector` says: by default only while it leads. A follower forwards its
+        // writes to the leader. The projection needs the group's topic registry; without one
+        // the projector logs a warning and writes nothing.
         // The handles stop both when dropped, so they are kept for the life of the process.
         if args.metrics_interval_secs > 0 {
             let interval = Duration::from_secs(args.metrics_interval_secs);
             let sample_ttl =
                 (args.metrics_ttl_secs > 0).then(|| Duration::from_secs(args.metrics_ttl_secs));
-            metrics.push(api::metrics::start(node.clone(), interval, sample_ttl)?);
+            metrics.push(api::metrics::start(
+                node.clone(),
+                interval,
+                sample_ttl,
+                args.health_projector,
+            )?);
         } else {
             tracing::info!(group = %group.id, "metrics disabled");
         }
@@ -142,11 +148,15 @@ async fn main() -> anyhow::Result<()> {
             event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED,
             event_sorcerer_sdk::topic::TOPIC_CREATED,
         ];
+        // The check runs on the leader's publish route, against the leader's own list, so this
+        // node's list matters for the followers that post to it, whatever this node's own
+        // `--health-projector` is.
         if args.metrics_interval_secs > 0 && !health_kinds.iter().all(|kind| allowed.allows(kind)) {
             tracing::warn!(
                 "--allowed-event-kinds does not include every kind that the health projector \
-                 writes ({health_kinds:?}), so the leader refuses followers' health writes; \
-                 they are dropped, and the leader's own projector still keeps the health rows"
+                 writes ({health_kinds:?}), so while this node leads it refuses the health \
+                 writes of followers run with --health-projector on; they are dropped, and a \
+                 projector on the leader still keeps the health rows"
             );
         }
     } else {

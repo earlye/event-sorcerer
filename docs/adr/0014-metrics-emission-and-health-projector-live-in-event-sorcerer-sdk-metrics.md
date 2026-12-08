@@ -87,13 +87,18 @@ The reasons:
   drop a newer verdict. A projector that has not yet applied another member's last write may
   have its first writes refused. It then reads the rows again and rewrites them once it
   catches up.
-- **The health projector runs on every member.** (Amended 2026-12-07; it previously ran only
-  while its node led.) `api` starts it with `always()`, and a follower's row writes are
-  forwarded to the leader over the same `HttpForwarder` as its samples. Running it on several
-  members is safe because the rows that a projector writes depend only on the log up to the
-  index that it stamps on them, so the ordering guard in `upsert_row` keeps the verdict of the
-  member that has applied the most. The module doc of `event_sorcerer_sdk_metrics::health`
-  ("Why every member can run it") gives the argument and its two short-lived gaps.
+- **Where the health projector runs is chosen per node.** (Amended 2026-12-07; it previously
+  ran only while its node led, with no way to change that.) `api`'s `--health-projector` flag
+  takes `when-leader` (the default: `while_leader()`, so by default only the leader runs it),
+  `on` (`always()`, whatever the node's role) or `off` (not on this node). Every running
+  projector writes through the same `HttpForwarder` as the samples, so a follower's row writes
+  are forwarded to the leader. Running it on a follower, or on several nodes at once, is safe
+  because the rows that a projector writes depend only on the log up to the index that it
+  stamps on them, so the ordering guard in `upsert_row` keeps the verdict of the projector that
+  has applied the most. The same guard makes a `when-leader` write that races a loss of
+  leadership harmless. The module doc of `event_sorcerer_sdk_metrics::health` ("Why several
+  members can run it") gives the argument and its two short-lived gaps. A standalone
+  executable that runs the projector through the client SDK is tracked separately.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
   has no samples and no health rows. Metrics are for monitoring and troubleshooting groups
