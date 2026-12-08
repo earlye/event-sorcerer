@@ -10,6 +10,12 @@ The "current health" projector lives in the same crate, beside the emitter, as a
 piece. It stays External tier. Our `api` only starts both pieces for each group it hosts and
 serves the projection through its ordinary routes.
 
+Amended by `docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`:
+the crate's topics are now in its own namespace, `metrics`. The samples
+topic is `metrics.samples` and the health projection type is
+`metrics.health`. The rest of this ADR still says `metrics` and
+`health`, and `es_topics` for the registry, which is now `es.topics`.
+
 The first version needs no new hook in the SDK: `node.raft` (openraft's metrics watch channel),
 `node.submit_bundle()` and `node.read_after()` are public. A hook trait is
 added only for values that the public API cannot see, such as storage write rates.
@@ -76,8 +82,8 @@ The reasons:
   instead of a row. Projection types need the topic registry, so a group whose bootstrap
   bundle did not declare `es_topics` has no health projection; the projector logs a warning
   and writes nothing there.
-- **A rebuild folds whatever samples remain.** Each time a node becomes leader, its health
-  projector re-reads the `metrics` topic that remains and compares the result with the rows of
+- **A rebuild folds whatever samples remain.** Each time a projector becomes active, it
+  re-reads the `metrics` topic that remains and compares the result with the rows of
   the `health` projection. Its verdicts depend only on each node's latest sample and on samples
   from the last few intervals, so samples older than 14 days do not change them. A node with no
   sample left is judged from a fresh leader view if the membership still names it, and its row
@@ -85,9 +91,21 @@ The reasons:
   is tombstoned. Each write's `es-source-index` is the
   projector's `last_applied` index, not a sample's. Each write is itself a later log entry, so
   the index grows across writes, rebuilds and leader changes, and the ordering guard does not
-  drop a newer verdict. A new leader that has not yet applied its predecessor's last write may
+  drop a newer verdict. A projector that has not yet applied another member's last write may
   have its first writes refused. It then reads the rows again and rewrites them once it
   catches up.
+- **Where the health projector runs is chosen per node.** (Amended 2026-12-07; it previously
+  ran only while its node led, with no way to change that.) `api`'s `--health-projector` flag
+  takes `when-leader` (the default: `while_leader()`, so by default only the leader runs it),
+  `on` (`always()`, whatever the node's role) or `off` (not on this node). Every running
+  projector writes through the same `HttpForwarder` as the samples, so a follower's row writes
+  are forwarded to the leader. Running it on a follower, or on several nodes at once, is safe
+  because the rows that a projector writes depend only on the log up to the index that it
+  stamps on them, so the ordering guard in `upsert_row` keeps the verdict of the projector that
+  has applied the most. The same guard makes a `when-leader` write that races a loss of
+  leadership harmless. The module doc of `event_sorcerer_sdk_metrics::health` ("Why several
+  members can run it") gives the argument and its two short-lived gaps. A standalone
+  executable that runs the projector through the client SDK is tracked separately.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
   has no samples and no health rows. Metrics are for monitoring and troubleshooting groups

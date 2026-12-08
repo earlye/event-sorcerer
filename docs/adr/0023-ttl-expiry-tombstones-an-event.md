@@ -92,7 +92,7 @@ such an event's tombstone without a defined lifetime.
    the topic itself never expires an event, and an event that `es-ttl`
    or the governing TTL expires leaves no tombstone.
 
-The registry's own row, `es_topics`, needs both fields in its
+The registry's own row, `es.topics`, needs both fields in its
 `topic.created` like any other topic, but its rows never expire, so the
 values are not used.
 

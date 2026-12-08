@@ -109,7 +109,7 @@
 //! the leader's push. A row can arrive more than once, from the current rows and from the
 //! feed. The client applies each document in the order it arrives, and skips an upsert whose
 //! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
-//! The registry type, `es_topics`, works the same way: each `topic.created`, `topic.changed` and
+//! The registry type, `es.topics`, works the same way: each `topic.created`, `topic.changed` and
 //! topic auto-create is sent as an upsert of the topic's row, at the index of the entry that made
 //! it, so two such writes in one entry share an index.
 //!
@@ -135,7 +135,7 @@
 //! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, or is
 //! deleted when the type keeps no tombstones. Either way it is sent as an ordinary delete, with
 //! the row's own `es-source-index` and `es-deleted-by` set to `bundle::ES_TTL_TIME_CHECK`
-//! (ADR 0018, ADR 0021). A tombstone that passes the type's tombstone TTL is deleted and not
+//! (ADR 0018, ADR 0023). A tombstone that passes the type's tombstone TTL is deleted and not
 //! sent, because a subscriber never holds tombstones.
 //!
 //! A subscriber that misses a delete because the feed overflowed, whether the delete came from a
@@ -1845,6 +1845,9 @@ mod tests {
                 body: body.to_vec(),
                 delete_after: None,
                 deleted_by: None,
+                upserted_at: 0,
+                upserted_log_index: 1,
+                upserted_part: 0,
             },
         }
     }
@@ -1946,6 +1949,9 @@ mod tests {
             body: Vec::new(),
             delete_after: None,
             deleted_by: None,
+            upserted_at: 0,
+            upserted_log_index: 1,
+            upserted_part: 0,
         }
     }
 

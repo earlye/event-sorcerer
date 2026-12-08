@@ -44,7 +44,7 @@ delete, and nothing triggered this one.
    `00000000-0000-7000-8000-000000000000`). The tombstone's
    `delete_after` is the chunk's cutoff plus the type's
    `tombstoneTtlMillis`, or never when the type has none (revised by
-   ADR 0021: every type has one). This matches
+   ADR 0023: every type has one). This matches
    a delete's tombstone, which counts from the delete's ingestion stamp.
 2. **The tombstone is announced as an ordinary delete.** The chunk
    appends a `ProjectionWrite::Deleted` to the entry's writes, so it
@@ -78,7 +78,7 @@ a late upsert with a lower or equal index is still refused, and a
 higher one writes the row again.
 
 Events were out of scope here.
-`docs/adr/0021-ttl-expiry-tombstones-an-event.md` gives
+`docs/adr/0023-ttl-expiry-tombstones-an-event.md` gives
 `events.ttl_chunk` the same two steps. It also revises this decision:
 `tombstoneTtlMillis` is now required on every topic, so there is no
 "unset means the tombstone is kept forever", and a type whose
@@ -107,13 +107,13 @@ deletes an expired row outright and still announces it.
 - **Storage grows for types with `ttlMillis` and no
   `tombstoneTtlMillis`.** Each expired row now leaves a tombstone that
   is kept forever, as explicit deletes already do. The type's owner
-  bounds it by setting `tombstoneTtlMillis`. (ADR 0021 makes
+  bounds it by setting `tombstoneTtlMillis`. (ADR 0023 makes
   `tombstoneTtlMillis` required, so this case no longer exists.)
 - **An expired row takes two chunks to leave the table**: one to
   tombstone it, and one after its tombstone TTL to delete it.
 - **`event_store::chunk` is now used only for the event store.** The
   projection chunk runs `crate::storage::projection::expire`, which
-  picks its rows with the same predicate and order. (ADR 0021 gives
+  picks its rows with the same predicate and order. (ADR 0023 gives
   `event_store::chunk` the same two steps.)
 - **A subscriber that misses the delete because the feed overflowed**
   is sent the current rows again, as for any missed delete, and drops

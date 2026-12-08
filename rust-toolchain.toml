@@ -1,0 +1,6 @@
+# The workspace needs rustc 1.90 or later (see rust-version in Cargo.toml).
+# Without this file, cargo uses the machine's default toolchain, which can be
+# pinned to an older release. CI also builds with stable.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

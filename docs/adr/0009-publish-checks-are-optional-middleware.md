@@ -2,8 +2,10 @@
 
 Several event kinds are produced only by the cluster itself:
 `events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
-`events.evict_progress` and `events.evict_completed`. A client that
-publishes one of them can evict data early or fake a purge's record.
+`events.evict_progress`, `events.evict_completed`,
+`topic.ttl_recalc_chunk` and `topic.ttl_recalc_completed`. A client that
+publishes one of them can evict data early or fake a purge's or a TTL
+recalculation's record.
 The obvious place to refuse them is the SDK's write path, so that the
 check runs for everyone. We decided against that. Checks on what a
 client may publish (which event kinds are allowed, and later which

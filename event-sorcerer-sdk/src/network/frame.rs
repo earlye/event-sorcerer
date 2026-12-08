@@ -264,6 +264,9 @@ pub struct RowDigest {
     pub headers: Vec<u8>,
     pub delete_after: Option<i64>,
     pub deleted_by: Option<String>,
+    pub upserted_at: i64,
+    pub upserted_log_index: u64,
+    pub upserted_part: u32,
     pub body_len: u64,
 }
 
@@ -279,6 +282,9 @@ pub fn encode_bypassed(rows: Vec<(ProjectionType, ProjectionRow)>) -> Result<Vec
             headers: row.headers,
             delete_after: row.delete_after,
             deleted_by: row.deleted_by,
+            upserted_at: row.upserted_at,
+            upserted_log_index: row.upserted_log_index,
+            upserted_part: row.upserted_part,
             body_len: row.body.len() as u64,
         });
         parts.push((ROW_BODY_CONTENT_TYPE, Bytes::from(row.body)));
@@ -305,6 +311,9 @@ pub fn decode_bypassed(body: Bytes) -> Result<Vec<(ProjectionType, ProjectionRow
                 body: body.to_vec(),
                 delete_after: row.delete_after,
                 deleted_by: row.deleted_by,
+                upserted_at: row.upserted_at,
+                upserted_log_index: row.upserted_log_index,
+                upserted_part: row.upserted_part,
             },
         ));
     }
@@ -472,6 +481,8 @@ mod tests {
 
     use openraft::CommittedLeaderId;
 
+    use crate::storage::projection::WrittenBy;
+
     use super::*;
 
     fn log_id(index: u64) -> LogId<NodeId> {
@@ -559,11 +570,25 @@ mod tests {
                     body: b"Content-Length: 1\r\n\r\n\x00\xff".to_vec(),
                     delete_after: Some(99),
                     deleted_by: None,
+                    upserted_at: 1_000,
+                    upserted_log_index: 7,
+                    upserted_part: 2,
                 },
             ),
             (
                 widgets,
-                ProjectionRow::tombstone("b".to_string(), 6, "deleter", None, true),
+                ProjectionRow::tombstone(
+                    "b".to_string(),
+                    6,
+                    "deleter",
+                    None,
+                    WrittenBy {
+                        at: 2_000,
+                        log_index: 8,
+                        part: 1,
+                    },
+                    true,
+                ),
             ),
         ]
     }

@@ -22,8 +22,10 @@ use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
 use crate::storage::turso_db::{Conn, Prepared, Sql};
+use crate::topic::quote_identifier;
 
 use crate::bundle::{self, Headers, PartSpan};
+use crate::topic::RecalcMode;
 
 /// The event store's schema.
 ///
@@ -60,6 +62,10 @@ use crate::bundle::{self, Headers, PartSpan};
 /// request whose chain has not yet been emptied, keyed by the request's own position. It has
 /// no foreign key to `es_events`, because a purge must outlive its request if the request's own
 /// retention runs out first. See [`OngoingPurge`].
+///
+/// `es_ttl_recalcs` holds the ongoing TTL recalculations: one row per applied
+/// `topic.changed { recalculateExisting }` whose rows have not all been recomputed yet, keyed by
+/// the event's own position. See [`OngoingRecalc`].
 ///
 /// `es_group_config` is the group-configuration projection: the latest value of each key set by
 /// an applied `group.configured` event (`crate::group_config`).
@@ -115,6 +121,22 @@ pub const INIT_SQL: &str = "\
         request_id TEXT NOT NULL, \
         start_of_chain TEXT NOT NULL, \
         link_key TEXT NOT NULL, \
+        PRIMARY KEY (log_index, part) \
+    ); \
+    CREATE TABLE IF NOT EXISTS es_ttl_recalcs ( \
+        log_index INTEGER NOT NULL, \
+        part INTEGER NOT NULL, \
+        request_id TEXT NOT NULL, \
+        topic TEXT NOT NULL, \
+        as_projection INTEGER NOT NULL, \
+        mode TEXT NOT NULL, \
+        ttl_millis INTEGER, \
+        tombstone_ttl_millis INTEGER, \
+        delete_after INTEGER, \
+        tombstone_purge_after INTEGER, \
+        cursor_log_index INTEGER, \
+        cursor_part INTEGER, \
+        cursor_id TEXT, \
         PRIMARY KEY (log_index, part) \
     ); \
     CREATE TABLE IF NOT EXISTS es_group_config ( \
@@ -181,6 +203,9 @@ pub const LINK_EDGES_TABLE: &str = "es_link_edges";
 /// The ongoing chain purges; see [`INIT_SQL`] and [`OngoingPurge`].
 pub const PURGES_TABLE: &str = "es_evict_purges";
 
+/// The ongoing TTL recalculations; see [`INIT_SQL`] and [`OngoingRecalc`].
+pub const RECALCS_TABLE: &str = "es_ttl_recalcs";
+
 /// The group-configuration projection; see [`INIT_SQL`].
 pub const GROUP_CONFIG_TABLE: &str = "es_group_config";
 
@@ -193,6 +218,7 @@ pub const TABLES: &[&str] = &[
     EVENTS_TABLE,
     LINK_EDGES_TABLE,
     PURGES_TABLE,
+    RECALCS_TABLE,
     GROUP_CONFIG_TABLE,
     STAGING_TABLE,
     STAGING_BUNDLES_TABLE,
@@ -353,7 +379,7 @@ fn nullable_int_at(row: &turso_core::Row, index: usize) -> Result<Option<i64>, L
 /// free to arrive again. An event that a chain purge evicts leaves no tombstone, so its id is
 /// free at once. That is only deterministic because eviction is log-anchored — see
 /// `docs/adr/0005-log-driven-ttl-eviction.md` and
-/// `docs/adr/0021-ttl-expiry-tombstones-an-event.md`.
+/// `docs/adr/0023-ttl-expiry-tombstones-an-event.md`.
 pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
     exists(conn, "SELECT 1 FROM es_events WHERE id = ? LIMIT 1", id)
 }
@@ -839,9 +865,13 @@ fn row_at(row: &turso_core::Row, first: usize) -> Result<EventRow, LimboError> {
     })
 }
 
-/// How many rows `table` holds.
+/// How many rows `table` holds. `table` is the unquoted name, such as
+/// `crate::topic::ProjectionTable::name()`, never its quoted `Display`; this quotes it.
 pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM {table}"))?)?;
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT count(*) FROM {}",
+        quote_identifier(table)
+    ))?)?;
     let mut count = 0;
     stmt.run_with_row_callback(|row| {
         count = row.get::<i64>(0)? as u64;
@@ -1114,18 +1144,6 @@ pub fn links_to(
     Ok(out)
 }
 
-/// Reject anything that is not a plain SQL identifier.
-///
-/// A chunk's target table is interpolated rather than bound, because SQL cannot
-/// bind an identifier — and `projection-entry.ttl_chunk` takes its target from
-/// the event body, so the name arrives from a client. The check is deterministic
-/// on every member, being a function of the entry's own bytes.
-fn is_plain_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Does this table exist?
 ///
 /// Reading `sqlite_master` for a table *name* is apply-visible: every table this
@@ -1147,7 +1165,7 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 }
 
 /// One bounded, deterministically ordered eviction chunk, in two steps
-/// (`docs/adr/0021-ttl-expiry-tombstones-an-event.md`).
+/// (`docs/adr/0023-ttl-expiry-tombstones-an-event.md`).
 ///
 /// The pick (the `id IN (…)` subselect) has the spelling that
 /// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures; the statement around it
@@ -1157,10 +1175,11 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// its whole duration. **Ordered by `(delete_after, id)`**, because members may
 /// legitimately differ in physical storage shape — so an unordered `LIMIT n`
 /// removes whatever rows the plan reaches first, which is not a group-wide
-/// constant. The `id` tiebreak is load-bearing on its own: a
-/// `topic.changed { recalculateExisting, mode: absolute }` stamps an arbitrary
-/// number of rows with one identical `delete_after`, and without it the boundary
-/// *inside* that cohort is again a property of the plan.
+/// constant. The `id` tiebreak is load-bearing on its own: a `topic.changed` with
+/// `recalculateExisting: { mode: "absolute", deleteAfter }` stamps an arbitrary
+/// number of rows with one identical `delete_after` (each `topic.ttl_recalc_chunk`
+/// writes it row by row, with `UPDATE ... WHERE id = ?`), and without the tiebreak
+/// the boundary *inside* that cohort is again a property of the plan.
 ///
 /// The predicate is `<`, never `<=`: a row sitting exactly at the cutoff
 /// survives. [`probe`] must spell it the same way, or the two disagree
@@ -1340,7 +1359,7 @@ pub enum Probe {
     Expired,
     /// The table is there and has nothing to evict.
     Quiet,
-    /// No such table, or a name that could never be one.
+    /// No such table.
     NoSuchTable,
 }
 
@@ -1354,13 +1373,20 @@ pub enum Probe {
 ///
 /// This runs *outside* `apply()`, so it may simply report a missing table, where a chunk inside
 /// `apply()` has to fold it into a deterministic rejection.
+///
+/// `table` is the unquoted name, such as a namespaced type's `metrics.health_projections`
+/// (`crate::topic::ProjectionTable::name()`, never its quoted `Display`). The existence check
+/// binds it, and the query that follows quotes it.
 pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
-    if !is_plain_identifier(table) || !table_exists(conn, table)? {
+    if !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);
     }
     let mut found = any_row(
         conn,
-        &format!("SELECT 1 FROM {table} WHERE delete_after < {cutoff} LIMIT 1"),
+        &format!(
+            "SELECT 1 FROM {} WHERE delete_after < {cutoff} LIMIT 1",
+            quote_identifier(table)
+        ),
     )?;
     // An events chunk also deals with bundles whose unstored parts are due (see [`chunk`]), so
     // one of those is work for it too.
@@ -1502,6 +1528,332 @@ pub fn replace_purges(conn: &Conn, purges: &[OngoingPurge]) -> Result<(), LimboE
         insert_purge(conn, purge)?;
     }
     Ok(())
+}
+
+/// One ongoing TTL recalculation: a row of `es_ttl_recalcs`.
+///
+/// Inserted in the same `apply()` that stores its `topic.changed { recalculateExisting }`, and
+/// removed in the `apply()` of the `topic.ttl_recalc_chunk` that finds fewer rows left than its
+/// bound. `(log_index, part)` is the `topic.changed` event's position, so ordering by it is log
+/// order, and the position is also the upper bound: rows written at or after it already have
+/// the new TTL, while rows from earlier parts of the same entry were written before the change
+/// and are recalculated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OngoingRecalc {
+    pub log_index: u64,
+    pub part: u32,
+    /// The `topic.changed` event's `es-id`.
+    pub request_id: String,
+    pub topic: String,
+    /// What the recalculation sets.
+    pub target: RecalcTarget,
+    /// Where the next chunk starts, and whether the rows are events or projection rows.
+    pub cursor: RecalcCursor,
+}
+
+/// What a TTL recalculation sets, by mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecalcTarget {
+    /// Recompute each row from its base time and the TTLs after the change.
+    Relative {
+        /// The topic's TTL after the change.
+        ttl_millis: Option<i64>,
+        /// The projection type's tombstone TTL after the change.
+        tombstone_ttl_millis: Option<i64>,
+    },
+    /// Set fixed timestamps. An absent one leaves that class of rows alone.
+    Absolute {
+        /// `deleteAfter`, for events and live projection rows.
+        delete_after: Option<i64>,
+        /// `tombstonePurgeAfter`, for projection tombstones.
+        tombstone_purge_after: Option<i64>,
+    },
+}
+
+impl RecalcTarget {
+    pub fn mode(&self) -> RecalcMode {
+        match self {
+            Self::Relative { .. } => RecalcMode::Relative,
+            Self::Absolute { .. } => RecalcMode::Absolute,
+        }
+    }
+}
+
+/// Where a TTL recalculation's next chunk starts. The variant says which table holds the rows,
+/// so a chunk cannot move the cursor that the other kind of topic reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecalcCursor {
+    /// An events topic: the position of the last event recomputed, `None` before the first chunk.
+    Events(Option<Position>),
+    /// A projection type: the id of the last row recomputed, `None` before the first chunk.
+    Projection(Option<String>),
+}
+
+const RECALC_COLUMNS: &str = "log_index, part, request_id, topic, as_projection, mode, \
+    ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after, \
+    cursor_log_index, cursor_part, cursor_id";
+
+fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
+    let log_index = row.get::<i64>(0)? as u64;
+    let part = row.get::<i64>(1)? as u32;
+    let recalc_conversion = |why: &str| {
+        LimboError::ConversionError(format!("es_ttl_recalcs row ({log_index}, {part}): {why}"))
+    };
+    let mode: String = row.get(5)?;
+    let target = match RecalcMode::parse(&mode) {
+        Some(RecalcMode::Relative) => RecalcTarget::Relative {
+            ttl_millis: nullable_int_at(row, 6)?,
+            tombstone_ttl_millis: nullable_int_at(row, 7)?,
+        },
+        Some(RecalcMode::Absolute) => RecalcTarget::Absolute {
+            delete_after: nullable_int_at(row, 8)?,
+            tombstone_purge_after: nullable_int_at(row, 9)?,
+        },
+        None => return Err(recalc_conversion(&format!("unknown mode {mode:?}"))),
+    };
+    let cursor_position = match (nullable_int_at(row, 10)?, nullable_int_at(row, 11)?) {
+        (Some(log_index), Some(part)) => Some((log_index as u64, part as u32)),
+        (None, None) => None,
+        _ => return Err(recalc_conversion("the cursor is half null")),
+    };
+    let cursor_id = match row.get::<&Value>(12)? {
+        Value::Null => None,
+        Value::Text(text) => Some(text.as_str().to_string()),
+        other => {
+            return Err(recalc_conversion(&format!(
+                "cursor_id is {other:?}, expected text or null"
+            )))
+        }
+    };
+    let cursor = match (row.get::<i64>(4)? != 0, cursor_position, cursor_id) {
+        (false, position, None) => RecalcCursor::Events(position),
+        (true, None, id) => RecalcCursor::Projection(id),
+        _ => {
+            return Err(recalc_conversion(
+                "the cursor does not match the kind of topic",
+            ))
+        }
+    };
+    Ok(OngoingRecalc {
+        log_index,
+        part,
+        request_id: row.get::<String>(2)?,
+        topic: row.get::<String>(3)?,
+        target,
+        cursor,
+    })
+}
+
+fn nullable_text(value: Option<&str>) -> Value {
+    match value {
+        Some(text) => Value::build_text(text.to_string()),
+        None => Value::Null,
+    }
+}
+
+/// Record an ongoing TTL recalculation.
+pub fn insert_recalc(conn: &Conn, recalc: &OngoingRecalc) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ))?)?;
+    let (ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after) =
+        match recalc.target {
+            RecalcTarget::Relative {
+                ttl_millis,
+                tombstone_ttl_millis,
+            } => (ttl_millis, tombstone_ttl_millis, None, None),
+            RecalcTarget::Absolute {
+                delete_after,
+                tombstone_purge_after,
+            } => (None, None, delete_after, tombstone_purge_after),
+        };
+    let (as_projection, cursor_position, cursor_id) = match &recalc.cursor {
+        RecalcCursor::Events(position) => (false, *position, None),
+        RecalcCursor::Projection(id) => (true, None, id.as_deref()),
+    };
+    let values = [
+        Value::from_i64(recalc.log_index as i64),
+        Value::from_i64(recalc.part as i64),
+        Value::build_text(recalc.request_id.clone()),
+        Value::build_text(recalc.topic.clone()),
+        Value::from_i64(as_projection as i64),
+        Value::build_text(recalc.target.mode().as_str().to_string()),
+        nullable_int(ttl_millis),
+        nullable_int(tombstone_ttl_millis),
+        nullable_int(delete_after),
+        nullable_int(tombstone_purge_after),
+        nullable_int(cursor_position.map(|(log_index, _)| log_index as i64)),
+        nullable_int(cursor_position.map(|(_, part)| part as i64)),
+        nullable_text(cursor_id),
+    ];
+    for (index, value) in values.into_iter().enumerate() {
+        stmt.bind_at(position(index + 1), value)?;
+    }
+    stmt.run_ignore_rows()
+}
+
+fn select_recalcs(
+    conn: &Conn,
+    filter: &str,
+    key: Option<Position>,
+) -> Result<Vec<OngoingRecalc>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT {RECALC_COLUMNS} FROM es_ttl_recalcs {filter}"
+    ))?)?;
+    if let Some((log_index, part)) = key {
+        stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
+        stmt.bind_at(position(2), Value::from_i64(part as i64))?;
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(recalc_at(row)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Every ongoing TTL recalculation, in log order.
+pub fn read_recalcs(conn: &Conn) -> Result<Vec<OngoingRecalc>, LimboError> {
+    select_recalcs(conn, "ORDER BY log_index, part", None)
+}
+
+/// The oldest ongoing TTL recalculation: the one the TTL loop works on next.
+pub fn first_recalc(conn: &Conn) -> Result<Option<OngoingRecalc>, LimboError> {
+    Ok(select_recalcs(conn, "ORDER BY log_index, part LIMIT 1", None)?.pop())
+}
+
+/// The ongoing TTL recalculation recorded at this position, if any.
+pub fn recalc(conn: &Conn, key: Position) -> Result<Option<OngoingRecalc>, LimboError> {
+    Ok(select_recalcs(conn, "WHERE log_index = ? AND part = ?", Some(key))?.pop())
+}
+
+/// Move the events cursor of the TTL recalculation recorded at `(log_index, part)` to `cursor`.
+pub fn set_recalc_events_cursor(
+    conn: &Conn,
+    (log_index, part): Position,
+    cursor: Position,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_ttl_recalcs SET cursor_log_index = ?, cursor_part = ? \
+          WHERE log_index = ? AND part = ? AND as_projection = 0",
+    )?)?;
+    stmt.bind_at(position(1), Value::from_i64(cursor.0 as i64))?;
+    stmt.bind_at(position(2), Value::from_i64(cursor.1 as i64))?;
+    stmt.bind_at(position(3), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(4), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Move the projection cursor of the TTL recalculation recorded at `(log_index, part)` to row
+/// `cursor`.
+pub fn set_recalc_projection_cursor(
+    conn: &Conn,
+    (log_index, part): Position,
+    cursor: &str,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_ttl_recalcs SET cursor_id = ? \
+          WHERE log_index = ? AND part = ? AND as_projection = 1",
+    )?)?;
+    stmt.bind_at(position(1), Value::build_text(cursor.to_string()))?;
+    stmt.bind_at(position(2), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(3), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Remove the TTL recalculation recorded at this position.
+pub fn delete_recalc(conn: &Conn, (log_index, part): Position) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "DELETE FROM es_ttl_recalcs WHERE log_index = ? AND part = ?",
+    )?)?;
+    stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(2), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Replace every ongoing TTL recalculation with a checkpoint's.
+pub fn replace_recalcs(conn: &Conn, recalcs: &[OngoingRecalc]) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM es_ttl_recalcs")?)?;
+    for recalc in recalcs {
+        insert_recalc(conn, recalc)?;
+    }
+    Ok(())
+}
+
+/// An event that a TTL recalculation chunk recomputes, as [`recalc_events_page`] returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecalcEvent {
+    pub id: String,
+    pub position: Position,
+    /// The event's headers, JSON-encoded, from which the chunk reads its `es-ttl`.
+    pub headers: Vec<u8>,
+    pub ingested_at: i64,
+}
+
+/// The next events of `topic` that a TTL recalculation recomputes: at most `limit` events whose
+/// position is below `bound`, the `topic.changed`'s own position, and after `after`, in position
+/// order. An event stored at or after `bound` already has the new TTL, so it is left out, and so
+/// is a tombstone, which keeps the purge time that its TTL chunk gave it.
+///
+/// A plain bounded `SELECT`, served by the `(topic, log_index)` index; the caller computes each
+/// event's new `delete_after` and writes it with [`set_delete_after`].
+pub fn recalc_events_page(
+    conn: &Conn,
+    topic: &str,
+    (bound_log_index, bound_part): Position,
+    after: Option<Position>,
+    limit: u64,
+) -> Result<Vec<RecalcEvent>, LimboError> {
+    let after_clause = if after.is_some() {
+        " AND (log_index > ?5 OR (log_index = ?5 AND part > ?6))"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT id, log_index, part, headers, ingested_at FROM es_events \
+          WHERE topic = ?1 AND deleted_by IS NULL \
+            AND (log_index < ?2 OR (log_index = ?2 AND part < ?3)){after_clause} \
+          ORDER BY log_index, part LIMIT ?4"
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(topic.to_string()))?;
+    stmt.bind_at(
+        position(2),
+        Value::from_i64(saturating_i64(bound_log_index)),
+    )?;
+    stmt.bind_at(position(3), Value::from_i64(bound_part as i64))?;
+    stmt.bind_at(position(4), Value::from_i64(saturating_i64(limit)))?;
+    if let Some((log_index, part)) = after {
+        stmt.bind_at(position(5), Value::from_i64(saturating_i64(log_index)))?;
+        stmt.bind_at(position(6), Value::from_i64(part as i64))?;
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(RecalcEvent {
+            id: row.get::<String>(0)?,
+            position: (row.get::<i64>(1)? as u64, row.get::<i64>(2)? as u32),
+            headers: blob_at(row, 3)?,
+            ingested_at: row.get::<i64>(4)?,
+        });
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Sets event `id`'s `delete_after`, leaving the rest of its row as it is.
+pub fn set_delete_after(
+    conn: &Conn,
+    id: &str,
+    delete_after: Option<i64>,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_events SET delete_after = ? WHERE id = ?",
+    )?)?;
+    stmt.bind_at(position(1), nullable_int(delete_after))?;
+    stmt.bind_at(position(2), Value::build_text(id.to_string()))?;
+    stmt.run_ignore_rows()
 }
 
 /// Set one group configuration key, replacing any earlier value.
@@ -1861,5 +2213,52 @@ mod tests {
             ..EventRange::default()
         };
         assert_eq!(ids_in_range(&db, length_max), vec!["1.0", "2.0"]);
+    }
+
+    /// A recalculation row whose cursor is half null, or does not match the kind of topic, is a
+    /// storage error rather than a cursor that quietly restarts the recalculation.
+    #[test]
+    fn a_malformed_recalculation_cursor_is_a_conversion_error() {
+        for (as_projection, cursor_log_index, cursor_part, cursor_id, expected) in [
+            (0, "1", "NULL", "NULL", "the cursor is half null"),
+            (
+                0,
+                "NULL",
+                "NULL",
+                "'row'",
+                "the cursor does not match the kind of topic",
+            ),
+            (
+                1,
+                "1",
+                "0",
+                "NULL",
+                "the cursor does not match the kind of topic",
+            ),
+        ] {
+            let db = store_with(&[]);
+            let tx = db.blocking_begin().expect("begin");
+            tx.execute(
+                Sql::new(format!(
+                    "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) VALUES \
+                     (5, 0, 'request', 't', {as_projection}, 'relative', 1000, NULL, NULL, NULL, \
+                      {cursor_log_index}, {cursor_part}, {cursor_id})"
+                ))
+                .expect("sql"),
+            )
+            .expect("insert");
+            tx.commit().expect("commit");
+
+            let err = read_recalcs(&db.blocking_read().expect("read guard"))
+                .expect_err("a malformed cursor must not read");
+
+            match err {
+                LimboError::ConversionError(message) => assert!(
+                    message.contains(expected),
+                    "{message:?} should contain {expected:?}"
+                ),
+                other => panic!("expected a ConversionError, got {other:?}"),
+            }
+        }
     }
 }

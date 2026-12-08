@@ -108,7 +108,7 @@ async fn declare_widgets(connection: &es::Connection) {
             .into()
     };
     connection
-        .send_events(group(), vec![created("es_topics"), created("widgets")])
+        .send_events(group(), vec![created("es.topics"), created("widgets")])
         .await
         .expect("declare")
         .into_result()

@@ -96,7 +96,11 @@ This ADR records how they were settled (grill of 2026-11-29).
      to the group: one bundle can span topics.
    - `/projections/v1` is dropped. Topic metadata needs no route of its
      own, because the `es_topics` registry is itself a projection type
-     (ADR 0013).
+     (ADR 0013). Amended by
+     `docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`: the
+     registry is now `es.topics`, a projection type's name may carry a
+     namespace (`ns.name`), and SQL names its table as a quoted
+     identifier.
 5. **The two TTLs stay independent.** Event-window TTL and projection
    TTL govern different tables (`vision.md#two-ttls`,
    `docs/adr/0005-log-driven-ttl-eviction.md`); unifying the concept
@@ -105,7 +109,7 @@ This ADR records how they were settled (grill of 2026-11-29).
    projection TTL now turns an expired row into a tombstone instead of
    deleting it, and the type's `tombstoneTtlMillis` deletes the
    tombstone later. Both stay independent of the event TTL. Amended
-   by `docs/adr/0021-ttl-expiry-tombstones-an-event.md`: events get
+   by `docs/adr/0023-ttl-expiry-tombstones-an-event.md`: events get
    the same two steps, and every topic, events and projections alike,
    must state both `ttlMillis` and `tombstoneTtlMillis`.
 6. **"Topic" stays the umbrella term.** A projection type is a topic

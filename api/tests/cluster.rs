@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use api::cli::GroupSpec;
+use api::metrics::HealthProjector;
 use api::routes::EventKindAllowList;
 use api::routes::Groups;
 use axum::response::IntoResponse as _;
@@ -1310,6 +1311,232 @@ async fn a_configured_but_unbuilt_projection_type_proposes_nothing() {
 
     assert_eq!(proposed, 0);
     assert!(node.node.read_events().await.expect("read").is_empty());
+}
+
+/// A `topic.created` or `topic.changed` with `body`, on the group-topic of `node`.
+fn topic_control(
+    node: &EventSorcererNode,
+    kind: &'static str,
+    body: serde_json::Value,
+) -> Part<'static> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, kind);
+    headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    headers.push(bundle::ES_TOPIC, node.group_id.to_string());
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    Part::new(headers, body.to_string().into_bytes())
+}
+
+/// One TTL pass runs every recalculation to completion, oldest first, and then evicts the rows
+/// that the recalculations made due.
+///
+/// `orders` gets two absolute recalculations: the first sets a `deleteAfter` in the past, the
+/// second one far in the future. Taken oldest first, the second wins and the events survive;
+/// taken newest first, they would be evicted. `metrics` gets one recalculation into the past, and
+/// its event must be gone after the same pass, which fails if the sweeps run before the
+/// recalculations.
+#[tokio::test]
+async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19709, &dir.path().join("a"), None).await;
+    let far_future = 4_000_000_000_000i64;
+
+    let declared = node
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({
+                        "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
+                        "asProjection": true,
+                        "ttlMillis": 0,
+                        "tombstoneTtlMillis": 0,
+                    }),
+                ),
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({
+                        "name": "orders",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
+                ),
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({
+                        "name": "metrics",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
+                ),
+            ],
+        ))
+        .await
+        .expect("declare the topics");
+    assert!(
+        declared.parts.iter().all(|p| p.outcome == Outcome::Applied),
+        "{declared:?}"
+    );
+
+    for topic in ["orders", "orders", "metrics"] {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, topic);
+        node.node
+            .submit_bundle(Bundle::single(Part::new(
+                headers,
+                topic.as_bytes().to_vec(),
+            )))
+            .await
+            .expect("submit");
+    }
+
+    for (topic, delete_after) in [("orders", 1), ("orders", far_future), ("metrics", 1)] {
+        let changed = node
+            .node
+            .submit_bundle(Bundle::single(topic_control(
+                &node.node,
+                event_sorcerer_sdk::topic::TOPIC_CHANGED,
+                serde_json::json!({
+                    "name": topic,
+                    "ttlMillis": i64::MAX,
+                    "recalculateExisting": { "mode": "absolute", "deleteAfter": delete_after },
+                }),
+            )))
+            .await
+            .expect("submit topic.changed");
+        assert_eq!(changed.parts[0].outcome, Outcome::Applied);
+    }
+    assert_eq!(
+        node.node
+            .ongoing_ttl_recalcs()
+            .await
+            .expect("recalcs")
+            .len(),
+        3
+    );
+
+    TtlManager::new(node.node.clone())
+        .run_once()
+        .await
+        .expect("pass");
+
+    assert_eq!(
+        node.node.ongoing_ttl_recalcs().await.expect("recalcs"),
+        vec![],
+        "one pass runs every recalculation to completion"
+    );
+    let stored: Vec<(String, Option<i64>)> = node
+        .node
+        .read_events()
+        .await
+        .expect("read")
+        .into_iter()
+        .filter(|e| e.event_kind == "test.happened")
+        .map(|e| (e.topic, e.delete_after))
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            ("orders".to_string(), Some(far_future)),
+            ("orders".to_string(), Some(far_future)),
+        ],
+        "the later recalculation of orders wins, and metrics is evicted in the same pass"
+    );
+}
+
+/// A large recalculation proposes at most the per-pass bound of chunks, so the eviction sweeps
+/// still get their turn, and the next pass carries on where it stopped.
+#[tokio::test]
+async fn a_ttl_pass_bounds_its_recalculation_chunks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19712, &dir.path().join("a"), None).await;
+
+    let declared = node
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({
+                        "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
+                        "asProjection": true,
+                        "ttlMillis": 0,
+                        "tombstoneTtlMillis": 0,
+                    }),
+                ),
+                topic_control(
+                    &node.node,
+                    event_sorcerer_sdk::topic::TOPIC_CREATED,
+                    serde_json::json!({
+                        "name": "orders",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
+                ),
+            ],
+        ))
+        .await
+        .expect("declare the topics");
+    assert!(
+        declared.parts.iter().all(|p| p.outcome == Outcome::Applied),
+        "{declared:?}"
+    );
+    for _ in 0..3 {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, "orders");
+        node.node
+            .submit_bundle(Bundle::single(Part::new(headers, b"x".to_vec())))
+            .await
+            .expect("submit");
+    }
+    let changed = node
+        .node
+        .submit_bundle(Bundle::single(topic_control(
+            &node.node,
+            event_sorcerer_sdk::topic::TOPIC_CHANGED,
+            serde_json::json!({
+                "name": "orders",
+                "ttlMillis": i64::MAX,
+                "recalculateExisting": { "mode": "absolute", "deleteAfter": 4_000_000_000_000i64 },
+            }),
+        )))
+        .await
+        .expect("submit topic.changed");
+    assert_eq!(changed.parts[0].outcome, Outcome::Applied);
+
+    let manager = || {
+        TtlManager::new(node.node.clone())
+            .with_max_events(1)
+            .with_max_chunks_per_pass(2)
+    };
+    assert_eq!(manager().run_once().await.expect("first pass"), 2);
+    assert_eq!(
+        node.node
+            .ongoing_ttl_recalcs()
+            .await
+            .expect("recalcs")
+            .len(),
+        1,
+        "two chunks of one event cannot finish three events"
+    );
+
+    manager().run_once().await.expect("second pass");
+    assert_eq!(
+        node.node.ongoing_ttl_recalcs().await.expect("recalcs"),
+        vec![],
+        "the next pass finishes the recalculation"
+    );
 }
 
 /// Clients see the `duplicate` and `rejected` per-part outcomes through the publish answer.
@@ -4192,10 +4419,11 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     );
 }
 
-/// `api::metrics::start` on every member of a three-node group, as `main` runs it: each
-/// follower's samples reach the leader over the real `POST /events/v1/{group}` route, and the
-/// leader's health projector declares the `health` projection type and keeps a row for every
-/// member in it.
+/// `api::metrics::start` on every member of a three-node group, as `main` runs it with the
+/// default `--health-projector when-leader`: each follower's samples reach the leader over the
+/// real `POST /events/v1/{group}` route, and the leader's health projector declares the
+/// `metrics.health` projection type and keeps a row for every member in it.
+/// `a_followers_health_projector_writes_through_the_leader` covers a follower run with `on`.
 #[tokio::test]
 async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     use event_sorcerer_sdk::storage::projection::ProjectionWrite;
@@ -4239,6 +4467,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                     n.node.clone(),
                     Duration::from_millis(500),
                     Some(event_sorcerer_sdk_metrics::DEFAULT_SAMPLE_TTL),
+                    HealthProjector::default(),
                 )
                 .expect("start")
             })
@@ -4247,7 +4476,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     let metrics = start_metrics();
     let members: std::collections::BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
     // Metrics wait until the group is bootstrapped. The bootstrap bundle declares the topic
-    // registry, which the `health` projection type needs.
+    // registry, which the `metrics.health` projection type needs.
     let group_id = nodes[0].node.group_id;
     let part = |kind: &'static str, id: String, body: &str| {
         let mut headers = Headers::new();
@@ -4267,7 +4496,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4437,6 +4666,124 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     .expect("the restarted projector reports a stopped follower down");
 }
 
+/// `api::metrics::start` on every member, with `--health-projector on` for one follower and
+/// `off` for the other members: the follower's declaration of the `metrics.health` projection type and
+/// its health rows reach the leader over the real `POST /events/v1/{group}` route.
+#[tokio::test]
+async fn a_followers_health_projector_writes_through_the_leader() {
+    use event_sorcerer_sdk::topic::ProjectionType;
+    use event_sorcerer_sdk_metrics::HealthRecord;
+    use event_sorcerer_sdk_metrics::Status;
+    use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = [
+        spawn_node(19406, &dir.path().join("a"), "/raft").await,
+        spawn_node(19407, &dir.path().join("b"), "/raft").await,
+        spawn_node(19408, &dir.path().join("c"), "/raft").await,
+    ];
+    nodes[0]
+        .node
+        .bootstrap(
+            nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.id,
+                        EsNode::new(n.base_url.clone()).expect("valid RAFT URL"),
+                    )
+                })
+                .collect(),
+        )
+        .await
+        .expect("bootstrap");
+    let leader = agreed_leader(&nodes.iter().collect::<Vec<_>>()).await;
+    let term = leader.node.metrics().current_term;
+    let follower = nodes
+        .iter()
+        .find(|n| n.id != leader.id)
+        .expect("a follower");
+
+    let group_id = leader.node.group_id;
+    let part = |kind: &'static str, id: String, body: &str| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id);
+        headers.push(bundle::ES_TOPIC, group_id.to_string());
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        Part::new(headers, body.as_bytes().to_vec())
+    };
+    let response = leader
+        .node
+        .submit_bundle(Bundle::new(
+            Headers::new(),
+            vec![
+                part(group_config::GROUP_CREATED, group_id.to_string(), "{}"),
+                part(
+                    topic::TOPIC_CREATED,
+                    Uuid::now_v7().to_string(),
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
+                ),
+            ],
+        ))
+        .await
+        .expect("the group's first entry");
+    let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
+    assert_eq!(outcomes, [Outcome::Applied, Outcome::Applied]);
+
+    let _metrics: Vec<_> = nodes
+        .iter()
+        .map(|n| {
+            let health = if n.id == follower.id {
+                HealthProjector::On
+            } else {
+                HealthProjector::Off
+            };
+            api::metrics::start(n.node.clone(), Duration::from_millis(500), None, health)
+                .expect("start")
+        })
+        .collect();
+
+    let health_type = ProjectionType::new(HEALTH_TOPIC).expect("a projection type name");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let declared = leader
+                .node
+                .projection_type_of(HEALTH_TOPIC)
+                .await
+                .expect("lookup");
+            if declared.is_some() {
+                let rows = leader
+                    .node
+                    .read_projection_page(&health_type, None, 100)
+                    .await
+                    .expect("read the health projection");
+                let up = rows
+                    .iter()
+                    .map(|row| HealthRecord::decode(&row.body).expect("health row decodes"))
+                    .filter(|record| {
+                        record.health.status == Status::Up && record.health.role.is_some()
+                    })
+                    .count();
+                if up == nodes.len() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the follower's projector declares health and writes a row for every member");
+
+    // The rows came through the leader's publish route only if the follower never led.
+    assert_eq!(leader.node.metrics().current_term, term, "the term changed");
+    assert_eq!(
+        follower.node.metrics().current_leader,
+        Some(leader.id),
+        "the follower stayed a follower"
+    );
+}
+
 /// Metrics run from the moment a group has a leader, but write nothing until the group is
 /// bootstrapped, so a bootstrap bundle that arrives several sampling intervals later is still the
 /// group's first application entry and may declare the topic registry (ADR 0013).
@@ -4448,8 +4795,13 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
 
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19404, &dir.path().join("a"), None).await;
-    let _metrics = api::metrics::start(node.node.clone(), Duration::from_millis(100), None)
-        .expect("start metrics");
+    let _metrics = api::metrics::start(
+        node.node.clone(),
+        Duration::from_millis(100),
+        None,
+        HealthProjector::default(),
+    )
+    .expect("start metrics");
 
     // Ten sampling intervals with a leader and no entry: before the gate, the first sample
     // became the group's first entry here.
@@ -4483,7 +4835,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4548,8 +4900,13 @@ async fn without_a_topic_registry_the_health_projector_stays_idle() {
         .expect("submit the bootstrap bundle");
     let outcomes: Vec<_> = response.parts.iter().map(|p| p.outcome.clone()).collect();
     assert_eq!(outcomes, [Outcome::Applied]);
-    let _metrics = api::metrics::start(node.node.clone(), Duration::from_millis(100), None)
-        .expect("start metrics");
+    let _metrics = api::metrics::start(
+        node.node.clone(),
+        Duration::from_millis(100),
+        None,
+        HealthProjector::default(),
+    )
+    .expect("start metrics");
 
     let samples = |events: &[StoredEvent]| {
         events

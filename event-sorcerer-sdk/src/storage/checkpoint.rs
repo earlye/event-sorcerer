@@ -20,7 +20,7 @@
 //! es-meta-checkpoint-events: <count>
 //! es-meta-checkpoint-projection-rows: <count>
 //!
-//! {"purges":[...],"config":{...},"projection_types":[...]}
+//! {"purges":[...],"recalcs":[...],"config":{...},"projection_types":[...]}
 //! Content-Length: <n>                                  one per bundle, in log_index order
 //! es-meta-checkpoint-id: <uuid>
 //! es-meta-bundle-log-index: <n>
@@ -51,6 +51,9 @@
 //! es-meta-source-index: <n>
 //! es-meta-delete-after: <ms>                           absent when the row is never evicted
 //! es-meta-projection-deleted-by: <uuid>                present only on a tombstone
+//! es-meta-projection-upserted-at: <ms>
+//! es-meta-projection-upserted-log-index: <n>
+//! es-meta-projection-upserted-part: <n>
 //!
 //! <the row's body, verbatim>
 //! Content-Length: 0                                    the end document
@@ -104,8 +107,8 @@
 //! checkpoint it passed to that call, and the view closes when the call returns.
 //!
 //! Once the end document checks out, the follower hands openraft a [`Received`] checkpoint, and
-//! `install_snapshot` swaps the staged events and projection rows in with the purges, config and
-//! meta, in one transaction.
+//! `install_snapshot` swaps the staged events and projection rows in with the purges, the TTL
+//! recalculations, config and meta, in one transaction.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -132,6 +135,7 @@ use crate::storage::event_store;
 use crate::storage::event_store::BundleRow;
 use crate::storage::event_store::EventRow;
 use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Unstored;
 use crate::storage::projection;
@@ -172,6 +176,9 @@ pub const EVENT_DELETED_BY: &str = "es-meta-event-deleted-by";
 pub const EVENT_ID: &str = "es-meta-event-id";
 pub const EVENT_TOPIC: &str = "es-meta-event-topic";
 pub const EVENT_KIND: &str = "es-meta-event-kind";
+pub const UPSERTED_AT: &str = "es-meta-projection-upserted-at";
+pub const UPSERTED_LOG_INDEX: &str = "es-meta-projection-upserted-log-index";
+pub const UPSERTED_PART: &str = "es-meta-projection-upserted-part";
 
 /// Bundles, with their events, per item of the leader's stream, and per read of its view; and
 /// projection rows per item.
@@ -285,6 +292,7 @@ impl Source {
             .collect();
         let body = serde_json::to_vec(&Contents {
             purges: event_store::read_purges(&self.view)?,
+            recalcs: event_store::read_recalcs(&self.view)?,
             config: event_store::read_config(&self.view)?,
             projection_types,
         })
@@ -420,6 +428,9 @@ impl Source {
                 if let Some(deleted_by) = row.deleted_by {
                     meta.push(DELETED_BY, deleted_by);
                 }
+                meta.push(UPSERTED_AT, row.upserted_at.to_string());
+                meta.push(UPSERTED_LOG_INDEX, row.upserted_log_index.to_string());
+                meta.push(UPSERTED_PART, row.upserted_part.to_string());
                 write_document(&mut out, &stored, &meta, &row.body);
             }
             return Ok(Some((out, next)));
@@ -454,14 +465,16 @@ fn stored_headers(json: &[u8], what: &str) -> Result<Headers<'static>, LimboErro
 /// `es_link_edges` is not carried, since the install rebuilds it from the events. The ongoing
 /// purges are carried, because nothing else records them: a member that installed a checkpoint
 /// taken mid-purge and lost the row would hold a different `es_evict_purges` from the others,
-/// and would never finish that purge as leader. The group configuration is carried for the same
-/// reason: it is projected from `group.configured` events, which may since have been evicted.
+/// and would never finish that purge as leader. The ongoing TTL recalculations
+/// (`es_ttl_recalcs`) are carried for the same reason. The group configuration is carried
+/// because it is projected from `group.configured` events, which may since have been evicted.
 /// `projection_types` names the tables that the install recreates. It is required: a header
 /// document without it is malformed, rather than read as a group with no projection types,
 /// which would drop the follower's registry.
 #[derive(Serialize, Deserialize)]
 struct Contents {
     purges: Vec<OngoingPurge>,
+    recalcs: Vec<OngoingRecalc>,
     config: BTreeMap<String, String>,
     projection_types: Vec<String>,
 }
@@ -549,6 +562,7 @@ pub struct Received {
     pub(crate) id: Uuid,
     pub(crate) meta: SnapshotMeta<NodeId, Node>,
     pub(crate) purges: Vec<OngoingPurge>,
+    pub(crate) recalcs: Vec<OngoingRecalc>,
     pub(crate) config: BTreeMap<String, String>,
     pub(crate) projection_types: Vec<ProjectionType>,
 }
@@ -667,6 +681,9 @@ impl CheckpointDocument for Document {
                 Some(_) => Some(self.parsed(DELETE_AFTER)?),
             },
             deleted_by: self.headers.get(DELETED_BY).map(str::to_string),
+            upserted_at: self.parsed(UPSERTED_AT)?,
+            upserted_log_index: self.parsed(UPSERTED_LOG_INDEX)?,
+            upserted_part: self.parsed(UPSERTED_PART)?,
         };
         Ok((projection_type, row))
     }
@@ -991,6 +1008,7 @@ where
                 id,
                 meta,
                 purges: contents.purges,
+                recalcs: contents.recalcs,
                 config: contents.config,
                 projection_types,
             });

@@ -334,7 +334,7 @@ because it is state. A tombstone expires by its type's own
 of the type's `ttlMillis`. Every topic has one: a very large value
 keeps tombstones in effect forever, and `0` keeps none, so a delete
 removes the row outright
-(`docs/adr/0021-ttl-expiry-tombstones-an-event.md`). A row that
+(`docs/adr/0023-ttl-expiry-tombstones-an-event.md`). A row that
 passes its type's `ttlMillis` becomes a tombstone too (or is removed,
 when the type's `tombstoneTtlMillis` is `0`). That tombstone
 keeps the row's own `es-source-index`, and its `tombstoneTtlMillis`
@@ -851,7 +851,7 @@ group needs a log; event-sourcing needs an event stream); nothing else
 gets that status just for being foundational-*feeling*. In particular,
 the topic-metadata registry itself (what `topic.created` populates)
 isn't assumed to exist either. It self-registers in the same
-bootstrap bundle with `topic.created { name: "es_topics",
+bootstrap bundle with `topic.created { name: "es.topics",
 asProjection: true, ttlMillis, tombstoneTtlMillis }`, the way any
 other `asProjection: true` topic would (Core model > Projections). It
 is special in one way: its name is reserved, and only the bootstrap
@@ -1431,7 +1431,7 @@ already has, with no new backend mechanism required:
   projectors).
 
 e982 - **Metrics as timeseries events, per group, not one shared global
-topic.** The event shape is right — `{ topic: "metrics",
+topic.** The event shape is right — `{ topic: "metrics.samples",
 raft-group-id, members-up, members-down, lag, ... }` — but each RAFT
 group should publish into its *own* metrics topic rather than all
 groups sharing one. A single shared metrics topic needs one
