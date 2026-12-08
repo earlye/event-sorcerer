@@ -36,16 +36,45 @@ A side agent raised this during PR #63, and the user asked to track it.
 - `issues/resolved/resolved-01a23f8a-5342-75fd-b32a-e6f15b063a29-per-type-consensus-bypass.md`
   — lists enabling MVCC as out of scope.
 
-## Next steps
+## Findings (grill, 2026-12-07)
 
-- Measure the throughput of a busy projection type with
-  `consensus: required` and with `consensus: bypass`, before any MVCC
-  work, so that later changes have a baseline.
-- Decide whether to enable turso MVCC, or otherwise allow concurrent
-  writers on a member, and what that would mean for `apply()` and for
-  the ordering guard. The guard is a read in Rust followed by a write.
-  The conformance claim says that concurrent writers would need it in
-  one SQL statement (`turso-conformance/tests/claim_conditional_upsert.rs`).
+- The pinned turso (`turso_core` 0.8.0, fork commit `ff6103c`) has
+  MVCC: `PRAGMA journal_mode = mvcc` per connection, and `BEGIN
+  CONCURRENT` requires it. Turso still calls it experimental (its
+  COMPAT.md: all statements on one connection share one MVCC
+  transaction).
+- Enabling MVCC alone would not remove the queueing:
+  `GroupDb::handle()` gives every consumer a clone of the same
+  `Arc<Mutex<Conn>>`. Each consumer would also need its own
+  connection.
+- No benchmark harness exists in the repo.
+
+## Plan (this issue)
+
+1. **Single-statement ordering guard.** `upsert_row`
+   (`event-sorcerer-sdk/src/storage/projection.rs`) becomes one
+   `INSERT … ON CONFLICT(id) DO UPDATE SET <all five non-key columns>
+   WHERE excluded.source_index > {table}.source_index RETURNING …`.
+   The rule is unchanged (equal or older writes are no-ops). The
+   returned bool is "a `RETURNING` row came back". `put_row` stays
+   unguarded. Update the `upsert_row` doc comment, which explains the
+   old read-then-write. Add a conformance test in
+   `turso-conformance/tests/claim_conditional_upsert.rs` pinning that
+   a skipped `DO UPDATE … WHERE` returns no `RETURNING` row. The
+   existing guard tests in `projection.rs`, `demux.rs` and
+   `state_machine.rs` should pass unchanged.
+2. **Baseline benchmark.** An `#[ignore]`d test in `event-sorcerer-sdk`
+   plus a `just bench` recipe. It starts an in-process three-member
+   cluster, drives one projection type with N concurrent writers for a
+   fixed time under `consensus: required` and then `consensus: bypass`,
+   and prints writes per second with p50/p99 latency.
+3. **Record the baseline.** Run `just bench` once locally (a one-time
+   exception to the "only fmt/clippy locally" rule) and put the
+   numbers in this issue's resolution and the PR body.
+4. **File a follow-up issue** for the MVCC decision: enabling
+   `journal_mode = mvcc`, one connection per consumer, turso's
+   experimental caveats, and what that means for `apply()`. It points
+   at this benchmark as the baseline.
 
 ## Grill Log
 
@@ -73,3 +102,7 @@ A side agent raised this during PR #63, and the user asked to track it.
   then `consensus: bypass`, and prints writes per second with p50/p99
   latency. Three members, because one member has no network hop and
   would hide most of what bypass saves.
+- Q: Who runs the benchmark to record the first numbers? — A: Run
+  `just bench` once locally, as a one-time exception to the "only
+  fmt/clippy locally" rule, and record the numbers in the resolved
+  issue and the PR body.
