@@ -4,6 +4,7 @@ mod events;
 mod topics;
 mod ws;
 
+pub(crate) use event_kinds::kind_not_allowed;
 pub use event_kinds::EventKindAllowList;
 pub use event_kinds::ALLOW_ALL;
 pub(crate) use events::NOT_THE_LEADER;
