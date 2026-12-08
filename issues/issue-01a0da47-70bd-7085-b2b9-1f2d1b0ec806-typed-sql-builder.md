@@ -46,3 +46,9 @@ together.
 
 - `issues/issue-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`
   — the `Statement` trait and transaction guard this implements against.
+
+## Grill Log
+
+### 2026-12-08
+
+- Q: For the first version, which statement types do you want the typed builder to support — DELETE with FROM and WHERE only, SELECT/INSERT/UPDATE/DELETE, or a broader set including CREATE TABLE/DROP TABLE/INSERT OR REPLACE — and should parameters be bound separately by the caller or owned by the builder? — A: We want this in its own sql-building crate at ./eaux-candidates/sql-builder; build out the entirety of Turso and Postgres supported SQL including DML and DDL, focus on DML first, and parameters are owned by the sql-building crate.
