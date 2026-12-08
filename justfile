@@ -7,6 +7,14 @@ run-single:
 test:
     cargo test --workspace
 
+# Baseline throughput of projection writes on an in-process three-member
+# cluster, under `consensus: required` and `consensus: bypass`. Prints writes
+# per second and p50/p99 latency per mode. The test is #[ignore]d, so `test`
+# does not run it. ES_BENCH_WRITERS (default 16) and ES_BENCH_SECS (default 10)
+# change its shape.
+bench:
+    cargo test --release -p event-sorcerer-sdk --test projection_write_bench -- --ignored --nocapture
+
 # Turso conformance claims. Deliberately NOT part of `test` — this suite is
 # expected to be red whenever a pinned engine behaviour does not hold, and that
 # red must not block the ordinary gate. See

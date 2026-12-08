@@ -224,25 +224,6 @@ pub fn table_exists_for(conn: &Conn, projection_type: &ProjectionType) -> Result
     table_exists(conn, &projection_type.table())
 }
 
-/// The stored source index of row `id`, live or a tombstone, if there is one.
-fn stored_source_index(
-    conn: &Conn,
-    projection_type: &ProjectionType,
-    id: &str,
-) -> Result<Option<u64>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT source_index FROM {} WHERE id = ?",
-        projection_type.table()
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
-    let mut found = None;
-    stmt.run_with_row_callback(|row| {
-        found = Some(row.get::<i64>(0)? as u64);
-        Ok(())
-    })?;
-    Ok(found)
-}
-
 /// Writes `row` in place of any stored row with its id, without the ordering guard.
 ///
 /// For writes that are already in order: the registry's writes inside `apply()`, and the
@@ -271,10 +252,14 @@ pub(crate) fn put_row(
 /// replaces a tombstone is live again. A tombstone for an id with no stored row is written too,
 /// so that a stale upsert that arrives later is refused.
 ///
-/// The decision reads the stored row first rather than relying on a rows-changed count, so it
-/// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
-/// guard as Applied. The registry's own type is refused, and so are headers that are not
-/// JSON-encoded headers or that use a reserved `es-meta-` name.
+/// The guard and the write are one `INSERT … ON CONFLICT(id) DO UPDATE … WHERE` statement, so no
+/// other writer can change the row between the comparison and the write. Whether the row was
+/// written is whether the statement's `RETURNING` produced a row, which depends only on
+/// apply-visible state; the turso wrapper does not expose a rows-changed count, and nothing here
+/// relies on one. The conformance test `turso-conformance/tests/claim_conditional_upsert.rs`
+/// pins that a skipped `DO UPDATE` returns no row. A caller inside `apply()` reports a write that
+/// loses the guard as Applied. The registry's own type is refused, and so are headers that are
+/// not JSON-encoded headers or that use a reserved `es-meta-` name.
 pub fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -282,13 +267,30 @@ pub fn upsert_row(
 ) -> Result<bool, LimboError> {
     refuse_registry(projection_type)?;
     check_headers(&row.headers)?;
-    if stored_source_index(conn, projection_type, &row.id)?
-        .is_some_and(|stored| stored >= row.source_index)
-    {
-        return Ok(false);
-    }
-    put_row(conn, projection_type, row)?;
-    Ok(true)
+    let table = projection_type.table();
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT INTO {table} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET \
+             source_index = excluded.source_index, \
+             headers = excluded.headers, \
+             body = excluded.body, \
+             delete_after = excluded.delete_after, \
+             deleted_by = excluded.deleted_by \
+         WHERE excluded.source_index > {table}.source_index \
+         RETURNING id"
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(row.id))?;
+    stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
+    stmt.bind_at(position(3), Value::Blob(row.headers))?;
+    stmt.bind_at(position(4), Value::Blob(row.body))?;
+    stmt.bind_at(position(5), delete_after_value(row.delete_after))?;
+    stmt.bind_at(position(6), deleted_by_value(row.deleted_by))?;
+    let mut written = false;
+    stmt.run_with_row_callback(|_| {
+        written = true;
+        Ok(())
+    })?;
+    Ok(written)
 }
 
 /// Why a projection TTL chunk could not run: its type has no table here, and therefore on no
