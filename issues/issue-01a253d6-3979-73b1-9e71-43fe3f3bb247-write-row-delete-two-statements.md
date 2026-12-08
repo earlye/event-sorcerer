@@ -63,4 +63,5 @@ Decide between:
    "lost the guard".
 
 This matters only once a member allows concurrent writers (the MVCC
-decision issue). Until then, a member has one writer per connection.
+decision issue). Until then, every write on a member takes turns on one
+connection.
