@@ -5,13 +5,12 @@
 //! This is the conditional upsert that orders projection writes
 //! (`vision.md#conditional-ordering-guard`): a write replaces the stored entity
 //! only when its `es-source-index` outranks the stored one's, so a stale or
-//! out-of-order write is a silent no-op. `apply()` decides the guard by
-//! reading the stored row first and then writing
-//! (`event-sorcerer-sdk/src/storage/projection.rs`), which needs nothing beyond
-//! plain `INSERT OR REPLACE`. A write that skips consensus
-//! (`issue-01a23f8a-...-per-type-consensus-bypass.md`) has no single applier
-//! to serialize that read and write, and so needs the guard inside one
-//! statement, which is this form.
+//! out-of-order write is a silent no-op. `upsert_row`
+//! (`event-sorcerer-sdk/src/storage/projection.rs`) runs the guard as this one
+//! statement with `RETURNING`, and reports the row as written exactly when a
+//! `RETURNING` row comes back, so it also depends on a skipped `DO UPDATE`
+//! returning no row. One statement leaves no gap between the comparison and
+//! the write, so concurrent writers cannot break the guard.
 //!
 //! Turso's `COMPAT.md` confirms general upsert support but does not call out
 //! the `DO UPDATE ... WHERE` form, which is why this is pinned rather than
@@ -137,4 +136,92 @@ fn a_stale_write_does_not_abort_its_transaction() {
         rows(&conn),
         vec![row("a", 5, "five"), row("b", 1, "b1"), row("c", 1, "c1")]
     );
+}
+
+/// One guarded write of entity `id`, in the same `ON CONFLICT … DO UPDATE …
+/// WHERE … RETURNING id` shape as `upsert_row`. Returns the ids that
+/// `RETURNING` produced.
+fn upsert_returning(conn: &Conn, id: &str, source_index: i64, body: &str) -> Vec<String> {
+    let mut stmt = conn
+        .query(format!(
+            "INSERT INTO widgets_projections (id, source_index, body) \
+             VALUES ('{id}', {source_index}, '{body}') \
+             ON CONFLICT(id) DO UPDATE SET \
+                 source_index = excluded.source_index, \
+                 body = excluded.body \
+             WHERE excluded.source_index > widgets_projections.source_index \
+             RETURNING id"
+        ))
+        .unwrap_or_else(|e| panic!("upsert {id} at {source_index}: {e:?}"))
+        .expect("statement");
+    let mut returned = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        returned.push(row.get::<String>(0)?);
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("step upsert {id} at {source_index}: {e:?}"));
+    returned
+}
+
+/// `RETURNING` reports exactly the writes that landed: a fresh insert and a
+/// `DO UPDATE` whose `WHERE` holds each return the row, and a `DO UPDATE` whose
+/// `WHERE` is false returns nothing and leaves the stored row unchanged.
+/// `upsert_row` relies on this to report whether it wrote the row.
+#[test]
+fn returning_reports_only_the_writes_that_landed() {
+    let (_scratch, conn) = setup("conditional-upsert-returning");
+
+    assert_eq!(
+        upsert_returning(&conn, "a", 5, "five"),
+        vec!["a".to_string()],
+        "a fresh insert returned no RETURNING row"
+    );
+    assert_eq!(
+        upsert_returning(&conn, "a", 6, "six"),
+        vec!["a".to_string()],
+        "a DO UPDATE whose WHERE holds returned no RETURNING row"
+    );
+    assert_eq!(rows(&conn), vec![row("a", 6, "six")]);
+
+    assert_eq!(
+        upsert_returning(&conn, "a", 6, "same index"),
+        Vec::<String>::new(),
+        "a DO UPDATE whose WHERE is false (equal index) returned a RETURNING row"
+    );
+    assert_eq!(
+        upsert_returning(&conn, "a", 4, "older"),
+        Vec::<String>::new(),
+        "a DO UPDATE whose WHERE is false (older index) returned a RETURNING row"
+    );
+    assert_eq!(rows(&conn), vec![row("a", 6, "six")]);
+}
+
+/// `RETURNING` inside an open transaction, as `upsert_row` runs it inside
+/// `apply()`: a fresh insert and a newer write each return their row, a stale
+/// write returns nothing, and the batch commits with only the writes that
+/// landed.
+#[test]
+fn returning_reports_only_the_writes_that_landed_inside_a_transaction() {
+    let (_scratch, conn) = setup("conditional-upsert-returning-transaction");
+    upsert(&conn, "a", 5, "five");
+
+    conn.execute("BEGIN").expect("begin");
+    assert_eq!(
+        upsert_returning(&conn, "b", 1, "b1"),
+        vec!["b".to_string()],
+        "a fresh insert inside a transaction returned no RETURNING row"
+    );
+    assert_eq!(
+        upsert_returning(&conn, "a", 4, "stale"),
+        Vec::<String>::new(),
+        "a stale DO UPDATE inside a transaction returned a RETURNING row"
+    );
+    assert_eq!(
+        upsert_returning(&conn, "a", 6, "six"),
+        vec!["a".to_string()],
+        "a newer DO UPDATE inside a transaction returned no RETURNING row"
+    );
+    conn.execute("COMMIT").expect("commit");
+
+    assert_eq!(rows(&conn), vec![row("a", 6, "six"), row("b", 1, "b1")]);
 }

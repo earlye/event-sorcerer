@@ -34,7 +34,7 @@ use turso_core::{LimboError, Value};
 use crate::bundle::{self, Headers};
 use crate::storage::event_store::{self, table_exists};
 use crate::storage::registry::keeps_tombstones;
-use crate::storage::turso_db::{Conn, Sql};
+use crate::storage::turso_db::{Conn, Prepared, Sql};
 use crate::topic::{ProjectionTable, ProjectionType};
 
 /// The rows of a checkpoint's projection tables that this member is receiving, until a checkpoint
@@ -249,25 +249,6 @@ pub fn table_exists_for(conn: &Conn, projection_type: &ProjectionType) -> Result
     table_exists(conn, projection_type.table().name())
 }
 
-/// The stored source index of row `id`, live or a tombstone, if there is one.
-fn stored_source_index(
-    conn: &Conn,
-    projection_type: &ProjectionType,
-    id: &str,
-) -> Result<Option<u64>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT source_index FROM {} WHERE id = ?",
-        projection_type.table()
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
-    let mut found = None;
-    stmt.run_with_row_callback(|row| {
-        found = Some(row.get::<i64>(0)? as u64);
-        Ok(())
-    })?;
-    Ok(found)
-}
-
 /// Writes `row` in place of any stored row with its id, without the ordering guard.
 ///
 /// For writes that are already in order: the registry's writes inside `apply()`, and the
@@ -281,10 +262,27 @@ pub(crate) fn put_row(
         "INSERT OR REPLACE INTO {} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         projection_type.table()
     ))?)?;
+    bind_row(&mut stmt, row)?;
+    stmt.run_ignore_rows()
+}
+
+/// Binds `row` to the first placeholders of a statement that lists [`ROW_COLUMNS`] in that order.
+fn bind_row(stmt: &mut Prepared<'_>, row: ProjectionRow) -> Result<(), LimboError> {
     for (index, value) in row_values(row)?.into_iter().enumerate() {
         stmt.bind_at(position(index + 1), value)?;
     }
-    stmt.run_ignore_rows()
+    Ok(())
+}
+
+/// The `SET` list of an upsert that replaces every column in [`ROW_COLUMNS`] except `id` with the
+/// incoming value, so that the list cannot drift from the columns that are inserted.
+fn set_every_column() -> String {
+    ROW_COLUMNS
+        .split(", ")
+        .filter(|column| *column != "id")
+        .map(|column| format!("{column} = excluded.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The values of [`ROW_COLUMNS`], in order.
@@ -308,10 +306,15 @@ fn row_values(row: ProjectionRow) -> Result<[Value; 9], LimboError> {
 /// replaces a tombstone is live again. A tombstone for an id with no stored row is written too,
 /// so that a stale upsert that arrives later is refused.
 ///
-/// The decision reads the stored row first rather than relying on a rows-changed count, so it
-/// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
-/// guard as Applied. The registry's own type is refused, and so are headers that are not
-/// JSON-encoded headers or that use a reserved `es-meta-` name.
+/// The guard and the write are one `INSERT … ON CONFLICT(id) DO UPDATE … WHERE` statement, so no
+/// other writer can change the row between the comparison and the write. Returns true when
+/// `RETURNING` produces a row, which depends only on apply-visible state. The turso wrapper does
+/// not expose a rows-changed count. The conformance test
+/// `turso-conformance/tests/claim_conditional_upsert.rs` pins that a skipped `DO UPDATE` returns no
+/// row (that test opens its connection with MVCC on; the product does not enable it yet). A caller
+/// inside `apply()` reports a write that loses the guard as Applied. The registry's own type is
+/// refused, and so are headers that are not JSON-encoded headers or that use a reserved `es-meta-`
+/// name.
 fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -319,19 +322,31 @@ fn upsert_row(
 ) -> Result<bool, LimboError> {
     refuse_registry(projection_type)?;
     check_headers(&row.headers)?;
-    if stored_source_index(conn, projection_type, &row.id)?
-        .is_some_and(|stored| stored >= row.source_index)
-    {
-        return Ok(false);
-    }
-    put_row(conn, projection_type, row)?;
-    Ok(true)
+    let table = projection_type.table();
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT INTO {table} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET {set} \
+         WHERE excluded.source_index > {table}.source_index \
+         RETURNING id",
+        set = set_every_column()
+    ))?)?;
+    bind_row(&mut stmt, row)?;
+    let mut written = false;
+    stmt.run_with_row_callback(|_| {
+        written = true;
+        Ok(())
+    })?;
+    Ok(written)
 }
 
 /// [`upsert_row`] for a type whose tombstone TTL is `tombstone_ttl_millis`. When the type keeps
 /// no tombstones (see [`keeps_tombstones`]) and `row` is a tombstone, no tombstone is written:
 /// the stored row, if there is one, is deleted instead, under the same guard. Returns whether
 /// the write won the guard.
+///
+/// The guard and the delete are one `DELETE … WHERE source_index < ?` statement, as in
+/// [`upsert_row`]. A row that is still stored after it outranks the delete, so the write lost the
+/// guard exactly when a row with the id remains; a delete of an id with no row wins.
 pub fn write_row(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -342,18 +357,22 @@ pub fn write_row(
         return upsert_row(conn, projection_type, row);
     }
     refuse_registry(projection_type)?;
-    if stored_source_index(conn, projection_type, &row.id)?
-        .is_some_and(|stored| stored >= row.source_index)
-    {
-        return Ok(false);
-    }
+    let table = projection_type.table();
     let mut stmt = conn.prepare(Sql::new(format!(
-        "DELETE FROM {} WHERE id = ?",
-        projection_type.table()
+        "DELETE FROM {table} WHERE id = ? AND source_index < ?"
     ))?)?;
-    stmt.bind_at(position(1), Value::build_text(row.id))?;
+    stmt.bind_at(position(1), Value::build_text(row.id.clone()))?;
+    stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
     stmt.run_ignore_rows()?;
-    Ok(true)
+    drop(stmt);
+    let mut stmt = conn.prepare(Sql::new(format!("SELECT 1 FROM {table} WHERE id = ?"))?)?;
+    stmt.bind_at(position(1), Value::build_text(row.id))?;
+    let mut kept = false;
+    stmt.run_with_row_callback(|_| {
+        kept = true;
+        Ok(())
+    })?;
+    Ok(!kept)
 }
 
 /// The part that writes a row: its entry's ingestion stamp and its position, which the row
@@ -849,25 +868,29 @@ mod tests {
         create_table(&tx, &ty).expect("create");
         assert!(table_exists_for(&tx, &ty).expect("exists"));
 
-        assert!(upsert_row(&tx, &ty, row("a", 5, "five")).expect("first write"));
+        let five = row("a", 5, "five");
+        assert!(upsert_row(&tx, &ty, five.clone()).expect("first write"));
         assert!(!upsert_row(&tx, &ty, row("a", 5, "same index")).expect("equal"));
         assert!(!upsert_row(&tx, &ty, row("a", 4, "older")).expect("older"));
-        assert_eq!(
-            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
-            Some(b"five".to_vec())
-        );
-        assert!(upsert_row(&tx, &ty, row("a", 6, "six")).expect("newer"));
-        assert_eq!(
-            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
-            Some(b"six".to_vec())
-        );
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(five));
+
+        // Every non-key column except `deleted_by` differs from the stored one, so a column that
+        // the update leaves out would show up as a mismatch. The tombstone test below covers
+        // `deleted_by`.
+        let six = ProjectionRow {
+            headers: br#"[["x-color","blue"]]"#.to_vec(),
+            delete_after: Some(42),
+            upserted_at: 1,
+            upserted_log_index: 2,
+            upserted_part: 3,
+            ..row("a", 6, "six")
+        };
+        assert!(upsert_row(&tx, &ty, six.clone()).expect("newer"));
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(six.clone()));
 
         assert!(!delete_row(&tx, &ty, "a", 6, DELETED_BY, None, BY).expect("equal delete"));
         assert!(!delete_row(&tx, &ty, "a", 5, DELETED_BY, None, BY).expect("older delete"));
-        assert_eq!(
-            read_row(&tx, &ty, "a").expect("read").map(|r| r.body),
-            Some(b"six".to_vec())
-        );
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(six));
         assert!(delete_row(&tx, &ty, "a", 7, DELETED_BY, None, BY).expect("newer delete"));
         assert_eq!(read_row(&tx, &ty, "a").expect("read"), None);
         tx.commit().expect("commit");
@@ -885,7 +908,7 @@ mod tests {
 
         assert!(upsert_row(&tx, &ty, row("a", 5, "five")).expect("write"));
         assert!(delete_row(&tx, &ty, "a", 7, DELETED_BY, Some(99), BY).expect("delete"));
-        let tombstone = &read_stored_rows(&tx, &ty, None, 10).expect("stored")[0];
+        let tombstone = read_stored_rows(&tx, &ty, None, 10).expect("stored")[0].clone();
         assert_eq!(tombstone.source_index, 7);
         assert_eq!(tombstone.deleted_by.as_deref(), Some(DELETED_BY));
         assert_eq!(tombstone.delete_after, Some(99));
@@ -894,14 +917,49 @@ mod tests {
         assert!(!upsert_row(&tx, &ty, row("a", 6, "stale")).expect("stale"));
         assert!(!upsert_row(&tx, &ty, row("a", 7, "equal")).expect("equal"));
         assert_eq!(read_row(&tx, &ty, "a").expect("read"), None);
-        assert!(upsert_row(&tx, &ty, row("a", 8, "eight")).expect("newer"));
-        let live = read_row(&tx, &ty, "a").expect("read").expect("live again");
-        assert_eq!(live.body, b"eight");
-        assert_eq!(live.deleted_by, None);
+        assert_eq!(
+            read_stored_rows(&tx, &ty, None, 10).expect("stored"),
+            vec![tombstone]
+        );
+
+        // The revived row must not keep the tombstone's `delete_after`, or the TTL sweep would
+        // evict a live row.
+        let eight = ProjectionRow {
+            headers: br#"[["x-color","blue"]]"#.to_vec(),
+            ..row("a", 8, "eight")
+        };
+        assert!(upsert_row(&tx, &ty, eight.clone()).expect("newer"));
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(eight));
 
         assert!(delete_row(&tx, &ty, "missing", 9, DELETED_BY, None, BY).expect("missing delete"));
         assert!(!upsert_row(&tx, &ty, row("missing", 3, "stale")).expect("stale"));
         assert_eq!(read_row(&tx, &ty, "missing").expect("read"), None);
+        tx.commit().expect("commit");
+    }
+
+    /// With a tombstone TTL of `0`, a delete that outranks the stored row removes it, one that
+    /// does not leaves the row whole, and a delete of an id with no row wins and stores nothing.
+    #[test]
+    fn a_type_without_tombstones_deletes_under_the_guard() {
+        let db = store();
+        let ty = ProjectionType::new("widgets").expect("name");
+        let tx = db.blocking_begin().expect("begin");
+        create_table(&tx, &ty).expect("create");
+        let tombstone = |id: &str, source_index| {
+            ProjectionRow::tombstone(id.to_string(), source_index, DELETED_BY, None, BY, false)
+        };
+
+        let five = row("a", 5, "five");
+        assert!(write_row(&tx, &ty, five.clone(), 0).expect("write"));
+        assert!(!write_row(&tx, &ty, tombstone("a", 5), 0).expect("equal delete"));
+        assert!(!write_row(&tx, &ty, tombstone("a", 4), 0).expect("older delete"));
+        assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(five));
+        assert!(write_row(&tx, &ty, tombstone("a", 6), 0).expect("newer delete"));
+        assert!(write_row(&tx, &ty, tombstone("missing", 1), 0).expect("missing delete"));
+        assert_eq!(
+            read_stored_rows(&tx, &ty, None, 10).expect("stored"),
+            vec![]
+        );
         tx.commit().expect("commit");
     }
 
