@@ -57,3 +57,19 @@ A side agent raised this during PR #63, and the user asked to track it.
   ordering guard (`upsert_row` moves to `INSERT … ON CONFLICT(id) DO
   UPDATE … WHERE`). Enabling MVCC and giving each consumer its own
   connection stay out of scope.
+- Q: How does the single-statement guard report whether it wrote,
+  and what is its rule? — A: The rule stays "write only when the
+  incoming `source_index` is strictly greater" (equal indexes occur
+  on replay, racing projector replicas and TTL tombstones). The bool
+  comes from `RETURNING`, run through `run_with_row_callback`, because
+  the wrapper does not expose `changes()`. `SET` covers all five
+  non-key columns, including clearing `deleted_by`. `put_row` stays
+  unguarded. A new conformance test pins that a skipped `DO UPDATE …
+  WHERE` returns no `RETURNING` row; no turso test covers that today.
+- Q: What shape does the benchmark take? — A: An `#[ignore]`d test in
+  `event-sorcerer-sdk`, run by a `just bench` recipe. It starts an
+  in-process three-member cluster, drives one projection type with N
+  concurrent writers for a fixed time under `consensus: required` and
+  then `consensus: bypass`, and prints writes per second with p50/p99
+  latency. Three members, because one member has no network hop and
+  would hide most of what bypass saves.
