@@ -76,6 +76,33 @@ A side agent raised this during PR #63, and the user asked to track it.
    experimental caveats, and what that means for `apply()`. It points
    at this benchmark as the baseline.
 
+## Resolution (2026-12-07)
+
+- `upsert_row` is one `INSERT … ON CONFLICT(id) DO UPDATE … WHERE …
+  RETURNING id` statement. A new conformance test pins `RETURNING`
+  under the guard.
+- `just bench` runs `event-sorcerer-sdk/tests/projection_write_bench.rs`.
+  It declares two types (`bench_required`, `bench_bypass`), because a
+  type's `consensus` cannot change after `topic.created`. Writers call
+  `node.submit()` on the leader in-process, so the client HTTP hop is
+  not measured. A bypassed write counts as done once the leader stores
+  it; pushes to followers are not in its latency.
+- The MVCC decision moved to
+  `issues/issue-01a2538a-8271-7dee-b10a-69e71739a837-turso-mvcc-decision.md`.
+
+Baseline, Apple M4 Max (16 cores), 3 members, 16 writers, 10 s per
+mode, release build:
+
+| mode     | writes | writes/s | p50 ms | p99 ms | failed |
+|----------|--------|----------|--------|--------|--------|
+| required | 19,269 | 1,925    | 8.0    | 13.8   | 0      |
+| bypass   | 23,463 | 2,344    | 6.7    | 9.0    | 0      |
+
+Bypass gets about 22% more writes per second. The benchmark installs
+no log subscriber, so it would not show the leader's warning when it
+drops pushes to a follower (`MAX_PUSHES_IN_FLIGHT`). These numbers do
+not show whether any pushes were dropped.
+
 ## Grill Log
 
 ### 2026-12-07
