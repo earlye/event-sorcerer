@@ -268,17 +268,17 @@ pub struct Cli {
     /// How often this node samples its own metrics in each group, in seconds. Zero disables
     /// metrics.
     ///
-    /// Each sample is a `metrics.sampled` event in the group's `metrics` topic. A node also
+    /// Each sample is a `metrics.sampled` event in the group's `metrics.samples` topic. A node also
     /// samples at once when its role, its leader or the membership changes. Where
     /// `--health-projector` allows, this node also runs each group's health projector, which
-    /// keeps one row per node in the `health` projection and rewrites a node's row whenever its
-    /// health changes. A follower posts its samples, and its health writes, to the leader's
-    /// `/events/v1/{group}`. The sampler and the projector are both best-effort: a sample or a
-    /// health write that cannot be delivered is logged and dropped. The `health` projection type
-    /// needs the group's topic registry (`es_topics`, declared in the bootstrap bundle). The
-    /// projector declares the type itself. In a group without a registry, it logs a warning and
-    /// writes nothing. A narrowed `--allowed-event-kinds` applies to what followers post: without
-    /// `metrics.sampled` the leader refuses followers' samples, and without
+    /// keeps one row per node in the `metrics.health` projection and rewrites a node's row
+    /// whenever its health changes. A follower posts its samples, and its health writes, to the
+    /// leader's `/events/v1/{group}`. The sampler and the projector are both best-effort: a sample
+    /// or a health write that cannot be delivered is logged and dropped. The `metrics.health`
+    /// projection type needs the group's topic registry (`es.topics`, declared in the bootstrap
+    /// bundle). The projector declares the type itself. In a group without a registry, it logs a
+    /// warning and writes nothing. A narrowed `--allowed-event-kinds` applies to what followers
+    /// post: without `metrics.sampled` the leader refuses followers' samples, and without
     /// `projection-entry.upserted`, `projection-entry.deleted` and `topic.created` it refuses
     /// the health writes of followers run with `--health-projector on`. Refused health writes
     /// are dropped. A projector on the leader writes locally, outside that check, so with the
@@ -293,11 +293,11 @@ pub struct Cli {
     /// How long each metrics sample is kept, in seconds. Zero stamps no retention on samples, so
     /// they are kept as long as the group's TTL ceiling allows, which may be forever.
     ///
-    /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that
-    /// a group with no TTL ceiling does not keep every sample forever. A ceiling shorter than
-    /// this still applies. The projector declares `health` with no TTL, so its rows do not
-    /// expire, unless `health` was already declared with a TTL. A row is written only when a
-    /// node's health changes, so a TTL could delete the only row of a node that stays healthy.
+    /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that a
+    /// group with no TTL ceiling does not keep every sample forever. A ceiling shorter than this
+    /// still applies. The projector declares `metrics.health` with no TTL, so its rows do not
+    /// expire, unless `metrics.health` was already declared with a TTL. A row is written only when
+    /// a node's health changes, so a TTL could delete the only row of a node that stays healthy.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_TTL_SECS",
@@ -314,7 +314,7 @@ pub struct Cli {
     /// Several nodes may run the projector at once, for example `on` everywhere, without
     /// fighting over the rows; see "Why several members can run it" in
     /// `event-sorcerer-sdk-metrics/src/health.rs`. With `off` on every node, nothing in the
-    /// cluster keeps the `health` projection. Ignored when `--metrics-interval-secs` is zero.
+    /// cluster keeps the `metrics.health` projection. Ignored when `--metrics-interval-secs` is zero.
     #[arg(
         long,
         env = "EVENT_SORCERER_HEALTH_PROJECTOR",

@@ -259,9 +259,9 @@ pub struct GroupMetrics {
 /// [`HealthProjector::WhenLeader`], and not at all for [`HealthProjector::Off`].
 ///
 /// Both pieces write through the same [`HttpForwarder`]. It submits locally while `node` leads,
-/// and otherwise posts to the leader, so a follower's samples, and its health rows under `On`,
-/// reach the leader. A `WhenLeader` write that races a loss of leadership is posted to the new
-/// leader, where the `es-source-index` guard keeps it from replacing a newer row.
+/// and otherwise posts to the leader, so a follower's samples, and its `metrics.health` rows
+/// under `On`, reach the leader. A `WhenLeader` write that races a loss of leadership is posted to
+/// the new leader, where the `es-source-index` guard keeps it from replacing a newer row.
 /// [`event_sorcerer_sdk_metrics::health`] explains why projectors on several members do not
 /// fight over the rows.
 pub fn start(
@@ -304,7 +304,7 @@ mod tests {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "metrics.sampled");
         headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
-        headers.push(bundle::ES_TOPIC, "metrics");
+        headers.push(bundle::ES_TOPIC, event_sorcerer_sdk_metrics::METRICS_TOPIC);
         let original = Bundle::single(Part::new(headers, b"{\"a\":1}".to_vec()));
         let message = bundle::encode(&original);
 

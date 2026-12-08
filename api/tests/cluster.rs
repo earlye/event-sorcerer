@@ -4195,8 +4195,8 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
 
 /// `api::metrics::start` on every member of a three-node group, as `main` runs it with the
 /// default `--health-projector when-leader`: each follower's samples reach the leader over the
-/// real `POST /events/v1/{group}` route, and the leader's health projector declares the `health`
-/// projection type and keeps a row for every member in it.
+/// real `POST /events/v1/{group}` route, and the leader's health projector declares the
+/// `metrics.health` projection type and keeps a row for every member in it.
 /// `a_followers_health_projector_writes_through_the_leader` covers a follower run with `on`.
 #[tokio::test]
 async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
@@ -4250,7 +4250,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     let metrics = start_metrics();
     let members: std::collections::BTreeSet<Uuid> = nodes.iter().map(|n| n.id).collect();
     // Metrics wait until the group is bootstrapped. The bootstrap bundle declares the topic
-    // registry, which the `health` projection type needs.
+    // registry, which the `metrics.health` projection type needs.
     let group_id = nodes[0].node.group_id;
     let part = |kind: &'static str, id: String, body: &str| {
         let mut headers = Headers::new();
@@ -4270,7 +4270,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true}"#,
                 ),
             ],
         ))
@@ -4441,7 +4441,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
 }
 
 /// `api::metrics::start` on every member, with `--health-projector on` for one follower and
-/// `off` for the other members: the follower's declaration of the `health` projection type and
+/// `off` for the other members: the follower's declaration of the `metrics.health` projection type and
 /// its health rows reach the leader over the real `POST /events/v1/{group}` route.
 #[tokio::test]
 async fn a_followers_health_projector_writes_through_the_leader() {
@@ -4496,7 +4496,7 @@ async fn a_followers_health_projector_writes_through_the_leader() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true}"#,
                 ),
             ],
         ))
@@ -4609,7 +4609,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true}"#,
                 ),
             ],
         ))

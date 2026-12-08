@@ -13,12 +13,12 @@
 //! - [`MetricsForwarder`] delivers a bundle to the group's leader, since only the leader can
 //!   write. [`LocalForwarder`] works only on the leader; an embedder with a network transport
 //!   supplies one that reaches the leader from a follower.
-//! - [`spawn_health_projector`] folds the `metrics` topic into each node's current health and
-//!   keeps one row per node in the `health` projection, which it declares itself ([`health`]
-//!   documents the rows). It needs the group's topic registry, and writes nothing without it. The
-//!   embedder decides where it runs: on any node whatever its role ([`always`]), with a
-//!   forwarder that reaches the leader, or only while its node leads ([`while_leader`]). Several
-//!   nodes may run it at once.
+//! - [`spawn_health_projector`] folds the `metrics.samples` topic into each node's current health
+//!   and keeps one row per node in the `metrics.health` projection, which it declares itself
+//!   ([`health`] documents the rows). It needs the group's topic registry, and writes nothing
+//!   without it. The embedder decides where it runs: on any node whatever its role
+//!   ([`always`]), with a forwarder that reaches the leader, or only while its node leads
+//!   ([`while_leader`]). Several nodes may run it at once.
 //!
 //! Neither the emitter nor the health projector writes anything until its node has applied the
 //! group's `bootstrapped` fact, which `apply()` records with the group's first application

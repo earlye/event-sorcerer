@@ -13,6 +13,13 @@ is a RAFT entry that carries a bundle. Blank entries and membership
 entries are not application entries, so the entries that
 `initialize()` and leader elections write do not count.
 
+Amended by `docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`:
+the registry is now `es.topics`, in the core's namespace `es`, and its
+table is `"es.topics_projections"`, a quoted identifier. The `es_`
+prefix stays reserved, to protect core table names such as
+`es_events`. The rest of this ADR still says `es_topics`; read it as
+`es.topics`.
+
 We chose this over the earlier design, where the registry was an
 ordinary topic named `topics`. Under that design, any user could take
 the name `topics` first, and a group could declare the registry at any

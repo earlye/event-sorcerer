@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         // Opt-in metrics (`event-sorcerer-sdk-metrics`): every member samples itself, and runs
-        // the projector for the group's `health` projection (one row per node) where
+        // the projector for the group's `metrics.health` projection (one row per node) where
         // `--health-projector` says: by default only while it leads. A follower forwards its
         // writes to the leader. The projection needs the group's topic registry; without one
         // the projector logs a warning and writes nothing.
