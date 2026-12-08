@@ -737,10 +737,6 @@ impl CheckpointDocument for Document {
                     stored_in.bytes.len()
                 ))
             })?;
-        let delete_after = match self.headers.get(DELETE_AFTER) {
-            None => None,
-            Some(_) => Some(self.parsed(DELETE_AFTER)?),
-        };
         if let Some(deleted_by) = self.headers.get(EVENT_DELETED_BY) {
             return Ok(EventRow {
                 id: self.meta(EVENT_ID)?.to_string(),
@@ -748,7 +744,7 @@ impl CheckpointDocument for Document {
                 part: self.parsed(PART)?,
                 topic: self.meta(EVENT_TOPIC)?.to_string(),
                 event_kind: self.meta(EVENT_KIND)?.to_string(),
-                headers: serde_json::to_vec(&Headers::new()).map_err(storage)?,
+                headers: crate::storage::event_store::tombstone_headers(),
                 span,
                 ingested_at: self.parsed(INGESTED_AT)?,
                 delete_after: Some(self.parsed(DELETE_AFTER)?),
@@ -774,7 +770,10 @@ impl CheckpointDocument for Document {
             headers: serde_json::to_vec(&stored).map_err(storage)?,
             span,
             ingested_at: self.parsed(INGESTED_AT)?,
-            delete_after,
+            delete_after: match self.headers.get(DELETE_AFTER) {
+                None => None,
+                Some(_) => Some(self.parsed(DELETE_AFTER)?),
+            },
             deleted_by: None,
         })
     }

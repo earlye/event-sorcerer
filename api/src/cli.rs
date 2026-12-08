@@ -291,8 +291,9 @@ pub struct Cli {
     /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that
     /// a group with no TTL ceiling does not keep every sample forever. A ceiling shorter than
     /// this still applies. The projector declares `health` with TTLs of `i64::MAX`, so its
-    /// rows do not expire in practice, unless `health` was already declared with a shorter TTL. A row is written only when a
-    /// node's health changes, so a TTL could delete the only row of a node that stays healthy.
+    /// rows do not expire in practice, unless `health` was already declared with a shorter TTL.
+    /// A row is written only when a node's health changes, so a TTL could delete the only row of
+    /// a node that stays healthy.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_TTL_SECS",

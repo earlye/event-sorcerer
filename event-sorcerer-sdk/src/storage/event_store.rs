@@ -350,11 +350,27 @@ fn nullable_int_at(row: &turso_core::Row, index: usize) -> Result<Option<i64>, L
 ///
 /// The dedup window tracks the event's own retention plus its topic's tombstone TTL rather than
 /// the log's: once its tombstone is deleted, nothing of the event is left for dedup, so its id is
-/// free to arrive again. That is only deterministic because eviction is log-anchored — see
+/// free to arrive again. An event that a chain purge evicts leaves no tombstone, so its id is
+/// free at once. That is only deterministic because eviction is log-anchored — see
 /// `docs/adr/0005-log-driven-ttl-eviction.md` and
 /// `docs/adr/0021-ttl-expiry-tombstones-an-event.md`.
 pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare(Sql::new("SELECT 1 FROM es_events WHERE id = ? LIMIT 1")?)?;
+    exists(conn, "SELECT 1 FROM es_events WHERE id = ? LIMIT 1", id)
+}
+
+/// Is a live event with this id stored? This is the condition under which [`insert_links`]
+/// records an edge to it.
+pub fn contains_live(conn: &Conn, id: &str) -> Result<bool, LimboError> {
+    exists(
+        conn,
+        "SELECT 1 FROM es_events WHERE id = ? AND deleted_by IS NULL LIMIT 1",
+        id,
+    )
+}
+
+/// Does `sql`, with `id` bound as its one parameter, return a row?
+fn exists(conn: &Conn, sql: &'static str, id: &str) -> Result<bool, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(sql)?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
@@ -1136,7 +1152,7 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// The pick (the `id IN (…)` subselect) has the spelling that
 /// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures; the statement around it
 /// is a `SELECT`, and the writes that follow go one id at a time. Neither half of
-/// it is cosmetic. **Bounded**, because the chunk runs on the single serial
+/// the pick's spelling is cosmetic. **Bounded**, because the chunk runs on the single serial
 /// applier, and an unbounded `DELETE` after a TTL reduction stalls the log for
 /// its whole duration. **Ordered by `(delete_after, id)`**, because members may
 /// legitimately differ in physical storage shape — so an unordered `LIMIT n`
@@ -1227,7 +1243,7 @@ pub fn chunk(
                 ttl
             }
         };
-        if ttl == 0 {
+        if !crate::storage::projection::keeps_tombstones(ttl) {
             deleted.push(id);
         } else {
             tombstoned.push((id, cutoff.saturating_add(ttl)));
@@ -1248,10 +1264,15 @@ pub fn chunk(
     Ok(own)
 }
 
+/// The stored headers of an event tombstone: an empty list.
+pub(crate) fn tombstone_headers() -> Vec<u8> {
+    serde_json::to_vec(&Headers::new()).expect("an empty header list is always serializable")
+}
+
 /// Step 1 of [`chunk`] for an event that its topic keeps a tombstone of: clear its headers, mark
 /// it deleted by the TTL time check, expiring at `delete_after`, and delete its link edges.
 fn tombstone(conn: &Conn, id: &str, delete_after: i64) -> Result<(), LimboError> {
-    let headers = serde_json::to_vec(&Headers::new()).expect("headers are always serializable");
+    let headers = tombstone_headers();
     let mut stmt = conn.prepare(Sql::new(
         "UPDATE es_events SET headers = ?, delete_after = ?, deleted_by = ? WHERE id = ?",
     )?)?;
@@ -1563,8 +1584,8 @@ pub fn chain_count(conn: &Conn, root: &str, link_key: &str) -> Result<u64, Limbo
 /// measures. Newest first by `(log_index, part)`: an edge is recorded only when its target is
 /// already stored, so every member is newer than the member it links to, and what a chunk leaves
 /// behind is still connected to the root. The root goes last. `ORDER BY`/`LIMIT` sit in a
-/// subselect for the same reason as in [`chunk`]. Edges of deleted events go by `ON DELETE
-/// CASCADE`.
+/// subselect because turso's translator refuses them directly on a `DELETE`; that is the design,
+/// not a fallback. Edges of deleted events go by `ON DELETE CASCADE`.
 ///
 /// As in [`chunk`], the same subselect first finds the doomed events so that their ranges in
 /// `es_bundles` are overwritten with [`SHRED_BYTE`], and a bundle that no event points into any

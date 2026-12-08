@@ -217,9 +217,9 @@ impl StateMachineStore {
                     "projection type {projection_type} has no table on this member"
                 )));
             }
-            let keep_tombstones = registry::lookup(&tx, projection_type.name())?
-                .is_some_and(|topic| topic.tombstone_ttl_millis != 0);
-            if projection::write_row(&tx, &projection_type, row.clone(), keep_tombstones)? {
+            let tombstone_ttl_millis = registry::lookup(&tx, projection_type.name())?
+                .map_or(0, |topic| topic.tombstone_ttl_millis);
+            if projection::write_row(&tx, &projection_type, row.clone(), tombstone_ttl_millis)? {
                 writes.push(ProjectionWrite::stored(projection_type, row, true));
             }
         }
@@ -1801,6 +1801,10 @@ pub(crate) mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("a tombstone without {name} was accepted"));
             assert!(matches!(err, ReceiveError::Malformed(_)), "{name}: {err}");
+            assert!(
+                err.to_string().contains(name.trim_end_matches(':')),
+                "{name}: {err}"
+            );
         }
     }
 

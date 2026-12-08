@@ -603,8 +603,7 @@ fn store_projection_entry(
             deleted_by: None,
         }
     };
-    let keep_tombstones = tombstone_ttl_millis != 0;
-    if !projection::write_row(conn, &projection_type, row.clone(), keep_tombstones)? {
+    if !projection::write_row(conn, &projection_type, row.clone(), tombstone_ttl_millis)? {
         return Ok(Ok(None));
     }
     writes.push(ProjectionWrite::stored(
@@ -1118,7 +1117,8 @@ fn run_evict_chunk(
     // The earlier progress events are summed before this chunk stores its own. The new event's
     // bytes reach `es_bundles` only when `write_bundle` runs, so `links_to` cannot read its body
     // yet. Its count is added here instead, under the same condition in which `links_to` would
-    // have found it: the event was stored, and so was the request that its link edge points to.
+    // have found it: the event was stored, and the request that its link edge points to is
+    // stored and live, since `insert_links` skips a tombstoned target.
     let earlier = if deleted == before {
         Some(recorded_total(conn, &purge.request_id)?)
     } else {
@@ -1134,7 +1134,7 @@ fn run_evict_chunk(
             evict::EvictTallyBody::new(&purge.request_id, deleted),
             writes,
         )?
-        && event_store::contains(conn, &purge.request_id)?;
+        && event_store::contains_live(conn, &purge.request_id)?;
     if let Some(earlier) = earlier {
         let total = if progress_counted {
             earlier.saturating_add(deleted)

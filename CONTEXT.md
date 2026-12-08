@@ -166,8 +166,9 @@ _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
 **Tombstone**:
 What is left of a projection row that has been deleted or has expired,
-or of an event that has expired, until its topic's `tombstoneTtlMillis` runs out. Readers
-never see a tombstone; checkpoints carry it. A topic whose
+or of an event that has expired, until its topic's
+`tombstoneTtlMillis` runs out. Readers never see a tombstone;
+checkpoints carry it. A topic whose
 `tombstoneTtlMillis` is `0` keeps none: the row or event is removed
 outright.
 For a projection row, a `projection-entry.deleted` leaves the delete's
@@ -183,7 +184,8 @@ stamp, with `ES_TTL_TIME_CHECK` as its `deleted_by`; its bytes are
 shredded, its headers cleared and its link edges deleted. The
 tombstone keeps dedup refusing the event's id, so the dedup window is
 the event's retention plus its topic's `tombstoneTtlMillis`
-(ADR 0021).
+(ADR 0021). An event that a chain purge evicts leaves no tombstone, so
+its id is free to arrive again at once.
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's

@@ -101,7 +101,7 @@ pub enum ProjectionWrite {
         row: ProjectionRow,
     },
     /// A `projection-entry.deleted` left a tombstone for row `id`, whether or not a live row was
-    /// there before it, or removed the row when its type keeps no tombstones; or a projection TTL
+    /// there before it, or removed the row when its type keeps no tombstones. Or a projection TTL
     /// chunk turned live row `id` into a tombstone, or removed it, with
     /// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`. `bypassed` says whether the delete was a
     /// bypassed write; a TTL chunk's never is.
@@ -294,16 +294,23 @@ pub fn upsert_row(
     Ok(true)
 }
 
-/// [`upsert_row`], where `keep_tombstones` says whether the type's tombstone TTL is above `0`.
-/// When it is `0` and `row` is a tombstone, no tombstone is written: the stored row, if there is
-/// one, is deleted instead, under the same guard. Returns whether the write won the guard.
+/// Whether a topic with this tombstone TTL keeps tombstones: `0` keeps none, so what would have
+/// become a tombstone, of an event or of a projection row, is deleted outright.
+pub fn keeps_tombstones(tombstone_ttl_millis: i64) -> bool {
+    tombstone_ttl_millis != 0
+}
+
+/// [`upsert_row`] for a type whose tombstone TTL is `tombstone_ttl_millis`. When the type keeps
+/// no tombstones (see [`keeps_tombstones`]) and `row` is a tombstone, no tombstone is written:
+/// the stored row, if there is one, is deleted instead, under the same guard. Returns whether
+/// the write won the guard.
 pub fn write_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,
-    keep_tombstones: bool,
+    tombstone_ttl_millis: i64,
 ) -> Result<bool, LimboError> {
-    if keep_tombstones || row.deleted_by.is_none() {
+    if keeps_tombstones(tombstone_ttl_millis) || row.deleted_by.is_none() {
         return upsert_row(conn, projection_type, row);
     }
     refuse_registry(projection_type)?;
@@ -364,7 +371,7 @@ pub fn expire(
     if !table_exists(conn, &table)? {
         return Ok(Err(NoSuchTable(table)));
     }
-    let keep_tombstones = tombstone_ttl_millis != 0;
+    let keep_tombstones = keeps_tombstones(tombstone_ttl_millis);
     let tombstone_delete_after = cutoff.saturating_add(tombstone_ttl_millis);
     let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
     let doomed_ids = format!(

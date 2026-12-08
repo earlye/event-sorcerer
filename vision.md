@@ -852,8 +852,8 @@ gets that status just for being foundational-*feeling*. In particular,
 the topic-metadata registry itself (what `topic.created` populates)
 isn't assumed to exist either. It self-registers in the same
 bootstrap bundle with `topic.created { name: "es_topics",
-asProjection: true, ttlMillis, tombstoneTtlMillis }`, the way any other `asProjection: true` topic
-would (Core model > Projections). It is special in one way: its name
+asProjection: true, ttlMillis, tombstoneTtlMillis }`, the way any
+other `asProjection: true` topic would (Core model > Projections). It is special in one way: its name
 is reserved, and only the bootstrap bundle can declare it
 (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 

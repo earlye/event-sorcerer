@@ -272,7 +272,8 @@ pub struct TopicCreated {
 }
 
 /// A `topic.changed` event's body. `ttl_millis` is required. `tombstone_ttl_millis` is optional:
-/// `None` keeps the topic's tombstone TTL. Neither may be `null`, because neither can be removed.
+/// `None` leaves the topic's tombstone TTL unchanged. Neither may be `null`, because neither can
+/// be removed.
 ///
 /// There is no `asProjection` or `consensus` field: neither can change after `topic.created`, and
 /// a body that carries one is refused rather than ignored.

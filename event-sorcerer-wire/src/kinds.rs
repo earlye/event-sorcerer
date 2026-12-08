@@ -19,8 +19,8 @@ use std::fmt;
 pub const TOPIC_CREATED: &str = "topic.created";
 
 /// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the
-/// group-topic. An absent `tombstoneTtlMillis` keeps the tombstone TTL. Neither TTL can be
-/// removed, so neither may be `null`.
+/// group-topic. An absent `tombstoneTtlMillis` leaves the topic's tombstone TTL unchanged.
+/// Neither TTL can be removed, so neither may be `null`.
 pub const TOPIC_CHANGED: &str = "topic.changed";
 
 /// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
