@@ -23,10 +23,8 @@ fix it.
 
 ### Root cause (mechanism confirmed; the single-thread cause in CI is inferred)
 
-The reproduction below confirmed the mechanism. That the single test thread
-is what pushed each transfer past 100 ms in CI is inferred, not shown: the
-CI stall was not reproduced. The per-attempt timings in the reproduction
-result support it.
+The reproduction below confirmed the mechanism, but the CI stall itself was
+not reproduced.
 
 openraft 0.9.24 gives each append-entries RPC a timeout equal to
 `heartbeat_interval`, which defaults to 100 ms for us
@@ -94,11 +92,12 @@ with temporary code that was not committed.
   | Single thread  | 75 ms / 163 ms            | 24-47 ms                       | 14-116 ms                    |
   | Multi-threaded | 27 ms / 27 ms             | 24-26 ms                       | about 2 ms                   |
 
-  Every attempt completed on the first try. The 163 ms attempt likely
-  succeeded because, on one thread, its round trip also counts time that
-  the leader's task waited to run after the response had arrived; openraft
-  checks the response before the timer. On a single thread the time
-  before the hand-off varied widely and came close to, or passed, the 100 ms
+  Every attempt completed on the first try, even the ones that took longer
+  than 100 ms. The 163 ms round trip and the 116 ms hand-off likely both
+  succeeded because, on one thread, the leader's timer cannot fire until
+  the leader's task runs again, and when it does, openraft checks for the
+  response before it checks the timer. On a single thread the time before
+  the hand-off varied widely and came close to, or passed, the 100 ms
   budget. On the multi-threaded runtime it stayed at about 2 ms.
 - The CI stall itself was not reproduced. CI will show whether the switch
   removes it.
@@ -110,8 +109,9 @@ with temporary code that was not committed.
    the same delay inside the log store's `append`. The first variant stalled
    and the control caught up, as expected. The delays were for the
    reproduction only and were not merged.
-2. Because the reproduction stalled, switch the cluster tests in
-   `api/tests/cluster.rs` from `#[tokio::test]` to
+2. Because the time from encode to hand-off was 14-116 ms on a single
+   thread and about 2 ms on the multi-threaded runtime, switch the cluster
+   tests in `api/tests/cluster.rs` from `#[tokio::test]` to
    `#[tokio::test(flavor = "multi_thread")]`. Keep the 20 s wait and the
    strict replication check as they are.
 3. File a separate issue for the weakness that remains: a large entry on a
@@ -126,7 +126,8 @@ with temporary code that was not committed.
   for a problem that appears only in CI today. The follow-up issue tracks it.
 - Switching the runtime without reproducing first: if the single test
   thread is not the real cause, the switch would only make the failure rarer
-  and harder to see.
+  and harder to see. The reproduction confirmed the mechanism but not the
+  cause in CI, so CI will show whether the single thread was the real cause.
 - Lowering `--max-bundle-bytes`, or splitting bundles: these address the
   slow-link case, which nothing hits today.
 
