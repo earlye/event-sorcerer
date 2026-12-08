@@ -49,3 +49,9 @@ Revisit once a projection write path exists.
   bypassed row? — A: The same as `bypass`: no promise that members
   hold the same rows. A consensus write still gains log durability and
   replay. No convergence machinery and no second source index.
+- Q: How does a write to an `optional` type choose? — A: A per-part
+  request header `es-consensus: bypass | required` (same name as the
+  stored marker). Absent means consensus. The header is a 400 on a
+  part whose type is `required` or `bypass`, even if the value
+  matches. Gate 1 validates only the value; the type-aware check
+  lives with `check_bypass`.
