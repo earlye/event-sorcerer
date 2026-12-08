@@ -13,14 +13,14 @@
 
 use std::fmt;
 
-/// Declares a topic: `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis?, consensus? }`,
-/// published on the group-topic. `tombstoneTtlMillis` and `consensus` are allowed only with
-/// `asProjection: true`.
+/// Declares a topic: `{ name, asProjection?, ttlMillis, tombstoneTtlMillis, consensus? }`,
+/// published on the group-topic. Both TTLs are required on every topic. `consensus` is allowed
+/// only with `asProjection: true`.
 pub const TOPIC_CREATED: &str = "topic.created";
 
 /// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the
-/// group-topic. A `null` `ttlMillis` clears the TTL. An absent `tombstoneTtlMillis` keeps the
-/// tombstone TTL and a `null` one clears it; it is allowed only on a projection type.
+/// group-topic. An absent `tombstoneTtlMillis` keeps the tombstone TTL. Neither TTL can be
+/// removed, so neither may be `null`.
 pub const TOPIC_CHANGED: &str = "topic.changed";
 
 /// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the

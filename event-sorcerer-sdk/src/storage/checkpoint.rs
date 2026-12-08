@@ -8,7 +8,8 @@
 //! document per `es_bundles` row, whose body is the row's bytes verbatim, overwritten ranges
 //! included, each followed by one document per event stored in it, which carries only the
 //! event's bookkeeping. The follower rebuilds each event's stored headers by parsing its range
-//! of the bundle's bytes (`bundle::part_headers`).
+//! of the bundle's bytes (`bundle::part_headers`). A tombstone's range is shredded, so its
+//! document carries its id, topic and kind instead, and its stored headers are an empty list.
 //!
 //! ```text
 //! Content-Length: <n>                                  the header document
@@ -36,6 +37,10 @@
 //! es-meta-part-end: <offset>
 //! es-meta-ingested-at: <ms>
 //! es-meta-delete-after: <ms>                           absent when the event is never evicted
+//! es-meta-event-deleted-by: <who>                      present only on a tombstone, with:
+//! es-meta-event-id: <id>
+//! es-meta-event-topic: <topic>
+//! es-meta-event-kind: <kind>
 //!
 //! Content-Length: <n>                                  one per projection row, by type, then id
 //! <the row's stored headers, in stored order>
@@ -162,6 +167,10 @@ pub const PROJECTION_TYPE: &str = "es-meta-projection-type";
 pub const PROJECTION_ID: &str = "es-meta-projection-id";
 pub const SOURCE_INDEX: &str = "es-meta-source-index";
 pub const DELETED_BY: &str = "es-meta-projection-deleted-by";
+pub const EVENT_DELETED_BY: &str = "es-meta-event-deleted-by";
+pub const EVENT_ID: &str = "es-meta-event-id";
+pub const EVENT_TOPIC: &str = "es-meta-event-topic";
+pub const EVENT_KIND: &str = "es-meta-event-kind";
 
 /// Bundles, with their events, per item of the leader's stream, and per read of its view; and
 /// projection rows per item.
@@ -356,6 +365,12 @@ impl Source {
                 meta.push(INGESTED_AT, event.ingested_at.to_string());
                 if let Some(delete_after) = event.delete_after {
                     meta.push(DELETE_AFTER, delete_after.to_string());
+                }
+                if let Some(deleted_by) = event.deleted_by {
+                    meta.push(EVENT_DELETED_BY, deleted_by);
+                    meta.push(EVENT_ID, event.id);
+                    meta.push(EVENT_TOPIC, event.topic);
+                    meta.push(EVENT_KIND, event.event_kind);
                 }
                 write_document(&mut out, &Headers::new(), &meta, &[]);
             }
@@ -696,7 +711,8 @@ impl CheckpointDocument for Document {
     }
 
     /// The event this document describes, which is stored in `stored_in`. Its stored headers are
-    /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them.
+    /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them. A
+    /// tombstone's are an empty list, and its id, topic and kind come from the document.
     fn event(self, stored_in: &BundleRow) -> Result<EventRow, ReceiveError> {
         let log_index: u64 = self.parsed(LOG_INDEX)?;
         if log_index != stored_in.log_index {
@@ -719,6 +735,24 @@ impl CheckpointDocument for Document {
                     stored_in.bytes.len()
                 ))
             })?;
+        let delete_after = match self.headers.get(DELETE_AFTER) {
+            None => None,
+            Some(_) => Some(self.parsed(DELETE_AFTER)?),
+        };
+        if let Some(deleted_by) = self.headers.get(EVENT_DELETED_BY) {
+            return Ok(EventRow {
+                id: self.meta(EVENT_ID)?.to_string(),
+                log_index,
+                part: self.parsed(PART)?,
+                topic: self.meta(EVENT_TOPIC)?.to_string(),
+                event_kind: self.meta(EVENT_KIND)?.to_string(),
+                headers: serde_json::to_vec(&Headers::new()).map_err(storage)?,
+                span,
+                ingested_at: self.parsed(INGESTED_AT)?,
+                delete_after,
+                deleted_by: Some(deleted_by.to_string()),
+            });
+        }
         let stored = bundle::part_headers(&stored_in.bytes, span).map_err(|e| {
             malformed(format!(
                 "the event at log index {log_index} does not parse from its bundle: {e}"
@@ -738,10 +772,8 @@ impl CheckpointDocument for Document {
             headers: serde_json::to_vec(&stored).map_err(storage)?,
             span,
             ingested_at: self.parsed(INGESTED_AT)?,
-            delete_after: match self.headers.get(DELETE_AFTER) {
-                None => None,
-                Some(_) => Some(self.parsed(DELETE_AFTER)?),
-            },
+            delete_after,
+            deleted_by: None,
         })
     }
 }

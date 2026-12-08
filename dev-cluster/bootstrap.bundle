@@ -16,5 +16,5 @@ es-id: 01a2f1c0-0000-7000-8000-000000000002
 es-topic: 2ed425bb-1165-4059-8188-37560e9bc427
 content-type: application/json
 
-{"name":"es_topics","asProjection":true}
+{"name":"es_topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}
 --es-dev-bootstrap--

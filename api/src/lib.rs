@@ -497,7 +497,7 @@ mod tests {
                 topic::TOPIC_CREATED,
                 GroupId::now_v7().to_string(),
                 topic,
-                r#"{"name":"es_topics","asProjection":true}"#,
+                r#"{"name":"es_topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
             )
         };
 

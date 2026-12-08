@@ -4267,7 +4267,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true}"#,
+                    r#"{"name":"es_topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4341,8 +4341,8 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         .expect("the registry has a row for health");
     assert_eq!(
         (entry.ttl_millis, entry.tombstone_ttl_millis),
-        (None, None),
-        "health is declared with no TTL and no tombstone TTL"
+        (i64::MAX, i64::MAX),
+        "health is declared with rows and tombstones that are in effect never evicted"
     );
     assert!(
         !leader()
@@ -4483,7 +4483,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es_topics","asProjection":true}"#,
+                    r#"{"name":"es_topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4615,10 +4615,17 @@ async fn declare_bypassed_widgets(addr: &str) {
         addr,
         GROUP,
         &[
-            created(serde_json::json!({ "name": topic::REGISTRY_TYPE, "asProjection": true })),
+            created(serde_json::json!({
+                "name": topic::REGISTRY_TYPE,
+                "asProjection": true,
+                "ttlMillis": 0,
+                "tombstoneTtlMillis": 0,
+            })),
             created(serde_json::json!({
                 "name": common::WIDGETS,
                 "asProjection": true,
+                "ttlMillis": i64::MAX,
+                "tombstoneTtlMillis": i64::MAX,
                 "consensus": "bypass",
             })),
         ],

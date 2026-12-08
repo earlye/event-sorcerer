@@ -13,7 +13,9 @@
 //! ([`read_stored_rows`], [`count_stored_rows`]).
 //!
 //! A row that passes its type's TTL becomes a tombstone too, left by the TTL time check
-//! ([`expire`], ADR 0018), and a tombstone that passes the type's tombstone TTL is deleted.
+//! ([`expire`], ADR 0018), and a tombstone that passes the type's tombstone TTL is deleted. A
+//! type whose tombstone TTL is `0` keeps no tombstones: a delete or an expiry removes the row
+//! outright ([`write_row`], [`expire`]; ADR 0021).
 //!
 //! A table has an `id` primary key and a nullable `delete_after`, indexed with `id` for
 //! [`expire`]'s `(delete_after, id)` order.
@@ -99,7 +101,8 @@ pub enum ProjectionWrite {
         row: ProjectionRow,
     },
     /// A `projection-entry.deleted` left a tombstone for row `id`, whether or not a live row was
-    /// there before it, or a projection TTL chunk turned live row `id` into a tombstone, with
+    /// there before it, or removed the row when its type keeps no tombstones; or a projection TTL
+    /// chunk turned live row `id` into a tombstone, or removed it, with
     /// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`. `bypassed` says whether the delete was a
     /// bypassed write; a TTL chunk's never is.
     Deleted {
@@ -291,6 +294,33 @@ pub fn upsert_row(
     Ok(true)
 }
 
+/// [`upsert_row`], where `keep_tombstones` says whether the type's tombstone TTL is above `0`.
+/// When it is `0` and `row` is a tombstone, no tombstone is written: the stored row, if there is
+/// one, is deleted instead, under the same guard. Returns whether the write won the guard.
+pub fn write_row(
+    conn: &Conn,
+    projection_type: &ProjectionType,
+    row: ProjectionRow,
+    keep_tombstones: bool,
+) -> Result<bool, LimboError> {
+    if keep_tombstones || row.deleted_by.is_none() {
+        return upsert_row(conn, projection_type, row);
+    }
+    refuse_registry(projection_type)?;
+    if stored_source_index(conn, projection_type, &row.id)?
+        .is_some_and(|stored| stored >= row.source_index)
+    {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "DELETE FROM {} WHERE id = ?",
+        projection_type.table()
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(row.id))?;
+    stmt.run_ignore_rows()?;
+    Ok(true)
+}
+
 /// Why a projection TTL chunk could not run: its type has no table here, and therefore on no
 /// member, since table existence is apply-visible. That is what lets `apply()` turn it into a
 /// rejection rather than an error.
@@ -313,11 +343,11 @@ impl std::fmt::Display for NoSuchTable {
 /// `event_store::probe`, which the TTL driver uses to decide whether a chunk has work.
 ///
 /// A live row becomes a tombstone that keeps its own source index, with
-/// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`, expiring `tombstone_ttl_millis` after `cutoff`
-/// or never, and is returned as a [`ProjectionWrite::Deleted`] in that order. A tombstone is
-/// deleted and not returned. The rows are picked before any is changed, so a chunk never deletes
-/// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
-/// yet due at this cutoff.
+/// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`, expiring `tombstone_ttl_millis` after `cutoff`,
+/// saturating, and is returned as a [`ProjectionWrite::Deleted`] in that order. With a
+/// `tombstone_ttl_millis` of `0` the live row is deleted instead, and still returned. A tombstone
+/// is deleted and not returned. The rows are picked before any is changed, so a chunk never
+/// deletes a tombstone that it made.
 ///
 /// A missing table is a [`NoSuchTable`]. Passing the registry's own type is an error, not a
 /// rejection, so a caller inside `apply()` must refuse the registry first, as
@@ -327,14 +357,15 @@ pub fn expire(
     projection_type: &ProjectionType,
     cutoff: i64,
     max_events: u64,
-    tombstone_ttl_millis: Option<i64>,
+    tombstone_ttl_millis: i64,
 ) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
     refuse_registry(projection_type)?;
     let table = projection_type.table();
     if !table_exists(conn, &table)? {
         return Ok(Err(NoSuchTable(table)));
     }
-    let tombstone_delete_after = tombstone_ttl_millis.map(|ttl| cutoff.saturating_add(ttl));
+    let keep_tombstones = tombstone_ttl_millis != 0;
+    let tombstone_delete_after = cutoff.saturating_add(tombstone_ttl_millis);
     let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
     let doomed_ids = format!(
         "SELECT id FROM {table} \
@@ -353,23 +384,30 @@ pub fn expire(
         Ok(())
     })?;
     drop(stmt);
+    let only_tombstones = if keep_tombstones {
+        format!(" AND NOT ({LIVE})")
+    } else {
+        String::new()
+    };
     conn.execute(Sql::new(format!(
-        "DELETE FROM {table} WHERE id IN ({doomed_ids}) AND NOT ({LIVE})"
+        "DELETE FROM {table} WHERE id IN ({doomed_ids}){only_tombstones}"
     ))?)?;
 
     let mut writes = Vec::new();
     for (id, source_index) in expired {
-        put_row(
-            conn,
-            projection_type,
-            ProjectionRow::tombstone(
-                id.clone(),
-                source_index,
-                bundle::ES_TTL_TIME_CHECK,
-                tombstone_delete_after,
-                false,
-            ),
-        )?;
+        if keep_tombstones {
+            put_row(
+                conn,
+                projection_type,
+                ProjectionRow::tombstone(
+                    id.clone(),
+                    source_index,
+                    bundle::ES_TTL_TIME_CHECK,
+                    Some(tombstone_delete_after),
+                    false,
+                ),
+            )?;
+        }
         writes.push(ProjectionWrite::Deleted {
             projection_type: projection_type.clone(),
             id,

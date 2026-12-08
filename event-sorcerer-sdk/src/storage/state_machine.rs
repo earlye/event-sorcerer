@@ -194,7 +194,7 @@ impl StateMachineStore {
     }
 
     /// Stores rows of bypassed writes that the leader pushed, through the ordering guard and
-    /// without recomputing anything, in one transaction, and announces each row that won the
+    /// without recomputing anything but whether the type keeps tombstones, in one transaction, and announces each row that won the
     /// guard once it commits. A row whose type has no table here, because this member has not
     /// applied the type's `topic.created`, stores none of them: the error names the type, and
     /// this member lacks the rows until it next installs a checkpoint.
@@ -211,7 +211,9 @@ impl StateMachineStore {
                     "projection type {projection_type} has no table on this member"
                 )));
             }
-            if projection::upsert_row(&tx, &projection_type, row.clone())? {
+            let keep_tombstones = registry::lookup(&tx, projection_type.name())?
+                .is_some_and(|topic| topic.tombstone_ttl_millis != 0);
+            if projection::write_row(&tx, &projection_type, row.clone(), keep_tombstones)? {
                 writes.push(ProjectionWrite::stored(projection_type, row, true));
             }
         }
@@ -1682,6 +1684,80 @@ pub(crate) mod tests {
         assert_eq!(edges(&target).await, expected);
     }
 
+    /// Every `es_events` row of `store`, tombstones included, in position order.
+    async fn event_rows(store: &StateMachineStore) -> Vec<event_store::EventRow> {
+        let conn = store.db.read().await.expect("read guard");
+        event_store::read_page(&conn, event_store::EVENTS_TABLE, None, u64::MAX).expect("rows")
+    }
+
+    /// An event tombstone is state: a checkpoint carries it, although its bytes are shredded, so
+    /// the member that installs it still refuses the expired event's id.
+    #[tokio::test]
+    async fn event_tombstones_round_trip_through_a_checkpoint() {
+        let mut source = open(&scratch_storage());
+        let declare = leader_stamped(vec![
+            control(
+                uuid::Uuid::nil(),
+                crate::group_config::GROUP_CREATED,
+                serde_json::json!({}),
+            ),
+            control(
+                uuid::Uuid::from_bytes([100; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": crate::topic::REGISTRY_TYPE,
+                    "asProjection": true,
+                    "ttlMillis": 0,
+                    "tombstoneTtlMillis": 0,
+                }),
+            ),
+            control(
+                uuid::Uuid::from_bytes([101; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": "snapshot-test",
+                    "ttlMillis": 10,
+                    "tombstoneTtlMillis": 60_000,
+                }),
+            ),
+        ]);
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "1000100");
+        source
+            .apply([
+                entry(1, declare),
+                entry(2, leader_stamped(vec![event(7, "expires")])),
+                entry(3, bundle::encode(&chunk)),
+            ])
+            .await
+            .expect("apply");
+        let rows = event_rows(&source).await;
+        let tombstone = rows.last().expect("the tombstone");
+        assert_eq!(tombstone.id, uuid::Uuid::from_bytes([7; 16]).to_string());
+        assert_eq!(
+            tombstone.deleted_by.as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK)
+        );
+
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+
+        assert_eq!(event_rows(&target).await, rows);
+        assert_eq!(
+            target.read_events().await.expect("read"),
+            source.read_events().await.expect("read")
+        );
+        let responses = target
+            .apply([entry(4, leader_stamped(vec![event(7, "again")]))])
+            .await
+            .expect("apply");
+        assert_eq!(responses[0].parts[0].outcome, Outcome::Duplicate);
+    }
+
     fn evict_request(n: u8, root: u8) -> Part<'static> {
         crate::evict::request_bundle(
             uuid::Uuid::from_bytes([n; 16]).to_string(),
@@ -1881,7 +1957,12 @@ pub(crate) mod tests {
             control(
                 uuid::Uuid::from_bytes([100; 16]),
                 crate::topic::TOPIC_CREATED,
-                serde_json::json!({ "name": crate::topic::REGISTRY_TYPE, "asProjection": true }),
+                serde_json::json!({
+                    "name": crate::topic::REGISTRY_TYPE,
+                    "asProjection": true,
+                    "ttlMillis": 0,
+                    "tombstoneTtlMillis": 0,
+                }),
             ),
             control(
                 uuid::Uuid::from_bytes([101; 16]),
@@ -1890,6 +1971,7 @@ pub(crate) mod tests {
                     "name": "widgets",
                     "asProjection": true,
                     "ttlMillis": 60_000,
+                    "tombstoneTtlMillis": i64::MAX,
                     "consensus": "bypass",
                 }),
             ),
@@ -2150,14 +2232,24 @@ pub(crate) mod tests {
             control(
                 uuid::Uuid::from_bytes([100; 16]),
                 crate::topic::TOPIC_CREATED,
-                serde_json::json!({ "name": crate::topic::REGISTRY_TYPE, "asProjection": true }),
+                serde_json::json!({
+                    "name": crate::topic::REGISTRY_TYPE,
+                    "asProjection": true,
+                    "ttlMillis": 0,
+                    "tombstoneTtlMillis": 0,
+                }),
             ),
         ];
         for (n, name) in projection_types.iter().enumerate() {
             parts.push(control(
                 uuid::Uuid::from_bytes([101 + n as u8; 16]),
                 crate::topic::TOPIC_CREATED,
-                serde_json::json!({ "name": name, "asProjection": true, "ttlMillis": 60_000 }),
+                serde_json::json!({
+                    "name": name,
+                    "asProjection": true,
+                    "ttlMillis": 60_000,
+                    "tombstoneTtlMillis": i64::MAX,
+                }),
             ));
         }
         leader_stamped(parts)
@@ -2295,7 +2387,7 @@ pub(crate) mod tests {
                 .lookup_topic("widgets")
                 .await
                 .expect("lookup")
-                .and_then(|entry| entry.ttl_millis),
+                .map(|entry| entry.ttl_millis),
             Some(60_000)
         );
         assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
