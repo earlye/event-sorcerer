@@ -331,8 +331,12 @@ subscription starts with leave it out, and only checkpoints carry it,
 because it is state. A tombstone expires by its type's own
 `tombstoneTtlMillis` (set by `topic.created`, changed by
 `topic.changed`), counted from the delete's ingestion and independent
-of the type's `ttlMillis`; without one it is kept forever. A row that
-passes its type's `ttlMillis` becomes a tombstone too. That tombstone
+of the type's `ttlMillis`. Every topic has one: a very large value
+keeps tombstones in effect forever, and `0` keeps none, so a delete
+removes the row outright
+(`docs/adr/0023-ttl-expiry-tombstones-an-event.md`). A row that
+passes its type's `ttlMillis` becomes a tombstone too (or is removed,
+when the type's `tombstoneTtlMillis` is `0`). That tombstone
 keeps the row's own `es-source-index`, and its `tombstoneTtlMillis`
 counts from the TTL chunk that made it. Subscribers hear of it as a
 delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
@@ -848,9 +852,10 @@ gets that status just for being foundational-*feeling*. In particular,
 the topic-metadata registry itself (what `topic.created` populates)
 isn't assumed to exist either. It self-registers in the same
 bootstrap bundle with `topic.created { name: "es.topics",
-asProjection: true }`, the way any other `asProjection: true` topic
-would (Core model > Projections). It is special in one way: its name
-is reserved, and only the bootstrap bundle can declare it
+asProjection: true, ttlMillis, tombstoneTtlMillis }`, the way any
+other `asProjection: true` topic would (Core model > Projections). It
+is special in one way: its name is reserved, and only the bootstrap
+bundle can declare it
 (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
 **Learners are intended to be fully supported, not deferred — but not

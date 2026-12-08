@@ -164,6 +164,10 @@ open and correct one expectation it carried.
   Amended by `0018-ttl-expiry-tombstones-a-projection-row.md`: the
   projection chunk turns an expired live row into a tombstone, which
   it announces as a delete, and deletes only expired tombstones.
+  Amended by `0023-ttl-expiry-tombstones-an-event.md`: the events
+  chunk does the same for events, so the dedup window is now the
+  event's retention plus its topic's `tombstoneTtlMillis`, not the
+  retention alone.
 - **`generational-archival` is reconciled**, discharging the
   consequence above that left it inconsistent. It needs no promotion
   once re-scoped to move **bytes, not rows**: keeping the row leaves

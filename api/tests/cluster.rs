@@ -6,6 +6,12 @@
 //! HTTP and its writes and reads through `/ws/v1` (not just in-process node method calls), and the
 //! 3-node test publishes and reads some of its events the same way, so the handlers in
 //! `api/src/routes/` get exercised end to end, not only the node methods they delegate to.
+//!
+//! Every test runs on a multi-threaded runtime, so that one node's blocking Turso calls are unlikely
+//! to delay another node's append-entries transfer. If a large transfer takes longer than
+//! openraft's per-call timeout (`heartbeat_interval`) on every resend, the follower stays behind
+//! for good. See
+//! `issues/resolved/resolved-01a24dff-7c78-7346-8119-47284d1866f5-large-bundle-replication-stalls.md`.
 
 use std::path::Path;
 use std::str::FromStr as _;
@@ -249,7 +255,7 @@ async fn spawn_node_with_options(
     })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn three_node_convergence_and_leader_failover() {
     let dir = tempfile::tempdir().expect("tempdir");
     // Deliberately non-homogeneous prefixes across the 3 peers — proves `raft_router`'s mount
@@ -477,7 +483,7 @@ async fn read_all(nodes: &[TestNode]) -> Vec<Vec<StoredEvent>> {
     out
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn single_member_mode_commits_immediately() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_node(
@@ -582,7 +588,7 @@ async fn single_member_mode_commits_immediately() {
     assert_eq!(applied[2].body, b"second");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn spawn_bootstrap_forms_a_cluster_from_peer_urls_alone() {
     // Exercises `api::spawn_bootstrap` and `cli::GroupSpec` directly — the actual production
     // `main.rs`/`--group`/`--bootstrap-group` join path — rather than the in-process
@@ -661,7 +667,7 @@ fn voters(node: &TestNode) -> std::collections::BTreeSet<Uuid> {
 /// storage and mints an id when it is fresh, then the node opens with that id. On restart the
 /// same call returns the recorded id. Opening the storage under any other id is refused, so a
 /// node cannot reuse a log and vote that were recorded under a different id.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_node_keeps_the_id_its_storage_records() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("a");
@@ -733,7 +739,7 @@ async fn a_restarted_node_keeps_the_id_its_storage_records() {
 /// still in the membership. Its peers keep sending RAFT requests for the old id to that URL. The
 /// node must refuse them, rather than answer for a member whose vote and log it does not have,
 /// and the remaining two members must keep the group writable.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id() {
     let dir = tempfile::tempdir().expect("tempdir");
     let c_root = dir.path().join("c");
@@ -828,7 +834,7 @@ async fn a_wiped_member_at_the_same_url_refuses_requests_for_its_old_id() {
 /// entries that reach one peer or for an entry that reaches this instance itself. Bootstrap must
 /// then fail, naming the entry, before it initializes anything, rather than form a group with
 /// fewer members than `--group` lists.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn spawn_bootstrap_fails_when_two_entries_reach_one_member() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19901, &dir.path().join("a"), "/raft").await;
@@ -860,7 +866,7 @@ fn assert_uninitialized(node: &TestNode) {
 
 /// Bootstrap keeps waiting for a peer that is not up yet, as it must when every node of a
 /// cluster starts at once, and finishes once the peer appears.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19905, &dir.path().join("a"), "/raft").await;
@@ -887,7 +893,7 @@ async fn spawn_bootstrap_waits_for_a_peer_that_is_not_up_yet() {
 
 /// A peer that answers `/cluster/{group}/metrics` without an `id` is not an event-sorcerer api,
 /// and waiting will not change that, so bootstrap fails at once and names the entry.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn spawn_bootstrap_fails_when_a_peer_reports_no_member_id() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19903, &dir.path().join("a"), "/raft").await;
@@ -930,7 +936,7 @@ async fn bootstrap_error(node: &TestNode, urls: &[impl AsRef<str>]) -> anyhow::E
     .expect_err("bootstrap must fail")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn cluster_init_rejects_an_invalid_peer_url() {
     // Proves `Node::new`'s validation is actually wired into the HTTP boundary, not just the
     // CLI's `GroupSpec::from_str` — a bare struct-literal regression here would silently accept
@@ -959,7 +965,7 @@ async fn cluster_init_rejects_an_invalid_peer_url() {
 /// test can observe of that: eviction happens only once a chunk entry is proposed and applied,
 /// and when it does, all three members agree — including the follower that never ran the driver
 /// loop and never consulted its own clock about the cutoff.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = vec![
@@ -1194,7 +1200,7 @@ async fn spawn_single_member_with(
 /// half — that a `group.configured` event setting the ceiling actually gets it stamped. Without
 /// this, deleting the stamp block in `submit_bundle` would leave every test green while every
 /// event in the group silently took its requested retention instead of the ceiling.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_configured_governing_ttl_reaches_the_stored_event() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ceiling = 1_000u64;
@@ -1250,7 +1256,7 @@ async fn a_configured_governing_ttl_reaches_the_stored_event() {
 /// The cluster TTL test seeds a single expired row, so the loop's continuation, the per-pass
 /// bound, and the convergence claim are all unexercised by it — replacing the `while` with an
 /// `if` would leave it green.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_ttl_pass_is_bounded_and_successive_passes_converge() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19703, &dir.path().join("a"), None).await;
@@ -1298,7 +1304,7 @@ async fn a_ttl_pass_is_bounded_and_successive_passes_converge() {
 /// This is the state *every* projection type is in today, since nothing creates
 /// `{type}_projections` tables yet. If the probe reported work here, each pass would spend its
 /// whole per-pass budget on entries that come back rejected, forever.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_configured_but_unbuilt_projection_type_proposes_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19704, &dir.path().join("a"), None).await;
@@ -1335,7 +1341,7 @@ fn topic_control(
 /// taken newest first, they would be evicted. `metrics` gets one recalculation into the past, and
 /// its event must be gone after the same pass, which fails if the sweeps run before the
 /// recalculations.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19709, &dir.path().join("a"), None).await;
@@ -1352,17 +1358,27 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                     serde_json::json!({
                         "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
                         "asProjection": true,
+                        "ttlMillis": 0,
+                        "tombstoneTtlMillis": 0,
                     }),
                 ),
                 topic_control(
                     &node.node,
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
-                    serde_json::json!({ "name": "orders" }),
+                    serde_json::json!({
+                        "name": "orders",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
                 ),
                 topic_control(
                     &node.node,
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
-                    serde_json::json!({ "name": "metrics" }),
+                    serde_json::json!({
+                        "name": "metrics",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
                 ),
             ],
         ))
@@ -1395,7 +1411,7 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                 event_sorcerer_sdk::topic::TOPIC_CHANGED,
                 serde_json::json!({
                     "name": topic,
-                    "ttlMillis": null,
+                    "ttlMillis": i64::MAX,
                     "recalculateExisting": { "mode": "absolute", "deleteAfter": delete_after },
                 }),
             )))
@@ -1443,7 +1459,7 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
 
 /// A large recalculation proposes at most the per-pass bound of chunks, so the eviction sweeps
 /// still get their turn, and the next pass carries on where it stopped.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_ttl_pass_bounds_its_recalculation_chunks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19712, &dir.path().join("a"), None).await;
@@ -1459,12 +1475,18 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
                     serde_json::json!({
                         "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
                         "asProjection": true,
+                        "ttlMillis": 0,
+                        "tombstoneTtlMillis": 0,
                     }),
                 ),
                 topic_control(
                     &node.node,
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
-                    serde_json::json!({ "name": "orders" }),
+                    serde_json::json!({
+                        "name": "orders",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
                 ),
             ],
         ))
@@ -1491,7 +1513,7 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
             event_sorcerer_sdk::topic::TOPIC_CHANGED,
             serde_json::json!({
                 "name": "orders",
-                "ttlMillis": null,
+                "ttlMillis": i64::MAX,
                 "recalculateExisting": { "mode": "absolute", "deleteAfter": 4_000_000_000_000i64 },
             }),
         )))
@@ -1528,7 +1550,7 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
 /// A Gate 2 rejection is a *successful* publish carrying a per-part verdict. The `rejected` error
 /// comes only from the checks that run before anything is proposed: the limits, the decoder, the
 /// allow-list and Gate 1.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19705, &dir.path().join("a"), None).await;
@@ -1588,7 +1610,7 @@ async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
 /// The publish handler collects the document's `es-*` headers into the outer block. If it dropped
 /// this one, a rejected part would take its bundle-mates down, and a partial-success submission
 /// would silently become a total rollback.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn es_atomic_false_survives_the_publish_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19706, &dir.path().join("a"), None).await;
@@ -1654,7 +1676,7 @@ async fn es_atomic_false_survives_the_publish_path() {
 /// accepts**, on every member, permanently, while the node starts normally and each publish is
 /// answered without an error but with every part `rejected`. Clamping is what keeps the round
 /// trip total.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the_group() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19707, &dir.path().join("a"), Some(&u64::MAX.to_string())).await;
@@ -1696,7 +1718,7 @@ async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the
 /// The limit is taken from the CLI parser rather than from the constant, so that this covers the
 /// default that the parser produces. The wiring in `main.rs` is repeated here by hand, not
 /// exercised.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
     use clap::Parser as _;
 
@@ -1820,7 +1842,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
 /// answered with a 400 that names the RPC, and never reaches openraft. The request names this
 /// member, so that the target check passes and the body is what is refused. A checkpoint is
 /// refused for the vote that it lacks, before its body is read.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_peer_request_that_cannot_be_decoded_gets_a_400() {
     let dir = tempfile::tempdir().expect("tempdir");
     let member = spawn_single_member(19711, &dir.path().join("a"), None).await;
@@ -1852,7 +1874,7 @@ async fn a_peer_request_that_cannot_be_decoded_gets_a_400() {
 /// Checkpoints are taken every few entries and keep no log behind them, so the leader purges
 /// the entries that the stopped member missed. That member can then only catch up from a
 /// checkpoint, which also has to replace the state it already held.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lagging_member_catches_up_from_a_streamed_checkpoint() {
     let dir = tempfile::tempdir().expect("tempdir");
     let checkpoints = CheckpointPolicy {
@@ -2022,7 +2044,7 @@ async fn spawn_with_gated_follower(
 /// A follower that has not applied a projection type's `topic.created` takes a `projections`
 /// subscribe to the type. It sends `current-rows` and `caught-up` with no rows between them,
 /// and then the type's rows once it catches up (ADR 0017).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe() {
     let dir = tempfile::tempdir().expect("tempdir");
     let gate = Arc::new(AtomicBool::new(false));
@@ -2096,7 +2118,7 @@ async fn a_lagging_follower_sends_the_rows_of_a_type_created_after_the_subscribe
 /// checkpoint, so the follower can only catch up by installing that checkpoint. The install
 /// carries the `topic.created` without a registry write on the feed, so only the lookup that
 /// follows the install can end the subscription with `wrong-kind` (ADR 0017).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_checkpoint_install_ends_a_subscription_whose_kind_it_contradicts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let gate = Arc::new(AtomicBool::new(false));
@@ -2172,7 +2194,7 @@ fn linked_event(id: Uuid, body: &[u8], key: &str, target: Uuid) -> Part<'static>
 /// purge loop then proposes chunks until one leaves the chain empty, and every member, the
 /// followers included, ends with the same store: the chain gone, the distractor kept, the
 /// request, progress and completion events identical, and no ongoing purge left.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
     let dir = tempfile::tempdir().expect("tempdir");
     let nodes = vec![
@@ -2291,7 +2313,7 @@ async fn a_chain_purge_is_driven_by_the_log_and_converges_across_members() {
 ///
 /// The request ids are chosen so that id order is the reverse of log order: a loop that picked
 /// purges by request id, rather than by the request's position, would start on the wrong chain.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn purges_run_in_request_order_and_a_pass_is_bounded() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member(19708, &dir.path().join("a"), None).await;
@@ -2398,7 +2420,7 @@ async fn eviction_cleanup_over_http(addr: &str) -> serde_json::Value {
 /// the entry that completed it, so no member's log still holds a bundle that carried an evicted
 /// event, and each member's eviction-cleanup route reports a `purged_through` at or past that
 /// entry's log index.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn every_member_compacts_its_log_past_a_completed_purge() {
     let dir = tempfile::tempdir().expect("tempdir");
     let roots = ["a", "b", "c"].map(|name| dir.path().join(name));
@@ -2759,7 +2781,7 @@ async fn wait_for_voters(node: &TestNode, expected: &std::collections::BTreeSet<
 ///
 /// The recovered member must hold the events written before the wipe and while it was out, must
 /// serve them over `/ws/v1`, and must count toward the quorum.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ports = [19161, 19162, 19163];
@@ -2894,7 +2916,7 @@ async fn a_wiped_member_is_recovered_under_a_new_id_through_the_admin_routes() {
 /// The texts matched here, in the follower test and in the no-leader test come from openraft
 /// 0.9's error messages, so an openraft upgrade that rewords them fails these assertions without
 /// a change in behaviour.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19171, &dir.path().join("a"), "/raft").await;
@@ -2944,7 +2966,7 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
 ///
 /// Promotion is tested on a fresh node `d`, before any voter is removed. A removed node that is
 /// still running can depose the leader when it is re-added, so the test never re-adds one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19184, &dir.path().join("a"), "/raft").await;
@@ -3001,7 +3023,7 @@ async fn voter_routes_are_idempotent_and_show_a_mistyped_id_as_still_a_voter() {
 /// Only the leader can change the membership. A follower answers `add-learner`, `remove-voters`
 /// and `promote-learners` with a 307 whose `Location` is the same route on the leader and whose
 /// text names the leader. It changes nothing itself.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn membership_routes_at_a_follower_redirect_to_the_leader() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19191, &dir.path().join("a"), "/raft").await;
@@ -3059,7 +3081,7 @@ async fn membership_routes_at_a_follower_redirect_to_the_leader() {
 /// Only `add-learner` reaches that case here. openraft checks a voter change against this node's
 /// membership before it checks for a leader, and such a node has no voters and no learners, so
 /// `promote-learners` and `remove-voters` fail that check first and answer 400.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn add_learner_without_a_known_leader_is_unavailable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let lone = spawn_node(19195, &dir.path().join("lone"), "/raft").await;
@@ -3098,7 +3120,7 @@ async fn add_learner_without_a_known_leader_is_unavailable() {
 /// - Repeating the request with the right `base_url` does not replace the recorded one, so it
 ///   gets another 504, which names the recorded URL and the one that was asked for.
 /// - The id refused with 409 can then be added with a node that answers under it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn add_learner_checks_that_it_can_reach_the_learner() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19174, &dir.path().join("a"), "/raft").await;
@@ -3257,7 +3279,7 @@ async fn add_learner_checks_that_it_can_reach_the_learner() {
 /// it got, and promotes nothing, even though the voters could commit the change without it. A
 /// second learner in the same request that has caught up is not named, and is not promoted
 /// either.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn promote_learners_refuses_a_learner_that_has_gone_away() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19141, &dir.path().join("a"), "/raft").await;
@@ -3307,7 +3329,7 @@ async fn promote_learners_refuses_a_learner_that_has_gone_away() {
 /// Meanwhile the leader removes itself, and the route answers 307 or 503 well before its 10 s
 /// wait runs out, so the operator repeats the request on the new leader. The learner stays
 /// recorded.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn add_learner_stops_waiting_when_its_node_stops_being_the_leader() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19146, &dir.path().join("a"), "/raft").await;
@@ -3366,7 +3388,7 @@ async fn add_learner_stops_waiting_when_its_node_stops_being_the_leader() {
 /// as a learner. It reports `ServerState::Learner`, which openraft uses for any node that is not a
 /// voter, and it has no leader. The remaining members elect a leader between themselves and keep
 /// committing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn remove_voters_can_remove_the_leader_itself() {
     let dir = tempfile::tempdir().expect("tempdir");
     let a = spawn_node(19181, &dir.path().join("a"), "/raft").await;
@@ -3469,7 +3491,7 @@ async fn post_init_bundle(
 /// `/cluster/{group}/init` with a bootstrap bundle creates the group and submits the bundle, and
 /// the bundle's `group.configured` lands in the group configuration. Calling it again on the
 /// created group does nothing, so the bundle is never announced twice.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn init_with_a_bootstrap_bundle_submits_it_once() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_node(19950, &dir.path().join("a"), "/raft").await;
@@ -3528,7 +3550,7 @@ async fn init_with_a_bootstrap_bundle_submits_it_once() {
 
 /// A bootstrap bundle whose `group.created` names another group is refused with a 400 before
 /// anything is initialized, so a copied file cannot create a group with no recorded name.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn init_refuses_a_bundle_that_creates_another_group() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_node(19951, &dir.path().join("a"), "/raft").await;
@@ -3548,7 +3570,7 @@ async fn init_refuses_a_bundle_that_creates_another_group() {
 /// `--bootstrap-group <group>=<bundle-path>`: bootstrap reads the file, creates the group and
 /// submits it. Run again, as on a restart with the flag still set, it does nothing, even with the
 /// file gone.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn spawn_bootstrap_submits_the_bundle_file_only_when_it_creates_the_group() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_node(19952, &dir.path().join("a"), "/raft").await;
@@ -3593,7 +3615,7 @@ async fn spawn_bootstrap_submits_the_bundle_file_only_when_it_creates_the_group(
 }
 
 /// A bundle file copied from another deployment stops bootstrap before it creates the group.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn spawn_bootstrap_refuses_a_bundle_file_for_another_group() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_node(19953, &dir.path().join("a"), "/raft").await;
@@ -3628,7 +3650,7 @@ async fn spawn_bootstrap_refuses_a_bundle_file_for_another_group() {
 
 /// A bundle file whose `group.configured` part Gate 2 would reject stops bootstrap before it
 /// creates the group, rather than creating a group whose bundle is then rejected as a whole.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn spawn_bootstrap_refuses_a_bundle_file_that_gate_2_would_reject() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_node(19959, &dir.path().join("a"), "/raft").await;
@@ -3686,7 +3708,7 @@ async fn spawn_bootstrap_refuses_a_bundle_file_that_gate_2_would_reject() {
 
 /// A group refused before the router is built still gets its RAFT mount, so a peer is told why
 /// with a 503 rather than getting a 404.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_routes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let addr = "127.0.0.1:19960";
@@ -3745,7 +3767,7 @@ async fn a_group_refused_before_the_router_is_built_answers_503_on_its_raft_rout
 
 /// One instance, one server, two independent groups: each group's routes reach its own node, an
 /// event written to one is not in the other, and a group the instance does not run is a 404.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn two_groups_on_one_server_are_routed_independently() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
@@ -3932,7 +3954,7 @@ async fn spawn_multi_group_server(
 /// Two servers that both run two groups: each group replicates over its own RAFT mount, between
 /// that group's own nodes. One server creates both groups from `--group`-style peer entries, and
 /// the bootstrap bundle it submits for the first group reaches the other member too.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn two_groups_replicate_independently_between_two_servers() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
@@ -4025,7 +4047,7 @@ async fn two_groups_replicate_independently_between_two_servers() {
 /// A node with no state for a group that a peer already runs has lost its storage. Bootstrap must
 /// refuse that group rather than create a second one with the same id, and stop serving it, while
 /// the node's other group keeps running.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn bootstrap_refuses_a_group_that_a_peer_reports_initialized() {
     let dir = tempfile::tempdir().expect("tempdir");
     let other = Uuid::now_v7();
@@ -4165,7 +4187,7 @@ async fn post_event(
 
 /// A narrowed allow-list refuses a bundle with a kind it does not match, whole, before anything
 /// is proposed: a single event, and a multipart bundle where only one part is disallowed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member_with(
@@ -4244,7 +4266,7 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind() {
 }
 
 /// The allow-list skips a part with no kind and leaves it to Gate 1, which refuses it.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_part_with_no_kind_passes_the_allow_list_and_is_refused_by_gate_1() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member_with(
@@ -4277,7 +4299,7 @@ async fn a_part_with_no_kind_passes_the_allow_list_and_is_refused_by_gate_1() {
 /// A list holding only `*` lets through an ordinary kind and `events.evict_immediately`, a
 /// client-facing kind on the reserved `es.evict` topic. The `api` binary installs no list at
 /// all for `*` (see `Cli::event_kind_allow_list`); this covers an embedder that installs one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_allow_all_kind_list_allows_everything() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member_with(
@@ -4324,7 +4346,7 @@ async fn stored_kinds(node: &TestNode) -> Vec<String> {
 /// The TTL and purge loops propose their chunks through `submit_bundle`, not through
 /// `POST /events/v1/{group}` or `/ws/v1`, and `apply()` writes the purge's progress and completion
 /// events itself. So a list that refuses the internal kinds from clients leaves both loops working.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
     let dir = tempfile::tempdir().expect("tempdir");
     let node = spawn_single_member_with(
@@ -4408,7 +4430,7 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
 /// real `POST /events/v1/{group}` route, and the leader's health projector declares the
 /// `metrics.health` projection type and keeps a row for every member in it.
 /// `a_followers_health_projector_writes_through_the_leader` covers a follower run with `on`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     use event_sorcerer_sdk::storage::projection::ProjectionWrite;
     use event_sorcerer_sdk::topic;
@@ -4480,7 +4502,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4554,8 +4576,8 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         .expect("the registry has a row for health");
     assert_eq!(
         (entry.ttl_millis, entry.tombstone_ttl_millis),
-        (None, None),
-        "health is declared with no TTL and no tombstone TTL"
+        (i64::MAX, i64::MAX),
+        "health is declared with rows and tombstones that are in effect never evicted"
     );
     assert!(
         !leader()
@@ -4653,7 +4675,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
 /// `api::metrics::start` on every member, with `--health-projector on` for one follower and
 /// `off` for the other members: the follower's declaration of the `metrics.health` projection type and
 /// its health rows reach the leader over the real `POST /events/v1/{group}` route.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_followers_health_projector_writes_through_the_leader() {
     use event_sorcerer_sdk::topic::ProjectionType;
     use event_sorcerer_sdk_metrics::HealthRecord;
@@ -4706,7 +4728,7 @@ async fn a_followers_health_projector_writes_through_the_leader() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4771,7 +4793,7 @@ async fn a_followers_health_projector_writes_through_the_leader() {
 /// Metrics run from the moment a group has a leader, but write nothing until the group is
 /// bootstrapped, so a bootstrap bundle that arrives several sampling intervals later is still the
 /// group's first application entry and may declare the topic registry (ADR 0013).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() {
     use event_sorcerer_sdk::topic;
     use event_sorcerer_sdk_metrics::METRICS_SAMPLED;
@@ -4819,7 +4841,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4863,7 +4885,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
 
 /// In a group whose first entry did not declare the topic registry, the health projector stays
 /// idle: it declares nothing, writes nothing, and does not keep submitting entries to the log.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn without_a_topic_registry_the_health_projector_stays_idle() {
     use event_sorcerer_sdk::topic;
     use event_sorcerer_sdk_metrics::HEALTH_TOPIC;
@@ -4956,10 +4978,17 @@ async fn declare_bypassed_widgets(addr: &str) {
         addr,
         GROUP,
         &[
-            created(serde_json::json!({ "name": topic::REGISTRY_TYPE, "asProjection": true })),
+            created(serde_json::json!({
+                "name": topic::REGISTRY_TYPE,
+                "asProjection": true,
+                "ttlMillis": 0,
+                "tombstoneTtlMillis": 0,
+            })),
             created(serde_json::json!({
                 "name": common::WIDGETS,
                 "asProjection": true,
+                "ttlMillis": i64::MAX,
+                "tombstoneTtlMillis": i64::MAX,
                 "consensus": "bypass",
             })),
         ],
@@ -5028,7 +5057,7 @@ fn stored_consensus(
 /// answers 503 to a bypassed write, and a bundle that mixes a bypass part with another part is
 /// refused with 400 even when it is not atomic. A bundle of only bypass parts lands whole on
 /// every member.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut nodes = Vec::new();
