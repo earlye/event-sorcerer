@@ -97,7 +97,7 @@ pub(crate) fn publish_document(req: &str, group: GroupId, events: &[Publishable]
     out
 }
 
-/// The `subscribe` document. `consumer` is sent only on a subscription to events.
+/// The `subscribe` document for the events in `scope`, read as `consumer`.
 pub(crate) fn subscribe_document(
     sub: &str,
     group: GroupId,
@@ -105,24 +105,10 @@ pub(crate) fn subscribe_document(
     scope: &Scope,
     options: &SubscribeOptions,
 ) -> Vec<u8> {
-    let mut meta = Headers::new();
-    meta.push(socket::OP, socket::OP_SUBSCRIBE);
-    meta.push(socket::SUB, sub.to_string());
-    meta.push(socket::GROUP, group.to_string());
-    match scope {
-        Scope::Topic(topic) => {
-            meta.push(socket::KIND, socket::KIND_EVENTS);
-            meta.push(socket::CONSUMER, consumer.to_string());
-            meta.push(socket::TOPIC, topic.clone());
-        }
-        Scope::Projection(projection_type) => {
-            meta.push(socket::KIND, socket::KIND_PROJECTIONS);
-            meta.push(socket::TOPIC, projection_type.clone());
-        }
-        Scope::WholeGroup => {
-            meta.push(socket::KIND, socket::KIND_EVENTS);
-            meta.push(socket::CONSUMER, consumer.to_string());
-        }
+    let mut meta = subscribe_meta(sub, group, socket::KIND_EVENTS);
+    meta.push(socket::CONSUMER, consumer.to_string());
+    if let Scope::Topic(topic) = scope {
+        meta.push(socket::TOPIC, topic.clone());
     }
     if let Some(since) = &options.since {
         meta.push(socket::SINCE, since.index.to_string());
@@ -142,6 +128,22 @@ pub(crate) fn subscribe_document(
         meta.push(socket::LENGTH, length.to_string());
     }
     control_document(meta)
+}
+
+/// The `subscribe` document for the rows of `projection_type`.
+pub(crate) fn subscribe_rows_document(sub: &str, group: GroupId, projection_type: &str) -> Vec<u8> {
+    let mut meta = subscribe_meta(sub, group, socket::KIND_PROJECTIONS);
+    meta.push(socket::TOPIC, projection_type.to_string());
+    control_document(meta)
+}
+
+fn subscribe_meta(sub: &str, group: GroupId, kind: &'static str) -> Headers<'static> {
+    let mut meta = Headers::new();
+    meta.push(socket::OP, socket::OP_SUBSCRIBE);
+    meta.push(socket::SUB, sub.to_string());
+    meta.push(socket::GROUP, group.to_string());
+    meta.push(socket::KIND, kind);
+    meta
 }
 
 pub(crate) fn unsubscribe_document(sub: &str) -> Vec<u8> {
@@ -447,18 +449,23 @@ mod tests {
         assert_eq!(doc.headers.get(socket::CONSUMER), Some(nil.as_str()));
         assert!(!doc.headers.contains(socket::TOPIC));
         assert!(!doc.headers.contains(socket::SINCE));
+    }
 
-        let doc = Document::parse(&subscribe_document(
-            "s3",
-            group(),
-            Uuid::nil(),
-            &Scope::Projection("widgets".to_string()),
-            &SubscribeOptions::default(),
-        ))
-        .expect("a document");
-        assert_eq!(doc.headers.get(socket::KIND), Some("projections"));
-        assert_eq!(doc.headers.get(socket::TOPIC), Some("widgets"));
-        assert!(!doc.headers.contains(socket::CONSUMER));
+    #[test]
+    fn a_subscribe_to_rows_names_its_projection_type_and_no_consumer() {
+        let doc = Document::parse(&subscribe_rows_document("s3", group(), "widgets"))
+            .expect("a document");
+        let content: Vec<_> = doc.content().collect();
+        assert_eq!(
+            content,
+            [
+                ("es-meta-op", "subscribe"),
+                ("es-meta-sub", "s3"),
+                ("es-meta-group", GROUP),
+                ("es-meta-kind", "projections"),
+                ("es-meta-topic", "widgets"),
+            ]
+        );
     }
 
     #[test]

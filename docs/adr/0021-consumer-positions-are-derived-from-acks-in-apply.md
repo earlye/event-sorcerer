@@ -30,10 +30,16 @@ Settled while grilling durable consumers
 
 - Acking out of order skips events on resume: a client that acks 10
   before 9 resumes after 10. The client SDK's `notify_to` handles
-  events in order, so only callers of `ack()` who skip ahead are
-  affected.
+  events in order, so a caller loses events on resume only if it acks
+  an event after leaving an earlier one unacked: by calling `ack()` out
+  of order, or by returning `None` from a `notify_to` callback and then
+  acking a later event.
 - An ack followed later by a nack of an earlier event does not move
   the position back. Bringing nacked events back is redelivery's job,
   not resume's.
 - The position is log-determined, so every member holds the same row
   after applying the same entries, and a replay rebuilds it.
+- An ack that is applied after its event expired or was purged from
+  the log finds no position to look up, so it moves nothing, like an
+  ack of an event that was never in the log. The consumer resumes
+  before that event; delivery is at least once.

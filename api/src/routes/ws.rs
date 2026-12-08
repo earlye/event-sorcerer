@@ -109,10 +109,10 @@
 //!
 //! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
 //! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
-//! It takes no bounds: `since`,
-//! `since-part`, `until` or `length` on it is `malformed`. The server attaches the subscription
-//! to the group's live feed of applied projection writes first, then sends `current-rows`, then
-//! the current rows in `es-id` order, a page at a time. After each page it sends the writes that
+//! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`. The
+//! server attaches the subscription to the group's live feed of applied projection writes first,
+//! then sends `current-rows`, then the current rows in `es-id` order, a page at a time. After
+//! each page it sends the writes that
 //! the feed holds for rows already sent, and drops those for rows still to come, which a later
 //! page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
 //! sent as a document shaped like the `projection-entry.upserted` that wrote it
@@ -637,7 +637,7 @@ impl Connection {
             Kind::Projections => {
                 let projection_type = match entry.and_then(|entry| entry.projection_type) {
                     Some(projection_type) => projection_type,
-                    None => ProjectionType::new_or_registry(topic).map_err(|e| {
+                    None => ProjectionType::new_or_reserved(topic).map_err(|e| {
                         error_document(
                             Code::Malformed,
                             about,
@@ -661,7 +661,7 @@ impl Connection {
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         let about = Some(About::Sub(id));
         let consumer = required(doc, CONSUMER, about)?;
-        let consumer = uuid::Uuid::parse_str(consumer.trim()).map_err(|_| {
+        let consumer = bundle::parse_consumer(consumer).ok_or_else(|| {
             error_document(
                 Code::Malformed,
                 about,
@@ -1707,7 +1707,7 @@ fn required<'d>(doc: &'d Document, name: &str, about: Option<About>) -> Result<&
     })
 }
 
-/// Where `consumer`'s subscriptions start: after its row in the consumer positions, as this member
+/// Where `consumer`'s subscriptions start: after its row in `es.consumers`, as this member
 /// has applied it, or at the start of the log when it has none.
 async fn consumer_position(
     node: &EventSorcererNode,

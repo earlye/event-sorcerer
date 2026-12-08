@@ -727,8 +727,8 @@ impl EventSorcererNode {
             .and_then(|entry| entry.projection_type))
     }
 
-    /// Every projection type that the topic registry lists, the registry itself included. A
-    /// local read.
+    /// Every projection type that the topic registry lists, the registry itself included, and
+    /// `es.consumers` once an ack has created its table. A local read.
     pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {
         self.state_machine.projection_types().await
     }

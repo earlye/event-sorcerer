@@ -118,6 +118,13 @@ pub const ES_CONSENSUS_BYPASS: &str = "bypass";
 /// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
 pub const ES_CONSUMER: &str = "es-consumer";
 
+/// The consumer that an [`ES_CONSUMER`] or `es-meta-consumer` value names, if it is a UUID.
+/// Gate 1, `apply()` and the WebSocket's subscribe all parse a consumer with it, so that they
+/// agree on which values name which consumer.
+pub fn parse_consumer(value: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(value.trim()).ok()
+}
+
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
 /// `rejected`.
 pub const ES_OUTCOME: &str = "es-outcome";

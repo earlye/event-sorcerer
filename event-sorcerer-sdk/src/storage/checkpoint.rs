@@ -856,7 +856,7 @@ where
     let projection_types = contents
         .projection_types
         .iter()
-        .map(|name| ProjectionType::new_or_registry(name.as_str()).map_err(malformed))
+        .map(|name| ProjectionType::new_or_reserved(name.as_str()).map_err(malformed))
         .collect::<Result<Vec<_>, _>>()?;
 
     let through = {

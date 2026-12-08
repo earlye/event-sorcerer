@@ -84,8 +84,9 @@ pub const CONSUMERS_TYPE: &str = "es.consumers";
 pub const CONSUMERS_TABLE: &str = "es_consumers_projections";
 
 /// The body of a [`CONSUMERS_TYPE`] row: the group-log position of the highest event that the
-/// consumer acked, which a subscription would take as `since` and `since-part`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// consumer acked, which a subscription would take as `since` and `since-part`. Positions order
+/// by `index`, then `part`, as the log does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ConsumerPosition {
     pub index: u64,
     pub part: u32,
@@ -160,7 +161,7 @@ impl ProjectionType {
 
     /// [`Self::new`], except that [`REGISTRY_TYPE`] is accepted as the registry, and
     /// [`CONSUMERS_TYPE`] as the consumer positions.
-    pub fn new_or_registry(name: impl Into<String>) -> Result<Self, String> {
+    pub fn new_or_reserved(name: impl Into<String>) -> Result<Self, String> {
         let name = name.into();
         if name == REGISTRY_TYPE {
             return Ok(Self::registry());
@@ -177,6 +178,12 @@ impl ProjectionType {
 
     pub fn is_consumers(&self) -> bool {
         self.0 == CONSUMERS_TYPE
+    }
+
+    /// Whether only `apply()` writes this type: [`REGISTRY_TYPE`] or [`CONSUMERS_TYPE`]. Neither
+    /// takes guarded writes, and neither one's rows expire.
+    pub fn is_reserved(&self) -> bool {
+        self.is_registry() || self.is_consumers()
     }
 
     pub fn name(&self) -> &str {
@@ -249,11 +256,12 @@ impl TopicCreatedBody {
     /// - a `ttlMillis` or `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`;
     /// - a `tombstoneTtlMillis`, or `consensus: "bypass"`, without `asProjection: true`;
     /// - `consensus: "bypass"` on [`REGISTRY_TYPE`];
-    /// - with `asProjection: true`, a name that [`ProjectionType::new_or_registry`] refuses;
+    /// - with `asProjection: true`, a name that [`ProjectionType::new_or_reserved`] refuses;
     /// - [`REGISTRY_TYPE`] without `asProjection: true`.
     ///
     /// Whether [`REGISTRY_TYPE`] may be declared here depends on the rest of the bundle, so it
-    /// is not checked here.
+    /// is not checked here. [`CONSUMERS_TYPE`] passes too: Gate 1 refuses a declaration of it,
+    /// and `apply()` refuses one that reaches the log.
     pub fn decode(body: &[u8]) -> Result<TopicCreated, String> {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CREATED} body: {e}"))?;
@@ -277,7 +285,7 @@ impl TopicCreatedBody {
             }
         }
         let projection_type = if body.as_projection {
-            Some(ProjectionType::new_or_registry(body.name.as_str())?)
+            Some(ProjectionType::new_or_reserved(body.name.as_str())?)
         } else if body.name == REGISTRY_TYPE {
             return Err(format!(
                 "{REGISTRY_TYPE} is reserved for the topic registry, which is a projection type"
@@ -460,10 +468,10 @@ mod tests {
             assert!(check_projection_type_name(bad).is_err(), "{bad:?}");
         }
         assert!(ProjectionType::new(REGISTRY_TYPE).is_err());
-        assert!(ProjectionType::new_or_registry(REGISTRY_TYPE)
+        assert!(ProjectionType::new_or_reserved(REGISTRY_TYPE)
             .expect("the registry")
             .is_registry());
-        assert!(ProjectionType::new_or_registry("es_other").is_err());
+        assert!(ProjectionType::new_or_reserved("es_other").is_err());
     }
 
     #[test]
@@ -476,7 +484,7 @@ mod tests {
     fn the_consumer_positions_are_reserved_and_have_a_plain_table_name() {
         assert!(check_projection_type_name(CONSUMERS_TYPE).is_err());
         assert!(ProjectionType::new(CONSUMERS_TYPE).is_err());
-        let consumers = ProjectionType::new_or_registry(CONSUMERS_TYPE).expect("es.consumers");
+        let consumers = ProjectionType::new_or_reserved(CONSUMERS_TYPE).expect("es.consumers");
         assert_eq!(consumers, ProjectionType::consumers());
         assert!(consumers.is_consumers());
         assert!(!consumers.is_registry());

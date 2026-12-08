@@ -2081,9 +2081,9 @@ subscription id and publish request id that the client chose,
 `es-meta-kind` (`events` or `projections`, required on every
 `subscribe`) says whether a subscription wants events or a projection
 type's rows, `es-meta-consumer` (required on every `events`
-subscription) names the consumer it reads as, and `es-meta-since` (with `es-meta-since-part` to start
-partway through an entry), `es-meta-until` and `es-meta-length` bound a
-subscription.
+subscription) names the consumer it reads as, and `es-meta-since`
+(with `es-meta-since-part` to start partway through an entry),
+`es-meta-until` and `es-meta-length` bound a subscription.
 
 - **The client sends** `subscribe` (no `es-meta-topic` means the whole
   group, and needs `es-meta-kind: events`), `unsubscribe`, and

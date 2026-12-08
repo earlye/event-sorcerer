@@ -221,7 +221,7 @@ async fn publishes_then_reads_back_through_a_subscription_and_acks() {
     );
 }
 
-/// A consumer's next subscription starts after the last event that it acked, and its acks name
+/// A consumer's next subscription starts after the highest event that it acked, and its acks name
 /// it. A `since` overrides that for one subscription.
 #[tokio::test]
 async fn a_consumer_resumes_after_what_it_acked() {
@@ -243,7 +243,7 @@ async fn a_consumer_resumes_after_what_it_acked() {
     let mut first = connection
         .subscribe(group(), consumer, "resume", Default::default())
         .expect("subscribe");
-    assert_eq!(first.consumer(), consumer);
+    assert_eq!(first.consumer(), Some(consumer));
     let mut acks = connection
         .subscribe(group(), Uuid::now_v7(), es::ACKS_TOPIC, Default::default())
         .expect("subscribe");
@@ -500,12 +500,7 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
         .expect("applied");
 
     let mut widgets = connection
-        .subscribe(
-            group(),
-            Uuid::now_v7(),
-            es::Scope::Projection("widgets".into()),
-            Default::default(),
-        )
+        .subscribe_rows(group(), "widgets")
         .expect("subscribe");
     assert_eq!(
         next(&mut widgets).await,
@@ -617,12 +612,7 @@ async fn a_notifier_publishes_only_the_follow_ons_of_a_projection_row() {
         .subscribe(group(), Uuid::now_v7(), "derived", Default::default())
         .expect("subscribe");
     let notifier = connection
-        .subscribe(
-            group(),
-            Uuid::now_v7(),
-            es::Scope::Projection("widgets".into()),
-            Default::default(),
-        )
+        .subscribe_rows(group(), "widgets")
         .expect("subscribe")
         .notify_to(|event| match event {
             es::Event::System(_) => Some((

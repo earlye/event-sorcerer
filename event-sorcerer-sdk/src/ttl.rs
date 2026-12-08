@@ -215,7 +215,7 @@ impl TtlManager {
             .collect();
         // Registry rows and consumer positions never expire, so their tables are not swept.
         for listed in self.node.projection_types().await? {
-            if listed.is_registry() || listed.is_consumers() {
+            if listed.is_reserved() {
                 continue;
             }
             if !tables.iter().any(|(name, _)| name == listed.name()) {

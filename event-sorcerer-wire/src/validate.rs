@@ -426,13 +426,20 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// [`super::ES_CONSENSUS`], that no `projection-entry.upserted` carries [`ES_DELETED_BY`], that
 /// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], that a part is of kind [`ACK`] or
 /// [`NACK`] exactly when it is on [`ACKS_TOPIC`], that a part carries a UUID [`ES_CONSUMER`]
-/// exactly when it is of kind [`ACK`] or [`NACK`], and that no part is on [`CONSUMERS_TYPE`].
-/// Adding a check here cannot change how an
-/// existing log entry replays. A new check goes here, not in [`structural_checks`].
+/// exactly when it is of kind [`ACK`] or [`NACK`], that the outer message carries no
+/// [`ES_CONSUMER`], and that no part is on [`CONSUMERS_TYPE`]. Adding a check here cannot change
+/// how an existing log entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
     out.extend(crate::topic::gate_one_checks(bundle));
+    // A consumer belongs to one ack, so it goes on that ack's part. Here, and not in
+    // `PART_ONLY_HEADERS`, so that a logged entry replays as before.
+    if bundle.headers.contains(ES_CONSUMER) {
+        out.push(Rejection::bundle(format!(
+            "{ES_CONSUMER} describes one event and belongs on a part, not on the outer message"
+        )));
+    }
 
     for (index, part) in bundle.parts.iter().enumerate() {
         for name in GATE_ONE_OUTER_ONLY_HEADERS {
@@ -471,24 +478,25 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                 ));
             }
             // Every ack names the consumer whose position it moves, and nothing else names one.
-            match part.headers.get(ES_CONSUMER) {
-                None if is_ack_kind(kind) => out.push(Rejection::part(
-                    index,
-                    format!("{ES_EVENT_KIND} {kind} needs {ES_CONSUMER}"),
-                )),
-                Some(consumer)
-                    if is_ack_kind(kind) && uuid::Uuid::parse_str(consumer.trim()).is_err() =>
-                {
-                    out.push(Rejection::part(
+            if is_ack_kind(kind) {
+                match part.headers.get(ES_CONSUMER) {
+                    None => out.push(Rejection::part(
                         index,
-                        format!("{ES_CONSUMER} must be a UUID, got {consumer:?}"),
-                    ));
+                        format!("{ES_EVENT_KIND} {kind} needs {ES_CONSUMER}"),
+                    )),
+                    Some(consumer) if crate::parse_consumer(consumer).is_none() => {
+                        out.push(Rejection::part(
+                            index,
+                            format!("{ES_CONSUMER} must be a UUID, got {consumer:?}"),
+                        ));
+                    }
+                    Some(_) => {}
                 }
-                Some(_) if !is_ack_kind(kind) => out.push(Rejection::part(
+            } else if part.headers.contains(ES_CONSUMER) {
+                out.push(Rejection::part(
                     index,
                     format!("{ES_CONSUMER} is accepted only on kinds {ACK} and {NACK}"),
-                )),
-                _ => {}
+                ));
             }
         }
         // Only `apply()` writes the consumer positions, from acks.
@@ -1035,6 +1043,23 @@ mod tests {
                 "{kind}: {report}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_a_consumer_on_the_outer_message() {
+        let mut headers = Headers::new();
+        headers.push(ES_CONSUMER, uuid::Uuid::now_v7().to_string());
+        let bundle = Bundle::new(
+            headers,
+            vec![ack_part("ack", ACKS_TOPIC), ack_part("nack", ACKS_TOPIC)],
+        );
+        let report = check(&bundle).expect_err("should reject");
+        assert!(
+            report
+                .to_string()
+                .contains("es-consumer describes one event and belongs on a part"),
+            "{report}"
+        );
     }
 
     #[test]

@@ -77,9 +77,9 @@ pub enum Freshness {
 const CORE_PREFIX: &str = "es_";
 
 /// Tables under [`CORE_PREFIX`] that `apply()` or a checkpoint receive creates when it first needs
-/// them, so a db may or may not hold them: the topic registry's table, the consumer positions'
-/// table, and the staging table for a checkpoint's projection rows. A user projection type can
-/// never name a table under the prefix (`crate::topic::check_projection_type_name`).
+/// them, so a db may or may not hold them: the topic registry's table, the table of
+/// `es.consumers`, and the staging table for a checkpoint's projection rows. A user projection
+/// type can never name a table under the prefix (`crate::topic::check_projection_type_name`).
 const OPTIONAL_CORE_TABLES: &[&str] = &[
     crate::topic::REGISTRY_TABLE,
     crate::topic::CONSUMERS_TABLE,

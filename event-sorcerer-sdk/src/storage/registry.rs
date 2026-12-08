@@ -114,7 +114,7 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
         return Ok(None);
     };
     let projection_type = if row.as_projection {
-        Some(ProjectionType::new_or_registry(row.name.as_str()).map_err(|e| corrupt(topic, e))?)
+        Some(ProjectionType::new_or_reserved(row.name.as_str()).map_err(|e| corrupt(topic, e))?)
     } else {
         None
     };
@@ -187,7 +187,7 @@ pub fn projection_types(conn: &Conn) -> Result<Vec<ProjectionType>, LimboError> 
                 serde_json::from_slice(&row.body).map_err(|e| corrupt(&row.id, e))?;
             if body.as_projection {
                 out.push(
-                    ProjectionType::new_or_registry(body.name.as_str())
+                    ProjectionType::new_or_reserved(body.name.as_str())
                         .map_err(|e| corrupt(&row.id, e))?,
                 );
             }

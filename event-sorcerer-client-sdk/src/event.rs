@@ -132,8 +132,10 @@ pub enum ErrorCode {
     UnknownSub,
     /// The subscription fell too far behind, and was dropped.
     Lagged,
-    /// The subscription's [`Scope`](crate::Scope) contradicts its topic: an events scope for a
-    /// projection type, or [`Scope::Projection`](crate::Scope::Projection) for an event topic.
+    /// The subscription contradicts its topic: a subscription to events, from
+    /// [`Connection::subscribe`](crate::Connection::subscribe), names a projection type, or one
+    /// to rows, from [`Connection::subscribe_rows`](crate::Connection::subscribe_rows), names an
+    /// event topic.
     WrongKind,
     /// The server failed.
     Internal,
@@ -491,7 +493,7 @@ pub fn delete_projection_entry(
 /// delivered event under [`ACKED_LINK`], naming the subscription's consumer in the header
 /// `es-consumer`, with an empty body. Follow-on events travel in the same bundle, after it, on
 /// their own topics, so that they commit with it or not at all. When the server applies an ack, it
-/// raises the consumer's position to the acked event's, so that the consumer's next subscription
+/// raises the consumer's position to the acked event's if that is higher, so that the consumer's next subscription
 /// starts after it. A nack does not move the position, and nothing redelivers a nacked event yet.
 ///
 /// The server accepts an ack or a nack only on `es.acks`, and nothing else there, so a

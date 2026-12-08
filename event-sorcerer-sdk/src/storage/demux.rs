@@ -391,7 +391,7 @@ fn apply_ack(
     let consumer = part
         .headers
         .get(bundle::ES_CONSUMER)
-        .and_then(|value| uuid::Uuid::parse_str(value.trim()).ok());
+        .and_then(bundle::parse_consumer);
     let acked = event_store::links_in(&part.headers)
         .into_iter()
         .find(|(key, _)| key == bundle::kinds::ACKED_LINK)
@@ -404,7 +404,13 @@ fn apply_ack(
         return Ok(outcome);
     };
     let Some((acked_index, acked_part)) = event_store::position_of(conn, &acked)? else {
+        // Never in the log, or expired or purged before this ack applied.
+        tracing::debug!(%consumer, %acked, ack_index = entry.log_index, "ack of an event not in the store moves no position");
         return Ok(outcome);
+    };
+    let acked = topic::ConsumerPosition {
+        index: acked_index,
+        part: acked_part,
     };
     let consumers = ProjectionType::consumers();
     let id = consumer.to_string();
@@ -413,7 +419,7 @@ fn apply_ack(
         let stored: topic::ConsumerPosition = serde_json::from_slice(&row.body).map_err(|e| {
             LimboError::ConversionError(format!("corrupt consumer position {id:?}: {e}"))
         })?;
-        if (stored.index, stored.part) >= (acked_index, acked_part) {
+        if stored >= acked {
             return Ok(outcome);
         }
     }
@@ -421,11 +427,8 @@ fn apply_ack(
     headers.push(bundle::CONTENT_TYPE, "application/json");
     let headers = serde_json::to_vec(&headers)
         .map_err(|e| LimboError::ConversionError(format!("consumer position headers: {e}")))?;
-    let body = serde_json::to_vec(&topic::ConsumerPosition {
-        index: acked_index,
-        part: acked_part,
-    })
-    .map_err(|e| LimboError::ConversionError(format!("consumer position body: {e}")))?;
+    let body = serde_json::to_vec(&acked)
+        .map_err(|e| LimboError::ConversionError(format!("consumer position body: {e}")))?;
     let row = ProjectionRow {
         id,
         source_index: entry.log_index,
@@ -837,7 +840,7 @@ fn run_projection_chunk(
             ttl::PROJECTION_ENTRY_TTL_CHUNK
         )));
     };
-    // Not the registry: its rows never expire, and only `apply()`'s topic events change it.
+    // Not the registry or `es.consumers`: their rows never expire, and only `apply()` writes them.
     let projection_type = match ProjectionType::new(projection_type) {
         Ok(projection_type) => projection_type,
         Err(e) => return Ok(Outcome::Rejected(e)),
@@ -2354,7 +2357,17 @@ mod tests {
             .headers
             .set(bundle::ES_EVENT_KIND, topic::PROJECTION_ENTRY_UPSERTED);
         upsert.headers.push(bundle::ES_SOURCE_INDEX, "1");
-        let outcomes = apply(&db, 3, &stamped(non_atomic(vec![plain, upsert]), None));
+        let mut delete = event(&id(12), topic::CONSUMERS_TYPE, "");
+        delete
+            .headers
+            .set(bundle::ES_EVENT_KIND, topic::PROJECTION_ENTRY_DELETED);
+        delete.headers.push(bundle::ES_SOURCE_INDEX, "1");
+        delete.headers.push(bundle::ES_DELETED_BY, id(13));
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(non_atomic(vec![plain, upsert, delete]), None),
+        );
         assert!(verdicts(&outcomes).iter().all(rejected), "{outcomes:?}");
         assert!(!has_table(&db, topic::CONSUMERS_TABLE));
         assert_eq!(stored(&db).len(), 3);
@@ -4015,6 +4028,28 @@ mod tests {
         };
         assert!(reason.contains(topic::REGISTRY_TYPE), "{reason}");
         assert!(registry_row(&db, topic::REGISTRY_TYPE).is_some());
+    }
+
+    /// Consumer positions never expire, and only acks move them, so a projection TTL chunk may
+    /// not name `es.consumers`: it is rejected, and the stored position stays.
+    #[test]
+    fn a_projection_chunk_for_the_consumer_positions_is_rejected() {
+        let db = store_with_events_to_ack();
+        apply(&db, 3, &stamped(Bundle::single(ack(10, &id(3))), None));
+        let before = consumer_position(&db, CONSUMER);
+        assert!(before.is_some());
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection(topic::CONSUMERS_TYPE, 10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "500");
+        let result = apply(&db, 4, &bundle::encode(&chunk));
+        let Outcome::Rejected(reason) = &result[0].outcome else {
+            panic!("expected a rejection, got {:?}", result[0]);
+        };
+        assert!(reason.contains(topic::CONSUMERS_TYPE), "{reason}");
+        assert_eq!(consumer_position(&db, CONSUMER), before);
     }
 
     /// `apply()` checks names itself, for an entry that never passed Gate 1.

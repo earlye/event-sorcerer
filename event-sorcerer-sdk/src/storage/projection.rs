@@ -162,10 +162,10 @@ fn deleted_by_value(deleted_by: Option<String>) -> Value {
     deleted_by.map_or(Value::Null, Value::build_text)
 }
 
-/// Refuses a guarded write to the registry's table or to the consumer positions'. Only `apply()`
-/// writes them: the registry through `registry::write`, and the consumer positions from acks.
+/// Refuses a guarded write to the registry's table or to `es.consumers`. Only `apply()` writes
+/// them: the registry through `registry::write`, and `es.consumers` from acks.
 fn refuse_reserved(projection_type: &ProjectionType) -> Result<(), LimboError> {
-    if projection_type.is_registry() || projection_type.is_consumers() {
+    if projection_type.is_reserved() {
         return Err(LimboError::ConversionError(format!(
             "{projection_type} is written only by apply()"
         )));

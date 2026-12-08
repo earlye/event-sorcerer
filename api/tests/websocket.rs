@@ -1689,6 +1689,32 @@ async fn an_events_subscription_resumes_after_its_consumers_position() {
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
 }
 
+/// A position partway through an entry resumes partway through it: after an ack of part 1 of a
+/// three-part entry, the consumer's next subscription starts at part 2.
+#[tokio::test]
+async fn a_consumer_resumes_partway_through_an_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let (_, ids) = server.publish_bundle("orders", 3).await;
+    ack(&server, &consumer, &ids[1]).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "resumed"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &consumer),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "resumed", &ids[2]);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
 /// `es.consumers` reads like any projection type: a consumer's row holds the position of the
 /// highest event that it acked, and a nack does not move it.
 #[tokio::test]
