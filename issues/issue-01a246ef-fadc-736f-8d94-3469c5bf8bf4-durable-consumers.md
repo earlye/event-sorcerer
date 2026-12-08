@@ -70,3 +70,10 @@ holds it.
   events on its own (timers, leader-only work, a parking place), which
   is new server-driven behaviour; positions are derived state built on
   mechanisms that already exist.
+- Q: What names a consumer, and what is its identity? — A: A UUID that
+  the client generates; v7 is recommended but not enforced. It is
+  unique within one group. Its position is a group-log position
+  (index plus part). The topics a consumer reads are not part of its
+  identity: reading topic A and later topic B resumes B from A's
+  position, and a client that wants separate positions uses separate
+  consumers. `Consumer` added to CONTEXT.md.
