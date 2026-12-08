@@ -1,7 +1,7 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config`,
-//! `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the group db
-//! (`turso_db`).
+//! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_ttl_recalcs`,
+//! `es_group_config`, `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the
+//! group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
@@ -45,6 +45,7 @@ use crate::storage::demux;
 use crate::storage::event_store;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
@@ -73,6 +74,7 @@ pub const TABLES: &[&str] = &[
     event_store::EVENTS_TABLE,
     event_store::LINK_EDGES_TABLE,
     event_store::PURGES_TABLE,
+    event_store::RECALCS_TABLE,
     event_store::GROUP_CONFIG_TABLE,
     event_store::STAGING_TABLE,
     event_store::STAGING_BUNDLES_TABLE,
@@ -318,6 +320,18 @@ impl StateMachineStore {
     pub async fn first_purge(&self) -> anyhow::Result<Option<OngoingPurge>> {
         let conn = self.db.read().await?;
         event_store::first_purge(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// Every ongoing TTL recalculation, in log order.
+    pub async fn read_recalcs(&self) -> anyhow::Result<Vec<OngoingRecalc>> {
+        let conn = self.db.read().await?;
+        event_store::read_recalcs(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// The oldest ongoing TTL recalculation: the TTL loop's read, advisory like [`Self::probe`].
+    pub async fn first_recalc(&self) -> anyhow::Result<Option<OngoingRecalc>> {
+        let conn = self.db.read().await?;
+        event_store::first_recalc(&conn).map_err(anyhow::Error::from)
     }
 
     /// The whole group configuration, as applied so far on this member.
@@ -662,8 +676,8 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         )))
     }
 
-    /// Swaps the staged events and projection rows in, with the purges, config and meta, in one
-    /// transaction.
+    /// Swaps the staged events and projection rows in, with the purges, recalculations, config and
+    /// meta, in one transaction.
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<NodeId, Node>,
@@ -687,6 +701,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         event_store::replace_all_from_staging(&tx).map_err(to_io)?;
         clear_staged(&tx).map_err(unbox)?;
         event_store::replace_purges(&tx, &received.purges).map_err(to_io)?;
+        event_store::replace_recalcs(&tx, &received.recalcs).map_err(to_io)?;
         event_store::replace_config(&tx, &received.config).map_err(to_io)?;
         if let Some(log_id) = &meta.last_log_id {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
@@ -2078,6 +2093,9 @@ pub(crate) mod tests {
                 body: format!("widget {n} at {source_index}").into_bytes(),
                 delete_after: Some(42),
                 deleted_by: None,
+                upserted_at: 42,
+                upserted_log_index: 1,
+                upserted_part: 0,
             }
         };
         let tombstone = ProjectionRow::tombstone(
@@ -2085,6 +2103,11 @@ pub(crate) mod tests {
             7,
             "deleter",
             None,
+            crate::storage::projection::WrittenBy {
+                at: 42,
+                log_index: 1,
+                part: 1,
+            },
             true,
         );
 
@@ -2163,6 +2186,119 @@ pub(crate) mod tests {
         leader_stamped(parts)
     }
 
+    /// A `topic.changed` of `name`, with `recalculate_existing`.
+    fn recalculating(n: u8, name: &str, recalculate_existing: serde_json::Value) -> Part<'static> {
+        control(
+            uuid::Uuid::from_bytes([n; 16]),
+            crate::topic::TOPIC_CHANGED,
+            serde_json::json!({
+                "name": name,
+                "ttlMillis": 1_000,
+                "recalculateExisting": recalculate_existing,
+            }),
+        )
+    }
+
+    /// An upsert of row `n` of `widgets`.
+    fn upserted_widget(n: u8) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(
+            bundle::ES_EVENT_KIND,
+            crate::topic::PROJECTION_ENTRY_UPSERTED,
+        );
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, "widgets");
+        headers.push(bundle::ES_SOURCE_INDEX, "1");
+        Part::new(headers, b"{}".to_vec())
+    }
+
+    /// A checkpoint taken mid-recalculation must carry the `es_ttl_recalcs` row with its cursor,
+    /// as it carries an ongoing purge: otherwise the member that installs it would never finish
+    /// the recalculation as leader, and its table would differ from every other member's.
+    #[tokio::test]
+    async fn an_ongoing_ttl_recalculation_survives_a_checkpoint_install() {
+        let chunk = |log_index: u64| {
+            let mut bundle = crate::ttl::recalc_chunk_bundle(
+                GroupId::nil(),
+                &crate::ttl::TtlRecalcChunkBody {
+                    recalc_log_index: log_index,
+                    recalc_part: 0,
+                    max_rows: 1,
+                },
+            );
+            bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+            bundle::encode(&bundle)
+        };
+        let mut source = open(&scratch_storage());
+        let responses = source
+            .apply([
+                entry(1, declaring(&["widgets"])),
+                entry(
+                    2,
+                    leader_stamped(vec![upserted_widget(1), upserted_widget(2)]),
+                ),
+                entry(
+                    3,
+                    leader_stamped(vec![recalculating(
+                        3,
+                        "widgets",
+                        serde_json::json!({ "mode": "absolute", "deleteAfter": 5 }),
+                    )]),
+                ),
+                entry(4, chunk(3)),
+                // An events topic too, whose cursor is a position.
+                entry(5, leader_stamped(vec![event(20, "a"), event(21, "b")])),
+                entry(
+                    6,
+                    leader_stamped(vec![recalculating(
+                        6,
+                        "snapshot-test",
+                        serde_json::json!({ "mode": "absolute", "deleteAfter": 5 }),
+                    )]),
+                ),
+                entry(7, chunk(6)),
+            ])
+            .await
+            .expect("apply");
+        assert_eq!(responses[2].parts[0].outcome, Outcome::Applied);
+        assert_eq!(responses[5].parts[0].outcome, Outcome::Applied);
+        let expected = source.read_recalcs().await.expect("read recalcs");
+        let positions: Vec<_> = expected.iter().map(|r| (r.log_index, r.part)).collect();
+        assert_eq!(positions, vec![(3, 0), (6, 0)]);
+        assert_eq!(
+            expected[0].cursor,
+            crate::storage::event_store::RecalcCursor::Projection(Some(
+                uuid::Uuid::from_bytes([1; 16]).to_string()
+            )),
+            "the first chunk moved the projection cursor"
+        );
+        assert_eq!(
+            expected[1].cursor,
+            crate::storage::event_store::RecalcCursor::Events(Some((5, 0))),
+            "the first chunk moved the events cursor"
+        );
+
+        // The target starts with a recalculation of its own, which the install must replace.
+        let mut target = open(&scratch_storage());
+        target
+            .apply([
+                entry(1, declaring(&["gadgets"])),
+                entry(
+                    2,
+                    leader_stamped(vec![recalculating(
+                        9,
+                        "gadgets",
+                        serde_json::json!({ "mode": "relative" }),
+                    )]),
+                ),
+            ])
+            .await
+            .expect("apply target");
+        send(&mut source, &mut target).await;
+
+        assert_eq!(target.read_recalcs().await.expect("read recalcs"), expected);
+    }
+
     /// Widget `n`, a tombstone when `n` is 5.
     fn widget(n: u8, delete_after: Option<i64>) -> ProjectionRow {
         let mut headers = Headers::new();
@@ -2175,6 +2311,9 @@ pub(crate) mod tests {
             body: format!("{{\"widget\":{n}}}").into_bytes(),
             delete_after,
             deleted_by: (n == 5).then(|| uuid::Uuid::from_bytes([n; 16]).to_string()),
+            upserted_at: i64::from(n) * 1_000,
+            upserted_log_index: u64::from(n) * 10,
+            upserted_part: u32::from(n),
         }
     }
 

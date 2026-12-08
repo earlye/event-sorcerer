@@ -47,7 +47,7 @@
 //!
 //! Each row is shaped like the `projection-entry.upserted` that wrote it: `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.upserted` and `es-source-index`, then the stored envelope
-//! headers, then the stored body (`upserted_part`). The registry's rows, `es_topics`, are written
+//! headers, then the stored body (`upserted_part`). The registry's rows, `es.topics`, are written
 //! by the topic control events rather than by an upsert, and are shaped the same way. `after` on
 //! an ordinary topic is a 400.
 //!
