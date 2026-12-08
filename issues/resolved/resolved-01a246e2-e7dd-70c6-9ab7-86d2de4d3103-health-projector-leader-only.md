@@ -47,7 +47,9 @@ ordered correctly. That has not been checked.
 ### 2026-12-07
 
 - Q: Where should the projector run, and how do its writes reach the
-  leader? — A: On every member, with `always()`, writing through
+  leader? — A (superseded on 2026-12-07, see the later entry: placement is a
+  per-node flag, default leader-only; the safety argument and
+  `HttpForwarder` still hold): On every member, with `always()`, writing through
   `HttpForwarder` (the emitter's path). The apply-side guard in `upsert_row`
   (`event-sorcerer-sdk/src/storage/projection.rs`) already drops any write
   whose `es-source-index` is not newer than the stored row's, and
@@ -65,11 +67,35 @@ ordered correctly. That has not been checked.
   its own issue instead of growing this PR.
 - Defaults accepted without objection: rewrite the doc comment on `start`,
   and amend ADR 0014 in place (no new ADR) to say the projector runs on
-  every member and why that is safe.
+  every member and why that is safe. (Superseded by the later 2026-12-07
+  entry: ADR 0014 now says placement is per node.)
+
+### 2026-12-07 (correction)
+
+- User correction: the intent was that the projector may run on *any*
+  node, that is, that its placement is tunable. It was not that every
+  member runs it. Running it on every member changed the default, which
+  was not wanted.
+- Decided: a per-node `api` flag, `--health-projector`
+  (`EVENT_SORCERER_HEALTH_PROJECTOR`), with `on` (`always()`), `off` (no
+  projector on this node) and `when-leader` (`while_leader()`), default
+  `when-leader` (`api/src/cli.rs:324@bd75c9b`,
+  `api/src/metrics.rs:278@bd75c9b`). All writes go through the shared
+  `HttpForwarder`. The work done for "every member" stays, because it is
+  what makes a follower, or several nodes, safe to run the projector:
+  the fold bounded by `up_to`, TTL eviction in the fold, per-kind refusal
+  warnings, and the module doc's argument.
+- A standalone executable that runs the projector through the client SDK
+  is tracked in
+  `issues/issue-01a25262-0858-76ab-a027-ff576f2b289c-standalone-health-projector-executable.md`.
 
 ## Plan (post-grill)
 
-1. `api/src/metrics.rs` `start`: use `always()` and `HttpForwarder` for the
+Step 1 is superseded by the 2026-12-07 correction: `start` takes the
+`--health-projector` value and picks `always()`, `while_leader()` or no
+projector; every projector shares the emitter's `HttpForwarder`.
+
+1. (Superseded) `api/src/metrics.rs` `start`: use `always()` and `HttpForwarder` for the
    projector (share the emitter's forwarder); rewrite the doc comment.
 2. `event-sorcerer-sdk-metrics/src/health.rs`: make the folded prefix agree
    with the stamped `es-source-index` (see above), or split out.
