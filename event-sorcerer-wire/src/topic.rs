@@ -162,21 +162,58 @@ impl std::fmt::Display for ProjectionType {
     }
 }
 
-/// Whether writes to a projection type go through the RAFT log (`required`, the default) or skip
-/// it (`bypass`: each write is a **Bypassed write**; ADR 0010 decision 1 and
-/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Set by `topic.created`
-/// and never changed afterwards.
+/// Whether writes to a projection type go through the RAFT log (`required`, the default), skip it
+/// (`bypass`: each write is a **Bypassed write**; ADR 0010 decision 1 and
+/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`), or let each write choose
+/// with [`bundle::ES_CONSENSUS`] (`optional`;
+/// `docs/adr/0021-optional-consensus-lets-each-write-choose.md`). Set by `topic.created` and
+/// never changed afterwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Consensus {
     #[default]
     Required,
     Bypass,
+    Optional,
 }
 
 impl Consensus {
     pub fn is_required(&self) -> bool {
         *self == Consensus::Required
+    }
+
+    /// The setting as `topic.created` spells it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Consensus::Required => "required",
+            Consensus::Bypass => "bypass",
+            Consensus::Optional => "optional",
+        }
+    }
+}
+
+impl std::fmt::Display for Consensus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Whether a projection write asks to bypass consensus with [`bundle::ES_CONSENSUS`]: `None`
+/// when it does not carry the header, `Some(true)` for [`bundle::ES_CONSENSUS_BYPASS`] and
+/// `Some(false)` for [`bundle::ES_CONSENSUS_REQUIRED`]. The error, for any other value, is a
+/// rejection reason. Whether the write's type lets it ask is checked on the publish path, which
+/// has the registry.
+pub fn requests_bypass(headers: &bundle::Headers) -> Result<Option<bool>, String> {
+    match headers.get(bundle::ES_CONSENSUS) {
+        None => Ok(None),
+        Some(bundle::ES_CONSENSUS_BYPASS) => Ok(Some(true)),
+        Some(bundle::ES_CONSENSUS_REQUIRED) => Ok(Some(false)),
+        Some(value) => Err(format!(
+            "{} on a projection write must be {:?} or {:?}, got {value:?}",
+            bundle::ES_CONSENSUS,
+            bundle::ES_CONSENSUS_BYPASS,
+            bundle::ES_CONSENSUS_REQUIRED
+        )),
     }
 }
 
@@ -210,8 +247,9 @@ impl TopicCreatedBody {
     ///   or has other fields;
     /// - an empty name;
     /// - a `ttlMillis` or `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`;
-    /// - a `tombstoneTtlMillis`, or `consensus: "bypass"`, without `asProjection: true`;
-    /// - `consensus: "bypass"` on [`REGISTRY_TYPE`];
+    /// - a `tombstoneTtlMillis`, or a `consensus` other than `"required"`, without
+    ///   `asProjection: true`;
+    /// - a `consensus` other than `"required"` on [`REGISTRY_TYPE`];
     /// - with `asProjection: true`, a name that [`ProjectionType::new_or_registry`] refuses;
     /// - [`REGISTRY_TYPE`] without `asProjection: true`.
     ///
@@ -226,16 +264,18 @@ impl TopicCreatedBody {
         if body.tombstone_ttl_millis.is_some() && !body.as_projection {
             return Err(not_a_projection_type(&body.name));
         }
-        if body.consensus == Consensus::Bypass {
+        if !body.consensus.is_required() {
             if !body.as_projection {
                 return Err(format!(
-                    "consensus \"bypass\" needs a projection type, and topic {:?} is not one",
+                    "consensus {:?} needs a projection type, and topic {:?} is not one",
+                    body.consensus.as_str(),
                     body.name
                 ));
             }
             if body.name == REGISTRY_TYPE {
                 return Err(format!(
-                    "{REGISTRY_TYPE} is written only through the log and cannot bypass consensus"
+                    "{REGISTRY_TYPE} is written only through the log, so its consensus must be \
+                     \"required\""
                 ));
             }
         }
@@ -454,6 +494,10 @@ mod tests {
                 br#"{"name":"orders","asProjection":true,"consensus":"required"}"#,
                 Consensus::Required,
             ),
+            (
+                br#"{"name":"orders","asProjection":true,"consensus":"optional"}"#,
+                Consensus::Optional,
+            ),
         ] {
             assert_eq!(
                 TopicCreatedBody::decode(body).map(|created| created.consensus),
@@ -475,6 +519,8 @@ mod tests {
             br#"{"name":"orders","consensus":"bypass"}"#,
             br#"{"name":"orders","asProjection":false,"consensus":"bypass"}"#,
             br#"{"name":"es_topics","asProjection":true,"consensus":"bypass"}"#,
+            br#"{"name":"orders","consensus":"optional"}"#,
+            br#"{"name":"es_topics","asProjection":true,"consensus":"optional"}"#,
             br#"{"name":"orders","asProjection":true,"consensus":"maybe"}"#,
             b"not json",
         ] {

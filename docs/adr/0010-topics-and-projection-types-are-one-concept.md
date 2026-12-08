@@ -36,8 +36,9 @@ This ADR records how they were settled (grill of 2026-11-29).
    every other projection write (`vision.md#conditional-ordering-guard`),
    and turso's row-granular MVCC means that concurrent bypassed writes
    to different entities of one type do not contend. A per-write
-   opt-out is a separate question, tracked in
-   `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`.
+   opt-out was settled separately, in
+   `docs/adr/0021-optional-consensus-lets-each-write-choose.md`: a
+   third setting, `consensus: optional`, lets each write choose.
    Amended by
    `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`:
    a bypassed write still goes to the leader, which is the only member
