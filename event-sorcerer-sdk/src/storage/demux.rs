@@ -615,8 +615,10 @@ fn store_projection_entry(
 
 /// Store a bundle of bypassed writes on the leader, outside the log, inside `tx`
 /// (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Every part must be a
-/// projection write to a type with `consensus: bypass`, and `bundle` must carry the leader's
-/// stamps; the node's publish path checks the one and adds the other.
+/// projection write that bypasses consensus: a write to a type with `consensus: bypass`, or a
+/// write that carries `es-consensus: bypass` to a type with `consensus: optional`
+/// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). `bundle` must also carry the
+/// leader's stamps. The node's publish path checks the parts and adds the stamps.
 ///
 /// Each part is stored as [`store_projection_entry`] stores it, with [`bundle::ES_CONSENSUS`].
 /// `es-atomic` governs rejections as it does in `apply()`: in an atomic bundle, one rejected part
@@ -4793,6 +4795,20 @@ mod tests {
         db
     }
 
+    /// A `topic.created` that declares `widgets` with `consensus` and no TTL.
+    fn widgets_created(n: u8, consensus: &str) -> Part<'static> {
+        control(
+            n,
+            topic::TOPIC_CREATED,
+            serde_json::json!({
+                "name": "widgets",
+                "asProjection": true,
+                "ttlMillis": null,
+                "consensus": consensus,
+            }),
+        )
+    }
+
     /// Stores `parts` as one bypassed write, stamped at [`INGESTED_AT`], as the leader does.
     fn store_bypassed_parts(
         db: &Handle,
@@ -4852,25 +4868,13 @@ mod tests {
             .expect("entry");
         assert_eq!(entry.consensus, topic::Consensus::Bypass);
 
-        let with_consensus = |n: u8, consensus: &str| {
-            control(
-                n,
-                topic::TOPIC_CREATED,
-                serde_json::json!({
-                    "name": "widgets",
-                    "asProjection": true,
-                    "ttlMillis": null,
-                    "consensus": consensus,
-                }),
-            )
-        };
         let outcomes = apply(
             &db,
             2,
             &stamped(
                 non_atomic(vec![
-                    with_consensus(2, "bypass"),
-                    with_consensus(3, "required"),
+                    widgets_created(2, "bypass"),
+                    widgets_created(3, "required"),
                 ]),
                 None,
             ),
@@ -4902,19 +4906,7 @@ mod tests {
             let outcomes = apply(
                 &db,
                 2,
-                &stamped(
-                    Bundle::single(control(
-                        2,
-                        topic::TOPIC_CREATED,
-                        serde_json::json!({
-                            "name": "widgets",
-                            "asProjection": true,
-                            "ttlMillis": null,
-                            "consensus": "optional",
-                        }),
-                    )),
-                    None,
-                ),
+                &stamped(Bundle::single(widgets_created(2, "optional")), None),
             );
             assert!(rejected(&outcomes[0].outcome), "{consensus}: {outcomes:?}");
             assert_eq!(
@@ -4934,26 +4926,14 @@ mod tests {
             registry_row(&db, "widgets").map(|row| row.consensus),
             Some(topic::Consensus::Optional)
         );
-        let with_consensus = |n: u8, consensus: &str| {
-            control(
-                n,
-                topic::TOPIC_CREATED,
-                serde_json::json!({
-                    "name": "widgets",
-                    "asProjection": true,
-                    "ttlMillis": null,
-                    "consensus": consensus,
-                }),
-            )
-        };
         let outcomes = apply(
             &db,
             2,
             &stamped(
                 non_atomic(vec![
-                    with_consensus(2, "optional"),
-                    with_consensus(3, "required"),
-                    with_consensus(4, "bypass"),
+                    widgets_created(2, "optional"),
+                    widgets_created(3, "required"),
+                    widgets_created(4, "bypass"),
                 ]),
                 None,
             ),

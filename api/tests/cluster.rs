@@ -4797,15 +4797,15 @@ async fn bypassed_writes_reach_every_member(ports: [u16; 3], consensus: &str) {
     ordinary.push(bundle::ES_EVENT_KIND, "test.happened");
     ordinary.push(bundle::ES_ID, Uuid::now_v7().to_string());
     ordinary.push(bundle::ES_TOPIC, "cluster-test");
-    let (status, body) = post_parts(
-        &leader.addr,
-        &[(bundle::ES_ATOMIC, "false")],
-        &[
-            Part::new(ordinary, b"x".to_vec()),
-            bypassing(common::upserted(&Uuid::now_v7().to_string(), 1, "c")),
-        ],
-    )
-    .await;
+    let mixed = [
+        Part::new(ordinary, b"x".to_vec()),
+        bypassing(common::upserted(&Uuid::now_v7().to_string(), 1, "c")),
+    ];
+    // A follower's registry may be behind the leader's, so it does not refuse a mixed bundle.
+    let (status, body) =
+        post_parts(&followers[0].addr, &[(bundle::ES_ATOMIC, "false")], &mixed).await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = post_parts(&leader.addr, &[(bundle::ES_ATOMIC, "false")], &mixed).await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert!(
         body.contains("part 1") && body.contains("cannot share a bundle"),

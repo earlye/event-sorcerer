@@ -22,10 +22,12 @@ skipped by the guard on the leader, but the follower, which lacks the
 bypassed row, applies it. The two members then hold different rows
 until the follower next installs a checkpoint. We accept this.
 
-Gate 1 has no registry, so it checks only the header's value
-(`bypass` or `required`). The publish path, which reads the applied
-registry, refuses the header on a part whose type is not `optional`,
-even when the value matches the type. A bundle whose parts take
+Gate 1 has no registry, so it checks the header's value (`bypass` or
+`required`) and where it appears: it refuses the header on the outer
+message and on a part that is not a projection write. The publish
+path, which reads the registry that the leader has applied, refuses
+the header on a part whose type is not `optional`, even when the value
+matches the type. A bundle whose parts take
 different paths, whether the path comes from the type or from the
 header, is refused with a 400, atomic or not. A caller that needs both
 paths sends two requests.

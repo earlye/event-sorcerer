@@ -49,7 +49,8 @@ pub struct TopicEntry {
     /// How long a tombstone of the projection type is kept, in milliseconds, `None` meaning
     /// forever. Independent of `ttl_millis`.
     pub tombstone_ttl_millis: Option<i64>,
-    /// Whether writes to the projection type skip the RAFT log. Always
+    /// Whether writes to the projection type skip the RAFT log: never, always, or when a write
+    /// asks with `es-consensus: bypass` ([`Consensus::Optional`]). Always
     /// [`Consensus::Required`] for a topic that is not a projection type.
     pub consensus: Consensus,
 }

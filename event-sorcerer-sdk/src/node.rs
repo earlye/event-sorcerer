@@ -436,7 +436,7 @@ impl EventSorcererNode {
     /// `consensus: bypass`, or when its type has `consensus: optional` and the part carries
     /// `es-consensus: bypass`. A bundle that mixes such parts with any other part is refused with
     /// a [`RejectionReport`] that names each bypass part, whatever its `es-atomic`. Each type's
-    /// setting is read from the registry that this member has applied when the bundle arrives, so
+    /// setting is read from the registry that the leader has applied when the bundle arrives, so
     /// a write to a type that a `topic.created` in the same bundle declares goes through the log,
     /// and is refused if it carries `es-consensus`.
     pub async fn submit_decoded(&self, submission: Submission<'_>) -> anyhow::Result<AppResponse> {
@@ -465,9 +465,8 @@ impl EventSorcererNode {
     /// - a bundle in which only some parts bypass, whatever its `es-atomic`. The report names
     ///   each part that bypasses.
     ///
-    /// Only the leader refuses. A follower whose registry is behind the leader's could refuse a
-    /// write that the leader accepts, so on a follower each of these is openraft's
-    /// `ForwardToLeader` instead, as a proposal or a bypassed write would be.
+    /// Only the leader refuses, because a follower's registry may be behind the leader's. A
+    /// follower answers openraft's `ForwardToLeader` instead, as it does for any write.
     async fn check_bypass(&self, bundle: &Bundle<'_>) -> anyhow::Result<bool> {
         let mut types: BTreeMap<&str, Option<Consensus>> = BTreeMap::new();
         let mut bypassed = Vec::new();
@@ -722,19 +721,16 @@ impl EventSorcererNode {
             .parts
             .iter()
             .enumerate()
-            .filter(|(_, part)| {
-                part.headers
-                    .get(bundle::ES_EVENT_KIND)
-                    .is_some_and(crate::topic::is_projection_entry)
-                    && part.headers.contains(bundle::ES_CONSENSUS)
-            })
+            // Gate 1 has refused `es-consensus` everywhere but on a projection write.
+            .filter(|(_, part)| part.headers.contains(bundle::ES_CONSENSUS))
             .map(|(index, _)| {
                 Rejection::part(
                     index,
                     format!(
                         "{} is not accepted here: this path always proposes, so it cannot make a \
-                         bypassed write; send the write through the publish route once its type \
-                         is applied",
+                         bypassed write. Remove the header, or send the write through the \
+                         publish route to a type that is already applied with consensus \
+                         \"optional\"",
                         bundle::ES_CONSENSUS
                     ),
                 )
@@ -1808,7 +1804,7 @@ mod tests {
 
         // A type that the applied registry does not list, and a plain topic, go through the log
         // and cannot carry the header, even when a `topic.created` in the same bundle declares
-        // the type `optional`. A plain topic is not reported as having consensus "required".
+        // the type `optional`. A plain topic is refused as not being a projection type.
         assert!(!bypasses(&node, vec![requesting("gears", None)]).await);
         assert!(!bypasses(&node, vec![requesting("orders", None)]).await);
         for parts in [
@@ -1901,27 +1897,20 @@ mod tests {
     }
 
     /// A member that is not the leader may have a registry that is behind the leader's, so it
-    /// does not refuse a write over `es-consensus` or a mixed bundle: it answers
-    /// `ForwardToLeader`, as it does to any write.
+    /// does not refuse a write over `es-consensus`: it answers `ForwardToLeader`, as it does to
+    /// any write. `bypassed_writes_reach_every_member` in `api/tests/cluster.rs` covers a mixed
+    /// bundle on a follower.
     #[tokio::test]
     async fn only_the_leader_refuses_a_write_over_its_consensus() {
         let node = open(RaftTimeouts::default()).await.expect("open");
-        for parts in [
-            vec![requesting("widgets", Some("bypass"))],
-            vec![
-                requesting("widgets", Some("bypass")),
-                requesting("widgets", None),
-            ],
-        ] {
-            let error = node
-                .check_bypass(&Bundle {
-                    headers: bundle::Headers::new(),
-                    parts,
-                })
-                .await
-                .expect_err("should not accept");
-            assert!(crate::ttl::is_not_leader(&error), "{error:?}");
-        }
+        let error = node
+            .check_bypass(&Bundle {
+                headers: bundle::Headers::new(),
+                parts: vec![requesting("widgets", Some("bypass"))],
+            })
+            .await
+            .expect_err("should not accept");
+        assert!(crate::ttl::is_not_leader(&error), "{error:?}");
     }
 
     /// [`EventSorcererNode::submit_bundle`] always proposes, so it refuses a projection write that

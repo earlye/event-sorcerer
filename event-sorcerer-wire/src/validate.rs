@@ -1500,6 +1500,23 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         assert!(structural_checks(&Bundle::single(ordinary)).is_empty());
     }
 
+    /// An unwrapped single event carries `es-consensus` beside the event's own headers; `decode`
+    /// must leave it on the part, or Gate 1 would refuse it as being on the outer message.
+    #[test]
+    fn an_unwrapped_projection_write_keeps_es_consensus_on_its_part() {
+        use crate::ES_CONSENSUS;
+        let raw = b"es-consensus: bypass\r\nes-event-kind: projection-entry.upserted\r\n\
+es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\nes-source-index: 1\r\n\r\nbody";
+        let bundle = crate::decode(raw).expect("decode");
+        assert!(
+            !bundle.headers.contains(ES_CONSENSUS),
+            "{:?}",
+            bundle.headers
+        );
+        assert_eq!(bundle.parts[0].headers.get(ES_CONSENSUS), Some("bypass"));
+        assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
+    }
+
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.
     #[test]
     fn structural_checks_do_not_require_deleted_by() {

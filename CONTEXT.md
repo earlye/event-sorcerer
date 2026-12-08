@@ -125,15 +125,14 @@ type registered with `consensus: optional` that carries the request
 header `es-consensus: bypass`. On an `optional` type, a write with
 `es-consensus: required`, or with no header, goes through consensus.
 The header is refused on a write to a type that is not `optional` in
-the registry that the member has applied, which includes a type
+the registry that the leader has applied, which includes a type
 declared in the same bundle. A bundle whose parts take different paths
 is refused. An `optional` type promises readers only what a `bypass`
 type promises: members may hold different rows
 (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). A
-bypassed write skips the RAFT log but not
-the leader: the leader stamps it, stores it through the ordering guard,
-and pushes the stored row to each follower outside the log, on a
-best-effort basis. A follower that misses a push gets the row back at
+bypassed write skips the RAFT log but not the leader: the leader
+stamps it, stores it through the ordering guard, and pushes the stored
+row to each follower outside the log, on a best-effort basis. A follower that misses a push gets the row back at
 its next checkpoint install, which happens only when the leader has
 already discarded log entries that the follower still needs; until
 then it lacks the row. An install also removes rows that were pushed
@@ -141,9 +140,9 @@ after the leader built that checkpoint. A leader change can lose rows
 that were not yet pushed. The server marks each row that a bypassed
 write stores with the header `es-consensus: bypass`, and never stores
 the header that a client sent, so the marker always means that the row
-was bypassed. A write in the same bundle as the
-`topic.created` that declares its type goes through the log, and so
-does TTL expiry of a bypassed row; neither is a bypassed write.
+was bypassed. A write in the same bundle as the `topic.created` that
+declares its type goes through the log, and so does TTL expiry of a
+bypassed row; neither is a bypassed write.
 _Avoid_: "unreplicated write" (it is replicated, just not through the log)
 
 **Left-view**:
