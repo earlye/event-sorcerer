@@ -1762,6 +1762,69 @@ async fn a_consumers_position_is_readable_as_a_projection_row() {
     assert_eq!(body, serde_json::json!({ "index": first_index, "part": 0 }));
 }
 
+/// A `projections` subscription to `es.consumers` sends no rows before any ack, then each
+/// position that an ack moves, and the stored rows to a later subscription. An `events`
+/// subscription to it is `wrong-kind`.
+#[tokio::test]
+async fn a_projections_subscription_to_es_consumers_hears_each_position() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumers_subscription = |sub| {
+        [
+            ("es-meta-sub", sub),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "es.consumers"),
+        ]
+    };
+    let assert_position = |document: &Document, sub: &str, consumer: &str, index: u64| {
+        assert_eq!(op(document), "event", "{:?}", document.headers);
+        assert_eq!(header(document, "es-meta-sub"), sub);
+        assert_eq!(
+            header(document, bundle::ES_EVENT_KIND),
+            PROJECTION_ENTRY_UPSERTED
+        );
+        assert_eq!(header(document, bundle::ES_TOPIC), "es.consumers");
+        assert_eq!(header(document, bundle::ES_ID), consumer);
+        let body: serde_json::Value = serde_json::from_slice(&document.body).expect("json");
+        assert_eq!(body, serde_json::json!({ "index": index, "part": 0 }));
+    };
+    let mut socket = server.connect().await;
+
+    subscribe(&mut socket, &consumers_subscription("before")).await;
+    assert_current_rows(&receive(&mut socket).await, "before");
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let consumer = Uuid::now_v7().to_string();
+    let acked = Uuid::now_v7().to_string();
+    let acked_index = server.publish("orders", &acked, "one").await;
+    ack(&server, &consumer, &acked).await;
+    assert_position(
+        &receive(&mut socket).await,
+        "before",
+        &consumer,
+        acked_index,
+    );
+
+    subscribe(&mut socket, &consumers_subscription("after")).await;
+    assert_current_rows(&receive(&mut socket).await, "after");
+    assert_position(&receive(&mut socket).await, "after", &consumer, acked_index);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "events"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "es.consumers"),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "wrong-kind", "events");
+}
+
 // --- es-meta-kind ---
 
 /// Asserts that `document` is an `error` of `code` about subscription `sub`.

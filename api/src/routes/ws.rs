@@ -1720,7 +1720,7 @@ async fn consumer_position(
         return Ok(None);
     };
     let position: ConsumerPosition = serde_json::from_slice(&row.body)?;
-    Ok(Some((position.index, position.part)))
+    Ok(Some(position.into()))
 }
 
 /// One delivered event; see the module doc.

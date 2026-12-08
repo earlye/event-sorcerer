@@ -48,12 +48,13 @@
 //!
 //! [`Connection::subscribe`] opens a [`Subscription`] to one topic or a whole group, as a
 //! **consumer**: a UUID that the caller chooses, whose position the server remembers across
-//! connections. A subscription starts after the highest event that its consumer acked, as the
-//! serving instance has applied it, so delivery is at least once.
+//! connections. A subscription starts after the highest event that its consumer acked. Delivery is
+//! at least once: the serving instance may not have applied the latest acks yet.
 //! [`Connection::subscribe_rows`] opens one to the rows of a projection type, with no consumer.
 //! Read a subscription as a [`futures::Stream`], with a callback through
-//! [`Subscription::notify_to`], or by polling [`Subscription::pending_event`]. [`Subscription::ack`] and [`Subscription::nack`] report
-//! whether a delivered event was handled, with follow-on events committed in the same bundle.
+//! [`Subscription::notify_to`], or by polling [`Subscription::pending_event`].
+//! [`Subscription::ack`] and [`Subscription::nack`] report whether a delivered event was handled,
+//! with follow-on events committed in the same bundle.
 //!
 //! # Acks
 //!

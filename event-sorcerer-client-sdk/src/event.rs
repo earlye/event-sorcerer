@@ -493,8 +493,9 @@ pub fn delete_projection_entry(
 /// delivered event under [`ACKED_LINK`], naming the subscription's consumer in the header
 /// `es-consumer`, with an empty body. Follow-on events travel in the same bundle, after it, on
 /// their own topics, so that they commit with it or not at all. When the server applies an ack, it
-/// raises the consumer's position to the acked event's if that is higher, so that the consumer's next subscription
-/// starts after it. A nack does not move the position, and nothing redelivers a nacked event yet.
+/// raises the consumer's position to the acked event's if that is higher, so that the consumer's
+/// next subscription starts after it. A nack does not move the position, and nothing redelivers
+/// a nacked event yet.
 ///
 /// The server accepts an ack or a nack only on `es.acks`, and nothing else there, so a
 /// subscription to the acked event's topic never delivers the ack. A subscription to `es.acks`,
@@ -514,7 +515,7 @@ pub use wire::kinds::ACKS_TOPIC;
 
 impl AckOrNack {
     /// The ack or nack event from `consumer` about the event `acked`, on [`ACKS_TOPIC`].
-    pub(crate) fn event(self, acked: Uuid, consumer: Uuid) -> Publishable {
+    pub(crate) fn event(self, consumer: Uuid, acked: Uuid) -> Publishable {
         let kind = match self {
             AckOrNack::Ack => SystemKind::Ack,
             AckOrNack::Nack => SystemKind::Nack,
@@ -602,7 +603,7 @@ mod tests {
             (AckOrNack::Ack, SystemKind::Ack),
             (AckOrNack::Nack, SystemKind::Nack),
         ] {
-            let ack = ack_or_nack.event(acked, consumer);
+            let ack = ack_or_nack.event(consumer, acked);
             assert_eq!(ack.topic(), ACKS_TOPIC);
             let consumer = consumer.to_string();
             assert_eq!(

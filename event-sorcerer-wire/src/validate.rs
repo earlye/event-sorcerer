@@ -19,6 +19,7 @@ use std::fmt;
 use crate::kinds::is_ack_kind;
 use crate::kinds::is_subscription_kind;
 use crate::kinds::ACK;
+use crate::kinds::ACKED_LINK;
 use crate::kinds::ACKS_TOPIC;
 use crate::kinds::NACK;
 use crate::kinds::PROJECTION_ENTRY_DELETED;
@@ -409,6 +410,17 @@ fn header_problems(headers: &Headers) -> Vec<String> {
     out
 }
 
+/// Whether `headers` carries an [`ES_LINKS`] object with an [`ACKED_LINK`] entry. The entry's
+/// value is checked with every other link's, in [`structural_checks`].
+fn names_acked_event(headers: &Headers) -> bool {
+    headers.get(ES_LINKS).is_some_and(|raw| {
+        matches!(
+            serde_json::from_str::<serde_json::Value>(raw),
+            Ok(serde_json::Value::Object(map)) if map.contains_key(ACKED_LINK)
+        )
+    })
+}
+
 /// `name` on the outer message must be `true` or `false` when present.
 fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
     let value = bundle.headers.get(name)?.trim();
@@ -425,8 +437,9 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`] or
 /// [`super::ES_CONSENSUS`], that no `projection-entry.upserted` carries [`ES_DELETED_BY`], that
 /// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], that a part is of kind [`ACK`] or
-/// [`NACK`] exactly when it is on [`ACKS_TOPIC`], that a part carries a UUID [`ES_CONSUMER`]
-/// exactly when it is of kind [`ACK`] or [`NACK`], that the outer message carries no
+/// [`NACK`] exactly when it is on [`ACKS_TOPIC`], that a part of kind [`ACK`] or [`NACK`] has an
+/// [`ACKED_LINK`] link, that a part carries a UUID [`ES_CONSUMER`] exactly when it is of kind
+/// [`ACK`] or [`NACK`], that the outer message carries no
 /// [`ES_CONSUMER`], and that no part is on [`CONSUMERS_TYPE`]. Adding a check here cannot change
 /// how an existing log entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
@@ -477,8 +490,15 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                     format!("topic {ACKS_TOPIC} accepts only kinds {ACK} and {NACK}"),
                 ));
             }
-            // Every ack names the consumer whose position it moves, and nothing else names one.
+            // Every ack names the event it acks and the consumer whose position it moves, and
+            // nothing else names a consumer.
             if is_ack_kind(kind) {
+                if !names_acked_event(&part.headers) {
+                    out.push(Rejection::part(
+                        index,
+                        format!("{ES_EVENT_KIND} {kind} needs an {ES_LINKS} entry {ACKED_LINK:?}"),
+                    ));
+                }
                 match part.headers.get(ES_CONSUMER) {
                     None => out.push(Rejection::part(
                         index,
@@ -499,7 +519,7 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                 ));
             }
         }
-        // Only `apply()` writes the consumer positions, from acks.
+        // Only `apply()` writes `es.consumers`, from acks.
         if part.headers.get(ES_TOPIC) == Some(CONSUMERS_TYPE) {
             out.push(Rejection::part(
                 index,
@@ -975,16 +995,50 @@ mod tests {
         assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
     }
 
-    /// A part of `kind` on `topic`, which names a consumer when `kind` is an ack kind.
+    /// A part of `kind` on `topic`, which names an acked event and a consumer when `kind` is an
+    /// ack kind.
     fn ack_part(kind: &'static str, topic: &'static str) -> Part<'static> {
         let mut part = good_part();
         part.headers.set(ES_EVENT_KIND, kind);
         part.headers.set(ES_TOPIC, topic);
         if is_ack_kind(kind) {
+            part.headers.push(
+                ES_LINKS,
+                format!(r#"{{"{ACKED_LINK}":"{}"}}"#, uuid::Uuid::now_v7()),
+            );
             part.headers
                 .push(ES_CONSUMER, uuid::Uuid::now_v7().to_string());
         }
         part
+    }
+
+    #[test]
+    fn an_ack_or_nack_needs_an_acks_link() {
+        for kind in ["ack", "nack"] {
+            let acked = uuid::Uuid::now_v7();
+            for links in [
+                None,
+                Some("{}".to_string()),
+                Some(format!(r#"{{"acked":"{acked}"}}"#)),
+            ] {
+                let mut part = good_part();
+                part.headers.set(ES_EVENT_KIND, kind);
+                part.headers.set(ES_TOPIC, ACKS_TOPIC);
+                part.headers
+                    .push(ES_CONSUMER, uuid::Uuid::now_v7().to_string());
+                if let Some(links) = &links {
+                    part.headers.push(ES_LINKS, links.clone());
+                }
+                let report = check(&Bundle::single(part)).expect_err("should reject");
+                assert_eq!(report.len(), 1, "{links:?}: {report}");
+                assert!(
+                    report
+                        .to_string()
+                        .contains(r#"needs an es-links entry "acks""#),
+                    "{links:?}: {report}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -14,7 +14,6 @@
 use serde::{Deserialize, Serialize};
 use turso_core::LimboError;
 
-use crate::bundle::{self, Headers};
 use crate::storage::event_store::table_exists;
 use crate::storage::projection::{self, ProjectionRow, ProjectionWrite};
 use crate::storage::turso_db::Conn;
@@ -140,32 +139,19 @@ pub(crate) fn write(
     source_index: u64,
     writes: &mut Vec<ProjectionWrite>,
 ) -> Result<(), LimboError> {
-    let mut headers = Headers::new();
-    headers.push(bundle::CONTENT_TYPE, "application/json");
-    let headers = serde_json::to_vec(&headers)
-        .map_err(|e| LimboError::ConversionError(format!("registry row headers: {e}")))?;
-    let body = serde_json::to_vec(row)
-        .map_err(|e| LimboError::ConversionError(format!("registry row body: {e}")))?;
-    let row = ProjectionRow {
-        id: row.name.clone(),
+    projection::put_json_row(
+        conn,
+        ProjectionType::registry(),
+        row.name.clone(),
         source_index,
-        headers,
-        body,
-        delete_after: None,
-        deleted_by: None,
-    };
-    let projection_type = ProjectionType::registry();
-    projection::put_row(conn, &projection_type, row.clone())?;
-    writes.push(ProjectionWrite::Upserted {
-        projection_type,
         row,
-    });
-    Ok(())
+        writes,
+    )
 }
 
-/// Every projection type that the registry lists, the registry itself included, in name order,
-/// and [`CONSUMERS_TYPE`] once its table exists. `apply()` creates that table when an ack first
-/// moves a consumer's position.
+/// [`CONSUMERS_TYPE`] first, once its table exists, then every projection type that the registry
+/// lists, the registry itself included, in name order. `apply()` creates that table when an ack
+/// first moves a consumer's position.
 pub fn projection_types(conn: &Conn) -> Result<Vec<ProjectionType>, LimboError> {
     let mut out = Vec::new();
     let consumers = ProjectionType::consumers();

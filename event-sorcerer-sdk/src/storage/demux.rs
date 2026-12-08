@@ -401,17 +401,24 @@ fn apply_ack(
         return Ok(outcome);
     }
     let (Some(consumer), Some(acked)) = (consumer, acked) else {
+        // Gate 1 refuses such an ack now, but an entry logged before it did still replays.
+        tracing::debug!(
+            ack_index = entry.log_index,
+            "ack without a usable consumer or acks link moves no position"
+        );
         return Ok(outcome);
     };
-    let Some((acked_index, acked_part)) = event_store::position_of(conn, &acked)? else {
+    let Some(acked_position) = event_store::position_of(conn, &acked)? else {
         // Never in the log, or expired or purged before this ack applied.
-        tracing::debug!(%consumer, %acked, ack_index = entry.log_index, "ack of an event not in the store moves no position");
+        tracing::debug!(
+            %consumer,
+            %acked,
+            ack_index = entry.log_index,
+            "ack of an event not in the store moves no position"
+        );
         return Ok(outcome);
     };
-    let acked = topic::ConsumerPosition {
-        index: acked_index,
-        part: acked_part,
-    };
+    let acked = topic::ConsumerPosition::from(acked_position);
     let consumers = ProjectionType::consumers();
     let id = consumer.to_string();
     projection::create_table(conn, &consumers)?;
@@ -423,25 +430,7 @@ fn apply_ack(
             return Ok(outcome);
         }
     }
-    let mut headers = Headers::new();
-    headers.push(bundle::CONTENT_TYPE, "application/json");
-    let headers = serde_json::to_vec(&headers)
-        .map_err(|e| LimboError::ConversionError(format!("consumer position headers: {e}")))?;
-    let body = serde_json::to_vec(&acked)
-        .map_err(|e| LimboError::ConversionError(format!("consumer position body: {e}")))?;
-    let row = ProjectionRow {
-        id,
-        source_index: entry.log_index,
-        headers,
-        body,
-        delete_after: None,
-        deleted_by: None,
-    };
-    projection::put_row(conn, &consumers, row.clone())?;
-    writes.push(ProjectionWrite::Upserted {
-        projection_type: consumers,
-        row,
-    });
+    projection::put_json_row(conn, consumers, id, entry.log_index, &acked, writes)?;
     Ok(outcome)
 }
 
@@ -518,7 +507,7 @@ fn store_event(
     } else {
         None
     };
-    // The consumer positions are a projection type with no registry row.
+    // `es.consumers` is a projection type with no registry row.
     if registry_row.as_ref().is_some_and(|row| row.as_projection) || topic == topic::CONSUMERS_TYPE
     {
         return Ok(Outcome::Rejected(format!(
@@ -605,7 +594,7 @@ fn apply_projection_entry(
 /// Rejected when [`bundle::ES_SOURCE_INDEX`] is missing or malformed, or a delete's
 /// [`bundle::ES_DELETED_BY`] is, which Gate 1 already refuses; when the topic is not a projection
 /// type; when it is the registry, which only the topic control events write; and when it is the
-/// consumer positions, which only acks move ([`apply_ack`]). A write that
+/// `es.consumers`, which only acks move ([`apply_ack`]). A write that
 /// loses the guard changes nothing and is not a rejection: it is the ordinary race between
 /// projector replicas, and harmless because every upsert replaces the whole entity.
 ///
@@ -771,7 +760,7 @@ pub(crate) fn store_bypassed(
 }
 
 /// Is `topic` the group-topic, the evict topic (`evict::EVICT_TOPIC`), the acks topic
-/// (`bundle::kinds::ACKS_TOPIC`) or the consumer positions (`topic::CONSUMERS_TYPE`)? All four
+/// (`bundle::kinds::ACKS_TOPIC`) or `es.consumers` (`topic::CONSUMERS_TYPE`)? All four
 /// exist without being declared: they never get a registry row, so they never get a topic TTL.
 fn undeclared_core_topic(group: GroupId, topic: &str) -> bool {
     topic == group.to_string()
@@ -2256,6 +2245,26 @@ mod tests {
         assert_eq!(consumer_position(&db, other), Some((position(3, 1), 3)));
     }
 
+    /// An ack placed before the event it acks, in the same bundle, finds no stored event when it
+    /// applies, so both parts land and no position moves.
+    #[test]
+    fn an_ack_before_its_event_in_one_bundle_moves_nothing() {
+        let db = store_with_events_to_ack();
+        let result = apply(
+            &db,
+            3,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![ack(10, &id(4)), event(&id(4), "alpha", "d")],
+                ),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&result), vec![Outcome::Applied, Outcome::Applied]);
+        assert_eq!(consumer_position(&db, CONSUMER), None);
+    }
+
     /// The row is keyed by the consumer's UUID in its hyphenated lowercase form, however the ack
     /// spelled it.
     #[test]
@@ -2346,7 +2355,7 @@ mod tests {
         assert_eq!(consumer_position(&db, CONSUMER), None);
     }
 
-    /// Only acks write the consumer positions: an event or a projection write on
+    /// Only acks write `es.consumers`: an event or a projection write on
     /// `es.consumers` that reaches the log is rejected.
     #[test]
     fn apply_refuses_writes_to_the_consumer_positions() {
@@ -3884,11 +3893,11 @@ mod tests {
         );
     }
 
-    /// The group-topic, the evict topic, the acks topic and the consumer positions are never
+    /// The group-topic, the evict topic, the acks topic and `es.consumers` are never
     /// declared, so none can be given a row or a TTL that would expire the control events, purge
     /// requests, acks and positions stored in them.
     #[test]
-    fn the_group_topic_and_the_evict_and_acks_topics_cannot_be_declared() {
+    fn the_undeclared_core_topics_cannot_be_declared() {
         let db = store_with_registry();
         let outcomes = apply(
             &db,

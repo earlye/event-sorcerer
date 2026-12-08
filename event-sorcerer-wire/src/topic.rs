@@ -92,6 +92,20 @@ pub struct ConsumerPosition {
     pub part: u32,
 }
 
+/// From a position written as `(index, part)`.
+impl From<(u64, u32)> for ConsumerPosition {
+    fn from((index, part): (u64, u32)) -> Self {
+        Self { index, part }
+    }
+}
+
+/// To a position written as `(index, part)`.
+impl From<ConsumerPosition> for (u64, u32) {
+    fn from(position: ConsumerPosition) -> Self {
+        (position.index, position.part)
+    }
+}
+
 /// The suffix that [`projection_table`] appends to a projection type's name.
 pub const PROJECTION_TABLE_SUFFIX: &str = "_projections";
 
@@ -154,13 +168,13 @@ impl ProjectionType {
         Self(REGISTRY_TYPE.to_string())
     }
 
-    /// The consumer positions, [`CONSUMERS_TYPE`].
+    /// `es.consumers` ([`CONSUMERS_TYPE`]), which holds each consumer's position.
     pub fn consumers() -> Self {
         Self(CONSUMERS_TYPE.to_string())
     }
 
     /// [`Self::new`], except that [`REGISTRY_TYPE`] is accepted as the registry, and
-    /// [`CONSUMERS_TYPE`] as the consumer positions.
+    /// [`CONSUMERS_TYPE`] as `es.consumers`.
     pub fn new_or_reserved(name: impl Into<String>) -> Result<Self, String> {
         let name = name.into();
         if name == REGISTRY_TYPE {

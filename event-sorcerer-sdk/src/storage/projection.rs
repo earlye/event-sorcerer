@@ -265,6 +265,39 @@ pub(crate) fn put_row(
     stmt.run_ignore_rows()
 }
 
+/// Writes `body` as JSON, as the row `id` of `projection_type` with `source_index` as its source
+/// index, without the ordering guard, and appends the write to `writes` so that subscribers to
+/// the type hear of it. For the reserved types, which only `apply()` writes, in log order.
+pub(crate) fn put_json_row(
+    conn: &Conn,
+    projection_type: ProjectionType,
+    id: String,
+    source_index: u64,
+    body: &impl serde::Serialize,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<(), LimboError> {
+    let mut headers = Headers::new();
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    let headers = serde_json::to_vec(&headers)
+        .map_err(|e| LimboError::ConversionError(format!("{projection_type} row headers: {e}")))?;
+    let body = serde_json::to_vec(body)
+        .map_err(|e| LimboError::ConversionError(format!("{projection_type} row body: {e}")))?;
+    let row = ProjectionRow {
+        id,
+        source_index,
+        headers,
+        body,
+        delete_after: None,
+        deleted_by: None,
+    };
+    put_row(conn, &projection_type, row.clone())?;
+    writes.push(ProjectionWrite::Upserted {
+        projection_type,
+        row,
+    });
+    Ok(())
+}
+
 /// Writes `row`, live or a tombstone, in place of the stored row with its id, under the ordering
 /// guard: if a stored row, live or a tombstone, has a source index at or above
 /// `row.source_index`, nothing is written. Returns whether the row was written. A live row that
@@ -273,7 +306,7 @@ pub(crate) fn put_row(
 ///
 /// The decision reads the stored row first rather than relying on a rows-changed count, so it
 /// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
-/// guard as Applied. The registry's own type and the consumer positions are refused, and so are
+/// guard as Applied. The registry's own type and `es.consumers` are refused, and so are
 /// headers that are not JSON-encoded headers or that use a reserved `es-meta-` name.
 pub fn upsert_row(
     conn: &Conn,
@@ -833,7 +866,7 @@ mod tests {
         tx.commit().expect("commit");
     }
 
-    /// Only `apply()` writes the registry and the consumer positions, so the guarded writers
+    /// Only `apply()` writes the registry and `es.consumers`, so the guarded writers
     /// refuse their types.
     #[test]
     fn guarded_writes_refuse_the_registry_and_the_consumer_positions() {

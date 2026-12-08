@@ -146,7 +146,7 @@ impl Shared {
         follow_ons: Vec<Publishable>,
     ) -> Result<Published, PublishError> {
         let mut events = Vec::with_capacity(follow_ons.len() + 1);
-        events.push(ack_or_nack.event(acked, consumer));
+        events.push(ack_or_nack.event(consumer, acked));
         events.extend(follow_ons);
         self.send_events(group, events).await
     }
@@ -435,8 +435,8 @@ impl Subscription {
     /// [`LogEvent::log_index`] such as a projection row, for an ack or a nack, and for any event
     /// on a subscription to rows, there is nothing to acknowledge, so only `follow_ons` are
     /// published, if there are any. `None` publishes nothing. An event that the callback returns
-    /// `None` for is not delivered again on resume once a later event is acked, because the ack
-    /// raises the consumer's position past it.
+    /// `None` or a nack for is not delivered again on resume once a later event is acked, because
+    /// the ack raises the consumer's position past it.
     ///
     /// The task owns the subscription, so nothing else can read its events. The returned
     /// [`Notifier`] completes with `Ok(())` after [`MetaEvent::End`]. It completes with `Err`

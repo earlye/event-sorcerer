@@ -364,7 +364,7 @@ impl StateMachineStore {
     /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
     /// out tombstones. A type that the registry does not list as a projection type, because this
     /// member has not applied its `topic.created` or no one has created it, has no table and no
-    /// rows, and so do the consumer positions until an ack first moves one. A type that the
+    /// rows, and so does `es.consumers` until an ack first moves a position. A type that the
     /// registry lists always has a table, so a listed type without one is an error.
     pub async fn read_projection_page(
         &self,
@@ -1827,6 +1827,42 @@ pub(crate) mod tests {
         assert_eq!(rows[0].body, b"durable");
         let (last_applied, _membership) = reopened.applied_state().await.expect("applied state");
         assert_eq!(last_applied.map(|log_id| log_id.index), Some(1));
+    }
+
+    /// A store whose `es.consumers` table exists opens again, and keeps the consumer's position.
+    #[tokio::test]
+    async fn reopening_a_store_keeps_its_consumer_positions() {
+        let consumer = "0193b2f4-0000-7000-8000-00000000c0de";
+        let storage = scratch_storage();
+        {
+            let mut store = open(&storage);
+            let mut ack = linking(2, "", crate::bundle::kinds::ACKED_LINK, 1);
+            ack.headers
+                .set(bundle::ES_EVENT_KIND, crate::bundle::kinds::ACK);
+            ack.headers
+                .set(bundle::ES_TOPIC, crate::bundle::kinds::ACKS_TOPIC);
+            ack.headers.push(bundle::ES_CONSUMER, consumer);
+            store
+                .apply([
+                    entry(1, leader_stamped(vec![event(1, "acked")])),
+                    entry(2, leader_stamped(vec![ack])),
+                ])
+                .await
+                .expect("apply");
+        }
+
+        let reopened = open(&storage);
+        let row = reopened
+            .read_projection_row(&ProjectionType::consumers(), consumer)
+            .await
+            .expect("read")
+            .expect("the consumer's row");
+        let position: crate::topic::ConsumerPosition =
+            serde_json::from_slice(&row.body).expect("position");
+        assert_eq!(
+            position,
+            crate::topic::ConsumerPosition { index: 1, part: 0 }
+        );
     }
 
     /// `PRAGMA foreign_keys` is per connection, so the cascade must hold on the connection a

@@ -136,8 +136,8 @@ the server remembers across connections.
   Delivery is at least once: a lagging member or unapplied acks can
   redeliver events already acked. Several subscriptions may share one
   consumer UUID; the server does not lock it. Because every
-  subscription now has a consumer, this **changes the ack answer**:
-  `es-consumer` is required on `ack`/`nack`, and Gate 1 rejects an
+  subscription now has a consumer, this reverses the earlier answer
+  that `es-consumer` is optional on acks: `es-consumer` is required on `ack`/`nack`, and Gate 1 rejects an
   ack or nack without it. Abandoned `es.consumers` rows are tracked
   in `issues/issue-01a253d4-bad9-76dc-bf15-125faf4f23b0-consumer-row-cleanup.md`.
 - Follow-up issues filed: nack redelivery

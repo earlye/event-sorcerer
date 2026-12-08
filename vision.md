@@ -1943,8 +1943,8 @@ rest of that entry. Every `events` subscription also names its
 **consumer** in `es-meta-consumer`, and without `es-meta-since` it
 starts after the position that the consumer's acks have set in
 `es.consumers`, or at the start of the log when it has none. So a
-client that acks what it handles resumes without keeping the
-bookkeeping itself; delivery is at least once.
+client that acks what it handles resumes where it left off without
+storing its own position. Delivery is at least once.
 
 **Optional bounding: `es-meta-until={log_index}`,
 `es-meta-until={iso-timestamp}`, `es-meta-length={n}`.** Without any of
@@ -2166,8 +2166,9 @@ acked event's topic** (`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md
 `es.acks` and accepts nothing else there, so a subscriber to the acked
 event's topic never receives the ack, and a handler that acks
 everything it receives cannot ack its own acks. The follow-ons in the
-bundle stay on their own topics. An ack names the event it acks, and
-the **consumer** that sent it in the required header `es-consumer`.
+bundle stay on their own topics. An ack names the event it acks in
+its required `acks` link, and the **consumer** that sent it in the
+required header `es-consumer`.
 `apply()` raises that consumer's row in the reserved projection type
 `es.consumers` to the acked event's position; a nack does not move it
 (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
