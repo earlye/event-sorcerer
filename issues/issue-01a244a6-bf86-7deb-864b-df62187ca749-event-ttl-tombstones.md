@@ -77,14 +77,28 @@ bundle that nothing points into.
   topic author's choice.
 - `es-ttl` and the governing TTL affect only step 1. Step 2 is per topic.
 
+### `ttlMillis` is required too
+
+- `ttlMillis` becomes required on every topic, by the same rule:
+  `topic.created` without it is refused, and `topic.changed` cannot remove
+  it. The registry no longer has a "never evicted" value for a topic.
+- It is a non-negative integer. A topic that wants events that are, in
+  effect, permanent sets a very large value (up to `i64::MAX`), so
+  `ingested_at + ttl` must saturate rather than overflow. With `0`, events
+  expire at the next TTL chunk.
+- The effective TTL is still the smallest of `es-ttl`, the topic's
+  `ttlMillis`, and the group's governing TTL. Only the topic's value can no
+  longer be missing.
+
 ### Documentation
 
-- A new ADR records event tombstones and the required `tombstoneTtlMillis`,
+- A new ADR records event tombstones and the required `ttlMillis` and
+  `tombstoneTtlMillis`,
   and says that it revises ADR 0005's statement that the dedup window
   matches retention, and ADR 0018's "unset means forever".
 - CONTEXT.md's **Tombstone** entry, defined only for projection rows today,
   gains the event case. The **Topic registry** entry says that
-  `tombstoneTtlMillis` is required.
+  `ttlMillis` and `tombstoneTtlMillis` are required.
 
 There are no production databases, so no migration or backfill is needed.
 
