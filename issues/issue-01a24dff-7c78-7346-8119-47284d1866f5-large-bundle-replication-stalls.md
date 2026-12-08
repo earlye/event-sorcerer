@@ -21,49 +21,76 @@ fix it.
   tests had finished by about 19:46:23, so the runner was mostly idle during
   the stall. That makes plain CPU starvation an unlikely explanation.
 
-### Root cause hypothesis (moderate confidence, not verified)
+### Root cause (moderate confidence; confirm with the reproduction below)
 
 openraft 0.9.24 gives each append-entries RPC a timeout equal to
-`heartbeat_interval` (openraft crate, version 0.9.24, file
-`src/replication/mod.rs`, around line 435: `the_timeout =
-Duration::from_millis(self.config.heartbeat_interval)`). Our heartbeat
-defaults to 100 ms. If a follower cannot receive and persist a 3 MiB entry
-within 100 ms, the RPC times out. If every retry also takes longer than
-100 ms, that follower never catches up, while the leader still commits with
-the other follower's vote.
+`heartbeat_interval`, which defaults to 100 ms for us (openraft 0.9.24,
+`src/replication/mod.rs`, around line 435). On a timeout it does not back
+off. It resends the same entry in full straight away. It cannot make the
+batch smaller, because `max_payload_entries` counts entries, not bytes.
 
-3 MiB is far below the default `--max-bundle-bytes` (64 MiB at a 100 ms
-heartbeat). So if this is right, it is a production problem, not only a
-test problem.
+A timed-out attempt loses its work only if the timeout fires before the
+follower hands the request to openraft's core:
 
-One fact argues against the hypothesis, or at least limits it. The doc
-comment on `DEFAULT_MAX_BUNDLE_BYTES` (`api/src/cli.rs:13-30@8ef64ec`)
-records a measurement on loopback in a release build: bundles up to 256 MiB
-all reached every member, and from about 48 MiB some `append_entries` calls
-timed out, were sent again, and still succeeded. So retries do normally
-get through. The hypothesis needs something that makes a 3 MiB entry take
-longer than 100 ms on every attempt in CI, for example the debug build, the
-CI runner's disk, or something that holds the follower's write path. That
-part is unknown.
+- The leader encodes the 3 MiB body inside the timeout
+  (`event-sorcerer-sdk/src/network.rs:225-245@df15480`).
+- The follower's axum handler collects and decodes the whole body, then
+  calls `raft.append_entries`
+  (`event-sorcerer-sdk/src/network/routes.rs:114-123@df15480`). That call
+  passes the request to RaftCore over an unbounded channel. From then on,
+  RaftCore finishes the append even if the leader disconnects.
+- A resend of an entry that RaftCore already holds appends nothing, so
+  retries after a successful hand-off cost almost nothing. A slow disk write,
+  or a wait for the Turso connection lock that `apply()` also uses, can
+  delay catching up but cannot cause a 20 s stall.
 
-### What would confirm or rule it out
+So the follower stays behind only if encoding, sending, collecting and
+decoding 3 MiB takes longer than 100 ms on every attempt. In CI the likely
+reason is the test runtime: `three_node_convergence_and_leader_failover`
+uses a plain `#[tokio::test]` (`api/tests/cluster.rs:250@df15480`), which
+runs on a single thread. All three nodes share that thread, and Turso calls
+block it synchronously, so another node's disk work can push each transfer
+past 100 ms.
 
-- Debug logs from the leader's replication task that show repeated
-  append-entries `Timeout` errors for that follower (openraft logs
-  `append_entries res` at debug level, just after the timeout).
-- A local reproduction with a large bundle and a deliberately slowed
-  follower, for example a delay injected into the follower's append path.
+The measurement in the doc comment on `DEFAULT_MAX_BUNDLE_BYTES`
+(`api/src/cli.rs:13-30@8ef64ec`) fits this. It used a release build, and
+retries of entries up to 256 MiB eventually succeeded there.
 
-## Possible fixes (not chosen)
+Nothing reports a follower that is stuck one entry behind. The health
+projector flags a member as lagging only after 1,000 entries
+(`event-sorcerer-sdk-metrics/src/health.rs:95@df15480`). openraft does log
+each failed send at warn level.
 
-- Raise the per-RPC timeout for append-entries, or set it apart from the
-  heartbeat. openraft 0.9.24's `Config` has `install_snapshot_timeout` (used
-  for snapshots only) and the deprecated `send_snapshot_timeout`, but no
-  separate append-entries timeout, so this may need an openraft change or a
-  timeout applied inside our own network layer.
-- Cap the entry size below what reliably replicates within the heartbeat,
-  which would mean lowering `--max-bundle-bytes`'s default.
-- Split large bundles into several smaller entries.
+This is a CI-only problem, because there is no production deployment.
+
+## Chosen fix
+
+1. Reproduce locally first. Add a test-only delay of about 150 ms before the
+   follower decodes the append body, publish a 3 MiB bundle in a three-node
+   cluster, and expect the follower to stay behind permanently. As a
+   control, put the same delay inside the log store's `append` and expect
+   the follower to catch up. If the first variant does not stall, stop and
+   report back instead of changing the runtime. The delays are for the
+   reproduction only and are not merged.
+2. If the reproduction stalls, switch the cluster tests in
+   `api/tests/cluster.rs` from `#[tokio::test]` to
+   `#[tokio::test(flavor = "multi_thread")]`. Keep the 20 s wait and the
+   strict replication check as they are.
+3. File a separate issue for the weakness that remains: a large entry on a
+   slow enough link (3 MiB at 100 Mbit/s takes about 250 ms) would stall a
+   follower forever, because the append-entries timeout does not grow with
+   the payload size and openraft resends with no backoff. That issue waits
+   until something runs on such a link.
+
+### Rejected
+
+- A per-payload append-entries timeout in our network layer now: more code
+  for a problem that appears only in CI today. The follow-up issue tracks it.
+- Switching the runtime without reproducing first: if the single test
+  thread is not the real cause, the switch would only make the failure rarer
+  and harder to see.
+- Lowering `--max-bundle-bytes`, or splitting bundles: these address the
+  slow-link case, which nothing hits today.
 
 ## Relevant files
 
@@ -88,3 +115,8 @@ part is unknown.
   is no production deployment; CI is the only place this runs. The slow-link
   argument (3 MiB at 100 Mbit/s takes longer than the 100 ms timeout) does not
   apply to anything that runs today.
+- Q: Which fix? — A: Reproduce first with a delay injected before the
+  follower decodes the append body. If it stalls, switch the cluster tests
+  to a multi-threaded tokio runtime, and file a separate issue for a
+  per-payload append-entries timeout. Rejected: adding that timeout now, and
+  switching the runtime without a reproduction.
