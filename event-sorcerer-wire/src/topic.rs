@@ -192,22 +192,23 @@ impl Consensus {
     }
 }
 
-impl std::fmt::Display for Consensus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
+/// The path that a projection write asks for with [`bundle::ES_CONSENSUS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsensusRequest {
+    /// [`bundle::ES_CONSENSUS_BYPASS`]: skip the RAFT log.
+    Bypass,
+    /// [`bundle::ES_CONSENSUS_REQUIRED`]: go through the RAFT log, as with no header.
+    Required,
 }
 
-/// Whether a projection write asks to bypass consensus with [`bundle::ES_CONSENSUS`]: `None`
-/// when it does not carry the header, `Some(true)` for [`bundle::ES_CONSENSUS_BYPASS`] and
-/// `Some(false)` for [`bundle::ES_CONSENSUS_REQUIRED`]. The error, for any other value, is a
-/// rejection reason. Whether the write's type lets it ask is checked on the publish path, which
-/// has the registry.
-pub fn requests_bypass(headers: &bundle::Headers) -> Result<Option<bool>, String> {
+/// The path that a projection write asks for with [`bundle::ES_CONSENSUS`], `None` when it does
+/// not carry the header. The error, for any other value, is a rejection reason. Whether the
+/// write's type lets it ask is checked on the publish path, which has the registry.
+pub fn consensus_request(headers: &bundle::Headers) -> Result<Option<ConsensusRequest>, String> {
     match headers.get(bundle::ES_CONSENSUS) {
         None => Ok(None),
-        Some(bundle::ES_CONSENSUS_BYPASS) => Ok(Some(true)),
-        Some(bundle::ES_CONSENSUS_REQUIRED) => Ok(Some(false)),
+        Some(bundle::ES_CONSENSUS_BYPASS) => Ok(Some(ConsensusRequest::Bypass)),
+        Some(bundle::ES_CONSENSUS_REQUIRED) => Ok(Some(ConsensusRequest::Required)),
         Some(value) => Err(format!(
             "{} on a projection write must be {:?} or {:?}, got {value:?}",
             bundle::ES_CONSENSUS,
@@ -415,6 +416,18 @@ pub fn registry_after_first_entry() -> String {
 mod tests {
     use super::*;
     use crate::{Headers, Part};
+
+    /// Refusal messages name a setting with [`Consensus::as_str`], so it must match the spelling
+    /// that `topic.created` accepts.
+    #[test]
+    fn consensus_as_str_matches_its_serde_spelling() {
+        for consensus in [Consensus::Required, Consensus::Bypass, Consensus::Optional] {
+            assert_eq!(
+                serde_json::to_value(consensus).expect("serialize"),
+                serde_json::json!(consensus.as_str())
+            );
+        }
+    }
 
     #[test]
     fn projection_type_names_follow_the_pattern_and_avoid_the_reserved_prefix() {

@@ -422,12 +422,11 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`] other than
 /// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`], that a projection
 /// write's [`super::ES_CONSENSUS`], if any, has a value that
-/// [`crate::topic::requests_bypass`] accepts (whether the write's type lets it carry the header
-/// needs the registry, so the publish path checks that), that no
-/// `projection-entry.upserted` carries [`ES_DELETED_BY`], that
-/// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], and that a part is of kind [`ACK`] or
-/// [`NACK`] exactly when it is on [`ACKS_TOPIC`]. Adding a check here cannot change how an
-/// existing log entry replays. A new check goes here, not in [`structural_checks`].
+/// [`crate::topic::consensus_request`] accepts, that no `projection-entry.upserted` carries
+/// [`ES_DELETED_BY`], that no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], and that a part
+/// is of kind [`ACK`] or [`NACK`] exactly when it is on [`ACKS_TOPIC`]. Whether a write's type
+/// lets it carry `es-consensus` needs the registry, so the publish path checks that. Adding a
+/// check here cannot change how an existing log entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
@@ -483,7 +482,7 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                     ),
                 ));
             }
-            if let Err(e) = crate::topic::requests_bypass(&part.headers) {
+            if let Err(e) = crate::topic::consensus_request(&part.headers) {
                 out.push(Rejection::part(index, e));
             }
         }

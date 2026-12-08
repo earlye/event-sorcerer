@@ -4600,9 +4600,9 @@ async fn without_a_topic_registry_the_health_projector_stays_idle() {
     );
 }
 
-/// Declares the registry and `widgets` as a projection type with `consensus: bypass`, as the
-/// group's first entry.
-async fn declare_bypassed_widgets(addr: &str) {
+/// Declares the registry and `widgets` as a projection type with `consensus`, as the group's
+/// first entry.
+async fn declare_widgets_with_consensus(addr: &str, consensus: &str) {
     let created = |body: serde_json::Value| {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
@@ -4619,7 +4619,7 @@ async fn declare_bypassed_widgets(addr: &str) {
             created(serde_json::json!({
                 "name": common::WIDGETS,
                 "asProjection": true,
-                "consensus": "bypass",
+                "consensus": consensus,
             })),
         ],
     )
@@ -4689,15 +4689,37 @@ fn stored_consensus(
 /// every member.
 #[tokio::test]
 async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
+    bypassed_writes_reach_every_member([19621, 19622, 19623], "bypass").await;
+}
+
+/// As [`a_bypassed_write_skips_the_log_and_reaches_every_member`], for a `consensus: optional`
+/// type whose writes each carry `es-consensus: bypass`
+/// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`).
+#[tokio::test]
+async fn a_write_that_asks_to_bypass_an_optional_type_reaches_every_member() {
+    bypassed_writes_reach_every_member([19624, 19625, 19626], "optional").await;
+}
+
+/// The scenario of [`a_bypassed_write_skips_the_log_and_reaches_every_member`] on three members
+/// at `ports`, with `widgets` declared with `consensus`. When `consensus` is `optional`, each
+/// write to `widgets` asks to bypass with `es-consensus: bypass`.
+async fn bypassed_writes_reach_every_member(ports: [u16; 3], consensus: &str) {
+    let bypassing = |mut part: Part<'static>| {
+        if consensus == "optional" {
+            part.headers
+                .push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
+        }
+        part
+    };
     let dir = tempfile::tempdir().expect("tempdir");
     let mut nodes = Vec::new();
-    for port in [19621, 19622, 19623] {
+    for port in ports {
         nodes.push(spawn_node(port, &dir.path().join(port.to_string()), "/raft").await);
     }
     let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
     let leader = nodes.iter().find(|n| n.id == leader_id).expect("leader");
     let followers: Vec<&TestNode> = nodes.iter().filter(|n| n.id != leader_id).collect();
-    declare_bypassed_widgets(&leader.addr).await;
+    declare_widgets_with_consensus(&leader.addr, consensus).await;
     let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
     tokio::time::timeout(Duration::from_secs(10), async {
         while followers.iter().any(|f| applied(f) < applied(leader)) {
@@ -4726,7 +4748,12 @@ async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
 
     let log_before = leader.node.metrics().last_log_index;
     let id = Uuid::now_v7().to_string();
-    common::post_applied(&leader.addr, GROUP, &[common::upserted(&id, 1, "a")]).await;
+    common::post_applied(
+        &leader.addr,
+        GROUP,
+        &[bypassing(common::upserted(&id, 1, "a"))],
+    )
+    .await;
     assert_eq!(
         leader.node.metrics().last_log_index,
         log_before,
@@ -4743,7 +4770,7 @@ async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
     assert_eq!(upserted.headers.get(bundle::ES_CONSENSUS), Some("bypass"));
     assert_eq!(&upserted.body[..], b"a");
 
-    common::post_applied(&leader.addr, GROUP, &[common::deleted(&id, 2)]).await;
+    common::post_applied(&leader.addr, GROUP, &[bypassing(common::deleted(&id, 2))]).await;
     let deleted = common::receive(&mut socket).await;
     assert_eq!(
         deleted.headers.get(bundle::ES_EVENT_KIND),
@@ -4757,7 +4784,11 @@ async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
     let (status, body) = post_parts(
         &followers[0].addr,
         &[],
-        &[common::upserted(&Uuid::now_v7().to_string(), 1, "b")],
+        &[bypassing(common::upserted(
+            &Uuid::now_v7().to_string(),
+            1,
+            "b",
+        ))],
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
@@ -4771,13 +4802,13 @@ async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
         &[(bundle::ES_ATOMIC, "false")],
         &[
             Part::new(ordinary, b"x".to_vec()),
-            common::upserted(&Uuid::now_v7().to_string(), 1, "c"),
+            bypassing(common::upserted(&Uuid::now_v7().to_string(), 1, "c")),
         ],
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
     assert!(
-        body.contains("part 1") && body.contains(common::WIDGETS),
+        body.contains("part 1") && body.contains("cannot share a bundle"),
         "{body}"
     );
     assert!(!body.contains("part 0"), "{body}");
@@ -4787,8 +4818,8 @@ async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
         &leader.addr,
         GROUP,
         &[
-            common::upserted(&ids[0], 1, "first"),
-            common::upserted(&ids[1], 1, "second"),
+            bypassing(common::upserted(&ids[0], 1, "first")),
+            bypassing(common::upserted(&ids[1], 1, "second")),
         ],
     )
     .await;

@@ -102,7 +102,7 @@ pub const ES_DELETED_BY: &str = "es-deleted-by";
 /// does not refuse it as an `es-id`, so a client can name an event with it, but a delete that
 /// names that event is then refused.
 pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
-/// Two uses, with the same name.
+/// A server-set marker on stored rows, and a client request on writes to an `optional` type.
 ///
 /// On a stored projection row or tombstone, [`ES_CONSENSUS_BYPASS`] marks a row that a write made
 /// without going through the RAFT log (a **Bypassed write**,
@@ -115,8 +115,8 @@ pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
 /// request: [`ES_CONSENSUS_BYPASS`] asks to bypass consensus, and [`ES_CONSENSUS_REQUIRED`], like
 /// no header, asks for consensus
 /// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). Gate 1 refuses any other value
-/// on a projection write, and the publish path refuses the header on a write to any other type.
-/// It means nothing on any other event.
+/// on a projection write, and the publish path refuses the header on a write to a projection
+/// type whose `consensus` is `required` or `bypass`. It means nothing on any other event.
 pub const ES_CONSENSUS: &str = "es-consensus";
 /// The value of [`ES_CONSENSUS`] that marks a bypassed row, or asks for a bypassed write.
 pub const ES_CONSENSUS_BYPASS: &str = "bypass";

@@ -124,8 +124,8 @@ projection type registered with `consensus: bypass`, or a write to a
 type registered with `consensus: optional` that carries the request
 header `es-consensus: bypass`. On an `optional` type, a write with
 `es-consensus: required`, or with no header, goes through consensus;
-the header on a write to any other type is refused, and a bundle whose
-parts take different paths is refused. An `optional` type promises
+the header on a write to a `required` or `bypass` type is refused,
+and a bundle whose parts take different paths is refused. An `optional` type promises
 readers only what a `bypass` type promises: members may hold different
 rows (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`).
 A bypassed write skips the RAFT log but not

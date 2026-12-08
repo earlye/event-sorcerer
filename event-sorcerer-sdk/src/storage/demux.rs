@@ -4813,6 +4813,16 @@ mod tests {
         headers.get(bundle::ES_CONSENSUS).map(str::to_string)
     }
 
+    /// Every `es-consensus` value that `row` stores, in order.
+    fn consensus_headers(row: &ProjectionRow) -> Vec<String> {
+        let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(bundle::ES_CONSENSUS))
+            .map(|(_, value)| value.to_string())
+            .collect()
+    }
+
     /// `consensus` is part of the registry row, left out of its body when it is `required`, and
     /// part of the comparison that makes a repeated `topic.created` a no-op.
     #[test]
@@ -4881,6 +4891,40 @@ mod tests {
         assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
     }
 
+    /// A `required` or `bypass` type cannot change to `optional`.
+    #[test]
+    fn a_type_cannot_be_re_created_as_optional() {
+        for (consensus, expected) in [
+            ("required", topic::Consensus::Required),
+            ("bypass", topic::Consensus::Bypass),
+        ] {
+            let db = store_with_widgets_consensus(consensus, None);
+            let outcomes = apply(
+                &db,
+                2,
+                &stamped(
+                    Bundle::single(control(
+                        2,
+                        topic::TOPIC_CREATED,
+                        serde_json::json!({
+                            "name": "widgets",
+                            "asProjection": true,
+                            "ttlMillis": null,
+                            "consensus": "optional",
+                        }),
+                    )),
+                    None,
+                ),
+            );
+            assert!(rejected(&outcomes[0].outcome), "{consensus}: {outcomes:?}");
+            assert_eq!(
+                registry_row(&db, "widgets").map(|row| row.consensus),
+                Some(expected),
+                "{consensus}"
+            );
+        }
+    }
+
     /// `optional` is immutable like the other settings: a repeated `topic.created` is a no-op
     /// only when it also says `optional`.
     #[test]
@@ -4926,7 +4970,8 @@ mod tests {
 
     /// The `es-consensus` that a write to an `optional` type sends is a request, and is never
     /// stored. A logged write that asked for `required` stores no `es-consensus`, and a bypassed
-    /// write that asked for `bypass` stores the server's one marker.
+    /// write that asked for `bypass` stores exactly one `es-consensus`, the server's bypass
+    /// marker.
     #[test]
     fn a_requested_es_consensus_is_not_stored() {
         let db = store_with_widgets_consensus("optional", None);
@@ -4936,7 +4981,10 @@ mod tests {
             .push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_REQUIRED);
         let (outcomes, _) = apply_parts(&db, 2, vec![logged]);
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
-        assert_eq!(consensus_header(&widget(&db, 10).expect("row")), None);
+        assert_eq!(
+            consensus_headers(&widget(&db, 10).expect("row")),
+            Vec::<String>::new()
+        );
 
         let mut bypassed = upserted(11, 5, "five");
         bypassed
@@ -4944,14 +4992,10 @@ mod tests {
             .push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
         let (response, _) = store_bypassed_parts(&db, vec![bypassed]);
         assert_eq!(verdicts(&response.parts), vec![Outcome::Applied]);
-        let headers: Headers =
-            serde_json::from_slice(&widget(&db, 11).expect("row").headers).expect("headers");
-        let markers: Vec<_> = headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(bundle::ES_CONSENSUS))
-            .map(|(_, value)| value.to_string())
-            .collect();
-        assert_eq!(markers, vec![bundle::ES_CONSENSUS_BYPASS.to_string()]);
+        assert_eq!(
+            consensus_headers(&widget(&db, 11).expect("row")),
+            vec![bundle::ES_CONSENSUS_BYPASS.to_string()]
+        );
     }
 
     /// A write to a bypass type that reaches the log is applied as any other, and its row does
