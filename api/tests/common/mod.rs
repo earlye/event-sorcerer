@@ -310,6 +310,10 @@ pub fn projection_entry(
 /// The `es-deleted-by` of every delete that [`projection_entry`] makes.
 pub const DELETED_BY: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 
+/// The `es-meta-consumer` of the tests' `events` subscriptions. Nothing acks as it, so each of
+/// its subscriptions starts at the start of the log unless it says otherwise.
+pub const CONSUMER: &str = "019f6923-0000-7000-8000-0000000c0de0";
+
 /// Sends a `subscribe` with the `es-meta-` headers `meta`.
 pub async fn subscribe(socket: &mut Socket, meta: &[(&str, &str)]) {
     let mut headers = Headers::new();
@@ -335,6 +339,7 @@ pub async fn read_group(addr: &str, group: impl Display) -> Result<Vec<Delivered
         &[
             ("es-meta-sub", "read"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", &group),
         ],
     )

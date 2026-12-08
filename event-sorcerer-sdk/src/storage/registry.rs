@@ -18,7 +18,7 @@ use crate::bundle::{self, Headers};
 use crate::storage::event_store::table_exists;
 use crate::storage::projection::{self, ProjectionRow, ProjectionWrite};
 use crate::storage::turso_db::Conn;
-use crate::topic::{Consensus, ProjectionType, REGISTRY_TABLE};
+use crate::topic::{Consensus, ProjectionType, CONSUMERS_TYPE, REGISTRY_TABLE};
 
 /// A registry row's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +97,19 @@ pub fn row_is_projection(row: &ProjectionRow) -> Result<bool, LimboError> {
 }
 
 /// `topic`'s registry entry, or `None` when the registry is not loaded or has no row for it.
+///
+/// [`CONSUMERS_TYPE`] has no registry row, but exists in every group without being declared, so
+/// its entry is always the projection type [`ProjectionType::consumers`], with no TTLs.
 pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError> {
+    if topic == CONSUMERS_TYPE {
+        return Ok(Some(TopicEntry {
+            name: CONSUMERS_TYPE.to_string(),
+            projection_type: Some(ProjectionType::consumers()),
+            ttl_millis: None,
+            tombstone_ttl_millis: None,
+            consensus: Consensus::Required,
+        }));
+    }
     let Some(row) = read(conn, topic)? else {
         return Ok(None);
     };
@@ -151,15 +163,20 @@ pub(crate) fn write(
     Ok(())
 }
 
-/// Every projection type that the registry lists, the registry itself included, in name order.
-/// Empty when the registry is not loaded.
+/// Every projection type that the registry lists, the registry itself included, in name order,
+/// and [`CONSUMERS_TYPE`] once its table exists. `apply()` creates that table when an ack first
+/// moves a consumer's position.
 pub fn projection_types(conn: &Conn) -> Result<Vec<ProjectionType>, LimboError> {
+    let mut out = Vec::new();
+    let consumers = ProjectionType::consumers();
+    if projection::table_exists_for(conn, &consumers)? {
+        out.push(consumers);
+    }
     if !is_loaded(conn)? {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     const PAGE: u64 = 256;
     let registry = ProjectionType::registry();
-    let mut out = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let page = projection::read_rows(conn, &registry, after.as_deref(), PAGE)?;

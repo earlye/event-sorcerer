@@ -97,9 +97,11 @@ pub(crate) fn publish_document(req: &str, group: GroupId, events: &[Publishable]
     out
 }
 
+/// The `subscribe` document. `consumer` is sent only on a subscription to events.
 pub(crate) fn subscribe_document(
     sub: &str,
     group: GroupId,
+    consumer: Uuid,
     scope: &Scope,
     options: &SubscribeOptions,
 ) -> Vec<u8> {
@@ -110,13 +112,17 @@ pub(crate) fn subscribe_document(
     match scope {
         Scope::Topic(topic) => {
             meta.push(socket::KIND, socket::KIND_EVENTS);
+            meta.push(socket::CONSUMER, consumer.to_string());
             meta.push(socket::TOPIC, topic.clone());
         }
         Scope::Projection(projection_type) => {
             meta.push(socket::KIND, socket::KIND_PROJECTIONS);
             meta.push(socket::TOPIC, projection_type.clone());
         }
-        Scope::WholeGroup => meta.push(socket::KIND, socket::KIND_EVENTS),
+        Scope::WholeGroup => {
+            meta.push(socket::KIND, socket::KIND_EVENTS);
+            meta.push(socket::CONSUMER, consumer.to_string());
+        }
     }
     if let Some(since) = &options.since {
         meta.push(socket::SINCE, since.index.to_string());
@@ -392,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subscribe_names_its_scope_and_bounds() {
+    fn a_subscribe_names_its_scope_consumer_and_bounds() {
         let options = SubscribeOptions {
             since: Some(Since {
                 index: 4,
@@ -401,14 +407,17 @@ mod tests {
             until: Some(Until::Index(9)),
             length: Some(2),
         };
+        let consumer = Uuid::now_v7();
         let doc = Document::parse(&subscribe_document(
             "s1",
             group(),
+            consumer,
             &Scope::Topic("orders".to_string()),
             &options,
         ))
         .expect("a document");
         let content: Vec<_> = doc.content().collect();
+        let consumer = consumer.to_string();
         assert_eq!(
             content,
             [
@@ -416,6 +425,7 @@ mod tests {
                 ("es-meta-sub", "s1"),
                 ("es-meta-group", GROUP),
                 ("es-meta-kind", "events"),
+                ("es-meta-consumer", consumer.as_str()),
                 ("es-meta-topic", "orders"),
                 ("es-meta-since", "4"),
                 ("es-meta-since-part", "1"),
@@ -427,23 +437,28 @@ mod tests {
         let doc = Document::parse(&subscribe_document(
             "s2",
             group(),
+            Uuid::nil(),
             &Scope::WholeGroup,
             &SubscribeOptions::default(),
         ))
         .expect("a document");
         assert_eq!(doc.headers.get(socket::KIND), Some("events"));
+        let nil = Uuid::nil().to_string();
+        assert_eq!(doc.headers.get(socket::CONSUMER), Some(nil.as_str()));
         assert!(!doc.headers.contains(socket::TOPIC));
         assert!(!doc.headers.contains(socket::SINCE));
 
         let doc = Document::parse(&subscribe_document(
             "s3",
             group(),
+            Uuid::nil(),
             &Scope::Projection("widgets".to_string()),
             &SubscribeOptions::default(),
         ))
         .expect("a document");
         assert_eq!(doc.headers.get(socket::KIND), Some("projections"));
         assert_eq!(doc.headers.get(socket::TOPIC), Some("widgets"));
+        assert!(!doc.headers.contains(socket::CONSUMER));
     }
 
     #[test]
@@ -456,6 +471,7 @@ mod tests {
         let doc = Document::parse(&subscribe_document(
             "s",
             group(),
+            Uuid::nil(),
             &Scope::WholeGroup,
             &options,
         ))

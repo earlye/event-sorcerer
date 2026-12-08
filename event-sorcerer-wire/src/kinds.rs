@@ -66,13 +66,15 @@ pub const GROUP_CREATED: &str = "group.created";
 pub const METRICS_SAMPLED: &str = "metrics.sampled";
 
 /// A subscriber's report that it handled the event that the part's [`ACKED_LINK`] link names.
-/// Published only on [`ACKS_TOPIC`], with an empty body. The engine gives it no meaning yet.
-///
-/// An ack records which event it acks, not which consumer sent it.
+/// Published only on [`ACKS_TOPIC`], with an empty body, and naming the consumer that sent it in
+/// [`crate::ES_CONSUMER`]. Applying it raises that consumer's position in
+/// [`crate::topic::CONSUMERS_TYPE`] to the acked event's
+/// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
 pub const ACK: &str = "ack";
 
 /// A subscriber's report that it did not handle the event that the part's [`ACKED_LINK`] link
-/// names. Published only on [`ACKS_TOPIC`], like [`ACK`].
+/// names. Published only on [`ACKS_TOPIC`], and naming its consumer, like [`ACK`]. It does not
+/// move the consumer's position.
 pub const NACK: &str = "nack";
 
 /// The reserved topic, in every group, that [`ACK`] and [`NACK`] events are stored in. It accepts

@@ -345,20 +345,26 @@ impl StateMachineStore {
         registry::projection_types(&conn).map_err(anyhow::Error::from)
     }
 
-    /// Row `id` of `projection_type`, if it is stored and is not a tombstone.
+    /// Row `id` of `projection_type`, if it is stored and is not a tombstone. The consumer
+    /// positions have no table, and so no rows, until an ack first moves one.
     pub async fn read_projection_row(
         &self,
         projection_type: &ProjectionType,
         id: &str,
     ) -> anyhow::Result<Option<ProjectionRow>> {
         let conn = self.db.read().await?;
+        if projection_type.is_consumers() && !projection::table_exists_for(&conn, projection_type)?
+        {
+            return Ok(None);
+        }
         projection::read_row(&conn, projection_type, id).map_err(anyhow::Error::from)
     }
 
     /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
     /// out tombstones. A type that the registry does not list as a projection type, because this
     /// member has not applied its `topic.created` or no one has created it, has no table and no
-    /// rows. A listed type always has a table, so a listed type without one is an error.
+    /// rows, and so do the consumer positions until an ack first moves one. A type that the
+    /// registry lists always has a table, so a listed type without one is an error.
     pub async fn read_projection_page(
         &self,
         projection_type: &ProjectionType,
@@ -367,8 +373,9 @@ impl StateMachineStore {
     ) -> anyhow::Result<Vec<ProjectionRow>> {
         let conn = self.db.read().await?;
         if !projection::table_exists_for(&conn, projection_type)? {
-            let listed = registry::lookup(&conn, projection_type.name())?
-                .is_some_and(|entry| entry.projection_type.is_some());
+            let listed = !projection_type.is_consumers()
+                && registry::lookup(&conn, projection_type.name())?
+                    .is_some_and(|entry| entry.projection_type.is_some());
             anyhow::ensure!(
                 !listed,
                 "projection type {:?} is in the registry but has no table",
@@ -553,9 +560,9 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> Helpe
     Ok(result)
 }
 
-/// Replaces this member's projection tables with a checkpoint's: drops every table that the local
-/// registry lists, the registry's own included, then creates each of `projection_types` and fills
-/// it with its staged rows.
+/// Replaces this member's projection tables with a checkpoint's: drops every table that
+/// `registry::projection_types` lists, the registry's own and the consumer positions' included,
+/// then creates each of `projection_types` and fills it with its staged rows.
 fn replace_projections(
     conn: &Conn,
     projection_types: &[ProjectionType],

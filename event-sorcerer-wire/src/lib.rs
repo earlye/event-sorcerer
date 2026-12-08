@@ -111,6 +111,12 @@ pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
 pub const ES_CONSENSUS: &str = "es-consensus";
 /// The one value of [`ES_CONSENSUS`].
 pub const ES_CONSENSUS_BYPASS: &str = "bypass";
+/// Per-event, required on every `ack` and `nack` part: the **consumer** that sent it, a UUID of
+/// any version that the client chose (CONTEXT.md, Consumer). Gate 1 rejects it on every other
+/// kind. `apply()` raises the consumer's row in the reserved projection type `es.consumers` to
+/// the acked event's position when it applies an `ack` that carries it
+/// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
+pub const ES_CONSUMER: &str = "es-consumer";
 
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
 /// `rejected`.

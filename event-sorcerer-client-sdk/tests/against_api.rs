@@ -148,7 +148,12 @@ async fn publishes_then_reads_back_through_a_subscription_and_acks() {
     assert_eq!(applied_index(&published, 0), applied_index(&published, 1));
 
     let mut orders = connection
-        .subscribe(group(), "orders", es::SubscribeOptions::default())
+        .subscribe(
+            group(),
+            Uuid::now_v7(),
+            "orders",
+            es::SubscribeOptions::default(),
+        )
         .expect("subscribe");
     let es::Event::User(delivered) = next(&mut orders).await else {
         panic!("a user event");
@@ -174,7 +179,12 @@ async fn publishes_then_reads_back_through_a_subscription_and_acks() {
     );
 
     let mut everything = connection
-        .subscribe(group(), es::Scope::WholeGroup, Default::default())
+        .subscribe(
+            group(),
+            Uuid::now_v7(),
+            es::Scope::WholeGroup,
+            Default::default(),
+        )
         .expect("subscribe");
 
     let follow_on = user_event("orders", "handled");
@@ -211,6 +221,84 @@ async fn publishes_then_reads_back_through_a_subscription_and_acks() {
     );
 }
 
+/// A consumer's next subscription starts after the last event that it acked, and its acks name
+/// it. A `since` overrides that for one subscription.
+#[tokio::test]
+async fn a_consumer_resumes_after_what_it_acked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    let events: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .map(|body| user_event("resume", body))
+        .collect();
+    for event in &events {
+        connection
+            .send_events(group(), vec![event.clone().into()])
+            .await
+            .expect("publish");
+    }
+    let consumer = Uuid::now_v7();
+
+    let mut first = connection
+        .subscribe(group(), consumer, "resume", Default::default())
+        .expect("subscribe");
+    assert_eq!(first.consumer(), consumer);
+    let mut acks = connection
+        .subscribe(group(), Uuid::now_v7(), es::ACKS_TOPIC, Default::default())
+        .expect("subscribe");
+    let mut delivered = Vec::new();
+    for _ in 0..2 {
+        let es::Event::User(event) = next(&mut first).await else {
+            panic!("a user event");
+        };
+        delivered.push(event);
+    }
+    first
+        .ack(&delivered[1], Vec::new())
+        .await
+        .expect("ack")
+        .into_result()
+        .expect("applied");
+    drop(first);
+
+    let ack = loop {
+        match next(&mut acks).await {
+            es::Event::System(event) => break event,
+            es::Event::Meta(es::MetaEvent::Error(error)) => panic!("{error}"),
+            _ => {}
+        }
+    };
+    let consumer_text = consumer.to_string();
+    assert_eq!(
+        ack.headers().get("es-consumer"),
+        Some(consumer_text.as_str())
+    );
+
+    let mut resumed = connection
+        .subscribe(group(), consumer, "resume", Default::default())
+        .expect("subscribe");
+    let es::Event::User(event) = next(&mut resumed).await else {
+        panic!("a user event");
+    };
+    assert_eq!(event.id(), events[2].id());
+
+    let since = es::SubscribeOptions {
+        since: Some(es::Since {
+            index: delivered[0].log_index().expect("in the log"),
+            part: delivered[0].part(),
+        }),
+        ..Default::default()
+    };
+    let mut overridden = connection
+        .subscribe(group(), consumer, "resume", since)
+        .expect("subscribe");
+    let es::Event::User(event) = next(&mut overridden).await else {
+        panic!("a user event");
+    };
+    assert_eq!(event.id(), events[1].id());
+}
+
 #[tokio::test]
 async fn a_bounded_subscription_ends_with_end() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -228,7 +316,7 @@ async fn a_bounded_subscription_ends_with_end() {
         ..Default::default()
     };
     let mut bounded = connection
-        .subscribe(group(), "bounded", options)
+        .subscribe(group(), Uuid::now_v7(), "bounded", options)
         .expect("subscribe");
     let es::Event::User(event) = next(&mut bounded).await else {
         panic!("a user event");
@@ -252,7 +340,12 @@ async fn an_unknown_group_ends_a_subscription_and_refuses_a_publish() {
     let unknown = Uuid::now_v7();
 
     let mut subscription = connection
-        .subscribe(unknown, es::Scope::WholeGroup, Default::default())
+        .subscribe(
+            unknown,
+            Uuid::now_v7(),
+            es::Scope::WholeGroup,
+            Default::default(),
+        )
         .expect("subscribe");
     let es::Event::Meta(es::MetaEvent::Error(error)) = next(&mut subscription).await else {
         panic!("an error");
@@ -288,10 +381,15 @@ async fn notify_to_acks_each_event_and_pending_event_polls() {
     // acks land on `es.acks`, where a second subscription sees them. The task acks no ack, so
     // the whole-group subscriber does not loop.
     let mut watcher = connection
-        .subscribe(group(), es::ACKS_TOPIC, Default::default())
+        .subscribe(group(), Uuid::now_v7(), es::ACKS_TOPIC, Default::default())
         .expect("subscribe");
     let everything = connection
-        .subscribe(group(), es::Scope::WholeGroup, Default::default())
+        .subscribe(
+            group(),
+            Uuid::now_v7(),
+            es::Scope::WholeGroup,
+            Default::default(),
+        )
         .expect("subscribe");
     let notifier = everything.notify_to(|event| match event {
         es::Event::User(_) => Some((es::AckOrNack::Ack, Vec::new())),
@@ -364,7 +462,7 @@ async fn publishing_an_event_again_reports_a_duplicate() {
 
     // A delivered event, published back unchanged, is a duplicate too.
     let mut again = connection
-        .subscribe(group(), "again", Default::default())
+        .subscribe(group(), Uuid::now_v7(), "again", Default::default())
         .expect("subscribe");
     let es::Event::User(delivered) = next(&mut again).await else {
         panic!("a user event");
@@ -404,6 +502,7 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
     let mut widgets = connection
         .subscribe(
             group(),
+            Uuid::now_v7(),
             es::Scope::Projection("widgets".into()),
             Default::default(),
         )
@@ -465,7 +564,7 @@ async fn a_notifier_ends_ok_after_end_and_err_on_a_rejected_bundle() {
     };
 
     let quiet = connection
-        .subscribe(group(), "jobs", one())
+        .subscribe(group(), Uuid::now_v7(), "jobs", one())
         .expect("subscribe")
         .notify_to(|_| None);
     assert_eq!(
@@ -478,7 +577,7 @@ async fn a_notifier_ends_ok_after_end_and_err_on_a_rejected_bundle() {
     // A user event on a projection type is rejected as the entry is applied, and the bundle is
     // atomic, so the ack is rejected with it.
     let rejecting = connection
-        .subscribe(group(), "jobs", one())
+        .subscribe(group(), Uuid::now_v7(), "jobs", one())
         .expect("subscribe")
         .notify_to(|event| match event {
             es::Event::User(_) => Some((
@@ -515,11 +614,12 @@ async fn a_notifier_publishes_only_the_follow_ons_of_a_projection_row() {
         .expect("applied");
 
     let mut derived = connection
-        .subscribe(group(), "derived", Default::default())
+        .subscribe(group(), Uuid::now_v7(), "derived", Default::default())
         .expect("subscribe");
     let notifier = connection
         .subscribe(
             group(),
+            Uuid::now_v7(),
             es::Scope::Projection("widgets".into()),
             Default::default(),
         )
@@ -552,7 +652,12 @@ async fn a_notifier_ends_with_the_error_that_ends_its_subscription() {
     let connection = es::connect(&server.url).await.expect("connect");
     let (seen, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
     let notifier = connection
-        .subscribe(Uuid::now_v7(), es::Scope::WholeGroup, Default::default())
+        .subscribe(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            es::Scope::WholeGroup,
+            Default::default(),
+        )
         .expect("subscribe")
         .notify_to(move |event| {
             let _ = seen.send(event.kind().to_string());

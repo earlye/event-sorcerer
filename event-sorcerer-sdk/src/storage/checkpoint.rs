@@ -63,7 +63,8 @@
 //! own headers by name.
 //!
 //! `projection_types` lists every projection type that the topic registry lists, the registry
-//! itself included (`crate::storage::registry`). The install recreates exactly those tables, even
+//! itself included, and the consumer positions once they have a table
+//! (`crate::storage::registry::projection_types`). The install recreates exactly those tables, even
 //! an empty one, and fills them with the rows. The rows include tombstones, which are state: a
 //! member without them would let a stale upsert recreate a deleted entity. The row counts count
 //! them too.

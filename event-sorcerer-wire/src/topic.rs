@@ -72,6 +72,25 @@ pub const REGISTRY_TYPE: &str = "es_topics";
 /// The topic registry's table, `projection_table(REGISTRY_TYPE)`.
 pub const REGISTRY_TABLE: &str = "es_topics_projections";
 
+/// The reserved projection type that holds each consumer's position, one row per consumer UUID
+/// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`). Like the acks topic
+/// [`crate::kinds::ACKS_TOPIC`], it exists in every group without being declared. Only `apply()`
+/// writes it, from acks: Gate 1 refuses every part on it, and every `topic.created` or
+/// `topic.changed` that names it. A row's body is a [`ConsumerPosition`].
+pub const CONSUMERS_TYPE: &str = "es.consumers";
+
+/// [`CONSUMERS_TYPE`]'s table. Not `projection_table(CONSUMERS_TYPE)`, because a plain table name
+/// cannot hold the dot.
+pub const CONSUMERS_TABLE: &str = "es_consumers_projections";
+
+/// The body of a [`CONSUMERS_TYPE`] row: the group-log position of the highest event that the
+/// consumer acked, which a subscription would take as `since` and `since-part`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumerPosition {
+    pub index: u64,
+    pub part: u32,
+}
+
 /// The suffix that [`projection_table`] appends to a projection type's name.
 pub const PROJECTION_TABLE_SUFFIX: &str = "_projections";
 
@@ -89,6 +108,7 @@ pub fn projection_table(projection_type: &str) -> String {
 /// or start with `es_`, so that its table can never collide with a core table, and must not be
 /// `sqlite` or start with `sqlite_`, a prefix the storage engine reserves. [`REGISTRY_TYPE`]
 /// is refused here too; [`ProjectionType::registry`] is the only way to name it.
+/// [`CONSUMERS_TYPE`] does not match the pattern; [`ProjectionType::consumers`] names it.
 pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     let well_formed = chars.next().is_some_and(|c| c.is_ascii_lowercase())
@@ -114,8 +134,8 @@ pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A projection-type name that has passed [`check_projection_type_name`], or the registry's own
-/// name. Its table name is safe to interpolate into SQL.
+/// A projection-type name that has passed [`check_projection_type_name`], or one of the reserved
+/// names [`REGISTRY_TYPE`] and [`CONSUMERS_TYPE`]. Its table name is safe to interpolate into SQL.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectionType(String);
 
@@ -133,11 +153,20 @@ impl ProjectionType {
         Self(REGISTRY_TYPE.to_string())
     }
 
-    /// [`Self::new`], except that [`REGISTRY_TYPE`] is accepted as the registry.
+    /// The consumer positions, [`CONSUMERS_TYPE`].
+    pub fn consumers() -> Self {
+        Self(CONSUMERS_TYPE.to_string())
+    }
+
+    /// [`Self::new`], except that [`REGISTRY_TYPE`] is accepted as the registry, and
+    /// [`CONSUMERS_TYPE`] as the consumer positions.
     pub fn new_or_registry(name: impl Into<String>) -> Result<Self, String> {
         let name = name.into();
         if name == REGISTRY_TYPE {
             return Ok(Self::registry());
+        }
+        if name == CONSUMERS_TYPE {
+            return Ok(Self::consumers());
         }
         Self::new(name)
     }
@@ -146,12 +175,20 @@ impl ProjectionType {
         self.0 == REGISTRY_TYPE
     }
 
+    pub fn is_consumers(&self) -> bool {
+        self.0 == CONSUMERS_TYPE
+    }
+
     pub fn name(&self) -> &str {
         &self.0
     }
 
-    /// The table that holds this type's rows; see [`projection_table`].
+    /// The table that holds this type's rows: [`CONSUMERS_TABLE`] for [`CONSUMERS_TYPE`], and
+    /// otherwise [`projection_table`] of the name.
     pub fn table(&self) -> String {
+        if self.is_consumers() {
+            return CONSUMERS_TABLE.to_string();
+        }
         projection_table(&self.0)
     }
 }
@@ -342,7 +379,8 @@ fn check_ttl_millis(field: &str, ttl: Option<i64>) -> Result<(), String> {
 }
 
 /// Gate 1's checks on the topic control events in `bundle`: each `topic.created` and
-/// `topic.changed` body must decode.
+/// `topic.changed` body must decode, and must not name [`CONSUMERS_TYPE`], which only `apply()`
+/// writes.
 ///
 /// Whether a `topic.created` of [`REGISTRY_TYPE`] may be declared is not checked here. It
 /// depends on whether the entry will be the group's first application entry, which only
@@ -350,13 +388,27 @@ fn check_ttl_millis(field: &str, ttl: Option<i64>) -> Result<(), String> {
 pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     for (index, part) in bundle.parts.iter().enumerate() {
-        let decoded = match part.headers.get(bundle::ES_EVENT_KIND) {
-            Some(TOPIC_CREATED) => TopicCreatedBody::decode(&part.body).map(drop),
-            Some(TOPIC_CHANGED) => TopicChangedBody::decode(&part.body).map(drop),
-            _ => Ok(()),
+        let (kind, decoded) = match part.headers.get(bundle::ES_EVENT_KIND) {
+            Some(TOPIC_CREATED) => (
+                TOPIC_CREATED,
+                TopicCreatedBody::decode(&part.body).map(|body| body.name),
+            ),
+            Some(TOPIC_CHANGED) => (
+                TOPIC_CHANGED,
+                TopicChangedBody::decode(&part.body).map(|body| body.name),
+            ),
+            _ => continue,
         };
-        if let Err(e) = decoded {
-            out.push(Rejection::part(index, e));
+        match decoded {
+            Err(e) => out.push(Rejection::part(index, e)),
+            Ok(name) if name == CONSUMERS_TYPE => out.push(Rejection::part(
+                index,
+                format!(
+                    "{kind} cannot name {CONSUMERS_TYPE}, which exists without being declared \
+                     and is written only by apply()"
+                ),
+            )),
+            Ok(_) => {}
         }
     }
     out
@@ -418,6 +470,48 @@ mod tests {
     fn the_mapping_appends_the_suffix() {
         assert_eq!(projection_table("orders"), "orders_projections");
         assert_eq!(ProjectionType::registry().table(), REGISTRY_TABLE);
+    }
+
+    #[test]
+    fn the_consumer_positions_are_reserved_and_have_a_plain_table_name() {
+        assert!(check_projection_type_name(CONSUMERS_TYPE).is_err());
+        assert!(ProjectionType::new(CONSUMERS_TYPE).is_err());
+        let consumers = ProjectionType::new_or_registry(CONSUMERS_TYPE).expect("es.consumers");
+        assert_eq!(consumers, ProjectionType::consumers());
+        assert!(consumers.is_consumers());
+        assert!(!consumers.is_registry());
+        assert_eq!(consumers.name(), CONSUMERS_TYPE);
+        assert_eq!(consumers.table(), CONSUMERS_TABLE);
+    }
+
+    #[test]
+    fn gate_one_refuses_topic_events_that_name_the_consumer_positions() {
+        let bundle = Bundle::new(
+            Headers::new(),
+            vec![
+                part(TOPIC_CREATED, br#"{"name":"es.consumers"}"#),
+                part(
+                    TOPIC_CREATED,
+                    br#"{"name":"es.consumers","asProjection":true}"#,
+                ),
+                part(TOPIC_CHANGED, br#"{"name":"es.consumers","ttlMillis":1}"#),
+                part(TOPIC_CREATED, br#"{"name":"orders"}"#),
+            ],
+        );
+        let rejections = gate_one_checks(&bundle);
+        let scopes: Vec<_> = rejections.iter().map(|r| r.scope).collect();
+        assert_eq!(
+            scopes,
+            vec![
+                crate::validate::VerdictScope::Part(0),
+                crate::validate::VerdictScope::Part(1),
+                crate::validate::VerdictScope::Part(2),
+            ]
+        );
+        assert!(
+            rejections[0].reason.contains(CONSUMERS_TYPE),
+            "{rejections:?}"
+        );
     }
 
     #[test]

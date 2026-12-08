@@ -162,12 +162,12 @@ fn deleted_by_value(deleted_by: Option<String>) -> Value {
     deleted_by.map_or(Value::Null, Value::build_text)
 }
 
-/// Refuses a guarded write to the registry's table. Only `apply()` writes the registry, through
-/// `registry::write`.
-fn refuse_registry(projection_type: &ProjectionType) -> Result<(), LimboError> {
-    if projection_type.is_registry() {
+/// Refuses a guarded write to the registry's table or to the consumer positions'. Only `apply()`
+/// writes them: the registry through `registry::write`, and the consumer positions from acks.
+fn refuse_reserved(projection_type: &ProjectionType) -> Result<(), LimboError> {
+    if projection_type.is_registry() || projection_type.is_consumers() {
         return Err(LimboError::ConversionError(format!(
-            "{projection_type} is written only by apply(), through the registry"
+            "{projection_type} is written only by apply()"
         )));
     }
     Ok(())
@@ -273,14 +273,14 @@ pub(crate) fn put_row(
 ///
 /// The decision reads the stored row first rather than relying on a rows-changed count, so it
 /// depends only on apply-visible state. A caller inside `apply()` reports a write that loses the
-/// guard as Applied. The registry's own type is refused, and so are headers that are not
-/// JSON-encoded headers or that use a reserved `es-meta-` name.
+/// guard as Applied. The registry's own type and the consumer positions are refused, and so are
+/// headers that are not JSON-encoded headers or that use a reserved `es-meta-` name.
 pub fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,
 ) -> Result<bool, LimboError> {
-    refuse_registry(projection_type)?;
+    refuse_reserved(projection_type)?;
     check_headers(&row.headers)?;
     if stored_source_index(conn, projection_type, &row.id)?
         .is_some_and(|stored| stored >= row.source_index)
@@ -319,9 +319,9 @@ impl std::fmt::Display for NoSuchTable {
 /// a tombstone that it made; and since a tombstone TTL is never negative, a new tombstone is not
 /// yet due at this cutoff.
 ///
-/// A missing table is a [`NoSuchTable`]. Passing the registry's own type is an error, not a
-/// rejection, so a caller inside `apply()` must refuse the registry first, as
-/// `run_projection_chunk` does through `ProjectionType::new`.
+/// A missing table is a [`NoSuchTable`]. Passing the registry's own type, or the consumer
+/// positions, is an error, not a rejection, so a caller inside `apply()` must refuse them first,
+/// as `run_projection_chunk` does through `ProjectionType::new`.
 pub fn expire(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -329,7 +329,7 @@ pub fn expire(
     max_events: u64,
     tombstone_ttl_millis: Option<i64>,
 ) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
-    refuse_registry(projection_type)?;
+    refuse_reserved(projection_type)?;
     let table = projection_type.table();
     if !table_exists(conn, &table)? {
         return Ok(Err(NoSuchTable(table)));
@@ -833,16 +833,18 @@ mod tests {
         tx.commit().expect("commit");
     }
 
-    /// Only `apply()` writes the registry, so the guarded writers refuse its type.
+    /// Only `apply()` writes the registry and the consumer positions, so the guarded writers
+    /// refuse their types.
     #[test]
-    fn guarded_writes_refuse_the_registry() {
+    fn guarded_writes_refuse_the_registry_and_the_consumer_positions() {
         let db = store();
-        let registry = ProjectionType::registry();
         let tx = db.blocking_begin().expect("begin");
-        create_table(&tx, &registry).expect("create");
-        assert!(upsert_row(&tx, &registry, row("orders", 1, "{}")).is_err());
-        assert!(delete_row(&tx, &registry, "orders", 1, DELETED_BY, None).is_err());
-        assert_eq!(count_rows(&tx, &registry).expect("count"), 0);
+        for reserved in [ProjectionType::registry(), ProjectionType::consumers()] {
+            create_table(&tx, &reserved).expect("create");
+            assert!(upsert_row(&tx, &reserved, row("orders", 1, "{}")).is_err());
+            assert!(delete_row(&tx, &reserved, "orders", 1, DELETED_BY, None).is_err());
+            assert_eq!(count_rows(&tx, &reserved).expect("count"), 0);
+        }
         tx.commit().expect("commit");
     }
 }

@@ -24,11 +24,13 @@ use crate::kinds::NACK;
 use crate::kinds::PROJECTION_ENTRY_DELETED;
 use crate::kinds::PROJECTION_ENTRY_UPSERTED;
 use crate::kinds::SUBSCRIPTION_KIND_PREFIX;
+use crate::topic::CONSUMERS_TYPE;
 
 use super::Bundle;
 use super::Headers;
 use super::PositionEntry;
 use super::ES_ATOMIC;
+use super::ES_CONSUMER;
 use super::ES_DELETED_BY;
 use super::ES_EVENT_KIND;
 use super::ES_GET_DUPLICATE_POSITION;
@@ -422,8 +424,10 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`] other than
 /// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`] or
 /// [`super::ES_CONSENSUS`], that no `projection-entry.upserted` carries [`ES_DELETED_BY`], that
-/// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], and that a part is of kind [`ACK`] or
-/// [`NACK`] exactly when it is on [`ACKS_TOPIC`]. Adding a check here cannot change how an
+/// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], that a part is of kind [`ACK`] or
+/// [`NACK`] exactly when it is on [`ACKS_TOPIC`], that a part carries a UUID [`ES_CONSUMER`]
+/// exactly when it is of kind [`ACK`] or [`NACK`], and that no part is on [`CONSUMERS_TYPE`].
+/// Adding a check here cannot change how an
 /// existing log entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
@@ -466,6 +470,33 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                     format!("topic {ACKS_TOPIC} accepts only kinds {ACK} and {NACK}"),
                 ));
             }
+            // Every ack names the consumer whose position it moves, and nothing else names one.
+            match part.headers.get(ES_CONSUMER) {
+                None if is_ack_kind(kind) => out.push(Rejection::part(
+                    index,
+                    format!("{ES_EVENT_KIND} {kind} needs {ES_CONSUMER}"),
+                )),
+                Some(consumer)
+                    if is_ack_kind(kind) && uuid::Uuid::parse_str(consumer.trim()).is_err() =>
+                {
+                    out.push(Rejection::part(
+                        index,
+                        format!("{ES_CONSUMER} must be a UUID, got {consumer:?}"),
+                    ));
+                }
+                Some(_) if !is_ack_kind(kind) => out.push(Rejection::part(
+                    index,
+                    format!("{ES_CONSUMER} is accepted only on kinds {ACK} and {NACK}"),
+                )),
+                _ => {}
+            }
+        }
+        // Only `apply()` writes the consumer positions, from acks.
+        if part.headers.get(ES_TOPIC) == Some(CONSUMERS_TYPE) {
+            out.push(Rejection::part(
+                index,
+                format!("topic {CONSUMERS_TYPE} is written only by apply(), from acks"),
+            ));
         }
         if kind.is_some_and(crate::topic::is_projection_entry) {
             if let Err(e) = crate::topic::source_index(&part.headers) {
@@ -936,11 +967,97 @@ mod tests {
         assert!(check(&Bundle::new(Headers::new(), vec![near])).is_ok());
     }
 
+    /// A part of `kind` on `topic`, which names a consumer when `kind` is an ack kind.
     fn ack_part(kind: &'static str, topic: &'static str) -> Part<'static> {
         let mut part = good_part();
         part.headers.set(ES_EVENT_KIND, kind);
         part.headers.set(ES_TOPIC, topic);
+        if is_ack_kind(kind) {
+            part.headers
+                .push(ES_CONSUMER, uuid::Uuid::now_v7().to_string());
+        }
         part
+    }
+
+    #[test]
+    fn an_ack_or_nack_needs_a_uuid_consumer() {
+        for kind in ["ack", "nack"] {
+            let mut part = good_part();
+            part.headers.set(ES_EVENT_KIND, kind);
+            part.headers.set(ES_TOPIC, ACKS_TOPIC);
+            let report = check(&Bundle::single(part)).expect_err("should reject");
+            assert!(report.to_string().contains("needs es-consumer"), "{report}");
+
+            for bad in ["", "not-a-uuid", "0193b2f4"] {
+                let mut part = ack_part(kind, "es.acks");
+                part.headers.set(ES_CONSUMER, bad);
+                let report = check(&Bundle::single(part)).expect_err("should reject");
+                assert!(
+                    report.to_string().contains("es-consumer must be a UUID"),
+                    "{bad:?}: {report}"
+                );
+            }
+
+            // Any version is accepted, not only the recommended v7.
+            for good in [
+                uuid::Uuid::now_v7().to_string(),
+                "6f1c2a4e-8d0b-4c3a-9e7f-1b2d3c4e5f60".to_string(),
+                uuid::Uuid::nil().to_string(),
+            ] {
+                let mut part = ack_part(kind, "es.acks");
+                part.headers.set(ES_CONSUMER, good.clone());
+                let checked = check(&Bundle::single(part));
+                assert!(checked.is_ok(), "{good}: {checked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_a_consumer_on_any_other_kind() {
+        for kind in [
+            "test.happened",
+            "topic.created",
+            "projection-entry.upserted",
+        ] {
+            let mut part = good_part();
+            part.headers.set(ES_EVENT_KIND, kind);
+            part.headers
+                .push(ES_CONSUMER, uuid::Uuid::now_v7().to_string());
+            let report = check(&Bundle::new(Headers::new(), vec![good_part(), part]))
+                .expect_err("should reject");
+            assert!(
+                report
+                    .rejections()
+                    .iter()
+                    .any(|r| r.scope == VerdictScope::Part(1)
+                        && r.reason
+                            .contains("es-consumer is accepted only on kinds ack and nack")),
+                "{kind}: {report}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_every_part_on_the_consumer_positions() {
+        for kind in [
+            "projection-entry.upserted",
+            "projection-entry.deleted",
+            "test.happened",
+        ] {
+            let mut part = good_part();
+            part.headers.set(ES_EVENT_KIND, kind);
+            part.headers.set(ES_TOPIC, CONSUMERS_TYPE);
+            part.headers.push(crate::ES_SOURCE_INDEX, "1");
+            part.headers
+                .push(ES_DELETED_BY, uuid::Uuid::now_v7().to_string());
+            let report = check(&Bundle::single(part)).expect_err("should reject");
+            assert!(
+                report
+                    .to_string()
+                    .contains("topic es.consumers is written only by apply()"),
+                "{kind}: {report}"
+            );
+        }
     }
 
     #[test]
