@@ -1571,7 +1571,12 @@ mod tests {
     /// A `topic.created` part for projection type `name`, with `consensus: bypass` when
     /// `bypass`.
     fn declared(group: GroupId, name: &str, bypass: bool) -> bundle::Part<'static> {
-        let mut body = serde_json::json!({ "name": name, "asProjection": true });
+        let mut body = serde_json::json!({
+            "name": name,
+            "asProjection": true,
+            "ttlMillis": i64::MAX,
+            "tombstoneTtlMillis": i64::MAX,
+        });
         if bypass {
             body["consensus"] = "bypass".into();
         }

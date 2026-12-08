@@ -13,16 +13,16 @@
 
 use std::fmt;
 
-/// Declares a topic: `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis?, consensus? }`,
-/// published on the group-topic. `tombstoneTtlMillis` and `consensus` are allowed only with
-/// `asProjection: true`.
+/// Declares a topic: `{ name, asProjection?, ttlMillis, tombstoneTtlMillis, consensus? }`,
+/// published on the group-topic. Both TTLs are required on every topic. `consensus: "bypass"` is
+/// allowed only with `asProjection: true`.
 pub const TOPIC_CREATED: &str = "topic.created";
 
 /// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis?,
-/// recalculateExisting? }`, published on the group-topic. A `null` `ttlMillis` clears the TTL. An
-/// absent `tombstoneTtlMillis` keeps the tombstone TTL and a `null` one clears it; it is allowed
-/// only on a projection type. A [`crate::topic::RecalculateExisting`] also changes the
-/// `delete_after` of the rows already stored, through [`TOPIC_TTL_RECALC_CHUNK`] entries.
+/// recalculateExisting? }`, published on the group-topic. An absent `tombstoneTtlMillis` leaves the
+/// topic's tombstone TTL unchanged. Neither TTL can be removed, so neither may be `null`. A
+/// [`crate::topic::RecalculateExisting`] also changes the `delete_after` of the rows already
+/// stored, through [`TOPIC_TTL_RECALC_CHUNK`] entries.
 pub const TOPIC_CHANGED: &str = "topic.changed";
 
 /// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the

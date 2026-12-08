@@ -1358,17 +1358,27 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                     serde_json::json!({
                         "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
                         "asProjection": true,
+                        "ttlMillis": 0,
+                        "tombstoneTtlMillis": 0,
                     }),
                 ),
                 topic_control(
                     &node.node,
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
-                    serde_json::json!({ "name": "orders" }),
+                    serde_json::json!({
+                        "name": "orders",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
                 ),
                 topic_control(
                     &node.node,
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
-                    serde_json::json!({ "name": "metrics" }),
+                    serde_json::json!({
+                        "name": "metrics",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
                 ),
             ],
         ))
@@ -1401,7 +1411,7 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                 event_sorcerer_sdk::topic::TOPIC_CHANGED,
                 serde_json::json!({
                     "name": topic,
-                    "ttlMillis": null,
+                    "ttlMillis": i64::MAX,
                     "recalculateExisting": { "mode": "absolute", "deleteAfter": delete_after },
                 }),
             )))
@@ -1465,12 +1475,18 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
                     serde_json::json!({
                         "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
                         "asProjection": true,
+                        "ttlMillis": 0,
+                        "tombstoneTtlMillis": 0,
                     }),
                 ),
                 topic_control(
                     &node.node,
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
-                    serde_json::json!({ "name": "orders" }),
+                    serde_json::json!({
+                        "name": "orders",
+                        "ttlMillis": i64::MAX,
+                        "tombstoneTtlMillis": 0,
+                    }),
                 ),
             ],
         ))
@@ -1497,7 +1513,7 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
             event_sorcerer_sdk::topic::TOPIC_CHANGED,
             serde_json::json!({
                 "name": "orders",
-                "ttlMillis": null,
+                "ttlMillis": i64::MAX,
                 "recalculateExisting": { "mode": "absolute", "deleteAfter": 4_000_000_000_000i64 },
             }),
         )))
@@ -4486,7 +4502,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4560,8 +4576,8 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         .expect("the registry has a row for health");
     assert_eq!(
         (entry.ttl_millis, entry.tombstone_ttl_millis),
-        (None, None),
-        "health is declared with no TTL and no tombstone TTL"
+        (i64::MAX, i64::MAX),
+        "health is declared with rows and tombstones that are in effect never evicted"
     );
     assert!(
         !leader()
@@ -4712,7 +4728,7 @@ async fn a_followers_health_projector_writes_through_the_leader() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4825,7 +4841,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
                 ),
             ],
         ))
@@ -4962,10 +4978,17 @@ async fn declare_bypassed_widgets(addr: &str) {
         addr,
         GROUP,
         &[
-            created(serde_json::json!({ "name": topic::REGISTRY_TYPE, "asProjection": true })),
+            created(serde_json::json!({
+                "name": topic::REGISTRY_TYPE,
+                "asProjection": true,
+                "ttlMillis": 0,
+                "tombstoneTtlMillis": 0,
+            })),
             created(serde_json::json!({
                 "name": common::WIDGETS,
                 "asProjection": true,
+                "ttlMillis": i64::MAX,
+                "tombstoneTtlMillis": i64::MAX,
                 "consensus": "bypass",
             })),
         ],

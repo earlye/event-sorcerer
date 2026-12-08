@@ -43,7 +43,8 @@ delete, and nothing triggered this one.
    `ES_TTL_TIME_CHECK` (`event-sorcerer-sdk/src/bundle/mod.rs`,
    `00000000-0000-7000-8000-000000000000`). The tombstone's
    `delete_after` is the chunk's cutoff plus the type's
-   `tombstoneTtlMillis`, or never when the type has none. This matches
+   `tombstoneTtlMillis`, or never when the type has none (revised by
+   ADR 0023: every type has one). This matches
    a delete's tombstone, which counts from the delete's ingestion stamp.
 2. **The tombstone is announced as an ordinary delete.** The chunk
    appends a `ProjectionWrite::Deleted` to the entry's writes, so it
@@ -76,9 +77,13 @@ Keeping a tombstone also keeps the ordering guard working after expiry:
 a late upsert with a lower or equal index is still refused, and a
 higher one writes the row again.
 
-Events are out of scope. Giving `events.ttl_chunk` the same two steps
-is tracked in
-`issues/issue-01a244a6-bf86-7deb-864b-df62187ca749-event-ttl-tombstones.md`.
+Events were out of scope here.
+`docs/adr/0023-ttl-expiry-tombstones-an-event.md` gives
+`events.ttl_chunk` the same two steps. It also revises this decision:
+`tombstoneTtlMillis` is now required on every topic, so there is no
+"unset means the tombstone is kept forever", and a type whose
+`tombstoneTtlMillis` is `0` keeps no tombstones at all: its chunk
+deletes an expired row outright and still announces it.
 
 ## Considered Options
 
@@ -102,12 +107,14 @@ is tracked in
 - **Storage grows for types with `ttlMillis` and no
   `tombstoneTtlMillis`.** Each expired row now leaves a tombstone that
   is kept forever, as explicit deletes already do. The type's owner
-  bounds it by setting `tombstoneTtlMillis`.
+  bounds it by setting `tombstoneTtlMillis`. (ADR 0023 makes
+  `tombstoneTtlMillis` required, so this case no longer exists.)
 - **An expired row takes two chunks to leave the table**: one to
   tombstone it, and one after its tombstone TTL to delete it.
 - **`event_store::chunk` is now used only for the event store.** The
   projection chunk runs `crate::storage::projection::expire`, which
-  picks its rows with the same predicate and order.
+  picks its rows with the same predicate and order. (ADR 0023 gives
+  `event_store::chunk` the same two steps.)
 - **A subscriber that misses the delete because the feed overflowed**
   is sent the current rows again, as for any missed delete, and drops
   the row then, because the row is not among them

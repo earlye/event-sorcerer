@@ -7,8 +7,9 @@
 //! becomes active it looks `metrics.health` up in the topic registry:
 //!
 //! - when the registry has no row for it, the projector submits
-//!   `topic.created { name: "metrics.health", asProjection: true }` on the group-topic, with no
-//!   `ttlMillis` and no `tombstoneTtlMillis`, and looks again;
+//!   `topic.created { name: "metrics.health", asProjection: true }` on the group-topic, with
+//!   `ttlMillis` and `tombstoneTtlMillis` both `i64::MAX`, so that rows and tombstones are in
+//!   effect never evicted, and looks again;
 //! - when the group has no registry, or `metrics.health` is a plain topic, it logs one warning and
 //!   writes nothing until it next becomes active. Only a group's first application entry can
 //!   declare the registry, so a group bootstrapped without one never has a `metrics.health`
@@ -185,14 +186,14 @@ pub fn tombstone(node_id: NodeId, deleted_by: Uuid, source_index: u64) -> Part<'
     Part::new(headers, Vec::new())
 }
 
-/// The `topic.created` that declares `metrics.health` as a projection type in `group_id`, with no
-/// `ttlMillis` and no `tombstoneTtlMillis`.
+/// The `topic.created` that declares `metrics.health` as a projection type in `group_id`, whose
+/// rows and tombstones are in effect never evicted.
 fn health_declaration(group_id: GroupId) -> Part<'static> {
     let body = TopicCreatedBody {
         name: HEALTH_TOPIC.to_string(),
         as_projection: true,
-        ttl_millis: None,
-        tombstone_ttl_millis: None,
+        ttl_millis: i64::MAX,
+        tombstone_ttl_millis: i64::MAX,
         consensus: topic::Consensus::Required,
     };
     let mut headers = Headers::new();
@@ -1224,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn the_health_declaration_is_a_projection_type_with_no_ttls() {
+    fn the_health_declaration_is_a_projection_type_that_keeps_everything() {
         let part = health_declaration(GROUP);
         assert_eq!(
             header(&part, bundle::ES_EVENT_KIND),
@@ -1237,8 +1238,8 @@ mod tests {
         let body = TopicCreatedBody::decode(&part.body).expect("a valid topic.created body");
         assert_eq!(body.name, HEALTH_TOPIC);
         assert!(body.projection_type.is_some());
-        assert_eq!(body.ttl_millis, None);
-        assert_eq!(body.tombstone_ttl_millis, None);
+        assert_eq!(body.ttl_millis, i64::MAX);
+        assert_eq!(body.tombstone_ttl_millis, i64::MAX);
     }
 
     #[test]

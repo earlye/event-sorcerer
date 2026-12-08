@@ -108,7 +108,10 @@ This ADR records how they were settled (grill of 2026-11-29).
    `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`: the
    projection TTL now turns an expired row into a tombstone instead of
    deleting it, and the type's `tombstoneTtlMillis` deletes the
-   tombstone later. Both stay independent of the event TTL.
+   tombstone later. Both stay independent of the event TTL. Amended
+   by `docs/adr/0023-ttl-expiry-tombstones-an-event.md`: events get
+   the same two steps, and every topic, events and projections alike,
+   must state both `ttlMillis` and `tombstoneTtlMillis`.
 6. **"Topic" stays the umbrella term.** A projection type is a topic
    registered with `asProjection: true`. No new general term is
    introduced.
