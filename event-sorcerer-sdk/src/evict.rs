@@ -31,15 +31,8 @@ use anyhow::bail;
 
 pub use crate::bundle::kinds::{
     EVENTS_EVICT_CHUNK, EVENTS_EVICT_COMPLETED, EVENTS_EVICT_IMMEDIATELY, EVENTS_EVICT_PROGRESS,
+    EVICT_TOPIC,
 };
-
-/// The reserved topic that requests, progress and completion events are stored in, and the label
-/// on a chunk.
-///
-/// Unlike the label on a TTL chunk ([`crate::ttl::chunk_bundle`]), this one names a real stream:
-/// the request is the lasting record of a purge once its ongoing-purges row is gone, and the
-/// topic's retention governs it.
-pub const EVICT_TOPIC: &str = "es.evict";
 
 /// The link key a progress or completion event uses to name its request.
 pub const TALLY_LINK: &str = "logical";

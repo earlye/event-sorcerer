@@ -85,6 +85,14 @@ pub const ACK: &str = "ack";
 /// names. Published only on [`ACKS_TOPIC`], like [`ACK`].
 pub const NACK: &str = "nack";
 
+/// The reserved topic that eviction requests, progress and completion events are stored in, and
+/// the label on an eviction chunk (`event_sorcerer_sdk::evict`).
+///
+/// Unlike the label on a TTL chunk (`event_sorcerer_sdk::ttl::chunk_bundle`), this one names a
+/// real stream: the request is the lasting record of a purge once its ongoing-purges row is gone,
+/// and the topic's retention governs it.
+pub const EVICT_TOPIC: &str = "es.evict";
+
 /// The reserved topic, in every group, that [`ACK`] and [`NACK`] events are stored in. It accepts
 /// no other kind. Gate 1 enforces both directions ([`crate::validate::gate_one`]). Like the evict
 /// topic `es.evict`, it exists in every group without being declared, so it never gets a registry

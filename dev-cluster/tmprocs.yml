@@ -3,7 +3,7 @@
 # node A discovers B's and C's ids from their `/cluster/{group}/metrics`. Node A has
 # `--bootstrap-group`: once B and C are reachable and none of them reports the group already
 # initialized, it submits ./bootstrap.bundle, so `just run` needs no manual bootstrap step. That
-# bundle creates the group and declares the topic registry, es_topics, which only a bootstrap
+# bundle creates the group and declares the topic registry, es.topics, which only a bootstrap
 # bundle can declare. Each peer URL is that node's RAFT base mount; the server appends `/{group}`.
 #
 # `rm -rf data` is the normal reset: every node comes back fresh with a new id, and A bootstraps a

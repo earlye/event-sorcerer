@@ -65,48 +65,85 @@ pub fn deleted_by(headers: &bundle::Headers) -> Result<String, String> {
         .map_err(|_| format!("{} must be a UUID, got {value:?}", bundle::ES_DELETED_BY))
 }
 
-/// The topic registry's projection type. Its name is reserved: it is the one projection-type
-/// name under the `es_` prefix.
-pub const REGISTRY_TYPE: &str = "es_topics";
+/// The separator between a topic's namespace and its name: `{namespace}.{name}`
+/// (`docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`). A name without one is in the
+/// user's default namespace.
+pub const NAMESPACE_SEPARATOR: char = '.';
 
-/// The topic registry's table, `projection_table(REGISTRY_TYPE)`.
-pub const REGISTRY_TABLE: &str = "es_topics_projections";
+/// The core's namespace. Only the core's own topics may be in it ([`is_core_topic`]).
+pub const CORE_NAMESPACE: &str = "es";
+
+/// The topic registry's projection type, in the core's namespace. Only
+/// [`ProjectionType::registry`] and [`ProjectionType::new_or_registry`] name it.
+pub const REGISTRY_TYPE: &str = "es.topics";
+
+/// The topic registry's table, `projection_table(REGISTRY_TYPE)`. Unquoted, as `sqlite_master`
+/// names it; [`ProjectionTable`]'s `Display` gives the quoted identifier for SQL.
+pub const REGISTRY_TABLE: &str = "es.topics_projections";
 
 /// The suffix that [`projection_table`] appends to a projection type's name.
 pub const PROJECTION_TABLE_SUFFIX: &str = "_projections";
 
-/// The longest projection-type name: 63 characters, from `^[a-z][a-z0-9_]{0,62}$`.
+/// The longest projection-type name, namespace and separator included: 63 characters.
 pub const MAX_PROJECTION_TYPE_LEN: usize = 63;
 
-/// The table that holds `projection_type`'s rows: `{projection_type}_projections`.
+/// The name of the table that holds `projection_type`'s rows: `{projection_type}_projections`,
+/// unquoted, as `sqlite_master` names it. A namespaced type's table has a dot in its name
+/// (`metrics.health_projections`), so SQL must name it through [`ProjectionType::table`], which
+/// quotes it.
 ///
 /// This does not check the name. Use [`ProjectionType`] for a name that has been checked.
 pub fn projection_table(projection_type: &str) -> String {
     format!("{projection_type}{PROJECTION_TABLE_SUFFIX}")
 }
 
-/// Checks a projection-type name: it must match `^[a-z][a-z0-9_]{0,62}$`, and must not be `es`
-/// or start with `es_`, so that its table can never collide with a core table, and must not be
-/// `sqlite` or start with `sqlite_`, a prefix the storage engine reserves. [`REGISTRY_TYPE`]
-/// is refused here too; [`ProjectionType::registry`] is the only way to name it.
-pub fn check_projection_type_name(name: &str) -> Result<(), String> {
-    let mut chars = name.chars();
-    let well_formed = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+/// Does `segment` match `^[a-z][a-z0-9_]*$`?
+fn is_name_segment(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Is `segment` `prefix` itself, or `prefix` followed by `_`?
+fn is_reserved(segment: &str, prefix: &str) -> bool {
+    segment
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+}
+
+/// Checks a projection-type name: `name` or `namespace.name`, where each segment matches
+/// `^[a-z][a-z0-9_]*$` and the whole name is at most [`MAX_PROJECTION_TYPE_LEN`] characters.
+///
+/// The namespace of a dotted name, or an undotted name itself, must not be `es` or start with
+/// `es_`, which are the core's, and must not be `sqlite` or start with `sqlite_`, a prefix the
+/// storage engine reserves for its tables. Since the table name starts with that segment, no
+/// user type can name a table under `es_`, `es.` or `sqlite_`. The name after a namespace is not
+/// checked for these prefixes: `metrics.es_x` names the table `metrics.es_x_projections`.
+/// [`REGISTRY_TYPE`] is refused here too; only [`ProjectionType::registry`] and
+/// [`ProjectionType::new_or_registry`] name it.
+pub fn check_projection_type_name(name: &str) -> Result<(), String> {
+    let (namespace, local) = match name.split_once(NAMESPACE_SEPARATOR) {
+        Some((namespace, local)) => (Some(namespace), local),
+        None => (None, name),
+    };
+    let well_formed = namespace.is_none_or(is_name_segment)
+        && is_name_segment(local)
         && name.len() <= MAX_PROJECTION_TYPE_LEN;
     if !well_formed {
         return Err(format!(
-            "projection type {name:?} must match ^[a-z][a-z0-9_]{{0,62}}$"
+            "projection type {name:?} must be name or namespace.name, each segment matching \
+             ^[a-z][a-z0-9_]*$, at most {MAX_PROJECTION_TYPE_LEN} characters in all"
         ));
     }
-    if name == "es" || name.starts_with("es_") {
+    let owner = namespace.unwrap_or(local);
+    if is_reserved(owner, CORE_NAMESPACE) {
         return Err(format!(
-            "projection type {name:?} is under the reserved es_ prefix"
+            "projection type {name:?} is under es or es_, which are reserved for the core"
         ));
     }
     // The storage engine refuses to create a table under `sqlite_`, and a failure there would
     // stop `apply()` rather than reject the part.
-    if name == "sqlite" || name.starts_with("sqlite_") {
+    if is_reserved(owner, "sqlite") {
         return Err(format!(
             "projection type {name:?} would name a table under SQLite's reserved sqlite_ prefix"
         ));
@@ -114,8 +151,70 @@ pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Is `name` one of the core's own topics in the [`CORE_NAMESPACE`]: the registry, the evict
+/// topic ([`crate::kinds::EVICT_TOPIC`]) or the acks topic ([`crate::kinds::ACKS_TOPIC`])? Every
+/// core topic under `es.` belongs here. One that is never declared also belongs in
+/// `undeclared_core_topic` in `event_sorcerer_sdk::storage::demux`, which lists the topics that
+/// never get a registry row.
+pub fn is_core_topic(name: &str) -> bool {
+    name == REGISTRY_TYPE || name == crate::kinds::EVICT_TOPIC || name == crate::kinds::ACKS_TOPIC
+}
+
+/// Does `name` start with `es.`, the [`CORE_NAMESPACE`] and the separator? This holds for
+/// topics and for table names alike: the registry's table `es.topics_projections` is in it.
+pub fn is_in_core_namespace(name: &str) -> bool {
+    name.split_once(NAMESPACE_SEPARATOR)
+        .is_some_and(|(namespace, _)| namespace == CORE_NAMESPACE)
+}
+
+/// Checks a plain topic's name, as a `topic.created` or `topic.changed` body or a stored event's
+/// `es-topic` gives it: any non-empty string, except a name in the [`CORE_NAMESPACE`] that is
+/// not one of the core's own topics ([`is_core_topic`]).
+pub fn check_topic_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a topic name must not be empty".to_string());
+    }
+    if is_in_core_namespace(name) && !is_core_topic(name) {
+        return Err(format!(
+            "topic {name:?} is in the {CORE_NAMESPACE} namespace, which is reserved for the core's \
+             own topics"
+        ));
+    }
+    Ok(())
+}
+
+/// The table of a [`ProjectionType`]. Its `Display` is the table's quoted SQL identifier, such as
+/// `"metrics.health_projections"`, so that `format!` interpolates it safely; [`Self::name`] is
+/// the name as `sqlite_master` holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionTable(String);
+
+impl ProjectionTable {
+    /// The table's name, unquoted.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    /// The quoted SQL identifier of the table's index on `(delete_after, id)`.
+    pub fn delete_after_index(&self) -> String {
+        quote_identifier(&format!("{}_delete_after_id", self.0))
+    }
+}
+
+impl std::fmt::Display for ProjectionTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&quote_identifier(&self.0))
+    }
+}
+
+/// `name` as a quoted SQL identifier: wrapped in double quotes, with each `"` in it doubled, so
+/// that it names exactly the identifier `name` whatever characters it holds.
+pub fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// A projection-type name that has passed [`check_projection_type_name`], or the registry's own
-/// name. Its table name is safe to interpolate into SQL.
+/// name. SQL names its table through [`Self::table`], which quotes it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectionType(String);
 
@@ -150,9 +249,10 @@ impl ProjectionType {
         &self.0
     }
 
-    /// The table that holds this type's rows; see [`projection_table`].
-    pub fn table(&self) -> String {
-        projection_table(&self.0)
+    /// The table that holds this type's rows; see [`projection_table`]. Interpolate it into SQL
+    /// with `format!`; its `Display` is the quoted identifier.
+    pub fn table(&self) -> ProjectionTable {
+        ProjectionTable(projection_table(&self.0))
     }
 }
 
@@ -208,7 +308,7 @@ impl TopicCreatedBody {
     ///
     /// - a body that is not `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis?, consensus? }`,
     ///   or has other fields;
-    /// - an empty name;
+    /// - a name that [`check_topic_name`] refuses;
     /// - a `ttlMillis` or `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`;
     /// - a `tombstoneTtlMillis`, or `consensus: "bypass"`, without `asProjection: true`;
     /// - `consensus: "bypass"` on [`REGISTRY_TYPE`];
@@ -419,11 +519,12 @@ impl TopicChangedBody {
     }
 
     /// Parses and checks a body; the error is a rejection reason. Refuses a body that is not
-    /// `{ name, ttlMillis, tombstoneTtlMillis?, recalculateExisting? }`, an empty name, a
-    /// `ttlMillis` or `tombstoneTtlMillis` outside `0..=MAX_TTL_MILLIS`, and a
-    /// `recalculateExisting` that [`RecalculateExisting::check`] refuses. Whether the topic is a
-    /// projection type, which `tombstoneTtlMillis` and `tombstonePurgeAfter` need, is the
-    /// registry's to say, so `apply()` checks it ([`Self::needs_projection_type`]).
+    /// `{ name, ttlMillis, tombstoneTtlMillis?, recalculateExisting? }`, a name that
+    /// [`check_topic_name`] refuses, a `ttlMillis` or `tombstoneTtlMillis` outside
+    /// `0..=MAX_TTL_MILLIS`, and a `recalculateExisting` that [`RecalculateExisting::check`]
+    /// refuses. Whether the topic is a projection type, which `tombstoneTtlMillis` and
+    /// `tombstonePurgeAfter` need, is the registry's to say, so `apply()` checks it
+    /// ([`Self::needs_projection_type`]).
     pub fn decode(body: &[u8]) -> Result<Self, String> {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CHANGED} body: {e}"))?;
@@ -459,14 +560,6 @@ pub fn field_needs_projection_type(field: &str, name: &str) -> String {
     format!("{field} needs a projection type, and topic {name:?} is not one")
 }
 
-/// A plain topic's name may be any non-empty string.
-fn check_topic_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("a topic name must not be empty".to_string());
-    }
-    Ok(())
-}
-
 fn check_ttl_millis(field: &str, ttl: Option<i64>) -> Result<(), String> {
     match ttl {
         Some(ttl) if !(0..=MAX_TTL_MILLIS).contains(&ttl) => Err(format!(
@@ -477,7 +570,9 @@ fn check_ttl_millis(field: &str, ttl: Option<i64>) -> Result<(), String> {
 }
 
 /// Gate 1's checks on the topic control events in `bundle`: each `topic.created` and
-/// `topic.changed` body must decode.
+/// `topic.changed` body must decode. Every other part's `es-topic` must pass
+/// [`check_topic_name`], so that the leader refuses an event under `es.` before it takes a log
+/// entry; `apply()` checks it again for entries that never passed Gate 1.
 ///
 /// Whether a `topic.created` of [`REGISTRY_TYPE`] may be declared is not checked here. It
 /// depends on whether the entry will be the group's first application entry, which only
@@ -488,7 +583,12 @@ pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
         let decoded = match part.headers.get(bundle::ES_EVENT_KIND) {
             Some(TOPIC_CREATED) => TopicCreatedBody::decode(&part.body).map(drop),
             Some(TOPIC_CHANGED) => TopicChangedBody::decode(&part.body).map(drop),
-            _ => Ok(()),
+            // A missing or empty `es-topic` is refused by Gate 1's structural checks.
+            _ => part
+                .headers
+                .get(bundle::ES_TOPIC)
+                .filter(|topic| !topic.is_empty())
+                .map_or(Ok(()), check_topic_name),
         };
         if let Err(e) = decoded {
             out.push(Rejection::part(index, e));
@@ -521,6 +621,12 @@ mod tests {
             "e",
             "esx",
             "e_s",
+            "metrics.health",
+            "a.b",
+            "metrics.es_x",
+            "metrics.sqlite_x",
+            "esx.topics",
+            &format!("{}.{}", "a".repeat(31), "b".repeat(31)),
         ] {
             assert_eq!(check_projection_type_name(good), Ok(()), "{good:?}");
         }
@@ -539,6 +645,21 @@ mod tests {
             "es_",
             "es_foo",
             REGISTRY_TYPE,
+            "es_topics",
+            "a.b.c",
+            "a..b",
+            ".a",
+            "a.",
+            ".",
+            "A.b",
+            "a.B",
+            "1a.b",
+            "a.1b",
+            "es.foo",
+            "es_x.foo",
+            "sqlite.x",
+            "sqlite_x.y",
+            &format!("{}.{}", "a".repeat(32), "b".repeat(31)),
         ] {
             assert!(check_projection_type_name(bad).is_err(), "{bad:?}");
         }
@@ -547,12 +668,29 @@ mod tests {
             .expect("the registry")
             .is_registry());
         assert!(ProjectionType::new_or_registry("es_other").is_err());
+        assert!(ProjectionType::new_or_registry("es.other").is_err());
     }
 
     #[test]
     fn the_mapping_appends_the_suffix() {
         assert_eq!(projection_table("orders"), "orders_projections");
-        assert_eq!(ProjectionType::registry().table(), REGISTRY_TABLE);
+        assert_eq!(ProjectionType::registry().table().name(), REGISTRY_TABLE);
+        let health = ProjectionType::new("metrics.health").expect("valid");
+        assert_eq!(health.table().name(), "metrics.health_projections");
+        assert_eq!(
+            health.table().to_string(),
+            r#""metrics.health_projections""#
+        );
+        assert_eq!(
+            health.table().delete_after_index(),
+            r#""metrics.health_projections_delete_after_id""#
+        );
+    }
+
+    #[test]
+    fn quoting_doubles_embedded_quotes() {
+        assert_eq!(quote_identifier("a.b"), r#""a.b""#);
+        assert_eq!(quote_identifier(r#"a"b"#), r#""a""b""#);
     }
 
     #[test]
@@ -579,7 +717,20 @@ mod tests {
                 consensus: Consensus::Required,
             })
         );
-        assert!(TopicCreatedBody::decode(br#"{"name":"es_topics","asProjection":true}"#).is_ok());
+        assert!(TopicCreatedBody::decode(br#"{"name":"es.topics","asProjection":true}"#).is_ok());
+        for good in [
+            &br#"{"name":"metrics.health","asProjection":true}"#[..],
+            br#"{"name":"es_x"}"#,
+            br#"{"name":"es"}"#,
+            br#"{"name":"es.evict"}"#,
+            br#"{"name":"es.acks"}"#,
+        ] {
+            assert!(
+                TopicCreatedBody::decode(good).is_ok(),
+                "{}",
+                String::from_utf8_lossy(good)
+            );
+        }
         for (body, consensus) in [
             (
                 &br#"{"name":"orders","asProjection":true,"consensus":"bypass"}"#[..],
@@ -601,7 +752,9 @@ mod tests {
             &br#"{"name":""}"#[..],
             br#"{"name":"Orders","asProjection":true}"#,
             br#"{"name":"es_x","asProjection":true}"#,
-            br#"{"name":"es_topics"}"#,
+            br#"{"name":"es.topics"}"#,
+            br#"{"name":"es.anything"}"#,
+            br#"{"name":"es.anything","asProjection":true}"#,
             br#"{"name":"orders","ttlMillis":-1}"#,
             br#"{"name":"orders","asProjection":true,"tombstoneTtlMillis":-1}"#,
             br#"{"name":"orders","tombstoneTtlMillis":5}"#,
@@ -609,7 +762,7 @@ mod tests {
             br#"{"name":"orders","fields":{}}"#,
             br#"{"name":"orders","consensus":"bypass"}"#,
             br#"{"name":"orders","asProjection":false,"consensus":"bypass"}"#,
-            br#"{"name":"es_topics","asProjection":true,"consensus":"bypass"}"#,
+            br#"{"name":"es.topics","asProjection":true,"consensus":"bypass"}"#,
             br#"{"name":"orders","asProjection":true,"consensus":"maybe"}"#,
             b"not json",
         ] {
@@ -660,6 +813,7 @@ mod tests {
             br#"{"name":"orders","ttlMillis":1,"consensus":"required"}"#,
             br#"{"name":"orders","ttlMillis":-5}"#,
             br#"{"name":"orders","ttlMillis":null,"tombstoneTtlMillis":-5}"#,
+            br#"{"name":"es.anything","ttlMillis":null}"#,
         ] {
             assert!(
                 TopicChangedBody::decode(bad).is_err(),
@@ -738,7 +892,7 @@ mod tests {
     #[test]
     fn gate_one_checks_the_bodies_and_leaves_the_registry_to_apply() {
         // Only `apply()` knows whether this will be the group's first entry.
-        let registry = br#"{"name":"es_topics","asProjection":true}"#;
+        let registry = br#"{"name":"es.topics","asProjection":true}"#;
         let alone = Bundle::new(Headers::new(), vec![part(TOPIC_CREATED, registry)]);
         assert_eq!(gate_one_checks(&alone), vec![]);
 
@@ -757,5 +911,31 @@ mod tests {
                 crate::validate::VerdictScope::Part(1)
             ]
         );
+    }
+
+    #[test]
+    fn gate_one_refuses_an_event_in_the_core_namespace_unless_its_topic_is_the_cores() {
+        let event = |topic: &str| {
+            let mut headers = Headers::new();
+            headers.push(bundle::ES_EVENT_KIND, "order.placed".to_string());
+            headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+            headers.push(bundle::ES_TOPIC, topic.to_string());
+            Part::new(headers, b"{}".to_vec())
+        };
+        let bundle = Bundle::new(
+            Headers::new(),
+            vec![
+                event("es.orders"),
+                event("es.evict"),
+                event("es.acks"),
+                event("es_orders"),
+                event("metrics.samples"),
+            ],
+        );
+        let scopes: Vec<_> = gate_one_checks(&bundle)
+            .into_iter()
+            .map(|r| r.scope)
+            .collect();
+        assert_eq!(scopes, vec![crate::validate::VerdictScope::Part(0)]);
     }
 }

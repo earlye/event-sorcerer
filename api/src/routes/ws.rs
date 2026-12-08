@@ -109,7 +109,7 @@
 //! the leader's push. A row can arrive more than once, from the current rows and from the
 //! feed. The client applies each document in the order it arrives, and skips an upsert whose
 //! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
-//! The registry type, `es_topics`, works the same way: each `topic.created`, `topic.changed` and
+//! The registry type, `es.topics`, works the same way: each `topic.created`, `topic.changed` and
 //! topic auto-create is sent as an upsert of the topic's row, at the index of the entry that made
 //! it, so two such writes in one entry share an index.
 //!

@@ -24,7 +24,7 @@ metrics channel (`node.raft.metrics()`) for a change to
   changes to the connection, and each subscription pages with
   `read_after` from its own cursor.
 - The health projector in `event-sorcerer-sdk-metrics`
-  (`metrics-as-events-convention`), which follows the `metrics` topic
+  (`metrics-as-events-convention`), which follows the `metrics.samples` topic
   the same way.
 
 The workaround works, but every consumer re-implements the cursor, the

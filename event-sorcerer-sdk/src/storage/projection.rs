@@ -23,14 +23,16 @@
 //! and leaves alone the rows written at or after its own position ([`recalc_page`]).
 //!
 //! Every function that names a projection table takes a [`ProjectionType`], whose name has been
-//! checked, so the table name it interpolates is always a plain identifier.
+//! checked, and interpolates its [`ProjectionType::table`], whose `Display` is the quoted
+//! identifier. A namespaced type's table has a dot in its name (`"metrics.health_projections"`),
+//! so an unquoted name would not parse.
 
 use turso_core::{LimboError, Value};
 
 use crate::bundle::{self, Headers};
 use crate::storage::event_store::{self, table_exists};
 use crate::storage::turso_db::{Conn, Sql};
-use crate::topic::ProjectionType;
+use crate::topic::{ProjectionTable, ProjectionType};
 
 /// The rows of a checkpoint's projection tables that this member is receiving, until a checkpoint
 /// install copies them into their tables. Created when the first row is staged, so a db that
@@ -207,7 +209,8 @@ fn check_headers(headers: &[u8]) -> Result<(), LimboError> {
 }
 
 /// The SQL that creates `table` and its eviction index, if they do not exist.
-fn create_sql(table: &str) -> String {
+fn create_sql(table: &ProjectionTable) -> String {
+    let index = table.delete_after_index();
     format!(
         "CREATE TABLE IF NOT EXISTS {table} ( \
              id TEXT PRIMARY KEY, \
@@ -220,7 +223,7 @@ fn create_sql(table: &str) -> String {
              upserted_log_index INTEGER NOT NULL, \
              upserted_part INTEGER NOT NULL \
          ); \
-         CREATE INDEX IF NOT EXISTS {table}_delete_after_id ON {table} (delete_after, id);"
+         CREATE INDEX IF NOT EXISTS {index} ON {table} (delete_after, id);"
     )
 }
 
@@ -239,7 +242,7 @@ pub fn drop_table(conn: &Conn, projection_type: &ProjectionType) -> Result<(), L
 
 /// Does `projection_type`'s table exist?
 pub fn table_exists_for(conn: &Conn, projection_type: &ProjectionType) -> Result<bool, LimboError> {
-    table_exists(conn, &projection_type.table())
+    table_exists(conn, projection_type.table().name())
 }
 
 /// The stored source index of row `id`, live or a tombstone, if there is one.
@@ -375,8 +378,8 @@ pub fn expire(
     refuse_registry(projection_type)?;
     let cutoff = written_by.at;
     let table = projection_type.table();
-    if !table_exists(conn, &table)? {
-        return Ok(Err(NoSuchTable(table)));
+    if !table_exists(conn, table.name())? {
+        return Ok(Err(NoSuchTable(table.name().to_string())));
     }
     let tombstone_delete_after = tombstone_ttl_millis.map(|ttl| cutoff.saturating_add(ttl));
     let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
@@ -654,7 +657,7 @@ pub fn count_rows(conn: &Conn, projection_type: &ProjectionType) -> Result<u64, 
 
 /// How many rows `projection_type`'s table holds, tombstones included.
 pub fn count_stored_rows(conn: &Conn, projection_type: &ProjectionType) -> Result<u64, LimboError> {
-    event_store::count(conn, &projection_type.table())
+    event_store::count(conn, projection_type.table().name())
 }
 
 /// Creates the staging table if it does not exist.

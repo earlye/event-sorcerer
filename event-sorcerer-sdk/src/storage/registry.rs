@@ -1,9 +1,9 @@
-//! The topic registry: the projection type `es_topics`, whose table `es_topics_projections`
+//! The topic registry: the projection type `es.topics`, whose table `"es.topics_projections"`
 //! holds one row per declared topic. `topic.created`, `topic.changed` and auto-create on publish
 //! write it, inside `apply()` (`crate::storage::demux`).
 //!
 //! The registry is **loaded** exactly when its table exists. Applying
-//! `topic.created { name: "es_topics", asProjection: true }`, which only the group's first
+//! `topic.created { name: "es.topics", asProjection: true }`, which only the group's first
 //! application entry may carry, creates the table and writes the registry's own row in the same
 //! `apply()`, so every member agrees on whether it is loaded at every log index. See
 //! `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
@@ -18,7 +18,7 @@ use crate::bundle::{self, Headers};
 use crate::storage::event_store::table_exists;
 use crate::storage::projection::{self, ProjectionRow, ProjectionWrite, WrittenBy};
 use crate::storage::turso_db::Conn;
-use crate::topic::{Consensus, ProjectionType, REGISTRY_TABLE};
+use crate::topic::{Consensus, ProjectionTable, ProjectionType, REGISTRY_TABLE};
 
 /// A registry row's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,12 +56,12 @@ pub struct TopicEntry {
 
 impl TopicEntry {
     /// The table that holds the projection type's rows, when the topic is a projection type.
-    pub fn table(&self) -> Option<String> {
+    pub fn table(&self) -> Option<ProjectionTable> {
         self.projection_type.as_ref().map(ProjectionType::table)
     }
 }
 
-/// Is the registry loaded: has `es_topics` been declared?
+/// Is the registry loaded: has `es.topics` been declared?
 pub fn is_loaded(conn: &Conn) -> Result<bool, LimboError> {
     table_exists(conn, REGISTRY_TABLE)
 }

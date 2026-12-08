@@ -51,24 +51,28 @@ introducing a second concept.
 The stream an event publishes into, named by its `es-topic` header —
 always required, never absent. A topic exists in two distinct senses,
 and they bootstrap differently. **As a stream** it is just the string
-Gate 2 writes into the event store's `topic` column: any string works,
-nothing checks it against a registry, so a topic comes into existence
-by being published to. **As registry metadata** it is a row in the
-**topic registry**, the reserved `es_topics` projection that
-`topic.created` and `topic.changed` maintain. The row carries the
-topic's name, whether it is a projection type, its TTL, and for a
-projection type whether its writes bypass consensus. The first
-sense needs no bootstrap. The second does: only the group's first
-application entry, normally its bootstrap bundle, can declare the
-registry, and a group whose first entry does not declare it never has
-registry rows (ADR 0013).
+Gate 2 writes into the event store's `topic` column: any non-empty
+string works, except a name under `es.` that is not one of the core's
+own topics (see **Namespace**). Nothing checks it against a registry,
+so a topic comes into existence by being published to. **As registry
+metadata** it is a row in the **topic registry**, the reserved
+`es.topics` projection that `topic.created` and `topic.changed`
+maintain. The row carries the topic's name, whether it is a projection
+type, its TTL, and for a projection type whether its writes bypass
+consensus. The first sense needs no bootstrap. The second does: only
+the group's first application entry, normally its bootstrap bundle,
+can declare the registry, and a group whose first entry does not
+declare it never has registry rows (ADR 0013).
 A `topic.created` for a topic that already has a row is Applied as a
 no-op when its `asProjection`, `ttlMillis`, `tombstoneTtlMillis` and
 `consensus` match the row exactly. Nothing is stored and the row does
 not change. One whose attributes differ is Rejected; `topic.changed` is
 how a topic's TTLs change. So a writer can declare its topic each time
-it starts. The exception is `es_topics`, which only the group's first
+it starts. The exception is `es.topics`, which only the group's first
 entry can declare (ADR 0013).
+A topic's name carries its **namespace** (below): `metrics.health` is
+a topic in namespace `metrics`, and its full name, dot included, is
+what every header, row and route carries.
 A third case is a control submission that
 names a real topic but is never stored in it. TTL chunks and **TTL
 recalculation** chunks are today's instances: their `es-topic` is the
@@ -81,6 +85,23 @@ _Avoid_: treating the absence of a registry row as meaning the topic
 does not exist — events in it are still stored and addressable.
 _Avoid_: `"es.ttl"` — the fixed-string label TTL chunks used to carry,
 retired in favour of the group-topic.
+
+**Namespace**:
+The part of a topic's name before its first dot: `{namespace}.{name}`
+(ADR 0021). It keeps topics that different crates ship from colliding,
+such as the metrics crate's `metrics.health` and an application's own
+`health`. A name without a dot is in the user's **default
+namespace**. `es` is the core's namespace: the topic registry
+(`es.topics`) and the evict topic (`es.evict`) are in it, and no other
+topic may be. The namespace is not a separate field, header or route
+segment; everything that names a topic still carries one string. A
+projection type's name has at most one dot, and its table keeps the
+dot (`"metrics.health_projections"`, a quoted identifier). A crate
+claims its namespace by its name, by convention; nothing enforces it
+(ADR 0022).
+_Avoid_: `es_` as a namespace — `es_` is the prefix of the core's
+tables, such as `es_events`, and is reserved, but the core's topics
+are in `es.`.
 
 **Group-topic**:
 The one topic that trivially exists the moment its group does, because
@@ -298,7 +319,8 @@ The early eviction of one causal chain, requested by an
 `events.evict_immediately` event: a named root event plus every event
 that links to a chain member under one named link key, transitively.
 It is for a leak scoped to one chain rather than a whole topic. The
-request is itself stored, in the reserved topic `es.evict`, and is the
+request is itself stored, in the reserved topic `es.evict` (in the
+core's **namespace**), and is the
 lasting record of the purge. The chain is deleted in bounded chunks,
 newest first, so the root goes last; each chunk that deletes something
 records a progress count, and the chunk that leaves the chain empty
