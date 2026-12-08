@@ -74,9 +74,10 @@ A topic's name carries its **namespace** (below): `metrics.health` is
 a topic in namespace `metrics`, and its full name, dot included, is
 what every header, row and route carries.
 A third case is a control submission that
-names a real topic but is never stored in it. A TTL chunk is today's
-only instance: its `es-topic` is the group-topic, a real stream, but
-the chunk is applied and discarded before it reaches the event store.
+names a real topic but is never stored in it. TTL chunks and **TTL
+recalculation** chunks are today's instances: their `es-topic` is the
+group-topic, a real stream, but each chunk is applied and discarded
+before it reaches the event store.
 Using the group-topic rather than a fixed string (the retired
 `"es.ttl"`) means that retaining chunks later as eviction records
 needs no migration.
@@ -369,6 +370,26 @@ not yet been emptied. It is replicated state, recorded in the same
 The group leader works through ongoing purges one at a time, in request
 order, by proposing chunks; it keeps no record of its own, so a new
 leader resumes from the replicated list.
+
+**TTL recalculation**:
+The retroactive change of stored rows' `delete_after` that a
+`topic.changed` with `recalculateExisting` requests. `relative` mode
+recomputes each row from its own base time (an event's `ingested_at`,
+a projection row's `upserted_at`) and the new TTLs; `absolute` mode
+sets fixed timestamps: `deleteAfter` for events and live projection
+rows, and `tombstonePurgeAfter` for projection tombstones. An event's
+new `delete_after` is capped by the governing TTL. Rows written at or
+after the `topic.changed` event's position `(log_index, part)` already
+have the new TTL and are left alone; rows from earlier parts of its
+entry are recalculated. Like an **Ongoing purge**, an ongoing
+recalculation is replicated state (`es_ttl_recalcs`), recorded in the
+same `apply()` as its `topic.changed`. The leader's TTL loop works
+through ongoing recalculations one at a time, in log order, by
+proposing `topic.ttl_recalc_chunk` entries that name the recalculation
+and carry no values. The chunk that finds fewer rows than its bound
+removes the recalculation and stores `topic.ttl_recalc_completed` on
+the group-topic. Every new value derives from the log and the stored
+rows, never from a member's clock (**Log-anchored**).
 
 **Ack / Nack**:
 The two outcomes a subscriber reports for a delivered event — ack

@@ -1842,6 +1842,9 @@ mod tests {
                 body: body.to_vec(),
                 delete_after: None,
                 deleted_by: None,
+                upserted_at: 0,
+                upserted_log_index: 1,
+                upserted_part: 0,
             },
         }
     }
@@ -1941,6 +1944,9 @@ mod tests {
             body: Vec::new(),
             delete_after: None,
             deleted_by: None,
+            upserted_at: 0,
+            upserted_log_index: 1,
+            upserted_part: 0,
         }
     }
 
