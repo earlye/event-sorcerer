@@ -57,6 +57,12 @@ impl TopicEntry {
     }
 }
 
+/// Whether a topic with this tombstone TTL keeps tombstones. With `0` it keeps none: an expired
+/// event, or a deleted or expired projection row, is removed outright.
+pub fn keeps_tombstones(tombstone_ttl_millis: i64) -> bool {
+    tombstone_ttl_millis != 0
+}
+
 /// Is the registry loaded: has `es_topics` been declared?
 pub fn is_loaded(conn: &Conn) -> Result<bool, LimboError> {
     table_exists(conn, REGISTRY_TABLE)

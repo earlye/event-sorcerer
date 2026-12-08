@@ -27,6 +27,7 @@ use turso_core::{LimboError, Value};
 
 use crate::bundle::{self, Headers};
 use crate::storage::event_store::{self, table_exists};
+use crate::storage::registry::keeps_tombstones;
 use crate::storage::turso_db::{Conn, Sql};
 use crate::topic::ProjectionType;
 
@@ -292,12 +293,6 @@ pub fn upsert_row(
     }
     put_row(conn, projection_type, row)?;
     Ok(true)
-}
-
-/// Whether a topic with this tombstone TTL keeps tombstones: `0` keeps none, so what would have
-/// become a tombstone, of an event or of a projection row, is deleted outright.
-pub fn keeps_tombstones(tombstone_ttl_millis: i64) -> bool {
-    tombstone_ttl_millis != 0
 }
 
 /// [`upsert_row`] for a type whose tombstone TTL is `tombstone_ttl_millis`. When the type keeps

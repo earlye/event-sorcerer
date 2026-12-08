@@ -456,9 +456,10 @@ fn store_event(
     };
     let links = event_store::links_in(&part.headers);
     let source_id = id.clone();
-    // A stored event in a topic with no row creates one, while the registry is loaded. The row's
-    // TTLs keep what a topic without a row has: events that the topic itself never expires, and
-    // no tombstone when an `es-ttl` or the governing TTL expires one.
+    // A stored event in a topic with no row creates one, while the registry is loaded. The row
+    // gets `ttlMillis = i64::MAX` and `tombstoneTtlMillis = 0`, so the topic behaves as it did
+    // with no row: it never expires an event itself, and an event that `es-ttl` or the governing
+    // TTL expires leaves no tombstone.
     let auto_create =
         loaded && registry_row.is_none() && !undeclared_core_topic(entry.group, &topic);
     event_store::insert(
@@ -5559,7 +5560,7 @@ mod tests {
             ),
         );
         // Event 10 becomes a tombstone that expires at INGESTED_AT + 61, before event 11 at + 100.
-        bounded_ttl_chunk(&db, 3, INGESTED_AT + 51, 10);
+        ttl_chunk(&db, 3, INGESTED_AT + 51);
         let tombstoned = |db: &Handle| -> Vec<(String, bool)> {
             orders_rows(db)
                 .into_iter()
@@ -5605,5 +5606,70 @@ mod tests {
             )]
         );
         assert_eq!(orders_rows(&db).len(), 1);
+    }
+
+    /// A request that expires into a tombstone partway through its purge loses the edges from
+    /// its progress events, and a later progress event gets none, so the completion total counts
+    /// no progress, as when the request is deleted outright (`a_purge_outlives_its_request`).
+    #[test]
+    fn a_purge_whose_request_becomes_a_tombstone_counts_no_progress() {
+        let db = store_with_orders(100, 5_000);
+        let root = id(2);
+        apply(
+            &db,
+            2,
+            &stamped(Bundle::single(event(&root, "alpha", "R")), None),
+        );
+        apply(
+            &db,
+            3,
+            &stamped(
+                Bundle::single(with_link(event(&id(3), "alpha", "A"), "physical", &root)),
+                None,
+            ),
+        );
+        apply(
+            &db,
+            4,
+            &stamped(
+                Bundle::single(with_link(event(&id(4), "alpha", "B"), "physical", &id(3))),
+                None,
+            ),
+        );
+        let request = id(50);
+        let mut request_part = evict_request_part(&request, &root, "physical");
+        request_part.headers.set(bundle::ES_TOPIC, "orders");
+        apply(&db, 5, &stamped(Bundle::single(request_part), None));
+
+        evict_chunk(&db, 6, &request, &root, "physical", 1);
+        ttl_chunk(&db, 7, INGESTED_AT + 101);
+        assert_eq!(
+            orders_rows(&db)[0].deleted_by.as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK),
+            "the request is a tombstone"
+        );
+        evict_chunk(&db, 8, &request, &root, "physical", 10);
+
+        assert_eq!(purges(&db), vec![]);
+        assert_eq!(
+            tallies(&db),
+            vec![
+                (
+                    evict::EVENTS_EVICT_PROGRESS.to_string(),
+                    (6, 1),
+                    evict::EvictTallyBody::new(&request, 1)
+                ),
+                (
+                    evict::EVENTS_EVICT_PROGRESS.to_string(),
+                    (8, 1),
+                    evict::EvictTallyBody::new(&request, 2)
+                ),
+                (
+                    evict::EVENTS_EVICT_COMPLETED.to_string(),
+                    (8, 2),
+                    evict::EvictTallyBody::new(&request, 0)
+                ),
+            ]
+        );
     }
 }

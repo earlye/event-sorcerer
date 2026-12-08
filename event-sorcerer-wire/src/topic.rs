@@ -191,8 +191,9 @@ pub struct TopicCreatedBody {
     pub as_projection: bool,
     /// How long the topic keeps an event or a projection row, in milliseconds from its
     /// ingestion, before a TTL chunk turns it into a tombstone, or deletes it when
-    /// `tombstone_ttl_millis` is `0`. There is no "never" value: a very large value, up to
-    /// `i64::MAX`, keeps it in effect forever.
+    /// `tombstone_ttl_millis` is `0`. There is no "never" value: with a very large value, up to
+    /// `i64::MAX`, the topic itself in effect never expires it. An event's own `es-ttl` and the
+    /// group's governing TTL can still expire it sooner.
     pub ttl_millis: i64,
     /// How long a tombstone of the topic is kept, in milliseconds: from the delete's ingestion for
     /// a projection delete, and from the TTL chunk's cutoff when expiry made the tombstone. `0`

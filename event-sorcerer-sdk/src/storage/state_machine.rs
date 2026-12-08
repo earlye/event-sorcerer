@@ -203,7 +203,8 @@ impl StateMachineStore {
     /// registry. A push is not ordered against the log, so while a `topic.changed` that moves
     /// `tombstoneTtlMillis` between `0` and a positive value has applied on one member and not
     /// the other, a pushed delete can leave a tombstone on one and no row on the other. ADR 0020
-    /// already accepts that pushed rows can differ between members until the next checkpoint.
+    /// already accepts that pushed rows can differ between members until the member next
+    /// installs a checkpoint, which may not happen soon.
     pub(crate) async fn store_pushed(
         &self,
         rows: Vec<(ProjectionType, ProjectionRow)>,
@@ -234,8 +235,9 @@ impl StateMachineStore {
         self.receiving.clone().lock_owned().await
     }
 
-    /// Every stored event, in position order — what tests poll to confirm
-    /// convergence, and the state a checkpoint carries.
+    /// Every live event, in position order: what tests poll to confirm convergence. Tombstones
+    /// are left out, although a checkpoint carries them; `event_store::read_page` returns every
+    /// row.
     pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
         let conn = self.db.read().await?;
         event_store::read_all(&conn).map_err(anyhow::Error::from)

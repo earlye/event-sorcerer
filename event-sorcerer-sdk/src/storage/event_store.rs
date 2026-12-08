@@ -1243,10 +1243,10 @@ pub fn chunk(
                 ttl
             }
         };
-        if !crate::storage::projection::keeps_tombstones(ttl) {
-            deleted.push(id);
-        } else {
+        if crate::storage::registry::keeps_tombstones(ttl) {
             tombstoned.push((id, cutoff.saturating_add(ttl)));
+        } else {
+            deleted.push(id);
         }
     }
     let (own, _) = shred_doomed(conn, expired, applying)?;
