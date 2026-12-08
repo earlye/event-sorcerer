@@ -30,3 +30,4 @@ no tombstones.
 ### 2026-12-07
 
 - Q: What is an event tombstone for, given that events have no ordering guard? — A: Two things: dedup (a tombstone keeps the event's `id`, so Gate 2 keeps refusing a resubmitted event until the second TTL) and telling subscribers that the event expired.
+- Q: How does a subscriber find out that an event expired, given that the tombstone sits at a log index that a live subscriber has already passed? — A: Out of scope here. The user wants an ephemeral broadcast to interested subscribers that is never recorded (a stored announcement would itself need a TTL). Tracked as `issue-01a2537c-74ec-7378-a1e6-02e95feab59a-broadcast-event-expiry-ephemerally.md`. This issue covers the tombstone and dedup.
