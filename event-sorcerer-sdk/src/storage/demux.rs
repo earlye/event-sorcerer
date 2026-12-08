@@ -742,9 +742,8 @@ fn run_events_chunk(
 /// Run one projection TTL chunk against the cutoff the entry carries, as [`run_events_chunk`]
 /// does (ADR 0005). [`projection::expire`] does the work (ADR 0018). This looks up the type's
 /// tombstone TTL in the registry, where a type that the registry does not list keeps no
-/// tombstones, and
-/// appends the tombstones that `expire` returns to `writes`, so subscribers hear of them as
-/// ordinary deletes.
+/// tombstones, and appends the writes that `expire` returns to `writes`: tombstones, or deletes
+/// when the type keeps none. Subscribers hear of either as an ordinary delete.
 fn run_projection_chunk(
     conn: &Conn,
     entry: Entry,
@@ -994,8 +993,8 @@ fn apply_topic_created(
 ///
 /// Rejected when the body does not decode, the event is not on the group-topic or names the
 /// group-topic, the evict topic or the acks topic, the registry is not loaded, or the topic has no
-/// registry row. A new TTL applies to events, rows and tombstones written after this part, including later parts
-/// of the same entry; it does not change those already stored.
+/// registry row. A new TTL applies to events, rows and tombstones written after this part,
+/// including later parts of the same entry; it does not change those already stored.
 fn apply_topic_changed(
     conn: &Conn,
     entry: Entry,
@@ -4024,10 +4023,15 @@ mod tests {
 
     /// An events TTL chunk whose carried stamp is `cutoff`.
     fn ttl_chunk(db: &Handle, log_index: u64, cutoff: i64) {
+        bounded_ttl_chunk(db, log_index, cutoff, 10);
+    }
+
+    /// An events TTL chunk whose carried stamp is `cutoff` and whose bound is `max_events`.
+    fn bounded_ttl_chunk(db: &Handle, log_index: u64, cutoff: i64, max_events: u64) {
         let mut chunk = crate::ttl::chunk_bundle(
             crate::types::GroupId::nil(),
             crate::ttl::EVENTS_TTL_CHUNK,
-            &crate::ttl::TtlChunkBody::events(10),
+            &crate::ttl::TtlChunkBody::events(max_events),
         );
         chunk
             .headers
@@ -5042,7 +5046,16 @@ mod tests {
 
         let (outcomes, writes) = apply_parts(&db, 4, vec![deleted(10, 6), deleted(11, 1)]);
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 2]);
-        assert_eq!(writes.len(), 2);
+        assert!(
+            matches!(
+                &writes[..],
+                [
+                    ProjectionWrite::Deleted { id: first, source_index: 6, bypassed: false, .. },
+                    ProjectionWrite::Deleted { id: second, source_index: 1, bypassed: false, .. },
+                ] if *first == id(10) && *second == id(11)
+            ),
+            "{writes:?}"
+        );
         assert_eq!(stored_widget(&db, 10), None);
         assert_eq!(stored_widget(&db, 11), None);
     }
@@ -5294,22 +5307,6 @@ mod tests {
         .collect()
     }
 
-    /// An events TTL chunk whose carried stamp is `cutoff` and whose bound is `max_events`.
-    fn bounded_ttl_chunk(db: &Handle, log_index: u64, cutoff: i64, max_events: u64) {
-        let mut chunk = crate::ttl::chunk_bundle(
-            GroupId::nil(),
-            crate::ttl::EVENTS_TTL_CHUNK,
-            &crate::ttl::TtlChunkBody::events(max_events),
-        );
-        chunk
-            .headers
-            .set(bundle::ES_INGESTED_AT, cutoff.to_string());
-        assert_eq!(
-            verdicts(&apply(db, log_index, &bundle::encode(&chunk))),
-            vec![Outcome::Applied]
-        );
-    }
-
     /// Step 1 turns an expired event into a tombstone: it keeps its id, position, topic, kind and
     /// ingestion stamp, is deleted by the TTL time check, and expires at the cutoff plus the
     /// topic's tombstone TTL. Its bytes are shredded, its headers cleared and its link edges
@@ -5408,6 +5405,41 @@ mod tests {
 
         assert_eq!(verdicts(&result), vec![Outcome::Applied]);
         assert_eq!(edge_count(&db), 0);
+    }
+
+    /// Step 1 also deletes the edges that an expired event is the source of, so that the live
+    /// event it linked to no longer finds the tombstone among its linking events.
+    #[test]
+    fn a_tombstone_loses_the_links_it_made() {
+        let db = store_with_orders(100, 5_000);
+        let target = id(11);
+        apply(
+            &db,
+            2,
+            &stamped(Bundle::single(event(&target, "other", "stays")), None),
+        );
+        apply(
+            &db,
+            3,
+            &stamped(
+                Bundle::single(with_link(
+                    event(&id(10), "orders", "expires"),
+                    "cause",
+                    &target,
+                )),
+                None,
+            ),
+        );
+        assert_eq!(edge_count(&db), 1);
+
+        ttl_chunk(&db, 4, INGESTED_AT + 101);
+
+        assert_eq!(orders_rows(&db).len(), 1, "the tombstone");
+        assert_eq!(edge_count(&db), 0);
+        let conn = db.blocking_read().expect("read guard");
+        assert!(event_store::links_to(&conn, &target, None)
+            .expect("links to")
+            .is_empty());
     }
 
     /// Step 2: a chunk past the tombstone's `delete_after` deletes it, and then the bundle row that

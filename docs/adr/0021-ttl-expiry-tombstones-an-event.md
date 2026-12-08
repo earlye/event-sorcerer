@@ -124,6 +124,6 @@ values are not used.
   stays at the event's log index, which a live subscriber has already
   passed. An ephemeral broadcast is tracked in
   `issues/issue-01a2537c-74ec-7378-a1e6-02e95feab59a-broadcast-event-expiry-ephemerally.md`.
-- **The schema changed in place.** There are no production databases,
-  so there is no migration; a db with the old `es_events` layout is
+- **The schema changed in place.** There were no production databases
+  when this was decided (2026-12), so there is no migration; a db with the old `es_events` layout is
   refused when it is opened.

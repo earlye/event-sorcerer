@@ -165,8 +165,8 @@ or its member installs a checkpoint.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
 **Tombstone**:
-What is left of a projection row or an event that has been deleted or
-has expired, until its topic's `tombstoneTtlMillis` runs out. Readers
+What is left of a projection row that has been deleted or has expired,
+or of an event that has expired, until its topic's `tombstoneTtlMillis` runs out. Readers
 never see a tombstone; checkpoints carry it. A topic whose
 `tombstoneTtlMillis` is `0` keeps none: the row or event is removed
 outright.

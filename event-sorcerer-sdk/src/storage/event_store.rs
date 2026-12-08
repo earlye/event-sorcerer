@@ -622,7 +622,7 @@ fn shred_doomed(
 /// The column list of `es_bundles` and `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
 const BUNDLE_COLUMNS: &str = "log_index, bytes, unstored_delete_after, unstored_ranges";
 
-/// Every stored event, in position order. Like every read here, it leaves tombstones out.
+/// Every stored event, in position order. Like every read for clients, it leaves tombstones out.
 ///
 /// `(log_index, part)` is the event's address, so ordering by it is ordering by
 /// position — which is what makes two members' stores comparable element for
@@ -642,7 +642,8 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
 /// The event with this id, if it is stored in `topic`.
 ///
 /// An id stored under a different topic is `None`, the same as an id that was never published,
-/// has expired or has been evicted: the caller addressed the event through `topic`, and it is not there.
+/// has expired or has been evicted: the caller addressed the event through `topic`, and it is not
+/// there.
 pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent>, LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
         "{SELECT_EVENTS} WHERE e.id = ? AND e.topic = ? AND {LIVE}"
@@ -924,8 +925,8 @@ pub fn count_after(
     Ok(count)
 }
 
-/// `select` over `es_events`, past the position `?1, ?2`, leaving tombstones out, in topic `?4` when `topic` is set, in
-/// position order and limited to `?3` rows. See [`bind_after`].
+/// `select` over `es_events`, past the position `?1, ?2`, leaving tombstones out, in topic `?4`
+/// when `topic` is set, in position order and limited to `?3` rows. See [`bind_after`].
 fn after_sql(select: &str, topic: Option<&str>) -> String {
     let in_topic = if topic.is_some() {
         " AND e.topic = ?4"
@@ -933,8 +934,8 @@ fn after_sql(select: &str, topic: Option<&str>) -> String {
         ""
     };
     format!(
-        "{select} WHERE e.log_index >= ?1 AND (e.log_index > ?1 OR e.part > ?2) AND {LIVE}{in_topic} \
-         ORDER BY e.log_index, e.part LIMIT ?3"
+        "{select} WHERE e.log_index >= ?1 AND (e.log_index > ?1 OR e.part > ?2) \
+         AND {LIVE}{in_topic} ORDER BY e.log_index, e.part LIMIT ?3"
     )
 }
 
@@ -1035,11 +1036,12 @@ pub fn links_in(headers: &Headers) -> Vec<(String, String)> {
 /// Record one edge per link from `source_id`, skipping any whose target is not stored or is a
 /// tombstone.
 ///
-/// The skip comes from the `SELECT ... FROM es_events WHERE id = ?`: a missing target, or a
-/// tombstone, gives no
-/// row to insert, so the event is still stored, and a part is never rejected because some other
-/// event expired or was evicted.
-/// The result depends only on which ids are live in `es_events`, which is apply-visible state.
+/// The skip comes from the `SELECT ... FROM es_events WHERE id = ? AND deleted_by IS NULL`: a
+/// missing or tombstoned target gives no row to insert, so the event is still stored, and a part
+/// is never rejected because some other event expired or was evicted.
+///
+/// The result depends only on which ids are live in `es_events`, which every member sees
+/// identically while it applies the log.
 ///
 /// Runs on the caller's `conn`, so the edges commit or roll back with the event insert they
 /// accompany: inside `apply()`'s part savepoint, or inside a checkpoint install's transaction.
@@ -1131,8 +1133,9 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// One bounded, deterministically ordered eviction chunk, in two steps
 /// (`docs/adr/0021-ttl-expiry-tombstones-an-event.md`).
 ///
-/// The pick's spelling is pinned by
-/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs`, and neither half of
+/// The pick (the `id IN (…)` subselect) has the spelling that
+/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures; the statement around it
+/// is a `SELECT`, and the writes that follow go one id at a time. Neither half of
 /// it is cosmetic. **Bounded**, because the chunk runs on the single serial
 /// applier, and an unbounded `DELETE` after a TTL reduction stalls the log for
 /// its whole duration. **Ordered by `(delete_after, id)`**, because members may
@@ -1147,7 +1150,7 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// survives. [`probe`] must spell it the same way, or the two disagree
 /// about the boundary and the driver loop either spins or over-evicts.
 ///
-/// `cutoff` and `max_events` are interpolated rather than bound so the statement
+/// `cutoff` and `max_events` are interpolated rather than bound so the pick
 /// is textually the one the conformance test measures.
 ///
 /// Live events and tombstones are picked together, in that one order and under that one bound,

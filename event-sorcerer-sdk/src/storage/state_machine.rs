@@ -193,11 +193,17 @@ impl StateMachineStore {
         Ok(stored)
     }
 
-    /// Stores rows of bypassed writes that the leader pushed, through the ordering guard and
-    /// without recomputing anything but whether the type keeps tombstones, in one transaction, and announces each row that won the
-    /// guard once it commits. A row whose type has no table here, because this member has not
-    /// applied the type's `topic.created`, stores none of them: the error names the type, and
-    /// this member lacks the rows until it next installs a checkpoint.
+    /// Stores rows of bypassed writes that the leader pushed, in one transaction, through the
+    /// ordering guard. It announces each row that won the guard once it commits. A row whose
+    /// type has no table here, because this member has not applied the type's `topic.created`,
+    /// stores none of them: the error names the type, and this member lacks the rows until it
+    /// next installs a checkpoint.
+    ///
+    /// The only thing it recomputes is whether the type keeps tombstones, from this member's
+    /// registry. A push is not ordered against the log, so while a `topic.changed` that moves
+    /// `tombstoneTtlMillis` between `0` and a positive value has applied on one member and not
+    /// the other, a pushed delete can leave a tombstone on one and no row on the other. ADR 0020
+    /// already accepts that pushed rows can differ between members until the next checkpoint.
     pub(crate) async fn store_pushed(
         &self,
         rows: Vec<(ProjectionType, ProjectionRow)>,
@@ -1690,10 +1696,8 @@ pub(crate) mod tests {
         event_store::read_page(&conn, event_store::EVENTS_TABLE, None, u64::MAX).expect("rows")
     }
 
-    /// An event tombstone is state: a checkpoint carries it, although its bytes are shredded, so
-    /// the member that installs it still refuses the expired event's id.
-    #[tokio::test]
-    async fn event_tombstones_round_trip_through_a_checkpoint() {
+    /// A store whose one event, id `[7; 16]`, has expired into a tombstone.
+    async fn store_with_event_tombstone() -> StateMachineStore {
         let mut source = open(&scratch_storage());
         let declare = leader_stamped(vec![
             control(
@@ -1735,6 +1739,14 @@ pub(crate) mod tests {
             ])
             .await
             .expect("apply");
+        source
+    }
+
+    /// An event tombstone is state: a checkpoint carries it, although its bytes are shredded, so
+    /// the member that installs it still refuses the expired event's id.
+    #[tokio::test]
+    async fn event_tombstones_round_trip_through_a_checkpoint() {
+        let mut source = store_with_event_tombstone().await;
         let rows = event_rows(&source).await;
         let tombstone = rows.last().expect("the tombstone");
         assert_eq!(tombstone.id, uuid::Uuid::from_bytes([7; 16]).to_string());
@@ -1756,6 +1768,40 @@ pub(crate) mod tests {
             .await
             .expect("apply");
         assert_eq!(responses[0].parts[0].outcome, Outcome::Duplicate);
+    }
+
+    /// A tombstone's bytes are shredded, so its document must name its id, topic and kind, and
+    /// carry its deadline. A tombstone document that lacks any of them is refused as malformed.
+    #[tokio::test]
+    async fn malformed_event_tombstones_are_refused() {
+        let mut source = store_with_event_tombstone().await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = String::from_utf8(stream_bytes(&view, None).await).expect("text events");
+        let tombstone = whole
+            .find("es-meta-event-deleted-by")
+            .expect("a tombstone document");
+        let line_of = |name: &str| {
+            let start = whole[..tombstone]
+                .rfind(name)
+                .unwrap_or_else(|| tombstone + whole[tombstone..].find(name).expect("the header"));
+            let end = start + whole[start..].find("\r\n").expect("a line end") + 2;
+            whole[start..end].to_string()
+        };
+        let target = open(&scratch_storage());
+        for name in [
+            "es-meta-event-id:",
+            "es-meta-event-topic:",
+            "es-meta-event-kind:",
+            "es-meta-delete-after:",
+        ] {
+            let tampered = whole.replacen(&line_of(name), "", 1);
+            let err = target
+                .receive_checkpoint(arriving(tampered.as_bytes(), false))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a tombstone without {name} was accepted"));
+            assert!(matches!(err, ReceiveError::Malformed(_)), "{name}: {err}");
+        }
     }
 
     fn evict_request(n: u8, root: u8) -> Part<'static> {
@@ -1946,8 +1992,13 @@ pub(crate) mod tests {
     }
 
     /// A bootstrap bundle that declares the registry and `widgets`, a projection type with
-    /// `consensus: bypass` and a TTL of one minute.
+    /// `consensus: bypass` and a TTL of one minute, whose tombstones are kept in effect forever.
     fn declaring_bypassed_widgets() -> Vec<u8> {
+        declaring_bypassed_widgets_with(i64::MAX)
+    }
+
+    /// [`declaring_bypassed_widgets`], with `widgets` declared with `tombstone_ttl_millis`.
+    fn declaring_bypassed_widgets_with(tombstone_ttl_millis: i64) -> Vec<u8> {
         leader_stamped(vec![
             control(
                 uuid::Uuid::nil(),
@@ -1971,7 +2022,7 @@ pub(crate) mod tests {
                     "name": "widgets",
                     "asProjection": true,
                     "ttlMillis": 60_000,
-                    "tombstoneTtlMillis": i64::MAX,
+                    "tombstoneTtlMillis": tombstone_ttl_millis,
                     "consensus": "bypass",
                 }),
             ),
@@ -2219,6 +2270,68 @@ pub(crate) mod tests {
             rows_of(&store, "widgets").await,
             Some(vec![live(1, 5), tombstone])
         );
+    }
+
+    /// When the follower's registry gives the type a tombstone TTL of `0`, a pushed delete that
+    /// wins the guard removes the row and keeps no tombstone. It is still announced as a
+    /// bypassed delete, and nothing then refuses a stale upsert.
+    #[tokio::test]
+    async fn a_follower_keeps_no_pushed_tombstone_for_a_type_that_keeps_none() {
+        let mut store = open(&scratch_storage());
+        store
+            .apply([entry(1, declaring_bypassed_widgets_with(0))])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        let live = |source_index: u64| {
+            let mut headers = Headers::new();
+            crate::storage::projection::mark_bypassed(&mut headers);
+            ProjectionRow {
+                id: uuid::Uuid::from_bytes([1; 16]).to_string(),
+                source_index,
+                headers: serde_json::to_vec(&headers).expect("headers"),
+                body: format!("widget at {source_index}").into_bytes(),
+                delete_after: Some(42),
+                deleted_by: None,
+            }
+        };
+        let tombstone = ProjectionRow::tombstone(
+            uuid::Uuid::from_bytes([1; 16]).to_string(),
+            7,
+            "deleter",
+            None,
+            true,
+        );
+        store
+            .store_pushed(vec![(widgets.clone(), live(5))])
+            .await
+            .expect("store")
+            .expect("stored");
+        let mut feed = store.projection_writes();
+
+        store
+            .store_pushed(vec![(widgets.clone(), tombstone.clone())])
+            .await
+            .expect("store")
+            .expect("stored");
+        assert_eq!(rows_of(&store, "widgets").await, Some(vec![]));
+        assert_eq!(
+            drain(&mut feed),
+            vec![ProjectionWrite::Deleted {
+                projection_type: widgets.clone(),
+                id: tombstone.id.clone(),
+                source_index: 7,
+                deleted_by: "deleter".to_string(),
+                bypassed: true,
+            }]
+        );
+
+        store
+            .store_pushed(vec![(widgets.clone(), live(6))])
+            .await
+            .expect("store")
+            .expect("stored");
+        assert_eq!(rows_of(&store, "widgets").await, Some(vec![live(6)]));
     }
 
     /// A bootstrap bundle that declares the registry, and `projection_types` after it.

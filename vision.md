@@ -335,7 +335,8 @@ of the type's `ttlMillis`. Every topic has one: a very large value
 keeps tombstones in effect forever, and `0` keeps none, so a delete
 removes the row outright
 (`docs/adr/0021-ttl-expiry-tombstones-an-event.md`). A row that
-passes its type's `ttlMillis` becomes a tombstone too. That tombstone
+passes its type's `ttlMillis` becomes a tombstone too (or is removed,
+when the type's `tombstoneTtlMillis` is `0`). That tombstone
 keeps the row's own `es-source-index`, and its `tombstoneTtlMillis`
 counts from the TTL chunk that made it. Subscribers hear of it as a
 delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).

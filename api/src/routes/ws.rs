@@ -133,8 +133,9 @@
 //! same.
 //!
 //! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, or is
-//! deleted when the type keeps no tombstones, and is sent as an ordinary delete, with the row's own `es-source-index` and `es-deleted-by` set to
-//! `bundle::ES_TTL_TIME_CHECK` (ADR 0018). A tombstone that passes the type's tombstone TTL is
+//! deleted when the type keeps no tombstones. Either way it is sent as an ordinary delete, with
+//! the row's own `es-source-index` and `es-deleted-by` set to `bundle::ES_TTL_TIME_CHECK`
+//! (ADR 0018). A tombstone that passes the type's tombstone TTL is
 //! deleted and not sent, because a subscriber never holds tombstones.
 //!
 //! A subscriber that misses a delete because the feed overflowed, whether the delete came from a

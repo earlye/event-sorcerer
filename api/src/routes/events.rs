@@ -20,7 +20,8 @@
 //!   one the duplicate named; the position names the stored copy's own topic. A caller that sends
 //!   `es-get-duplicate-position: false` on the outer message skips that read and gets no position
 //!   on a duplicate. It is also absent when the stored copy has gone by the time it is read, such
-//!   as when it was evicted in between. Never on `rejected`, including every part of an atomic
+//!   as when it was evicted in between, and when the stored copy has expired and only its
+//!   tombstone remains (ADR 0021). Never on `rejected`, including every part of an atomic
 //!   bundle that rolled back.
 //!
 //! The status is 200 whenever the entry committed and its response could be built, even if parts

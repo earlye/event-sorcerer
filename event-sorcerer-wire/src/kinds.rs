@@ -14,8 +14,8 @@
 use std::fmt;
 
 /// Declares a topic: `{ name, asProjection?, ttlMillis, tombstoneTtlMillis, consensus? }`,
-/// published on the group-topic. Both TTLs are required on every topic. `consensus` is allowed
-/// only with `asProjection: true`.
+/// published on the group-topic. Both TTLs are required on every topic. `consensus: "bypass"` is
+/// allowed only with `asProjection: true`.
 pub const TOPIC_CREATED: &str = "topic.created";
 
 /// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the

@@ -181,7 +181,8 @@ impl Consensus {
 }
 
 /// A `topic.created` event's body. `ttl_millis` and `tombstone_ttl_millis` are required on every
-/// topic.
+/// topic. On [`REGISTRY_TYPE`] they are required by this shape but have no effect: registry rows
+/// never expire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TopicCreatedBody {
@@ -189,11 +190,14 @@ pub struct TopicCreatedBody {
     #[serde(default)]
     pub as_projection: bool,
     /// How long the topic keeps an event or a projection row, in milliseconds from its
-    /// ingestion, before a TTL chunk turns it into a tombstone. There is no "never" value: a very
-    /// large value, up to `i64::MAX`, keeps it in effect forever.
+    /// ingestion, before a TTL chunk turns it into a tombstone, or deletes it when
+    /// `tombstone_ttl_millis` is `0`. There is no "never" value: a very large value, up to
+    /// `i64::MAX`, keeps it in effect forever.
     pub ttl_millis: i64,
-    /// How long a tombstone of the topic is kept, in milliseconds. `0` means that a TTL chunk, or
-    /// a projection delete, removes the event or row outright and leaves no tombstone.
+    /// How long a tombstone of the topic is kept, in milliseconds: from the delete's ingestion for
+    /// a projection delete, and from the TTL chunk's cutoff when expiry made the tombstone. `0`
+    /// means that a TTL chunk, or a projection delete, removes the event or row outright and
+    /// leaves no tombstone.
     pub tombstone_ttl_millis: i64,
     /// Absent means [`Consensus::Required`].
     #[serde(default, skip_serializing_if = "Consensus::is_required")]

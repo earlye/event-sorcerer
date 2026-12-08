@@ -36,7 +36,8 @@
 //! es-meta-body-start: <offset>
 //! es-meta-part-end: <offset>
 //! es-meta-ingested-at: <ms>
-//! es-meta-delete-after: <ms>                           absent when the event is never evicted
+//! es-meta-delete-after: <ms>                           absent when the event has no TTL;
+//!                                                      always present on a tombstone
 //! es-meta-event-deleted-by: <who>                      present only on a tombstone, with:
 //! es-meta-event-id: <id>
 //! es-meta-event-topic: <topic>
@@ -712,7 +713,8 @@ impl CheckpointDocument for Document {
 
     /// The event this document describes, which is stored in `stored_in`. Its stored headers are
     /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them. A
-    /// tombstone's are an empty list, and its id, topic and kind come from the document.
+    /// tombstone's are an empty list, and its id, topic and kind come from the document. A
+    /// tombstone without `es-meta-delete-after` is malformed: it would never expire.
     fn event(self, stored_in: &BundleRow) -> Result<EventRow, ReceiveError> {
         let log_index: u64 = self.parsed(LOG_INDEX)?;
         if log_index != stored_in.log_index {
@@ -749,7 +751,7 @@ impl CheckpointDocument for Document {
                 headers: serde_json::to_vec(&Headers::new()).map_err(storage)?,
                 span,
                 ingested_at: self.parsed(INGESTED_AT)?,
-                delete_after,
+                delete_after: Some(self.parsed(DELETE_AFTER)?),
                 deleted_by: Some(deleted_by.to_string()),
             });
         }
