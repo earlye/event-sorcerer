@@ -454,7 +454,7 @@ impl EventSorcererNode {
     /// Returns whether `bundle` is a bypassed write: whether every part is a projection write
     /// that bypasses consensus. A part bypasses when the applied registry lists its type with
     /// `consensus: bypass`, or with `consensus: optional` and the part carries
-    /// `es-consensus: bypass` (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`).
+    /// `es-consensus: bypass` (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`).
     ///
     /// Refused with a [`RejectionReport`]:
     ///
@@ -1672,7 +1672,12 @@ mod tests {
         name: &str,
         consensus: Option<Consensus>,
     ) -> bundle::Part<'static> {
-        let mut body = serde_json::json!({ "name": name, "asProjection": true });
+        let mut body = serde_json::json!({
+            "name": name,
+            "asProjection": true,
+            "ttlMillis": i64::MAX,
+            "tombstoneTtlMillis": i64::MAX,
+        });
         if let Some(consensus) = consensus {
             body["consensus"] = consensus.as_str().into();
         }
@@ -1719,10 +1724,14 @@ mod tests {
     async fn lead_with_each_consensus(node: &EventSorcererNode) {
         lead_alone(node).await;
         let mut orders = declared_with(node.group_id, "orders", None);
-        orders.body = serde_json::json!({ "name": "orders" })
-            .to_string()
-            .into_bytes()
-            .into();
+        orders.body = serde_json::json!({
+            "name": "orders",
+            "ttlMillis": i64::MAX,
+            "tombstoneTtlMillis": i64::MAX,
+        })
+        .to_string()
+        .into_bytes()
+        .into();
         node.submit(message(vec![
             declared(node.group_id, crate::topic::REGISTRY_TYPE, false),
             declared_with(node.group_id, "widgets", Some(Consensus::Optional)),

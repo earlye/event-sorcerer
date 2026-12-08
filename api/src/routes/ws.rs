@@ -128,12 +128,15 @@
 //! so the server refuses a stale upsert that arrives after it. The current rows leave tombstones
 //! out, so a subscriber hears of a delete from the feed, or else from the row's absence from the
 //! next current rows. A delete is sent even for an entity that the subscriber never received,
-//! because a delete of an id with no row leaves a tombstone too.
+//! because a delete of an id with no row leaves a tombstone too. A type whose tombstone TTL is
+//! `0` keeps no tombstones: a delete that wins the guard removes the row, and is sent all the
+//! same.
 //!
-//! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, and is
-//! sent as an ordinary delete, with the row's own `es-source-index` and `es-deleted-by` set to
-//! `bundle::ES_TTL_TIME_CHECK` (ADR 0018). A tombstone that passes the type's tombstone TTL is
-//! deleted and not sent, because a subscriber never holds tombstones.
+//! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, or is
+//! deleted when the type keeps no tombstones. Either way it is sent as an ordinary delete, with
+//! the row's own `es-source-index` and `es-deleted-by` set to `bundle::ES_TTL_TIME_CHECK`
+//! (ADR 0018, ADR 0023). A tombstone that passes the type's tombstone TTL is deleted and not
+//! sent, because a subscriber never holds tombstones.
 //!
 //! A subscriber that misses a delete because the feed overflowed, whether the delete came from a
 //! projector or from expiry, is sent the current rows again, and drops the deleted row then,
@@ -1869,8 +1872,10 @@ mod tests {
     fn pass_feed_passes_registry_writes_and_asks_for_rechecks() {
         let registry = ProjectionType::registry;
         let widgets = || ProjectionType::new("widgets").expect("name");
-        let projection = br#"{"name":"orders","asProjection":true,"ttlMillis":null}"#;
-        let events = br#"{"name":"orders","asProjection":false,"ttlMillis":null}"#;
+        let projection =
+            br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
+        let events =
+            br#"{"name":"orders","asProjection":false,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
         assert_eq!(
             check_after(
                 vec![

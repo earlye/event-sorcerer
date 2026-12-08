@@ -210,15 +210,16 @@ pub async fn post_bundle(addr: &str, group: impl Display, parts: &[Part<'_>]) ->
 /// Declares the topic registry and the projection type `name` in `group`. Only the group's first
 /// application entry may declare the registry, so this must be the first publish to the group.
 pub async fn declare_projection_type(addr: &str, group: impl Display, name: &str) {
-    declare_projection_type_with_ttl(addr, group, name, None).await;
+    declare_projection_type_with_ttl(addr, group, name, i64::MAX).await;
 }
 
-/// [`declare_projection_type`], with `ttl_millis` as the type's TTL.
+/// [`declare_projection_type`], with `ttl_millis` as the type's TTL. The type's tombstones are
+/// in effect never evicted, and neither are its rows unless `ttl_millis` says otherwise.
 pub async fn declare_projection_type_with_ttl(
     addr: &str,
     group: impl Display,
     name: &str,
-    ttl_millis: Option<i64>,
+    ttl_millis: i64,
 ) {
     let group = group.to_string();
     let created = |body: serde_json::Value| {
@@ -233,11 +234,17 @@ pub async fn declare_projection_type_with_ttl(
         addr,
         &group,
         &[
-            created(serde_json::json!({ "name": topic::REGISTRY_TYPE, "asProjection": true })),
+            created(serde_json::json!({
+                "name": topic::REGISTRY_TYPE,
+                "asProjection": true,
+                "ttlMillis": 0,
+                "tombstoneTtlMillis": 0,
+            })),
             created(serde_json::json!({
                 "name": name,
                 "asProjection": true,
                 "ttlMillis": ttl_millis,
+                "tombstoneTtlMillis": i64::MAX,
             })),
         ],
     )

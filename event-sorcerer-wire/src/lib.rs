@@ -114,7 +114,7 @@ pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
 /// On a projection write to a type with `consensus: optional`, the client may send it as a
 /// request: [`ES_CONSENSUS_BYPASS`] asks to bypass consensus, and [`ES_CONSENSUS_REQUIRED`], like
 /// no header, asks for consensus
-/// (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`). Gate 1 refuses any other value,
+/// (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). Gate 1 refuses any other value,
 /// and refuses the header on the outer message and on a part that is not a projection write. The
 /// publish path refuses it on a write to a type that is not `optional` in the registry that the
 /// leader has applied. A type declared in the same bundle is not applied yet, so a write to it is

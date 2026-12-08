@@ -20,7 +20,8 @@
 //!   one the duplicate named; the position names the stored copy's own topic. A caller that sends
 //!   `es-get-duplicate-position: false` on the outer message skips that read and gets no position
 //!   on a duplicate. It is also absent when the stored copy has gone by the time it is read, such
-//!   as when it was evicted in between. Never on `rejected`, including every part of an atomic
+//!   as when it was evicted in between, and when the stored copy has expired and only its
+//!   tombstone remains (ADR 0023). Never on `rejected`, including every part of an atomic
 //!   bundle that rolled back.
 //!
 //! The status is 200 whenever the entry committed and its response could be built, even if parts
@@ -33,7 +34,7 @@
 //! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). A write bypasses when
 //! its type is registered with `consensus: bypass`, or with `consensus: optional` and the write
 //! carries `es-consensus: bypass`
-//! (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`). The leader stores a bypassed
+//! (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). The leader stores a bypassed
 //! write without proposing it and answers once it has committed locally, with the same response
 //! parts. Like a consensus write, it must go to the leader, and any other member answers 503. On
 //! the leader, a bundle that mixes such parts with any other part is a 400 that names the bypass

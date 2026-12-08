@@ -58,11 +58,18 @@ so a topic comes into existence by being published to. **As registry
 metadata** it is a row in the **topic registry**, the reserved
 `es.topics` projection that `topic.created` and `topic.changed`
 maintain. The row carries the topic's name, whether it is a projection
-type, its TTL, and for a projection type whether its writes bypass
-consensus. The first sense needs no bootstrap. The second does: only
-the group's first application entry, normally its bootstrap bundle,
-can declare the registry, and a group whose first entry does not
-declare it never has registry rows (ADR 0013).
+type, its `ttlMillis` and `tombstoneTtlMillis`, and for a projection
+type whether its writes bypass consensus. Both TTLs are required on
+every topic: a `topic.created` without either is Rejected, and
+`topic.changed` cannot remove either. There is no "never" value; a very
+large value, up to `i64::MAX`, means "in effect never" for the topic
+itself (an event's `es-ttl` or the governing TTL can still expire it),
+and every sum with a TTL saturates. A topic that a publish auto-creates
+gets `ttlMillis = i64::MAX` and `tombstoneTtlMillis = 0` (ADR 0023).
+The first sense needs no bootstrap. The second does: only the group's
+first application entry, normally its bootstrap bundle, can declare
+the registry, and a group whose first entry does not declare it never
+has registry rows (ADR 0013).
 A `topic.created` for a topic that already has a row is Applied as a
 no-op when its `asProjection`, `ttlMillis`, `tombstoneTtlMillis` and
 `consensus` match the row exactly. Nothing is stored and the row does
@@ -151,7 +158,7 @@ The publish path refuses the header on a write to a type that is not
 declared in the same bundle is not applied yet, so a write to it is
 refused too. A bundle whose parts take different paths is refused. An `optional` type promises readers only what a `bypass`
 type promises: members may hold different rows
-(`docs/adr/0023-optional-consensus-lets-each-write-choose.md`). A
+(`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). A
 bypassed write skips the RAFT log but not the leader: the leader
 stamps it, stores it through the ordering guard, and pushes the stored
 row to each follower outside the log, on a best-effort basis. A
@@ -192,15 +199,27 @@ or its member installs a checkpoint.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
 **Tombstone**:
-What a `projection-entry.deleted` leaves in place of a projection row:
-the delete's `es-source-index` and `es-deleted-by`, with no body and
-no headers, except `es-consensus: bypass` when the delete was a
-**Bypassed write**. A row that passes its type's `ttlMillis` becomes
-one too, keeping the row's own `es-source-index`, with
-`ES_TTL_TIME_CHECK` as its `es-deleted-by` (ADR 0018). A tombstone
-lets the ordering guard refuse a stale upsert that arrives after the
-delete or the expiry. Readers never see it; checkpoints carry it. It
-expires by its type's `tombstoneTtlMillis`, or never.
+What is left of a projection row that has been deleted or has expired,
+or of an event that has expired, until its topic's
+`tombstoneTtlMillis` runs out. Readers never see a tombstone;
+checkpoints carry it. A topic whose
+`tombstoneTtlMillis` is `0` keeps none: the row or event is removed
+outright.
+For a projection row, a `projection-entry.deleted` leaves the delete's
+`es-source-index` and `es-deleted-by`, with no body and no headers,
+except `es-consensus: bypass` when the delete was a **Bypassed
+write**. A row that passes its type's `ttlMillis` becomes one too,
+keeping the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as
+its `es-deleted-by` (ADR 0018). The tombstone lets the ordering guard
+refuse a stale upsert that arrives after the delete or the expiry.
+For an event, an `events.ttl_chunk` turns an expired event into a
+tombstone: it keeps the event's id, position, topic, kind and ingestion
+stamp, with `ES_TTL_TIME_CHECK` as its `deleted_by`; its bytes are
+shredded, its headers cleared and its link edges deleted. The
+tombstone keeps dedup refusing the event's id, so the dedup window is
+the event's retention plus its topic's `tombstoneTtlMillis`
+(ADR 0023). An event that a chain purge evicts leaves no tombstone, so
+its id is free to arrive again at once.
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's
