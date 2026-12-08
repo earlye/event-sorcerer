@@ -77,3 +77,11 @@ holds it.
   identity: reading topic A and later topic B resumes B from A's
   position, and a client that wants separate positions uses separate
   consumers. `Consumer` added to CONTEXT.md.
+- Q: How does an ack name its consumer? — A: An optional header,
+  `es-consumer: <uuid>`, on `ack` and `nack` events. Not a link (a
+  link names an event, and a consumer is not one) and not the body
+  (system facts travel as `es-*` headers, readable without parsing a
+  body). An ack without it stays anonymous, as today. Gate 1 checks
+  that it parses as a UUID of any version and that it appears only on
+  `ack`/`nack`. The client SDK adds it when a subscription is opened
+  for a consumer.
