@@ -183,11 +183,11 @@ pub struct GroupMetrics {
 /// on each sample as its `es-ttl` unless it is `None`) and the health projector, which is active
 /// only while this node leads.
 ///
-/// The emitter writes through an [`HttpForwarder`], so that a follower's samples reach the
-/// leader. The projector writes through a [`LocalForwarder`]: only the leader's projector should
-/// write the `health` projection, so if this node loses leadership mid-write, the write fails as
-/// routine `ForwardToLeader` instead of being relayed to the new leader as rows that its
-/// projector did not decide on.
+/// The emitter writes through an [`HttpForwarder`], so that a follower's samples reach the leader.
+/// The projector writes through a [`LocalForwarder`]: only the leader's projector should write the
+/// `metrics.health` projection, so if this node loses leadership mid-write, the write fails as
+/// routine `ForwardToLeader` instead of being relayed to the new leader as rows that its projector
+/// did not decide on.
 pub fn start(
     node: Arc<EventSorcererNode>,
     interval: Duration,
@@ -220,7 +220,7 @@ mod tests {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "metrics.sampled");
         headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
-        headers.push(bundle::ES_TOPIC, "metrics");
+        headers.push(bundle::ES_TOPIC, event_sorcerer_sdk_metrics::METRICS_TOPIC);
         let original = Bundle::single(Part::new(headers, b"{\"a\":1}".to_vec()));
         let message = bundle::encode(&original);
 

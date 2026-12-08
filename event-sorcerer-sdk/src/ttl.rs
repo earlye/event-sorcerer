@@ -219,7 +219,7 @@ impl TtlManager {
                 continue;
             }
             if !tables.iter().any(|(name, _)| name == listed.name()) {
-                tables.push((listed.name().to_string(), listed.table()));
+                tables.push((listed.name().to_string(), projection_table(listed.name())));
             }
         }
         for (name, table) in tables {

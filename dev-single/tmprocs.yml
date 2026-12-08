@@ -6,7 +6,7 @@
 # The group's id is 9fc85f07-da03-4cc5-bbf3-e045043a1d0c. The node reads its member id from
 # ./data/single/{group}, or mints one when that storage is fresh, so `rm -rf data` is the normal
 # reset. ./bootstrap.bundle is the group's bootstrap bundle: it creates the group and declares the
-# topic registry, es_topics, which only a bootstrap bundle can declare.
+# topic registry, es.topics, which only a bootstrap bundle can declare.
 #
 # The admin UI is at http://127.0.0.1:9100/admin/?access_token=dev-admin-token; the token comes
 # from ./admin-tokens.yml, and opening that URL once stores it in a cookie. The admin UI does not
