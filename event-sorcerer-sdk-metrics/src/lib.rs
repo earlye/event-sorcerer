@@ -16,8 +16,9 @@
 //! - [`spawn_health_projector`] folds the `metrics.samples` topic into each node's current health
 //!   and keeps one row per node in the `metrics.health` projection, which it declares itself
 //!   ([`health`] documents the rows). It needs the group's topic registry, and writes nothing
-//!   without it. The embedder decides where it runs, for example only while its node leads
-//!   ([`while_leader`]).
+//!   without it. The embedder decides where it runs: on any node whatever its role
+//!   ([`always`]), with a forwarder that reaches the leader, or only while its node leads
+//!   ([`while_leader`]). Several nodes may run it at once.
 //!
 //! Neither the emitter nor the health projector writes anything until its node has applied the
 //! group's `bootstrapped` fact, which `apply()` records with the group's first application
@@ -37,6 +38,7 @@ pub use emitter::EmitterConfig;
 pub use emitter::EmitterHandle;
 pub use forwarder::check_outcomes;
 pub use forwarder::is_routine;
+pub use forwarder::AlreadyReported;
 pub use forwarder::LocalForwarder;
 pub use forwarder::MetricsForwarder;
 pub use forwarder::NoLeader;
