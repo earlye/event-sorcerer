@@ -454,7 +454,7 @@ impl EventSorcererNode {
     /// Returns whether `bundle` is a bypassed write: whether every part is a projection write
     /// that bypasses consensus. A part bypasses when the applied registry lists its type with
     /// `consensus: bypass`, or with `consensus: optional` and the part carries
-    /// `es-consensus: bypass` (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`).
+    /// `es-consensus: bypass` (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`).
     ///
     /// Refused with a [`RejectionReport`]:
     ///

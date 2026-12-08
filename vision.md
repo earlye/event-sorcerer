@@ -430,7 +430,7 @@ This decomposes into at least four largely independent axes, not one:
    default `required`. Under `optional`, each write chooses with the
    request header `es-consensus: bypass | required`, and the type
    promises readers only what `bypass` promises; see
-   `docs/adr/0021-optional-consensus-lets-each-write-choose.md`.) The
+   `docs/adr/0023-optional-consensus-lets-each-write-choose.md`.) The
    first three axes all assume consensus happens and tune *how*; this
    one skips it, which is why it is its own axis rather than an
    extreme point on one of them. A bypassed write is the one

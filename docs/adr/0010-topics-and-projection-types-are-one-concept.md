@@ -37,7 +37,7 @@ This ADR records how they were settled (grill of 2026-11-29).
    and turso's row-granular MVCC means that concurrent bypassed writes
    to different entities of one type do not contend. A per-write
    opt-out was settled separately, in
-   `docs/adr/0021-optional-consensus-lets-each-write-choose.md`: a
+   `docs/adr/0023-optional-consensus-lets-each-write-choose.md`: a
    third setting, `consensus: optional`, lets each write choose.
    Amended by
    `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`:

@@ -151,7 +151,7 @@ The publish path refuses the header on a write to a type that is not
 declared in the same bundle is not applied yet, so a write to it is
 refused too. A bundle whose parts take different paths is refused. An `optional` type promises readers only what a `bypass`
 type promises: members may hold different rows
-(`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). A
+(`docs/adr/0023-optional-consensus-lets-each-write-choose.md`). A
 bypassed write skips the RAFT log but not the leader: the leader
 stamps it, stores it through the ordering guard, and pushes the stored
 row to each follower outside the log, on a best-effort basis. A

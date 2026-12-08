@@ -5035,7 +5035,7 @@ async fn a_bypassed_write_skips_the_log_and_reaches_every_member() {
 
 /// As [`a_bypassed_write_skips_the_log_and_reaches_every_member`], for a `consensus: optional`
 /// type whose writes each carry `es-consensus: bypass`
-/// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`).
+/// (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`).
 #[tokio::test]
 async fn a_write_that_asks_to_bypass_an_optional_type_reaches_every_member() {
     bypassed_writes_reach_every_member([19624, 19625, 19626], "optional").await;

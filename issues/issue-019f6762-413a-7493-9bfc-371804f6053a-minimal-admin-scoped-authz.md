@@ -77,7 +77,7 @@ implementation, not further grilling.
   (2026-12-07). A projection type with `consensus: optional` lets each
   write ask to bypass consensus with the request header
   `es-consensus: bypass`
-  (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`).
+  (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`).
   Today anyone who can write to such a type can bypass consensus on
   any write to it. Decide here whether asking for a bypass should
   need a permission beyond write access to the type.

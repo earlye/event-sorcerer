@@ -266,7 +266,7 @@ impl std::fmt::Display for ProjectionType {
 /// (`bypass`: each write is a **Bypassed write**; ADR 0010 decision 1 and
 /// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`), or let each write choose
 /// with [`bundle::ES_CONSENSUS`] (`optional`;
-/// `docs/adr/0021-optional-consensus-lets-each-write-choose.md`). Set by `topic.created` and
+/// `docs/adr/0023-optional-consensus-lets-each-write-choose.md`). Set by `topic.created` and
 /// never changed afterwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

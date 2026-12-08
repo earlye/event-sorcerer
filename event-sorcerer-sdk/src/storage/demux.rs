@@ -657,7 +657,7 @@ fn store_projection_entry(
 /// (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Every part must be a
 /// projection write that bypasses consensus: a write to a type with `consensus: bypass`, or a
 /// write that carries `es-consensus: bypass` to a type with `consensus: optional`
-/// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). `bundle` must also carry the
+/// (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`). `bundle` must also carry the
 /// leader's stamps. The node's publish path checks the parts and adds the stamps.
 ///
 /// Each part is stored as [`store_projection_entry`] stores it, with [`bundle::ES_CONSENSUS`].

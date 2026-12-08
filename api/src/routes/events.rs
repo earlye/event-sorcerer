@@ -33,7 +33,7 @@
 //! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). A write bypasses when
 //! its type is registered with `consensus: bypass`, or with `consensus: optional` and the write
 //! carries `es-consensus: bypass`
-//! (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). The leader stores a bypassed
+//! (`docs/adr/0023-optional-consensus-lets-each-write-choose.md`). The leader stores a bypassed
 //! write without proposing it and answers once it has committed locally, with the same response
 //! parts. Like a consensus write, it must go to the leader, and any other member answers 503. On
 //! the leader, a bundle that mixes such parts with any other part is a 400 that names the bypass
