@@ -115,7 +115,9 @@ pub const ES_CONSENSUS_BYPASS: &str = "bypass";
 /// any version that the client chose (CONTEXT.md, Consumer). Gate 1 rejects it on every other
 /// kind. `apply()` raises the consumer's row in the reserved projection type `es.consumers` to
 /// the acked event's position when it applies an `ack` that carries it
-/// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
+/// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`). The row's `es-id` is
+/// the UUID in its hyphenated lowercase form, whatever form the ack used, so a read of the row
+/// by id must use that form.
 pub const ES_CONSUMER: &str = "es-consumer";
 
 /// The consumer that an [`ES_CONSUMER`] or `es-meta-consumer` value names, if it is a UUID.

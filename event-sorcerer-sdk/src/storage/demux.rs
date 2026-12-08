@@ -372,8 +372,8 @@ fn apply_part(
 ///
 /// The position moves only when the ack itself lands: a duplicate or a rejected ack moves
 /// nothing. Gate 1 requires a UUID consumer on every ack, but `apply()` does not re-run Gate 1,
-/// so an ack without one, or with one that is not a UUID, is stored and moves nothing. So does
-/// an ack of an event that is not in the event store. A `nack` never reaches here: it is stored
+/// so an ack without one, with one that is not a UUID, or without an `acks` link, is stored and
+/// moves nothing. So does an ack of an event that is not in the event store. A `nack` never reaches here: it is stored
 /// like any event and moves nothing.
 ///
 /// The consumer's row in [`topic::CONSUMERS_TYPE`] is keyed by the consumer's UUID in its
@@ -401,7 +401,7 @@ fn apply_ack(
         return Ok(outcome);
     }
     let (Some(consumer), Some(acked)) = (consumer, acked) else {
-        // Gate 1 refuses such an ack now, but an entry logged before it did still replays.
+        // Gate 1 refuses such an ack, but a log entry from before that check still replays.
         tracing::debug!(
             ack_index = entry.log_index,
             "ack without a usable consumer or acks link moves no position"
@@ -507,9 +507,13 @@ fn store_event(
     } else {
         None
     };
-    // `es.consumers` is a projection type with no registry row.
-    if registry_row.as_ref().is_some_and(|row| row.as_projection) || topic == topic::CONSUMERS_TYPE
-    {
+    // `es.consumers` is a projection type with no registry row, and takes no writes at all.
+    if topic == topic::CONSUMERS_TYPE {
+        return Ok(Outcome::Rejected(format!(
+            "topic {topic} is written only by apply(), from acks"
+        )));
+    }
+    if registry_row.as_ref().is_some_and(|row| row.as_projection) {
         return Ok(Outcome::Rejected(format!(
             "topic {topic:?} is a projection type, which takes only {} and {}",
             topic::PROJECTION_ENTRY_UPSERTED,
@@ -593,9 +597,8 @@ fn apply_projection_entry(
 ///
 /// Rejected when [`bundle::ES_SOURCE_INDEX`] is missing or malformed, or a delete's
 /// [`bundle::ES_DELETED_BY`] is, which Gate 1 already refuses; when the topic is not a projection
-/// type; when it is the registry, which only the topic control events write; and when it is the
-/// `es.consumers`, which only acks move ([`apply_ack`]). A write that
-/// loses the guard changes nothing and is not a rejection: it is the ordinary race between
+/// type; when it is the registry, which only the topic control events write; and when it is
+/// `es.consumers`, which only acks move ([`apply_ack`]). A write that loses the guard changes nothing and is not a rejection: it is the ordinary race between
 /// projector replicas, and harmless because every upsert replaces the whole entity.
 ///
 /// An upserted row keeps the part's headers other than [`topic::REBUILT_HEADERS`], which every

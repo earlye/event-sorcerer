@@ -1603,6 +1603,20 @@ async fn an_events_subscribe_needs_a_uuid_consumer() {
     .await;
     assert_error(&receive(&mut socket).await, "malformed", "bad");
 
+    // An explicit start does not make the consumer optional.
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "since"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-since", "0"),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "malformed", "since");
+
     subscribe(&mut socket, &widgets_subscription("rows")).await;
     assert_current_rows(&receive(&mut socket).await, "rows");
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
@@ -1686,6 +1700,37 @@ async fn an_events_subscription_resumes_after_its_consumers_position() {
     for (_, id) in &published {
         assert_event(&receive(&mut socket).await, "fresh", id);
     }
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A consumer's position is a group-log position, not a position within a topic: after an ack on
+/// `orders`, the same consumer reading `invoices` starts after that ack's event.
+#[tokio::test]
+async fn a_consumers_position_spans_topics() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let early = Uuid::now_v7().to_string();
+    server.publish("invoices", &early, "0").await;
+    let acked = Uuid::now_v7().to_string();
+    server.publish("orders", &acked, "1").await;
+    let late = Uuid::now_v7().to_string();
+    server.publish("invoices", &late, "2").await;
+    ack(&server, &consumer, &acked).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "invoices"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &consumer),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "invoices"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "invoices", &late);
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
 }
 

@@ -149,9 +149,9 @@ pub(crate) fn write(
     )
 }
 
-/// [`CONSUMERS_TYPE`] first, once its table exists, then every projection type that the registry
-/// lists, the registry itself included, in name order. `apply()` creates that table when an ack
-/// first moves a consumer's position.
+/// Every projection type that the registry lists, the registry itself included, and
+/// [`CONSUMERS_TYPE`] once its table exists, all in name order. `apply()` creates that table when
+/// an ack first moves a consumer's position.
 pub fn projection_types(conn: &Conn) -> Result<Vec<ProjectionType>, LimboError> {
     let mut out = Vec::new();
     let consumers = ProjectionType::consumers();

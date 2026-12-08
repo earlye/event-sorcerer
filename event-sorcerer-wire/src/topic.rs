@@ -410,15 +410,12 @@ fn check_ttl_millis(field: &str, ttl: Option<i64>) -> Result<(), String> {
 pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     for (index, part) in bundle.parts.iter().enumerate() {
-        let (kind, decoded) = match part.headers.get(bundle::ES_EVENT_KIND) {
-            Some(TOPIC_CREATED) => (
-                TOPIC_CREATED,
-                TopicCreatedBody::decode(&part.body).map(|body| body.name),
-            ),
-            Some(TOPIC_CHANGED) => (
-                TOPIC_CHANGED,
-                TopicChangedBody::decode(&part.body).map(|body| body.name),
-            ),
+        let Some(kind) = part.headers.get(bundle::ES_EVENT_KIND) else {
+            continue;
+        };
+        let decoded = match kind {
+            TOPIC_CREATED => TopicCreatedBody::decode(&part.body).map(|body| body.name),
+            TOPIC_CHANGED => TopicChangedBody::decode(&part.body).map(|body| body.name),
             _ => continue,
         };
         match decoded {

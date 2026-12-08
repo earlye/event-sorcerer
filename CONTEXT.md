@@ -363,8 +363,8 @@ in the header `es-consumer`. An ack or nack cannot itself be acked
 A reader of one group whose position in that group's log the server
 remembers across connections, so that a reconnecting client resumes
 where it left off. Every subscription to events reads as a consumer.
-A consumer is named by a UUID that the client
-generates (v7 is recommended, not enforced), unique within its group.
+A consumer is named by a UUID that the client generates (v7 is
+recommended, not enforced), unique within its group.
 Its position is a group-log position, not a position within a topic,
 and the topics it reads are not part of its identity: a client that
 wants a separate position per topic uses a separate consumer.

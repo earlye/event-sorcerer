@@ -346,8 +346,8 @@ impl StateMachineStore {
         registry::projection_types(&conn).map_err(anyhow::Error::from)
     }
 
-    /// Row `id` of `projection_type`, if it is stored and is not a tombstone. The consumer
-    /// positions have no table, and so no rows, until an ack first moves one.
+    /// Row `id` of `projection_type`, if it is stored and is not a tombstone. `es.consumers` has
+    /// no table, and so no rows, until an ack first moves a position.
     pub async fn read_projection_row(
         &self,
         projection_type: &ProjectionType,

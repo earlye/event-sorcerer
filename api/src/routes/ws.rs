@@ -112,9 +112,8 @@
 //! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`. The
 //! server attaches the subscription to the group's live feed of applied projection writes first,
 //! then sends `current-rows`, then the current rows in `es-id` order, a page at a time. After
-//! each page it sends the writes that
-//! the feed holds for rows already sent, and drops those for rows still to come, which a later
-//! page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
+//! each page it sends the writes that the feed holds for rows already sent, and drops those for
+//! rows still to come, which a later page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
 //! sent as a document shaped like the `projection-entry.upserted` that wrote it
 //! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;

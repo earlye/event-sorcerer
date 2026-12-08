@@ -13,7 +13,7 @@ acked group-log position and only moves forward
 So an override does not reset the stored position. A consumer at 10
 that subscribes with `since=5` and acks 6 to 8 leaves its row at 10; if
 it disconnects and reconnects without `since`, it resumes after 10, not
-after 8. The user is not sold on this and wants it grilled properly.
+after 8. This was not settled and needs its own grill.
 
 ## Questions to settle
 

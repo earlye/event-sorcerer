@@ -32,8 +32,8 @@ Settled while grilling durable consumers
   before 9 resumes after 10. The client SDK's `notify_to` handles
   events in order, so a caller loses events on resume only if it acks
   an event after leaving an earlier one unacked: by calling `ack()` out
-  of order, or by returning `None` from a `notify_to` callback and then
-  acking a later event.
+  of order, or by returning `None` or a nack from a `notify_to`
+  callback (or calling `nack()`) and then acking a later event.
 - An ack followed later by a nack of an earlier event does not move
   the position back. Bringing nacked events back is redelivery's job,
   not resume's.

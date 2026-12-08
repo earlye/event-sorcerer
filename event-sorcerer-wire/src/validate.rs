@@ -439,9 +439,8 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], that a part is of kind [`ACK`] or
 /// [`NACK`] exactly when it is on [`ACKS_TOPIC`], that a part of kind [`ACK`] or [`NACK`] has an
 /// [`ACKED_LINK`] link, that a part carries a UUID [`ES_CONSUMER`] exactly when it is of kind
-/// [`ACK`] or [`NACK`], that the outer message carries no
-/// [`ES_CONSUMER`], and that no part is on [`CONSUMERS_TYPE`]. Adding a check here cannot change
-/// how an existing log entry replays. A new check goes here, not in [`structural_checks`].
+/// [`ACK`] or [`NACK`], that the outer message carries no [`ES_CONSUMER`], and that no part is on
+/// [`CONSUMERS_TYPE`]. Adding a check here cannot change how an existing log entry replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
