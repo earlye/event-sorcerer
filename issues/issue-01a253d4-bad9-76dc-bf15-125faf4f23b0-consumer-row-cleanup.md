@@ -19,3 +19,10 @@ fresh UUID on every run and acks leaves one row per run.
   it?
 - What does a consumer whose row expired resume from: the start of the
   log, as a new consumer does?
+
+## Grill notes
+
+- 2026-12-07 (durable-consumers grill): `es.consumers` is readable like
+  any projection, so an operator can find stale rows to choose for
+  deletion by hand as well as by TTL. Authz will later restrict reads
+  to operators with the right role.

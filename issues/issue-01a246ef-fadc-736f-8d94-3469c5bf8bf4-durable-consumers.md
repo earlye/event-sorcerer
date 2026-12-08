@@ -123,3 +123,12 @@ holds it.
   (`issues/issue-01a253d4-baa0-703e-975e-f9d51afdbc8a-nack-redelivery.md`)
   and bypassed bare acks
   (`issues/issue-01a253d4-babd-7795-9c9e-ecc001502d5a-bypassed-bare-acks.md`).
+- Q: Who can read and write `es.consumers`? — A: Any client can read
+  it like any projection (`GET`, `projections` subscriptions); authz
+  will later restrict reads to operators with the right role. Only
+  `apply()` writes it: Gate 1 rejects projection writes that name it
+  and `topic.created`/`topic.changed` that name it. Row body is
+  `{ "index": <u64>, "part": <u32> }`, the values a client would send
+  as `since`/`since-part`; `es-source-index` is the ack's log index.
+  Being readable is also what lets an operator find rows to delete
+  later, by TTL or by hand.
