@@ -420,17 +420,24 @@ fn boolean_problem(bundle: &Bundle, name: &str) -> Option<Rejection> {
 /// ([`crate::topic::gate_one_checks`]), that every projection write
 /// ([`crate::topic::is_projection_entry`]) carries a valid [`super::ES_SOURCE_INDEX`], that
 /// every `projection-entry.deleted` carries a UUID [`ES_DELETED_BY`] other than
-/// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`], that a projection
-/// write's [`super::ES_CONSENSUS`], if any, has a value that
-/// [`crate::topic::consensus_request`] accepts, that no `projection-entry.upserted` carries
-/// [`ES_DELETED_BY`], that no part's kind is under [`SUBSCRIPTION_KIND_PREFIX`], and that a part
-/// is of kind [`ACK`] or [`NACK`] exactly when it is on [`ACKS_TOPIC`]. Whether a write's type
-/// lets it carry `es-consensus` needs the registry, so the publish path checks that. Adding a
-/// check here cannot change how an existing log entry replays. A new check goes here, not in [`structural_checks`].
+/// [`super::ES_TTL_TIME_CHECK`], that no projection write carries [`ES_TTL`], that
+/// [`super::ES_CONSENSUS`] appears only on a projection write, never on the outer message or on
+/// another part, with a value that [`crate::topic::consensus_request`] accepts, that no
+/// `projection-entry.upserted` carries [`ES_DELETED_BY`], that no part's kind is under
+/// [`SUBSCRIPTION_KIND_PREFIX`], and that a part is of kind [`ACK`] or [`NACK`] exactly when it is
+/// on [`ACKS_TOPIC`]. Whether a write's type lets it carry `es-consensus` needs the registry, so
+/// the publish path checks that. Adding a check here cannot change how an existing log entry
+/// replays. A new check goes here, not in [`structural_checks`].
 fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     out.extend(boolean_problem(bundle, ES_GET_DUPLICATE_POSITION));
     out.extend(crate::topic::gate_one_checks(bundle));
+    if bundle.headers.contains(super::ES_CONSENSUS) {
+        out.push(Rejection::bundle(format!(
+            "{} is chosen per part and belongs on each projection write, not on the outer message",
+            super::ES_CONSENSUS
+        )));
+    }
 
     for (index, part) in bundle.parts.iter().enumerate() {
         for name in GATE_ONE_OUTER_ONLY_HEADERS {
@@ -485,6 +492,14 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
             if let Err(e) = crate::topic::consensus_request(&part.headers) {
                 out.push(Rejection::part(index, e));
             }
+        } else if part.headers.contains(super::ES_CONSENSUS) {
+            out.push(Rejection::part(
+                index,
+                format!(
+                    "{} is accepted only on a projection write",
+                    super::ES_CONSENSUS
+                ),
+            ));
         }
         if kind == Some(PROJECTION_ENTRY_DELETED) {
             match crate::topic::deleted_by(&part.headers) {
@@ -1452,6 +1467,37 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
                 );
             }
         }
+    }
+
+    /// `es-consensus` is chosen per projection write, so Gate 1 refuses it on the outer message
+    /// of a wrapped bundle and on a part that is not a projection write, rather than ignore it.
+    #[test]
+    fn es_consensus_is_refused_anywhere_but_on_a_projection_write() {
+        use crate::{ES_CONSENSUS, ES_CONSENSUS_BYPASS};
+        let mut outer = Headers::new();
+        outer.push(ES_CONSENSUS, ES_CONSENSUS_BYPASS);
+        let bundle = Bundle::new(
+            outer,
+            vec![
+                projection_entry(PROJECTION_ENTRY_UPSERTED, Some("1")),
+                projection_entry(PROJECTION_ENTRY_UPSERTED, Some("2")),
+            ],
+        );
+        let report = check(&bundle).expect_err("should reject");
+        assert_eq!(report.rejections().len(), 1, "{report}");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Bundle);
+        assert!(reasons(&report)[0].contains("outer message"), "{report}");
+        assert!(structural_checks(&bundle).is_empty());
+
+        let mut ordinary = good_part();
+        ordinary.headers.push(ES_CONSENSUS, ES_CONSENSUS_BYPASS);
+        let report = check(&Bundle::single(ordinary.clone())).expect_err("should reject");
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+        assert!(
+            reasons(&report)[0].contains("only on a projection write"),
+            "{report}"
+        );
+        assert!(structural_checks(&Bundle::single(ordinary)).is_empty());
     }
 
     /// Like `es-source-index`, only Gate 1 requires `es-deleted-by`.

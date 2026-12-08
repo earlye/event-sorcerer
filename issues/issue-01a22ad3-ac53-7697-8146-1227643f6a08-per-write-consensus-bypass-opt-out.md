@@ -2,10 +2,11 @@
 
 ## Context
 
-Every projection write goes through RAFT consensus unless its type is
-registered `consensus: bypass` (per-type bypass, PR #63, resolved in
+Before this change, every projection write went through RAFT consensus
+unless its type was registered `consensus: bypass` (per-type bypass,
+PR #63, resolved in
 `issues/resolved/resolved-01a23f8a-...-per-type-consensus-bypass.md`).
-Today the type alone decides, and Gate 1 refuses a client-supplied
+The type alone decided, and Gate 1 refused a client-supplied
 `es-consensus` header on a projection part.
 
 This issue lets a **single write** choose, but only on a type that

@@ -434,11 +434,11 @@ impl EventSorcererNode {
     /// A bundle whose parts all bypass consensus is a bypassed write and is not proposed; see
     /// [`Self::submit_bypassed`] and [`Self::check_bypass`]. A part bypasses when its type has
     /// `consensus: bypass`, or when its type has `consensus: optional` and the part carries
-    /// `es-consensus: bypass`. A bundle that mixes such parts with
-    /// any other part is refused with a [`RejectionReport`] that names each bypass part, whatever
-    /// its `es-atomic`. Each type's setting is read from the registry that this member has applied
-    /// when the bundle arrives, so a write to a type that a `topic.created` in the same bundle
-    /// declares goes through the log, and is refused if it carries `es-consensus`.
+    /// `es-consensus: bypass`. A bundle that mixes such parts with any other part is refused with
+    /// a [`RejectionReport`] that names each bypass part, whatever its `es-atomic`. Each type's
+    /// setting is read from the registry that this member has applied when the bundle arrives, so
+    /// a write to a type that a `topic.created` in the same bundle declares goes through the log,
+    /// and is refused if it carries `es-consensus`.
     pub async fn submit_decoded(&self, submission: Submission<'_>) -> anyhow::Result<AppResponse> {
         let Submission { message, bundle } = submission;
         self.gate_one(&bundle)?;
@@ -460,10 +460,14 @@ impl EventSorcererNode {
     /// - a part whose `es-consensus` value is neither `bypass` nor `required` (Gate 1 refuses
     ///   this first);
     /// - a part that carries `es-consensus` when its type is not `optional` in the applied
-    ///   registry, whatever the header's value. This includes a type that the applied registry
-    ///   does not list, such as one declared in the same bundle;
+    ///   registry, whatever the header's value. This includes a plain topic, and a type that the
+    ///   applied registry does not list, such as one declared in the same bundle;
     /// - a bundle in which only some parts bypass, whatever its `es-atomic`. The report names
     ///   each part that bypasses.
+    ///
+    /// Only the leader refuses. A follower whose registry is behind the leader's could refuse a
+    /// write that the leader accepts, so on a follower each of these is openraft's
+    /// `ForwardToLeader` instead, as a proposal or a bypassed write would be.
     async fn check_bypass(&self, bundle: &Bundle<'_>) -> anyhow::Result<bool> {
         let mut types: BTreeMap<&str, Option<Consensus>> = BTreeMap::new();
         let mut bypassed = Vec::new();
@@ -480,7 +484,13 @@ impl EventSorcererNode {
             let consensus = match types.get(topic) {
                 Some(consensus) => *consensus,
                 None => {
-                    let consensus = self.lookup_topic(topic).await?.map(|entry| entry.consensus);
+                    // A plain topic is listed with consensus `required`, but it is not a
+                    // projection type, so it is treated as an unlisted one.
+                    let consensus = self
+                        .lookup_topic(topic)
+                        .await?
+                        .filter(|entry| entry.projection_type.is_some())
+                        .map(|entry| entry.consensus);
                     types.insert(topic, consensus);
                     consensus
                 }
@@ -496,26 +506,18 @@ impl EventSorcererNode {
                 (Some(Consensus::Optional), _) => requested == Some(ConsensusRequest::Bypass),
                 (Some(Consensus::Bypass), None) => true,
                 (Some(Consensus::Required), None) | (None, None) => false,
-                (Some(consensus @ (Consensus::Required | Consensus::Bypass)), Some(_)) => {
+                (Some(Consensus::Required | Consensus::Bypass) | None, Some(_)) => {
+                    let why = match consensus {
+                        Some(consensus) => format!("has consensus {:?}", consensus.as_str()),
+                        None => "is not a projection type in the registry that this member has \
+                                 applied; a type declared in the same bundle is not applied yet"
+                            .to_string(),
+                    };
                     refused.push(Rejection::part(
                         index,
                         format!(
                             "{} is accepted only on a write to a projection type with consensus \
-                             \"optional\", and {topic:?} has consensus {:?}",
-                            bundle::ES_CONSENSUS,
-                            consensus.as_str()
-                        ),
-                    ));
-                    continue;
-                }
-                (None, Some(_)) => {
-                    refused.push(Rejection::part(
-                        index,
-                        format!(
-                            "{} is accepted only on a write to a projection type with consensus \
-                             \"optional\", and {topic:?} is not a projection type in the registry \
-                             that this member has applied; a type declared in the same bundle is \
-                             not applied yet",
+                             \"optional\", and {topic:?} {why}",
                             bundle::ES_CONSENSUS
                         ),
                     ));
@@ -523,22 +525,26 @@ impl EventSorcererNode {
                 }
             };
             if bypass {
-                bypassed.push((index, topic, requested == Some(ConsensusRequest::Bypass)));
+                bypassed.push((index, topic, requested));
             }
         }
-        if !refused.is_empty() {
-            return Err(RejectionReport::new(refused).into());
-        }
-        if bypassed.is_empty() {
+        if bypassed.is_empty() && refused.is_empty() {
             return Ok(false);
         }
         if bypassed.len() == bundle.parts.len() {
             return Ok(true);
         }
+        // Only the leader refuses, because a follower's registry may be behind the leader's.
+        self.require_leader()?;
+        if !refused.is_empty() {
+            return Err(RejectionReport::new(refused).into());
+        }
         let rejections = bypassed
             .into_iter()
-            .map(|(index, topic, by_request)| {
-                let why = if by_request {
+            .map(|(index, topic, requested)| {
+                // A part of a `bypass` type that carries a request is refused above, so a
+                // bypassing part with a request bypasses because it asks.
+                let why = if requested.is_some() {
                     format!(
                         "this write asks for {}: {}",
                         bundle::ES_CONSENSUS,
@@ -726,8 +732,9 @@ impl EventSorcererNode {
                 Rejection::part(
                     index,
                     format!(
-                        "{} is not accepted on a bundle that the cluster builds itself, which is \
-                         always proposed",
+                        "{} is not accepted here: this path always proposes, so it cannot make a \
+                         bypassed write; send the write through the publish route once its type \
+                         is applied",
                         bundle::ES_CONSENSUS
                     ),
                 )
@@ -1695,16 +1702,22 @@ mod tests {
         part
     }
 
-    /// Bootstraps `node` alone, then declares the registry and three projection types: `widgets`
+    /// Bootstraps `node` alone, then declares the registry, three projection types (`widgets`
     /// with `consensus: optional`, `sprockets` with `bypass`, and `cogs` with the default,
-    /// `required`.
+    /// `required`) and `orders`, a plain topic.
     async fn lead_with_each_consensus(node: &EventSorcererNode) {
         lead_alone(node).await;
+        let mut orders = declared_with(node.group_id, "orders", None);
+        orders.body = serde_json::json!({ "name": "orders" })
+            .to_string()
+            .into_bytes()
+            .into();
         node.submit(message(vec![
             declared(node.group_id, crate::topic::REGISTRY_TYPE, false),
             declared_with(node.group_id, "widgets", Some(Consensus::Optional)),
             declared_with(node.group_id, "sprockets", Some(Consensus::Bypass)),
             declared_with(node.group_id, "cogs", None),
+            orders,
         ]))
         .await
         .expect("declare");
@@ -1727,23 +1740,11 @@ mod tests {
         node: &EventSorcererNode,
         parts: Vec<bundle::Part<'static>>,
     ) -> Vec<(usize, String)> {
-        bypass_refusals_of(
-            node,
-            Bundle {
-                headers: bundle::Headers::new(),
-                parts,
-            },
-        )
-        .await
-    }
-
-    /// As [`bypass_refusals`], for a bundle with its own outer headers.
-    async fn bypass_refusals_of(
-        node: &EventSorcererNode,
-        bundle: Bundle<'static>,
-    ) -> Vec<(usize, String)> {
-        let error = node.check_bypass(&bundle).await.expect_err("should refuse");
-        part_refusals(&error)
+        let bundle = Bundle {
+            headers: bundle::Headers::new(),
+            parts,
+        };
+        part_refusals(&node.check_bypass(&bundle).await.expect_err("should refuse"))
     }
 
     /// The reasons in `error`, a [`RejectionReport`] of part-scoped rejections, with the index of
@@ -1805,15 +1806,18 @@ mod tests {
             );
         }
 
-        // A type that the applied registry does not list goes through the log, and cannot carry
-        // the header, even when a `topic.created` in the same bundle declares it `optional`.
+        // A type that the applied registry does not list, and a plain topic, go through the log
+        // and cannot carry the header, even when a `topic.created` in the same bundle declares
+        // the type `optional`. A plain topic is not reported as having consensus "required".
         assert!(!bypasses(&node, vec![requesting("gears", None)]).await);
+        assert!(!bypasses(&node, vec![requesting("orders", None)]).await);
         for parts in [
             vec![requesting("gears", Some("bypass"))],
             vec![
                 declared_with(node.group_id, "gears", Some(Consensus::Optional)),
                 requesting("gears", Some("bypass")),
             ],
+            vec![requesting("orders", Some("bypass"))],
         ] {
             let index = parts.len() - 1;
             let refusals = bypass_refusals(&node, parts).await;
@@ -1854,26 +1858,70 @@ mod tests {
             );
         }
 
+        // The refusal names every part that bypasses, not only the first.
+        let refusals = bypass_refusals(
+            &node,
+            vec![
+                requesting("widgets", Some("bypass")),
+                requesting("cogs", None),
+                requesting("sprockets", None),
+            ],
+        )
+        .await;
+        assert_eq!(
+            refusals.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 2],
+            "{refusals:?}"
+        );
+        assert!(refusals[0].1.contains("asks for"), "{refusals:?}");
+        assert!(refusals[1].1.contains("has consensus"), "{refusals:?}");
+
         // A mixed bundle is refused even when it is not atomic.
         let mut headers = bundle::Headers::new();
         headers.push(bundle::ES_ATOMIC, "false");
-        let refusals = bypass_refusals_of(
-            &node,
-            Bundle {
-                headers,
-                parts: vec![
-                    requesting("widgets", Some("bypass")),
-                    requesting("widgets", None),
-                ],
-            },
-        )
-        .await;
+        let non_atomic = Bundle {
+            headers,
+            parts: vec![
+                requesting("widgets", Some("bypass")),
+                requesting("widgets", None),
+            ],
+        };
+        let refusals = part_refusals(
+            &node
+                .check_bypass(&non_atomic)
+                .await
+                .expect_err("should refuse"),
+        );
         assert_eq!(refusals.len(), 1, "{refusals:?}");
         assert_eq!(refusals[0].0, 0, "{refusals:?}");
         assert!(
             refusals[0].1.contains("cannot share a bundle"),
             "{refusals:?}"
         );
+    }
+
+    /// A member that is not the leader may have a registry that is behind the leader's, so it
+    /// does not refuse a write over `es-consensus` or a mixed bundle: it answers
+    /// `ForwardToLeader`, as it does to any write.
+    #[tokio::test]
+    async fn only_the_leader_refuses_a_write_over_its_consensus() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        for parts in [
+            vec![requesting("widgets", Some("bypass"))],
+            vec![
+                requesting("widgets", Some("bypass")),
+                requesting("widgets", None),
+            ],
+        ] {
+            let error = node
+                .check_bypass(&Bundle {
+                    headers: bundle::Headers::new(),
+                    parts,
+                })
+                .await
+                .expect_err("should not accept");
+            assert!(crate::ttl::is_not_leader(&error), "{error:?}");
+        }
     }
 
     /// [`EventSorcererNode::submit_bundle`] always proposes, so it refuses a projection write that
@@ -1914,9 +1962,9 @@ mod tests {
     }
 
     /// A write to an `optional` type that asks for `bypass` is stored without a proposal and
-    /// carries exactly one `es-consensus` header, the server's bypass marker. One that asks for `required`, or
-    /// does not ask, is proposed, and its row carries no `es-consensus`: the request is never
-    /// stored.
+    /// carries exactly one `es-consensus` header, the server's bypass marker. One that asks for
+    /// `required`, or does not ask, is proposed, and its row carries no `es-consensus`: the
+    /// request is never stored.
     #[tokio::test]
     async fn a_write_to_an_optional_type_takes_the_path_it_asks_for() {
         let node = open(RaftTimeouts::default()).await.expect("open");

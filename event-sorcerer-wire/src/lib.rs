@@ -114,9 +114,11 @@ pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
 /// On a projection write to a type with `consensus: optional`, the client may send it as a
 /// request: [`ES_CONSENSUS_BYPASS`] asks to bypass consensus, and [`ES_CONSENSUS_REQUIRED`], like
 /// no header, asks for consensus
-/// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). Gate 1 refuses any other value
-/// on a projection write, and the publish path refuses the header on a write to a projection
-/// type whose `consensus` is `required` or `bypass`. It means nothing on any other event.
+/// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). Gate 1 refuses any other value,
+/// and refuses the header on the outer message and on a part that is not a projection write. The
+/// publish path refuses it on a write to a type that is not `optional` in the registry that this
+/// member has applied, which includes a type declared in the same bundle.
+/// `EventSorcererNode::submit_bundle` refuses it on every type.
 pub const ES_CONSENSUS: &str = "es-consensus";
 /// The value of [`ES_CONSENSUS`] that marks a bypassed row, or asks for a bypassed write.
 pub const ES_CONSENSUS_BYPASS: &str = "bypass";
