@@ -37,6 +37,9 @@ did this.
 - An ack records which event it acks, not which consumer sent it.
   Naming the consumer is part of durable consumers
   (`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`).
+  Later (2026-12-07), that work made every ack and nack carry the
+  header `es-consumer`, which Gate 1 requires; see
+  `docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`.
 
 ## Rejected alternatives
 
