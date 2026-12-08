@@ -4780,30 +4780,21 @@ mod tests {
     fn store_with_widgets_consensus(consensus: &str, ttl: Option<i64>) -> Handle {
         let db = store();
         let mut parts = bootstrap();
-        parts.push(control(
-            1,
-            topic::TOPIC_CREATED,
-            serde_json::json!({
-                "name": "widgets",
-                "asProjection": true,
-                "ttlMillis": ttl,
-                "consensus": consensus,
-            }),
-        ));
+        parts.push(widgets_created(1, consensus, ttl));
         let outcomes = apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 3]);
         db
     }
 
-    /// A `topic.created` that declares `widgets` with `consensus` and no TTL.
-    fn widgets_created(n: u8, consensus: &str) -> Part<'static> {
+    /// A `topic.created` that declares `widgets` with `consensus` and `ttl`.
+    fn widgets_created(n: u8, consensus: &str, ttl: Option<i64>) -> Part<'static> {
         control(
             n,
             topic::TOPIC_CREATED,
             serde_json::json!({
                 "name": "widgets",
                 "asProjection": true,
-                "ttlMillis": null,
+                "ttlMillis": ttl,
                 "consensus": consensus,
             }),
         )
@@ -4873,8 +4864,8 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    widgets_created(2, "bypass"),
-                    widgets_created(3, "required"),
+                    widgets_created(2, "bypass", None),
+                    widgets_created(3, "required", None),
                 ]),
                 None,
             ),
@@ -4906,7 +4897,7 @@ mod tests {
             let outcomes = apply(
                 &db,
                 2,
-                &stamped(Bundle::single(widgets_created(2, "optional")), None),
+                &stamped(Bundle::single(widgets_created(2, "optional", None)), None),
             );
             assert!(rejected(&outcomes[0].outcome), "{consensus}: {outcomes:?}");
             assert_eq!(
@@ -4931,9 +4922,9 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    widgets_created(2, "optional"),
-                    widgets_created(3, "required"),
-                    widgets_created(4, "bypass"),
+                    widgets_created(2, "optional", None),
+                    widgets_created(3, "required", None),
+                    widgets_created(4, "bypass", None),
                 ]),
                 None,
             ),

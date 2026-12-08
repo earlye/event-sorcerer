@@ -1802,6 +1802,27 @@ mod tests {
             );
         }
 
+        // A header refusal takes precedence over the mixed-bundle refusal that the bypassing
+        // part would otherwise get.
+        let refusals = bypass_refusals(
+            &node,
+            vec![
+                requesting("widgets", Some("bypass")),
+                requesting("cogs", Some("required")),
+            ],
+        )
+        .await;
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].0, 1, "{refusals:?}");
+        assert!(
+            refusals[0].1.contains("has consensus \"required\""),
+            "{refusals:?}"
+        );
+        assert!(
+            !refusals[0].1.contains("cannot share a bundle"),
+            "{refusals:?}"
+        );
+
         // A type that the applied registry does not list, and a plain topic, go through the log
         // and cannot carry the header, even when a `topic.created` in the same bundle declares
         // the type `optional`. A plain topic is refused as not being a projection type.

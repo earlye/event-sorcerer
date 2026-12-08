@@ -27,9 +27,9 @@ Gate 1 has no registry, so it checks the header's value (`bypass` or
 message and on a part that is not a projection write. The publish
 path, which reads the registry that the leader has applied, refuses
 the header on a part whose type is not `optional`, even when the value
-matches the type. A bundle whose parts take
-different paths, whether the path comes from the type or from the
-header, is refused with a 400, atomic or not. A caller that needs both
+matches the type. A bundle whose parts take different paths, whether
+the path comes from the type or from the header, is refused with a
+400, atomic or not. A caller that needs both
 paths sends two requests.
 
 The request header is never stored. A stored row or tombstone carries

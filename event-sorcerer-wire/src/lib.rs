@@ -117,12 +117,14 @@ pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
 /// (`docs/adr/0021-optional-consensus-lets-each-write-choose.md`). Gate 1 refuses any other value,
 /// and refuses the header on the outer message and on a part that is not a projection write. The
 /// publish path refuses it on a write to a type that is not `optional` in the registry that the
-/// leader has applied, which includes a type declared in the same bundle.
+/// leader has applied. A type declared in the same bundle is not applied yet, so a write to it is
+/// refused too.
 /// `EventSorcererNode::submit_bundle` refuses it on every type.
 pub const ES_CONSENSUS: &str = "es-consensus";
 /// The value of [`ES_CONSENSUS`] that marks a bypassed row, or asks for a bypassed write.
 pub const ES_CONSENSUS_BYPASS: &str = "bypass";
-/// The value of [`ES_CONSENSUS`] that asks for a write to go through consensus. Never stored.
+/// The value of [`ES_CONSENSUS`] that asks for a write to go through consensus. It stays in the
+/// log entry, but a stored row never carries it.
 pub const ES_CONSENSUS_REQUIRED: &str = "required";
 
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
