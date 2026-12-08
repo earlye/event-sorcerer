@@ -345,9 +345,10 @@ delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
 **Projection writes go through RAFT consensus by default**, External
 tier included — durable and replicated like any other event. Skipping
 consensus is a per-projection-type opt-out (`consensus: required |
-bypass`, default `required`) for when latency matters more than that
-durability, and it is a fourth Durability tiers axis rather than an
-extreme point on an existing one (Durability tiers, per topic). See
+bypass | optional`, default `required`; `optional` lets each write
+choose) for when latency matters more than that durability, and it is
+a fourth Durability tiers axis rather than an extreme point on an
+existing one (Durability tiers, per topic). See
 `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
 <a name="two-ttls"></a>
@@ -429,10 +430,14 @@ This decomposes into at least four largely independent axes, not one:
    Same per-topic granularity as the other two axes, not a global
    setting.
 4. **Does a projection write go through RAFT consensus at all?**
-   (`consensus: required | bypass`, per projection type, default
-   `required`.) The first three axes all assume consensus happens and
-   tune *how*; this one skips it, which is why it is its own axis rather
-   than an extreme point on one of them. A bypassed write is the one
+   (`consensus: required | bypass | optional`, per projection type,
+   default `required`. Under `optional`, each write chooses with the
+   request header `es-consensus: bypass | required`, and the type
+   promises readers only what `bypass` promises; see
+   `docs/adr/0024-optional-consensus-lets-each-write-choose.md`.) The
+   first three axes all assume consensus happens and tune *how*; this
+   one skips it, which is why it is its own axis rather than an
+   extreme point on one of them. A bypassed write is the one
    stated exception to "all projection state is apply-visible"; the
    conditional-ordering guard (Projections) still orders it. The
    setting is fixed by the type's `topic.created`. A bypassed write

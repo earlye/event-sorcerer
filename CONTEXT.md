@@ -142,25 +142,36 @@ same concept addressed two ways: a projector writes it by publishing a
 that topic, like any other event, and a client reads it — or subscribes
 to it — as that topic's entries. A write replaces the entity's current
 state rather than adding to a history. It goes through consensus unless
-its projection type opts out.
+its projection type opts out (`consensus: bypass`), or lets each write
+choose (`consensus: optional`) and the write opts out.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "projection
 type" as something separate from a topic
 
 **Bypassed write**:
-A write to a projection type registered with `consensus: bypass` that
-the leader stores without proposing it. It skips the RAFT log but not
-the leader: the leader stamps it, stores it through the ordering guard,
-and pushes the stored row to each follower outside the log, on a
-best-effort basis. A follower that misses a push gets the row back at
-its next checkpoint install, which happens only when the leader has
-already discarded log entries that the follower still needs; until
-then it lacks the row. An install also removes rows that were pushed
+A write that the leader stores without proposing it: a write to a
+projection type registered with `consensus: bypass`, or a write to a
+type registered with `consensus: optional` that carries the request
+header `es-consensus: bypass`. On an `optional` type, a write with
+`es-consensus: required`, or with no header, goes through consensus.
+The publish path refuses the header on a write to a type that is not
+`optional` in the registry that the leader has applied. A type
+declared in the same bundle is not applied yet, so a write to it is
+refused too. A bundle whose parts take different paths is refused. An `optional` type promises readers only what a `bypass`
+type promises: members may hold different rows
+(`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). A
+bypassed write skips the RAFT log but not the leader: the leader
+stamps it, stores it through the ordering guard, and pushes the stored
+row to each follower outside the log, on a best-effort basis. A
+follower that misses a push gets the row back at its next checkpoint
+install, which happens only when the leader has already discarded log
+entries that the follower still needs; until then it lacks the row. An install also removes rows that were pushed
 after the leader built that checkpoint. A leader change can lose rows
 that were not yet pushed. The server marks each row that a bypassed
-write stores with the header `es-consensus: bypass`; a client must not
-send that header. A write in the same bundle as the
-`topic.created` that declares its type goes through the log, and so
-does TTL expiry of a bypassed row; neither is a bypassed write.
+write stores with the header `es-consensus: bypass`, and never stores
+the header that a client sent, so the marker always means that the row
+was bypassed. A write in the same bundle as the `topic.created` that
+declares its type goes through the log, and so does TTL expiry of a
+bypassed row; neither is a bypassed write.
 _Avoid_: "unreplicated write" (it is replicated, just not through the log)
 
 **Left-view**:

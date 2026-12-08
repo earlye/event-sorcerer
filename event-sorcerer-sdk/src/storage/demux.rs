@@ -564,6 +564,9 @@ fn apply_projection_entry(
 /// tombstone, which expires at the stamp plus the type's tombstone TTL, whatever its TTL; with a
 /// tombstone TTL of `0` it removes the row outright instead ([`projection::write_row`]). Both
 /// sums saturate. When `bypassed`, the row or tombstone also carries [`bundle::ES_CONSENSUS`].
+/// The part's own [`bundle::ES_CONSENSUS`], which a write to a `consensus: optional` type may
+/// send to choose its path, is never kept, so the header on a stored row always means that the
+/// row was bypassed.
 fn store_projection_entry(
     conn: &Conn,
     written_by: WrittenBy,
@@ -621,7 +624,7 @@ fn store_projection_entry(
             let rebuilt = topic::REBUILT_HEADERS
                 .iter()
                 .any(|rebuilt| name.eq_ignore_ascii_case(rebuilt));
-            if !rebuilt {
+            if !rebuilt && !name.eq_ignore_ascii_case(bundle::ES_CONSENSUS) {
                 kept.push(name.to_string(), value.to_string());
             }
         }
@@ -657,8 +660,10 @@ fn store_projection_entry(
 
 /// Store a bundle of bypassed writes on the leader, outside the log, inside `tx`
 /// (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Every part must be a
-/// projection write to a type with `consensus: bypass`, and `bundle` must carry the leader's
-/// stamps; the node's publish path checks the one and adds the other.
+/// projection write that bypasses consensus: a write to a type with `consensus: bypass`, or a
+/// write that carries `es-consensus: bypass` to a type with `consensus: optional`
+/// (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). `bundle` must also carry the
+/// leader's stamps. The node's publish path checks the parts and adds the stamps.
 ///
 /// Each part is stored as [`store_projection_entry`] stores it, with [`bundle::ES_CONSENSUS`].
 /// `es-atomic` governs rejections as it does in `apply()`: in an atomic bundle, one rejected part
@@ -5300,22 +5305,34 @@ mod tests {
     /// A store with the registry and `widgets` declared with `consensus: bypass`, `ttl`, and
     /// tombstones that are in effect never evicted.
     fn store_with_bypassed_widgets(ttl: i64) -> Handle {
+        store_with_widgets_consensus("bypass", ttl)
+    }
+
+    /// A store with the registry and `widgets` declared with `consensus`, `ttl`, and tombstones
+    /// that are in effect never evicted.
+    fn store_with_widgets_consensus(consensus: &str, ttl: i64) -> Handle {
         let db = store();
         let mut parts = bootstrap();
-        parts.push(control(
-            1,
+        parts.push(widgets_created(1, consensus, ttl));
+        let outcomes = apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 3]);
+        db
+    }
+
+    /// A `topic.created` that declares `widgets` with `consensus`, `ttl`, and tombstones that
+    /// are in effect never evicted.
+    fn widgets_created(n: u8, consensus: &str, ttl: i64) -> Part<'static> {
+        control(
+            n,
             topic::TOPIC_CREATED,
             serde_json::json!({
                 "name": "widgets",
                 "asProjection": true,
                 "ttlMillis": ttl,
                 "tombstoneTtlMillis": FOREVER,
-                "consensus": "bypass",
+                "consensus": consensus,
             }),
-        ));
-        let outcomes = apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
-        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 3]);
-        db
+        )
     }
 
     /// Stores `parts` as one bypassed write, stamped at [`INGESTED_AT`], as the leader does.
@@ -5336,6 +5353,16 @@ mod tests {
     fn consensus_header(row: &ProjectionRow) -> Option<String> {
         let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
         headers.get(bundle::ES_CONSENSUS).map(str::to_string)
+    }
+
+    /// Every `es-consensus` value that `row` stores, in order.
+    fn consensus_headers(row: &ProjectionRow) -> Vec<String> {
+        let headers: Headers = serde_json::from_slice(&row.headers).expect("headers");
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(bundle::ES_CONSENSUS))
+            .map(|(_, value)| value.to_string())
+            .collect()
     }
 
     /// `consensus` is part of the registry row, left out of its body when it is `required`, and
@@ -5367,26 +5394,13 @@ mod tests {
             .expect("entry");
         assert_eq!(entry.consensus, topic::Consensus::Bypass);
 
-        let with_consensus = |n: u8, consensus: &str| {
-            control(
-                n,
-                topic::TOPIC_CREATED,
-                serde_json::json!({
-                    "name": "widgets",
-                    "asProjection": true,
-                    "ttlMillis": FOREVER,
-                    "tombstoneTtlMillis": FOREVER,
-                    "consensus": consensus,
-                }),
-            )
-        };
         let outcomes = apply(
             &db,
             2,
             &stamped(
                 non_atomic(vec![
-                    with_consensus(2, "bypass"),
-                    with_consensus(3, "required"),
+                    widgets_created(2, "bypass", FOREVER),
+                    widgets_created(3, "required", FOREVER),
                 ]),
                 None,
             ),
@@ -5405,6 +5419,92 @@ mod tests {
             &stamped(Bundle::single(created(4, "widgets", true, FOREVER)), None),
         );
         assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+    }
+
+    /// A `required` or `bypass` type cannot change to `optional`.
+    #[test]
+    fn a_type_cannot_be_re_created_as_optional() {
+        for (consensus, expected) in [
+            ("required", topic::Consensus::Required),
+            ("bypass", topic::Consensus::Bypass),
+        ] {
+            let db = store_with_widgets_consensus(consensus, FOREVER);
+            let outcomes = apply(
+                &db,
+                2,
+                &stamped(
+                    Bundle::single(widgets_created(2, "optional", FOREVER)),
+                    None,
+                ),
+            );
+            assert!(rejected(&outcomes[0].outcome), "{consensus}: {outcomes:?}");
+            assert_eq!(
+                registry_row(&db, "widgets").map(|row| row.consensus),
+                Some(expected),
+                "{consensus}"
+            );
+        }
+    }
+
+    /// `optional` is immutable like the other settings: a repeated `topic.created` is a no-op
+    /// only when it also says `optional`.
+    #[test]
+    fn an_optional_type_cannot_be_re_created_with_another_setting() {
+        let db = store_with_widgets_consensus("optional", FOREVER);
+        assert_eq!(
+            registry_row(&db, "widgets").map(|row| row.consensus),
+            Some(topic::Consensus::Optional)
+        );
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![
+                    widgets_created(2, "optional", FOREVER),
+                    widgets_created(3, "required", FOREVER),
+                    widgets_created(4, "bypass", FOREVER),
+                ]),
+                None,
+            ),
+        );
+        assert_eq!(outcomes[0].outcome, Outcome::Applied);
+        assert!(!outcomes[0].stored);
+        assert!(rejected(&outcomes[1].outcome), "{outcomes:?}");
+        assert!(rejected(&outcomes[2].outcome), "{outcomes:?}");
+        assert_eq!(
+            registry_row(&db, "widgets").map(|row| row.consensus),
+            Some(topic::Consensus::Optional)
+        );
+    }
+
+    /// The `es-consensus` that a write to an `optional` type sends is a request, and is never
+    /// stored. A logged write that asked for `required` stores no `es-consensus`, and a bypassed
+    /// write that asked for `bypass` stores exactly one `es-consensus`, the server's bypass
+    /// marker.
+    #[test]
+    fn a_requested_es_consensus_is_not_stored() {
+        let db = store_with_widgets_consensus("optional", FOREVER);
+        let mut logged = upserted(10, 5, "five");
+        logged
+            .headers
+            .push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_REQUIRED);
+        let (outcomes, _) = apply_parts(&db, 2, vec![logged]);
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert_eq!(
+            consensus_headers(&widget(&db, 10).expect("row")),
+            Vec::<String>::new()
+        );
+
+        let mut bypassed = upserted(11, 5, "five");
+        bypassed
+            .headers
+            .push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
+        let (response, _) = store_bypassed_parts(&db, vec![bypassed]);
+        assert_eq!(verdicts(&response.parts), vec![Outcome::Applied]);
+        assert_eq!(
+            consensus_headers(&widget(&db, 11).expect("row")),
+            vec![bundle::ES_CONSENSUS_BYPASS.to_string()]
+        );
     }
 
     /// A write to a bypass type that reaches the log is applied as any other, and its row does

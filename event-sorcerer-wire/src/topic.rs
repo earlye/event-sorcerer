@@ -262,21 +262,59 @@ impl std::fmt::Display for ProjectionType {
     }
 }
 
-/// Whether writes to a projection type go through the RAFT log (`required`, the default) or skip
-/// it (`bypass`: each write is a **Bypassed write**; ADR 0010 decision 1 and
-/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). Set by `topic.created`
-/// and never changed afterwards.
+/// Whether writes to a projection type go through the RAFT log (`required`, the default), skip it
+/// (`bypass`: each write is a **Bypassed write**; ADR 0010 decision 1 and
+/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`), or let each write choose
+/// with [`bundle::ES_CONSENSUS`] (`optional`;
+/// `docs/adr/0024-optional-consensus-lets-each-write-choose.md`). Set by `topic.created` and
+/// never changed afterwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Consensus {
     #[default]
     Required,
     Bypass,
+    Optional,
 }
 
 impl Consensus {
     pub fn is_required(&self) -> bool {
         *self == Consensus::Required
+    }
+
+    /// The setting as `topic.created` spells it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Consensus::Required => "required",
+            Consensus::Bypass => "bypass",
+            Consensus::Optional => "optional",
+        }
+    }
+}
+
+/// The path that a projection write asks for with [`bundle::ES_CONSENSUS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsensusRequest {
+    /// [`bundle::ES_CONSENSUS_BYPASS`]: skip the RAFT log.
+    Bypass,
+    /// [`bundle::ES_CONSENSUS_REQUIRED`]: go through the RAFT log, as with no header.
+    Required,
+}
+
+/// The path that a projection write asks for with [`bundle::ES_CONSENSUS`], `None` when it does
+/// not carry the header. The error, for any other value, is a rejection reason. Whether the
+/// write's type lets it ask is checked on the publish path, which has the registry.
+pub fn consensus_request(headers: &bundle::Headers) -> Result<Option<ConsensusRequest>, String> {
+    match headers.get(bundle::ES_CONSENSUS) {
+        None => Ok(None),
+        Some(bundle::ES_CONSENSUS_BYPASS) => Ok(Some(ConsensusRequest::Bypass)),
+        Some(bundle::ES_CONSENSUS_REQUIRED) => Ok(Some(ConsensusRequest::Required)),
+        Some(value) => Err(format!(
+            "{} on a projection write must be {:?} or {:?}, got {value:?}",
+            bundle::ES_CONSENSUS,
+            bundle::ES_CONSENSUS_BYPASS,
+            bundle::ES_CONSENSUS_REQUIRED
+        )),
     }
 }
 
@@ -316,8 +354,8 @@ impl TopicCreatedBody {
     ///   or has other fields;
     /// - a name that [`check_topic_name`] refuses;
     /// - a negative `ttlMillis` or `tombstoneTtlMillis`;
-    /// - `consensus: "bypass"` without `asProjection: true`;
-    /// - `consensus: "bypass"` on [`REGISTRY_TYPE`];
+    /// - a `consensus` other than `"required"` without `asProjection: true`;
+    /// - a `consensus` other than `"required"` on [`REGISTRY_TYPE`];
     /// - with `asProjection: true`, a name that [`ProjectionType::new_or_registry`] refuses;
     /// - [`REGISTRY_TYPE`] without `asProjection: true`.
     ///
@@ -329,16 +367,18 @@ impl TopicCreatedBody {
         check_topic_name(&body.name)?;
         check_ttl_millis("ttlMillis", body.ttl_millis)?;
         check_ttl_millis("tombstoneTtlMillis", body.tombstone_ttl_millis)?;
-        if body.consensus == Consensus::Bypass {
+        if !body.consensus.is_required() {
             if !body.as_projection {
                 return Err(format!(
-                    "consensus \"bypass\" needs a projection type, and topic {:?} is not one",
+                    "consensus {:?} needs a projection type, and topic {:?} is not one",
+                    body.consensus.as_str(),
                     body.name
                 ));
             }
             if body.name == REGISTRY_TYPE {
                 return Err(format!(
-                    "{REGISTRY_TYPE} is written only through the log and cannot bypass consensus"
+                    "{REGISTRY_TYPE} is written only through the log, so its consensus must be \
+                     \"required\""
                 ));
             }
         }
@@ -597,6 +637,18 @@ mod tests {
     use super::*;
     use crate::{Headers, Part};
 
+    /// Refusal messages name a setting with [`Consensus::as_str`], so it must match the spelling
+    /// that `topic.created` accepts.
+    #[test]
+    fn consensus_as_str_matches_its_serde_spelling() {
+        for consensus in [Consensus::Required, Consensus::Bypass, Consensus::Optional] {
+            assert_eq!(
+                serde_json::to_value(consensus).expect("serialize"),
+                serde_json::json!(consensus.as_str())
+            );
+        }
+    }
+
     #[test]
     fn projection_type_names_follow_the_pattern_and_avoid_the_reserved_prefix() {
         for good in [
@@ -736,6 +788,10 @@ mod tests {
                 br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"required"}"#,
                 Consensus::Required,
             ),
+            (
+                br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"optional"}"#,
+                Consensus::Optional,
+            ),
         ] {
             assert_eq!(
                 TopicCreatedBody::decode(body).map(|created| created.consensus),
@@ -764,6 +820,8 @@ mod tests {
             br#"{"name":"orders","asProjection":false,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"bypass"}"#,
             br#"{"name":"es.topics","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"bypass"}"#,
             br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"maybe"}"#,
+            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"optional"}"#,
+            br#"{"name":"es.topics","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"optional"}"#,
             b"not json",
         ] {
             assert!(
