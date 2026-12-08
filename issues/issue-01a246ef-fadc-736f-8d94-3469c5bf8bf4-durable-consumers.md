@@ -92,3 +92,13 @@ holds it.
   forward; a nack does not move it; an ack of an event not in the log
   changes nothing. Recorded as
   `docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`.
+- Q: Can a bare ack skip `es.acks` and update the position directly?
+  — A: Not in this issue; every ack goes through `es.acks`. The cheap
+  path (a bare ack becomes a bypassed write to the consumer's
+  `es.consumers` row, chosen at subscribe time) moves to its own
+  follow-up issue. The logged path is needed regardless for acks with
+  follow-ons, nothing needs the optimisation yet, and the cheap path
+  raises its own questions: a projection that apply derives and that
+  also takes bypassed writes, and a leader change that can lose rows
+  and so resume a consumer behind where it was. It also interacts
+  with the per-write consensus bypass opt-out issue.
