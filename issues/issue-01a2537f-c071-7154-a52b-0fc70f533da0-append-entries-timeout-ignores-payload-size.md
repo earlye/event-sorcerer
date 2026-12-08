@@ -6,7 +6,7 @@ no production deployment today.
 ## Context
 
 Split out of
-`issues/issue-01a24dff-7c78-7346-8119-47284d1866f5-large-bundle-replication-stalls.md`.
+`issues/resolved/resolved-01a24dff-7c78-7346-8119-47284d1866f5-large-bundle-replication-stalls.md`.
 That issue moved the cluster tests to a multi-threaded runtime, which is
 expected to remove a stall seen only in CI. The stall was not reproduced
 locally, so CI will show whether the switch worked. The timeout that caused
