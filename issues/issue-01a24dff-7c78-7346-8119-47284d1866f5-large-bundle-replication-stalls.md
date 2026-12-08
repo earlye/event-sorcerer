@@ -99,6 +99,9 @@ with temporary code that was not committed.
   response before it checks the timer. On a single thread the time before
   the hand-off varied widely and came close to, or passed, the 100 ms
   budget. On the multi-threaded runtime it stayed at about 2 ms.
+  An attempt does time out if the leader's task runs after 100 ms while
+  the follower is still collecting the body, and a slow shared thread makes
+  that more likely.
 - The CI stall itself was not reproduced. CI will show whether the switch
   removes it.
 
