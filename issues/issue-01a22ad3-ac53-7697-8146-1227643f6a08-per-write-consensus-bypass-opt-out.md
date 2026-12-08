@@ -2,29 +2,42 @@
 
 ## Context
 
-While grilling `issues/resolved/resolved-019f6c82-...-topic-projection-unification-consequences.md`
-(2026-11-29), we decided that every projection write goes through RAFT
-consensus by default. A projection type can opt out with
-`consensus: required | bypass`, a new fourth Durability axis. The
-design declares this opt-out, but nothing builds it yet, because no
-projection write path exists.
+Every projection write goes through RAFT consensus unless its type is
+registered `consensus: bypass` (per-type bypass, PR #63, resolved in
+`issues/resolved/resolved-01a23f8a-...-per-type-consensus-bypass.md`).
+Today the type alone decides, and Gate 1 refuses a client-supplied
+`es-consensus` header on a projection part.
 
-We have not decided whether a **single write** should also be able to
-opt out, for example with a header on `POST /events/v1/{group}`,
-independently of its type's setting.
+This issue lets a **single write** choose, but only on a type that
+asks for that.
 
-Things to work through:
+## Decided (grill 2026-12-07)
 
-- How a per-write bypass interacts with the `es-source-index`
-  conditional upsert, which orders bypassed writes.
-- What happens when the same type or entity receives a mix of
-  consensus writes and bypassed writes.
-- Whether a `multipart/mixed` bundle may mix bypassed parts with
-  consensus parts. A bypassed part cannot be atomic with parts that
-  go through consensus.
-- Authorization: who may bypass consensus for one write.
-
-Revisit once a projection write path exists.
+- `required` and `bypass` stay absolute. No write can override them.
+- Add a third type setting, `consensus: optional`. It is immutable,
+  like the other two: a type cannot change to or from `optional`.
+- An `optional` type promises readers only what `bypass` promises:
+  members may hold different rows. A consensus write to an `optional`
+  type still gains log durability and replay. Reason: a consensus
+  write whose `es-source-index` is below a bypassed row that a
+  follower never received is skipped on the leader but applied on that
+  follower. We accept this rather than build convergence machinery or
+  a second source index.
+- A write chooses with a per-part request header
+  `es-consensus: bypass | required`, the same name as the stored
+  marker. An absent header means consensus.
+  - Gate 1 validates only the header's value (it has no registry).
+  - The type-aware check sits with `check_bypass`: the header on a
+    part whose type is `required` or `bypass` is a 400, even if the
+    value matches the type.
+- A bundle whose parts resolve to different paths (from type or from
+  header) stays a 400, atomic or not. Callers decide at the bundle
+  level and send two requests if they need both paths.
+- Authorization is deferred. Anyone who can write to an `optional`
+  type can bypass consensus. Add a note to
+  `issues/issue-019f6762-...-minimal-admin-scoped-authz.md`.
+- Record the decision in an ADR, and add `optional` to the
+  **Bypassed write** entry in CONTEXT.md.
 
 ## Relevant files
 
@@ -55,3 +68,9 @@ Revisit once a projection write path exists.
   part whose type is `required` or `bypass`, even if the value
   matches. Gate 1 validates only the value; the type-aware check
   lives with `check_bypass`.
+- Q: May one bundle mix bypassed and consensus parts now that the
+  choice is per part? — A: No. Any bundle whose parts resolve to
+  different paths stays a 400, atomic or not; callers decide at the
+  bundle level. Defaults accepted without objection: `optional` is
+  immutable; authorization is deferred to the authz issue; add an ADR
+  and a CONTEXT.md entry.
