@@ -21,6 +21,33 @@ fix it.
   tests had finished by about 19:46:23, so the runner was mostly idle during
   the stall. That makes plain CPU starvation an unlikely explanation.
 
+### A second failure mode: leadership moved between the writes (verified from the CI log)
+
+- On PR #62, CI run 47841341815 (`test` job, head `d279207`) failed
+  `three_node_convergence_and_leader_failover` in a different way. The
+  1 MiB publish succeeded and replicated to every node. Then the 3 MiB
+  publish to the same node was refused because that node was no longer
+  the leader. The panic is at `api/tests/cluster.rs:384@1ea1b1a`, and the
+  log shows:
+  `3145728-byte publish -> WsError { code: "unavailable", message: "not
+  the leader; forward to: Some(Node { ... port: Some(19103), ... })" }`.
+- The test passed on the next head, `627c060`, with no change to the
+  test.
+- PR #60 fixed leader-change flakes in two other cluster tests but left
+  this test alone, so no other issue tracks this failure mode.
+
+Hypothesis (low confidence, not verified): this may share a cause with
+the stall above. A slow large append could delay the leader's heartbeats
+long enough for a follower to time out and start an election. The log
+does not show why leadership moved, so this is only a guess. Debug logs
+that show an election starting while a large entry was being replicated
+would support it; an election that started before either large publish
+was sent would rule it out.
+
+The fix for the stall does not address this failure mode. It is now
+tracked in
+`issues/issue-01a25389-f360-7de9-b721-bb6f148c1fa7-convergence-test-leader-moves-between-writes.md`.
+
 ### Root cause (mechanism confirmed; the single-thread cause in CI is inferred)
 
 The reproduction below confirmed the mechanism, but the CI stall itself was

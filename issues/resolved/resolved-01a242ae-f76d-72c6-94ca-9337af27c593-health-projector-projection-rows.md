@@ -75,7 +75,7 @@ Decided in the grill (see the log below).
 ## Out of scope
 
 - Topic namespaces or a prefix for system topics:
-  `issues/issue-01a24422-a0e0-70b4-88a9-d563ff5911bf-system-topic-namespaces.md`.
+  `issues/resolved/resolved-01a24422-a0e0-70b4-88a9-d563ff5911bf-system-topic-namespaces.md`.
 - Timing out silent nodes when no samples arrive at all:
   `issues/issue-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`.
 

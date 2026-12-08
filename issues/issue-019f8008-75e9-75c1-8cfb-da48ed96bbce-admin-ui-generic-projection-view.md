@@ -8,7 +8,7 @@ Observability section ("group topology with member health/metrics
 graphs" plus, implicitly, some way to see topics/projection types
 generally) — revised to **one generic mechanism**: render a
 projection type's current state as a view, parameterized by which
-type. `health` (the current-health projection,
+type. `metrics.health` (the current-health projection,
 `resolved/resolved-019f6761-...-metrics-as-events-convention.md`), `topics`, and
 `projections` (the Atomic-tier metadata projections already
 established for those entity types) are its first three configured
@@ -25,7 +25,7 @@ instances — not three bespoke, hand-built views.
 
 - `issues/resolved/resolved-019f3da9-...-implement-admin-ui.md` — parent issue.
 - `issues/resolved/resolved-019f6761-...-metrics-as-events-convention.md` — the
-  `health` instance's data source.
+  `metrics.health` instance's data source.
 - `issues/issue-019f67cd-...-per-group-storage-layout.md` — topic/
   projection-type metadata, the `topics`/`projections` instances' data
   source.

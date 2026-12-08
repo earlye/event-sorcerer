@@ -6,7 +6,7 @@ Split out of
 `issues/resolved/resolved-01a214ba-9d95-7796-8c83-4f90a17e2679-topic-registry-and-ttl-recalculation.md`
 by its 2026-12-03 grill. That issue built the topic registry and
 `topic.changed { ttlMillis }` for future ingestions only. The topic TTL
-lives in the topic's `es_topics` registry row, and ingestion applies
+lives in the topic's `es.topics` registry row, and ingestion applies
 `effective = min(es-ttl, topic ttl, governing)`, with an absent value
 counting as infinity.
 

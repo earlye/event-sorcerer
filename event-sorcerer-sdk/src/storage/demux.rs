@@ -396,6 +396,11 @@ fn store_event(
         .get(bundle::ES_TOPIC)
         .unwrap_or_default()
         .to_string();
+    // A topic in the core's namespace that is not one of the core's own would otherwise be
+    // auto-created in the registry, and the namespace would no longer be the core's alone.
+    if let Err(e) = topic::check_topic_name(&topic) {
+        return Ok(Outcome::Rejected(e));
+    }
 
     // Dedup is read-then-insert rather than inferred from a rows-changed count,
     // so the outcome is decided by apply-visible state rather than by an engine
@@ -683,6 +688,8 @@ pub(crate) fn store_bypassed(
 /// Is `topic` the group-topic, the evict topic (`evict::EVICT_TOPIC`) or the acks topic
 /// (`bundle::kinds::ACKS_TOPIC`)? All three exist without being declared: they never get a
 /// registry row, so they never get a topic TTL.
+/// `crate::topic::is_core_topic` lists every core topic under `es.`. A new one that is never
+/// declared belongs in both lists.
 fn undeclared_core_topic(group: GroupId, topic: &str) -> bool {
     topic == group.to_string() || topic == evict::EVICT_TOPIC || topic == bundle::kinds::ACKS_TOPIC
 }
@@ -1989,7 +1996,10 @@ mod tests {
         let Outcome::Rejected(reason) = &result[0].outcome else {
             panic!("expected a rejection, got {:?}", result[0]);
         };
-        assert!(reason.contains("must match"), "{reason}");
+        assert!(
+            reason.contains("must be name or namespace.name"),
+            "{reason}"
+        );
         assert_eq!(stored(&db).len(), 1, "the event store must be intact");
     }
 
@@ -3414,7 +3424,10 @@ mod tests {
         let lookup = registry::lookup(&db.blocking_read().expect("read guard"), "orders")
             .expect("lookup")
             .expect("an entry");
-        assert_eq!(lookup.table().as_deref(), Some("orders_projections"));
+        assert_eq!(
+            lookup.table().as_ref().map(topic::ProjectionTable::name),
+            Some("orders_projections")
+        );
 
         let outcomes = apply(
             &db,
@@ -3704,6 +3717,11 @@ mod tests {
                     created(5, "Any Plain Name", false, None),
                     created(6, "sqlite", true, None),
                     created(7, "sqlite_stat", true, None),
+                    created(8, "es.widgets", true, None),
+                    created(9, "es.widgets", false, None),
+                    created(10, "a.b.c", true, None),
+                    created(11, "sqlite.x", true, None),
+                    created(12, "metrics.health", true, None),
                 ]),
                 None,
             ),
@@ -3711,9 +3729,13 @@ mod tests {
         let verdicts = verdicts(&outcomes);
         assert!(verdicts[..4].iter().all(rejected), "{verdicts:?}");
         assert_eq!(verdicts[4], Outcome::Applied);
-        assert!(verdicts[5..].iter().all(rejected), "{verdicts:?}");
+        assert!(verdicts[5..11].iter().all(rejected), "{verdicts:?}");
+        assert_eq!(verdicts[11], Outcome::Applied);
         assert!(!has_table(&db, "es_widgets_projections"));
+        assert!(!has_table(&db, "es.widgets_projections"));
+        assert_eq!(registry_row(&db, "es.widgets"), None);
         assert!(registry_row(&db, "Any Plain Name").is_some());
+        assert!(has_table(&db, "metrics.health_projections"));
     }
 
     #[test]
@@ -3921,6 +3943,118 @@ mod tests {
         assert_eq!(delete_after(&db, 14), Some(INGESTED_AT + 1_000));
         assert_eq!(delete_after(&db, 16), Some(INGESTED_AT + 200));
         assert_eq!(delete_after(&db, 18), None);
+    }
+
+    /// Only the core's own topics may be under `es.`, so an event in any other `es.` topic is
+    /// refused and creates no registry row.
+    #[test]
+    fn an_event_in_the_core_namespace_is_rejected_unless_its_topic_is_the_cores() {
+        let db = store_with_registry();
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![
+                    event(&id(1), "es.orders", "not the core's"),
+                    event(&id(2), evict::EVICT_TOPIC, "the core's"),
+                    event(&id(3), "es_orders", "not in the namespace"),
+                ]),
+                None,
+            ),
+        );
+        assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
+        assert_eq!(outcomes[1].outcome, Outcome::Applied);
+        assert_eq!(outcomes[2].outcome, Outcome::Applied);
+        assert_eq!(registry_row(&db, "es.orders"), None);
+    }
+
+    /// A namespaced projection type's table has a dot in its name, so every statement that names
+    /// it must quote it.
+    #[test]
+    fn a_namespaced_projection_type_is_declared_written_read_and_expired() {
+        let db = store_with_registry();
+        let outcomes = apply(
+            &db,
+            2,
+            &stamped(
+                non_atomic(vec![created(1, "metrics.health", true, Some(100))]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert!(has_table(&db, "metrics.health_projections"));
+        let health = ProjectionType::new("metrics.health").expect("name");
+        // A checkpoint install (`projection::install_from_staging`) runs the `IF NOT EXISTS`
+        // statements again on a table that may already exist; they must find the dotted table.
+        let tx = db.blocking_begin().expect("begin");
+        projection::create_table(&tx, &health).expect("create the existing table again");
+        tx.commit().expect("commit");
+
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(
+                non_atomic(vec![projection_entry(
+                    topic::PROJECTION_ENTRY_UPSERTED,
+                    "metrics.health",
+                    1,
+                    1,
+                    "healthy",
+                )]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        let conn = db.blocking_read().expect("read guard");
+        let row = projection::read_row(&conn, &health, &id(1))
+            .expect("read row")
+            .expect("a row");
+        assert_eq!(row.body, b"healthy");
+        assert_eq!(projection::count_rows(&conn, &health).expect("count"), 1);
+        assert_eq!(
+            projection::count_stored_rows(&conn, &health).expect("count"),
+            1
+        );
+        drop(conn);
+        let cutoff = INGESTED_AT + 101;
+        assert_eq!(
+            probe(&db, "metrics.health_projections", INGESTED_AT + 100),
+            event_store::Probe::Quiet
+        );
+        assert_eq!(
+            probe(&db, "metrics.health_projections", cutoff),
+            event_store::Probe::Expired
+        );
+
+        let mut chunk = crate::ttl::chunk_bundle(
+            crate::types::GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection("metrics.health", 10),
+        );
+        chunk
+            .headers
+            .set(bundle::ES_INGESTED_AT, cutoff.to_string());
+        let result = apply(&db, 4, &bundle::encode(&chunk));
+        assert_eq!(verdicts(&result), vec![Outcome::Applied]);
+        let conn = db.blocking_read().expect("read guard");
+        assert_eq!(projection::count_rows(&conn, &health).expect("count"), 0);
+        assert_eq!(
+            projection::count_stored_rows(&conn, &health).expect("count"),
+            1,
+            "the expired row is now a tombstone"
+        );
+    }
+
+    /// `probe` binds the existence check and quotes the query, so a name that is not an
+    /// identifier finds no table and runs nothing.
+    #[test]
+    fn probe_treats_a_hostile_table_name_as_a_missing_table() {
+        let db = store();
+        assert_eq!(
+            probe(&db, r#"es_events"; DROP TABLE es_events--"#, i64::MAX),
+            event_store::Probe::NoSuchTable
+        );
+        assert!(has_table(&db, event_store::EVENTS_TABLE));
     }
 
     #[test]
