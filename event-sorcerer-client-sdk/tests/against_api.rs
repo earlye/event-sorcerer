@@ -383,13 +383,9 @@ async fn notify_to_acks_each_event_and_pending_event_polls() {
     let mut watcher = connection
         .subscribe(group(), Uuid::now_v7(), es::ACKS_TOPIC, Default::default())
         .expect("subscribe");
+    let notified = Uuid::now_v7();
     let everything = connection
-        .subscribe(
-            group(),
-            Uuid::now_v7(),
-            es::Scope::WholeGroup,
-            Default::default(),
-        )
+        .subscribe(group(), notified, es::Scope::WholeGroup, Default::default())
         .expect("subscribe");
     let notifier = everything.notify_to(|event| match event {
         es::Event::User(_) => Some((es::AckOrNack::Ack, Vec::new())),
@@ -434,6 +430,16 @@ async fn notify_to_acks_each_event_and_pending_event_polls() {
     acked_ids(&mut watcher, marker.id(), &mut acked).await;
     assert_eq!(acked, [event.id().to_string(), marker.id().to_string()]);
     drop(notifier);
+
+    // The acks named the notifier's own consumer, whose position is now the marker's: resuming
+    // it on `jobs` delivers neither event again.
+    let mut resumed = connection
+        .subscribe(group(), notified, "jobs", Default::default())
+        .expect("subscribe");
+    assert_eq!(
+        next(&mut resumed).await,
+        es::Event::Meta(es::MetaEvent::CaughtUp)
+    );
 }
 
 #[tokio::test]
@@ -521,6 +527,23 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
     assert_eq!(
         widgets.ack(&row, Vec::new()).await,
         Err(es::PublishError::NotInLog)
+    );
+
+    // An event from the log is no better: a subscription to rows has no consumer to name.
+    let logged = user_event("orders", "logged");
+    connection
+        .send_events(group(), vec![logged.clone().into()])
+        .await
+        .expect("publish");
+    let mut orders = connection
+        .subscribe(group(), Uuid::now_v7(), "orders", Default::default())
+        .expect("subscribe");
+    let es::Event::User(logged) = next(&mut orders).await else {
+        panic!("a user event");
+    };
+    assert_eq!(
+        widgets.ack(&logged, Vec::new()).await,
+        Err(es::PublishError::NoConsumer)
     );
 
     connection

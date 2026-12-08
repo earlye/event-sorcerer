@@ -188,8 +188,8 @@ impl Connection {
     /// reader whose position the server remembers across connections. A UUIDv7 is recommended,
     /// but any version is accepted. Every [`Subscription::ack`] and [`Subscription::nack`] on the
     /// subscription names it, and each ack raises its position to the acked event's. The topics
-    /// that a consumer reads are not part of it: a caller that wants a separate position per topic
-    /// uses a separate consumer. Several subscriptions may share one.
+    /// that a consumer reads are not part of its identity: a caller that wants a separate position
+    /// per topic uses a separate consumer. Several subscriptions may share one.
     ///
     /// An events subscription starts after the consumer's position, or at the start of the log
     /// when the consumer has none, unless [`SubscribeOptions::since`] says otherwise; `since`

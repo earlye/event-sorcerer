@@ -373,8 +373,9 @@ fn apply_part(
 /// The position moves only when the ack itself lands: a duplicate or a rejected ack moves
 /// nothing. Gate 1 requires a UUID consumer on every ack, but `apply()` does not re-run Gate 1,
 /// so an ack without one, with one that is not a UUID, or without an `acks` link, is stored and
-/// moves nothing. So does an ack of an event that is not in the event store. A `nack` never reaches here: it is stored
-/// like any event and moves nothing.
+/// moves nothing. So does an ack of an event that is not in the event store.
+///
+/// A `nack` never reaches here: it is stored like any event and moves nothing.
 ///
 /// The consumer's row in [`topic::CONSUMERS_TYPE`] is keyed by the consumer's UUID in its
 /// hyphenated lowercase form, has the acked event's position as its body
@@ -598,8 +599,10 @@ fn apply_projection_entry(
 /// Rejected when [`bundle::ES_SOURCE_INDEX`] is missing or malformed, or a delete's
 /// [`bundle::ES_DELETED_BY`] is, which Gate 1 already refuses; when the topic is not a projection
 /// type; when it is the registry, which only the topic control events write; and when it is
-/// `es.consumers`, which only acks move ([`apply_ack`]). A write that loses the guard changes nothing and is not a rejection: it is the ordinary race between
-/// projector replicas, and harmless because every upsert replaces the whole entity.
+/// `es.consumers`, which only acks move ([`apply_ack`]).
+///
+/// A write that loses the guard changes nothing and is not a rejection: it is the ordinary race
+/// between projector replicas, and harmless because every upsert replaces the whole entity.
 ///
 /// An upserted row keeps the part's headers other than [`topic::REBUILT_HEADERS`], which every
 /// read writes again, and expires at `ingested_at` plus the topic's TTL, if it has one. The

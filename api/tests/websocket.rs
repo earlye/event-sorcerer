@@ -1734,6 +1734,36 @@ async fn a_consumers_position_spans_topics() {
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
 }
 
+/// A subscribe finds its consumer's position whatever the UUID's case: the row is keyed by the
+/// lowercase hyphenated form, and an uppercase `es-meta-consumer` resumes from it.
+#[tokio::test]
+async fn an_uppercase_consumer_resumes_from_its_lowercase_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let acked = Uuid::now_v7().to_string();
+    server.publish("orders", &acked, "0").await;
+    let next = Uuid::now_v7().to_string();
+    server.publish("orders", &next, "1").await;
+    ack(&server, &consumer, &acked).await;
+
+    let mut socket = server.connect().await;
+    let upper = consumer.to_ascii_uppercase();
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "upper"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &upper),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "upper", &next);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
 /// A position partway through an entry resumes partway through it: after an ack of part 1 of a
 /// three-part entry, the consumer's next subscription starts at part 2.
 #[tokio::test]

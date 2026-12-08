@@ -22,10 +22,11 @@ the server remembers across connections.
    generates (v7 recommended, any version accepted), unique within its
    group. The topics it reads are not part of its identity.
 2. **Acks name their consumer.** New header `es-consumer: <uuid>` on
-   `ack` and `nack`. Gate 1 requires it on both kinds, checks that it
-   parses as a UUID, and rejects it on every other kind. `apply()`
-   does not re-run Gate 1, so it must tolerate an ack without the
-   header (older entries): such an ack moves no position.
+   `ack` and `nack`. Gate 1 requires it, and an `es-links` entry
+   `acks`, on both kinds; checks that it parses as a UUID; and rejects
+   it on every other kind and on the outer message. `apply()` does not
+   re-run Gate 1, so it must tolerate an ack without either (older
+   entries): such an ack moves no position.
 3. **Position.** Reserved projection `es.consumers`, undeclared like
    `es.acks`, one row per consumer UUID. `apply()` maintains it: on an
    `ack` with `es-consumer`, look up the acked event's group-log
@@ -34,9 +35,9 @@ the server remembers across connections.
    `{ "index": <u64>, "part": <u32> }`; `es-source-index` is the ack's
    log index. ADR 0021.
 4. **Access.** Readable like any projection (`GET`, `projections`
-   subscriptions). Only `apply()` writes it: Gate 1 rejects
-   `projection-entry.upserted`/`.deleted` and `topic.created`/
-   `topic.changed` that name `es.consumers`.
+   subscriptions). Only `apply()` writes it: Gate 1 rejects every part
+   on `es.consumers`, and every `topic.created`/`topic.changed` that
+   names it.
 5. **Subscribe.** New header `es-meta-consumer: <uuid>`, required on
    every `events` subscription, not used on `projections`
    subscriptions. The subscription starts after the consumer's row as

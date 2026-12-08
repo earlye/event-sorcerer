@@ -495,7 +495,7 @@ pub fn delete_projection_entry(
 /// their own topics, so that they commit with it or not at all. When the server applies an ack, it
 /// raises the consumer's position to the acked event's if that is higher, so that the consumer's
 /// next subscription starts after it. A nack does not move the position, and nothing redelivers
-/// a nacked event yet.
+/// a nacked event.
 ///
 /// The server accepts an ack or a nack only on `es.acks`, and nothing else there, so a
 /// subscription to the acked event's topic never delivers the ack. A subscription to `es.acks`,
