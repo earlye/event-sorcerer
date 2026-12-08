@@ -7,8 +7,10 @@ no production deployment today.
 
 Split out of
 `issues/issue-01a24dff-7c78-7346-8119-47284d1866f5-large-bundle-replication-stalls.md`.
-That issue fixed a CI-only stall by running the cluster tests on a
-multi-threaded runtime. The weakness underneath it remains.
+That issue moved the cluster tests to a multi-threaded runtime, which is
+expected to remove a stall seen only in CI. The stall was not reproduced
+locally, so CI will show whether the switch worked. The timeout that caused
+it is unchanged; this issue tracks it.
 
 ## The problem
 
@@ -44,7 +46,7 @@ each failed send at warn level ("error replication to target=...").
 ## Possible fixes
 
 - A per-payload timeout in our reqwest network layer
-  (`event-sorcerer-sdk/src/network.rs:225-245@df15480`). Because openraft's
+  (`event-sorcerer-sdk/src/network.rs:228-246@df15480`). Because openraft's
   own timeout wraps our call, a longer timeout inside our layer cannot
   extend it on its own. It would need to let the HTTP request keep running
   in a spawned task after openraft drops the call. The follower then still
@@ -58,7 +60,7 @@ each failed send at warn level ("error replication to target=...").
 
 - `event-sorcerer-sdk/src/routes.rs:114-123@df15480` — the follower's
   append handler.
-- `event-sorcerer-sdk/src/network.rs:225-245@df15480` — the leader's
+- `event-sorcerer-sdk/src/network.rs:228-246@df15480` — the leader's
   request.
 - `event-sorcerer-sdk-metrics/src/health.rs:95@df15480` — the lag
   threshold.

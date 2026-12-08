@@ -7,11 +7,11 @@
 //! 3-node test publishes and reads some of its events the same way, so the handlers in
 //! `api/src/routes/` get exercised end to end, not only the node methods they delegate to.
 //!
-//! Every test runs on a multi-threaded runtime. On the default single thread, all of a test's
-//! nodes share that thread, and Turso calls block it, so a large append-entries request could
-//! take longer than openraft's per-call timeout (`heartbeat_interval`) on every resend, leaving a
-//! follower behind for good. See
-//! `issues/issue-01a24dff-7c78-7346-8119-47284d1866f5-large-bundle-replication-stalls.md`.
+//! Every test runs on a multi-threaded runtime, so that one node's blocking Turso calls cannot
+//! delay another node's append-entries transfer. If a large transfer takes longer than
+//! openraft's per-call timeout (`heartbeat_interval`) on every resend, the follower stays behind
+//! for good. See
+//! `issues/resolved/resolved-01a24dff-7c78-7346-8119-47284d1866f5-large-bundle-replication-stalls.md`.
 
 use std::path::Path;
 use std::str::FromStr as _;

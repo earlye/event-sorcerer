@@ -21,11 +21,16 @@ fix it.
   tests had finished by about 19:46:23, so the runner was mostly idle during
   the stall. That makes plain CPU starvation an unlikely explanation.
 
-### Root cause (moderate confidence; confirm with the reproduction below)
+### Root cause (mechanism confirmed; the single-thread cause in CI is inferred)
+
+The reproduction below confirmed the mechanism. That the single test thread
+is what pushed each transfer past 100 ms in CI is inferred, not shown: the
+CI stall was not reproduced. The per-attempt timings in the reproduction
+result support it.
 
 openraft 0.9.24 gives each append-entries RPC a timeout equal to
-`heartbeat_interval`, which defaults to 100 ms for us (openraft 0.9.24,
-`src/replication/mod.rs`, around line 435). On a timeout it does not back
+`heartbeat_interval`, which defaults to 100 ms for us
+(`openraft@0.9.24:src/replication/mod.rs:435-437`). On a timeout it does not back
 off. It resends the same entry in full straight away. It cannot make the
 batch smaller, because `max_payload_entries` counts entries, not bytes.
 
@@ -33,10 +38,10 @@ A timed-out attempt loses its work only if the timeout fires before the
 follower hands the request to openraft's core:
 
 - The leader encodes the 3 MiB body inside the timeout
-  (`event-sorcerer-sdk/src/network.rs:225-245@df15480`).
+  (`event-sorcerer-sdk/src/network.rs:462-468@df15480`).
 - The follower's axum handler collects and decodes the whole body, then
   calls `raft.append_entries`
-  (`event-sorcerer-sdk/src/network/routes.rs:114-123@df15480`). That call
+  (`event-sorcerer-sdk/src/routes.rs:114-123@df15480`). That call
   passes the request to RaftCore over an unbounded channel. From then on,
   RaftCore finishes the append even if the leader disconnects.
 - A resend of an entry that RaftCore already holds appends nothing, so
@@ -47,7 +52,7 @@ follower hands the request to openraft's core:
 So the follower stays behind only if encoding, sending, collecting and
 decoding 3 MiB takes longer than 100 ms on every attempt. In CI the likely
 reason is the test runtime: `three_node_convergence_and_leader_failover`
-uses a plain `#[tokio::test]` (`api/tests/cluster.rs:250@df15480`), which
+uses a plain `#[tokio::test]` (`api/tests/cluster.rs:251@df15480`), which
 runs on a single thread. All three nodes share that thread, and Turso calls
 block it synchronously, so another node's disk work can push each transfer
 past 100 ms.
@@ -61,18 +66,51 @@ projector flags a member as lagging only after 1,000 entries
 (`event-sorcerer-sdk-metrics/src/health.rs:95@df15480`). openraft does log
 each failed send at warn level.
 
-This is a CI-only problem, because there is no production deployment.
+Only CI hits this: there is no production deployment (2026-12-07).
+
+### Reproduction result
+
+All runs were local debug builds of `three_node_convergence_and_leader_failover`
+with temporary code that was not committed.
+
+- A 150 ms delay before one follower decodes the append body stalled that
+  follower for good, on both the single-threaded and the multi-threaded
+  runtime. The leader timed out 174 times in 20 s, and the follower never
+  applied the 3 MiB entry.
+- The control put the same delay inside the log store's `append`, after the
+  hand-off to openraft. It cost one timeout, and every node applied the
+  entry within about 380 ms.
+- With no delay, the time from commit to apply on every node was 364-371 ms
+  on a single thread and 223-232 ms on the multi-threaded runtime. No
+  append-entries call timed out on either.
+- Per-attempt timing of the 3 MiB append, three runs on each runtime (six
+  attempts each). "Round trip" runs from the start of the leader's encode
+  until it reads the response; it includes the follower's
+  `raft.append_entries`, which happens after the hand-off and does not count
+  against the timeout race described above.
+
+  | Runtime        | Round trip (median / max) | Follower `raft.append_entries` | Encode to hand-off (approx.) |
+  | -------------- | ------------------------- | ------------------------------ | ---------------------------- |
+  | Single thread  | 75 ms / 163 ms            | 24-47 ms                       | 14-116 ms                    |
+  | Multi-threaded | 27 ms / 27 ms             | 24-26 ms                       | about 2 ms                   |
+
+  Every attempt completed on the first try. The 163 ms attempt likely
+  succeeded because, on one thread, its round trip also counts time that
+  the leader's task waited to run after the response had arrived; openraft
+  checks the response before the timer. On a single thread the time
+  before the hand-off varied widely and came close to, or passed, the 100 ms
+  budget. On the multi-threaded runtime it stayed at about 2 ms.
+- The CI stall itself was not reproduced. CI will show whether the switch
+  removes it.
 
 ## Chosen fix
 
-1. Reproduce locally first. Add a test-only delay of about 150 ms before the
-   follower decodes the append body, publish a 3 MiB bundle in a three-node
-   cluster, and expect the follower to stay behind permanently. As a
-   control, put the same delay inside the log store's `append` and expect
-   the follower to catch up. If the first variant does not stall, stop and
-   report back instead of changing the runtime. The delays are for the
-   reproduction only and are not merged.
-2. If the reproduction stalls, switch the cluster tests in
+1. We reproduced the mechanism locally first, with a test-only delay of
+   150 ms before the follower decodes the append body, and a control with
+   the same delay inside the log store's `append`. The first variant stalled
+   and the control caught up, as expected. The delays were for the
+   reproduction only and were not merged.
+2. Because the reproduction stalled, switch the cluster tests in
    `api/tests/cluster.rs` from `#[tokio::test]` to
    `#[tokio::test(flavor = "multi_thread")]`. Keep the 20 s wait and the
    strict replication check as they are.
