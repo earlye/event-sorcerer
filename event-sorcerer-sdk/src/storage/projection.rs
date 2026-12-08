@@ -272,11 +272,11 @@ fn set_every_column() -> String {
 /// other writer can change the row between the comparison and the write. Returns true when
 /// `RETURNING` produces a row, which depends only on apply-visible state. The turso wrapper does
 /// not expose a rows-changed count. The conformance test
-/// `turso-conformance/tests/claim_conditional_upsert.rs` pins that a skipped `DO UPDATE` returns
-/// no row (that test opens its connection with MVCC on; the product does not enable it yet). A
-/// caller inside `apply()` reports a write that
-/// loses the guard as Applied. The registry's own type is refused, and so are headers that are
-/// not JSON-encoded headers or that use a reserved `es-meta-` name.
+/// `turso-conformance/tests/claim_conditional_upsert.rs` pins that a skipped `DO UPDATE` returns no
+/// row (that test opens its connection with MVCC on; the product does not enable it yet). A caller
+/// inside `apply()` reports a write that loses the guard as Applied. The registry's own type is
+/// refused, and so are headers that are not JSON-encoded headers or that use a reserved `es-meta-`
+/// name.
 pub fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -671,8 +671,9 @@ mod tests {
         assert!(!upsert_row(&tx, &ty, row("a", 4, "older")).expect("older"));
         assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(five));
 
-        // Every column of the newer row differs from the stored one, so a column that the update
-        // leaves out would show up as a mismatch.
+        // Every non-key column except `deleted_by` differs from the stored one, so a column that
+        // the update leaves out would show up as a mismatch. The tombstone test below covers
+        // `deleted_by`.
         let six = ProjectionRow {
             headers: br#"[["x-color","blue"]]"#.to_vec(),
             delete_after: Some(42),

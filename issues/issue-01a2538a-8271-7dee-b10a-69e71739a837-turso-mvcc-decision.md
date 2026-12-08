@@ -84,8 +84,10 @@ connection. Two questions follow:
   connection.
 - `event-sorcerer-sdk/src/storage/projection.rs` — `upsert_row`, the
   single-statement guard.
-- `event-sorcerer-sdk/src/storage/state_machine.rs` — `apply()` and
-  `store_bypassed`.
+- `event-sorcerer-sdk/src/storage/state_machine.rs` — `apply()` and the
+  async `store_bypassed` wrapper.
+- `event-sorcerer-sdk/src/storage/demux.rs` — `store_bypassed`, which
+  runs a bypassed write in its transaction.
 - `event-sorcerer-sdk/tests/projection_write_bench.rs` — the benchmark.
 - `docs/adr/0010-topics-and-projection-types-are-one-concept.md` —
   decision 1 and its MVCC claim.
@@ -99,8 +101,8 @@ connection. Two questions follow:
 
 1. The baseline in the resolved issue (three runs) shows that bypass
    does 15–31% more writes per second than required (about 2,230–2,340
-   vs 1,700–1,960), with a lower p99 (9–10 ms vs 13–18 ms). Decide whether testing MVCC is worth turso's experimental
-   status.
+   vs 1,700–1,960), with a lower p99 (9–10 ms vs 13–18 ms). Decide
+   whether testing MVCC is worth turso's experimental status.
 2. Prototype MVCC behind a switch: `PRAGMA journal_mode = mvcc`, one
    connection per consumer from `GroupDb::handle()`, and `BEGIN
    CONCURRENT` for bypassed writes. Run `just bench` against it and

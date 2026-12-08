@@ -138,8 +138,9 @@ fn a_stale_write_does_not_abort_its_transaction() {
     );
 }
 
-/// One guarded write of entity `id` with `RETURNING id`, as `upsert_row` runs
-/// it. Returns the ids that `RETURNING` produced.
+/// One guarded write of entity `id`, in the same `ON CONFLICT … DO UPDATE …
+/// WHERE … RETURNING id` shape as `upsert_row`. Returns the ids that
+/// `RETURNING` produced.
 fn upsert_returning(conn: &Conn, id: &str, source_index: i64, body: &str) -> Vec<String> {
     let mut stmt = conn
         .query(format!(
@@ -165,7 +166,7 @@ fn upsert_returning(conn: &Conn, id: &str, source_index: i64, body: &str) -> Vec
 /// `RETURNING` reports exactly the writes that landed: a fresh insert and a
 /// `DO UPDATE` whose `WHERE` holds each return the row, and a `DO UPDATE` whose
 /// `WHERE` is false returns nothing and leaves the stored row unchanged.
-/// `upsert_row` reads its "was it written" answer from this.
+/// `upsert_row` relies on this to report whether it wrote the row.
 #[test]
 fn returning_reports_only_the_writes_that_landed() {
     let (_scratch, conn) = setup("conditional-upsert-returning");

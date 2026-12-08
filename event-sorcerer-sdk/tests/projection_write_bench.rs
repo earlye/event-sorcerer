@@ -248,7 +248,10 @@ fn millis(d: Duration) -> f64 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a benchmark; run it with `just bench`"]
 async fn projection_write_throughput_required_vs_bypass() {
-    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn")
+        .with_writer(std::io::stderr)
+        .try_init();
     let writers = env_or("ES_BENCH_WRITERS", DEFAULT_WRITERS);
     let duration = Duration::from_secs(env_or("ES_BENCH_SECS", DEFAULT_SECS));
 
