@@ -161,8 +161,8 @@ struct Run {
     first_errors: Vec<String>,
 }
 
-/// The `p`th percentile of sorted, non-empty `values`, by the nearest-rank
-/// method.
+/// The `p`th percentile of `sorted`, which must be sorted and non-empty, by
+/// the nearest-rank method.
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
     let rank = (p / 100.0 * sorted.len() as f64).ceil() as usize;
     sorted[rank.clamp(1, sorted.len()) - 1]

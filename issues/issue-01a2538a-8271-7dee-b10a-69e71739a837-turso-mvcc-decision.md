@@ -5,11 +5,14 @@
 Split out of
 `issues/resolved/resolved-01a25141-0d49-747a-9982-33a60b064935-turso-mvcc-not-enabled.md`.
 
-MVCC is not switched on in turso today. Every read and write on a member
-takes turns on one database connection behind one `tokio::sync::Mutex`.
-That includes `apply()`, the checkpoint read view, `/ws/v1` page reads,
-and the bypassed projection writes that the leader stores outside the log
-(`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). A
+MVCC is not switched on in turso today. Every read and write on a member,
+except the checkpoint read view, takes turns on one database connection
+behind one `tokio::sync::Mutex`. That includes `apply()`, `/ws/v1` page
+reads, and the bypassed projection writes that the leader stores outside
+the log
+(`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
+The checkpoint read view (`View`) already reads on a connection of its
+own. A
 bypassed write saves the consensus round trip and the log fsync, but it
 still waits behind every other read and write on the leader's connection.
 
