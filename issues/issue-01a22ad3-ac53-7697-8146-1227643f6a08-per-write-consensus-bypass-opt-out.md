@@ -43,3 +43,9 @@ Revisit once a projection write path exists.
   `consensus: required` (or force consensus on a `bypass` type)?
   — A: No. `required` and `bypass` stay absolute. Instead, add a third
   type setting, `consensus: optional`, under which each write chooses.
+- Q: What does an `optional` type promise readers, given that a
+  consensus write whose source index is below a lost bypassed write's
+  is skipped on the leader but applied on a follower that lacks the
+  bypassed row? — A: The same as `bypass`: no promise that members
+  hold the same rows. A consensus write still gains log durability and
+  replay. No convergence machinery and no second source index.
