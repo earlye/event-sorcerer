@@ -56,8 +56,14 @@ nothing checks it against a registry, so a topic comes into existence
 by being published to. **As registry metadata** it is a row in the
 **topic registry**, the reserved `es_topics` projection that
 `topic.created` and `topic.changed` maintain. The row carries the
-topic's name, whether it is a projection type, its TTL, and for a
-projection type whether its writes bypass consensus. The first
+topic's name, whether it is a projection type, its `ttlMillis` and
+`tombstoneTtlMillis`, and for a projection type whether its writes
+bypass consensus. Both TTLs are required on every topic: a
+`topic.created` without either is Rejected, and `topic.changed`
+cannot remove either. There is no "never" value; a very large value,
+up to `i64::MAX`, means "in effect never", and every sum with a TTL
+saturates. A topic that a publish auto-creates gets `ttlMillis =
+i64::MAX` and `tombstoneTtlMillis = 0` (ADR 0021). The first
 sense needs no bootstrap. The second does: only the group's first
 application entry, normally its bootstrap bundle, can declare the
 registry, and a group whose first entry does not declare it never has
@@ -159,15 +165,25 @@ or its member installs a checkpoint.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
 **Tombstone**:
-What a `projection-entry.deleted` leaves in place of a projection row:
-the delete's `es-source-index` and `es-deleted-by`, with no body and
-no headers, except `es-consensus: bypass` when the delete was a
-**Bypassed write**. A row that passes its type's `ttlMillis` becomes
-one too, keeping the row's own `es-source-index`, with
-`ES_TTL_TIME_CHECK` as its `es-deleted-by` (ADR 0018). A tombstone
-lets the ordering guard refuse a stale upsert that arrives after the
-delete or the expiry. Readers never see it; checkpoints carry it. It
-expires by its type's `tombstoneTtlMillis`, or never.
+What is left of a projection row or an event that has been deleted or
+has expired, until its topic's `tombstoneTtlMillis` runs out. Readers
+never see a tombstone; checkpoints carry it. A topic whose
+`tombstoneTtlMillis` is `0` keeps none: the row or event is removed
+outright.
+For a projection row, a `projection-entry.deleted` leaves the delete's
+`es-source-index` and `es-deleted-by`, with no body and no headers,
+except `es-consensus: bypass` when the delete was a **Bypassed
+write**. A row that passes its type's `ttlMillis` becomes one too,
+keeping the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as
+its `es-deleted-by` (ADR 0018). The tombstone lets the ordering guard
+refuse a stale upsert that arrives after the delete or the expiry.
+For an event, an `events.ttl_chunk` turns an expired event into a
+tombstone: it keeps the event's id, position, topic, kind and ingestion
+stamp, with `ES_TTL_TIME_CHECK` as its `deleted_by`; its bytes are
+shredded, its headers cleared and its link edges deleted. The
+tombstone keeps dedup refusing the event's id, so the dedup window is
+the event's retention plus its topic's `tombstoneTtlMillis`
+(ADR 0021).
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's

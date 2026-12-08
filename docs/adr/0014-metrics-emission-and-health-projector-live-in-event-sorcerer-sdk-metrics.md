@@ -68,9 +68,10 @@ The reasons:
   retention is the shortest of the three.
 - **Health is a projection, and its rows do not expire.** The health projector keeps one row
   per node in the `health` projection type, keyed by node id. Each time it becomes active it
-  declares `health` with `topic.created { asProjection: true }` and no `ttlMillis` or
-  `tombstoneTtlMillis`, if the registry has no row for it yet. So its rows do not expire,
-  unless `health` was already declared with a TTL. A row is written only when a
+  declares `health` with `topic.created { asProjection: true }` and `ttlMillis` and
+  `tombstoneTtlMillis` both `i64::MAX`, if the registry has no row for it yet. So its rows
+  and tombstones are in effect never evicted, unless `health` was already declared with other
+  TTLs. (Before ADR 0021 made both TTLs required, it declared neither.) A row is written only when a
   node's health changes, so a TTL could delete the only row of a node that stays healthy. A
   node that leaves the membership gets a tombstone instead of a row. Projection types need the
   topic registry, so a group whose bootstrap bundle did not declare `es_topics` has no health
