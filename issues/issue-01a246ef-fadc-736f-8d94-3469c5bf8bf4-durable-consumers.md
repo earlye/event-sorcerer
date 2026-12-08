@@ -13,34 +13,55 @@ consumer's progress, and an ack does not say which consumer sent it.
 Consumer identity was explicitly left out of scope there; this issue
 holds it.
 
-## Questions to settle
+## Plan (settled by the 2026-12-07 grill)
 
-- **A named, durable consumer.** What names a consumer, and who
-  assigns the name? Does a consumer outlive one WebSocket
-  subscription, so that a reconnecting client resumes where it left
-  off rather than from `since`? Where does the server keep a
-  consumer's position, and is that position itself derived from
-  `es.acks`?
-- **How an ack names its consumer.** Acks on `es.acks` record only
-  the acked event, under the `acks` link. A durable consumer needs its
-  acks to say who sent them: a link, a header, or a field in the body.
-  Decide which, and whether Gate 1 checks it. Two consumers that ack
-  the same event must be told apart.
-- **What a nack redelivers.** Redelivered to whom (the same consumer,
-  or any member of a consumer group), when (at once, after a delay,
-  after a backoff), and how many times before the event is parked.
-  Decide whether redelivery is server-driven or left to the client
-  that reads `es.acks`.
-- **Per-subscription ack durability.** `vision.md#per-subscription-ack-durability`
-  says that consumers of one topic can want very different answers to
-  "how durable does my ack need to be". Decide whether a bare ack (no
-  follow-ons) must be published to `es.acks` at all, or can update a
-  consumer's position directly, and how a consumer chooses.
-- **Idempotent follow-ons on a retry.** `vision.md#nack-redelivery-follow-on-idempotency`
-  leaves open whether a handler that emitted follow-ons with a nack
-  re-emits them when the event is redelivered. Reusing the follow-on's
-  `es-id` on the retry would make the second publish a duplicate, but
-  this has not been worked through.
+A **consumer** (CONTEXT.md) is a reader of one group whose position
+the server remembers across connections.
+
+1. **Identity.** A consumer is named by a UUID that the client
+   generates (v7 recommended, any version accepted), unique within its
+   group. The topics it reads are not part of its identity.
+2. **Acks name their consumer.** New header `es-consumer: <uuid>` on
+   `ack` and `nack`. Gate 1 requires it on both kinds, checks that it
+   parses as a UUID, and rejects it on every other kind. `apply()`
+   does not re-run Gate 1, so it must tolerate an ack without the
+   header (older entries): such an ack moves no position.
+3. **Position.** Reserved projection `es.consumers`, undeclared like
+   `es.acks`, one row per consumer UUID. `apply()` maintains it: on an
+   `ack` with `es-consumer`, look up the acked event's group-log
+   position and raise the row to it if higher. A nack does not move
+   it; an ack of an event not in the log changes nothing. Row body
+   `{ "index": <u64>, "part": <u32> }`; `es-source-index` is the ack's
+   log index. ADR 0021.
+4. **Access.** Readable like any projection (`GET`, `projections`
+   subscriptions). Only `apply()` writes it: Gate 1 rejects
+   `projection-entry.upserted`/`.deleted` and `topic.created`/
+   `topic.changed` that name `es.consumers`.
+5. **Subscribe.** New header `es-meta-consumer: <uuid>`, required on
+   every `events` subscription, not used on `projections`
+   subscriptions. The subscription starts after the consumer's row as
+   read on the serving member, as if sent as `since`/`since-part`;
+   with no row, at the start of the log. `es-meta-since` (and
+   `-since-part`) optionally override where that one subscription
+   starts and do not move the stored position. `until` and `length`
+   combine normally. Several subscriptions may share a consumer UUID.
+   Delivery is at least once.
+6. **Every ack goes through `es.acks`.** No bypassed bare-ack path in
+   this issue.
+7. **Client SDK.** Subscribing takes a consumer UUID and sends
+   `es-meta-consumer`; `Subscription::ack`, `::nack` and `notify_to`
+   add `es-consumer` automatically.
+
+## Out of scope (follow-up issues)
+
+- `issues/issue-01a253d4-baa0-703e-975e-f9d51afdbc8a-nack-redelivery.md`
+  — redelivery, parking, work sharing, idempotent follow-ons on retry.
+- `issues/issue-01a253d4-babd-7795-9c9e-ecc001502d5a-bypassed-bare-acks.md`
+  — the cheap ack path from `vision.md#per-subscription-ack-durability`.
+- `issues/issue-01a253d4-ba82-7261-9cd0-85eb672e305c-consumer-since-moves-position-back.md`
+  — whether `since` should move a position back.
+- `issues/issue-01a253d4-bad9-76dc-bf15-125faf4f23b0-consumer-row-cleanup.md`
+  — expiring or deleting abandoned `es.consumers` rows.
 
 ## Relevant files
 
