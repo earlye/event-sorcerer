@@ -852,7 +852,7 @@ group needs a log; event-sourcing needs an event stream); nothing else
 gets that status just for being foundational-*feeling*. In particular,
 the topic-metadata registry itself (what `topic.created` populates)
 isn't assumed to exist either. It self-registers in the same
-bootstrap bundle with `topic.created { name: "es_topics",
+bootstrap bundle with `topic.created { name: "es.topics",
 asProjection: true }`, the way any other `asProjection: true` topic
 would (Core model > Projections). It is special in one way: its name
 is reserved, and only the bootstrap bundle can declare it
@@ -1431,7 +1431,7 @@ already has, with no new backend mechanism required:
   projectors).
 
 e982 - **Metrics as timeseries events, per group, not one shared global
-topic.** The event shape is right — `{ topic: "metrics",
+topic.** The event shape is right — `{ topic: "metrics.samples",
 raft-group-id, members-up, members-down, lag, ... }` — but each RAFT
 group should publish into its *own* metrics topic rather than all
 groups sharing one. A single shared metrics topic needs one

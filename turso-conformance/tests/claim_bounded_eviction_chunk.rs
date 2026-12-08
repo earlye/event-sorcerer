@@ -197,10 +197,11 @@ const UNEXPIRED: [i64; 6] = [1, 2, 3, 70, 900, 901];
 /// are smaller still, but outlive the cutoff and so never enter a chunk.)
 ///
 /// The six-row `100`-cohort is what forces the `id` tiebreak to exist at all —
-/// `topic.changed { recalculateExisting, mode: absolute }` stamps an arbitrary
-/// number of rows with an identical `delete_after`, so a `delete_after`-only order
-/// leaves the chunk boundary undefined. `65` at `CUTOFF - 1` is the other half of
-/// the boundary case: it must be evicted.
+/// a `topic.changed` with `recalculateExisting: { mode: "absolute", deleteAfter }`
+/// stamps an arbitrary number of rows with an identical `delete_after` (row by row,
+/// with `UPDATE ... WHERE id = ?`, which needs no claim of its own), so a
+/// `delete_after`-only order leaves the chunk boundary undefined. `65` at
+/// `CUTOFF - 1` is the other half of the boundary case: it must be evicted.
 const EXPIRED: [(i64, i64); 9] = [
     (10, 100),
     (20, 100),
@@ -515,8 +516,9 @@ fn claim_4c_subselect_chunk_bounds_and_orders_with_index() {
 /// it can catch a chunk written as `ORDER BY delete_after LIMIT n`.
 ///
 /// That matters because the tiebreak is the half of the clause the design leans on
-/// hardest: a `topic.changed { recalculateExisting, mode: absolute }` stamps an
-/// arbitrary number of rows with an identical `delete_after`, and without `id` the
+/// hardest: a `topic.changed` with
+/// `recalculateExisting: { mode: "absolute", deleteAfter }` stamps an arbitrary
+/// number of rows with an identical `delete_after`, and without `id` the
 /// boundary *inside* that cohort is once again a property of the plan.
 ///
 /// The shape is not contrived, either — it is this module header's own argument

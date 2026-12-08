@@ -93,10 +93,26 @@ impl std::fmt::Display for NoLeader {
 
 impl std::error::Error for NoLeader {}
 
-/// Whether a failed delivery is expected in a healthy group: there is no leader yet ([`NoLeader`]),
-/// or the leader changed under the write (`ForwardToLeader`). Callers log these quietly.
+/// A failed delivery that the forwarder has already reported once, because the same failure
+/// would recur on every delivery and a warning for each one would bury other faults. `api`'s
+/// forwarder returns it when the leader's event-kind allow-list refuses the bundle.
+#[derive(Debug)]
+pub struct AlreadyReported(pub String);
+
+impl std::fmt::Display for AlreadyReported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (reported once already)", self.0)
+    }
+}
+
+impl std::error::Error for AlreadyReported {}
+
+/// Whether a failed delivery is expected in a healthy group, or has already been reported: there
+/// is no leader yet ([`NoLeader`]), the leader changed under the write (`ForwardToLeader`), or
+/// the forwarder reported the failure itself ([`AlreadyReported`]). Callers log these quietly.
 pub fn is_routine(e: &anyhow::Error) -> bool {
     e.downcast_ref::<NoLeader>().is_some()
+        || e.downcast_ref::<AlreadyReported>().is_some()
         || matches!(
             e.downcast_ref::<RaftError<NodeId, ClientWriteError<NodeId, Node>>>(),
             Some(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))
@@ -166,6 +182,9 @@ mod tests {
                 leader_node: None,
             }));
         assert!(is_routine(&anyhow::Error::new(forward)));
+        assert!(is_routine(&anyhow::Error::new(AlreadyReported(
+            "refused".to_string()
+        ))));
         assert!(!is_routine(&anyhow::anyhow!("disk full")));
     }
 }
