@@ -3,7 +3,7 @@
 ## Context
 
 Spun out of durable consumers
-(`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`,
+(`issues/resolved/resolved-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`,
 grill of 2026-12-07). Every `events` subscription names a consumer by a
 client-generated UUID, and a consumer that acks gets a row in the
 reserved projection `es.consumers`. `es.consumers` is undeclared and

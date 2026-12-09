@@ -10,7 +10,7 @@ mark. A nack does not move it. Like `es.acks`, `es.consumers` exists
 in every group without being declared.
 
 Settled while grilling durable consumers
-(`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`,
+(`issues/resolved/resolved-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`,
 2026-12-07).
 
 ## Rejected alternatives

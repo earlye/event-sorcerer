@@ -3,7 +3,7 @@
 ## Context
 
 Spun out of grilling durable consumers
-(`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`,
+(`issues/resolved/resolved-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`,
 2026-12-07). There, a subscription names its consumer with
 `es-meta-consumer`, and `es-meta-since` is an optional override of where
 that one subscription starts. A consumer's position is the highest

@@ -553,4 +553,4 @@ This closes out `client-sdk-crate`'s design work.
   `docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`. An ack
   records which event it acks, not which consumer sent it; consumer
   identity, redelivery on nack and ack durability are tracked in
-  `issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`.
+  `issues/resolved/resolved-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`.
