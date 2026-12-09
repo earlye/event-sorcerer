@@ -821,13 +821,19 @@ mod tests {
         let bundle = Bundle::new(
             Headers::new(),
             vec![
-                part(TOPIC_CREATED, br#"{"name":"es.consumers"}"#),
                 part(
                     TOPIC_CREATED,
-                    br#"{"name":"es.consumers","asProjection":true}"#,
+                    br#"{"name":"es.consumers","ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                ),
+                part(
+                    TOPIC_CREATED,
+                    br#"{"name":"es.consumers","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#,
                 ),
                 part(TOPIC_CHANGED, br#"{"name":"es.consumers","ttlMillis":1}"#),
-                part(TOPIC_CREATED, br#"{"name":"orders"}"#),
+                part(
+                    TOPIC_CREATED,
+                    br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                ),
             ],
         );
         let rejections = gate_one_checks(&bundle);
@@ -841,7 +847,7 @@ mod tests {
             ]
         );
         assert!(
-            rejections[0].reason.contains(CONSUMERS_TYPE),
+            rejections.iter().all(|r| r.reason.contains(CONSUMERS_TYPE)),
             "{rejections:?}"
         );
     }
