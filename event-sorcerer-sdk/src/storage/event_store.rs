@@ -16,14 +16,16 @@
 //! and an eviction cutoff is carried by the entry that triggers it
 //! (`docs/adr/0005-log-driven-ttl-eviction.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
 use crate::storage::turso_db::{Conn, Prepared, Sql};
+use crate::topic::quote_identifier;
 
 use crate::bundle::{self, Headers, PartSpan};
+use crate::topic::RecalcMode;
 
 /// The event store's schema.
 ///
@@ -37,6 +39,12 @@ use crate::bundle::{self, Headers, PartSpan};
 /// chunk's shape — the one
 /// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` calls
 /// `ASCENDING_INDEX` and measures production against.
+///
+/// A row whose `deleted_by` is set is a **tombstone**: an event that a TTL chunk expired, whose
+/// bytes are shredded, whose `headers` are an empty list and whose link edges are gone. It keeps
+/// its id, position, topic, kind, ingestion stamp and range, so dedup ([`contains`]) still refuses
+/// its id and its bundle row is kept, until its own `delete_after` passes and a chunk deletes it
+/// ([`chunk`]). Every read for clients leaves tombstones out; checkpoints carry them.
 ///
 /// `es_link_edges` is the reverse index over `es-links`: one row per entry, `source_id` being the
 /// event that carries the link and `target_id` the event it names. Both ids reference `es_events`
@@ -54,6 +62,10 @@ use crate::bundle::{self, Headers, PartSpan};
 /// request whose chain has not yet been emptied, keyed by the request's own position. It has
 /// no foreign key to `es_events`, because a purge must outlive its request if the request's own
 /// retention runs out first. See [`OngoingPurge`].
+///
+/// `es_ttl_recalcs` holds the ongoing TTL recalculations: one row per applied
+/// `topic.changed { recalculateExisting }` whose rows have not all been recomputed yet, keyed by
+/// the event's own position. See [`OngoingRecalc`].
 ///
 /// `es_group_config` is the group-configuration projection: the latest value of each key set by
 /// an applied `group.configured` event (`crate::group_config`).
@@ -90,7 +102,8 @@ pub const INIT_SQL: &str = "\
         body_start INTEGER NOT NULL, \
         part_end INTEGER NOT NULL, \
         ingested_at INTEGER NOT NULL, \
-        delete_after INTEGER \
+        delete_after INTEGER, \
+        deleted_by TEXT \
     ); \
     CREATE INDEX IF NOT EXISTS es_events_topic_log_index ON es_events (topic, log_index); \
     CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id); \
@@ -110,6 +123,22 @@ pub const INIT_SQL: &str = "\
         link_key TEXT NOT NULL, \
         PRIMARY KEY (log_index, part) \
     ); \
+    CREATE TABLE IF NOT EXISTS es_ttl_recalcs ( \
+        log_index INTEGER NOT NULL, \
+        part INTEGER NOT NULL, \
+        request_id TEXT NOT NULL, \
+        topic TEXT NOT NULL, \
+        as_projection INTEGER NOT NULL, \
+        mode TEXT NOT NULL, \
+        ttl_millis INTEGER, \
+        tombstone_ttl_millis INTEGER, \
+        delete_after INTEGER, \
+        tombstone_purge_after INTEGER, \
+        cursor_log_index INTEGER, \
+        cursor_part INTEGER, \
+        cursor_id TEXT, \
+        PRIMARY KEY (log_index, part) \
+    ); \
     CREATE TABLE IF NOT EXISTS es_group_config ( \
         key TEXT PRIMARY KEY, \
         value TEXT NOT NULL \
@@ -126,6 +155,7 @@ pub const INIT_SQL: &str = "\
         part_end INTEGER NOT NULL, \
         ingested_at INTEGER NOT NULL, \
         delete_after INTEGER, \
+        deleted_by TEXT, \
         PRIMARY KEY (log_index, part) \
     ); \
     CREATE TABLE IF NOT EXISTS es_checkpoint_staging_bundles ( \
@@ -142,11 +172,11 @@ pub const INIT_SQL: &str = "\
 pub const LAYOUT_PROBES: &[&str] = &[
     "SELECT log_index, bytes, unstored_delete_after, unstored_ranges FROM es_bundles LIMIT 0",
     "SELECT id, log_index, part, topic, event_kind, headers, part_start, body_start, part_end, \
-     ingested_at, delete_after FROM es_events LIMIT 0",
+     ingested_at, delete_after, deleted_by FROM es_events LIMIT 0",
     "SELECT log_index, bytes, unstored_delete_after, unstored_ranges \
      FROM es_checkpoint_staging_bundles LIMIT 0",
     "SELECT id, log_index, part, topic, event_kind, headers, part_start, body_start, part_end, \
-     ingested_at, delete_after FROM es_checkpoint_staging LIMIT 0",
+     ingested_at, delete_after, deleted_by FROM es_checkpoint_staging LIMIT 0",
 ];
 
 /// The byte that a purge writes over every byte of an event's part in its bundle's stored
@@ -173,6 +203,9 @@ pub const LINK_EDGES_TABLE: &str = "es_link_edges";
 /// The ongoing chain purges; see [`INIT_SQL`] and [`OngoingPurge`].
 pub const PURGES_TABLE: &str = "es_evict_purges";
 
+/// The ongoing TTL recalculations; see [`INIT_SQL`] and [`OngoingRecalc`].
+pub const RECALCS_TABLE: &str = "es_ttl_recalcs";
+
 /// The group-configuration projection; see [`INIT_SQL`].
 pub const GROUP_CONFIG_TABLE: &str = "es_group_config";
 
@@ -185,6 +218,7 @@ pub const TABLES: &[&str] = &[
     EVENTS_TABLE,
     LINK_EDGES_TABLE,
     PURGES_TABLE,
+    RECALCS_TABLE,
     GROUP_CONFIG_TABLE,
     STAGING_TABLE,
     STAGING_BUNDLES_TABLE,
@@ -236,6 +270,8 @@ pub struct EventRow {
     pub span: PartSpan,
     pub ingested_at: i64,
     pub delete_after: Option<i64>,
+    /// Set only on a tombstone: who expired the event, [`bundle::ES_TTL_TIME_CHECK`].
+    pub deleted_by: Option<String>,
 }
 
 impl From<StoredEvent> for EventRow {
@@ -250,12 +286,14 @@ impl From<StoredEvent> for EventRow {
             span: event.span,
             ingested_at: event.ingested_at,
             delete_after: event.delete_after,
+            deleted_by: None,
         }
     }
 }
 
 impl EventRow {
-    /// The [`StoredEvent`] that this row describes, with `body` read from its bundle.
+    /// The [`StoredEvent`] that this row describes, with `body` read from its bundle. Only a live
+    /// row describes one.
     pub fn with_body(self, body: Vec<u8>) -> StoredEvent {
         StoredEvent {
             id: self.id,
@@ -289,8 +327,8 @@ impl EventRow {
 /// columns. The two columns are set together or not at all, as [`Unstored`]; `unstored` is
 /// `None` when the row keeps no unstored parts.
 ///
-/// A row is deleted once no `es_events` row points into it and its `unstored_delete_after` has
-/// passed or is unset.
+/// A row is deleted once no `es_events` row, live or a tombstone, points into it and its
+/// `unstored_delete_after` has passed or is unset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleRow {
     pub log_index: u64,
@@ -334,14 +372,31 @@ fn nullable_int_at(row: &turso_core::Row, index: usize) -> Result<Option<i64>, L
     }
 }
 
-/// Is an event with this id already stored?
+/// Is an event with this id already stored, live or a tombstone?
 ///
-/// The dedup window tracks the event's own retention rather than the log's:
-/// nothing outlives an event row for dedup purposes, so an evicted event's id is
-/// free to arrive again. That is only deterministic because eviction is
-/// log-anchored — see `docs/adr/0005-log-driven-ttl-eviction.md`.
+/// The dedup window tracks the event's own retention plus its topic's tombstone TTL rather than
+/// the log's: once its tombstone is deleted, nothing of the event is left for dedup, so its id is
+/// free to arrive again. An event that a chain purge evicts leaves no tombstone, so its id is
+/// free at once. That is only deterministic because eviction is log-anchored — see
+/// `docs/adr/0005-log-driven-ttl-eviction.md` and
+/// `docs/adr/0023-ttl-expiry-tombstones-an-event.md`.
 pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare(Sql::new("SELECT 1 FROM es_events WHERE id = ? LIMIT 1")?)?;
+    exists(conn, "SELECT 1 FROM es_events WHERE id = ? LIMIT 1", id)
+}
+
+/// Is a live event with this id stored? This is the condition under which [`insert_links`]
+/// records an edge to it.
+pub fn contains_live(conn: &Conn, id: &str) -> Result<bool, LimboError> {
+    exists(
+        conn,
+        "SELECT 1 FROM es_events WHERE id = ? AND deleted_by IS NULL LIMIT 1",
+        id,
+    )
+}
+
+/// Does `sql`, with `id` bound as its one parameter, return a row?
+fn exists(conn: &Conn, sql: &'static str, id: &str) -> Result<bool, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(sql)?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = false;
     stmt.run_with_row_callback(|_row| {
@@ -373,7 +428,7 @@ pub fn position_of(conn: &Conn, id: &str) -> Result<Option<Position>, LimboError
 /// transaction its bundle-mates are landing in.
 pub fn insert(conn: &Conn, event: EventRow) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT INTO es_events ({EVENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+        "INSERT INTO es_events ({EVENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (id) DO NOTHING"
     ))?)?;
     for (index, value) in row_values(event).into_iter().enumerate() {
@@ -384,13 +439,13 @@ pub fn insert(conn: &Conn, event: EventRow) -> Result<(), LimboError> {
 
 /// The columns of `es_events` and `es_checkpoint_staging`, in [`row_values`]'s order.
 const EVENT_COLUMNS: &str = "id, log_index, part, topic, event_kind, headers, part_start, \
-                             body_start, part_end, ingested_at, delete_after";
+                             body_start, part_end, ingested_at, delete_after, deleted_by";
 
 /// The values `insert` binds, in the column order of its `INSERT`. Takes the event by value so
 /// its headers move into the bound blob rather than being copied here. turso still copies bound
 /// blobs internally (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in
 /// earlye/nqaf).
-fn row_values(event: EventRow) -> [Value; 11] {
+fn row_values(event: EventRow) -> [Value; 12] {
     [
         /* 0: id */ Value::build_text(event.id),
         /* 1: log_index */ Value::from_i64(event.log_index as i64),
@@ -404,6 +459,8 @@ fn row_values(event: EventRow) -> [Value; 11] {
         /* 9: ingested_at */ Value::from_i64(event.ingested_at),
         /* 10: delete_after */
         nullable_int(event.delete_after),
+        /* 11: deleted_by */
+        event.deleted_by.map_or(Value::Null, Value::build_text),
     ]
 }
 
@@ -622,7 +679,7 @@ fn shred_doomed(
 /// The column list of `es_bundles` and `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
 const BUNDLE_COLUMNS: &str = "log_index, bytes, unstored_delete_after, unstored_ranges";
 
-/// Every stored event, in position order.
+/// Every stored event, in position order. Like every read for clients, it leaves tombstones out.
 ///
 /// `(log_index, part)` is the event's address, so ordering by it is ordering by
 /// position — which is what makes two members' stores comparable element for
@@ -630,7 +687,7 @@ const BUNDLE_COLUMNS: &str = "log_index, bytes, unstored_delete_after, unstored_
 pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
     let mut out = Vec::new();
     let mut stmt = conn.prepare(Sql::new(format!(
-        "{SELECT_EVENTS} ORDER BY e.log_index, e.part"
+        "{SELECT_EVENTS} WHERE {LIVE} ORDER BY e.log_index, e.part"
     ))?)?;
     stmt.run_with_row_callback(|row| {
         out.push(event_at(row, 0)?);
@@ -641,11 +698,12 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
 
 /// The event with this id, if it is stored in `topic`.
 ///
-/// An id stored under a different topic is `None`, the same as an id that was never published
-/// or has been evicted: the caller addressed the event through `topic`, and it is not there.
+/// An id stored under a different topic is `None`, the same as an id that was never published,
+/// has expired or has been evicted: the caller addressed the event through `topic`, and it is not
+/// there.
 pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent>, LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
-        "{SELECT_EVENTS} WHERE e.id = ? AND e.topic = ?"
+        "{SELECT_EVENTS} WHERE e.id = ? AND e.topic = ? AND {LIVE}"
     ))?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     stmt.bind_at(position(2), Value::build_text(topic.to_string()))?;
@@ -658,9 +716,12 @@ pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent
 }
 
 /// The event with this id, whatever topic it is stored in. Dedup is by id alone (see
-/// [`contains`]), so this is the stored copy that a resubmitted id was deduplicated against.
+/// [`contains`]), so this is the stored copy that a resubmitted id was deduplicated against, or
+/// `None` when it was deduplicated against a tombstone.
 pub fn read_by_id(conn: &Conn, id: &str) -> Result<Option<StoredEvent>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!("{SELECT_EVENTS} WHERE e.id = ?"))?)?;
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "{SELECT_EVENTS} WHERE e.id = ? AND {LIVE}"
+    ))?)?;
     stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = None;
     stmt.run_with_row_callback(|row| {
@@ -711,7 +772,7 @@ pub fn read_range(
     topic: &str,
     range: &EventRange,
 ) -> Result<Vec<StoredEvent>, LimboError> {
-    let mut sql = format!("{SELECT_EVENTS} WHERE e.topic = ?");
+    let mut sql = format!("{SELECT_EVENTS} WHERE e.topic = ? AND {LIVE}");
     let mut binds = vec![Value::build_text(topic.to_string())];
     if let Some(since) = range.since {
         sql.push_str(" AND e.log_index > ?");
@@ -766,14 +827,17 @@ fn saturating_i64(value: u64) -> i64 {
 /// silently dropping out of the result.
 const SELECT_EVENTS: &str = "SELECT e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, \
                              e.part_start, e.body_start, e.part_end, e.ingested_at, \
-                             e.delete_after, \
+                             e.delete_after, e.deleted_by, \
                              substr(b.bytes, e.body_start + 1, e.part_end - e.body_start) \
                              FROM es_events e LEFT JOIN es_bundles b ON b.log_index = e.log_index";
+
+/// The condition, over `es_events e`, that leaves tombstones out.
+const LIVE: &str = "e.deleted_by IS NULL";
 
 /// The columns of [`SELECT_EVENTS`], in its order, starting at column `first`.
 fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
     let event = row_at(row, first)?;
-    let body = blob_at(row, first + 11).map_err(|e| {
+    let body = blob_at(row, first + 12).map_err(|e| {
         LimboError::ConversionError(format!(
             "event {} has no body in bundle {}: {e}",
             event.id, event.log_index
@@ -804,12 +868,25 @@ fn row_at(row: &turso_core::Row, first: usize) -> Result<EventRow, LimboError> {
         span,
         ingested_at: row.get(first + 9)?,
         delete_after: nullable_int_at(row, first + 10)?,
+        deleted_by: match row.get::<&Value>(first + 11)? {
+            Value::Null => None,
+            Value::Text(text) => Some(text.as_str().to_string()),
+            other => {
+                return Err(LimboError::ConversionError(format!(
+                    "deleted_by is {other:?}, expected text or null"
+                )))
+            }
+        },
     })
 }
 
-/// How many rows `table` holds.
+/// How many rows `table` holds. `table` is the unquoted name, such as
+/// `crate::topic::ProjectionTable::name()`, never its quoted `Display`; this quotes it.
 pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM {table}"))?)?;
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT count(*) FROM {}",
+        quote_identifier(table)
+    ))?)?;
     let mut count = 0;
     stmt.run_with_row_callback(|row| {
         count = row.get::<i64>(0)? as u64;
@@ -909,8 +986,8 @@ pub fn count_after(
     Ok(count)
 }
 
-/// `select` over `es_events`, past the position `?1, ?2`, in topic `?4` when `topic` is set, in
-/// position order and limited to `?3` rows. See [`bind_after`].
+/// `select` over `es_events`, past the position `?1, ?2`, leaving tombstones out, in topic `?4`
+/// when `topic` is set, in position order and limited to `?3` rows. See [`bind_after`].
 fn after_sql(select: &str, topic: Option<&str>) -> String {
     let in_topic = if topic.is_some() {
         " AND e.topic = ?4"
@@ -918,8 +995,8 @@ fn after_sql(select: &str, topic: Option<&str>) -> String {
         ""
     };
     format!(
-        "{select} WHERE e.log_index >= ?1 AND (e.log_index > ?1 OR e.part > ?2){in_topic} \
-         ORDER BY e.log_index, e.part LIMIT ?3"
+        "{select} WHERE e.log_index >= ?1 AND (e.log_index > ?1 OR e.part > ?2) \
+         AND {LIVE}{in_topic} ORDER BY e.log_index, e.part LIMIT ?3"
     )
 }
 
@@ -946,7 +1023,7 @@ fn bind_after(
 pub fn stage(conn: &Conn, event: EventRow) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
         "INSERT INTO es_checkpoint_staging ({EVENT_COLUMNS}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ))?)?;
     for (index, value) in row_values(event).into_iter().enumerate() {
         stmt.bind_at(position(index + 1), value)?;
@@ -1017,12 +1094,15 @@ pub fn links_in(headers: &Headers) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Record one edge per link from `source_id`, skipping any whose target is not stored.
+/// Record one edge per link from `source_id`, skipping any whose target is not stored or is a
+/// tombstone.
 ///
-/// The skip comes from the `SELECT ... FROM es_events WHERE id = ?`: a missing target gives no
-/// row to insert, so the event is still stored, and a part is never rejected because some other
-/// event was evicted.
-/// The result depends only on which ids are in `es_events`, which is apply-visible state.
+/// The skip comes from the `SELECT ... FROM es_events WHERE id = ? AND deleted_by IS NULL`: a
+/// missing or tombstoned target gives no row to insert, so the event is still stored, and a part
+/// is never rejected because some other event expired or was evicted.
+///
+/// The result depends only on which ids are live in `es_events`, which every member sees
+/// identically while it applies the log.
 ///
 /// Runs on the caller's `conn`, so the edges commit or roll back with the event insert they
 /// accompany: inside `apply()`'s part savepoint, or inside a checkpoint install's transaction.
@@ -1034,7 +1114,7 @@ pub fn insert_links(
     for (link_key, target_id) in links {
         let mut stmt = conn.prepare(Sql::new(
             "INSERT INTO es_link_edges (link_key, target_id, source_id) \
-             SELECT ?, id, ? FROM es_events WHERE id = ?",
+             SELECT ?, id, ? FROM es_events WHERE id = ? AND deleted_by IS NULL",
         )?)?;
         stmt.bind_at(position(1), Value::build_text(link_key.clone()))?;
         stmt.bind_at(position(2), Value::build_text(source_id.to_string()))?;
@@ -1061,7 +1141,7 @@ pub fn links_to(
     let mut stmt = conn.prepare(Sql::new(format!(
         "SELECT l.link_key, e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, \
                 e.part_start, e.body_start, e.part_end, e.ingested_at, e.delete_after, \
-                substr(b.bytes, e.body_start + 1, e.part_end - e.body_start) \
+                e.deleted_by, substr(b.bytes, e.body_start + 1, e.part_end - e.body_start) \
            FROM es_link_edges l JOIN es_events e ON e.id = l.source_id \
            LEFT JOIN es_bundles b ON b.log_index = e.log_index \
           WHERE l.target_id = ? {key_filter} \
@@ -1077,18 +1157,6 @@ pub fn links_to(
         Ok(())
     })?;
     Ok(out)
-}
-
-/// Reject anything that is not a plain SQL identifier.
-///
-/// A chunk's target table is interpolated rather than bound, because SQL cannot
-/// bind an identifier — and `projection-entry.ttl_chunk` takes its target from
-/// the event body, so the name arrives from a client. The check is deterministic
-/// on every member, being a function of the entry's own bytes.
-fn is_plain_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Does this table exist?
@@ -1111,51 +1179,60 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
     Ok(found)
 }
 
-/// One bounded, deterministically ordered eviction chunk.
+/// One bounded, deterministically ordered eviction chunk, in two steps
+/// (`docs/adr/0023-ttl-expiry-tombstones-an-event.md`).
 ///
-/// The spelling is pinned by
-/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs`, and neither half of
-/// it is cosmetic. **Bounded**, because the chunk runs on the single serial
+/// The pick (the `id IN (…)` subselect) has the spelling that
+/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures; the statement around it
+/// is a `SELECT`, and the writes that follow go one id at a time. Two properties of the pick
+/// matter. **Bounded**, because the chunk runs on the single serial
 /// applier, and an unbounded `DELETE` after a TTL reduction stalls the log for
 /// its whole duration. **Ordered by `(delete_after, id)`**, because members may
 /// legitimately differ in physical storage shape — so an unordered `LIMIT n`
 /// removes whatever rows the plan reaches first, which is not a group-wide
-/// constant. The `id` tiebreak is load-bearing on its own: a
-/// `topic.changed { recalculateExisting, mode: absolute }` stamps an arbitrary
-/// number of rows with one identical `delete_after`, and without it the boundary
-/// *inside* that cohort is again a property of the plan.
-///
-/// `ORDER BY`/`LIMIT` sit in a subselect because turso's translator refuses them
-/// directly on a `DELETE`. That is the design, not a fallback.
+/// constant. The `id` tiebreak is load-bearing on its own: a `topic.changed` with
+/// `recalculateExisting: { mode: "absolute", deleteAfter }` stamps an arbitrary
+/// number of rows with one identical `delete_after` (each `topic.ttl_recalc_chunk`
+/// writes it row by row, with `UPDATE ... WHERE id = ?`), and without the tiebreak
+/// the boundary *inside* that cohort is again a property of the plan.
 ///
 /// The predicate is `<`, never `<=`: a row sitting exactly at the cutoff
-/// survives. [`any_expired`] must spell it the same way, or the two disagree
+/// survives. [`probe`] must spell it the same way, or the two disagree
 /// about the boundary and the driver loop either spins or over-evicts.
 ///
-/// `cutoff` and `max_events` are interpolated rather than bound so the statement
+/// `cutoff` and `max_events` are interpolated rather than bound so the pick
 /// is textually the one the conformance test measures.
 ///
-/// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same transaction. Before the
-/// `DELETE`, the same subselect finds the doomed events, and their ranges are overwritten with
-/// [`SHRED_BYTE`]. After it, a bundle that those events pointed into is deleted once no event
-/// points into it and its `unstored_delete_after` is unset or below the cutoff. Then at most
-/// `max_events` bundles whose `unstored_delete_after` is below the cutoff are dealt with, ordered
-/// by `(unstored_delete_after, log_index)` for the same reason as the events: one that no event
+/// Live events and tombstones are picked together, in that one order and under that one bound,
+/// before anything changes, so a chunk never deletes a tombstone that it made. Then:
+///
+/// 1. Each live event's range is overwritten with [`SHRED_BYTE`]. If `tombstone_ttl` gives its
+///    topic `0`, its row is deleted, and its link edges go by cascade. Otherwise it becomes a
+///    tombstone: `deleted_by` is [`bundle::ES_TTL_TIME_CHECK`], `headers` an empty list,
+///    `delete_after` the cutoff plus the topic's tombstone TTL, saturating, and its link edges
+///    are deleted.
+/// 2. Each tombstone's row is deleted.
+///
+/// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same transaction. A bundle that
+/// the picked events pointed into is deleted once no event, live or a tombstone, points into it
+/// and its `unstored_delete_after` is unset or below the cutoff. Then at most `max_events`
+/// bundles whose `unstored_delete_after` is below the cutoff are dealt with, ordered by
+/// `(unstored_delete_after, log_index)` for the same reason as the events: one that no event
 /// points into is deleted, and in any other the `unstored_ranges` are overwritten and both
 /// columns cleared.
 ///
 /// `applying` is the log index of the entry that carries the chunk. Its bundle row is not
-/// written yet, so the ranges of doomed events stored at that index are returned rather than
+/// written yet, so the ranges of expired events stored at that index are returned rather than
 /// shredded here; see [`shred_doomed`].
 ///
-/// Only the event store is evicted here. A projection TTL chunk turns live rows into tombstones
-/// rather than deleting them, through `crate::storage::projection::expire`, which picks its rows
-/// with the same predicate and order.
+/// A projection TTL chunk works the same way on a projection table, through
+/// `crate::storage::projection::expire`, which picks its rows with the same predicate and order.
 pub fn chunk(
     conn: &Conn,
     cutoff: i64,
     max_events: u64,
     applying: u64,
+    mut tombstone_ttl: impl FnMut(&str) -> Result<i64, LimboError>,
 ) -> Result<Ranges, LimboError> {
     let doomed_ids = format!(
         "SELECT id FROM {EVENTS_TABLE} \
@@ -1164,17 +1241,92 @@ pub fn chunk(
               LIMIT {max_events}"
     );
     let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT log_index, part_start, part_end FROM es_events WHERE id IN ({doomed_ids})"
+        "SELECT id, topic, deleted_by IS NULL, log_index, part_start, part_end \
+           FROM es_events WHERE id IN ({doomed_ids})"
     ))?)?;
-    let doomed = ranges_by_bundle(&mut stmt)?;
+    let mut due = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        due.push((
+            row.get::<String>(0)?,
+            row.get::<String>(1)?,
+            row.get::<i64>(2)? != 0,
+            row.get::<i64>(3)? as u64,
+            (row.get::<i64>(4)? as usize, row.get::<i64>(5)? as usize),
+        ));
+        Ok(())
+    })?;
     drop(stmt);
-    let (own, others) = shred_doomed(conn, doomed, applying)?;
-    conn.execute(Sql::new(format!(
-        "DELETE FROM {EVENTS_TABLE} WHERE id IN ({doomed_ids})"
-    ))?)?;
-    delete_unreferenced_bundles(conn, others, cutoff)?;
+
+    let mut ttls: BTreeMap<String, i64> = BTreeMap::new();
+    let mut expired: BTreeMap<u64, Ranges> = BTreeMap::new();
+    let mut bundles = BTreeSet::new();
+    let mut tombstoned = Vec::new();
+    let mut deleted = Vec::new();
+    for (id, topic, live, log_index, range) in due {
+        bundles.insert(log_index);
+        if !live {
+            deleted.push(id);
+            continue;
+        }
+        expired.entry(log_index).or_default().push(range);
+        let ttl = match ttls.get(&topic) {
+            Some(&ttl) => ttl,
+            None => {
+                let ttl = tombstone_ttl(&topic)?;
+                ttls.insert(topic, ttl);
+                ttl
+            }
+        };
+        if crate::storage::registry::keeps_tombstones(ttl) {
+            tombstoned.push((id, cutoff.saturating_add(ttl)));
+        } else {
+            deleted.push(id);
+        }
+    }
+    let (own, _) = shred_doomed(conn, expired, applying)?;
+    for (id, delete_after) in tombstoned {
+        tombstone(conn, &id, delete_after)?;
+    }
+    for id in deleted {
+        let mut stmt = conn.prepare(Sql::new("DELETE FROM es_events WHERE id = ?")?)?;
+        stmt.bind_at(position(1), Value::build_text(id))?;
+        stmt.run_ignore_rows()?;
+    }
+    bundles.remove(&applying);
+    delete_unreferenced_bundles(conn, bundles, cutoff)?;
     evict_unstored(conn, cutoff, max_events)?;
     Ok(own)
+}
+
+/// The stored headers of an event tombstone: an empty list.
+pub(crate) fn tombstone_headers() -> Vec<u8> {
+    serde_json::to_vec(&Headers::new()).expect("an empty header list is always serializable")
+}
+
+/// Step 1 of [`chunk`] for an event that its topic keeps a tombstone of: clear its headers, mark
+/// it deleted by the TTL time check, expiring at `delete_after`, and delete its link edges.
+fn tombstone(conn: &Conn, id: &str, delete_after: i64) -> Result<(), LimboError> {
+    let headers = tombstone_headers();
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_events SET headers = ?, delete_after = ?, deleted_by = ? WHERE id = ?",
+    )?)?;
+    stmt.bind_at(position(1), Value::Blob(headers))?;
+    stmt.bind_at(position(2), Value::from_i64(delete_after))?;
+    stmt.bind_at(
+        position(3),
+        Value::build_text(bundle::ES_TTL_TIME_CHECK.to_string()),
+    )?;
+    stmt.bind_at(position(4), Value::build_text(id.to_string()))?;
+    stmt.run_ignore_rows()?;
+    drop(stmt);
+    for column in ["source_id", "target_id"] {
+        let mut stmt = conn.prepare(Sql::new(format!(
+            "DELETE FROM es_link_edges WHERE {column} = ?"
+        ))?)?;
+        stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
+        stmt.run_ignore_rows()?;
+    }
+    Ok(())
 }
 
 /// The bundle half of an events chunk; see [`chunk`].
@@ -1222,7 +1374,7 @@ pub enum Probe {
     Expired,
     /// The table is there and has nothing to evict.
     Quiet,
-    /// No such table, or a name that could never be one.
+    /// No such table.
     NoSuchTable,
 }
 
@@ -1236,13 +1388,20 @@ pub enum Probe {
 ///
 /// This runs *outside* `apply()`, so it may simply report a missing table, where a chunk inside
 /// `apply()` has to fold it into a deterministic rejection.
+///
+/// `table` is the unquoted name, such as a namespaced type's `metrics.health_projections`
+/// (`crate::topic::ProjectionTable::name()`, never its quoted `Display`). The existence check
+/// binds it, and the query that follows quotes it.
 pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError> {
-    if !is_plain_identifier(table) || !table_exists(conn, table)? {
+    if !table_exists(conn, table)? {
         return Ok(Probe::NoSuchTable);
     }
     let mut found = any_row(
         conn,
-        &format!("SELECT 1 FROM {table} WHERE delete_after < {cutoff} LIMIT 1"),
+        &format!(
+            "SELECT 1 FROM {} WHERE delete_after < {cutoff} LIMIT 1",
+            quote_identifier(table)
+        ),
     )?;
     // An events chunk also deals with bundles whose unstored parts are due (see [`chunk`]), so
     // one of those is work for it too.
@@ -1386,6 +1545,332 @@ pub fn replace_purges(conn: &Conn, purges: &[OngoingPurge]) -> Result<(), LimboE
     Ok(())
 }
 
+/// One ongoing TTL recalculation: a row of `es_ttl_recalcs`.
+///
+/// Inserted in the same `apply()` that stores its `topic.changed { recalculateExisting }`, and
+/// removed in the `apply()` of the `topic.ttl_recalc_chunk` that finds fewer rows left than its
+/// bound. `(log_index, part)` is the `topic.changed` event's position, so ordering by it is log
+/// order, and the position is also the upper bound: rows written at or after it already have
+/// the new TTL, while rows from earlier parts of the same entry were written before the change
+/// and are recalculated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OngoingRecalc {
+    pub log_index: u64,
+    pub part: u32,
+    /// The `topic.changed` event's `es-id`.
+    pub request_id: String,
+    pub topic: String,
+    /// What the recalculation sets.
+    pub target: RecalcTarget,
+    /// Where the next chunk starts, and whether the rows are events or projection rows.
+    pub cursor: RecalcCursor,
+}
+
+/// What a TTL recalculation sets, by mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecalcTarget {
+    /// Recompute each row from its base time and the TTLs after the change.
+    Relative {
+        /// The topic's TTL after the change.
+        ttl_millis: Option<i64>,
+        /// The projection type's tombstone TTL after the change.
+        tombstone_ttl_millis: Option<i64>,
+    },
+    /// Set fixed timestamps. An absent one leaves that class of rows alone.
+    Absolute {
+        /// `deleteAfter`, for events and live projection rows.
+        delete_after: Option<i64>,
+        /// `tombstonePurgeAfter`, for projection tombstones.
+        tombstone_purge_after: Option<i64>,
+    },
+}
+
+impl RecalcTarget {
+    pub fn mode(&self) -> RecalcMode {
+        match self {
+            Self::Relative { .. } => RecalcMode::Relative,
+            Self::Absolute { .. } => RecalcMode::Absolute,
+        }
+    }
+}
+
+/// Where a TTL recalculation's next chunk starts. The variant says which table holds the rows,
+/// so a chunk cannot move the cursor that the other kind of topic reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecalcCursor {
+    /// An events topic: the position of the last event recomputed, `None` before the first chunk.
+    Events(Option<Position>),
+    /// A projection type: the id of the last row recomputed, `None` before the first chunk.
+    Projection(Option<String>),
+}
+
+const RECALC_COLUMNS: &str = "log_index, part, request_id, topic, as_projection, mode, \
+    ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after, \
+    cursor_log_index, cursor_part, cursor_id";
+
+fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
+    let log_index = row.get::<i64>(0)? as u64;
+    let part = row.get::<i64>(1)? as u32;
+    let recalc_conversion = |why: &str| {
+        LimboError::ConversionError(format!("es_ttl_recalcs row ({log_index}, {part}): {why}"))
+    };
+    let mode: String = row.get(5)?;
+    let target = match RecalcMode::parse(&mode) {
+        Some(RecalcMode::Relative) => RecalcTarget::Relative {
+            ttl_millis: nullable_int_at(row, 6)?,
+            tombstone_ttl_millis: nullable_int_at(row, 7)?,
+        },
+        Some(RecalcMode::Absolute) => RecalcTarget::Absolute {
+            delete_after: nullable_int_at(row, 8)?,
+            tombstone_purge_after: nullable_int_at(row, 9)?,
+        },
+        None => return Err(recalc_conversion(&format!("unknown mode {mode:?}"))),
+    };
+    let cursor_position = match (nullable_int_at(row, 10)?, nullable_int_at(row, 11)?) {
+        (Some(log_index), Some(part)) => Some((log_index as u64, part as u32)),
+        (None, None) => None,
+        _ => return Err(recalc_conversion("the cursor is half null")),
+    };
+    let cursor_id = match row.get::<&Value>(12)? {
+        Value::Null => None,
+        Value::Text(text) => Some(text.as_str().to_string()),
+        other => {
+            return Err(recalc_conversion(&format!(
+                "cursor_id is {other:?}, expected text or null"
+            )))
+        }
+    };
+    let cursor = match (row.get::<i64>(4)? != 0, cursor_position, cursor_id) {
+        (false, position, None) => RecalcCursor::Events(position),
+        (true, None, id) => RecalcCursor::Projection(id),
+        _ => {
+            return Err(recalc_conversion(
+                "the cursor does not match the kind of topic",
+            ))
+        }
+    };
+    Ok(OngoingRecalc {
+        log_index,
+        part,
+        request_id: row.get::<String>(2)?,
+        topic: row.get::<String>(3)?,
+        target,
+        cursor,
+    })
+}
+
+fn nullable_text(value: Option<&str>) -> Value {
+    match value {
+        Some(text) => Value::build_text(text.to_string()),
+        None => Value::Null,
+    }
+}
+
+/// Record an ongoing TTL recalculation.
+pub fn insert_recalc(conn: &Conn, recalc: &OngoingRecalc) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ))?)?;
+    let (ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after) =
+        match recalc.target {
+            RecalcTarget::Relative {
+                ttl_millis,
+                tombstone_ttl_millis,
+            } => (ttl_millis, tombstone_ttl_millis, None, None),
+            RecalcTarget::Absolute {
+                delete_after,
+                tombstone_purge_after,
+            } => (None, None, delete_after, tombstone_purge_after),
+        };
+    let (as_projection, cursor_position, cursor_id) = match &recalc.cursor {
+        RecalcCursor::Events(position) => (false, *position, None),
+        RecalcCursor::Projection(id) => (true, None, id.as_deref()),
+    };
+    let values = [
+        Value::from_i64(recalc.log_index as i64),
+        Value::from_i64(recalc.part as i64),
+        Value::build_text(recalc.request_id.clone()),
+        Value::build_text(recalc.topic.clone()),
+        Value::from_i64(as_projection as i64),
+        Value::build_text(recalc.target.mode().as_str().to_string()),
+        nullable_int(ttl_millis),
+        nullable_int(tombstone_ttl_millis),
+        nullable_int(delete_after),
+        nullable_int(tombstone_purge_after),
+        nullable_int(cursor_position.map(|(log_index, _)| log_index as i64)),
+        nullable_int(cursor_position.map(|(_, part)| part as i64)),
+        nullable_text(cursor_id),
+    ];
+    for (index, value) in values.into_iter().enumerate() {
+        stmt.bind_at(position(index + 1), value)?;
+    }
+    stmt.run_ignore_rows()
+}
+
+fn select_recalcs(
+    conn: &Conn,
+    filter: &str,
+    key: Option<Position>,
+) -> Result<Vec<OngoingRecalc>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT {RECALC_COLUMNS} FROM es_ttl_recalcs {filter}"
+    ))?)?;
+    if let Some((log_index, part)) = key {
+        stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
+        stmt.bind_at(position(2), Value::from_i64(part as i64))?;
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(recalc_at(row)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Every ongoing TTL recalculation, in log order.
+pub fn read_recalcs(conn: &Conn) -> Result<Vec<OngoingRecalc>, LimboError> {
+    select_recalcs(conn, "ORDER BY log_index, part", None)
+}
+
+/// The oldest ongoing TTL recalculation: the one the TTL loop works on next.
+pub fn first_recalc(conn: &Conn) -> Result<Option<OngoingRecalc>, LimboError> {
+    Ok(select_recalcs(conn, "ORDER BY log_index, part LIMIT 1", None)?.pop())
+}
+
+/// The ongoing TTL recalculation recorded at this position, if any.
+pub fn recalc(conn: &Conn, key: Position) -> Result<Option<OngoingRecalc>, LimboError> {
+    Ok(select_recalcs(conn, "WHERE log_index = ? AND part = ?", Some(key))?.pop())
+}
+
+/// Move the events cursor of the TTL recalculation recorded at `(log_index, part)` to `cursor`.
+pub fn set_recalc_events_cursor(
+    conn: &Conn,
+    (log_index, part): Position,
+    cursor: Position,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_ttl_recalcs SET cursor_log_index = ?, cursor_part = ? \
+          WHERE log_index = ? AND part = ? AND as_projection = 0",
+    )?)?;
+    stmt.bind_at(position(1), Value::from_i64(cursor.0 as i64))?;
+    stmt.bind_at(position(2), Value::from_i64(cursor.1 as i64))?;
+    stmt.bind_at(position(3), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(4), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Move the projection cursor of the TTL recalculation recorded at `(log_index, part)` to row
+/// `cursor`.
+pub fn set_recalc_projection_cursor(
+    conn: &Conn,
+    (log_index, part): Position,
+    cursor: &str,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_ttl_recalcs SET cursor_id = ? \
+          WHERE log_index = ? AND part = ? AND as_projection = 1",
+    )?)?;
+    stmt.bind_at(position(1), Value::build_text(cursor.to_string()))?;
+    stmt.bind_at(position(2), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(3), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Remove the TTL recalculation recorded at this position.
+pub fn delete_recalc(conn: &Conn, (log_index, part): Position) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "DELETE FROM es_ttl_recalcs WHERE log_index = ? AND part = ?",
+    )?)?;
+    stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
+    stmt.bind_at(position(2), Value::from_i64(part as i64))?;
+    stmt.run_ignore_rows()
+}
+
+/// Replace every ongoing TTL recalculation with a checkpoint's.
+pub fn replace_recalcs(conn: &Conn, recalcs: &[OngoingRecalc]) -> Result<(), LimboError> {
+    conn.execute(Sql::new("DELETE FROM es_ttl_recalcs")?)?;
+    for recalc in recalcs {
+        insert_recalc(conn, recalc)?;
+    }
+    Ok(())
+}
+
+/// An event that a TTL recalculation chunk recomputes, as [`recalc_events_page`] returns it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecalcEvent {
+    pub id: String,
+    pub position: Position,
+    /// The event's headers, JSON-encoded, from which the chunk reads its `es-ttl`.
+    pub headers: Vec<u8>,
+    pub ingested_at: i64,
+}
+
+/// The next events of `topic` that a TTL recalculation recomputes: at most `limit` events whose
+/// position is below `bound`, the `topic.changed`'s own position, and after `after`, in position
+/// order. An event stored at or after `bound` already has the new TTL, so it is left out, and so
+/// is a tombstone, which keeps the purge time that its TTL chunk gave it.
+///
+/// A plain bounded `SELECT`, served by the `(topic, log_index)` index; the caller computes each
+/// event's new `delete_after` and writes it with [`set_delete_after`].
+pub fn recalc_events_page(
+    conn: &Conn,
+    topic: &str,
+    (bound_log_index, bound_part): Position,
+    after: Option<Position>,
+    limit: u64,
+) -> Result<Vec<RecalcEvent>, LimboError> {
+    let after_clause = if after.is_some() {
+        " AND (log_index > ?5 OR (log_index = ?5 AND part > ?6))"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare(Sql::new(format!(
+        "SELECT id, log_index, part, headers, ingested_at FROM es_events \
+          WHERE topic = ?1 AND deleted_by IS NULL \
+            AND (log_index < ?2 OR (log_index = ?2 AND part < ?3)){after_clause} \
+          ORDER BY log_index, part LIMIT ?4"
+    ))?)?;
+    stmt.bind_at(position(1), Value::build_text(topic.to_string()))?;
+    stmt.bind_at(
+        position(2),
+        Value::from_i64(saturating_i64(bound_log_index)),
+    )?;
+    stmt.bind_at(position(3), Value::from_i64(bound_part as i64))?;
+    stmt.bind_at(position(4), Value::from_i64(saturating_i64(limit)))?;
+    if let Some((log_index, part)) = after {
+        stmt.bind_at(position(5), Value::from_i64(saturating_i64(log_index)))?;
+        stmt.bind_at(position(6), Value::from_i64(part as i64))?;
+    }
+    let mut out = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        out.push(RecalcEvent {
+            id: row.get::<String>(0)?,
+            position: (row.get::<i64>(1)? as u64, row.get::<i64>(2)? as u32),
+            headers: blob_at(row, 3)?,
+            ingested_at: row.get::<i64>(4)?,
+        });
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Sets event `id`'s `delete_after`, leaving the rest of its row as it is.
+pub fn set_delete_after(
+    conn: &Conn,
+    id: &str,
+    delete_after: Option<i64>,
+) -> Result<(), LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "UPDATE es_events SET delete_after = ? WHERE id = ?",
+    )?)?;
+    stmt.bind_at(position(1), nullable_int(delete_after))?;
+    stmt.bind_at(position(2), Value::build_text(id.to_string()))?;
+    stmt.run_ignore_rows()
+}
+
 /// Set one group configuration key, replacing any earlier value.
 pub fn set_config(conn: &Conn, key: &str, value: &str) -> Result<(), LimboError> {
     let mut stmt = conn.prepare(Sql::new(
@@ -1438,14 +1923,16 @@ const CHAIN_CTE: &str = "\
        WHERE e.link_key = ?2 \
     ) ";
 
-/// How many members of the chain from `root` under `link_key` are still stored.
+/// How many members of the chain from `root` under `link_key` are still stored and live.
 ///
-/// Counts stored events rather than `chain` rows, because the seed `SELECT ?1` puts the root into
-/// `chain` even once the root is gone. Spelled as the companion query in
+/// Counts live events rather than `chain` rows, because the seed `SELECT ?1` puts the root into
+/// `chain` even once the root is gone or is a tombstone. A tombstone has no link edges, so the
+/// root is the only tombstone that the walk can reach. Spelled as the companion query in
 /// `turso-conformance/tests/claim_recursive_cte_chain_delete.rs`.
 pub fn chain_count(conn: &Conn, root: &str, link_key: &str) -> Result<u64, LimboError> {
     let mut stmt = conn.prepare(Sql::new(format!(
-        "{CHAIN_CTE}SELECT count(*) FROM es_events WHERE id IN (SELECT id FROM chain)"
+        "{CHAIN_CTE}SELECT count(*) FROM es_events \
+           WHERE id IN (SELECT id FROM chain) AND deleted_by IS NULL"
     ))?)?;
     stmt.bind_at(position(1), Value::build_text(root.to_string()))?;
     stmt.bind_at(position(2), Value::build_text(link_key.to_string()))?;
@@ -1457,14 +1944,15 @@ pub fn chain_count(conn: &Conn, root: &str, link_key: &str) -> Result<u64, Limbo
     Ok(count as u64)
 }
 
-/// Delete the newest `max_events` stored members of the chain from `root` under `link_key`.
+/// Delete the newest `max_events` live members of the chain from `root` under `link_key`. A
+/// tombstoned root is left to its own TTL, so that dedup still refuses its id.
 ///
 /// The statement is the one `turso-conformance/tests/claim_recursive_cte_chain_delete.rs`
 /// measures. Newest first by `(log_index, part)`: an edge is recorded only when its target is
 /// already stored, so every member is newer than the member it links to, and what a chunk leaves
 /// behind is still connected to the root. The root goes last. `ORDER BY`/`LIMIT` sit in a
-/// subselect for the same reason as in [`chunk`]. Edges of deleted events go by `ON DELETE
-/// CASCADE`.
+/// subselect because turso's translator refuses them directly on a `DELETE`; that is the design,
+/// not a fallback. Edges of deleted events go by `ON DELETE CASCADE`.
 ///
 /// As in [`chunk`], the same subselect first finds the doomed events so that their ranges in
 /// `es_bundles` are overwritten with [`SHRED_BYTE`], and a bundle that no event points into any
@@ -1479,7 +1967,8 @@ pub fn chain_chunk(
     now: i64,
     applying: u64,
 ) -> Result<Ranges, LimboError> {
-    const DOOMED: &str = "SELECT id FROM es_events WHERE id IN (SELECT id FROM chain) \
+    const DOOMED: &str = "SELECT id FROM es_events \
+                          WHERE id IN (SELECT id FROM chain) AND deleted_by IS NULL \
                           ORDER BY log_index DESC, part DESC LIMIT ?3";
     let bind = |stmt: &mut Prepared<'_>| -> Result<(), LimboError> {
         stmt.bind_at(position(1), Value::build_text(root.to_string()))?;
@@ -1560,6 +2049,7 @@ mod tests {
             span: PartSpan::default(),
             ingested_at: 0,
             delete_after: None,
+            deleted_by: None,
         };
         let headers = event.headers.as_ptr();
 
@@ -1614,6 +2104,7 @@ mod tests {
                 span: PartSpan::default(),
                 ingested_at,
                 delete_after: None,
+                deleted_by: None,
             };
             insert(&tx, event).expect("insert");
             let bundle = BundleRow {
@@ -1737,5 +2228,52 @@ mod tests {
             ..EventRange::default()
         };
         assert_eq!(ids_in_range(&db, length_max), vec!["1.0", "2.0"]);
+    }
+
+    /// A recalculation row whose cursor is half null, or does not match the kind of topic, is a
+    /// storage error rather than a cursor that quietly restarts the recalculation.
+    #[test]
+    fn a_malformed_recalculation_cursor_is_a_conversion_error() {
+        for (as_projection, cursor_log_index, cursor_part, cursor_id, expected) in [
+            (0, "1", "NULL", "NULL", "the cursor is half null"),
+            (
+                0,
+                "NULL",
+                "NULL",
+                "'row'",
+                "the cursor does not match the kind of topic",
+            ),
+            (
+                1,
+                "1",
+                "0",
+                "NULL",
+                "the cursor does not match the kind of topic",
+            ),
+        ] {
+            let db = store_with(&[]);
+            let tx = db.blocking_begin().expect("begin");
+            tx.execute(
+                Sql::new(format!(
+                    "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) VALUES \
+                     (5, 0, 'request', 't', {as_projection}, 'relative', 1000, NULL, NULL, NULL, \
+                      {cursor_log_index}, {cursor_part}, {cursor_id})"
+                ))
+                .expect("sql"),
+            )
+            .expect("insert");
+            tx.commit().expect("commit");
+
+            let err = read_recalcs(&db.blocking_read().expect("read guard"))
+                .expect_err("a malformed cursor must not read");
+
+            match err {
+                LimboError::ConversionError(message) => assert!(
+                    message.contains(expected),
+                    "{message:?} should contain {expected:?}"
+                ),
+                other => panic!("expected a ConversionError, got {other:?}"),
+            }
+        }
     }
 }

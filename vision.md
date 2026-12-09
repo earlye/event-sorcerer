@@ -331,8 +331,12 @@ subscription starts with leave it out, and only checkpoints carry it,
 because it is state. A tombstone expires by its type's own
 `tombstoneTtlMillis` (set by `topic.created`, changed by
 `topic.changed`), counted from the delete's ingestion and independent
-of the type's `ttlMillis`; without one it is kept forever. A row that
-passes its type's `ttlMillis` becomes a tombstone too. That tombstone
+of the type's `ttlMillis`. Every topic has one: a very large value
+keeps tombstones in effect forever, and `0` keeps none, so a delete
+removes the row outright
+(`docs/adr/0023-ttl-expiry-tombstones-an-event.md`). A row that
+passes its type's `ttlMillis` becomes a tombstone too (or is removed,
+when the type's `tombstoneTtlMillis` is `0`). That tombstone
 keeps the row's own `es-source-index`, and its `tombstoneTtlMillis`
 counts from the TTL chunk that made it. Subscribers hear of it as a
 delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
@@ -341,9 +345,10 @@ delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
 **Projection writes go through RAFT consensus by default**, External
 tier included — durable and replicated like any other event. Skipping
 consensus is a per-projection-type opt-out (`consensus: required |
-bypass`, default `required`) for when latency matters more than that
-durability, and it is a fourth Durability tiers axis rather than an
-extreme point on an existing one (Durability tiers, per topic). See
+bypass | optional`, default `required`; `optional` lets each write
+choose) for when latency matters more than that durability, and it is
+a fourth Durability tiers axis rather than an extreme point on an
+existing one (Durability tiers, per topic). See
 `docs/adr/0010-topics-and-projection-types-are-one-concept.md`.
 
 <a name="two-ttls"></a>
@@ -425,10 +430,14 @@ This decomposes into at least four largely independent axes, not one:
    Same per-topic granularity as the other two axes, not a global
    setting.
 4. **Does a projection write go through RAFT consensus at all?**
-   (`consensus: required | bypass`, per projection type, default
-   `required`.) The first three axes all assume consensus happens and
-   tune *how*; this one skips it, which is why it is its own axis rather
-   than an extreme point on one of them. A bypassed write is the one
+   (`consensus: required | bypass | optional`, per projection type,
+   default `required`. Under `optional`, each write chooses with the
+   request header `es-consensus: bypass | required`, and the type
+   promises readers only what `bypass` promises; see
+   `docs/adr/0024-optional-consensus-lets-each-write-choose.md`.) The
+   first three axes all assume consensus happens and tune *how*; this
+   one skips it, which is why it is its own axis rather than an
+   extreme point on one of them. A bypassed write is the one
    stated exception to "all projection state is apply-visible"; the
    conditional-ordering guard (Projections) still orders it. The
    setting is fixed by the type's `topic.created`. A bypassed write
@@ -847,10 +856,11 @@ group needs a log; event-sourcing needs an event stream); nothing else
 gets that status just for being foundational-*feeling*. In particular,
 the topic-metadata registry itself (what `topic.created` populates)
 isn't assumed to exist either. It self-registers in the same
-bootstrap bundle with `topic.created { name: "es_topics",
-asProjection: true }`, the way any other `asProjection: true` topic
-would (Core model > Projections). It is special in one way: its name
-is reserved, and only the bootstrap bundle can declare it
+bootstrap bundle with `topic.created { name: "es.topics",
+asProjection: true, ttlMillis, tombstoneTtlMillis }`, the way any
+other `asProjection: true` topic would (Core model > Projections). It
+is special in one way: its name is reserved, and only the bootstrap
+bundle can declare it
 (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
 **Learners are intended to be fully supported, not deferred — but not
@@ -1426,7 +1436,7 @@ already has, with no new backend mechanism required:
   projectors).
 
 e982 - **Metrics as timeseries events, per group, not one shared global
-topic.** The event shape is right — `{ topic: "metrics",
+topic.** The event shape is right — `{ topic: "metrics.samples",
 raft-group-id, members-up, members-down, lag, ... }` — but each RAFT
 group should publish into its *own* metrics topic rather than all
 groups sharing one. A single shared metrics topic needs one
@@ -2171,7 +2181,7 @@ its required `acks` link, and the **consumer** that sent it in the
 required header `es-consumer`.
 `apply()` raises that consumer's row in the reserved projection type
 `es.consumers` to the acked event's position; a nack does not move it
-(`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
+(`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`).
 
 **Demuxing a bundle is governed by two independent, orthogonal knobs —
 not one combined policy** (matching this vision's existing practice of

@@ -268,6 +268,9 @@ impl NetworkConnection {
     }
 
     /// One connection's stream: the header document, the events past `after`, the end document.
+    // Both `Attempt` variants hold openraft's large `StreamingError`; `full_snapshot` returns it
+    // unboxed.
+    #[allow(clippy::result_large_err)]
     async fn stream_checkpoint(
         &self,
         vote: &Vote<NodeId>,
@@ -342,6 +345,8 @@ impl NetworkConnection {
 
     /// Sends `source`'s checkpoint, resuming on a new connection each time one drops, for as long
     /// as each connection gets the follower further.
+    // The error type is fixed by openraft's `full_snapshot`, which this feeds.
+    #[allow(clippy::result_large_err)]
     async fn send_checkpoint(
         &self,
         vote: Vote<NodeId>,
@@ -657,6 +662,8 @@ mod tests {
                             Ok(0) | Err(_) => break,
                             Ok(n) => n,
                         };
+                        // `try_update` replaces `fetch_update` but is not stable on rust-version 1.90.
+                        #[allow(deprecated)]
                         if sent + n > limit
                             && counter
                                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |done| {

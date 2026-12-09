@@ -6,7 +6,7 @@ Split out of durable consumers
 (`issues/resolved/resolved-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`,
 grill of 2026-12-07). There, every ack goes through `es.acks` and
 `apply()` derives the consumer's position from it
-(`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
+(`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`).
 `vision.md#per-subscription-ack-durability` asks for a cheaper path for
 a consumer that tolerates redelivery: a bare ack (no follow-ons) that
 updates the position without being logged.

@@ -71,6 +71,16 @@ implementation, not further grilling.
   This fits `vision.md#authn-authz-design`: the SDK can still define
   the `SecurityContext` type, while the wrapper layer is what accepts
   and enforces it.
+- **Bypassing consensus on one write may need its own permission.**
+  Handed over from
+  `issue-01a22ad3-...-per-write-consensus-bypass-opt-out.md`
+  (2026-12-07). A projection type with `consensus: optional` lets each
+  write ask to bypass consensus with the request header
+  `es-consensus: bypass`
+  (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`).
+  Today anyone who can write to such a type can bypass consensus on
+  any write to it. Decide here whether asking for a bypass should
+  need a permission beyond write access to the type.
 
 ## Grill Log
 

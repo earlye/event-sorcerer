@@ -1,7 +1,7 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
-//! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_group_config`,
-//! `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the group db
-//! (`turso_db`).
+//! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_ttl_recalcs`,
+//! `es_group_config`, `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the
+//! group db (`turso_db`).
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
@@ -45,6 +45,7 @@ use crate::storage::demux;
 use crate::storage::event_store;
 use crate::storage::event_store::EventRange;
 use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
@@ -73,6 +74,7 @@ pub const TABLES: &[&str] = &[
     event_store::EVENTS_TABLE,
     event_store::LINK_EDGES_TABLE,
     event_store::PURGES_TABLE,
+    event_store::RECALCS_TABLE,
     event_store::GROUP_CONFIG_TABLE,
     event_store::STAGING_TABLE,
     event_store::STAGING_BUNDLES_TABLE,
@@ -193,11 +195,18 @@ impl StateMachineStore {
         Ok(stored)
     }
 
-    /// Stores rows of bypassed writes that the leader pushed, through the ordering guard and
-    /// without recomputing anything, in one transaction, and announces each row that won the
-    /// guard once it commits. A row whose type has no table here, because this member has not
-    /// applied the type's `topic.created`, stores none of them: the error names the type, and
-    /// this member lacks the rows until it next installs a checkpoint.
+    /// Stores rows of bypassed writes that the leader pushed, in one transaction, through the
+    /// ordering guard. It announces each row that won the guard once it commits. A row whose
+    /// type has no table here, because this member has not applied the type's `topic.created`,
+    /// stores none of them: the error names the type, and this member lacks the rows until it
+    /// next installs a checkpoint.
+    ///
+    /// The only thing it recomputes is whether the type keeps tombstones, from this member's
+    /// registry. A push is not ordered against the log, so while a `topic.changed` that moves
+    /// `tombstoneTtlMillis` between `0` and a positive value has applied on one member and not
+    /// the other, a pushed delete can leave a tombstone on one and no row on the other. ADR 0020
+    /// already accepts that pushed rows can differ between members until the member next
+    /// installs a checkpoint, which may not happen soon.
     pub(crate) async fn store_pushed(
         &self,
         rows: Vec<(ProjectionType, ProjectionRow)>,
@@ -211,7 +220,8 @@ impl StateMachineStore {
                     "projection type {projection_type} has no table on this member"
                 )));
             }
-            if projection::upsert_row(&tx, &projection_type, row.clone())? {
+            let tombstone_ttl_millis = registry::tombstone_ttl_millis(&tx, projection_type.name())?;
+            if projection::write_row(&tx, &projection_type, row.clone(), tombstone_ttl_millis)? {
                 writes.push(ProjectionWrite::stored(projection_type, row, true));
             }
         }
@@ -226,8 +236,9 @@ impl StateMachineStore {
         self.receiving.clone().lock_owned().await
     }
 
-    /// Every stored event, in position order — what tests poll to confirm
-    /// convergence, and the state a checkpoint carries.
+    /// Every live event, in position order: what tests poll to confirm convergence. Tombstones
+    /// are left out, although a checkpoint carries them; `event_store::read_page` returns every
+    /// row.
     pub async fn read_events(&self) -> anyhow::Result<Vec<StoredEvent>> {
         let conn = self.db.read().await?;
         event_store::read_all(&conn).map_err(anyhow::Error::from)
@@ -318,6 +329,18 @@ impl StateMachineStore {
     pub async fn first_purge(&self) -> anyhow::Result<Option<OngoingPurge>> {
         let conn = self.db.read().await?;
         event_store::first_purge(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// Every ongoing TTL recalculation, in log order.
+    pub async fn read_recalcs(&self) -> anyhow::Result<Vec<OngoingRecalc>> {
+        let conn = self.db.read().await?;
+        event_store::read_recalcs(&conn).map_err(anyhow::Error::from)
+    }
+
+    /// The oldest ongoing TTL recalculation: the TTL loop's read, advisory like [`Self::probe`].
+    pub async fn first_recalc(&self) -> anyhow::Result<Option<OngoingRecalc>> {
+        let conn = self.db.read().await?;
+        event_store::first_recalc(&conn).map_err(anyhow::Error::from)
     }
 
     /// The whole group configuration, as applied so far on this member.
@@ -670,8 +693,8 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         )))
     }
 
-    /// Swaps the staged events and projection rows in, with the purges, config and meta, in one
-    /// transaction.
+    /// Swaps the staged events and projection rows in, with the purges, recalculations, config and
+    /// meta, in one transaction.
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<NodeId, Node>,
@@ -695,6 +718,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         event_store::replace_all_from_staging(&tx).map_err(to_io)?;
         clear_staged(&tx).map_err(unbox)?;
         event_store::replace_purges(&tx, &received.purges).map_err(to_io)?;
+        event_store::replace_recalcs(&tx, &received.recalcs).map_err(to_io)?;
         event_store::replace_config(&tx, &received.config).map_err(to_io)?;
         if let Some(log_id) = &meta.last_log_id {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
@@ -1690,6 +1714,124 @@ pub(crate) mod tests {
         assert_eq!(edges(&target).await, expected);
     }
 
+    /// Every `es_events` row of `store`, tombstones included, in position order.
+    async fn event_rows(store: &StateMachineStore) -> Vec<event_store::EventRow> {
+        let conn = store.db.read().await.expect("read guard");
+        event_store::read_page(&conn, event_store::EVENTS_TABLE, None, u64::MAX).expect("rows")
+    }
+
+    /// A store whose one event, id `[7; 16]`, has expired into a tombstone.
+    async fn store_with_event_tombstone() -> StateMachineStore {
+        let mut source = open(&scratch_storage());
+        let declare = leader_stamped(vec![
+            control(
+                uuid::Uuid::nil(),
+                crate::group_config::GROUP_CREATED,
+                serde_json::json!({}),
+            ),
+            control(
+                uuid::Uuid::from_bytes([100; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": crate::topic::REGISTRY_TYPE,
+                    "asProjection": true,
+                    "ttlMillis": 0,
+                    "tombstoneTtlMillis": 0,
+                }),
+            ),
+            control(
+                uuid::Uuid::from_bytes([101; 16]),
+                crate::topic::TOPIC_CREATED,
+                serde_json::json!({
+                    "name": "snapshot-test",
+                    "ttlMillis": 10,
+                    "tombstoneTtlMillis": 60_000,
+                }),
+            ),
+        ]);
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::EVENTS_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::events(10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "1000100");
+        source
+            .apply([
+                entry(1, declare),
+                entry(2, leader_stamped(vec![event(7, "expires")])),
+                entry(3, bundle::encode(&chunk)),
+            ])
+            .await
+            .expect("apply");
+        source
+    }
+
+    /// An event tombstone is state: a checkpoint carries it, although its bytes are shredded, so
+    /// the member that installs it still refuses the expired event's id.
+    #[tokio::test]
+    async fn event_tombstones_round_trip_through_a_checkpoint() {
+        let mut source = store_with_event_tombstone().await;
+        let rows = event_rows(&source).await;
+        let tombstone = rows.last().expect("the tombstone");
+        assert_eq!(tombstone.id, uuid::Uuid::from_bytes([7; 16]).to_string());
+        assert_eq!(
+            tombstone.deleted_by.as_deref(),
+            Some(bundle::ES_TTL_TIME_CHECK)
+        );
+
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+
+        assert_eq!(event_rows(&target).await, rows);
+        assert_eq!(
+            target.read_events().await.expect("read"),
+            source.read_events().await.expect("read")
+        );
+        let responses = target
+            .apply([entry(4, leader_stamped(vec![event(7, "again")]))])
+            .await
+            .expect("apply");
+        assert_eq!(responses[0].parts[0].outcome, Outcome::Duplicate);
+    }
+
+    /// A tombstone's bytes are shredded, so its document must name its id, topic and kind, and
+    /// carry its deadline. A tombstone document that lacks any of them is refused as malformed.
+    #[tokio::test]
+    async fn malformed_event_tombstones_are_refused() {
+        let mut source = store_with_event_tombstone().await;
+        let (_, view) = checkpoint_of(&mut source).await;
+        let whole = String::from_utf8(stream_bytes(&view, None).await).expect("text events");
+        let tombstone = whole
+            .find("es-meta-event-deleted-by")
+            .expect("a tombstone document");
+        let line_of = |name: &str| {
+            let start = whole[..tombstone]
+                .rfind(name)
+                .unwrap_or_else(|| tombstone + whole[tombstone..].find(name).expect("the header"));
+            let end = start + whole[start..].find("\r\n").expect("a line end") + 2;
+            whole[start..end].to_string()
+        };
+        let target = open(&scratch_storage());
+        for name in [
+            "es-meta-event-id:",
+            "es-meta-event-topic:",
+            "es-meta-event-kind:",
+            "es-meta-delete-after:",
+        ] {
+            let tampered = whole.replacen(&line_of(name), "", 1);
+            let err = target
+                .receive_checkpoint(arriving(tampered.as_bytes(), false))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a tombstone without {name} was accepted"));
+            assert!(matches!(err, ReceiveError::Malformed(_)), "{name}: {err}");
+            assert!(
+                err.to_string().contains(name.trim_end_matches(':')),
+                "{name}: {err}"
+            );
+        }
+    }
+
     fn evict_request(n: u8, root: u8) -> Part<'static> {
         crate::evict::request_bundle(
             uuid::Uuid::from_bytes([n; 16]).to_string(),
@@ -1914,8 +2056,13 @@ pub(crate) mod tests {
     }
 
     /// A bootstrap bundle that declares the registry and `widgets`, a projection type with
-    /// `consensus: bypass` and a TTL of one minute.
+    /// `consensus: bypass` and a TTL of one minute, whose tombstones are kept in effect forever.
     fn declaring_bypassed_widgets() -> Vec<u8> {
+        declaring_bypassed_widgets_with(i64::MAX)
+    }
+
+    /// [`declaring_bypassed_widgets`], with `widgets` declared with `tombstone_ttl_millis`.
+    fn declaring_bypassed_widgets_with(tombstone_ttl_millis: i64) -> Vec<u8> {
         leader_stamped(vec![
             control(
                 uuid::Uuid::nil(),
@@ -1925,7 +2072,12 @@ pub(crate) mod tests {
             control(
                 uuid::Uuid::from_bytes([100; 16]),
                 crate::topic::TOPIC_CREATED,
-                serde_json::json!({ "name": crate::topic::REGISTRY_TYPE, "asProjection": true }),
+                serde_json::json!({
+                    "name": crate::topic::REGISTRY_TYPE,
+                    "asProjection": true,
+                    "ttlMillis": 0,
+                    "tombstoneTtlMillis": 0,
+                }),
             ),
             control(
                 uuid::Uuid::from_bytes([101; 16]),
@@ -1934,6 +2086,7 @@ pub(crate) mod tests {
                     "name": "widgets",
                     "asProjection": true,
                     "ttlMillis": 60_000,
+                    "tombstoneTtlMillis": tombstone_ttl_millis,
                     "consensus": "bypass",
                 }),
             ),
@@ -2122,6 +2275,9 @@ pub(crate) mod tests {
                 body: format!("widget {n} at {source_index}").into_bytes(),
                 delete_after: Some(42),
                 deleted_by: None,
+                upserted_at: 42,
+                upserted_log_index: 1,
+                upserted_part: 0,
             }
         };
         let tombstone = ProjectionRow::tombstone(
@@ -2129,6 +2285,11 @@ pub(crate) mod tests {
             7,
             "deleter",
             None,
+            crate::storage::projection::WrittenBy {
+                at: 42,
+                log_index: 1,
+                part: 1,
+            },
             true,
         );
 
@@ -2183,6 +2344,76 @@ pub(crate) mod tests {
         );
     }
 
+    /// When the follower's registry gives the type a tombstone TTL of `0`, a pushed delete that
+    /// wins the guard removes the row and keeps no tombstone. It is still announced as a
+    /// bypassed delete, and nothing then refuses a stale upsert.
+    #[tokio::test]
+    async fn a_follower_keeps_no_pushed_tombstone_for_a_type_that_keeps_none() {
+        let mut store = open(&scratch_storage());
+        store
+            .apply([entry(1, declaring_bypassed_widgets_with(0))])
+            .await
+            .expect("apply");
+        let widgets = ProjectionType::new("widgets").expect("name");
+        let live = |source_index: u64| {
+            let mut headers = Headers::new();
+            crate::storage::projection::mark_bypassed(&mut headers);
+            ProjectionRow {
+                id: uuid::Uuid::from_bytes([1; 16]).to_string(),
+                source_index,
+                headers: serde_json::to_vec(&headers).expect("headers"),
+                body: format!("widget at {source_index}").into_bytes(),
+                delete_after: Some(42),
+                deleted_by: None,
+                upserted_at: 42,
+                upserted_log_index: 1,
+                upserted_part: 0,
+            }
+        };
+        let tombstone = ProjectionRow::tombstone(
+            uuid::Uuid::from_bytes([1; 16]).to_string(),
+            7,
+            "deleter",
+            None,
+            crate::storage::projection::WrittenBy {
+                at: 42,
+                log_index: 1,
+                part: 1,
+            },
+            true,
+        );
+        store
+            .store_pushed(vec![(widgets.clone(), live(5))])
+            .await
+            .expect("store")
+            .expect("stored");
+        let mut feed = store.projection_writes();
+
+        store
+            .store_pushed(vec![(widgets.clone(), tombstone.clone())])
+            .await
+            .expect("store")
+            .expect("stored");
+        assert_eq!(rows_of(&store, "widgets").await, Some(vec![]));
+        assert_eq!(
+            drain(&mut feed),
+            vec![ProjectionWrite::Deleted {
+                projection_type: widgets.clone(),
+                id: tombstone.id.clone(),
+                source_index: 7,
+                deleted_by: "deleter".to_string(),
+                bypassed: true,
+            }]
+        );
+
+        store
+            .store_pushed(vec![(widgets.clone(), live(6))])
+            .await
+            .expect("store")
+            .expect("stored");
+        assert_eq!(rows_of(&store, "widgets").await, Some(vec![live(6)]));
+    }
+
     /// A bootstrap bundle that declares the registry, and `projection_types` after it.
     fn declaring(projection_types: &[&str]) -> Vec<u8> {
         let mut parts = vec![
@@ -2194,17 +2425,140 @@ pub(crate) mod tests {
             control(
                 uuid::Uuid::from_bytes([100; 16]),
                 crate::topic::TOPIC_CREATED,
-                serde_json::json!({ "name": crate::topic::REGISTRY_TYPE, "asProjection": true }),
+                serde_json::json!({
+                    "name": crate::topic::REGISTRY_TYPE,
+                    "asProjection": true,
+                    "ttlMillis": 0,
+                    "tombstoneTtlMillis": 0,
+                }),
             ),
         ];
         for (n, name) in projection_types.iter().enumerate() {
             parts.push(control(
                 uuid::Uuid::from_bytes([101 + n as u8; 16]),
                 crate::topic::TOPIC_CREATED,
-                serde_json::json!({ "name": name, "asProjection": true, "ttlMillis": 60_000 }),
+                serde_json::json!({
+                    "name": name,
+                    "asProjection": true,
+                    "ttlMillis": 60_000,
+                    "tombstoneTtlMillis": i64::MAX,
+                }),
             ));
         }
         leader_stamped(parts)
+    }
+
+    /// A `topic.changed` of `name`, with `recalculate_existing`.
+    fn recalculating(n: u8, name: &str, recalculate_existing: serde_json::Value) -> Part<'static> {
+        control(
+            uuid::Uuid::from_bytes([n; 16]),
+            crate::topic::TOPIC_CHANGED,
+            serde_json::json!({
+                "name": name,
+                "ttlMillis": 1_000,
+                "recalculateExisting": recalculate_existing,
+            }),
+        )
+    }
+
+    /// An upsert of row `n` of `widgets`.
+    fn upserted_widget(n: u8) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(
+            bundle::ES_EVENT_KIND,
+            crate::topic::PROJECTION_ENTRY_UPSERTED,
+        );
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, "widgets");
+        headers.push(bundle::ES_SOURCE_INDEX, "1");
+        Part::new(headers, b"{}".to_vec())
+    }
+
+    /// A checkpoint taken mid-recalculation must carry the `es_ttl_recalcs` row with its cursor,
+    /// as it carries an ongoing purge: otherwise the member that installs it would never finish
+    /// the recalculation as leader, and its table would differ from every other member's.
+    #[tokio::test]
+    async fn an_ongoing_ttl_recalculation_survives_a_checkpoint_install() {
+        let chunk = |log_index: u64| {
+            let mut bundle = crate::ttl::recalc_chunk_bundle(
+                GroupId::nil(),
+                &crate::ttl::TtlRecalcChunkBody {
+                    recalc_log_index: log_index,
+                    recalc_part: 0,
+                    max_rows: 1,
+                },
+            );
+            bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+            bundle::encode(&bundle)
+        };
+        let mut source = open(&scratch_storage());
+        let responses = source
+            .apply([
+                entry(1, declaring(&["widgets"])),
+                entry(
+                    2,
+                    leader_stamped(vec![upserted_widget(1), upserted_widget(2)]),
+                ),
+                entry(
+                    3,
+                    leader_stamped(vec![recalculating(
+                        3,
+                        "widgets",
+                        serde_json::json!({ "mode": "absolute", "deleteAfter": 5 }),
+                    )]),
+                ),
+                entry(4, chunk(3)),
+                // An events topic too, whose cursor is a position.
+                entry(5, leader_stamped(vec![event(20, "a"), event(21, "b")])),
+                entry(
+                    6,
+                    leader_stamped(vec![recalculating(
+                        6,
+                        "snapshot-test",
+                        serde_json::json!({ "mode": "absolute", "deleteAfter": 5 }),
+                    )]),
+                ),
+                entry(7, chunk(6)),
+            ])
+            .await
+            .expect("apply");
+        assert_eq!(responses[2].parts[0].outcome, Outcome::Applied);
+        assert_eq!(responses[5].parts[0].outcome, Outcome::Applied);
+        let expected = source.read_recalcs().await.expect("read recalcs");
+        let positions: Vec<_> = expected.iter().map(|r| (r.log_index, r.part)).collect();
+        assert_eq!(positions, vec![(3, 0), (6, 0)]);
+        assert_eq!(
+            expected[0].cursor,
+            crate::storage::event_store::RecalcCursor::Projection(Some(
+                uuid::Uuid::from_bytes([1; 16]).to_string()
+            )),
+            "the first chunk moved the projection cursor"
+        );
+        assert_eq!(
+            expected[1].cursor,
+            crate::storage::event_store::RecalcCursor::Events(Some((5, 0))),
+            "the first chunk moved the events cursor"
+        );
+
+        // The target starts with a recalculation of its own, which the install must replace.
+        let mut target = open(&scratch_storage());
+        target
+            .apply([
+                entry(1, declaring(&["gadgets"])),
+                entry(
+                    2,
+                    leader_stamped(vec![recalculating(
+                        9,
+                        "gadgets",
+                        serde_json::json!({ "mode": "relative" }),
+                    )]),
+                ),
+            ])
+            .await
+            .expect("apply target");
+        send(&mut source, &mut target).await;
+
+        assert_eq!(target.read_recalcs().await.expect("read recalcs"), expected);
     }
 
     /// Widget `n`, a tombstone when `n` is 5.
@@ -2219,6 +2573,9 @@ pub(crate) mod tests {
             body: format!("{{\"widget\":{n}}}").into_bytes(),
             delete_after,
             deleted_by: (n == 5).then(|| uuid::Uuid::from_bytes([n; 16]).to_string()),
+            upserted_at: i64::from(n) * 1_000,
+            upserted_log_index: u64::from(n) * 10,
+            upserted_part: u32::from(n),
         }
     }
 
@@ -2339,7 +2696,7 @@ pub(crate) mod tests {
                 .lookup_topic("widgets")
                 .await
                 .expect("lookup")
-                .and_then(|entry| entry.ttl_millis),
+                .map(|entry| entry.ttl_millis),
             Some(60_000)
         );
         assert_eq!(target.staged_checkpoint().await.expect("staged"), None);

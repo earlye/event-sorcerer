@@ -13,14 +13,16 @@
 
 use std::fmt;
 
-/// Declares a topic: `{ name, asProjection?, ttlMillis?, tombstoneTtlMillis?, consensus? }`,
-/// published on the group-topic. `tombstoneTtlMillis` and `consensus` are allowed only with
-/// `asProjection: true`.
+/// Declares a topic: `{ name, asProjection?, ttlMillis, tombstoneTtlMillis, consensus? }`,
+/// published on the group-topic. Both TTLs are required on every topic. `consensus: "bypass"` is
+/// allowed only with `asProjection: true`.
 pub const TOPIC_CREATED: &str = "topic.created";
 
-/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis? }`, published on the
-/// group-topic. A `null` `ttlMillis` clears the TTL. An absent `tombstoneTtlMillis` keeps the
-/// tombstone TTL and a `null` one clears it; it is allowed only on a projection type.
+/// Changes a declared topic's TTLs: `{ name, ttlMillis, tombstoneTtlMillis?,
+/// recalculateExisting? }`, published on the group-topic. An absent `tombstoneTtlMillis` leaves the
+/// topic's tombstone TTL unchanged. Neither TTL can be removed, so neither may be `null`. A
+/// [`crate::topic::RecalculateExisting`] also changes the `delete_after` of the rows already
+/// stored, through [`TOPIC_TTL_RECALC_CHUNK`] entries.
 pub const TOPIC_CHANGED: &str = "topic.changed";
 
 /// Replaces the row for its `es-id` in its `es-topic`'s projection table, under the
@@ -40,6 +42,14 @@ pub const PROJECTION_ENTRY_TTL_CHUNK: &str = "projection-entry.ttl_chunk";
 /// TTL eviction from the event store. Produced only by the cluster; applied and discarded, never
 /// stored.
 pub const EVENTS_TTL_CHUNK: &str = "events.ttl_chunk";
+
+/// One bounded step of an ongoing TTL recalculation, which a `topic.changed` with
+/// `recalculateExisting` starts. Produced only by the cluster; applied and discarded, never
+/// stored, like an eviction chunk.
+pub const TOPIC_TTL_RECALC_CHUNK: &str = "topic.ttl_recalc_chunk";
+
+/// Written on the group-topic by the recalculation chunk that finishes its recalculation. Stored.
+pub const TOPIC_TTL_RECALC_COMPLETED: &str = "topic.ttl_recalc_completed";
 
 /// A chain purge request: purge one chain. Stored.
 pub const EVENTS_EVICT_IMMEDIATELY: &str = "events.evict_immediately";
@@ -69,13 +79,21 @@ pub const METRICS_SAMPLED: &str = "metrics.sampled";
 /// Published only on [`ACKS_TOPIC`], with an empty body, and naming the consumer that sent it in
 /// [`crate::ES_CONSUMER`]. Applying it raises that consumer's position in
 /// [`crate::topic::CONSUMERS_TYPE`] to the acked event's
-/// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
+/// (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`).
 pub const ACK: &str = "ack";
 
 /// A subscriber's report that it did not handle the event that the part's [`ACKED_LINK`] link
 /// names. Published only on [`ACKS_TOPIC`], and naming its consumer, like [`ACK`]. It does not
 /// move the consumer's position.
 pub const NACK: &str = "nack";
+
+/// The reserved topic that eviction requests, progress and completion events are stored in, and
+/// the label on an eviction chunk (`event_sorcerer_sdk::evict`).
+///
+/// Unlike the label on a TTL chunk (`event_sorcerer_sdk::ttl::chunk_bundle`), this one names a
+/// real stream: the request is the lasting record of a purge once its ongoing-purges row is gone,
+/// and the topic's retention governs it.
+pub const EVICT_TOPIC: &str = "es.evict";
 
 /// The reserved topic, in every group, that [`ACK`] and [`NACK`] events are stored in. It accepts
 /// no other kind. Gate 1 enforces both directions ([`crate::validate::gate_one`]). Like the evict
@@ -123,6 +141,10 @@ pub enum SystemKind {
     ProjectionEntryTtlChunk,
     /// [`EVENTS_TTL_CHUNK`]
     EventsTtlChunk,
+    /// [`TOPIC_TTL_RECALC_CHUNK`]
+    TopicTtlRecalcChunk,
+    /// [`TOPIC_TTL_RECALC_COMPLETED`]
+    TopicTtlRecalcCompleted,
     /// [`EVENTS_EVICT_IMMEDIATELY`]
     EventsEvictImmediately,
     /// [`EVENTS_EVICT_CHUNK`]
@@ -145,13 +167,15 @@ pub enum SystemKind {
 
 impl SystemKind {
     /// Every system kind.
-    pub const ALL: [SystemKind; 15] = [
+    pub const ALL: [SystemKind; 17] = [
         SystemKind::TopicCreated,
         SystemKind::TopicChanged,
         SystemKind::ProjectionEntryUpserted,
         SystemKind::ProjectionEntryDeleted,
         SystemKind::ProjectionEntryTtlChunk,
         SystemKind::EventsTtlChunk,
+        SystemKind::TopicTtlRecalcChunk,
+        SystemKind::TopicTtlRecalcCompleted,
         SystemKind::EventsEvictImmediately,
         SystemKind::EventsEvictChunk,
         SystemKind::EventsEvictProgress,
@@ -172,6 +196,8 @@ impl SystemKind {
             SystemKind::ProjectionEntryDeleted => PROJECTION_ENTRY_DELETED,
             SystemKind::ProjectionEntryTtlChunk => PROJECTION_ENTRY_TTL_CHUNK,
             SystemKind::EventsTtlChunk => EVENTS_TTL_CHUNK,
+            SystemKind::TopicTtlRecalcChunk => TOPIC_TTL_RECALC_CHUNK,
+            SystemKind::TopicTtlRecalcCompleted => TOPIC_TTL_RECALC_COMPLETED,
             SystemKind::EventsEvictImmediately => EVENTS_EVICT_IMMEDIATELY,
             SystemKind::EventsEvictChunk => EVENTS_EVICT_CHUNK,
             SystemKind::EventsEvictProgress => EVENTS_EVICT_PROGRESS,

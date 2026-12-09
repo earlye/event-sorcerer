@@ -6,12 +6,19 @@ The topic registry is the projection type that `topic.created` and
 mapping as every other projection type. The `es_` prefix is reserved
 for core names, so no user projection type may use it; `es_topics` is
 the only projection type under that prefix. A
-`topic.created { name: "es_topics", asProjection: true }` is Applied
+`topic.created { name: "es_topics", asProjection: true, ... }` is Applied
 only in the group's first application entry, which is normally its
 bootstrap bundle. Everywhere else it is Rejected. An application entry
 is a RAFT entry that carries a bundle. Blank entries and membership
 entries are not application entries, so the entries that
 `initialize()` and leader elections write do not count.
+
+Amended by `docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md`:
+the registry is now `es.topics`, in the core's namespace `es`, and its
+table is `"es.topics_projections"`, a quoted identifier. The `es_`
+prefix stays reserved, to protect core table names such as
+`es_events`. The rest of this ADR still says `es_topics`; read it as
+`es.topics`.
 
 We chose this over the earlier design, where the registry was an
 ordinary topic named `topics`. Under that design, any user could take

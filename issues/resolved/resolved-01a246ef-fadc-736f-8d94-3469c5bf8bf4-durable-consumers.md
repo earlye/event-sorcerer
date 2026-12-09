@@ -33,7 +33,7 @@ the server remembers across connections.
    position and raise the row to it if higher. A nack does not move
    it; an ack of an event not in the log changes nothing. Row body
    `{ "index": <u64>, "part": <u32> }`; `es-source-index` is the ack's
-   log index. ADR 0021.
+   log index. ADR 0025.
 4. **Access.** Readable like any projection (`GET`, `projections`
    subscriptions). Only `apply()` writes it: Gate 1 rejects every part
    on `es.consumers`, and every `topic.created`/`topic.changed` that
@@ -113,7 +113,7 @@ the server remembers across connections.
   position is the highest acked group-log position and only moves
   forward; a nack does not move it; an ack of an event not in the log
   changes nothing. Recorded as
-  `docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`.
+  `docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`.
 - Q: Can a bare ack skip `es.acks` and update the position directly?
   — A: Not in this issue; every ack goes through `es.acks`. The cheap
   path (a bare ack becomes a bypassed write to the consumer's

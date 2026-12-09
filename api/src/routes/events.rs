@@ -20,7 +20,8 @@
 //!   one the duplicate named; the position names the stored copy's own topic. A caller that sends
 //!   `es-get-duplicate-position: false` on the outer message skips that read and gets no position
 //!   on a duplicate. It is also absent when the stored copy has gone by the time it is read, such
-//!   as when it was evicted in between. Never on `rejected`, including every part of an atomic
+//!   as when it was evicted in between, and when the stored copy has expired and only its
+//!   tombstone remains (ADR 0023). Never on `rejected`, including every part of an atomic
 //!   bundle that rolled back.
 //!
 //! The status is 200 whenever the entry committed and its response could be built, even if parts
@@ -29,12 +30,16 @@
 //! limits, the allow-list, Gate 1) is a 400, or a 413 for a body over the transport limit, and
 //! nothing reaches the RAFT log. A member that is not the leader answers 503.
 //!
-//! A bundle of projection writes to types registered with `consensus: bypass` is a bypassed
-//! write (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`): the leader stores
-//! it without proposing it and answers once it has committed locally, with the same response
-//! parts. Like a consensus write, it must go to the leader, and any other member answers 503. A
-//! bundle that mixes such parts with any other part is a 400 that names the bypass parts, even
-//! with `es-atomic: false`.
+//! A bundle of projection writes that each bypass consensus is a bypassed write
+//! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). A write bypasses when
+//! its type is registered with `consensus: bypass`, or with `consensus: optional` and the write
+//! carries `es-consensus: bypass`
+//! (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). The leader stores a bypassed
+//! write without proposing it and answers once it has committed locally, with the same response
+//! parts. Like a consensus write, it must go to the leader, and any other member answers 503. On
+//! the leader, a bundle that mixes such parts with any other part is a 400 that names the bypass
+//! parts, even with `es-atomic: false`, and so is `es-consensus` on a write whose type is not
+//! `optional`.
 //!
 //! `es-get-duplicate-position` stays in the replicated entry, as `es-atomic` does. It is an outer
 //! header, so no stored event carries it, and `apply()` ignores it.

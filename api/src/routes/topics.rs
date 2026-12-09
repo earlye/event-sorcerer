@@ -8,8 +8,9 @@
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}` returns one event as its envelope: the
 //!   stored part's `es-*` headers (and its own `Content-Type`, if it had one) as response
 //!   headers, and its raw payload as the body. 404 when the topic does not hold that id, whether
-//!   it was never published or has been evicted. An event past its `delete_after` is still
-//!   returned until a TTL chunk removes it.
+//!   it was never published, has expired or has been evicted. An event past its `delete_after`
+//!   is still returned until a TTL chunk turns it into a tombstone or removes it, and a
+//!   tombstone is never returned (ADR 0023).
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}/entry/{id}/links` returns the events that link to
 //!   that event, under any link key, as a `multipart/mixed` bundle in position order. It returns
 //!   one part per link to that event: a source that links under two keys appears twice, once with
@@ -47,7 +48,7 @@
 //!
 //! Each row is shaped like the `projection-entry.upserted` that wrote it: `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.upserted` and `es-source-index`, then the stored envelope
-//! headers, then the stored body (`upserted_part`). The registry's rows, `es_topics`, are written
+//! headers, then the stored body (`upserted_part`). The registry's rows, `es.topics`, are written
 //! by the topic control events rather than by an upsert, and are shaped the same way. `after` on
 //! an ordinary topic is a 400.
 //!

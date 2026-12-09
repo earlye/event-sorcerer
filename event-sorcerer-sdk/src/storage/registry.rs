@@ -1,23 +1,23 @@
-//! The topic registry: the projection type `es_topics`, whose table `es_topics_projections`
+//! The topic registry: the projection type `es.topics`, whose table `"es.topics_projections"`
 //! holds one row per declared topic. `topic.created`, `topic.changed` and auto-create on publish
 //! write it, inside `apply()` (`crate::storage::demux`).
 //!
 //! The registry is **loaded** exactly when its table exists. Applying
-//! `topic.created { name: "es_topics", asProjection: true }`, which only the group's first
+//! `topic.created { name: "es.topics", asProjection: true }`, which only the group's first
 //! application entry may carry, creates the table and writes the registry's own row in the same
 //! `apply()`, so every member agrees on whether it is loaded at every log index. See
 //! `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
 //!
 //! A row's id is the topic's name, and its body is the JSON document
-//! `{ "name", "asProjection", "ttlMillis", "tombstoneTtlMillis"?, "consensus"? }` (`RegistryRow`).
+//! `{ "name", "asProjection", "ttlMillis", "tombstoneTtlMillis", "consensus"? }` (`RegistryRow`).
 
 use serde::{Deserialize, Serialize};
 use turso_core::LimboError;
 
 use crate::storage::event_store::table_exists;
-use crate::storage::projection::{self, ProjectionRow, ProjectionWrite};
+use crate::storage::projection::{self, ProjectionRow, ProjectionWrite, WrittenBy};
 use crate::storage::turso_db::Conn;
-use crate::topic::{Consensus, ProjectionType, CONSUMERS_TYPE, REGISTRY_TABLE};
+use crate::topic::{Consensus, ProjectionTable, ProjectionType, CONSUMERS_TYPE, REGISTRY_TABLE};
 
 /// A registry row's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,12 +25,8 @@ use crate::topic::{Consensus, ProjectionType, CONSUMERS_TYPE, REGISTRY_TABLE};
 pub(crate) struct RegistryRow {
     pub name: String,
     pub as_projection: bool,
-    /// `None` means the topic has no TTL of its own.
-    pub ttl_millis: Option<i64>,
-    /// How long a projection type keeps a tombstone; `None` means forever. Only a projection
-    /// type has one, and the body leaves it out when it is `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tombstone_ttl_millis: Option<i64>,
+    pub ttl_millis: i64,
+    pub tombstone_ttl_millis: i64,
     /// Left out of the body when it is [`Consensus::Required`].
     #[serde(default, skip_serializing_if = "Consensus::is_required")]
     pub consensus: Consensus,
@@ -43,24 +39,38 @@ pub struct TopicEntry {
     /// The projection type, when the topic is one. Its [`ProjectionType::table`] is the table
     /// that holds the type's rows.
     pub projection_type: Option<ProjectionType>,
-    /// The topic's TTL in milliseconds, `None` meaning none.
-    pub ttl_millis: Option<i64>,
-    /// How long a tombstone of the projection type is kept, in milliseconds, `None` meaning
-    /// forever. Independent of `ttl_millis`.
-    pub tombstone_ttl_millis: Option<i64>,
-    /// Whether writes to the projection type skip the RAFT log. Always
+    /// The topic's TTL in milliseconds.
+    pub ttl_millis: i64,
+    /// How long a tombstone of the topic is kept, in milliseconds, `0` meaning that none is
+    /// kept. Independent of `ttl_millis`.
+    pub tombstone_ttl_millis: i64,
+    /// Whether writes to the projection type skip the RAFT log: never, always, or when a write
+    /// asks with `es-consensus: bypass` ([`Consensus::Optional`]). Always
     /// [`Consensus::Required`] for a topic that is not a projection type.
     pub consensus: Consensus,
 }
 
 impl TopicEntry {
     /// The table that holds the projection type's rows, when the topic is a projection type.
-    pub fn table(&self) -> Option<String> {
+    pub fn table(&self) -> Option<ProjectionTable> {
         self.projection_type.as_ref().map(ProjectionType::table)
     }
 }
 
-/// Is the registry loaded: has `es_topics` been declared?
+/// Whether a topic with this tombstone TTL keeps tombstones. With `0` it keeps none: an expired
+/// event, or a deleted or expired projection row, is removed outright.
+pub fn keeps_tombstones(tombstone_ttl_millis: i64) -> bool {
+    tombstone_ttl_millis != 0
+}
+
+/// The tombstone TTL of `topic`. A topic that the registry does not list, or any topic while
+/// the registry is not loaded, keeps no tombstones, so its TTL is `0`
+/// (`docs/adr/0023-ttl-expiry-tombstones-an-event.md`, decision 8).
+pub fn tombstone_ttl_millis(conn: &Conn, topic: &str) -> Result<i64, LimboError> {
+    Ok(read(conn, topic)?.map_or(0, |row| row.tombstone_ttl_millis))
+}
+
+/// Is the registry loaded: has `es.topics` been declared?
 pub fn is_loaded(conn: &Conn) -> Result<bool, LimboError> {
     table_exists(conn, REGISTRY_TABLE)
 }
@@ -98,14 +108,15 @@ pub fn row_is_projection(row: &ProjectionRow) -> Result<bool, LimboError> {
 /// `topic`'s registry entry, or `None` when the registry is not loaded or has no row for it.
 ///
 /// [`CONSUMERS_TYPE`] has no registry row, but exists in every group without being declared, so
-/// its entry is always the projection type [`ProjectionType::consumers`], with no TTLs.
+/// its entry is always the projection type [`ProjectionType::consumers`]. Its rows never expire,
+/// so its TTL is `i64::MAX`, which is in effect never, and its tombstone TTL is `0`.
 pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError> {
     if topic == CONSUMERS_TYPE {
         return Ok(Some(TopicEntry {
             name: CONSUMERS_TYPE.to_string(),
             projection_type: Some(ProjectionType::consumers()),
-            ttl_millis: None,
-            tombstone_ttl_millis: None,
+            ttl_millis: i64::MAX,
+            tombstone_ttl_millis: 0,
             consensus: Consensus::Required,
         }));
     }
@@ -126,8 +137,9 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
     }))
 }
 
-/// Writes `row` as the registry row for `row.name`, with `source_index` as its source index, and
-/// appends the write to `writes`, so that subscribers to the registry type hear of it.
+/// Writes `row` as the registry row for `row.name`, written by `written_by`, whose log index is
+/// also its source index, and appends the write to `writes`, so that subscribers to the registry
+/// type hear of it.
 ///
 /// Writes without the ordering guard. `apply()` makes every registry write, in log order, and a
 /// guard on the log index would turn the second of two writes in one entry, such as a
@@ -136,14 +148,14 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
 pub(crate) fn write(
     conn: &Conn,
     row: &RegistryRow,
-    source_index: u64,
+    written_by: WrittenBy,
     writes: &mut Vec<ProjectionWrite>,
 ) -> Result<(), LimboError> {
     projection::put_json_row(
         conn,
         ProjectionType::registry(),
         row.name.clone(),
-        source_index,
+        written_by,
         row,
         writes,
     )
@@ -195,6 +207,9 @@ mod tests {
             body: body.to_vec(),
             delete_after: None,
             deleted_by: None,
+            upserted_at: 0,
+            upserted_log_index: 1,
+            upserted_part: 0,
         }
     }
 
@@ -202,9 +217,11 @@ mod tests {
     /// that is not a registry row is an error that names the row.
     #[test]
     fn row_is_projection_reads_as_projection() {
-        let projection = br#"{"name":"widgets","asProjection":true,"ttlMillis":null}"#;
+        let projection =
+            br#"{"name":"widgets","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
         assert!(row_is_projection(&feed_row("widgets", projection)).unwrap());
-        let events = br#"{"name":"orders","asProjection":false,"ttlMillis":null}"#;
+        let events =
+            br#"{"name":"orders","asProjection":false,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
         assert!(!row_is_projection(&feed_row("orders", events)).unwrap());
         let error = row_is_projection(&feed_row("junk", b"not json")).unwrap_err();
         assert!(error.to_string().contains("\"junk\""), "{error}");

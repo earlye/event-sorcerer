@@ -102,20 +102,36 @@ pub const ES_DELETED_BY: &str = "es-deleted-by";
 /// does not refuse it as an `es-id`, so a client can name an event with it, but a delete that
 /// names that event is then refused.
 pub const ES_TTL_TIME_CHECK: &str = "00000000-0000-7000-8000-000000000000";
-/// [`ES_CONSENSUS_BYPASS`] on a stored projection row or tombstone that a write made without
-/// going through the RAFT log (a **Bypassed write**,
-/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`), and so present wherever
-/// that row is read (`GET`, `/ws/v1`, pushes, checkpoints). Absent means that the write went
-/// through consensus. The server sets it; Gate 1 refuses it on a projection write, and it means
-/// nothing on any other event.
+/// A server-set marker on stored rows, and a client request on writes to an `optional` type.
+///
+/// On a stored projection row or tombstone, [`ES_CONSENSUS_BYPASS`] marks a row that a write made
+/// without going through the RAFT log (a **Bypassed write**,
+/// `docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`), and so is present
+/// wherever that row is read (`GET`, `/ws/v1`, pushes, checkpoints). Absent means that the write
+/// went through consensus. The server sets the marker, and never stores the header that a client
+/// sent.
+///
+/// On a projection write to a type with `consensus: optional`, the client may send it as a
+/// request: [`ES_CONSENSUS_BYPASS`] asks to bypass consensus, and [`ES_CONSENSUS_REQUIRED`], like
+/// no header, asks for consensus
+/// (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). Gate 1 refuses any other value,
+/// and refuses the header on the outer message and on a part that is not a projection write. The
+/// publish path refuses it on a write to a type that is not `optional` in the registry that the
+/// leader has applied. A type declared in the same bundle is not applied yet, so a write to it is
+/// refused too.
+/// `EventSorcererNode::submit_bundle` refuses it on every type.
 pub const ES_CONSENSUS: &str = "es-consensus";
-/// The one value of [`ES_CONSENSUS`].
+/// The value of [`ES_CONSENSUS`] that marks a bypassed row, or asks for a bypassed write.
 pub const ES_CONSENSUS_BYPASS: &str = "bypass";
+/// The value of [`ES_CONSENSUS`] that asks for a write to go through consensus. It stays in the
+/// log entry, but a stored row never carries it.
+pub const ES_CONSENSUS_REQUIRED: &str = "required";
+
 /// Per-event, required on every `ack` and `nack` part: the **consumer** that sent it, a UUID of
 /// any version that the client chose (CONTEXT.md, Consumer). Gate 1 rejects it on every other
 /// kind. `apply()` raises the consumer's row in the reserved projection type `es.consumers` to
 /// the acked event's position when it applies an `ack` that carries it
-/// (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`). The row's `es-id` is
+/// (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`). The row's `es-id` is
 /// the UUID in its hyphenated lowercase form, whatever form the ack used, so a read of the row
 /// by id must use that form.
 pub const ES_CONSUMER: &str = "es-consumer";

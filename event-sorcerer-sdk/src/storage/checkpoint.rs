@@ -8,7 +8,8 @@
 //! document per `es_bundles` row, whose body is the row's bytes verbatim, overwritten ranges
 //! included, each followed by one document per event stored in it, which carries only the
 //! event's bookkeeping. The follower rebuilds each event's stored headers by parsing its range
-//! of the bundle's bytes (`bundle::part_headers`).
+//! of the bundle's bytes (`bundle::part_headers`). A tombstone's range is shredded, so its
+//! document carries its id, topic and kind instead, and its stored headers are an empty list.
 //!
 //! ```text
 //! Content-Length: <n>                                  the header document
@@ -19,7 +20,7 @@
 //! es-meta-checkpoint-events: <count>
 //! es-meta-checkpoint-projection-rows: <count>
 //!
-//! {"purges":[...],"config":{...},"projection_types":[...]}
+//! {"purges":[...],"recalcs":[...],"config":{...},"projection_types":[...]}
 //! Content-Length: <n>                                  one per bundle, in log_index order
 //! es-meta-checkpoint-id: <uuid>
 //! es-meta-bundle-log-index: <n>
@@ -35,7 +36,12 @@
 //! es-meta-body-start: <offset>
 //! es-meta-part-end: <offset>
 //! es-meta-ingested-at: <ms>
-//! es-meta-delete-after: <ms>                           absent when the event is never evicted
+//! es-meta-delete-after: <ms>                           absent when the event has no TTL;
+//!                                                      always present on a tombstone
+//! es-meta-event-deleted-by: <who>                      present only on a tombstone, with:
+//! es-meta-event-id: <id>
+//! es-meta-event-topic: <topic>
+//! es-meta-event-kind: <kind>
 //!
 //! Content-Length: <n>                                  one per projection row, by type, then id
 //! <the row's stored headers, in stored order>
@@ -45,6 +51,9 @@
 //! es-meta-source-index: <n>
 //! es-meta-delete-after: <ms>                           absent when the row is never evicted
 //! es-meta-projection-deleted-by: <uuid>                present only on a tombstone
+//! es-meta-projection-upserted-at: <ms>
+//! es-meta-projection-upserted-log-index: <n>
+//! es-meta-projection-upserted-part: <n>
 //!
 //! <the row's body, verbatim>
 //! Content-Length: 0                                    the end document
@@ -99,8 +108,8 @@
 //! checkpoint it passed to that call, and the view closes when the call returns.
 //!
 //! Once the end document checks out, the follower hands openraft a [`Received`] checkpoint, and
-//! `install_snapshot` swaps the staged events and projection rows in with the purges, config and
-//! meta, in one transaction.
+//! `install_snapshot` swaps the staged events and projection rows in with the purges, the TTL
+//! recalculations, config and meta, in one transaction.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -127,6 +136,7 @@ use crate::storage::event_store;
 use crate::storage::event_store::BundleRow;
 use crate::storage::event_store::EventRow;
 use crate::storage::event_store::OngoingPurge;
+use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Unstored;
 use crate::storage::projection;
@@ -163,6 +173,13 @@ pub const PROJECTION_TYPE: &str = "es-meta-projection-type";
 pub const PROJECTION_ID: &str = "es-meta-projection-id";
 pub const SOURCE_INDEX: &str = "es-meta-source-index";
 pub const DELETED_BY: &str = "es-meta-projection-deleted-by";
+pub const EVENT_DELETED_BY: &str = "es-meta-event-deleted-by";
+pub const EVENT_ID: &str = "es-meta-event-id";
+pub const EVENT_TOPIC: &str = "es-meta-event-topic";
+pub const EVENT_KIND: &str = "es-meta-event-kind";
+pub const UPSERTED_AT: &str = "es-meta-projection-upserted-at";
+pub const UPSERTED_LOG_INDEX: &str = "es-meta-projection-upserted-log-index";
+pub const UPSERTED_PART: &str = "es-meta-projection-upserted-part";
 
 /// Bundles, with their events, per item of the leader's stream, and per read of its view; and
 /// projection rows per item.
@@ -276,6 +293,7 @@ impl Source {
             .collect();
         let body = serde_json::to_vec(&Contents {
             purges: event_store::read_purges(&self.view)?,
+            recalcs: event_store::read_recalcs(&self.view)?,
             config: event_store::read_config(&self.view)?,
             projection_types,
         })
@@ -358,6 +376,12 @@ impl Source {
                 if let Some(delete_after) = event.delete_after {
                     meta.push(DELETE_AFTER, delete_after.to_string());
                 }
+                if let Some(deleted_by) = event.deleted_by {
+                    meta.push(EVENT_DELETED_BY, deleted_by);
+                    meta.push(EVENT_ID, event.id);
+                    meta.push(EVENT_TOPIC, event.topic);
+                    meta.push(EVENT_KIND, event.event_kind);
+                }
                 write_document(&mut out, &Headers::new(), &meta, &[]);
             }
         }
@@ -405,6 +429,9 @@ impl Source {
                 if let Some(deleted_by) = row.deleted_by {
                     meta.push(DELETED_BY, deleted_by);
                 }
+                meta.push(UPSERTED_AT, row.upserted_at.to_string());
+                meta.push(UPSERTED_LOG_INDEX, row.upserted_log_index.to_string());
+                meta.push(UPSERTED_PART, row.upserted_part.to_string());
                 write_document(&mut out, &stored, &meta, &row.body);
             }
             return Ok(Some((out, next)));
@@ -439,14 +466,16 @@ fn stored_headers(json: &[u8], what: &str) -> Result<Headers<'static>, LimboErro
 /// `es_link_edges` is not carried, since the install rebuilds it from the events. The ongoing
 /// purges are carried, because nothing else records them: a member that installed a checkpoint
 /// taken mid-purge and lost the row would hold a different `es_evict_purges` from the others,
-/// and would never finish that purge as leader. The group configuration is carried for the same
-/// reason: it is projected from `group.configured` events, which may since have been evicted.
+/// and would never finish that purge as leader. The ongoing TTL recalculations
+/// (`es_ttl_recalcs`) are carried for the same reason. The group configuration is carried
+/// because it is projected from `group.configured` events, which may since have been evicted.
 /// `projection_types` names the tables that the install recreates. It is required: a header
 /// document without it is malformed, rather than read as a group with no projection types,
 /// which would drop the follower's registry.
 #[derive(Serialize, Deserialize)]
 struct Contents {
     purges: Vec<OngoingPurge>,
+    recalcs: Vec<OngoingRecalc>,
     config: BTreeMap<String, String>,
     projection_types: Vec<String>,
 }
@@ -534,6 +563,7 @@ pub struct Received {
     pub(crate) id: Uuid,
     pub(crate) meta: SnapshotMeta<NodeId, Node>,
     pub(crate) purges: Vec<OngoingPurge>,
+    pub(crate) recalcs: Vec<OngoingRecalc>,
     pub(crate) config: BTreeMap<String, String>,
     pub(crate) projection_types: Vec<ProjectionType>,
 }
@@ -652,6 +682,9 @@ impl CheckpointDocument for Document {
                 Some(_) => Some(self.parsed(DELETE_AFTER)?),
             },
             deleted_by: self.headers.get(DELETED_BY).map(str::to_string),
+            upserted_at: self.parsed(UPSERTED_AT)?,
+            upserted_log_index: self.parsed(UPSERTED_LOG_INDEX)?,
+            upserted_part: self.parsed(UPSERTED_PART)?,
         };
         Ok((projection_type, row))
     }
@@ -697,7 +730,9 @@ impl CheckpointDocument for Document {
     }
 
     /// The event this document describes, which is stored in `stored_in`. Its stored headers are
-    /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them.
+    /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them. A
+    /// tombstone's are an empty list, and its id, topic and kind come from the document. A
+    /// tombstone without `es-meta-delete-after` is malformed: it would never expire.
     fn event(self, stored_in: &BundleRow) -> Result<EventRow, ReceiveError> {
         let log_index: u64 = self.parsed(LOG_INDEX)?;
         if log_index != stored_in.log_index {
@@ -720,6 +755,20 @@ impl CheckpointDocument for Document {
                     stored_in.bytes.len()
                 ))
             })?;
+        if let Some(deleted_by) = self.headers.get(EVENT_DELETED_BY) {
+            return Ok(EventRow {
+                id: self.meta(EVENT_ID)?.to_string(),
+                log_index,
+                part: self.parsed(PART)?,
+                topic: self.meta(EVENT_TOPIC)?.to_string(),
+                event_kind: self.meta(EVENT_KIND)?.to_string(),
+                headers: crate::storage::event_store::tombstone_headers(),
+                span,
+                ingested_at: self.parsed(INGESTED_AT)?,
+                delete_after: Some(self.parsed(DELETE_AFTER)?),
+                deleted_by: Some(deleted_by.to_string()),
+            });
+        }
         let stored = bundle::part_headers(&stored_in.bytes, span).map_err(|e| {
             malformed(format!(
                 "the event at log index {log_index} does not parse from its bundle: {e}"
@@ -743,6 +792,7 @@ impl CheckpointDocument for Document {
                 None => None,
                 Some(_) => Some(self.parsed(DELETE_AFTER)?),
             },
+            deleted_by: None,
         })
     }
 }
@@ -959,6 +1009,7 @@ where
                 id,
                 meta,
                 purges: contents.purges,
+                recalcs: contents.recalcs,
                 config: contents.config,
                 projection_types,
             });

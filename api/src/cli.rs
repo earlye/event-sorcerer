@@ -8,6 +8,7 @@ use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::RaftTimeouts;
 
+use crate::metrics::HealthProjector;
 use crate::routes;
 
 /// The default for `--max-bundle-bytes` at a 100 ms `--heartbeat-interval-millis`: 64 MiB, a
@@ -225,15 +226,17 @@ pub struct Cli {
     pub ws_until_grace_millis: u64,
 
     /// How often this node runs a TTL eviction pass for each group, in seconds. Zero disables
-    /// it.
+    /// it. Each pass first proposes chunks for the group's ongoing TTL recalculations
+    /// (`topic.changed { recalculateExisting }`), then its eviction chunks.
     ///
     /// Every member may run the loop; only the leader gets anywhere, since proposing a chunk is
     /// an ordinary write. A follower's pass is refused with `ForwardToLeader` and stays quiet.
     #[arg(long, env = "EVENT_SORCERER_TTL_INTERVAL_SECS", default_value_t = 30)]
     pub ttl_interval_secs: u64,
 
-    /// Rows one eviction chunk may remove. Larger trades a longer applier stall for fewer log
-    /// entries; the value is reasoned about but unmeasured.
+    /// Rows one eviction chunk may remove, and one TTL recalculation chunk may update. Larger
+    /// trades a longer applier stall for fewer log entries; the value is reasoned about but
+    /// unmeasured.
     ///
     /// Bounded here as well as clamped at apply time, because the apply-time clamp is a safety
     /// floor and ceiling rather than a correction: `0` would clamp *up* to 1 and quietly reduce
@@ -267,17 +270,21 @@ pub struct Cli {
     /// How often this node samples its own metrics in each group, in seconds. Zero disables
     /// metrics.
     ///
-    /// Each sample is a `metrics.sampled` event in the group's `metrics` topic. A node also
-    /// samples at once when its role, its leader or the membership changes. A follower posts its
-    /// samples to the leader's `/events/v1/{group}`. While this node leads a group, it also runs
-    /// that group's health projector, which keeps one row per node in the `health` projection
-    /// and rewrites a node's row whenever its health changes. The sampler and the projector are
-    /// both best-effort: a sample or a health write that cannot be delivered is logged and
-    /// dropped. The `health` projection type needs the group's topic registry (`es_topics`,
-    /// declared in the bootstrap bundle). The projector declares the type itself. In a group
-    /// without a registry, it logs a warning and writes nothing. A narrowed
-    /// `--allowed-event-kinds` must include `metrics.sampled`, or the leader refuses followers'
-    /// samples; the health rows never pass through that check.
+    /// Each sample is a `metrics.sampled` event in the group's `metrics.samples` topic. A node also
+    /// samples at once when its role, its leader or the membership changes. Where
+    /// `--health-projector` allows, this node also runs each group's health projector, which
+    /// keeps one row per node in the `metrics.health` projection and rewrites a node's row
+    /// whenever its health changes. A follower posts its samples, and its health writes, to the
+    /// leader's `/events/v1/{group}`. The sampler and the projector are both best-effort: a sample
+    /// or a health write that cannot be delivered is logged and dropped. The `metrics.health`
+    /// projection type needs the group's topic registry (`es.topics`, declared in the bootstrap
+    /// bundle). The projector declares the type itself. In a group without a registry, it logs a
+    /// warning and writes nothing. A narrowed `--allowed-event-kinds` applies to what followers
+    /// post: without `metrics.sampled` the leader refuses followers' samples, and without
+    /// `projection-entry.upserted`, `projection-entry.deleted` and `topic.created` it refuses
+    /// the health writes of followers run with `--health-projector on`. Refused health writes
+    /// are dropped. A projector on the leader writes locally, outside that check, so with the
+    /// default `when-leader` on every node the rows stay up to date.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_INTERVAL_SECS",
@@ -288,11 +295,12 @@ pub struct Cli {
     /// How long each metrics sample is kept, in seconds. Zero stamps no retention on samples, so
     /// they are kept as long as the group's TTL ceiling allows, which may be forever.
     ///
-    /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that
-    /// a group with no TTL ceiling does not keep every sample forever. A ceiling shorter than
-    /// this still applies. The projector declares `health` with no TTL, so its rows do not
-    /// expire, unless `health` was already declared with a TTL. A row is written only when a
-    /// node's health changes, so a TTL could delete the only row of a node that stays healthy.
+    /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that a
+    /// group with no TTL ceiling does not keep every sample forever. A ceiling shorter than this
+    /// still applies. The projector declares `metrics.health` with TTLs of `i64::MAX`, so its rows
+    /// do not expire in practice, unless `metrics.health` was already declared with a shorter TTL.
+    /// A row is written only when a node's health changes, so a TTL could delete the only row of
+    /// a node that stays healthy.
     #[arg(
         long,
         env = "EVENT_SORCERER_METRICS_TTL_SECS",
@@ -302,6 +310,22 @@ pub struct Cli {
     )]
     pub metrics_ttl_secs: u64,
 
+    /// Where this node runs each group's health projector. `when-leader` (the default) runs it
+    /// only while this node leads the group. `on` runs it on this node whatever its role; while
+    /// this node follows, its writes are forwarded to the leader. `off` does not run it here.
+    ///
+    /// Several nodes may run the projector at once, for example `on` everywhere, without
+    /// fighting over the rows; see "Why several members can run it" in
+    /// `event-sorcerer-sdk-metrics/src/health.rs`. With `off` on every node, nothing in the
+    /// cluster keeps the `metrics.health` projection. Ignored when `--metrics-interval-secs` is zero.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_HEALTH_PROJECTOR",
+        value_enum,
+        default_value_t = HealthProjector::WhenLeader
+    )]
+    pub health_projector: HealthProjector,
+
     /// Event kinds that the publish route, `/events/v1/{group}`, and the WebSocket's publishes
     /// accept, as comma-separated glob patterns (`*` and `?`).
     /// A bundle with any part whose `es-event-kind` matches none of them is refused with a 400,
@@ -309,7 +333,8 @@ pub struct Cli {
     ///
     /// The default, `*`, accepts every kind, including the kinds that only the cluster itself
     /// should produce (`events.ttl_chunk`, `projection-entry.ttl_chunk`, `events.evict_chunk`,
-    /// `events.evict_progress`, `events.evict_completed`). A deployment that takes writes from
+    /// `events.evict_progress`, `events.evict_completed`, `topic.ttl_recalc_chunk`,
+    /// `topic.ttl_recalc_completed`). A deployment that takes writes from
     /// untrusted clients should list the kinds those clients may publish. The TTL and purge
     /// loops do not go through this route, so narrowing the list does not affect them. See
     /// `docs/adr/0009-publish-checks-are-optional-middleware.md`.
@@ -523,6 +548,7 @@ mod tests {
     use super::BootstrapGroup;
     use super::Cli;
     use super::GroupSpec;
+    use super::HealthProjector;
     use clap::Parser;
     use event_sorcerer_sdk::RaftTimeouts;
 
@@ -571,6 +597,25 @@ mod tests {
         assert_eq!(cli.election_timeout_max_millis, 600);
         assert_eq!(cli.allowed_event_kinds, ["*"]);
         assert_eq!(cli.ws_until_grace_millis, 5_000);
+        assert_eq!(cli.health_projector, HealthProjector::WhenLeader);
+        assert_eq!(cli.health_projector, HealthProjector::default());
+    }
+
+    #[test]
+    fn health_projector_takes_on_off_or_when_leader() {
+        for (value, expected) in [
+            ("on", HealthProjector::On),
+            ("off", HealthProjector::Off),
+            ("when-leader", HealthProjector::WhenLeader),
+        ] {
+            let mut args = base();
+            args.extend(["--health-projector", value]);
+            let cli = Cli::try_parse_from(args).expect("parses");
+            assert_eq!(cli.health_projector, expected, "{value}");
+        }
+        let mut args = base();
+        args.extend(["--health-projector", "always"]);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test]

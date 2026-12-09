@@ -8,7 +8,7 @@ Spun out of grilling durable consumers
 `es-meta-consumer`, and `es-meta-since` is an optional override of where
 that one subscription starts. A consumer's position is the highest
 acked group-log position and only moves forward
-(`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`).
+(`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`).
 
 So an override does not reset the stored position. A consumer at 10
 that subscribes with `since=5` and acks 6 to 8 leaves its row at 10; if
@@ -30,5 +30,5 @@ after 8. This was not settled and needs its own grill.
 
 ## Relevant files
 
-- `docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`
+- `docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`
 - `api/src/routes/ws.rs` — subscribe headers and resume.

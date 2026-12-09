@@ -1310,7 +1310,7 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
 async fn a_projection_subscription_hears_of_a_row_that_expires() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
-    common::declare_projection_type_with_ttl(&server.addr, GROUP, WIDGETS, Some(1)).await;
+    common::declare_projection_type_with_ttl(&server.addr, GROUP, WIDGETS, 1).await;
     let ids = sorted_ids(1);
 
     let mut socket = server.connect().await;
@@ -2076,7 +2076,12 @@ async fn an_events_subscription_ends_with_wrong_kind_after_the_feed_lags_past_it
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, GROUP);
     headers.push(bundle::CONTENT_TYPE, "application/json");
-    let created = serde_json::json!({ "name": "gadgets", "asProjection": true });
+    let created = serde_json::json!({
+        "name": "gadgets",
+        "asProjection": true,
+        "ttlMillis": i64::MAX,
+        "tombstoneTtlMillis": i64::MAX,
+    });
     let mut parts = vec![Part::new(headers, created.to_string().into_bytes())];
     parts.extend(
         sorted_ids(PROJECTION_FEED_CAPACITY + 64)

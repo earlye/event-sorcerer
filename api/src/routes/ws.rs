@@ -73,7 +73,7 @@
 //! had been sent as `es-meta-since` and `es-meta-since-part`. A consumer with no row starts at
 //! the start of the log. `apply()` raises the row to the position of each event that the
 //! consumer acks, and only ever raises it
-//! (`docs/adr/0021-consumer-positions-are-derived-from-acks-in-apply.md`). An `es-meta-since`
+//! (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`). An `es-meta-since`
 //! overrides where this one subscription starts, and does not move the stored position. `until`
 //! and `length` bound the subscription as usual. Several subscriptions may share a consumer, and
 //! the server does not lock it. Delivery is at least once: when the serving member has not yet
@@ -124,7 +124,7 @@
 //! the leader's push. A row can arrive more than once, from the current rows and from the
 //! feed. The client applies each document in the order it arrives, and skips an upsert whose
 //! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
-//! The registry type, `es_topics`, works the same way: each `topic.created`, `topic.changed` and
+//! The registry type, `es.topics`, works the same way: each `topic.created`, `topic.changed` and
 //! topic auto-create is sent as an upsert of the topic's row, at the index of the entry that made
 //! it, so two such writes in one entry share an index.
 //!
@@ -143,12 +143,15 @@
 //! so the server refuses a stale upsert that arrives after it. The current rows leave tombstones
 //! out, so a subscriber hears of a delete from the feed, or else from the row's absence from the
 //! next current rows. A delete is sent even for an entity that the subscriber never received,
-//! because a delete of an id with no row leaves a tombstone too.
+//! because a delete of an id with no row leaves a tombstone too. A type whose tombstone TTL is
+//! `0` keeps no tombstones: a delete that wins the guard removes the row, and is sent all the
+//! same.
 //!
-//! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, and is
-//! sent as an ordinary delete, with the row's own `es-source-index` and `es-deleted-by` set to
-//! `bundle::ES_TTL_TIME_CHECK` (ADR 0018). A tombstone that passes the type's tombstone TTL is
-//! deleted and not sent, because a subscriber never holds tombstones.
+//! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, or is
+//! deleted when the type keeps no tombstones. Either way it is sent as an ordinary delete, with
+//! the row's own `es-source-index` and `es-deleted-by` set to `bundle::ES_TTL_TIME_CHECK`
+//! (ADR 0018, ADR 0023). A tombstone that passes the type's tombstone TTL is deleted and not
+//! sent, because a subscriber never holds tombstones.
 //!
 //! A subscriber that misses a delete because the feed overflowed, whether the delete came from a
 //! projector or from expiry, is sent the current rows again, and drops the deleted row then,
@@ -1897,6 +1900,9 @@ mod tests {
                 body: body.to_vec(),
                 delete_after: None,
                 deleted_by: None,
+                upserted_at: 0,
+                upserted_log_index: 1,
+                upserted_part: 0,
             },
         }
     }
@@ -1921,8 +1927,10 @@ mod tests {
     fn pass_feed_passes_registry_writes_and_asks_for_rechecks() {
         let registry = ProjectionType::registry;
         let widgets = || ProjectionType::new("widgets").expect("name");
-        let projection = br#"{"name":"orders","asProjection":true,"ttlMillis":null}"#;
-        let events = br#"{"name":"orders","asProjection":false,"ttlMillis":null}"#;
+        let projection =
+            br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
+        let events =
+            br#"{"name":"orders","asProjection":false,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
         assert_eq!(
             check_after(
                 vec![
@@ -1996,6 +2004,9 @@ mod tests {
             body: Vec::new(),
             delete_after: None,
             deleted_by: None,
+            upserted_at: 0,
+            upserted_log_index: 1,
+            upserted_part: 0,
         }
     }
 

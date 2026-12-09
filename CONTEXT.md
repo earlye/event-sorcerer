@@ -51,28 +51,40 @@ introducing a second concept.
 The stream an event publishes into, named by its `es-topic` header —
 always required, never absent. A topic exists in two distinct senses,
 and they bootstrap differently. **As a stream** it is just the string
-Gate 2 writes into the event store's `topic` column: any string works,
-nothing checks it against a registry, so a topic comes into existence
-by being published to. **As registry metadata** it is a row in the
-**topic registry**, the reserved `es_topics` projection that
-`topic.created` and `topic.changed` maintain. The row carries the
-topic's name, whether it is a projection type, its TTL, and for a
-projection type whether its writes bypass consensus. The first
-sense needs no bootstrap. The second does: only the group's first
-application entry, normally its bootstrap bundle, can declare the
-registry, and a group whose first entry does not declare it never has
-registry rows (ADR 0013).
+Gate 2 writes into the event store's `topic` column: any non-empty
+string works, except a name under `es.` that is not one of the core's
+own topics (see **Namespace**). Nothing checks it against a registry,
+so a topic comes into existence by being published to. **As registry
+metadata** it is a row in the **topic registry**, the reserved
+`es.topics` projection that `topic.created` and `topic.changed`
+maintain. The row carries the topic's name, whether it is a projection
+type, its `ttlMillis` and `tombstoneTtlMillis`, and for a projection
+type whether its writes bypass consensus. Both TTLs are required on
+every topic: a `topic.created` without either is Rejected, and
+`topic.changed` cannot remove either. There is no "never" value; a very
+large value, up to `i64::MAX`, means "in effect never" for the topic
+itself (an event's `es-ttl` or the governing TTL can still expire it),
+and every sum with a TTL saturates. A topic that a publish auto-creates
+gets `ttlMillis = i64::MAX` and `tombstoneTtlMillis = 0` (ADR 0023).
+The first sense needs no bootstrap. The second does: only the group's
+first application entry, normally its bootstrap bundle, can declare
+the registry, and a group whose first entry does not declare it never
+has registry rows (ADR 0013).
 A `topic.created` for a topic that already has a row is Applied as a
 no-op when its `asProjection`, `ttlMillis`, `tombstoneTtlMillis` and
 `consensus` match the row exactly. Nothing is stored and the row does
 not change. One whose attributes differ is Rejected; `topic.changed` is
 how a topic's TTLs change. So a writer can declare its topic each time
-it starts. The exception is `es_topics`, which only the group's first
+it starts. The exception is `es.topics`, which only the group's first
 entry can declare (ADR 0013).
+A topic's name carries its **namespace** (below): `metrics.health` is
+a topic in namespace `metrics`, and its full name, dot included, is
+what every header, row and route carries.
 A third case is a control submission that
-names a real topic but is never stored in it. A TTL chunk is today's
-only instance: its `es-topic` is the group-topic, a real stream, but
-the chunk is applied and discarded before it reaches the event store.
+names a real topic but is never stored in it. TTL chunks and **TTL
+recalculation** chunks are today's instances: their `es-topic` is the
+group-topic, a real stream, but each chunk is applied and discarded
+before it reaches the event store.
 Using the group-topic rather than a fixed string (the retired
 `"es.ttl"`) means that retaining chunks later as eviction records
 needs no migration.
@@ -80,6 +92,23 @@ _Avoid_: treating the absence of a registry row as meaning the topic
 does not exist — events in it are still stored and addressable.
 _Avoid_: `"es.ttl"` — the fixed-string label TTL chunks used to carry,
 retired in favour of the group-topic.
+
+**Namespace**:
+The part of a topic's name before its first dot: `{namespace}.{name}`
+(ADR 0021). It keeps topics that different crates ship from colliding,
+such as the metrics crate's `metrics.health` and an application's own
+`health`. A name without a dot is in the user's **default
+namespace**. `es` is the core's namespace: the topic registry
+(`es.topics`) and the evict topic (`es.evict`) are in it, and no other
+topic may be. The namespace is not a separate field, header or route
+segment; everything that names a topic still carries one string. A
+projection type's name has at most one dot, and its table keeps the
+dot (`"metrics.health_projections"`, a quoted identifier). A crate
+claims its namespace by its name, by convention; nothing enforces it
+(ADR 0022).
+_Avoid_: `es_` as a namespace — `es_` is the prefix of the core's
+tables, such as `es_events`, and is reserved, but the core's topics
+are in `es.`.
 
 **Group-topic**:
 The one topic that trivially exists the moment its group does, because
@@ -113,25 +142,36 @@ same concept addressed two ways: a projector writes it by publishing a
 that topic, like any other event, and a client reads it — or subscribes
 to it — as that topic's entries. A write replaces the entity's current
 state rather than adding to a history. It goes through consensus unless
-its projection type opts out.
+its projection type opts out (`consensus: bypass`), or lets each write
+choose (`consensus: optional`) and the write opts out.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "projection
 type" as something separate from a topic
 
 **Bypassed write**:
-A write to a projection type registered with `consensus: bypass` that
-the leader stores without proposing it. It skips the RAFT log but not
-the leader: the leader stamps it, stores it through the ordering guard,
-and pushes the stored row to each follower outside the log, on a
-best-effort basis. A follower that misses a push gets the row back at
-its next checkpoint install, which happens only when the leader has
-already discarded log entries that the follower still needs; until
-then it lacks the row. An install also removes rows that were pushed
+A write that the leader stores without proposing it: a write to a
+projection type registered with `consensus: bypass`, or a write to a
+type registered with `consensus: optional` that carries the request
+header `es-consensus: bypass`. On an `optional` type, a write with
+`es-consensus: required`, or with no header, goes through consensus.
+The publish path refuses the header on a write to a type that is not
+`optional` in the registry that the leader has applied. A type
+declared in the same bundle is not applied yet, so a write to it is
+refused too. A bundle whose parts take different paths is refused. An `optional` type promises readers only what a `bypass`
+type promises: members may hold different rows
+(`docs/adr/0024-optional-consensus-lets-each-write-choose.md`). A
+bypassed write skips the RAFT log but not the leader: the leader
+stamps it, stores it through the ordering guard, and pushes the stored
+row to each follower outside the log, on a best-effort basis. A
+follower that misses a push gets the row back at its next checkpoint
+install, which happens only when the leader has already discarded log
+entries that the follower still needs; until then it lacks the row. An install also removes rows that were pushed
 after the leader built that checkpoint. A leader change can lose rows
 that were not yet pushed. The server marks each row that a bypassed
-write stores with the header `es-consensus: bypass`; a client must not
-send that header. A write in the same bundle as the
-`topic.created` that declares its type goes through the log, and so
-does TTL expiry of a bypassed row; neither is a bypassed write.
+write stores with the header `es-consensus: bypass`, and never stores
+the header that a client sent, so the marker always means that the row
+was bypassed. A write in the same bundle as the `topic.created` that
+declares its type goes through the log, and so does TTL expiry of a
+bypassed row; neither is a bypassed write.
 _Avoid_: "unreplicated write" (it is replicated, just not through the log)
 
 **Left-view**:
@@ -159,15 +199,27 @@ or its member installs a checkpoint.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
 **Tombstone**:
-What a `projection-entry.deleted` leaves in place of a projection row:
-the delete's `es-source-index` and `es-deleted-by`, with no body and
-no headers, except `es-consensus: bypass` when the delete was a
-**Bypassed write**. A row that passes its type's `ttlMillis` becomes
-one too, keeping the row's own `es-source-index`, with
-`ES_TTL_TIME_CHECK` as its `es-deleted-by` (ADR 0018). A tombstone
-lets the ordering guard refuse a stale upsert that arrives after the
-delete or the expiry. Readers never see it; checkpoints carry it. It
-expires by its type's `tombstoneTtlMillis`, or never.
+What is left of a projection row that has been deleted or has expired,
+or of an event that has expired, until its topic's
+`tombstoneTtlMillis` runs out. Readers never see a tombstone;
+checkpoints carry it. A topic whose
+`tombstoneTtlMillis` is `0` keeps none: the row or event is removed
+outright.
+For a projection row, a `projection-entry.deleted` leaves the delete's
+`es-source-index` and `es-deleted-by`, with no body and no headers,
+except `es-consensus: bypass` when the delete was a **Bypassed
+write**. A row that passes its type's `ttlMillis` becomes one too,
+keeping the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as
+its `es-deleted-by` (ADR 0018). The tombstone lets the ordering guard
+refuse a stale upsert that arrives after the delete or the expiry.
+For an event, an `events.ttl_chunk` turns an expired event into a
+tombstone: it keeps the event's id, position, topic, kind and ingestion
+stamp, with `ES_TTL_TIME_CHECK` as its `deleted_by`; its bytes are
+shredded, its headers cleared and its link edges deleted. The
+tombstone keeps dedup refusing the event's id, so the dedup window is
+the event's retention plus its topic's `tombstoneTtlMillis`
+(ADR 0023). An event that a chain purge evicts leaves no tombstone, so
+its id is free to arrive again at once.
 
 **Checkpoint**:
 RAFT's own internal log-compaction artifact — used to truncate a group's
@@ -297,7 +349,8 @@ The early eviction of one causal chain, requested by an
 `events.evict_immediately` event: a named root event plus every event
 that links to a chain member under one named link key, transitively.
 It is for a leak scoped to one chain rather than a whole topic. The
-request is itself stored, in the reserved topic `es.evict`, and is the
+request is itself stored, in the reserved topic `es.evict` (in the
+core's **namespace**), and is the
 lasting record of the purge. The chain is deleted in bounded chunks,
 newest first, so the root goes last; each chunk that deletes something
 records a progress count, and the chunk that leaves the chain empty
@@ -347,6 +400,26 @@ not yet been emptied. It is replicated state, recorded in the same
 The group leader works through ongoing purges one at a time, in request
 order, by proposing chunks; it keeps no record of its own, so a new
 leader resumes from the replicated list.
+
+**TTL recalculation**:
+The retroactive change of stored rows' `delete_after` that a
+`topic.changed` with `recalculateExisting` requests. `relative` mode
+recomputes each row from its own base time (an event's `ingested_at`,
+a projection row's `upserted_at`) and the new TTLs; `absolute` mode
+sets fixed timestamps: `deleteAfter` for events and live projection
+rows, and `tombstonePurgeAfter` for projection tombstones. An event's
+new `delete_after` is capped by the governing TTL. Rows written at or
+after the `topic.changed` event's position `(log_index, part)` already
+have the new TTL and are left alone; rows from earlier parts of its
+entry are recalculated. Like an **Ongoing purge**, an ongoing
+recalculation is replicated state (`es_ttl_recalcs`), recorded in the
+same `apply()` as its `topic.changed`. The leader's TTL loop works
+through ongoing recalculations one at a time, in log order, by
+proposing `topic.ttl_recalc_chunk` entries that name the recalculation
+and carry no values. The chunk that finds fewer rows than its bound
+removes the recalculation and stores `topic.ttl_recalc_completed` on
+the group-topic. Every new value derives from the log and the stored
+rows, never from a member's clock (**Log-anchored**).
 
 **Ack / Nack**:
 The two outcomes a subscriber reports for a delivered event — ack

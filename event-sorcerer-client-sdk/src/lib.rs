@@ -103,6 +103,7 @@ mod event;
 mod kind;
 mod protocol;
 
+pub use connection::check_instance_url;
 pub use connection::connect;
 pub use connection::ConnectError;
 pub use connection::Connection;
