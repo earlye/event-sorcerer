@@ -5,11 +5,13 @@
 //! the log and the state machine on different tasks, and a turso `Connection` has one
 //! transaction state, so two consumers issuing bare `BEGIN`/`COMMIT` on it would interleave. The
 //! guard is what makes that impossible: nothing outside this module issues transaction-control
-//! SQL, and the statements that reach the connection come from `eaux-sql-builder`, which cannot
-//! express it. Per-consumer handles are the seam for giving each
-//! consumer its own connection later (`BEGIN CONCURRENT`, or a dedicated reader) without
-//! touching their callers. A [`View`] is the one exception today: a read transaction on a
-//! connection of its own, which a checkpoint streams from.
+//! SQL. Transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`, sent by
+//! `Conn::control`, which only this module calls) and the one `PRAGMA foreign_keys = ON` in
+//! `connect` are raw strings. Every other statement is output of `eaux-sql-builder`, which cannot
+//! express transaction control. Per-consumer handles are the seam for giving each consumer its
+//! own connection later (`BEGIN CONCURRENT`, or a dedicated reader) without touching their
+//! callers. A [`View`] is the one exception today: a read transaction on a connection of its
+//! own, which a checkpoint streams from.
 //!
 //! Rollback on drop is synchronous and inline. `Connection::execute` is synchronous and drives
 //! its own IO, so tokio cannot cancel mid-statement, and a guard dropped by a cancelled future or
@@ -120,16 +122,16 @@ pub type TursoStatement<R> = turso::Statement<R>;
 /// this `Discard` setting discard the orphan WAL after a rolled-back init.
 ///
 /// The connection runs with `PRAGMA foreign_keys = ON`: the pragma is per connection, so a schema
-/// that relies on `ON DELETE CASCADE` cannot carry it in `init_sql`, which runs only on creation.
+/// that relies on `ON DELETE CASCADE` cannot carry it in `init`, which runs only on creation.
 ///
 /// `init` is run one statement at a time, in the transaction that creates the schema. It must
 /// create every table in `tables` and no other `es_` table; the result is
 /// checked against the freshness rule before the init commits, so a drift between the two fails
 /// the first open, not the first restart.
 ///
-/// `layout_probes` are builder statements that must prepare on an existing db, such as a `SELECT` of every
-/// column the code reads. The freshness rule checks only table names, so a probe is what catches
-/// a db whose tables have an older layout. This build does not migrate one; the error tells the
+/// `layout_probes` are builder statements that must prepare on an existing db, such as a `SELECT`
+/// of every column the code reads. The freshness rule checks only table names, so a probe is what
+/// catches a db whose tables have an older layout. This build does not migrate one; the error tells the
 /// operator to delete the db instead. The probes also run on a db that holds some of the core
 /// tables but not all of them, such as one written before a core table was added, so that it gets
 /// the same message rather than being refused as someone else's db.
@@ -254,20 +256,25 @@ fn connect(storage: &Storage) -> anyhow::Result<GroupDb> {
     )
     .with_context(context)?;
     let conn = db.connect().with_context(context)?;
-    // Per connection, off by default, and a no-op inside a transaction, so it runs here, before
-    // the init transaction and on every open. `es_link_edges` relies on its cascades.
-    conn.execute("PRAGMA foreign_keys = ON")
-        .with_context(context)?;
-    // The builder quotes every name. With turso's default, a quoted name that matches no column
-    // is read as a string, so a statement that names a missing column would still prepare.
-    conn.set_dqs_dml(false);
+    configure(&conn).with_context(context)?;
     let connect: Connect = Arc::new(move || {
         let conn = db.connect()?;
-        conn.set_dqs_dml(false);
+        configure(&conn)?;
         let conn: Box<dyn Backend> = Box::new(conn);
         Ok(conn)
     });
     Ok(GroupDb::new(Box::new(conn), connect))
+}
+
+/// Per-connection settings, applied to every connection this module opens.
+fn configure(conn: &Arc<turso_core::Connection>) -> Result<(), LimboError> {
+    // Off by default, and a no-op inside a transaction, so it runs before the init transaction
+    // and on every open. `es_link_edges` relies on its cascades.
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    // The builder quotes every name. With turso's default, a quoted name that matches no column
+    // is read as a string, so a statement that names a missing column would still prepare.
+    conn.set_dqs_dml(false);
+    Ok(())
 }
 
 /// The topic registry's table before ADR 0021 moved the registry into the core's namespace. A
@@ -363,7 +370,8 @@ pub trait Statement {
 /// `COMMIT` would end another consumer's transaction on the shared connection.
 ///
 /// Only the leading keyword is checked, after whitespace and comments. A multi-statement string
-/// whose *later* statement is `COMMIT` gets through; the typed SQL builder is what closes that.
+/// whose *later* statement is `COMMIT` gets through. Production code does not use `Sql`: the
+/// builder cannot write transaction control, and `Conn::control` is private to this module.
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct Sql(String);
@@ -494,13 +502,13 @@ pub struct Conn {
 }
 
 impl Conn {
-    /// Runs a raw statement. Test-only.
+    /// Runs a raw statement.
     #[cfg(test)]
     pub fn execute(&self, statement: impl Statement) -> Result<(), LimboError> {
         self.backend.execute(&statement.sql().0)
     }
 
-    /// Prepares a raw statement that borrows this connection. Test-only.
+    /// Prepares a raw statement that borrows this connection.
     #[cfg(test)]
     pub fn prepare(&self, statement: impl Statement) -> Result<Prepared<'_>, LimboError> {
         Ok(Prepared {
@@ -558,6 +566,8 @@ impl Connection for Conn {
     type Error = LimboError;
     type Prepared<'c> = Prepared<'c>;
 
+    /// The statement borrows this connection, so it cannot be stepped or dropped after the guard
+    /// that holds the mutex is gone.
     fn prepare<'c>(&'c self, sql: &eaux_sql_builder::Sql) -> Result<Prepared<'c>, LimboError> {
         Ok(Prepared {
             inner: self.backend.prepare(sql.as_str())?,
@@ -571,7 +581,7 @@ impl eaux_sql_builder::Prepared for Prepared<'_> {
     type Row = turso_core::Row;
 
     fn bind(&mut self, index: NonZeroUsize, value: Value) -> Result<(), LimboError> {
-        // A blob is moved into turso's value, not copied: a bound blob keeps its allocation.
+        // The blob is moved into turso's value, not copied.
         let value = match value {
             Value::Null => turso_core::Value::Null,
             Value::Integer(i) => turso_core::Value::from_i64(i),
@@ -1155,6 +1165,27 @@ mod tests {
         keys
     }
 
+    // --- connection settings ---
+
+    /// The builder quotes every name, so a missing column must fail to prepare rather than read as
+    /// a string. This needs `set_dqs_dml(false)` on the main connection and on a view's.
+    #[tokio::test]
+    async fn a_quoted_name_that_matches_no_column_fails_to_prepare() {
+        let db = scratch_db();
+        let bad = || sql(r#"SELECT "no_such_col" FROM t"#);
+        db.read()
+            .await
+            .expect("read")
+            .prepare(bad())
+            .map(drop)
+            .expect_err("the main connection must refuse a missing column");
+        db.view()
+            .expect("view")
+            .prepare(bad())
+            .map(drop)
+            .expect_err("a view's connection must refuse a missing column");
+    }
+
     // --- views ---
 
     /// A checkpoint streams out of a view while `apply()` commits on the shared connection, so
@@ -1670,7 +1701,7 @@ mod tests {
         .expect("open");
         let db = db.handle("test");
         // The builder has no `DEFERRABLE INITIALLY DEFERRED`, so the child table is a raw
-        // statement. Test-only, like every raw statement.
+        // statement.
         let tx = db.begin().await.expect("begin");
         tx.execute(sql("CREATE TABLE child (parent_id INTEGER \
                  REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)"))

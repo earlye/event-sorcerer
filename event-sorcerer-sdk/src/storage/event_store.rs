@@ -277,20 +277,20 @@ pub const TABLES: &[&str] = &[
 ];
 
 macro_rules! idents {
-    ($($name:ident = $text:literal),* $(,)?) => {
+    ($($name:ident = $text:expr),* $(,)?) => {
         $(const $name: Ident = Ident::from_static($text);)*
     };
 }
 
 idents! {
-    ES_BUNDLES = "es_bundles",
-    ES_EVENTS = "es_events",
-    ES_LINK_EDGES = "es_link_edges",
-    ES_EVICT_PURGES = "es_evict_purges",
-    ES_TTL_RECALCS = "es_ttl_recalcs",
-    ES_GROUP_CONFIG = "es_group_config",
-    ES_CHECKPOINT_STAGING = "es_checkpoint_staging",
-    ES_CHECKPOINT_STAGING_BUNDLES = "es_checkpoint_staging_bundles",
+    ES_BUNDLES = BUNDLES_TABLE,
+    ES_EVENTS = EVENTS_TABLE,
+    ES_LINK_EDGES = LINK_EDGES_TABLE,
+    ES_EVICT_PURGES = PURGES_TABLE,
+    ES_TTL_RECALCS = RECALCS_TABLE,
+    ES_GROUP_CONFIG = GROUP_CONFIG_TABLE,
+    ES_CHECKPOINT_STAGING = STAGING_TABLE,
+    ES_CHECKPOINT_STAGING_BUNDLES = STAGING_BUNDLES_TABLE,
     CHAIN = "chain",
     EVENT = "e",
     BUNDLE = "b",
@@ -349,8 +349,10 @@ const EVENT_COLUMNS: [Ident; 12] = [
 /// The column list of `es_bundles` and `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
 const BUNDLE_COLUMNS: [Ident; 4] = [LOG_INDEX, BYTES, UNSTORED_DELETE_AFTER, UNSTORED_RANGES];
 
+/// The columns of `es_evict_purges`, in [`OngoingPurge`]'s order.
 const PURGE_COLUMNS: [Ident; 5] = [LOG_INDEX, PART, REQUEST_ID, START_OF_CHAIN, LINK_KEY];
 
+/// The columns of `es_ttl_recalcs`, in [`OngoingRecalc`]'s order.
 const RECALC_COLUMNS: [Ident; 13] = [
     LOG_INDEX,
     PART,
@@ -368,7 +370,7 @@ const RECALC_COLUMNS: [Ident; 13] = [
 ];
 
 /// A table name that arrives at run time, such as a projection table's, as an identifier.
-fn table_ident(name: &str) -> Result<Ident, LimboError> {
+pub(crate) fn table_ident(name: &str) -> Result<Ident, LimboError> {
     Ident::new(name).map_err(|e| LimboError::InvalidArgument(format!("table name {name:?}: {e}")))
 }
 
@@ -776,7 +778,7 @@ fn delete_unreferenced_bundles(
     Ok(())
 }
 
-/// The `(log_index, part_start, part_end)` of every event that `select`, a statement over
+/// The `(log_index, part_start, part_end)` of every event that `stmt`, a statement over
 /// `es_events` returning `log_index, part_start, part_end`, finds, grouped by log index.
 fn ranges_by_bundle(
     stmt: PreparedStatement<'_, Conn, Rows>,
@@ -1351,11 +1353,10 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// One bounded, deterministically ordered eviction chunk, in two steps
 /// (`docs/adr/0023-ttl-expiry-tombstones-an-event.md`).
 ///
-/// The pick (the `id IN (…)` subselect, [`doomed_ids`]) is the text that the builder renders, and
-/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures that text; the statement
-/// around it is a `SELECT`, and the writes that follow go one id at a time. Two properties of the pick
-/// matter. **Bounded**, because the chunk runs on the single serial
-/// applier, and an unbounded `DELETE` after a TTL reduction stalls the log for
+/// The pick (the `id IN (…)` subselect, [`doomed_ids`]) has the shape that
+/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures; the statement around it is
+/// a `SELECT`, and the writes that follow go one id at a time. Two properties of the pick matter.
+/// **Bounded**, because the chunk runs on the single serial applier, and an unbounded `DELETE` after a TTL reduction stalls the log for
 /// its whole duration. **Ordered by `(delete_after, id)`**, because members may
 /// legitimately differ in physical storage shape — so an unordered `LIMIT n`
 /// removes whatever rows the plan reaches first, which is not a group-wide
@@ -1369,8 +1370,8 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// survives. [`probe`] must spell it the same way, or the two disagree
 /// about the boundary and the driver loop either spins or over-evicts.
 ///
-/// `cutoff` and `max_events` are written into the text as integer literals rather than bound, so
-/// the pick is the one the conformance test measures.
+/// `cutoff` and `max_events` are integer literals only in the pick, so that its text has the
+/// shape the conformance test measures; the bundle half of the chunk binds them.
 ///
 /// Live events and tombstones are picked together, in that one order and under that one bound,
 /// before anything changes, so a chunk never deletes a tombstone that it made. Then:
@@ -1413,7 +1414,7 @@ pub fn chunk(
         col(PART_END),
     ])
     .from(ES_EVENTS)
-    .where_(col(ID).in_(doomed_ids(&ES_EVENTS, cutoff, saturating_i64(max_events))))
+    .where_(col(ID).in_(doomed_ids(cutoff, saturating_i64(max_events))))
     .query(|row| {
         due.push((
             row.get::<String>(0)?,
@@ -1467,11 +1468,11 @@ pub fn chunk(
     Ok(own)
 }
 
-/// The pick of rows to evict: the ids of the `limit` rows of `table` whose `delete_after` is below
-/// `cutoff`, ordered by `(delete_after, id)`. `cutoff` and `limit` are written into the text.
-fn doomed_ids(table: &Ident, cutoff: i64, limit: i64) -> Query {
+/// The pick of events to evict: the ids of the `limit` rows of `es_events` whose `delete_after` is
+/// below `cutoff`, ordered by `(delete_after, id)`. `cutoff` and `limit` are written into the text.
+fn doomed_ids(cutoff: i64, limit: i64) -> Query {
     turso::select(Detached, [ID])
-        .from(table)
+        .from(ES_EVENTS)
         .where_(col(DELETE_AFTER).lt(int_literal(cutoff)))
         .order_by([DELETE_AFTER, ID])
         .limit(int_literal(limit))

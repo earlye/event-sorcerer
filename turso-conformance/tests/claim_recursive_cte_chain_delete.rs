@@ -76,10 +76,11 @@ const CHUNK: i64 = 2;
 
 /// The statement under test, verbatim: the text that `eaux-sql-builder` renders for
 /// `event_store::chain_chunk`, as the eaux repository's acceptance test pins it
-/// (`rust/sql/sql-builder/tests/inventory.rs`, cases E56 (this statement) and E54 (the count), at the revision that
-/// `event-sorcerer-sdk/Cargo.toml` pins). The builder quotes every name, numbers the
-/// placeholders, and writes `AS` before an alias. When the pinned revision changes, compare
-/// this text with what the builder renders.
+/// (`rust/sql/sql-builder/tests/inventory.rs`: the chain-delete case (E56) for this
+/// statement and the chain-count case (E54) for the count). The builder quotes every
+/// name, numbers the placeholders, and writes `AS` before an alias. When the revision
+/// that `event-sorcerer-sdk/Cargo.toml` pins changes, compare this text with what the
+/// builder renders.
 const CHUNK_SQL: &str = r#"WITH RECURSIVE "chain"("id") AS (SELECT ?1 UNION SELECT "e"."source_id" FROM "es_link_edges" AS "e" JOIN "chain" AS "c" ON "e"."target_id" = "c"."id" WHERE "e"."link_key" = ?2) DELETE FROM "es_events" WHERE "id" IN (SELECT "id" FROM "es_events" WHERE "id" IN (SELECT "id" FROM "chain") AND "deleted_by" IS NULL ORDER BY "log_index" DESC, "part" DESC LIMIT ?3)"#;
 
 /// The companion query: how many chain members are still stored and live. It counts
@@ -215,7 +216,7 @@ fn open_wal(path: &Path) -> turso_core::Result<Conn> {
     db.connect()
 }
 
-/// A faithful subset of `INIT_SQL` in
+/// A faithful subset of `init_statements` in
 /// `event-sorcerer-sdk/src/storage/event_store.rs`: the columns that the chunk
 /// reads, both `es_events` indexes, and `es_link_edges` exactly as production
 /// declares it.

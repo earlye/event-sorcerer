@@ -47,10 +47,12 @@ use crate::types::NodeId;
 use crate::types::TypeConfig;
 
 /// The tables this store writes, and nothing else does.
-pub const TABLES: &[&str] = &["es_raft_log", "es_raft_log_meta"];
+pub const TABLES: &[&str] = &[RAFT_LOG_TABLE, RAFT_LOG_META_TABLE];
 
-const ES_RAFT_LOG: Ident = Ident::from_static("es_raft_log");
-const ES_RAFT_LOG_META: Ident = Ident::from_static("es_raft_log_meta");
+const RAFT_LOG_TABLE: &str = "es_raft_log";
+const RAFT_LOG_META_TABLE: &str = "es_raft_log_meta";
+const ES_RAFT_LOG: Ident = Ident::from_static(RAFT_LOG_TABLE);
+const ES_RAFT_LOG_META: Ident = Ident::from_static(RAFT_LOG_META_TABLE);
 const LOG_INDEX: Ident = Ident::from_static("log_index");
 const META_JSON: Ident = Ident::from_static("meta_json");
 const PAYLOAD: Ident = Ident::from_static("payload");
@@ -148,7 +150,7 @@ fn query_entries(
             .flatten(),
         ))
         .order_by([col(LOG_INDEX).order(direction)])
-        .limit_opt(limit.map(|n| int_literal(n as i64)))
+        .limit_opt(limit.map(|n| int_literal(i64::try_from(n).unwrap_or(i64::MAX))))
         .query(|row| {
             let index: i64 = row.get(0)?;
             let turso_core::Value::Blob(meta) = row.get::<&turso_core::Value>(1)? else {
@@ -507,8 +509,9 @@ mod tests {
             let storage = crate::storage::turso_db::scratch_storage();
             let mut log = open(&storage);
             let tx = log.db.begin().await.expect("begin");
-            // Raw SQL, which only tests can reach: a row whose metadata and payload disagree, which
-            // the builder's writers cannot produce, and the metadata is written as a text literal.
+            // Raw SQL, because the builder has no `CAST` and this row needs its metadata cast
+            // from a text literal. Its metadata and payload also disagree, which the builder's
+            // writers cannot produce.
             tx.execute(
                 Sql::new(format!(
                     "INSERT INTO es_raft_log (log_index, meta_json, payload) \

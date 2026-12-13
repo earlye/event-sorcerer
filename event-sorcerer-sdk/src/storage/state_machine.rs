@@ -549,7 +549,7 @@ fn write_sm_meta<T: Serialize>(conn: &Conn, key: &str, value: &T) -> HelperResul
     conn.insert_into(SM_META)
         .or_replace()
         .columns([KEY, VALUE_JSON])
-        .values([val(key.to_string()), val(json)])
+        .values([val(key), val(json)])
         .execute()
         .map_err(to_io)?;
     Ok(())
@@ -559,7 +559,7 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> Helpe
     let mut result = None;
     conn.select([VALUE_JSON])
         .from(SM_META)
-        .where_(col(KEY).eq(val(key.to_string())))
+        .where_(col(KEY).eq(val(key)))
         .query(|row| {
             let value: &turso_core::Value = row.get(0)?;
             let turso_core::Value::Blob(bytes) = value else {
@@ -621,7 +621,7 @@ pub(super) fn read_residue(conn: &Conn) -> HelperResult<Residue> {
 pub(super) fn clear_staged(conn: &Conn) -> HelperResult<()> {
     conn.delete()
         .from(SM_META)
-        .where_(col(KEY).eq(val(META_STAGED_CHECKPOINT.to_string())))
+        .where_(col(KEY).eq(val(META_STAGED_CHECKPOINT)))
         .execute()
         .map_err(to_io)?;
     Ok(())

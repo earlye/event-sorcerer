@@ -203,15 +203,10 @@ impl ProjectionWrite {
     }
 }
 
-/// A table or index name that is chosen at run time. The builder refuses only an empty name and
-/// one with a NUL byte, and a checked projection type has neither.
-fn ident(name: impl Into<String>) -> Result<Ident, LimboError> {
-    Ident::new(name).map_err(|e| LimboError::InvalidArgument(e.to_string()))
-}
-
-/// `table`'s name as a builder identifier. A dot in it is part of the name.
+/// `table`'s name as a builder identifier. A dot in it is part of the name. The builder refuses
+/// only an empty name and one with a NUL byte, and a checked projection type has neither.
 pub(crate) fn table_ident(table: &ProjectionTable) -> Result<Ident, LimboError> {
-    ident(table.name())
+    event_store::table_ident(table.name())
 }
 
 /// `source_index` as SQLite stores it. An index above `i64::MAX` is an error rather than a
@@ -265,7 +260,7 @@ fn check_headers(headers: &[u8]) -> Result<(), LimboError> {
 pub fn create_table(conn: &Conn, projection_type: &ProjectionType) -> Result<(), LimboError> {
     let table = projection_type.table();
     let name = table_ident(&table)?;
-    let index = ident(format!("{}_delete_after_id", table.name()))?;
+    let index = event_store::table_ident(&table.delete_after_index_name())?;
     conn.create_table(&name)
         .if_not_exists()
         .column(Column::new(ID, ColumnType::Text).primary_key())
@@ -636,7 +631,7 @@ pub fn set_delete_after(
     refuse_reserved(projection_type)?;
     conn.update(table_ident(&projection_type.table())?)
         .set(DELETE_AFTER, val(delete_after))
-        .where_(col(ID).eq(val(id.to_string())))
+        .where_(col(ID).eq(val(id)))
         .execute()
 }
 
@@ -689,7 +684,7 @@ pub fn read_row(
     let mut found = None;
     conn.select(ROW_COLUMNS)
         .from(table_ident(&projection_type.table())?)
-        .where_(col(ID).eq(val(id.to_string())).and(live()))
+        .where_(col(ID).eq(val(id)).and(live()))
         .query(|row| {
             found = Some(row_at(row, 0)?);
             Ok(())
@@ -795,7 +790,7 @@ pub fn stage(
         .or_replace()
         .columns(STAGED_COLUMNS)
         .values([
-            val(projection_type.name().to_string()),
+            val(projection_type.name()),
             id,
             source_index,
             headers,
@@ -841,7 +836,7 @@ pub fn install_from_staging(
         .select(
             turso::select(Detached, ROW_COLUMNS)
                 .from(STAGING)
-                .where_(col(PROJECTION_TYPE).eq(val(projection_type.name().to_string()))),
+                .where_(col(PROJECTION_TYPE).eq(val(projection_type.name()))),
         )
         .execute()
 }
