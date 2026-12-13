@@ -32,6 +32,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub mod document;
+pub mod duration;
 pub mod kinds;
 pub mod socket;
 pub mod topic;
@@ -64,12 +65,14 @@ pub const ES_GET_DUPLICATE_POSITION: &str = "es-get-duplicate-position";
 /// replicated bytes carry it. Every replica derives per-event `observed-at` and `delete_after`
 /// from this one value rather than reading its own clock, which would diverge.
 pub const ES_INGESTED_AT: &str = "es-ingested-at";
-/// Outer-only: the group's governing TTL in milliseconds, absent meaning unlimited.
+/// Outer-only: the group's governing TTL as an ISO 8601 duration (`P90D`), or the text `null`
+/// when the group has no ceiling. The leader always stamps it, and a bundle without it is
+/// rejected: a missing value is an error, not "unlimited".
 ///
 /// Stamped by the leader alongside [`ES_INGESTED_AT`], and for the same reason: `delete_after`
 /// is computed at apply time, so every member must clamp against one value or they compute
 /// different retentions for the same event and diverge. It is a *ceiling* — `effective =
-/// min(requested, governing)`, an absent TTL counting as infinity — not a flat override, so a
+/// min(requested, governing)`, a `null` TTL counting as infinity — not a flat override, so a
 /// metrics topic wanting one hour under a 90-day governing TTL still gets one hour.
 pub const ES_GOVERNING_TTL: &str = "es-governing-ttl";
 
@@ -79,10 +82,11 @@ pub const ES_TOPIC: &str = "es-topic";
 pub const ES_LINKS: &str = "es-links";
 pub const ES_POSITIONS: &str = "es-positions";
 pub const ES_HOP_COUNT: &str = "es-hop-count";
-/// Per-event: the retention this event asks for, in milliseconds from ingestion. Absent means
-/// "no request", which counts as infinity and so clamps to [`ES_GOVERNING_TTL`]. Gate 1 rejects it
-/// on `projection-entry.upserted` and `projection-entry.deleted`: a row's lifetime comes from its
-/// projection type.
+/// Per-event: the retention this event asks for, from ingestion, as an ISO 8601 duration
+/// (`PT1H`), or the text `null` for "no request", which counts as infinity and so clamps to
+/// [`ES_GOVERNING_TTL`]. Required on every event: a missing value is an error, so that a caller
+/// states what it means. Gate 1 rejects it on `projection-entry.upserted` and
+/// `projection-entry.deleted`: a row's lifetime comes from its projection type.
 pub const ES_TTL: &str = "es-ttl";
 /// Per-event, required on every `projection-entry.upserted` and `projection-entry.deleted` part:
 /// the position of the source event that the write was derived from, a non-negative integer. It
