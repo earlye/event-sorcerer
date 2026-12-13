@@ -63,3 +63,14 @@ compatibility period.
 - `api/src/routes/ws.rs` — `--ws-until-grace-millis`.
 - `event-sorcerer-sdk/src/storage/registry.rs` — writes `i64::MAX` as
   "never" for the `es.consumers` entry.
+
+## Grill Log
+
+### 2026-12-13
+
+- Q: How does a duration say "never"? — A: Explicit `null` with the
+  field still required (a missing field stays an error). Internally
+  `Option<Duration>` with no `i64::MAX` sentinel. Chosen because it is
+  easier to relax later to also accept an absent field than to tighten
+  the other way. Headers and flags have no `null`, so they need their
+  own answer (Q5 below).
