@@ -39,20 +39,27 @@ docs), other clients, and durations named without a unit suffix
 There is no production deployment, so this needs no migration and no
 compatibility period.
 
-## Questions to settle
+## Decisions (settled by the 2026-12-13 grill)
 
-- **"Never".** Merging main into PR #71 showed that the registry row for
-  `es.consumers` now writes `ttlMillis: i64::MAX` to mean "never
-  expires". ISO 8601 has no infinity, so decide how a duration says
-  "never": an absent field, a reserved value, or something else.
-- **Units.** Calendar units (`P1M`, `P1Y`) have no fixed length. Decide
-  whether to reject them or to define their length.
-- **Precision.** The current fields are whole milliseconds. Decide
-  whether fractional seconds such as `PT0.5S` are accepted, and what
-  happens to precision finer than a millisecond.
-- **Field names.** With the unit gone from the value, decide whether the
-  fields become `ttl` and `tombstoneTtl`, and the flags drop their
-  `-millis`/`-secs` suffixes.
+- **"Never".** In JSON bodies, `null` means never and the field stays
+  required. Internally `Option<Duration>`; no `i64::MAX` sentinel, so the
+  saturating-sum code becomes an explicit `None` branch. Headers: an
+  absent `es-ttl` is infinity and an absent `es-governing-ttl` is
+  unlimited (already the documented behavior). No flag gets a "never"
+  value.
+- **Units.** Accept `W` (7 days), `D` (24 hours), `H`, `M` (minutes,
+  after `T`) and `S`. Reject years and months with a clear error.
+- **Precision.** A fraction is allowed on the seconds component only,
+  with `.` as the separator, down to a millisecond. Finer precision is an
+  error; never round.
+- **Names.** Hard rename, no compatibility: `ttl`, `tombstoneTtl`,
+  `governing-ttl` (group config key), and flags and env vars without
+  `-millis`/`-secs`. Header names are unchanged. Old names are rejected.
+- **Scope.** Every user-facing duration: wire bodies, headers, flags,
+  env vars, config, benchmarks (`ES_BENCH_SECS`), and docs (`vision.md`,
+  `CONTEXT.md`, ADRs, `api/` protocol docs, other clients). Internal
+  constants change only where they reach a user-facing name or value.
+  Durations named without a unit suffix still need a sweep.
 
 ## Relevant files
 
