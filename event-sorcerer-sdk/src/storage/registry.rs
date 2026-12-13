@@ -14,11 +14,10 @@
 use serde::{Deserialize, Serialize};
 use turso_core::LimboError;
 
-use crate::bundle::{self, Headers};
 use crate::storage::event_store::table_exists;
 use crate::storage::projection::{self, ProjectionRow, ProjectionWrite, WrittenBy};
 use crate::storage::turso_db::Conn;
-use crate::topic::{Consensus, ProjectionTable, ProjectionType, REGISTRY_TABLE};
+use crate::topic::{Consensus, ProjectionTable, ProjectionType, CONSUMERS_TYPE, REGISTRY_TABLE};
 
 /// A registry row's body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,12 +106,25 @@ pub fn row_is_projection(row: &ProjectionRow) -> Result<bool, LimboError> {
 }
 
 /// `topic`'s registry entry, or `None` when the registry is not loaded or has no row for it.
+///
+/// [`CONSUMERS_TYPE`] has no registry row, but exists in every group without being declared, so
+/// its entry is always the projection type [`ProjectionType::consumers`]. Its rows never expire,
+/// so its TTL is `i64::MAX`, which is in effect never, and its tombstone TTL is `0`.
 pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError> {
+    if topic == CONSUMERS_TYPE {
+        return Ok(Some(TopicEntry {
+            name: CONSUMERS_TYPE.to_string(),
+            projection_type: Some(ProjectionType::consumers()),
+            ttl_millis: i64::MAX,
+            tombstone_ttl_millis: 0,
+            consensus: Consensus::Required,
+        }));
+    }
     let Some(row) = read(conn, topic)? else {
         return Ok(None);
     };
     let projection_type = if row.as_projection {
-        Some(ProjectionType::new_or_registry(row.name.as_str()).map_err(|e| corrupt(topic, e))?)
+        Some(ProjectionType::new_or_reserved(row.name.as_str()).map_err(|e| corrupt(topic, e))?)
     } else {
         None
     };
@@ -139,41 +151,30 @@ pub(crate) fn write(
     written_by: WrittenBy,
     writes: &mut Vec<ProjectionWrite>,
 ) -> Result<(), LimboError> {
-    let mut headers = Headers::new();
-    headers.push(bundle::CONTENT_TYPE, "application/json");
-    let headers = serde_json::to_vec(&headers)
-        .map_err(|e| LimboError::ConversionError(format!("registry row headers: {e}")))?;
-    let body = serde_json::to_vec(row)
-        .map_err(|e| LimboError::ConversionError(format!("registry row body: {e}")))?;
-    let row = ProjectionRow {
-        id: row.name.clone(),
-        source_index: written_by.log_index,
-        headers,
-        body,
-        delete_after: None,
-        deleted_by: None,
-        upserted_at: written_by.at,
-        upserted_log_index: written_by.log_index,
-        upserted_part: written_by.part,
-    };
-    let projection_type = ProjectionType::registry();
-    projection::put_row(conn, &projection_type, row.clone())?;
-    writes.push(ProjectionWrite::Upserted {
-        projection_type,
+    projection::put_json_row(
+        conn,
+        ProjectionType::registry(),
+        row.name.clone(),
+        written_by,
         row,
-    });
-    Ok(())
+        writes,
+    )
 }
 
-/// Every projection type that the registry lists, the registry itself included, in name order.
-/// Empty when the registry is not loaded.
+/// Every projection type that the registry lists, the registry itself included, and
+/// [`CONSUMERS_TYPE`] once its table exists, all in name order. `apply()` creates that table when
+/// an ack first moves a consumer's position.
 pub fn projection_types(conn: &Conn) -> Result<Vec<ProjectionType>, LimboError> {
+    let mut out = Vec::new();
+    let consumers = ProjectionType::consumers();
+    if projection::table_exists_for(conn, &consumers)? {
+        out.push(consumers);
+    }
     if !is_loaded(conn)? {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     const PAGE: u64 = 256;
     let registry = ProjectionType::registry();
-    let mut out = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let page = projection::read_rows(conn, &registry, after.as_deref(), PAGE)?;
@@ -184,7 +185,7 @@ pub fn projection_types(conn: &Conn) -> Result<Vec<ProjectionType>, LimboError> 
                 serde_json::from_slice(&row.body).map_err(|e| corrupt(&row.id, e))?;
             if body.as_projection {
                 out.push(
-                    ProjectionType::new_or_registry(body.name.as_str())
+                    ProjectionType::new_or_reserved(body.name.as_str())
                         .map_err(|e| corrupt(&row.id, e))?,
                 );
             }

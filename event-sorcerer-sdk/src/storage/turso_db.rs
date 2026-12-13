@@ -77,7 +77,7 @@ pub enum Freshness {
 const CORE_PREFIX: &str = "es_";
 
 /// The prefix of the core's projection tables, which are in the core's namespace: the topic
-/// registry's `es.topics_projections`. For messages only; [`is_core_table`] asks
+/// registry's `es.topics_projections` and `es.consumers_projections`. For messages only; [`is_core_table`] asks
 /// `crate::topic::is_in_core_namespace`.
 const CORE_NAMESPACE_PREFIX: &str = "es.";
 
@@ -87,11 +87,12 @@ fn is_core_table(table: &str) -> bool {
 }
 
 /// Core tables that `apply()` or a checkpoint receive creates when it first needs them, so a db
-/// may or may not hold them: the topic registry's table, and the staging table for a
-/// checkpoint's projection rows. A user projection type can never name a table under either
-/// core prefix (`crate::topic::check_projection_type_name`).
+/// may or may not hold them: the topic registry's table, the table of `es.consumers`, and the
+/// staging table for a checkpoint's projection rows. A user projection type can never name a
+/// table under either core prefix (`crate::topic::check_projection_type_name`).
 const OPTIONAL_CORE_TABLES: &[&str] = &[
     crate::topic::REGISTRY_TABLE,
+    crate::topic::CONSUMERS_TABLE,
     crate::storage::projection::STAGING_TABLE,
 ];
 

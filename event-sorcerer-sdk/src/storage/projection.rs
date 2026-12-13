@@ -183,12 +183,12 @@ fn deleted_by_value(deleted_by: Option<String>) -> Value {
     deleted_by.map_or(Value::Null, Value::build_text)
 }
 
-/// Refuses a guarded write to the registry's table. Only `apply()` writes the registry, through
-/// `registry::write`.
-fn refuse_registry(projection_type: &ProjectionType) -> Result<(), LimboError> {
-    if projection_type.is_registry() {
+/// Refuses a guarded write to the registry's table or to `es.consumers`. Only `apply()` writes
+/// them: the registry through `registry::write`, and `es.consumers` from acks.
+fn refuse_reserved(projection_type: &ProjectionType) -> Result<(), LimboError> {
+    if projection_type.is_reserved() {
         return Err(LimboError::ConversionError(format!(
-            "{projection_type} is written only by apply(), through the registry"
+            "{projection_type} is written only by apply()"
         )));
     }
     Ok(())
@@ -266,6 +266,43 @@ pub(crate) fn put_row(
     stmt.run_ignore_rows()
 }
 
+/// Writes `body` as JSON, as the row `id` of `projection_type`, without the ordering guard, and
+/// appends the write to `writes` so that subscribers to the type hear of it. The row's source
+/// index is `written_by.log_index`, and it records `written_by` as the part that wrote it. For
+/// the reserved types, which only `apply()` writes, in log order.
+pub(crate) fn put_json_row(
+    conn: &Conn,
+    projection_type: ProjectionType,
+    id: String,
+    written_by: WrittenBy,
+    body: &impl serde::Serialize,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<(), LimboError> {
+    let mut headers = Headers::new();
+    headers.push(bundle::CONTENT_TYPE, "application/json");
+    let headers = serde_json::to_vec(&headers)
+        .map_err(|e| LimboError::ConversionError(format!("{projection_type} row headers: {e}")))?;
+    let body = serde_json::to_vec(body)
+        .map_err(|e| LimboError::ConversionError(format!("{projection_type} row body: {e}")))?;
+    let row = ProjectionRow {
+        id,
+        source_index: written_by.log_index,
+        headers,
+        body,
+        delete_after: None,
+        deleted_by: None,
+        upserted_at: written_by.at,
+        upserted_log_index: written_by.log_index,
+        upserted_part: written_by.part,
+    };
+    put_row(conn, &projection_type, row.clone())?;
+    writes.push(ProjectionWrite::Upserted {
+        projection_type,
+        row,
+    });
+    Ok(())
+}
+
 /// Binds `row` to the first placeholders of a statement that lists [`ROW_COLUMNS`] in that order.
 fn bind_row(stmt: &mut Prepared<'_>, row: ProjectionRow) -> Result<(), LimboError> {
     for (index, value) in row_values(row)?.into_iter().enumerate() {
@@ -312,15 +349,15 @@ fn row_values(row: ProjectionRow) -> Result<[Value; 9], LimboError> {
 /// not expose a rows-changed count. The conformance test
 /// `turso-conformance/tests/claim_conditional_upsert.rs` pins that a skipped `DO UPDATE` returns no
 /// row (that test opens its connection with MVCC on; the product does not enable it yet). A caller
-/// inside `apply()` reports a write that loses the guard as Applied. The registry's own type is
-/// refused, and so are headers that are not JSON-encoded headers or that use a reserved `es-meta-`
-/// name.
+/// inside `apply()` reports a write that loses the guard as Applied. The registry's own type and
+/// `es.consumers` are refused, and so are headers that are not JSON-encoded headers or that use a
+/// reserved `es-meta-` name.
 fn upsert_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,
 ) -> Result<bool, LimboError> {
-    refuse_registry(projection_type)?;
+    refuse_reserved(projection_type)?;
     check_headers(&row.headers)?;
     let table = projection_type.table();
     let mut stmt = conn.prepare(Sql::new(format!(
@@ -356,7 +393,7 @@ pub fn write_row(
     if keeps_tombstones(tombstone_ttl_millis) || row.deleted_by.is_none() {
         return upsert_row(conn, projection_type, row);
     }
-    refuse_registry(projection_type)?;
+    refuse_reserved(projection_type)?;
     let table = projection_type.table();
     let mut stmt = conn.prepare(Sql::new(format!(
         "DELETE FROM {table} WHERE id = ? AND source_index < ?"
@@ -416,8 +453,8 @@ impl std::fmt::Display for NoSuchTable {
 /// deletes a tombstone that it made. A new tombstone records `written_by`, the chunk's own stamp
 /// and position, since its `delete_after` derives from them.
 ///
-/// A missing table is a [`NoSuchTable`]. Passing the registry's own type is an error, not a
-/// rejection, so a caller inside `apply()` must refuse the registry first, as
+/// A missing table is a [`NoSuchTable`]. Passing the registry's own type, or `es.consumers`, is
+/// an error, not a rejection, so a caller inside `apply()` must refuse them first, as
 /// `run_projection_chunk` does through `ProjectionType::new`.
 pub fn expire(
     conn: &Conn,
@@ -426,7 +463,7 @@ pub fn expire(
     max_events: u64,
     tombstone_ttl_millis: i64,
 ) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
-    refuse_registry(projection_type)?;
+    refuse_reserved(projection_type)?;
     let cutoff = written_by.at;
     let table = projection_type.table();
     if !table_exists(conn, table.name())? {
@@ -513,7 +550,7 @@ pub enum RowClasses {
 /// after it already has the new TTL, so it is left out.
 ///
 /// A plain bounded `SELECT`; the caller computes each row's new `delete_after` and writes it with
-/// [`set_delete_after`]. The registry's own type is refused.
+/// [`set_delete_after`]. The registry's own type and `es.consumers` are refused.
 pub fn recalc_page(
     conn: &Conn,
     projection_type: &ProjectionType,
@@ -522,7 +559,7 @@ pub fn recalc_page(
     classes: RowClasses,
     limit: u64,
 ) -> Result<Vec<RecalcRow>, LimboError> {
-    refuse_registry(projection_type)?;
+    refuse_reserved(projection_type)?;
     let class = match classes {
         RowClasses::All => String::new(),
         RowClasses::Live => format!(" AND {LIVE}"),
@@ -560,15 +597,15 @@ pub fn recalc_page(
     Ok(out)
 }
 
-/// Sets row `id`'s `delete_after`, leaving the rest of the row as it is. The registry's own type
-/// is refused.
+/// Sets row `id`'s `delete_after`, leaving the rest of the row as it is. The registry's own type and
+/// `es.consumers` are refused.
 pub fn set_delete_after(
     conn: &Conn,
     projection_type: &ProjectionType,
     id: &str,
     delete_after: Option<i64>,
 ) -> Result<(), LimboError> {
-    refuse_registry(projection_type)?;
+    refuse_reserved(projection_type)?;
     let mut stmt = conn.prepare(Sql::new(format!(
         "UPDATE {} SET delete_after = ? WHERE id = ?",
         projection_type.table()
@@ -1085,16 +1122,18 @@ mod tests {
         tx.commit().expect("commit");
     }
 
-    /// Only `apply()` writes the registry, so the guarded writers refuse its type.
+    /// Only `apply()` writes the registry and `es.consumers`, so the guarded writers
+    /// refuse their types.
     #[test]
-    fn guarded_writes_refuse_the_registry() {
+    fn guarded_writes_refuse_the_registry_and_the_consumer_positions() {
         let db = store();
-        let registry = ProjectionType::registry();
         let tx = db.blocking_begin().expect("begin");
-        create_table(&tx, &registry).expect("create");
-        assert!(upsert_row(&tx, &registry, row("orders", 1, "{}")).is_err());
-        assert!(delete_row(&tx, &registry, "orders", 1, DELETED_BY, None, BY).is_err());
-        assert_eq!(count_rows(&tx, &registry).expect("count"), 0);
+        for reserved in [ProjectionType::registry(), ProjectionType::consumers()] {
+            create_table(&tx, &reserved).expect("create");
+            assert!(upsert_row(&tx, &reserved, row("orders", 1, "{}")).is_err());
+            assert!(delete_row(&tx, &reserved, "orders", 1, DELETED_BY, None, BY).is_err());
+            assert_eq!(count_rows(&tx, &reserved).expect("count"), 0);
+        }
         tx.commit().expect("commit");
     }
 }

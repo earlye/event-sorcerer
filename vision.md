@@ -1949,9 +1949,12 @@ subscription's cursor. This is what "catch-up on reconnect" (Fog of
 war) actually is: a client remembers the `es-meta-log-index` and
 `es-meta-part` of the last event it saw, and subscribes again with them
 as `es-meta-since` and `es-meta-since-part`. `since` alone skips the
-rest of that entry. There's no protocol-level
-automatic resume (unlike SSE's `Last-Event-ID`, which WebSocket has no
-equivalent of), so this bookkeeping is the client's own responsibility.
+rest of that entry. Every `events` subscription also names its
+**consumer** in `es-meta-consumer`, and without `es-meta-since` it
+starts after the position that the consumer's acks have set in
+`es.consumers`, or at the start of the log when it has none. So a
+client that acks what it handles resumes where it left off without
+storing its own position. Delivery is at least once.
 
 **Optional bounding: `es-meta-until={log_index}`,
 `es-meta-until={iso-timestamp}`, `es-meta-length={n}`.** Without any of
@@ -2087,9 +2090,10 @@ subscription id and publish request id that the client chose,
 `es-meta-group` and `es-meta-topic` say what a request is for,
 `es-meta-kind` (`events` or `projections`, required on every
 `subscribe`) says whether a subscription wants events or a projection
-type's rows, and `es-meta-since` (with `es-meta-since-part` to start
-partway through an entry), `es-meta-until` and `es-meta-length` bound a
-subscription.
+type's rows, `es-meta-consumer` (required on every `events`
+subscription) names the consumer it reads as, and `es-meta-since`
+(with `es-meta-since-part` to start partway through an entry),
+`es-meta-until` and `es-meta-length` bound a subscription.
 
 - **The client sends** `subscribe` (no `es-meta-topic` means the whole
   group, and needs `es-meta-kind: events`), `unsubscribe`, and
@@ -2172,9 +2176,12 @@ acked event's topic** (`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md
 `es.acks` and accepts nothing else there, so a subscriber to the acked
 event's topic never receives the ack, and a handler that acks
 everything it receives cannot ack its own acks. The follow-ons in the
-bundle stay on their own topics. An ack names the event it acks, not
-the consumer that sent it; naming the consumer is left to durable
-consumers (`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`).
+bundle stay on their own topics. An ack names the event it acks in
+its required `acks` link, and the **consumer** that sent it in the
+required header `es-consumer`.
+`apply()` raises that consumer's row in the reserved projection type
+`es.consumers` to the acked event's position; a nack does not move it
+(`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`).
 
 **Demuxing a bundle is governed by two independent, orthogonal knobs —
 not one combined policy** (matching this vision's existing practice of

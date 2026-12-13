@@ -74,12 +74,46 @@ pub const NAMESPACE_SEPARATOR: char = '.';
 pub const CORE_NAMESPACE: &str = "es";
 
 /// The topic registry's projection type, in the core's namespace. Only
-/// [`ProjectionType::registry`] and [`ProjectionType::new_or_registry`] name it.
+/// [`ProjectionType::registry`] and [`ProjectionType::new_or_reserved`] name it.
 pub const REGISTRY_TYPE: &str = "es.topics";
 
 /// The topic registry's table, `projection_table(REGISTRY_TYPE)`. Unquoted, as `sqlite_master`
 /// names it; [`ProjectionTable`]'s `Display` gives the quoted identifier for SQL.
 pub const REGISTRY_TABLE: &str = "es.topics_projections";
+
+/// The reserved projection type that holds each consumer's position, one row per consumer UUID
+/// (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`). Like the acks topic
+/// [`crate::kinds::ACKS_TOPIC`], it exists in every group without being declared. Only `apply()`
+/// writes it, from acks: Gate 1 refuses every part on it, and every `topic.created` or
+/// `topic.changed` that names it. A row's body is a [`ConsumerPosition`].
+pub const CONSUMERS_TYPE: &str = "es.consumers";
+
+/// [`CONSUMERS_TYPE`]'s table, `projection_table(CONSUMERS_TYPE)`. Unquoted, as `sqlite_master`
+/// names it; [`ProjectionTable`]'s `Display` gives the quoted identifier for SQL.
+pub const CONSUMERS_TABLE: &str = "es.consumers_projections";
+
+/// The body of a [`CONSUMERS_TYPE`] row: the group-log position of the highest event that the
+/// consumer acked, which a subscription would take as `since` and `since-part`. Positions order
+/// by `index`, then `part`, as the log does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ConsumerPosition {
+    pub index: u64,
+    pub part: u32,
+}
+
+/// From a position written as `(index, part)`.
+impl From<(u64, u32)> for ConsumerPosition {
+    fn from((index, part): (u64, u32)) -> Self {
+        Self { index, part }
+    }
+}
+
+/// To a position written as `(index, part)`.
+impl From<ConsumerPosition> for (u64, u32) {
+    fn from(position: ConsumerPosition) -> Self {
+        (position.index, position.part)
+    }
+}
 
 /// The suffix that [`projection_table`] appends to a projection type's name.
 pub const PROJECTION_TABLE_SUFFIX: &str = "_projections";
@@ -119,8 +153,9 @@ fn is_reserved(segment: &str, prefix: &str) -> bool {
 /// storage engine reserves for its tables. Since the table name starts with that segment, no
 /// user type can name a table under `es_`, `es.` or `sqlite_`. The name after a namespace is not
 /// checked for these prefixes: `metrics.es_x` names the table `metrics.es_x_projections`.
-/// [`REGISTRY_TYPE`] is refused here too; only [`ProjectionType::registry`] and
-/// [`ProjectionType::new_or_registry`] name it.
+/// [`REGISTRY_TYPE`] and [`CONSUMERS_TYPE`] are refused here too; only
+/// [`ProjectionType::registry`], [`ProjectionType::consumers`] and
+/// [`ProjectionType::new_or_reserved`] name them.
 pub fn check_projection_type_name(name: &str) -> Result<(), String> {
     let (namespace, local) = match name.split_once(NAMESPACE_SEPARATOR) {
         Some((namespace, local)) => (Some(namespace), local),
@@ -152,12 +187,15 @@ pub fn check_projection_type_name(name: &str) -> Result<(), String> {
 }
 
 /// Is `name` one of the core's own topics in the [`CORE_NAMESPACE`]: the registry, the evict
-/// topic ([`crate::kinds::EVICT_TOPIC`]) or the acks topic ([`crate::kinds::ACKS_TOPIC`])? Every
-/// core topic under `es.` belongs here. One that is never declared also belongs in
-/// `undeclared_core_topic` in `event_sorcerer_sdk::storage::demux`, which lists the topics that
-/// never get a registry row.
+/// topic ([`crate::kinds::EVICT_TOPIC`]), the acks topic ([`crate::kinds::ACKS_TOPIC`]) or the
+/// consumer positions ([`CONSUMERS_TYPE`])? Every core topic under `es.` belongs here. One that
+/// is never declared also belongs in `undeclared_core_topic` in
+/// `event_sorcerer_sdk::storage::demux`, which lists the topics that never get a registry row.
 pub fn is_core_topic(name: &str) -> bool {
-    name == REGISTRY_TYPE || name == crate::kinds::EVICT_TOPIC || name == crate::kinds::ACKS_TOPIC
+    name == REGISTRY_TYPE
+        || name == CONSUMERS_TYPE
+        || name == crate::kinds::EVICT_TOPIC
+        || name == crate::kinds::ACKS_TOPIC
 }
 
 /// Does `name` start with `es.`, the [`CORE_NAMESPACE`] and the separator? This holds for
@@ -213,8 +251,9 @@ pub fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// A projection-type name that has passed [`check_projection_type_name`], or the registry's own
-/// name. SQL names its table through [`Self::table`], which quotes it.
+/// A projection-type name that has passed [`check_projection_type_name`], or one of the reserved
+/// names [`REGISTRY_TYPE`] and [`CONSUMERS_TYPE`]. SQL names its table through [`Self::table`],
+/// which quotes it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectionType(String);
 
@@ -232,17 +271,36 @@ impl ProjectionType {
         Self(REGISTRY_TYPE.to_string())
     }
 
-    /// [`Self::new`], except that [`REGISTRY_TYPE`] is accepted as the registry.
-    pub fn new_or_registry(name: impl Into<String>) -> Result<Self, String> {
+    /// `es.consumers` ([`CONSUMERS_TYPE`]), which holds each consumer's position.
+    pub fn consumers() -> Self {
+        Self(CONSUMERS_TYPE.to_string())
+    }
+
+    /// [`Self::new`], except that [`REGISTRY_TYPE`] is accepted as the registry, and
+    /// [`CONSUMERS_TYPE`] as `es.consumers`.
+    pub fn new_or_reserved(name: impl Into<String>) -> Result<Self, String> {
         let name = name.into();
         if name == REGISTRY_TYPE {
             return Ok(Self::registry());
+        }
+        if name == CONSUMERS_TYPE {
+            return Ok(Self::consumers());
         }
         Self::new(name)
     }
 
     pub fn is_registry(&self) -> bool {
         self.0 == REGISTRY_TYPE
+    }
+
+    pub fn is_consumers(&self) -> bool {
+        self.0 == CONSUMERS_TYPE
+    }
+
+    /// Whether only `apply()` writes this type: [`REGISTRY_TYPE`] or [`CONSUMERS_TYPE`]. Neither
+    /// takes guarded writes, and neither one's rows expire.
+    pub fn is_reserved(&self) -> bool {
+        self.is_registry() || self.is_consumers()
     }
 
     pub fn name(&self) -> &str {
@@ -356,11 +414,12 @@ impl TopicCreatedBody {
     /// - a negative `ttlMillis` or `tombstoneTtlMillis`;
     /// - a `consensus` other than `"required"` without `asProjection: true`;
     /// - a `consensus` other than `"required"` on [`REGISTRY_TYPE`];
-    /// - with `asProjection: true`, a name that [`ProjectionType::new_or_registry`] refuses;
+    /// - with `asProjection: true`, a name that [`ProjectionType::new_or_reserved`] refuses;
     /// - [`REGISTRY_TYPE`] without `asProjection: true`.
     ///
     /// Whether [`REGISTRY_TYPE`] may be declared here depends on the rest of the bundle, so it
-    /// is not checked here.
+    /// is not checked here. [`CONSUMERS_TYPE`] passes too: Gate 1 refuses a declaration of it,
+    /// and `apply()` refuses one that reaches the log.
     pub fn decode(body: &[u8]) -> Result<TopicCreated, String> {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CREATED} body: {e}"))?;
@@ -383,7 +442,7 @@ impl TopicCreatedBody {
             }
         }
         let projection_type = if body.as_projection {
-            Some(ProjectionType::new_or_registry(body.name.as_str())?)
+            Some(ProjectionType::new_or_reserved(body.name.as_str())?)
         } else if body.name == REGISTRY_TYPE {
             return Err(format!(
                 "{REGISTRY_TYPE} is reserved for the topic registry, which is a projection type"
@@ -596,9 +655,10 @@ fn check_ttl_millis(field: &str, ttl: i64) -> Result<(), String> {
 }
 
 /// Gate 1's checks on the topic control events in `bundle`: each `topic.created` and
-/// `topic.changed` body must decode. Every other part's `es-topic` must pass
-/// [`check_topic_name`], so that the leader refuses an event under `es.` before it takes a log
-/// entry; `apply()` checks it again for entries that never passed Gate 1.
+/// `topic.changed` body must decode, and must not name [`CONSUMERS_TYPE`], which only `apply()`
+/// writes. Every other part's `es-topic` must pass [`check_topic_name`], so that the leader
+/// refuses an event under `es.` before it takes a log entry; `apply()` checks it again for
+/// entries that never passed Gate 1.
 ///
 /// Whether a `topic.created` of [`REGISTRY_TYPE`] may be declared is not checked here. It
 /// depends on whether the entry will be the group's first application entry, which only
@@ -606,18 +666,29 @@ fn check_ttl_millis(field: &str, ttl: i64) -> Result<(), String> {
 pub fn gate_one_checks(bundle: &Bundle) -> Vec<Rejection> {
     let mut out = Vec::new();
     for (index, part) in bundle.parts.iter().enumerate() {
-        let decoded = match part.headers.get(bundle::ES_EVENT_KIND) {
-            Some(TOPIC_CREATED) => TopicCreatedBody::decode(&part.body).map(drop),
-            Some(TOPIC_CHANGED) => TopicChangedBody::decode(&part.body).map(drop),
+        let kind = part.headers.get(bundle::ES_EVENT_KIND);
+        let decoded = match kind {
+            Some(TOPIC_CREATED) => TopicCreatedBody::decode(&part.body).map(|body| Some(body.name)),
+            Some(TOPIC_CHANGED) => TopicChangedBody::decode(&part.body).map(|body| Some(body.name)),
             // A missing or empty `es-topic` is refused by Gate 1's structural checks.
             _ => part
                 .headers
                 .get(bundle::ES_TOPIC)
                 .filter(|topic| !topic.is_empty())
-                .map_or(Ok(()), check_topic_name),
+                .map_or(Ok(()), check_topic_name)
+                .map(|()| None),
         };
-        if let Err(e) = decoded {
-            out.push(Rejection::part(index, e));
+        match decoded {
+            Err(e) => out.push(Rejection::part(index, e)),
+            Ok(Some(name)) if name == CONSUMERS_TYPE => out.push(Rejection::part(
+                index,
+                format!(
+                    "{} cannot name {CONSUMERS_TYPE}, which exists without being declared and is \
+                     written only by apply()",
+                    kind.unwrap_or_default()
+                ),
+            )),
+            Ok(_) => {}
         }
     }
     out
@@ -702,11 +773,11 @@ mod tests {
             assert!(check_projection_type_name(bad).is_err(), "{bad:?}");
         }
         assert!(ProjectionType::new(REGISTRY_TYPE).is_err());
-        assert!(ProjectionType::new_or_registry(REGISTRY_TYPE)
+        assert!(ProjectionType::new_or_reserved(REGISTRY_TYPE)
             .expect("the registry")
             .is_registry());
-        assert!(ProjectionType::new_or_registry("es_other").is_err());
-        assert!(ProjectionType::new_or_registry("es.other").is_err());
+        assert!(ProjectionType::new_or_reserved("es_other").is_err());
+        assert!(ProjectionType::new_or_reserved("es.other").is_err());
     }
 
     #[test]
@@ -729,6 +800,56 @@ mod tests {
     fn quoting_doubles_embedded_quotes() {
         assert_eq!(quote_identifier("a.b"), r#""a.b""#);
         assert_eq!(quote_identifier(r#"a"b"#), r#""a""b""#);
+    }
+
+    #[test]
+    fn the_consumer_positions_are_a_reserved_core_type() {
+        assert!(check_projection_type_name(CONSUMERS_TYPE).is_err());
+        assert!(ProjectionType::new(CONSUMERS_TYPE).is_err());
+        let consumers = ProjectionType::new_or_reserved(CONSUMERS_TYPE).expect("es.consumers");
+        assert_eq!(consumers, ProjectionType::consumers());
+        assert!(consumers.is_consumers());
+        assert!(!consumers.is_registry());
+        assert_eq!(consumers.name(), CONSUMERS_TYPE);
+        assert_eq!(consumers.table().name(), CONSUMERS_TABLE);
+        assert_eq!(CONSUMERS_TABLE, projection_table(CONSUMERS_TYPE));
+        assert!(is_core_topic(CONSUMERS_TYPE));
+    }
+
+    #[test]
+    fn gate_one_refuses_topic_events_that_name_the_consumer_positions() {
+        let bundle = Bundle::new(
+            Headers::new(),
+            vec![
+                part(
+                    TOPIC_CREATED,
+                    br#"{"name":"es.consumers","ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                ),
+                part(
+                    TOPIC_CREATED,
+                    br#"{"name":"es.consumers","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                ),
+                part(TOPIC_CHANGED, br#"{"name":"es.consumers","ttlMillis":1}"#),
+                part(
+                    TOPIC_CREATED,
+                    br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                ),
+            ],
+        );
+        let rejections = gate_one_checks(&bundle);
+        let scopes: Vec<_> = rejections.iter().map(|r| r.scope).collect();
+        assert_eq!(
+            scopes,
+            vec![
+                crate::validate::VerdictScope::Part(0),
+                crate::validate::VerdictScope::Part(1),
+                crate::validate::VerdictScope::Part(2),
+            ]
+        );
+        assert!(
+            rejections.iter().all(|r| r.reason.contains(CONSUMERS_TYPE)),
+            "{rejections:?}"
+        );
     }
 
     #[test]

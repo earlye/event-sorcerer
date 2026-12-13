@@ -46,10 +46,15 @@
 //!
 //! # Subscribing
 //!
-//! [`Connection::subscribe`] opens a [`Subscription`] to one topic or a whole group. Read it as a
-//! [`futures::Stream`], with a callback through [`Subscription::notify_to`], or by polling
-//! [`Subscription::pending_event`]. [`Subscription::ack`] and [`Subscription::nack`] report
-//! whether a delivered event was handled, with follow-on events committed in the same bundle.
+//! [`Connection::subscribe`] opens a [`Subscription`] to one topic or a whole group, as a
+//! **consumer**: a UUID that the caller chooses, whose position the server remembers across
+//! connections. A subscription starts after the highest event that its consumer acked. Delivery is
+//! at least once: the serving instance may not have applied the latest acks yet.
+//! [`Connection::subscribe_rows`] opens one to the rows of a projection type, with no consumer.
+//! Read a subscription as a [`futures::Stream`], with a callback through
+//! [`Subscription::notify_to`], or by polling [`Subscription::pending_event`].
+//! [`Subscription::ack`] and [`Subscription::nack`] report whether a delivered event was handled,
+//! with follow-on events committed in the same bundle.
 //!
 //! # Acks
 //!
@@ -59,7 +64,8 @@
 //! nacks only there, and nothing else there. So a subscription to the acked event's topic never
 //! delivers the ack; a subscription to `es.acks`, or to the whole group, does. An ack or nack
 //! cannot itself be acked, so a whole-group subscriber that acks everything does not loop. An ack
-//! records which event it acks, not which consumer sent it.
+//! or nack names the subscription's consumer in the header `es-consumer`, and an ack raises that
+//! consumer's position to the acked event's. A nack does not move it.
 //!
 //! ```no_run
 //! use event_sorcerer_client_sdk as es;
@@ -74,7 +80,10 @@
 //! // `into_result` turns a bundle that the group rejected into an error.
 //! connection.send_events(group, vec![placed.into()]).await?.into_result()?;
 //!
-//! let mut orders = connection.subscribe(group, "orders", es::SubscribeOptions::default())?;
+//! // Keep the consumer's id, and subscribe as it again to resume after what it acked.
+//! let consumer = uuid::Uuid::now_v7();
+//! let mut orders =
+//!     connection.subscribe(group, consumer, "orders", es::SubscribeOptions::default())?;
 //! while let Some(event) = orders.next().await {
 //!     match event? {
 //!         // The ack goes to `es.acks`, so this subscription does not receive it.

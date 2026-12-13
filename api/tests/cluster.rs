@@ -2139,6 +2139,7 @@ async fn a_checkpoint_install_ends_a_subscription_whose_kind_it_contradicts() {
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", common::CONSUMER),
             ("es-meta-group", &group),
             ("es-meta-topic", common::WIDGETS),
         ],

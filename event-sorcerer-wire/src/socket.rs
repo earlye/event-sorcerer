@@ -21,6 +21,10 @@ pub const KIND_EVENTS: &str = "events";
 pub const KIND_PROJECTIONS: &str = "projections";
 /// The topic that a subscription is for. Without it, the subscription covers the whole group.
 pub const TOPIC: &str = "es-meta-topic";
+/// The consumer, a UUID, that a subscription to events reads as. Every [`KIND_EVENTS`]
+/// subscription carries it, and the subscription starts after the consumer's position unless
+/// [`SINCE`] says otherwise. A [`KIND_PROJECTIONS`] subscription does not use it.
+pub const CONSUMER: &str = "es-meta-consumer";
 /// Starts a subscription after this log index.
 pub const SINCE: &str = "es-meta-since";
 /// With [`SINCE`], starts a subscription after this part of that entry.

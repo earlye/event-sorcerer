@@ -406,6 +406,21 @@ fn exists(conn: &Conn, sql: &'static str, id: &str) -> Result<bool, LimboError> 
     Ok(found)
 }
 
+/// The position of the stored event with this id, if there is one. Looked up by the same id
+/// index as [`contains`].
+pub fn position_of(conn: &Conn, id: &str) -> Result<Option<Position>, LimboError> {
+    let mut stmt = conn.prepare(Sql::new(
+        "SELECT log_index, part FROM es_events WHERE id = ? LIMIT 1",
+    )?)?;
+    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
+    let mut found = None;
+    stmt.run_with_row_callback(|row| {
+        found = Some((row.get::<i64>(0)? as u64, row.get::<i64>(1)? as u32));
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// Insert one event, treating a duplicate id as a no-op.
 ///
 /// `ON CONFLICT DO NOTHING` rather than a plain `INSERT`: a dedup conflict is

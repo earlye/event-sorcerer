@@ -376,8 +376,80 @@ fn apply_part(
     if kind == ttl::TOPIC_TTL_RECALC_CHUNK {
         return run_ttl_recalc_chunk(conn, entry, index, &part, written, writes).map(discarded);
     }
+    if kind == bundle::kinds::ACK {
+        return apply_ack(conn, entry, index, part, span, writes).map(kept);
+    }
 
     store_event(conn, entry, index, part, span, writes).map(kept)
+}
+
+/// Store an `ack`, and raise the position of the consumer that its [`bundle::ES_CONSUMER`]
+/// names to the position of the event that its [`bundle::kinds::ACKED_LINK`] link names, if that
+/// is higher (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`).
+///
+/// The position moves only when the ack itself lands: a duplicate or a rejected ack moves
+/// nothing. Gate 1 requires a UUID consumer on every ack, but `apply()` does not re-run Gate 1,
+/// so an ack without one, with one that is not a UUID, or without an `acks` link, is stored and
+/// moves nothing. So does an ack of an event that is not in the event store.
+///
+/// A `nack` never reaches here: it is stored like any event and moves nothing.
+///
+/// The consumer's row in [`topic::CONSUMERS_TYPE`] is keyed by the consumer's UUID in its
+/// hyphenated lowercase form, has the acked event's position as its body
+/// ([`topic::ConsumerPosition`]), and has the ack's log index as its source index. The table is
+/// created by the first ack that moves a position.
+fn apply_ack(
+    conn: &Conn,
+    entry: Entry,
+    index: usize,
+    part: Part<'_>,
+    span: PartSpan,
+    writes: &mut Vec<ProjectionWrite>,
+) -> Result<Outcome, LimboError> {
+    let consumer = part
+        .headers
+        .get(bundle::ES_CONSUMER)
+        .and_then(bundle::parse_consumer);
+    let acked = event_store::links_in(&part.headers)
+        .into_iter()
+        .find(|(key, _)| key == bundle::kinds::ACKED_LINK)
+        .map(|(_, id)| id);
+    let outcome = store_event(conn, entry, index, part, span, writes)?;
+    if outcome != Outcome::Applied {
+        return Ok(outcome);
+    }
+    let (Some(consumer), Some(acked)) = (consumer, acked) else {
+        // Gate 1 refuses such an ack, but a log entry from before that check still replays.
+        tracing::debug!(
+            ack_index = entry.log_index,
+            "ack without a usable consumer or acks link moves no position"
+        );
+        return Ok(outcome);
+    };
+    let Some(acked_position) = event_store::position_of(conn, &acked)? else {
+        // Never in the log, or expired or purged before this ack applied.
+        tracing::debug!(
+            %consumer,
+            %acked,
+            ack_index = entry.log_index,
+            "ack of an event not in the store moves no position"
+        );
+        return Ok(outcome);
+    };
+    let acked = topic::ConsumerPosition::from(acked_position);
+    let consumers = ProjectionType::consumers();
+    let id = consumer.to_string();
+    projection::create_table(conn, &consumers)?;
+    if let Some(row) = projection::read_row(conn, &consumers, &id)? {
+        let stored: topic::ConsumerPosition = serde_json::from_slice(&row.body).map_err(|e| {
+            LimboError::ConversionError(format!("corrupt consumer position {id:?}: {e}"))
+        })?;
+        if stored >= acked {
+            return Ok(outcome);
+        }
+    }
+    projection::put_json_row(conn, consumers, id, entry.written_by(index), &acked, writes)?;
+    Ok(outcome)
 }
 
 /// Land one part in the event store.
@@ -450,6 +522,12 @@ fn store_event(
     } else {
         None
     };
+    // `es.consumers` is a projection type with no registry row, and takes no writes at all.
+    if topic == topic::CONSUMERS_TYPE {
+        return Ok(Outcome::Rejected(format!(
+            "topic {topic} is written only by apply(), from acks"
+        )));
+    }
     if registry_row.as_ref().is_some_and(|row| row.as_projection) {
         return Ok(Outcome::Rejected(format!(
             "topic {topic:?} is a projection type, which takes only {} and {}",
@@ -554,9 +632,11 @@ fn apply_projection_entry(
 ///
 /// Rejected when [`bundle::ES_SOURCE_INDEX`] is missing or malformed, or a delete's
 /// [`bundle::ES_DELETED_BY`] is, which Gate 1 already refuses; when the topic is not a projection
-/// type; and when it is the registry, which only the topic control events write. A write that
-/// loses the guard changes nothing and is not a rejection: it is the ordinary race between
-/// projector replicas, and harmless because every upsert replaces the whole entity.
+/// type; when it is the registry, which only the topic control events write; and when it is
+/// `es.consumers`, which only acks move ([`apply_ack`]).
+///
+/// A write that loses the guard changes nothing and is not a rejection: it is the ordinary race
+/// between projector replicas, and harmless because every upsert replaces the whole entity.
 ///
 /// An upserted row keeps the part's headers other than [`topic::REBUILT_HEADERS`], which every
 /// read writes again, and expires at the stamp plus the topic's TTL. The group's governing TTL
@@ -596,6 +676,11 @@ fn store_projection_entry(
             "{projection_type} is written only by {} and {}",
             topic::TOPIC_CREATED,
             topic::TOPIC_CHANGED
+        )));
+    }
+    if projection_type.is_consumers() {
+        return Ok(Err(format!(
+            "{projection_type} is written only by apply(), from acks"
         )));
     }
     let id = part
@@ -734,13 +819,16 @@ pub(crate) fn store_bypassed(
     Ok((response, stored))
 }
 
-/// Is `topic` the group-topic, the evict topic (`evict::EVICT_TOPIC`) or the acks topic
-/// (`bundle::kinds::ACKS_TOPIC`)? All three exist without being declared: they never get a
-/// registry row, so they never get a topic TTL, and an event of theirs that expires leaves no
-/// tombstone. `crate::topic::is_core_topic` lists every core topic under `es.`. A new one that is
-/// never declared belongs in both lists.
+/// Is `topic` the group-topic, the evict topic (`evict::EVICT_TOPIC`), the acks topic
+/// (`bundle::kinds::ACKS_TOPIC`) or `es.consumers` (`topic::CONSUMERS_TYPE`)? All four exist
+/// without being declared: they never get a registry row, so they never get a topic TTL, and an
+/// event of theirs that expires leaves no tombstone. `crate::topic::is_core_topic` lists every
+/// core topic under `es.`. A new one that is never declared belongs in both lists.
 fn undeclared_core_topic(group: GroupId, topic: &str) -> bool {
-    topic == group.to_string() || topic == evict::EVICT_TOPIC || topic == bundle::kinds::ACKS_TOPIC
+    topic == group.to_string()
+        || topic == evict::EVICT_TOPIC
+        || topic == bundle::kinds::ACKS_TOPIC
+        || topic == topic::CONSUMERS_TYPE
 }
 
 /// The group's governing TTL is a **ceiling**, not a flat override:
@@ -812,7 +900,7 @@ fn run_projection_chunk(
             ttl::PROJECTION_ENTRY_TTL_CHUNK
         )));
     };
-    // Not the registry: its rows never expire, and only `apply()`'s topic events change it.
+    // Not the registry or `es.consumers`: their rows never expire, and only `apply()` writes them.
     let projection_type = match ProjectionType::new(projection_type) {
         Ok(projection_type) => projection_type,
         Err(e) => return Ok(Outcome::Rejected(e)),
@@ -2421,6 +2509,271 @@ mod tests {
         assert_eq!(stored(&db).len(), 1);
     }
 
+    // --- consumer positions ---
+
+    const CONSUMER: &str = "0193b2f4-0000-7000-8000-00000000c0de";
+
+    /// An `ack` or `nack` part with id `n` on `es.acks`, acking `acked`, from `consumer` when it
+    /// is given.
+    fn ack_part(n: u8, kind: &'static str, consumer: Option<&str>, acked: &str) -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_ID, id(n));
+        headers.push(bundle::ES_TOPIC, bundle::kinds::ACKS_TOPIC);
+        headers.push(
+            bundle::ES_LINKS,
+            format!(r#"{{"{}":"{acked}"}}"#, bundle::kinds::ACKED_LINK),
+        );
+        if let Some(consumer) = consumer {
+            headers.push(bundle::ES_CONSUMER, consumer.to_string());
+        }
+        Part::new(headers, Vec::new())
+    }
+
+    fn ack(n: u8, acked: &str) -> Part<'static> {
+        ack_part(n, bundle::kinds::ACK, Some(CONSUMER), acked)
+    }
+
+    /// `consumer`'s stored position and the row's source index.
+    fn consumer_position(db: &Handle, consumer: &str) -> Option<(topic::ConsumerPosition, u64)> {
+        let conn = db.blocking_read().expect("read guard");
+        let consumers = ProjectionType::consumers();
+        if !projection::table_exists_for(&conn, &consumers).expect("table_exists") {
+            return None;
+        }
+        projection::read_row(&conn, &consumers, consumer)
+            .expect("read row")
+            .map(|row| {
+                let position = serde_json::from_slice(&row.body).expect("a position body");
+                (position, row.source_index)
+            })
+    }
+
+    fn position(index: u64, part: u32) -> topic::ConsumerPosition {
+        topic::ConsumerPosition { index, part }
+    }
+
+    /// Events at (1, 0), (1, 1) and (2, 0).
+    fn store_with_events_to_ack() -> Handle {
+        let db = store();
+        let first = Bundle::new(
+            Headers::new(),
+            vec![event(&id(1), "alpha", "a"), event(&id(2), "beta", "b")],
+        );
+        apply(&db, 1, &stamped(first, None));
+        apply(
+            &db,
+            2,
+            &stamped(Bundle::single(event(&id(3), "alpha", "c")), None),
+        );
+        db
+    }
+
+    /// An ack raises its consumer's row to the acked event's position, with the ack's log index
+    /// as the source index, and announces the write. An ack of an earlier event does not lower
+    /// it, and an ack of the same event again changes nothing.
+    #[test]
+    fn an_ack_raises_its_consumers_position_and_the_highest_wins() {
+        let db = store_with_events_to_ack();
+        assert_eq!(consumer_position(&db, CONSUMER), None);
+        let types = |db: &Handle| {
+            registry::projection_types(&db.blocking_read().expect("read guard")).expect("types")
+        };
+        assert_eq!(types(&db), vec![]);
+
+        let (outcomes, writes) =
+            apply_announcing(&db, 3, &stamped(Bundle::single(ack(10, &id(2))), None));
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert!(outcomes[0].stored, "the ack itself is stored on es.acks");
+        assert_eq!(consumer_position(&db, CONSUMER), Some((position(1, 1), 3)));
+        let [ProjectionWrite::Upserted {
+            projection_type,
+            row,
+        }] = writes.as_slice()
+        else {
+            panic!("expected one upsert, got {writes:?}");
+        };
+        assert!(projection_type.is_consumers());
+        assert_eq!(row.id, CONSUMER);
+        // Checkpoints carry the positions once they have a table.
+        assert_eq!(types(&db), vec![ProjectionType::consumers()]);
+
+        apply(&db, 4, &stamped(Bundle::single(ack(11, &id(3))), None));
+        assert_eq!(consumer_position(&db, CONSUMER), Some((position(2, 0), 4)));
+
+        for (log_index, (n, acked)) in [(5, (12, id(1))), (6, (13, id(3)))] {
+            let (outcomes, writes) = apply_announcing(
+                &db,
+                log_index,
+                &stamped(Bundle::single(ack(n, &acked)), None),
+            );
+            assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+            assert_eq!(writes, vec![]);
+            assert_eq!(consumer_position(&db, CONSUMER), Some((position(2, 0), 4)));
+        }
+    }
+
+    /// Each consumer has its own row, and an ack and the event it acks may share a bundle.
+    #[test]
+    fn each_consumer_has_its_own_position() {
+        let db = store_with_events_to_ack();
+        let other = "0193b2f4-0000-4000-8000-0000000000ff";
+        apply(
+            &db,
+            3,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![
+                        ack(10, &id(1)),
+                        event(&id(4), "alpha", "d"),
+                        ack_part(11, bundle::kinds::ACK, Some(other), &id(4)),
+                    ],
+                ),
+                None,
+            ),
+        );
+        assert_eq!(consumer_position(&db, CONSUMER), Some((position(1, 0), 3)));
+        assert_eq!(consumer_position(&db, other), Some((position(3, 1), 3)));
+    }
+
+    /// An ack placed before the event it acks, in the same bundle, finds no stored event when it
+    /// applies, so both parts land and no position moves.
+    #[test]
+    fn an_ack_before_its_event_in_one_bundle_moves_nothing() {
+        let db = store_with_events_to_ack();
+        let result = apply(
+            &db,
+            3,
+            &stamped(
+                Bundle::new(
+                    Headers::new(),
+                    vec![ack(10, &id(4)), event(&id(4), "alpha", "d")],
+                ),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&result), vec![Outcome::Applied, Outcome::Applied]);
+        assert_eq!(consumer_position(&db, CONSUMER), None);
+    }
+
+    /// The row is keyed by the consumer's UUID in its hyphenated lowercase form, however the ack
+    /// spelled it.
+    #[test]
+    fn a_consumer_is_keyed_by_its_canonical_uuid() {
+        let db = store_with_events_to_ack();
+        let shouted = CONSUMER.to_ascii_uppercase();
+        apply(
+            &db,
+            3,
+            &stamped(
+                Bundle::single(ack_part(10, bundle::kinds::ACK, Some(&shouted), &id(1))),
+                None,
+            ),
+        );
+        assert_eq!(consumer_position(&db, CONSUMER), Some((position(1, 0), 3)));
+    }
+
+    /// A nack is stored and moves nothing.
+    #[test]
+    fn a_nack_does_not_move_a_position() {
+        let db = store_with_events_to_ack();
+        apply(&db, 3, &stamped(Bundle::single(ack(10, &id(1))), None));
+        let nack = ack_part(11, bundle::kinds::NACK, Some(CONSUMER), &id(3));
+        let (outcomes, writes) = apply_announcing(&db, 4, &stamped(Bundle::single(nack), None));
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
+        assert!(outcomes[0].stored);
+        assert_eq!(writes, vec![]);
+        assert_eq!(consumer_position(&db, CONSUMER), Some((position(1, 0), 3)));
+    }
+
+    /// `apply()` does not re-run Gate 1, so an ack without `es-consumer`, or with one that is not
+    /// a UUID, still lands, and moves no position.
+    #[test]
+    fn an_ack_without_a_usable_consumer_lands_and_moves_nothing() {
+        let db = store_with_events_to_ack();
+        let parts = vec![
+            ack_part(10, bundle::kinds::ACK, None, &id(1)),
+            ack_part(11, bundle::kinds::ACK, Some("not-a-uuid"), &id(3)),
+        ];
+        let (outcomes, writes) =
+            apply_announcing(&db, 3, &stamped(Bundle::new(Headers::new(), parts), None));
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 2]);
+        assert!(outcomes.iter().all(|o| o.stored), "{outcomes:?}");
+        assert_eq!(writes, vec![]);
+        assert!(!has_table(&db, topic::CONSUMERS_TABLE));
+    }
+
+    /// An ack of an event that is not in the event store, or with no `acks` link, changes
+    /// nothing, and neither does a duplicate of an ack that already moved the position.
+    #[test]
+    fn an_ack_of_an_event_not_in_the_store_moves_nothing() {
+        let db = store_with_events_to_ack();
+        let mut unlinked = ack(11, &id(1));
+        unlinked.headers.set(bundle::ES_LINKS, "{}");
+        let (outcomes, writes) = apply_announcing(
+            &db,
+            3,
+            &stamped(
+                Bundle::new(Headers::new(), vec![ack(10, &id(99)), unlinked]),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 2]);
+        assert_eq!(writes, vec![]);
+        assert_eq!(consumer_position(&db, CONSUMER), None);
+
+        apply(&db, 4, &stamped(Bundle::single(ack(12, &id(1))), None));
+        let again = ack(12, &id(3));
+        let outcomes = apply(&db, 5, &stamped(Bundle::single(again), None));
+        assert_eq!(verdicts(&outcomes), vec![Outcome::Duplicate]);
+        assert_eq!(consumer_position(&db, CONSUMER), Some((position(1, 0), 4)));
+    }
+
+    /// An ack in an atomic bundle that rolls back moves nothing.
+    #[test]
+    fn a_rolled_back_ack_moves_nothing() {
+        let db = store_with_events_to_ack();
+        let (outcomes, writes) = apply_announcing(
+            &db,
+            3,
+            &stamped(
+                Bundle::new(Headers::new(), vec![ack(10, &id(1)), rejectable_part()]),
+                None,
+            ),
+        );
+        assert!(verdicts(&outcomes).iter().all(rejected), "{outcomes:?}");
+        assert_eq!(writes, vec![]);
+        assert_eq!(consumer_position(&db, CONSUMER), None);
+    }
+
+    /// Only acks write `es.consumers`: an event or a projection write on
+    /// `es.consumers` that reaches the log is rejected.
+    #[test]
+    fn apply_refuses_writes_to_the_consumer_positions() {
+        let db = store_with_events_to_ack();
+        let plain = event(&id(10), topic::CONSUMERS_TYPE, "{}");
+        let mut upsert = event(&id(11), topic::CONSUMERS_TYPE, r#"{"index":9,"part":0}"#);
+        upsert
+            .headers
+            .set(bundle::ES_EVENT_KIND, topic::PROJECTION_ENTRY_UPSERTED);
+        upsert.headers.push(bundle::ES_SOURCE_INDEX, "1");
+        let mut delete = event(&id(12), topic::CONSUMERS_TYPE, "");
+        delete
+            .headers
+            .set(bundle::ES_EVENT_KIND, topic::PROJECTION_ENTRY_DELETED);
+        delete.headers.push(bundle::ES_SOURCE_INDEX, "1");
+        delete.headers.push(bundle::ES_DELETED_BY, id(13));
+        let outcomes = apply(
+            &db,
+            3,
+            &stamped(non_atomic(vec![plain, upsert, delete]), None),
+        );
+        assert!(verdicts(&outcomes).iter().all(rejected), "{outcomes:?}");
+        assert!(!has_table(&db, topic::CONSUMERS_TABLE));
+        assert_eq!(stored(&db).len(), 3);
+    }
+
     /// Two parts of one bundle sharing an `es-id`.
     ///
     /// Gate 1 checks that each `es-id` is a UUID but never that they differ, so this is the one
@@ -3941,11 +4294,11 @@ mod tests {
         );
     }
 
-    /// The group-topic, the evict topic and the acks topic are never declared, so none can be
-    /// given a row or a TTL that would expire the control events, purge requests and acks stored
-    /// in them.
+    /// The group-topic, the evict topic, the acks topic and `es.consumers` are never
+    /// declared, so none can be given a row or a TTL that would expire the control events, purge
+    /// requests, acks and positions stored in them.
     #[test]
-    fn the_group_topic_and_the_evict_and_acks_topics_cannot_be_declared() {
+    fn the_undeclared_core_topics_cannot_be_declared() {
         let db = store_with_registry();
         let outcomes = apply(
             &db,
@@ -3958,6 +4311,8 @@ mod tests {
                     changed(4, evict::EVICT_TOPIC, 1),
                     created(5, bundle::kinds::ACKS_TOPIC, false, 1),
                     changed(6, bundle::kinds::ACKS_TOPIC, 1),
+                    created(7, topic::CONSUMERS_TYPE, true, 1),
+                    changed(8, topic::CONSUMERS_TYPE, 1),
                 ]),
                 None,
             ),
@@ -3971,6 +4326,8 @@ mod tests {
         assert!(registry_row(&db, &group_topic()).is_none());
         assert!(registry_row(&db, evict::EVICT_TOPIC).is_none());
         assert!(registry_row(&db, bundle::kinds::ACKS_TOPIC).is_none());
+        assert!(registry_row(&db, topic::CONSUMERS_TYPE).is_none());
+        assert!(!has_table(&db, topic::CONSUMERS_TABLE));
     }
 
     /// The common way a topic gets a row first: a publish auto-creates it as a plain topic, and
@@ -4084,6 +4441,28 @@ mod tests {
         };
         assert!(reason.contains(topic::REGISTRY_TYPE), "{reason}");
         assert!(registry_row(&db, topic::REGISTRY_TYPE).is_some());
+    }
+
+    /// Consumer positions never expire, and only acks move them, so a projection TTL chunk may
+    /// not name `es.consumers`: it is rejected, and the stored position stays.
+    #[test]
+    fn a_projection_chunk_for_the_consumer_positions_is_rejected() {
+        let db = store_with_events_to_ack();
+        apply(&db, 3, &stamped(Bundle::single(ack(10, &id(3))), None));
+        let before = consumer_position(&db, CONSUMER);
+        assert!(before.is_some());
+        let mut chunk = crate::ttl::chunk_bundle(
+            GroupId::nil(),
+            crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
+            &crate::ttl::TtlChunkBody::projection(topic::CONSUMERS_TYPE, 10),
+        );
+        chunk.headers.set(bundle::ES_INGESTED_AT, "500");
+        let result = apply(&db, 4, &bundle::encode(&chunk));
+        let Outcome::Rejected(reason) = &result[0].outcome else {
+            panic!("expected a rejection, got {:?}", result[0]);
+        };
+        assert!(reason.contains(topic::CONSUMERS_TYPE), "{reason}");
+        assert_eq!(consumer_position(&db, CONSUMER), before);
     }
 
     /// `apply()` checks names itself, for an entry that never passed Gate 1.

@@ -141,17 +141,18 @@ impl Shared {
             .map_err(|_| PublishError::Connection(self.lost()))?
     }
 
-    /// Publishes `ack_or_nack` about event `acked`, on `es.acks`, followed by `follow_ons`, as one
-    /// bundle.
+    /// Publishes `ack_or_nack` from `consumer` about event `acked`, on `es.acks`, followed by
+    /// `follow_ons`, as one bundle.
     async fn reply(
         &self,
         group: GroupId,
+        consumer: Uuid,
         ack_or_nack: AckOrNack,
         acked: Uuid,
         follow_ons: Vec<Publishable>,
     ) -> Result<Published, PublishError> {
         let mut events = Vec::with_capacity(follow_ons.len() + 1);
-        events.push(ack_or_nack.event(acked));
+        events.push(ack_or_nack.event(consumer, acked));
         events.extend(follow_ons);
         self.send_events(group, events).await
     }
@@ -186,32 +187,70 @@ impl Connection {
         self.shared.send_events(group, events).await
     }
 
-    /// Subscribes to `scope` in `group`: to the events of one topic or of every topic in the
-    /// group, or to the rows of one projection type.
+    /// Subscribes to `scope` in `group`, as `consumer`: to the events of one topic or of every
+    /// topic in the group. [`Connection::subscribe_rows`] subscribes to a projection type's rows.
     ///
-    /// An events subscription delivers the events committed after its starting point (see
-    /// [`SubscribeOptions`]), in log order, then [`MetaEvent::CaughtUp`], then each new event as
-    /// it is committed. It ends with [`MetaEvent::End`] when it reaches a bound, or with
-    /// [`MetaEvent::Error`] if it fails, such as for a group that the instance does not hold.
+    /// `consumer` is a UUID that the caller chooses, unique within the group, which names the
+    /// reader whose position the server remembers across connections. A UUIDv7 is recommended,
+    /// but any version is accepted. Every [`Subscription::ack`] and [`Subscription::nack`] on the
+    /// subscription names it, and each ack raises its position to the acked event's. The topics
+    /// that a consumer reads are not part of its identity: a caller that wants a separate position
+    /// per topic uses a separate consumer. Several subscriptions may share one.
     ///
-    /// A [`Scope::Projection`] subscription delivers the type's current rows instead, between
-    /// [`MetaEvent::CurrentRows`] and [`MetaEvent::CaughtUp`], then each write to them. A type
-    /// that the instance does not know yet has no rows, and its writes follow once it is created.
-    /// Such a subscription takes no bounds; the server ends it with an error if `options` has any.
+    /// An events subscription starts after the consumer's position, or at the start of the log
+    /// when the consumer has none, unless [`SubscribeOptions::since`] says otherwise; `since`
+    /// does not move the position. It delivers the events committed after that point, in log
+    /// order, then [`MetaEvent::CaughtUp`], then each new event as it is committed. Delivery is at
+    /// least once: an event that the consumer acked can be delivered again, for example when the
+    /// instance has not yet applied the ack. The subscription ends with [`MetaEvent::End`] when
+    /// it reaches a bound, or with [`MetaEvent::Error`] if it fails, such as for a group that the
+    /// instance does not hold.
     ///
-    /// A scope of the wrong kind, such as [`Scope::Topic`] for a projection type, ends with
+    /// A [`Scope::Topic`] that names a projection type ends with
     /// [`ErrorCode::WrongKind`](crate::ErrorCode::WrongKind), at once or when the topic becomes
-    /// the other kind.
+    /// one.
     ///
     /// Fails only if the connection has already been lost.
     pub fn subscribe(
         &self,
         group: GroupId,
+        consumer: Uuid,
         scope: impl Into<Scope>,
         options: SubscribeOptions,
     ) -> Result<Subscription, ConnectionError> {
         let id = self.shared.next_id('s');
-        let document = protocol::subscribe_document(&id, group, &scope.into(), &options);
+        let document = protocol::subscribe_document(&id, group, consumer, &scope.into(), &options);
+        self.open(id, group, Some(consumer), document)
+    }
+
+    /// Subscribes to the rows of the projection type `projection_type` in `group`. The
+    /// subscription delivers the type's current rows, between [`MetaEvent::CurrentRows`] and
+    /// [`MetaEvent::CaughtUp`], then each write to them. A type that the instance does not know
+    /// yet has no rows, and its writes follow once it is created. It has no consumer and no
+    /// bounds, because a row cannot be acked and the rows are not read from the log.
+    ///
+    /// A `projection_type` that names an event topic ends with
+    /// [`ErrorCode::WrongKind`](crate::ErrorCode::WrongKind), at once or when the topic becomes
+    /// one.
+    ///
+    /// Fails only if the connection has already been lost.
+    pub fn subscribe_rows(
+        &self,
+        group: GroupId,
+        projection_type: impl Into<String>,
+    ) -> Result<Subscription, ConnectionError> {
+        let id = self.shared.next_id('s');
+        let document = protocol::subscribe_rows_document(&id, group, &projection_type.into());
+        self.open(id, group, None, document)
+    }
+
+    fn open(
+        &self,
+        id: String,
+        group: GroupId,
+        consumer: Option<Uuid>,
+        document: Vec<u8>,
+    ) -> Result<Subscription, ConnectionError> {
         let (deliveries, queue) = mpsc::unbounded_channel();
         self.shared
             .commands
@@ -224,20 +263,19 @@ impl Connection {
         Ok(Subscription {
             id,
             group,
+            consumer,
             shared: self.shared.clone(),
             queue,
         })
     }
 }
 
-/// What a subscription covers: the events of one topic or of every topic in its group, or the
-/// rows of one projection type. A `&str` or `String` converts to [`Scope::Topic`].
+/// The events that a subscription covers: those of one topic or of every topic in its group. A
+/// `&str` or `String` converts to [`Scope::Topic`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     /// The events of one topic, which must not be a projection type.
     Topic(String),
-    /// The rows of the projection type of this name.
-    Projection(String),
     /// The events of every topic in the group, projection types' rows excepted.
     WholeGroup,
 }
@@ -254,11 +292,12 @@ impl From<String> for Scope {
     }
 }
 
-/// Where a subscription starts and ends. The default starts at the start of the log and never
-/// ends. The first bound reached ends the subscription.
+/// Where a subscription starts and ends. The default starts after the consumer's position and
+/// never ends. The first bound reached ends the subscription.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SubscribeOptions {
-    /// Start after this point in the log, instead of at its start.
+    /// Start after this point in the log, instead of after the consumer's position. The
+    /// consumer's position does not move.
     pub since: Option<Since>,
     /// End at this point.
     pub until: Option<Until>,
@@ -311,6 +350,7 @@ type Delivery = Result<Event, ConnectionError>;
 pub struct Subscription {
     id: String,
     group: GroupId,
+    consumer: Option<Uuid>,
     shared: Arc<Shared>,
     queue: mpsc::UnboundedReceiver<Delivery>,
 }
@@ -324,6 +364,12 @@ impl Subscription {
     /// The group that the subscription is in.
     pub fn group(&self) -> GroupId {
         self.group
+    }
+
+    /// The consumer that the subscription reads as, and that its acks and nacks name. `None` for
+    /// a subscription to rows, from [`Connection::subscribe_rows`].
+    pub fn consumer(&self) -> Option<Uuid> {
+        self.consumer
     }
 
     /// The next event, if one has arrived. Returns at once either way; `None` means that nothing
@@ -340,14 +386,18 @@ impl Subscription {
     /// The ack is an event in the subscription's group, on the reserved topic
     /// [`ACKS_TOPIC`](crate::ACKS_TOPIC), described on [`AckOrNack`]. A subscription to `acked`'s
     /// topic does not deliver it; a subscription to `es.acks` or to the whole group does. The ack
-    /// names `acked`, but not this subscriber. Each call publishes a new ack event, so calling it
-    /// again after a lost connection, an unreadable answer or an
+    /// names `acked` and the subscription's [`Subscription::consumer`], and when the server
+    /// applies it, it raises the consumer's position to `acked`'s if that is higher. So acking an
+    /// event out of order moves the position past the events before it. Each call publishes a new
+    /// ack event, so calling it again after a lost connection, an unreadable answer or an
     /// [`ErrorCode::Internal`](crate::ErrorCode::Internal) refusal can log a second ack.
     ///
     /// A [`MetaEvent`] cannot be acknowledged, because it is not in any log. Nor can an event
     /// without a [`LogEvent::log_index`], such as a projection row or a built event: this fails
     /// with [`PublishError::NotInLog`] without publishing anything. Nor can an ack or a nack:
-    /// this fails with [`PublishError::AckOfAck`] without publishing anything.
+    /// this fails with [`PublishError::AckOfAck`] without publishing anything. A subscription to
+    /// rows has no consumer to name, so acking through it fails with
+    /// [`PublishError::NoConsumer`] without publishing anything.
     pub async fn ack<K: LogKind>(
         &self,
         acked: &LogEvent<K>,
@@ -356,7 +406,8 @@ impl Subscription {
         self.reply(AckOrNack::Ack, acked, follow_ons).await
     }
 
-    /// Reports that `acked` was not handled, as [`Subscription::ack`] reports that it was.
+    /// Reports that `acked` was not handled, as [`Subscription::ack`] reports that it was. A nack
+    /// names the consumer too, but does not move its position.
     pub async fn nack<K: LogKind>(
         &self,
         acked: &LogEvent<K>,
@@ -375,8 +426,9 @@ impl Subscription {
         if is_ack_kind(acked.kind().name()) {
             return Err(PublishError::AckOfAck);
         }
+        let consumer = self.consumer.ok_or(PublishError::NoConsumer)?;
         self.shared
-            .reply(self.group, ack_or_nack, id, follow_ons)
+            .reply(self.group, consumer, ack_or_nack, id, follow_ons)
             .await
     }
 
@@ -386,9 +438,11 @@ impl Subscription {
     /// may return `Some((ack_or_nack, follow_ons))`, and the task then publishes them as
     /// [`Subscription::ack`] or [`Subscription::nack`] would, waiting for the answer before it
     /// takes the next event. For a [`MetaEvent`], for an event without a
-    /// [`LogEvent::log_index`] such as a projection row, and for an ack or a nack, there is
-    /// nothing to acknowledge, so only `follow_ons` are published, if there are any. `None`
-    /// publishes nothing.
+    /// [`LogEvent::log_index`] such as a projection row, for an ack or a nack, and for any event
+    /// on a subscription to rows, there is nothing to acknowledge, so only `follow_ons` are
+    /// published, if there are any. `None` publishes nothing. An event that the callback returns
+    /// `None` or a nack for is not delivered again on resume once a later event is acked, because
+    /// the ack raises the consumer's position past it.
     ///
     /// The task owns the subscription, so nothing else can read its events. The returned
     /// [`Notifier`] completes with `Ok(())` after [`MetaEvent::End`]. It completes with `Err`
@@ -417,10 +471,10 @@ impl Subscription {
                     Event::System(e) => (None, in_log(e)),
                     Event::User(e) => (None, in_log(e)),
                 };
-                match (callback(event), acked) {
-                    (Some((ack_or_nack, follow_ons)), Some(id)) => {
+                match (callback(event), acked.zip(self.consumer)) {
+                    (Some((ack_or_nack, follow_ons)), Some((id, consumer))) => {
                         self.shared
-                            .reply(self.group, ack_or_nack, id, follow_ons)
+                            .reply(self.group, consumer, ack_or_nack, id, follow_ons)
                             .await?
                             .into_result()?;
                     }
@@ -602,6 +656,9 @@ pub enum PublishError {
     /// published. Refusing it keeps a subscriber that acks everything it receives, such as a
     /// whole-group subscriber, which also receives `es.acks`, from acking acks without end.
     AckOfAck,
+    /// An ack or nack was asked of a subscription to rows, from [`Connection::subscribe_rows`],
+    /// which has no consumer to name. Nothing was published.
+    NoConsumer,
     /// The server answered the publish with an `error`. Nothing was committed, except after an
     /// [`ErrorCode::Internal`](crate::ErrorCode::Internal) error, which the server can send after
     /// the commit. Publishing the same events again is safe either way. Calling
@@ -626,6 +683,9 @@ impl fmt::Display for PublishError {
                 f.write_str("only an event that is in a log can be acked or nacked")
             }
             PublishError::AckOfAck => f.write_str("an ack or a nack cannot be acked or nacked"),
+            PublishError::NoConsumer => {
+                f.write_str("a subscription to rows has no consumer to ack or nack as")
+            }
             PublishError::Rejected(published) => match published.rejected() {
                 Some(part) => write!(
                     f,

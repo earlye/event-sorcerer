@@ -16,6 +16,8 @@
 //! - `es-meta-topic` is the topic that a subscription is for. Without it, the subscription covers
 //!   the events of every topic in the group. A projection type's rows come only from a
 //!   `projections` subscription that names the type.
+//! - `es-meta-consumer` is the **consumer**, a UUID that the client chooses, that an `events`
+//!   subscription reads as (CONTEXT.md, Consumer). A `projections` subscription does not use it.
 //! - `es-meta-since`, `es-meta-until` and `es-meta-length` bound a subscription, with the values
 //!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
 //! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
@@ -23,11 +25,12 @@
 //!
 //! The client sends:
 //!
-//! - `subscribe`, with `es-meta-sub`, `es-meta-group`, `es-meta-kind`, and optionally
-//!   `es-meta-topic` and the bounds. A subscribe without `es-meta-kind`, with a value other than
-//!   `events` or `projections` in it, with `projections` and no `es-meta-topic`, or with
-//!   `projections` and a topic that the registry does not list and that cannot name a projection
-//!   type, is `malformed`.
+//! - `subscribe`, with `es-meta-sub`, `es-meta-group`, `es-meta-kind`, `es-meta-consumer` when
+//!   the kind is `events`, and optionally `es-meta-topic` and the bounds. A subscribe without
+//!   `es-meta-kind`, with a value other than `events` or `projections` in it, with `events` and
+//!   no `es-meta-consumer` or one that is not a UUID, with `projections` and no `es-meta-topic`,
+//!   or with `projections` and a topic that the registry does not list and that cannot name a
+//!   projection type, is `malformed`.
 //! - `unsubscribe`, with `es-meta-sub`. The server answers with `end`.
 //! - `publish`, with `es-meta-req` and `es-meta-group`. Its other headers and its body are what a
 //!   `POST /events/v1/{group}` request carries: one event's `es-*` headers, or a `Content-Type`
@@ -65,6 +68,18 @@
 //! whenever `last_applied` moves in the group's openraft metrics. Which events are delivered is
 //! decided by the subscription's delivery stage ([`stage`]).
 //!
+//! A subscription to events starts after its consumer's position: the row for `es-meta-consumer`
+//! in the reserved projection type `es.consumers`, as this member has applied it, read as if it
+//! had been sent as `es-meta-since` and `es-meta-since-part`. A consumer with no row starts at
+//! the start of the log. `apply()` raises the row to the position of each event that the
+//! consumer acks, and only ever raises it
+//! (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`). An `es-meta-since`
+//! overrides where this one subscription starts, and does not move the stored position. `until`
+//! and `length` bound the subscription as usual. Several subscriptions may share a consumer, and
+//! the server does not lock it. Delivery is at least once: when the serving member has not yet
+//! applied the consumer's latest acks, the subscription starts before events that the consumer
+//! has already acked.
+//!
 //! The first bound reached ends the subscription with `end`: `until` (a log index, inclusive, or
 //! an RFC 3339 time), or `length` events delivered. A time `until` is compared with each event's
 //! `es-ingested-at`, which the leader stamps before the entry commits. It ends the subscription
@@ -93,12 +108,12 @@
 //! # Projection types
 //!
 //! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
-//! projection type that `es-meta-topic` names (ADR 0010 decision 3). It takes no bounds: `since`,
-//! `since-part`, `until` or `length` on it is `malformed`. The server attaches the subscription
-//! to the group's live feed of applied projection writes first, then sends `current-rows`, then
-//! the current rows in `es-id` order, a page at a time. After each page it sends the writes that
-//! the feed holds for rows already sent, and drops those for rows still to come, which a later
-//! page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
+//! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
+//! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`. The
+//! server attaches the subscription to the group's live feed of applied projection writes first,
+//! then sends `current-rows`, then the current rows in `es-id` order, a page at a time. After
+//! each page it sends the writes that the feed holds for rows already sent, and drops those for
+//! rows still to come, which a later page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
 //! sent as a document shaped like the `projection-entry.upserted` that wrote it
 //! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
 //! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;
@@ -200,6 +215,7 @@ use event_sorcerer_sdk::bundle::document;
 use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::socket::CODE;
+use event_sorcerer_sdk::bundle::socket::CONSUMER;
 use event_sorcerer_sdk::bundle::socket::DELETE_AFTER;
 use event_sorcerer_sdk::bundle::socket::GROUP;
 use event_sorcerer_sdk::bundle::socket::INGESTED_AT;
@@ -235,6 +251,7 @@ use event_sorcerer_sdk::storage::projection::ProjectionWrite;
 use event_sorcerer_sdk::storage::registry;
 use event_sorcerer_sdk::storage::registry::TopicEntry;
 use event_sorcerer_sdk::storage::StoredEvent;
+use event_sorcerer_sdk::topic::ConsumerPosition;
 use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
 use event_sorcerer_sdk::types::GroupId;
@@ -599,7 +616,7 @@ impl Connection {
                     &format!("{KIND} projections needs {TOPIC}"),
                 ));
             }
-            return self.subscribe_to_events(doc, id, node, None);
+            return self.subscribe_to_events(doc, id, node, None).await;
         };
         // Attached before the lookup, so that a registry write that the lookup misses is still
         // passed to the subscription.
@@ -618,11 +635,11 @@ impl Connection {
             return Err(wrong_kind_error(id, &node, topic, kind));
         }
         match kind {
-            Kind::Events => self.subscribe_to_events(doc, id, node, Some(topic)),
+            Kind::Events => self.subscribe_to_events(doc, id, node, Some(topic)).await,
             Kind::Projections => {
                 let projection_type = match entry.and_then(|entry| entry.projection_type) {
                     Some(projection_type) => projection_type,
-                    None => ProjectionType::new_or_registry(topic).map_err(|e| {
+                    None => ProjectionType::new_or_reserved(topic).map_err(|e| {
                         error_document(
                             Code::Malformed,
                             about,
@@ -635,8 +652,9 @@ impl Connection {
         }
     }
 
-    /// Subscribes to the events of `topic`, or of every topic in the group when it is `None`.
-    fn subscribe_to_events(
+    /// Subscribes to the events of `topic`, or of every topic in the group when it is `None`, as
+    /// the consumer that `es-meta-consumer` names; see the module doc.
+    async fn subscribe_to_events(
         &mut self,
         doc: &Document,
         id: &str,
@@ -644,6 +662,14 @@ impl Connection {
         topic: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         let about = Some(About::Sub(id));
+        let consumer = required(doc, CONSUMER, about)?;
+        let consumer = bundle::parse_consumer(consumer).ok_or_else(|| {
+            error_document(
+                Code::Malformed,
+                about,
+                &format!("{CONSUMER} {consumer:?} is not a UUID"),
+            )
+        })?;
         let range = topics::parse_range(&topics::RangeQuery {
             since: doc.headers.get(SINCE).map(str::to_string),
             until: doc.headers.get(UNTIL).map(str::to_string),
@@ -673,7 +699,20 @@ impl Connection {
                     &format!("{SINCE_PART} needs {SINCE}"),
                 ))
             }
-            (None, None) => None,
+            (None, None) => consumer_position(&node, consumer).await.map_err(|e| {
+                tracing::warn!(
+                    subscription = id,
+                    group = %node.group_id,
+                    %consumer,
+                    error = %e,
+                    "subscribe could not read its consumer's position"
+                );
+                error_document(
+                    Code::Internal,
+                    about,
+                    &format!("reading the position of consumer {consumer}: {e}"),
+                )
+            })?,
         };
         if range.length == Some(0) {
             return Ok(vec![end_document(id)]);
@@ -1668,6 +1707,22 @@ fn required<'d>(doc: &'d Document, name: &str, about: Option<About>) -> Result<&
         let op = doc.headers.get(OP).unwrap_or_default();
         error_document(Code::Malformed, about, &format!("{op} needs {name}"))
     })
+}
+
+/// Where `consumer`'s subscriptions start: after its row in `es.consumers`, as this member
+/// has applied it, or at the start of the log when it has none.
+async fn consumer_position(
+    node: &EventSorcererNode,
+    consumer: uuid::Uuid,
+) -> anyhow::Result<Option<Position>> {
+    let Some(row) = node
+        .read_projection_row(&ProjectionType::consumers(), &consumer.to_string())
+        .await?
+    else {
+        return Ok(None);
+    };
+    let position: ConsumerPosition = serde_json::from_slice(&row.body)?;
+    Ok(Some(position.into()))
 }
 
 /// One delivered event; see the module doc.

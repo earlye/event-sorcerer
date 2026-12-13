@@ -127,6 +127,22 @@ pub const ES_CONSENSUS_BYPASS: &str = "bypass";
 /// log entry, but a stored row never carries it.
 pub const ES_CONSENSUS_REQUIRED: &str = "required";
 
+/// Per-event, required on every `ack` and `nack` part: the **consumer** that sent it, a UUID of
+/// any version that the client chose (CONTEXT.md, Consumer). Gate 1 rejects it on every other
+/// kind. `apply()` raises the consumer's row in the reserved projection type `es.consumers` to
+/// the acked event's position when it applies an `ack` that carries it
+/// (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`). The row's `es-id` is
+/// the UUID in its hyphenated lowercase form, whatever form the ack used, so a read of the row
+/// by id must use that form.
+pub const ES_CONSUMER: &str = "es-consumer";
+
+/// The consumer that an [`ES_CONSUMER`] or `es-meta-consumer` value names, if it is a UUID.
+/// Gate 1, `apply()` and the WebSocket's subscribe all parse a consumer with it, so that they
+/// agree on which values name which consumer.
+pub fn parse_consumer(value: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(value.trim()).ok()
+}
+
 /// Publish response only: what became of one submitted part, `applied`, `duplicate` or
 /// `rejected`.
 pub const ES_OUTCOME: &str = "es-outcome";

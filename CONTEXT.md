@@ -428,8 +428,23 @@ outcome may carry follow-on events, committed atomically with the
 ack/nack itself, never as a separate call. An ack or nack is an event
 of system kind `ack` or `nack` on the group's reserved topic
 `es.acks`, never on the acked event's topic, and it links to the
-acked event under `acks`. An ack or nack cannot itself be acked
+acked event under `acks`, and it names the **consumer** that sent it
+in the header `es-consumer`. An ack or nack cannot itself be acked
 (`docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md`).
+
+**Consumer**:
+A reader of one group whose position in that group's log the server
+remembers across connections, so that a reconnecting client resumes
+where it left off. Every subscription to events reads as a consumer.
+A consumer is named by a UUID that the client generates (v7 is
+recommended, not enforced), unique within its group.
+Its position is a group-log position, not a position within a topic,
+and the topics it reads are not part of its identity: a client that
+wants a separate position per topic uses a separate consumer.
+_Avoid_: durable subscription (a **subscription** is one `es-meta-sub`
+on one WebSocket connection, and ends with it); consumer group
+(**member** already names a RAFT participant, and work-sharing groups
+are a separate, later design).
 
 **Follow-on event**:
 An event a subscriber's handler emits while reacting to a delivered

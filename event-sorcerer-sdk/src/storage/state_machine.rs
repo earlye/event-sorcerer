@@ -362,26 +362,33 @@ impl StateMachineStore {
         registry::lookup(&conn, topic).map_err(anyhow::Error::from)
     }
 
-    /// Every projection type that the registry lists, as applied so far on this member.
+    /// Every projection type that the registry lists, and `es.consumers` once an ack has created
+    /// its table, as applied so far on this member.
     pub async fn projection_types(&self) -> anyhow::Result<Vec<ProjectionType>> {
         let conn = self.db.read().await?;
         registry::projection_types(&conn).map_err(anyhow::Error::from)
     }
 
-    /// Row `id` of `projection_type`, if it is stored and is not a tombstone.
+    /// Row `id` of `projection_type`, if it is stored and is not a tombstone. `es.consumers` has
+    /// no table, and so no rows, until an ack first moves a position.
     pub async fn read_projection_row(
         &self,
         projection_type: &ProjectionType,
         id: &str,
     ) -> anyhow::Result<Option<ProjectionRow>> {
         let conn = self.db.read().await?;
+        if projection_type.is_consumers() && !projection::table_exists_for(&conn, projection_type)?
+        {
+            return Ok(None);
+        }
         projection::read_row(&conn, projection_type, id).map_err(anyhow::Error::from)
     }
 
     /// At most `limit` rows of `projection_type` with an id after `after`, in id order, leaving
     /// out tombstones. A type that the registry does not list as a projection type, because this
     /// member has not applied its `topic.created` or no one has created it, has no table and no
-    /// rows. A listed type always has a table, so a listed type without one is an error.
+    /// rows, and so does `es.consumers` until an ack first moves a position. A type that the
+    /// registry lists always has a table, so a listed type without one is an error.
     pub async fn read_projection_page(
         &self,
         projection_type: &ProjectionType,
@@ -390,8 +397,9 @@ impl StateMachineStore {
     ) -> anyhow::Result<Vec<ProjectionRow>> {
         let conn = self.db.read().await?;
         if !projection::table_exists_for(&conn, projection_type)? {
-            let listed = registry::lookup(&conn, projection_type.name())?
-                .is_some_and(|entry| entry.projection_type.is_some());
+            let listed = !projection_type.is_consumers()
+                && registry::lookup(&conn, projection_type.name())?
+                    .is_some_and(|entry| entry.projection_type.is_some());
             anyhow::ensure!(
                 !listed,
                 "projection type {:?} is in the registry but has no table",
@@ -576,9 +584,9 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> Helpe
     Ok(result)
 }
 
-/// Replaces this member's projection tables with a checkpoint's: drops every table that the local
-/// registry lists, the registry's own included, then creates each of `projection_types` and fills
-/// it with its staged rows.
+/// Replaces this member's projection tables with a checkpoint's: drops every table that
+/// `registry::projection_types` lists, the registry's own and `es.consumers` included,
+/// then creates each of `projection_types` and fills it with its staged rows.
 fn replace_projections(
     conn: &Conn,
     projection_types: &[ProjectionType],
@@ -1963,6 +1971,42 @@ pub(crate) mod tests {
         assert_eq!(last_applied.map(|log_id| log_id.index), Some(1));
     }
 
+    /// A store whose `es.consumers` table exists opens again, and keeps the consumer's position.
+    #[tokio::test]
+    async fn reopening_a_store_keeps_its_consumer_positions() {
+        let consumer = "0193b2f4-0000-7000-8000-00000000c0de";
+        let storage = scratch_storage();
+        {
+            let mut store = open(&storage);
+            let mut ack = linking(2, "", crate::bundle::kinds::ACKED_LINK, 1);
+            ack.headers
+                .set(bundle::ES_EVENT_KIND, crate::bundle::kinds::ACK);
+            ack.headers
+                .set(bundle::ES_TOPIC, crate::bundle::kinds::ACKS_TOPIC);
+            ack.headers.push(bundle::ES_CONSUMER, consumer);
+            store
+                .apply([
+                    entry(1, leader_stamped(vec![event(1, "acked")])),
+                    entry(2, leader_stamped(vec![ack])),
+                ])
+                .await
+                .expect("apply");
+        }
+
+        let reopened = open(&storage);
+        let row = reopened
+            .read_projection_row(&ProjectionType::consumers(), consumer)
+            .await
+            .expect("read")
+            .expect("the consumer's row");
+        let position: crate::topic::ConsumerPosition =
+            serde_json::from_slice(&row.body).expect("position");
+        assert_eq!(
+            position,
+            crate::topic::ConsumerPosition { index: 1, part: 0 }
+        );
+    }
+
     /// `PRAGMA foreign_keys` is per connection, so the cascade must hold on the connection a
     /// reopened store makes, not only on the one that created the schema.
     #[tokio::test]
@@ -2547,7 +2591,7 @@ pub(crate) mod tests {
 
     async fn rows_of(store: &StateMachineStore, name: &str) -> Option<Vec<ProjectionRow>> {
         store
-            .read_projection_rows(&ProjectionType::new_or_registry(name).expect("name"))
+            .read_projection_rows(&ProjectionType::new_or_reserved(name).expect("name"))
             .await
             .expect("read rows")
     }
@@ -2656,6 +2700,71 @@ pub(crate) mod tests {
             Some(60_000)
         );
         assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
+    }
+
+    /// Writes consumer `n`'s position row, as `apply()` does for an ack.
+    async fn put_consumer(store: &StateMachineStore, n: u8) {
+        let consumers = ProjectionType::consumers();
+        let tx = store.db.begin().await.expect("begin");
+        projection::create_table(&tx, &consumers).expect("create");
+        projection::put_row(&tx, &consumers, widget(n, None)).expect("put");
+        tx.commit().expect("commit");
+    }
+
+    /// A checkpoint carries `es.consumers`, so a member that catches up from one keeps the
+    /// consumers' positions, and installing it replaces the target's rows. A checkpoint without
+    /// the table drops the target's.
+    #[tokio::test]
+    async fn consumer_positions_round_trip_through_a_checkpoint() {
+        let consumers = crate::topic::CONSUMERS_TYPE;
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, declaring(&[]))])
+            .await
+            .expect("apply");
+        put_consumer(&source, 1).await;
+        let mut target = open(&scratch_storage());
+        target
+            .apply([entry(1, declaring(&[]))])
+            .await
+            .expect("apply target");
+        put_consumer(&target, 2).await;
+
+        send(&mut source, &mut target).await;
+
+        let rows = rows_of(&target, consumers).await;
+        assert_eq!(rows, rows_of(&source, consumers).await);
+        assert_eq!(rows.map(|rows| rows.len()), Some(1));
+
+        let mut bare = open(&scratch_storage());
+        bare.apply([entry(1, declaring(&[]))])
+            .await
+            .expect("apply bare");
+        let mut target = open(&scratch_storage());
+        target
+            .apply([entry(1, declaring(&[]))])
+            .await
+            .expect("apply target");
+        put_consumer(&target, 2).await;
+        send(&mut bare, &mut target).await;
+        assert_eq!(rows_of(&target, consumers).await, None);
+    }
+
+    /// `es.consumers` has no registry row, so a page of it before any ack is empty, not an error.
+    #[tokio::test]
+    async fn a_page_of_the_consumer_positions_before_any_ack_is_empty() {
+        let mut store = open(&scratch_storage());
+        store
+            .apply([entry(1, declaring(&[]))])
+            .await
+            .expect("apply");
+        assert_eq!(
+            store
+                .read_projection_page(&ProjectionType::consumers(), None, 10)
+                .await
+                .expect("read page"),
+            Vec::new()
+        );
     }
 
     /// The receiver refuses projection rows that do not match the header and end documents: a row

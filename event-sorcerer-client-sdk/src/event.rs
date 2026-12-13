@@ -132,8 +132,10 @@ pub enum ErrorCode {
     UnknownSub,
     /// The subscription fell too far behind, and was dropped.
     Lagged,
-    /// The subscription's [`Scope`](crate::Scope) contradicts its topic: an events scope for a
-    /// projection type, or [`Scope::Projection`](crate::Scope::Projection) for an event topic.
+    /// The subscription contradicts its topic: a subscription to events, from
+    /// [`Connection::subscribe`](crate::Connection::subscribe), names a projection type, or one
+    /// to rows, from [`Connection::subscribe_rows`](crate::Connection::subscribe_rows), names an
+    /// event topic.
     WrongKind,
     /// The server failed.
     Internal,
@@ -488,18 +490,18 @@ pub fn delete_projection_entry(
 ///
 /// On the wire, either one is a [`SystemEvent`] of kind [`SystemKind::Ack`] or
 /// [`SystemKind::Nack`], on the group's reserved topic [`ACKS_TOPIC`] (`es.acks`), linking to the
-/// delivered event under [`ACKED_LINK`], with an empty body. Follow-on events travel in the same
-/// bundle, after it, on their own topics, so that they commit with it or not at all. The server
-/// gives these kinds no meaning yet.
+/// delivered event under [`ACKED_LINK`], naming the subscription's consumer in the header
+/// `es-consumer`, with an empty body. Follow-on events travel in the same bundle, after it, on
+/// their own topics, so that they commit with it or not at all. When the server applies an ack, it
+/// raises the consumer's position to the acked event's if that is higher, so that the consumer's
+/// next subscription starts after it. A nack does not move the position, and nothing redelivers
+/// a nacked event.
 ///
 /// The server accepts an ack or a nack only on `es.acks`, and nothing else there, so a
 /// subscription to the acked event's topic never delivers the ack. A subscription to `es.acks`,
 /// or to the whole group, does. An ack or nack cannot itself be acked
 /// ([`PublishError::AckOfAck`](crate::PublishError::AckOfAck)), so a subscriber that acks
 /// everything it receives does not loop.
-///
-/// An ack records which event it acks, not which consumer sent it: two subscribers that ack the
-/// same event publish two acks that only their own ids tell apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AckOrNack {
     /// The event was handled.
@@ -512,16 +514,15 @@ pub use wire::kinds::ACKED_LINK;
 pub use wire::kinds::ACKS_TOPIC;
 
 impl AckOrNack {
-    /// The ack or nack event about the event `acked`, on [`ACKS_TOPIC`].
-    pub(crate) fn event(self, acked: Uuid) -> Publishable {
+    /// The ack or nack event from `consumer` about the event `acked`, on [`ACKS_TOPIC`].
+    pub(crate) fn event(self, consumer: Uuid, acked: Uuid) -> Publishable {
         let kind = match self {
             AckOrNack::Ack => SystemKind::Ack,
             AckOrNack::Nack => SystemKind::Nack,
         };
-        system_event(kind, ACKS_TOPIC)
-            .link(ACKED_LINK, acked)
-            .build()
-            .into()
+        let mut builder = system_event(kind, ACKS_TOPIC).link(ACKED_LINK, acked);
+        builder.extra.push(wire::ES_CONSUMER, consumer.to_string());
+        builder.build().into()
     }
 }
 
@@ -595,14 +596,20 @@ mod tests {
     }
 
     #[test]
-    fn an_ack_links_to_the_acked_event_on_the_acks_topic() {
+    fn an_ack_links_to_the_acked_event_on_the_acks_topic_and_names_its_consumer() {
         let acked = Uuid::now_v7();
+        let consumer = Uuid::now_v7();
         for (ack_or_nack, kind) in [
             (AckOrNack::Ack, SystemKind::Ack),
             (AckOrNack::Nack, SystemKind::Nack),
         ] {
-            let ack = ack_or_nack.event(acked);
+            let ack = ack_or_nack.event(consumer, acked);
             assert_eq!(ack.topic(), ACKS_TOPIC);
+            let consumer = consumer.to_string();
+            assert_eq!(
+                ack.part().headers.get(wire::ES_CONSUMER),
+                Some(consumer.as_str())
+            );
             let bundle = wire::Bundle::single(ack.part());
             let checked = wire::validate::gate_one(&bundle, &Default::default(), &[]);
             assert!(checked.is_ok(), "{checked:?}");

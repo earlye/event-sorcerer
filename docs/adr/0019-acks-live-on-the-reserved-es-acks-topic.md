@@ -34,9 +34,11 @@ did this.
   (`PublishError::AckOfAck`). In `notify_to`, the callback's verdict on
   an ack or nack publishes only its follow-ons. So a whole-group
   subscriber that acks everything does not loop.
-- An ack records which event it acks, not which consumer sent it.
-  Naming the consumer is part of durable consumers
-  (`issues/issue-01a246ef-fadc-736f-8d94-3469c5bf8bf4-durable-consumers.md`).
+- When this ADR was written, an ack recorded which event it acked, but
+  not which consumer sent it. ADR 0025 changed that (2026-12-07): every
+  ack and nack now names its consumer in the header `es-consumer`,
+  which Gate 1 requires; see
+  `docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`.
 
 ## Rejected alternatives
 

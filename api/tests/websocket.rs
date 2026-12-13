@@ -38,6 +38,7 @@ use common::sorted_ids;
 use common::subscribe;
 use common::upserted;
 use common::Socket;
+use common::CONSUMER;
 use common::DELETED_BY;
 use common::WIDGETS;
 
@@ -291,6 +292,7 @@ async fn a_subscription_sends_history_then_caught_up_then_live_events() {
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -344,6 +346,7 @@ async fn a_subscription_without_a_topic_covers_the_whole_group() {
         &[
             ("es-meta-sub", "all"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
         ],
     )
@@ -379,6 +382,7 @@ async fn until_and_length_end_a_subscription() {
         &[
             ("es-meta-sub", "by-length"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-length", "2"),
@@ -398,6 +402,7 @@ async fn until_and_length_end_a_subscription() {
         &[
             ("es-meta-sub", "by-until"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", &since),
@@ -417,6 +422,7 @@ async fn until_and_length_end_a_subscription() {
         &[
             ("es-meta-sub", "live-until"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", &published[2].0.to_string()),
@@ -464,6 +470,7 @@ async fn a_time_until_on_a_quiet_topic_ends_at_the_deadline() {
         &[
             ("es-meta-sub", "quiet"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "quiet"),
             ("es-meta-until", &time_from_now(300)),
@@ -500,6 +507,7 @@ async fn a_time_until_delivers_events_stamped_before_it_then_ends() {
         &[
             ("es-meta-sub", "live"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", &time_from_now(3_000)),
@@ -521,6 +529,7 @@ async fn a_time_until_delivers_events_stamped_before_it_then_ends() {
         &[
             ("es-meta-sub", "past"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", &until),
@@ -551,6 +560,7 @@ async fn an_event_stamped_after_a_time_until_ends_the_subscription_before_the_de
         &[
             ("es-meta-sub", "late"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", &time_from_now(300)),
@@ -585,6 +595,7 @@ async fn a_far_future_time_until_stays_live() {
         &[
             ("es-meta-sub", "far"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-until", "9999-12-31T23:59:59Z"),
@@ -611,6 +622,7 @@ async fn length_zero_ends_a_subscription_at_once() {
         &[
             ("es-meta-sub", "none"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-length", "0"),
@@ -626,6 +638,7 @@ async fn length_zero_ends_a_subscription_at_once() {
         &[
             ("es-meta-sub", "probe"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
         ],
     )
@@ -673,6 +686,7 @@ async fn an_unknown_group_is_an_error_and_the_connection_stays_open() {
             &[
                 ("es-meta-sub", "s1"),
                 ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
                 ("es-meta-group", &group),
             ],
         )
@@ -709,6 +723,7 @@ async fn an_unknown_group_is_an_error_and_the_connection_stays_open() {
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -732,6 +747,7 @@ async fn unsubscribe_ends_only_that_subscription() {
             &[
                 ("es-meta-sub", sub),
                 ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
                 ("es-meta-group", GROUP),
                 ("es-meta-topic", "orders"),
             ],
@@ -794,6 +810,7 @@ async fn a_text_message_is_rejected() {
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -833,6 +850,7 @@ async fn since_part_resumes_partway_through_an_entry() {
         &[
             ("es-meta-sub", "first"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-length", "64"),
@@ -853,6 +871,7 @@ async fn since_part_resumes_partway_through_an_entry() {
         &[
             ("es-meta-sub", "rest"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", &index.to_string()),
@@ -870,6 +889,7 @@ async fn since_part_resumes_partway_through_an_entry() {
         &[
             ("es-meta-sub", "no-since"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-since-part", "0"),
         ],
@@ -893,6 +913,7 @@ async fn a_subscription_that_falls_behind_is_dropped_with_lagged() {
         &[
             ("es-meta-sub", "slow"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
@@ -919,6 +940,7 @@ async fn a_subscription_that_falls_behind_is_dropped_with_lagged() {
         &[
             ("es-meta-sub", "slow"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
             ("es-meta-since", header(&lagged, "es-meta-log-index")),
@@ -943,6 +965,7 @@ async fn a_reused_subscription_id_ends_both() {
         [
             ("es-meta-sub", sub),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ]
@@ -986,6 +1009,7 @@ async fn an_oversized_publish_body_is_too_large() {
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
         ],
     )
@@ -1053,6 +1077,7 @@ async fn one_socket_subscribes_to_two_groups() {
             &[
                 ("es-meta-sub", sub),
                 ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
                 ("es-meta-group", group),
                 ("es-meta-topic", "orders"),
             ],
@@ -1103,6 +1128,7 @@ async fn a_registry_write_in_one_group_leaves_another_groups_subscriptions_alone
             &[
                 ("es-meta-sub", sub),
                 ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
                 ("es-meta-group", group),
                 ("es-meta-topic", topic),
             ],
@@ -1130,6 +1156,7 @@ async fn a_stopped_group_ends_its_subscriptions_with_unavailable() {
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
         ],
     )
@@ -1517,6 +1544,362 @@ async fn a_stopped_group_ends_its_row_subscriptions_with_unavailable() {
     assert_eq!(header(&error, "es-meta-sub"), "rows");
 }
 
+// --- es-meta-consumer ---
+
+/// Publishes an ack of `acked` from `consumer`, on a connection of its own, and returns its log
+/// index.
+async fn ack(server: &Server, consumer: &str, acked: &str) -> u64 {
+    let id = Uuid::now_v7().to_string();
+    let links = format!(r#"{{"acks":"{acked}"}}"#);
+    let published = common::publish(
+        &server.addr,
+        GROUP,
+        &[
+            (bundle::ES_EVENT_KIND, "ack"),
+            (bundle::ES_ID, &id),
+            (bundle::ES_TOPIC, "es.acks"),
+            (bundle::ES_LINKS, &links),
+            (bundle::ES_CONSUMER, consumer),
+        ],
+        "",
+    )
+    .await
+    .expect("publish");
+    assert_eq!(published.outcome(0), "applied", "{published:?}");
+    published.index()
+}
+
+/// An `events` subscription without `es-meta-consumer`, or with one that is not a UUID, is
+/// `malformed`, and the connection stays open. A `projections` subscription does not need one.
+#[tokio::test]
+async fn an_events_subscribe_needs_a_uuid_consumer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "none"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    let error = receive(&mut socket).await;
+    assert_error(&error, "malformed", "none");
+    let message = String::from_utf8_lossy(&error.body).to_string();
+    assert!(message.contains("es-meta-consumer"), "{message}");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "bad"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", "not-a-uuid"),
+            ("es-meta-group", GROUP),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "malformed", "bad");
+
+    // An explicit start does not make the consumer optional.
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "since"),
+            ("es-meta-kind", "events"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-since", "0"),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "malformed", "since");
+
+    subscribe(&mut socket, &widgets_subscription("rows")).await;
+    assert_current_rows(&receive(&mut socket).await, "rows");
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A subscription starts after its consumer's position, which an ack sets to the acked event's
+/// position. `es-meta-since` overrides it for one subscription without moving it, and a
+/// consumer with no position starts at the start of the log.
+#[tokio::test]
+async fn an_events_subscription_resumes_after_its_consumers_position() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let mut published = Vec::new();
+    for n in 0..3 {
+        let id = Uuid::now_v7().to_string();
+        let index = server.publish("orders", &id, &format!("{n}")).await;
+        published.push((index, id));
+    }
+    ack(&server, &consumer, &published[1].1).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "resumed"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &consumer),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "resumed", &published[2].1);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let since = published[0].0.to_string();
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "overridden"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &consumer),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+            ("es-meta-since", &since),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "overridden", &published[1].1);
+    assert_event(&receive(&mut socket).await, "overridden", &published[2].1);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    // The override did not move the stored position.
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "again"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &consumer),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "again", &published[2].1);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let fresh = Uuid::now_v7().to_string();
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "fresh"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &fresh),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    for (_, id) in &published {
+        assert_event(&receive(&mut socket).await, "fresh", id);
+    }
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A consumer's position is a group-log position, not a position within a topic: after an ack on
+/// `orders`, the same consumer reading `invoices` starts after that ack's event.
+#[tokio::test]
+async fn a_consumers_position_spans_topics() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let early = Uuid::now_v7().to_string();
+    server.publish("invoices", &early, "0").await;
+    let acked = Uuid::now_v7().to_string();
+    server.publish("orders", &acked, "1").await;
+    let late = Uuid::now_v7().to_string();
+    server.publish("invoices", &late, "2").await;
+    ack(&server, &consumer, &acked).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "invoices"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &consumer),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "invoices"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "invoices", &late);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A subscribe finds its consumer's position whatever the UUID's case: the row is keyed by the
+/// lowercase hyphenated form, and an uppercase `es-meta-consumer` resumes from it.
+#[tokio::test]
+async fn an_uppercase_consumer_resumes_from_its_lowercase_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let acked = Uuid::now_v7().to_string();
+    server.publish("orders", &acked, "0").await;
+    let next = Uuid::now_v7().to_string();
+    server.publish("orders", &next, "1").await;
+    ack(&server, &consumer, &acked).await;
+
+    let mut socket = server.connect().await;
+    let upper = consumer.to_ascii_uppercase();
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "upper"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &upper),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "upper", &next);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// A position partway through an entry resumes partway through it: after an ack of part 1 of a
+/// three-part entry, the consumer's next subscription starts at part 2.
+#[tokio::test]
+async fn a_consumer_resumes_partway_through_an_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let (_, ids) = server.publish_bundle("orders", 3).await;
+    ack(&server, &consumer, &ids[1]).await;
+
+    let mut socket = server.connect().await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "resumed"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &consumer),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "resumed", &ids[2]);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// `es.consumers` reads like any projection type: a consumer's row holds the position of the
+/// highest event that it acked, and a nack does not move it.
+#[tokio::test]
+async fn a_consumers_position_is_readable_as_a_projection_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumer = Uuid::now_v7().to_string();
+    let url = format!(
+        "http://{}/topics/v1/{GROUP}/es.consumers/entry/{consumer}",
+        server.addr
+    );
+    let missing = server.http.get(&url).send().await.expect("get");
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let first = Uuid::now_v7().to_string();
+    let first_index = server.publish("orders", &first, "one").await;
+    let second = Uuid::now_v7().to_string();
+    server.publish("orders", &second, "two").await;
+    let ack_index = ack(&server, &consumer, &first).await;
+    let nack = common::publish(
+        &server.addr,
+        GROUP,
+        &[
+            (bundle::ES_EVENT_KIND, "nack"),
+            (bundle::ES_ID, &Uuid::now_v7().to_string()),
+            (bundle::ES_TOPIC, "es.acks"),
+            (bundle::ES_LINKS, &format!(r#"{{"acks":"{second}"}}"#)),
+            (bundle::ES_CONSUMER, &consumer),
+        ],
+        "",
+    )
+    .await
+    .expect("publish");
+    assert_eq!(nack.outcome(0), "applied", "{nack:?}");
+
+    let row = server.http.get(&url).send().await.expect("get");
+    assert_eq!(row.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        row.headers()
+            .get(bundle::ES_SOURCE_INDEX)
+            .and_then(|value| value.to_str().ok()),
+        Some(ack_index.to_string().as_str())
+    );
+    let body: serde_json::Value = row.json().await.expect("json");
+    assert_eq!(body, serde_json::json!({ "index": first_index, "part": 0 }));
+}
+
+/// A `projections` subscription to `es.consumers` sends no rows before any ack, then each
+/// position that an ack moves, and the stored rows to a later subscription. An `events`
+/// subscription to it is `wrong-kind`.
+#[tokio::test]
+async fn a_projections_subscription_to_es_consumers_hears_each_position() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let consumers_subscription = |sub| {
+        [
+            ("es-meta-sub", sub),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "es.consumers"),
+        ]
+    };
+    let assert_position = |document: &Document, sub: &str, consumer: &str, index: u64| {
+        assert_eq!(op(document), "event", "{:?}", document.headers);
+        assert_eq!(header(document, "es-meta-sub"), sub);
+        assert_eq!(
+            header(document, bundle::ES_EVENT_KIND),
+            PROJECTION_ENTRY_UPSERTED
+        );
+        assert_eq!(header(document, bundle::ES_TOPIC), "es.consumers");
+        assert_eq!(header(document, bundle::ES_ID), consumer);
+        let body: serde_json::Value = serde_json::from_slice(&document.body).expect("json");
+        assert_eq!(body, serde_json::json!({ "index": index, "part": 0 }));
+    };
+    let mut socket = server.connect().await;
+
+    subscribe(&mut socket, &consumers_subscription("before")).await;
+    assert_current_rows(&receive(&mut socket).await, "before");
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let consumer = Uuid::now_v7().to_string();
+    let acked = Uuid::now_v7().to_string();
+    let acked_index = server.publish("orders", &acked, "one").await;
+    ack(&server, &consumer, &acked).await;
+    assert_position(
+        &receive(&mut socket).await,
+        "before",
+        &consumer,
+        acked_index,
+    );
+
+    subscribe(&mut socket, &consumers_subscription("after")).await;
+    assert_current_rows(&receive(&mut socket).await, "after");
+    assert_position(&receive(&mut socket).await, "after", &consumer, acked_index);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "events"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "es.consumers"),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "wrong-kind", "events");
+}
+
 // --- es-meta-kind ---
 
 /// Asserts that `document` is an `error` of `code` about subscription `sub`.
@@ -1580,6 +1963,7 @@ async fn a_subscribe_that_contradicts_a_known_topic_is_wrong_kind() {
         &[
             ("es-meta-sub", "events"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", WIDGETS),
         ],
@@ -1640,6 +2024,7 @@ async fn an_events_subscription_ends_with_wrong_kind_when_its_topic_becomes_a_pr
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", WIDGETS),
         ],
@@ -1675,6 +2060,7 @@ async fn an_events_subscription_ends_with_wrong_kind_after_the_feed_lags_past_it
             &[
                 ("es-meta-sub", sub),
                 ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
                 ("es-meta-group", GROUP),
                 ("es-meta-topic", topic),
             ],
@@ -1725,6 +2111,7 @@ async fn an_events_subscription_survives_the_auto_create_of_its_topic() {
         &[
             ("es-meta-sub", "s1"),
             ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
             ("es-meta-group", GROUP),
             ("es-meta-topic", "orders"),
         ],
