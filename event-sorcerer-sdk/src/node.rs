@@ -119,29 +119,34 @@ pub struct NodeConfig {
 /// call, so it sets the largest entry that can replicate. The leader's heartbeat is the one that
 /// matters for that.
 ///
-/// [`EventSorcererNode::new`] refuses a zero `heartbeat_interval_millis`, which would leave no
+/// [`EventSorcererNode::new`] refuses a zero `heartbeat_interval`, which would leave no
 /// time for any `append_entries` call. openraft's `Config::validate` also makes it refuse values
-/// where `election_timeout_min_millis` is not above `heartbeat_interval_millis`, or is not below
-/// `election_timeout_max_millis`.
+/// where `election_timeout_min` is not above `heartbeat_interval`, or is not below
+/// `election_timeout_max`. openraft counts whole milliseconds, so a finer part is dropped.
 ///
 /// Nothing here sets an upper bound. openraft does arithmetic on these values without checking
 /// for overflow, so values far beyond any sensible timeout can make it panic; `api`'s CLI
 /// refuses anything above one hour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RaftTimeouts {
-    pub heartbeat_interval_millis: u64,
-    pub election_timeout_min_millis: u64,
-    pub election_timeout_max_millis: u64,
+    pub heartbeat_interval: Duration,
+    pub election_timeout_min: Duration,
+    pub election_timeout_max: Duration,
 }
 
 impl RaftTimeouts {
     /// Twice openraft's defaults (50 / 150 / 300 ms), to leave headroom on a loaded machine.
     /// `api`'s default bundle limit was measured at a 100 ms heartbeat.
     pub const DEFAULT: Self = Self {
-        heartbeat_interval_millis: 100,
-        election_timeout_min_millis: 300,
-        election_timeout_max_millis: 600,
+        heartbeat_interval: Duration::from_millis(100),
+        election_timeout_min: Duration::from_millis(300),
+        election_timeout_max: Duration::from_millis(600),
     };
+}
+
+/// Whole milliseconds, which is what openraft counts.
+fn millis_of(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl Default for RaftTimeouts {
@@ -306,13 +311,13 @@ impl EventSorcererNode {
         // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
         // `validate` refuses timeouts that are out of order, and its error stops startup.
         anyhow::ensure!(
-            raft_timeouts.heartbeat_interval_millis > 0,
+            raft_timeouts.heartbeat_interval.as_millis() > 0,
             "the RAFT heartbeat interval must be above zero"
         );
         let config = Config {
-            heartbeat_interval: raft_timeouts.heartbeat_interval_millis,
-            election_timeout_min: raft_timeouts.election_timeout_min_millis,
-            election_timeout_max: raft_timeouts.election_timeout_max_millis,
+            heartbeat_interval: millis_of(raft_timeouts.heartbeat_interval),
+            election_timeout_min: millis_of(raft_timeouts.election_timeout_min),
+            election_timeout_max: millis_of(raft_timeouts.election_timeout_max),
             snapshot_policy: SnapshotPolicy::LogsSinceLast(checkpoints.every_entries),
             max_in_snapshot_log_to_keep: checkpoints.keep_entries,
             ..Default::default()
@@ -755,15 +760,15 @@ impl EventSorcererNode {
         gate_one(bundle, &self.limits, &validators)
     }
 
-    /// The leader's stamp headers: `es-ingested-at`, and `es-governing-ttl` when the group has a
-    /// ceiling. An unset ceiling stamps nothing rather than stamping a sentinel: absence already
-    /// means unlimited at Gate 2, and a sentinel would be a second spelling of the same fact.
+    /// The leader's stamp headers: `es-ingested-at` and `es-governing-ttl`. A group with no
+    /// ceiling stamps the text `null`, because a missing `es-governing-ttl` is an error at Gate 2.
     async fn stamps(&self) -> anyhow::Result<bundle::Headers<'static>> {
         let mut stamps = bundle::Headers::new();
         stamps.push(bundle::ES_INGESTED_AT, now_millis().to_string());
-        if let Some(governing_ttl) = self.governing_ttl().await? {
-            stamps.push(bundle::ES_GOVERNING_TTL, governing_ttl.to_string());
-        }
+        stamps.push(
+            bundle::ES_GOVERNING_TTL,
+            bundle::duration::format_nullable(self.governing_ttl().await?),
+        );
         Ok(stamps)
     }
 
@@ -782,17 +787,13 @@ impl EventSorcererNode {
         Ok(resp.data)
     }
 
-    /// The group's governing TTL ceiling in milliseconds, `None` meaning unlimited, read from the
-    /// group configuration this member has applied (`group_config::GOVERNING_TTL_KEY`).
+    /// The group's governing TTL ceiling, `None` meaning unlimited, read from the group
+    /// configuration this member has applied (`group_config::GOVERNING_TTL_KEY`).
     ///
     /// Stamped into every bundle this node proposes rather than consulted at apply time, so that
     /// `apply()` clamps against one value on every member. The read may be stale, which is
     /// harmless: whatever the leader stamps is authoritative for that entry.
-    ///
-    /// `u64` because it is a duration, not an instant: a negative ceiling would give every event
-    /// in the group a `delete_after` before its own ingestion, and there is no reason to let that
-    /// be expressible.
-    pub async fn governing_ttl(&self) -> anyhow::Result<Option<u64>> {
+    pub async fn governing_ttl(&self) -> anyhow::Result<Option<std::time::Duration>> {
         let value = self
             .state_machine
             .config_value(group_config::GOVERNING_TTL_KEY)
@@ -1675,8 +1676,8 @@ mod tests {
         let mut body = serde_json::json!({
             "name": name,
             "asProjection": true,
-            "ttlMillis": i64::MAX,
-            "tombstoneTtlMillis": i64::MAX,
+            "ttl": null,
+            "tombstoneTtl": null,
         });
         if let Some(consensus) = consensus {
             body["consensus"] = consensus.as_str().into();
@@ -1685,6 +1686,7 @@ mod tests {
         headers.push(bundle::ES_EVENT_KIND, crate::topic::TOPIC_CREATED);
         headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, group.to_string());
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::CONTENT_TYPE, "application/json");
         bundle::Part::new(headers, body.to_string().into_bytes())
     }
@@ -1726,8 +1728,8 @@ mod tests {
         let mut orders = declared_with(node.group_id, "orders", None);
         orders.body = serde_json::json!({
             "name": "orders",
-            "ttlMillis": i64::MAX,
-            "tombstoneTtlMillis": i64::MAX,
+            "ttl": null,
+            "tombstoneTtl": null,
         })
         .to_string()
         .into_bytes()
@@ -2159,7 +2161,7 @@ mod tests {
             (
                 unwrapped,
                 format!(
-                    "es-topic: orders\r\nx-client-note: first\r\nes-event-kind: test.happened\r\n\
+                    "es-topic: orders\r\nx-client-note: first\r\nes-ttl: null\r\nes-event-kind: test.happened\r\n\
                      es-id: {unwrapped}\r\nx-client-spacing:   kept\r\n\r\nthe body, as sent"
                 ),
             ),
@@ -2169,7 +2171,7 @@ mod tests {
                 wrapped,
                 format!(
                     "x-client-note: outer\ncontent-type: multipart/x-es-bundle; boundary=B\n\n\
-                     a preamble\n--B\nes-topic: orders\nes-event-kind: test.happened\n\
+                     a preamble\n--B\nes-topic: orders\nes-ttl: null\nes-event-kind: test.happened\n\
                      es-id: {wrapped}\n\nthe body, as sent\n--B--\nan epilogue\n"
                 ),
             ),
@@ -2273,9 +2275,9 @@ mod tests {
     #[tokio::test]
     async fn the_timeouts_reach_openraft() {
         let node = open(RaftTimeouts {
-            heartbeat_interval_millis: 150,
-            election_timeout_min_millis: 700,
-            election_timeout_max_millis: 900,
+            heartbeat_interval: Duration::from_millis(150),
+            election_timeout_min: Duration::from_millis(700),
+            election_timeout_max: Duration::from_millis(900),
         })
         .await
         .expect("open node");
@@ -2292,11 +2294,11 @@ mod tests {
     async fn timeouts_that_are_out_of_order_stop_startup() {
         for raft_timeouts in [
             RaftTimeouts {
-                heartbeat_interval_millis: 300,
+                heartbeat_interval: Duration::from_millis(300),
                 ..RaftTimeouts::DEFAULT
             },
             RaftTimeouts {
-                election_timeout_min_millis: 600,
+                election_timeout_min: Duration::from_millis(600),
                 ..RaftTimeouts::DEFAULT
             },
         ] {
@@ -2309,7 +2311,7 @@ mod tests {
     #[tokio::test]
     async fn a_zero_heartbeat_stops_startup() {
         let err = open_error(RaftTimeouts {
-            heartbeat_interval_millis: 0,
+            heartbeat_interval: Duration::ZERO,
             ..RaftTimeouts::DEFAULT
         })
         .await;

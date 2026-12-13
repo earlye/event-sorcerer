@@ -126,7 +126,12 @@ fn message(parts: Vec<Part<'static>>) -> Vec<u8> {
 
 /// A `topic.created` part for projection type `name`.
 fn declared(group: GroupId, name: &str, bypass: bool) -> Part<'static> {
-    let mut body = serde_json::json!({ "name": name, "asProjection": true });
+    let mut body = serde_json::json!({
+        "name": name,
+        "asProjection": true,
+        "ttl": null,
+        "tombstoneTtl": null,
+    });
     if bypass {
         body["consensus"] = "bypass".into();
     }
@@ -134,6 +139,7 @@ fn declared(group: GroupId, name: &str, bypass: bool) -> Part<'static> {
     headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
     headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, group.to_string());
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::CONTENT_TYPE, "application/json");
     Part::new(headers, body.to_string().into_bytes())
 }

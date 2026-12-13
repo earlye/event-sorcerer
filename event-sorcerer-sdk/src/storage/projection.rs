@@ -29,6 +29,8 @@
 //! identifier. A namespaced type's table has a dot in its name (`"metrics.health_projections"`),
 //! so an unquoted name would not parse.
 
+use std::time::Duration;
+
 use turso_core::{LimboError, Value};
 
 use crate::bundle::{self, Headers};
@@ -376,7 +378,7 @@ fn upsert_row(
     Ok(written)
 }
 
-/// [`upsert_row`] for a type whose tombstone TTL is `tombstone_ttl_millis`. When the type keeps
+/// [`upsert_row`] for a type whose tombstone TTL is `tombstone_ttl`. When the type keeps
 /// no tombstones (see [`keeps_tombstones`]) and `row` is a tombstone, no tombstone is written:
 /// the stored row, if there is one, is deleted instead, under the same guard. Returns whether
 /// the write won the guard.
@@ -388,9 +390,9 @@ pub fn write_row(
     conn: &Conn,
     projection_type: &ProjectionType,
     row: ProjectionRow,
-    tombstone_ttl_millis: i64,
+    tombstone_ttl: Option<Duration>,
 ) -> Result<bool, LimboError> {
-    if keeps_tombstones(tombstone_ttl_millis) || row.deleted_by.is_none() {
+    if keeps_tombstones(tombstone_ttl) || row.deleted_by.is_none() {
         return upsert_row(conn, projection_type, row);
     }
     refuse_reserved(projection_type)?;
@@ -446,9 +448,9 @@ impl std::fmt::Display for NoSuchTable {
 /// `event_store::probe`, which the TTL driver uses to decide whether a chunk has work.
 ///
 /// A live row becomes a tombstone that keeps its own source index, with
-/// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`, expiring `tombstone_ttl_millis` after `cutoff`,
-/// saturating, and is returned as a [`ProjectionWrite::Deleted`] in that order. With a
-/// `tombstone_ttl_millis` of `0` the live row is deleted instead, and still returned. A tombstone
+/// [`bundle::ES_TTL_TIME_CHECK`] as `deleted_by`, expiring `tombstone_ttl` after `cutoff` (never,
+/// when that is `None`), and is returned as a [`ProjectionWrite::Deleted`] in that order. With a
+/// `tombstone_ttl` of zero the live row is deleted instead, and still returned. A tombstone
 /// is deleted and not returned. The rows are picked before any is changed, so a chunk never
 /// deletes a tombstone that it made. A new tombstone records `written_by`, the chunk's own stamp
 /// and position, since its `delete_after` derives from them.
@@ -461,7 +463,7 @@ pub fn expire(
     projection_type: &ProjectionType,
     written_by: WrittenBy,
     max_events: u64,
-    tombstone_ttl_millis: i64,
+    tombstone_ttl: Option<Duration>,
 ) -> Result<Result<Vec<ProjectionWrite>, NoSuchTable>, LimboError> {
     refuse_reserved(projection_type)?;
     let cutoff = written_by.at;
@@ -469,8 +471,8 @@ pub fn expire(
     if !table_exists(conn, table.name())? {
         return Ok(Err(NoSuchTable(table.name().to_string())));
     }
-    let keep_tombstones = keeps_tombstones(tombstone_ttl_millis);
-    let tombstone_delete_after = cutoff.saturating_add(tombstone_ttl_millis);
+    let keep_tombstones = keeps_tombstones(tombstone_ttl);
+    let tombstone_delete_after = crate::storage::registry::expires_at(cutoff, tombstone_ttl);
     let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
     let doomed_ids = format!(
         "SELECT id FROM {table} \
@@ -508,7 +510,7 @@ pub fn expire(
                     id.clone(),
                     source_index,
                     bundle::ES_TTL_TIME_CHECK,
-                    Some(tombstone_delete_after),
+                    tombstone_delete_after,
                     written_by,
                     false,
                 ),
@@ -987,12 +989,19 @@ mod tests {
         };
 
         let five = row("a", 5, "five");
-        assert!(write_row(&tx, &ty, five.clone(), 0).expect("write"));
-        assert!(!write_row(&tx, &ty, tombstone("a", 5), 0).expect("equal delete"));
-        assert!(!write_row(&tx, &ty, tombstone("a", 4), 0).expect("older delete"));
+        assert!(write_row(&tx, &ty, five.clone(), Some(Duration::ZERO)).expect("write"));
+        assert!(
+            !write_row(&tx, &ty, tombstone("a", 5), Some(Duration::ZERO)).expect("equal delete")
+        );
+        assert!(
+            !write_row(&tx, &ty, tombstone("a", 4), Some(Duration::ZERO)).expect("older delete")
+        );
         assert_eq!(read_row(&tx, &ty, "a").expect("read"), Some(five));
-        assert!(write_row(&tx, &ty, tombstone("a", 6), 0).expect("newer delete"));
-        assert!(write_row(&tx, &ty, tombstone("missing", 1), 0).expect("missing delete"));
+        assert!(write_row(&tx, &ty, tombstone("a", 6), Some(Duration::ZERO)).expect("newer delete"));
+        assert!(
+            write_row(&tx, &ty, tombstone("missing", 1), Some(Duration::ZERO))
+                .expect("missing delete")
+        );
         assert_eq!(
             read_stored_rows(&tx, &ty, None, 10).expect("stored"),
             vec![]

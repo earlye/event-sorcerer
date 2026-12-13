@@ -203,7 +203,7 @@ impl StateMachineStore {
     ///
     /// The only thing it recomputes is whether the type keeps tombstones, from this member's
     /// registry. A push is not ordered against the log, so while a `topic.changed` that moves
-    /// `tombstoneTtlMillis` between `0` and a positive value has applied on one member and not
+    /// `tombstoneTtl` between zero and a positive value has applied on one member and not
     /// the other, a pushed delete can leave a tombstone on one and no row on the other. ADR 0020
     /// already accepts that pushed rows can differ between members until the member next
     /// installs a checkpoint, which may not happen soon.
@@ -220,8 +220,8 @@ impl StateMachineStore {
                     "projection type {projection_type} has no table on this member"
                 )));
             }
-            let tombstone_ttl_millis = registry::tombstone_ttl_millis(&tx, projection_type.name())?;
-            if projection::write_row(&tx, &projection_type, row.clone(), tombstone_ttl_millis)? {
+            let tombstone_ttl = registry::tombstone_ttl(&tx, projection_type.name())?;
+            if projection::write_row(&tx, &projection_type, row.clone(), tombstone_ttl)? {
                 writes.push(ProjectionWrite::stored(projection_type, row, true));
             }
         }
@@ -821,6 +821,7 @@ pub(crate) mod tests {
     pub(crate) fn leader_stamped(parts: Vec<Part>) -> Vec<u8> {
         let mut bundle = Bundle::new(Headers::new(), parts);
         bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+        bundle.headers.set(bundle::ES_GOVERNING_TTL, "null");
         bundle::encode(&bundle)
     }
 
@@ -829,6 +830,7 @@ pub(crate) mod tests {
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
         headers.push(bundle::ES_TOPIC, "snapshot-test");
+        headers.push(bundle::ES_TTL, "null");
         Part::new(headers, body.as_bytes().to_vec())
     }
 
@@ -950,7 +952,7 @@ pub(crate) mod tests {
         // A two-part bundle and a one-part bundle: three events across two log indexes, so the
         // round-trip has to preserve `part` as well as `log_index`.
         let mut expiring = event(3, "third");
-        expiring.headers.push(bundle::ES_TTL, "5000");
+        expiring.headers.set(bundle::ES_TTL, "PT5S");
         let responses = source
             .apply([
                 entry(1, leader_stamped(vec![binary(1), event(2, "second")])),
@@ -1191,17 +1193,18 @@ pub(crate) mod tests {
         assert_eq!(target.bundles_for_test().await, bundles);
     }
 
-    fn retention_configured(n: u8, millis: &str) -> Part<'static> {
+    fn retention_configured(n: u8, duration: &str) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, crate::group_config::GROUP_CONFIGURED);
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([n; 16]).to_string());
         headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::CONTENT_TYPE, "application/json");
         Part::new(
             headers,
             crate::group_config::GroupConfiguredBody::new(
                 crate::group_config::UNSTORED_PART_RETENTION_KEY,
-                millis,
+                duration,
             )
             .encode(),
         )
@@ -1226,6 +1229,7 @@ pub(crate) mod tests {
         let mut bundle = Bundle::new(Headers::new(), parts);
         bundle.headers.push(bundle::ES_ATOMIC, "false");
         bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+        bundle.headers.set(bundle::ES_GOVERNING_TTL, "null");
         bundle::encode(&bundle)
     }
 
@@ -1238,7 +1242,7 @@ pub(crate) mod tests {
         let mut source = open(&scratch_storage());
         source
             .apply([
-                entry(1, leader_stamped(vec![retention_configured(1, "10000")])),
+                entry(1, leader_stamped(vec![retention_configured(1, "PT10S")])),
                 entry(
                     2,
                     leader_stamped_non_atomic(vec![event(2, "kept"), rejectable(3)]),
@@ -1270,6 +1274,7 @@ pub(crate) mod tests {
             &crate::ttl::TtlChunkBody::events(10),
         );
         chunk.headers.set(bundle::ES_INGESTED_AT, "1010001");
+        chunk.headers.set(bundle::ES_GOVERNING_TTL, "null");
         let chunk = bundle::encode(&chunk);
         for store in [&mut source, &mut target] {
             store
@@ -1735,8 +1740,8 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "name": crate::topic::REGISTRY_TYPE,
                     "asProjection": true,
-                    "ttlMillis": 0,
-                    "tombstoneTtlMillis": 0,
+                    "ttl": "PT0S",
+                    "tombstoneTtl": "PT0S",
                 }),
             ),
             control(
@@ -1744,8 +1749,8 @@ pub(crate) mod tests {
                 crate::topic::TOPIC_CREATED,
                 serde_json::json!({
                     "name": "snapshot-test",
-                    "ttlMillis": 10,
-                    "tombstoneTtlMillis": 60_000,
+                    "ttl": "PT0.01S",
+                    "tombstoneTtl": "PT1M",
                 }),
             ),
         ]);
@@ -1755,6 +1760,7 @@ pub(crate) mod tests {
             &crate::ttl::TtlChunkBody::events(10),
         );
         chunk.headers.set(bundle::ES_INGESTED_AT, "1000100");
+        chunk.headers.set(bundle::ES_GOVERNING_TTL, "null");
         source
             .apply([
                 entry(1, declare),
@@ -1886,6 +1892,7 @@ pub(crate) mod tests {
         headers.push(bundle::ES_EVENT_KIND, crate::group_config::GROUP_CONFIGURED);
         headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([1; 16]).to_string());
         headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        headers.push(bundle::ES_TTL, "null");
         let configured = Part::new(
             headers,
             crate::group_config::GroupConfiguredBody::new("name", "orders").encode(),
@@ -2015,7 +2022,7 @@ pub(crate) mod tests {
         {
             let mut store = open(&storage);
             let mut target = event(2, "target");
-            target.headers.push(bundle::ES_TTL, "1000");
+            target.headers.set(bundle::ES_TTL, "PT1S");
             store
                 .apply([entry(
                     1,
@@ -2033,6 +2040,7 @@ pub(crate) mod tests {
             &crate::ttl::TtlChunkBody::events(10),
         );
         chunk.headers.set(bundle::ES_INGESTED_AT, "1001500");
+        chunk.headers.set(bundle::ES_GOVERNING_TTL, "null");
         reopened
             .apply([entry(2, bundle::encode(&chunk))])
             .await
@@ -2052,17 +2060,19 @@ pub(crate) mod tests {
         headers.push(bundle::ES_EVENT_KIND, kind);
         headers.push(bundle::ES_ID, id.to_string());
         headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        headers.push(bundle::ES_TTL, "null");
         Part::new(headers, body.to_string().into_bytes())
     }
 
     /// A bootstrap bundle that declares the registry and `widgets`, a projection type with
-    /// `consensus: bypass` and a TTL of one minute, whose tombstones are kept in effect forever.
+    /// `consensus: bypass` and a TTL of one minute, whose tombstones are kept forever.
     fn declaring_bypassed_widgets() -> Vec<u8> {
-        declaring_bypassed_widgets_with(i64::MAX)
+        declaring_bypassed_widgets_with(None)
     }
 
-    /// [`declaring_bypassed_widgets`], with `widgets` declared with `tombstone_ttl_millis`.
-    fn declaring_bypassed_widgets_with(tombstone_ttl_millis: i64) -> Vec<u8> {
+    /// [`declaring_bypassed_widgets`], with `widgets` declared with `tombstone_ttl`, an ISO 8601
+    /// duration, or `None` for `null`.
+    fn declaring_bypassed_widgets_with(tombstone_ttl: Option<&str>) -> Vec<u8> {
         leader_stamped(vec![
             control(
                 uuid::Uuid::nil(),
@@ -2075,8 +2085,8 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "name": crate::topic::REGISTRY_TYPE,
                     "asProjection": true,
-                    "ttlMillis": 0,
-                    "tombstoneTtlMillis": 0,
+                    "ttl": "PT0S",
+                    "tombstoneTtl": "PT0S",
                 }),
             ),
             control(
@@ -2085,8 +2095,8 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "name": "widgets",
                     "asProjection": true,
-                    "ttlMillis": 60_000,
-                    "tombstoneTtlMillis": tombstone_ttl_millis,
+                    "ttl": "PT1M",
+                    "tombstoneTtl": tombstone_ttl,
                     "consensus": "bypass",
                 }),
             ),
@@ -2351,7 +2361,7 @@ pub(crate) mod tests {
     async fn a_follower_keeps_no_pushed_tombstone_for_a_type_that_keeps_none() {
         let mut store = open(&scratch_storage());
         store
-            .apply([entry(1, declaring_bypassed_widgets_with(0))])
+            .apply([entry(1, declaring_bypassed_widgets_with(Some("PT0S")))])
             .await
             .expect("apply");
         let widgets = ProjectionType::new("widgets").expect("name");
@@ -2428,8 +2438,8 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "name": crate::topic::REGISTRY_TYPE,
                     "asProjection": true,
-                    "ttlMillis": 0,
-                    "tombstoneTtlMillis": 0,
+                    "ttl": "PT0S",
+                    "tombstoneTtl": "PT0S",
                 }),
             ),
         ];
@@ -2440,8 +2450,8 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "name": name,
                     "asProjection": true,
-                    "ttlMillis": 60_000,
-                    "tombstoneTtlMillis": i64::MAX,
+                    "ttl": "PT1M",
+                    "tombstoneTtl": null,
                 }),
             ));
         }
@@ -2455,7 +2465,7 @@ pub(crate) mod tests {
             crate::topic::TOPIC_CHANGED,
             serde_json::json!({
                 "name": name,
-                "ttlMillis": 1_000,
+                "ttl": "PT1S",
                 "recalculateExisting": recalculate_existing,
             }),
         )
@@ -2489,6 +2499,7 @@ pub(crate) mod tests {
                 },
             );
             bundle.headers.set(bundle::ES_INGESTED_AT, "1000000");
+            bundle.headers.set(bundle::ES_GOVERNING_TTL, "null");
             bundle::encode(&bundle)
         };
         let mut source = open(&scratch_storage());
@@ -2696,8 +2707,8 @@ pub(crate) mod tests {
                 .lookup_topic("widgets")
                 .await
                 .expect("lookup")
-                .map(|entry| entry.ttl_millis),
-            Some(60_000)
+                .map(|entry| entry.ttl),
+            Some(Some(std::time::Duration::from_millis(60_000)))
         );
         assert_eq!(target.staged_checkpoint().await.expect("staged"), None);
     }

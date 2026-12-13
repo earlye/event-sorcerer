@@ -9,11 +9,15 @@
 //! `docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`.
 //!
 //! A row's id is the topic's name, and its body is the JSON document
-//! `{ "name", "asProjection", "ttlMillis", "tombstoneTtlMillis", "consensus"? }` (`RegistryRow`).
+//! `{ "name", "asProjection", "ttl", "tombstoneTtl", "consensus"? }` (`RegistryRow`), the TTLs
+//! being ISO 8601 durations or `null` for never.
+
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use turso_core::LimboError;
 
+use crate::bundle::duration;
 use crate::storage::event_store::table_exists;
 use crate::storage::projection::{self, ProjectionRow, ProjectionWrite, WrittenBy};
 use crate::storage::turso_db::Conn;
@@ -25,8 +29,10 @@ use crate::topic::{Consensus, ProjectionTable, ProjectionType, CONSUMERS_TYPE, R
 pub(crate) struct RegistryRow {
     pub name: String,
     pub as_projection: bool,
-    pub ttl_millis: i64,
-    pub tombstone_ttl_millis: i64,
+    #[serde(with = "duration::nullable")]
+    pub ttl: Option<Duration>,
+    #[serde(with = "duration::nullable")]
+    pub tombstone_ttl: Option<Duration>,
     /// Left out of the body when it is [`Consensus::Required`].
     #[serde(default, skip_serializing_if = "Consensus::is_required")]
     pub consensus: Consensus,
@@ -39,11 +45,11 @@ pub struct TopicEntry {
     /// The projection type, when the topic is one. Its [`ProjectionType::table`] is the table
     /// that holds the type's rows.
     pub projection_type: Option<ProjectionType>,
-    /// The topic's TTL in milliseconds.
-    pub ttl_millis: i64,
-    /// How long a tombstone of the topic is kept, in milliseconds, `0` meaning that none is
-    /// kept. Independent of `ttl_millis`.
-    pub tombstone_ttl_millis: i64,
+    /// The topic's TTL, `None` meaning never.
+    pub ttl: Option<Duration>,
+    /// How long a tombstone of the topic is kept, zero meaning that none is kept and `None`
+    /// meaning that it is never purged. Independent of `ttl`.
+    pub tombstone_ttl: Option<Duration>,
     /// Whether writes to the projection type skip the RAFT log: never, always, or when a write
     /// asks with `es-consensus: bypass` ([`Consensus::Optional`]). Always
     /// [`Consensus::Required`] for a topic that is not a projection type.
@@ -57,17 +63,31 @@ impl TopicEntry {
     }
 }
 
+/// `at` plus `ttl`, in epoch milliseconds, for a TTL that is no larger than [`duration::MAX_TTL`].
+///
+/// Saturates, because `at` is a leader stamp or a stored timestamp, which `apply()` must be total
+/// over: a plain `+` would panic under `overflow-checks`, or wrap in release, so that two members
+/// built with different profiles would disagree about whether an entry applies at all.
+pub fn plus(at: i64, ttl: Duration) -> i64 {
+    at.saturating_add(duration::as_millis_i64(ttl))
+}
+
+/// When something that began at `at` expires after `ttl`, `None` meaning never.
+pub fn expires_at(at: i64, ttl: Option<Duration>) -> Option<i64> {
+    ttl.map(|ttl| plus(at, ttl))
+}
+
 /// Whether a topic with this tombstone TTL keeps tombstones. With `0` it keeps none: an expired
 /// event, or a deleted or expired projection row, is removed outright.
-pub fn keeps_tombstones(tombstone_ttl_millis: i64) -> bool {
-    tombstone_ttl_millis != 0
+pub fn keeps_tombstones(tombstone_ttl: Option<Duration>) -> bool {
+    tombstone_ttl != Some(Duration::ZERO)
 }
 
 /// The tombstone TTL of `topic`. A topic that the registry does not list, or any topic while
-/// the registry is not loaded, keeps no tombstones, so its TTL is `0`
+/// the registry is not loaded, keeps no tombstones, so its TTL is zero
 /// (`docs/adr/0023-ttl-expiry-tombstones-an-event.md`, decision 8).
-pub fn tombstone_ttl_millis(conn: &Conn, topic: &str) -> Result<i64, LimboError> {
-    Ok(read(conn, topic)?.map_or(0, |row| row.tombstone_ttl_millis))
+pub fn tombstone_ttl(conn: &Conn, topic: &str) -> Result<Option<Duration>, LimboError> {
+    Ok(read(conn, topic)?.map_or(Some(Duration::ZERO), |row| row.tombstone_ttl))
 }
 
 /// Is the registry loaded: has `es.topics` been declared?
@@ -109,14 +129,14 @@ pub fn row_is_projection(row: &ProjectionRow) -> Result<bool, LimboError> {
 ///
 /// [`CONSUMERS_TYPE`] has no registry row, but exists in every group without being declared, so
 /// its entry is always the projection type [`ProjectionType::consumers`]. Its rows never expire,
-/// so its TTL is `i64::MAX`, which is in effect never, and its tombstone TTL is `0`.
+/// so its TTL is `None`, never, and its tombstone TTL is zero.
 pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError> {
     if topic == CONSUMERS_TYPE {
         return Ok(Some(TopicEntry {
             name: CONSUMERS_TYPE.to_string(),
             projection_type: Some(ProjectionType::consumers()),
-            ttl_millis: i64::MAX,
-            tombstone_ttl_millis: 0,
+            ttl: None,
+            tombstone_ttl: Some(Duration::ZERO),
             consensus: Consensus::Required,
         }));
     }
@@ -131,8 +151,8 @@ pub fn lookup(conn: &Conn, topic: &str) -> Result<Option<TopicEntry>, LimboError
     Ok(Some(TopicEntry {
         name: row.name,
         projection_type,
-        ttl_millis: row.ttl_millis,
-        tombstone_ttl_millis: row.tombstone_ttl_millis,
+        ttl: row.ttl,
+        tombstone_ttl: row.tombstone_ttl,
         consensus: row.consensus,
     }))
 }
@@ -218,10 +238,10 @@ mod tests {
     #[test]
     fn row_is_projection_reads_as_projection() {
         let projection =
-            br#"{"name":"widgets","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
+            br#"{"name":"widgets","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#;
         assert!(row_is_projection(&feed_row("widgets", projection)).unwrap());
         let events =
-            br#"{"name":"orders","asProjection":false,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
+            br#"{"name":"orders","asProjection":false,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#;
         assert!(!row_is_projection(&feed_row("orders", events)).unwrap());
         let error = row_is_projection(&feed_row("junk", b"not json")).unwrap_err();
         assert!(error.to_string().contains("\"junk\""), "{error}");
