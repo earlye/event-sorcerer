@@ -79,3 +79,10 @@ compatibility period.
   (`P1Y`, `P1M`) with a clear error; write `P30D` for roughly a month.
   Durations are elapsed time from ingestion, so a day of exactly 24
   hours is safe.
+- Q: Precision? — A: Accept a fraction on the seconds component only
+  (`PT0.5S`), with `.` as the separator, down to millisecond precision.
+  Reject anything finer (`PT0.0005S`) with an error; never round.
+  Microseconds were considered and declined: timestamps and stored
+  durations are integer milliseconds (`CONTEXT.md:495`, `vision.md:168`),
+  so finer input would have nothing to act on. The rule can be relaxed
+  later if timestamps ever move to microseconds.
