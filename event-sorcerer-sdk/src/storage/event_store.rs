@@ -18,11 +18,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use eaux_sql_builder::state::select::{Limited, Sourced};
+use eaux_sql_builder::state::{NoRows, Rows};
+use eaux_sql_builder::turso::{self, SQLITE_MASTER};
+use eaux_sql_builder::{
+    col, count_all, int_literal, not_exists, null, param, substr, text_literal, val, Column,
+    ColumnType, Cte, Detached, Expr, Ident, PreparedStatement, Query, References, Value as Bound,
+};
 use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
-use crate::storage::turso_db::{Conn, Prepared, Sql};
-use crate::topic::quote_identifier;
+use crate::storage::turso_db::{Conn, SqlExt, TursoStatement};
 
 use crate::bundle::{self, Headers, PartSpan};
 use crate::topic::RecalcMode;
@@ -82,102 +88,148 @@ use crate::topic::RecalcMode;
 /// `es_bundles`'s columns, until [`replace_all_from_staging`] swaps them in
 /// (`crate::storage::checkpoint`). The events table has no `id` index: rows arrive in position
 /// order, and are read back only in that order.
-pub const INIT_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS es_bundles ( \
-        log_index INTEGER PRIMARY KEY, \
-        bytes BLOB NOT NULL, \
-        unstored_delete_after INTEGER, \
-        unstored_ranges TEXT \
-    ); \
-    CREATE INDEX IF NOT EXISTS es_bundles_unstored_delete_after \
-        ON es_bundles (unstored_delete_after, log_index); \
-    CREATE TABLE IF NOT EXISTS es_events ( \
-        id TEXT PRIMARY KEY, \
-        log_index INTEGER NOT NULL, \
-        part INTEGER NOT NULL, \
-        topic TEXT NOT NULL, \
-        event_kind TEXT NOT NULL, \
-        headers BLOB NOT NULL, \
-        part_start INTEGER NOT NULL, \
-        body_start INTEGER NOT NULL, \
-        part_end INTEGER NOT NULL, \
-        ingested_at INTEGER NOT NULL, \
-        delete_after INTEGER, \
-        deleted_by TEXT \
-    ); \
-    CREATE INDEX IF NOT EXISTS es_events_topic_log_index ON es_events (topic, log_index); \
-    CREATE INDEX IF NOT EXISTS es_events_delete_after_id ON es_events (delete_after, id); \
-    CREATE INDEX IF NOT EXISTS es_events_position ON es_events (log_index, part); \
-    CREATE TABLE IF NOT EXISTS es_link_edges ( \
-        link_key TEXT NOT NULL, \
-        target_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
-        source_id TEXT NOT NULL REFERENCES es_events(id) ON DELETE CASCADE, \
-        PRIMARY KEY (target_id, link_key, source_id) \
-    ); \
-    CREATE INDEX IF NOT EXISTS es_link_edges_source_id ON es_link_edges (source_id); \
-    CREATE TABLE IF NOT EXISTS es_evict_purges ( \
-        log_index INTEGER NOT NULL, \
-        part INTEGER NOT NULL, \
-        request_id TEXT NOT NULL, \
-        start_of_chain TEXT NOT NULL, \
-        link_key TEXT NOT NULL, \
-        PRIMARY KEY (log_index, part) \
-    ); \
-    CREATE TABLE IF NOT EXISTS es_ttl_recalcs ( \
-        log_index INTEGER NOT NULL, \
-        part INTEGER NOT NULL, \
-        request_id TEXT NOT NULL, \
-        topic TEXT NOT NULL, \
-        as_projection INTEGER NOT NULL, \
-        mode TEXT NOT NULL, \
-        ttl_millis INTEGER, \
-        tombstone_ttl_millis INTEGER, \
-        delete_after INTEGER, \
-        tombstone_purge_after INTEGER, \
-        cursor_log_index INTEGER, \
-        cursor_part INTEGER, \
-        cursor_id TEXT, \
-        PRIMARY KEY (log_index, part) \
-    ); \
-    CREATE TABLE IF NOT EXISTS es_group_config ( \
-        key TEXT PRIMARY KEY, \
-        value TEXT NOT NULL \
-    ); \
-    CREATE TABLE IF NOT EXISTS es_checkpoint_staging ( \
-        id TEXT NOT NULL, \
-        log_index INTEGER NOT NULL, \
-        part INTEGER NOT NULL, \
-        topic TEXT NOT NULL, \
-        event_kind TEXT NOT NULL, \
-        headers BLOB NOT NULL, \
-        part_start INTEGER NOT NULL, \
-        body_start INTEGER NOT NULL, \
-        part_end INTEGER NOT NULL, \
-        ingested_at INTEGER NOT NULL, \
-        delete_after INTEGER, \
-        deleted_by TEXT, \
-        PRIMARY KEY (log_index, part) \
-    ); \
-    CREATE TABLE IF NOT EXISTS es_checkpoint_staging_bundles ( \
-        log_index INTEGER PRIMARY KEY, \
-        bytes BLOB NOT NULL, \
-        unstored_delete_after INTEGER, \
-        unstored_ranges TEXT \
-    );\
-";
+pub fn init_statements() -> Vec<TursoStatement<NoRows>> {
+    let event = || References::new(ES_EVENTS, ID).on_delete_cascade();
+    vec![
+        bundle_table(ES_BUNDLES),
+        index(
+            Ident::from_static("es_bundles_unstored_delete_after"),
+            ES_BUNDLES,
+            [UNSTORED_DELETE_AFTER, LOG_INDEX],
+        ),
+        event_table_columns(create_table(ES_EVENTS), text(ID).primary_key()).build(),
+        index(
+            Ident::from_static("es_events_topic_log_index"),
+            ES_EVENTS,
+            [TOPIC, LOG_INDEX],
+        ),
+        index(
+            Ident::from_static("es_events_delete_after_id"),
+            ES_EVENTS,
+            [DELETE_AFTER, ID],
+        ),
+        index(
+            Ident::from_static("es_events_position"),
+            ES_EVENTS,
+            [LOG_INDEX, PART],
+        ),
+        create_table(ES_LINK_EDGES)
+            .column(text(LINK_KEY).not_null())
+            .column(text(TARGET_ID).not_null().references(event()))
+            .column(text(SOURCE_ID).not_null().references(event()))
+            .primary_key([TARGET_ID, LINK_KEY, SOURCE_ID])
+            .build(),
+        index(
+            Ident::from_static("es_link_edges_source_id"),
+            ES_LINK_EDGES,
+            [SOURCE_ID],
+        ),
+        create_table(ES_EVICT_PURGES)
+            .column(integer(LOG_INDEX).not_null())
+            .column(integer(PART).not_null())
+            .column(text(REQUEST_ID).not_null())
+            .column(text(START_OF_CHAIN).not_null())
+            .column(text(LINK_KEY).not_null())
+            .primary_key([LOG_INDEX, PART])
+            .build(),
+        create_table(ES_TTL_RECALCS)
+            .column(integer(LOG_INDEX).not_null())
+            .column(integer(PART).not_null())
+            .column(text(REQUEST_ID).not_null())
+            .column(text(TOPIC).not_null())
+            .column(integer(AS_PROJECTION).not_null())
+            .column(text(MODE).not_null())
+            .column(integer(TTL_MILLIS))
+            .column(integer(TOMBSTONE_TTL_MILLIS))
+            .column(integer(DELETE_AFTER))
+            .column(integer(TOMBSTONE_PURGE_AFTER))
+            .column(integer(CURSOR_LOG_INDEX))
+            .column(integer(CURSOR_PART))
+            .column(text(CURSOR_ID))
+            .primary_key([LOG_INDEX, PART])
+            .build(),
+        create_table(ES_GROUP_CONFIG)
+            .column(text(KEY).primary_key())
+            .column(text(VALUE).not_null())
+            .build(),
+        event_table_columns(create_table(ES_CHECKPOINT_STAGING), text(ID).not_null())
+            .primary_key([LOG_INDEX, PART])
+            .build(),
+        bundle_table(ES_CHECKPOINT_STAGING_BUNDLES),
+    ]
+}
+
+fn create_table(name: Ident) -> turso::CreateTableStart<Detached> {
+    turso::create_table(Detached, name).if_not_exists()
+}
+
+fn integer(name: Ident) -> Column {
+    Column::new(name, ColumnType::Integer)
+}
+
+fn text(name: Ident) -> Column {
+    Column::new(name, ColumnType::Text)
+}
+
+fn blob(name: Ident) -> Column {
+    Column::new(name, ColumnType::Blob)
+}
+
+/// The columns of `es_events` and `es_checkpoint_staging`, which differ only in `id`.
+fn event_table_columns(
+    table: turso::CreateTableStart<Detached>,
+    id: Column,
+) -> turso::CreateTable<Detached, eaux_sql_builder::state::ddl::Columns> {
+    table
+        .column(id)
+        .column(integer(LOG_INDEX).not_null())
+        .column(integer(PART).not_null())
+        .column(text(TOPIC).not_null())
+        .column(text(EVENT_KIND).not_null())
+        .column(blob(HEADERS).not_null())
+        .column(integer(PART_START).not_null())
+        .column(integer(BODY_START).not_null())
+        .column(integer(PART_END).not_null())
+        .column(integer(INGESTED_AT).not_null())
+        .column(integer(DELETE_AFTER))
+        .column(text(DELETED_BY))
+}
+
+/// The columns of `es_bundles` and `es_checkpoint_staging_bundles`.
+fn bundle_table(name: Ident) -> TursoStatement<NoRows> {
+    create_table(name)
+        .column(integer(LOG_INDEX).primary_key())
+        .column(blob(BYTES).not_null())
+        .column(integer(UNSTORED_DELETE_AFTER))
+        .column(text(UNSTORED_RANGES))
+        .build()
+}
+
+fn index<const N: usize>(name: Ident, table: Ident, columns: [Ident; N]) -> TursoStatement<NoRows> {
+    turso::create_index(Detached, name)
+        .if_not_exists()
+        .on(table, columns)
+        .build()
+}
 
 /// Statements that fail to prepare on a db whose event store has an older layout, such as one
 /// whose `es_events` held each body in a `body` column and that had no `es_bundles`
 /// (`crate::storage::turso_db::open`).
-pub const LAYOUT_PROBES: &[&str] = &[
-    "SELECT log_index, bytes, unstored_delete_after, unstored_ranges FROM es_bundles LIMIT 0",
-    "SELECT id, log_index, part, topic, event_kind, headers, part_start, body_start, part_end, \
-     ingested_at, delete_after, deleted_by FROM es_events LIMIT 0",
-    "SELECT log_index, bytes, unstored_delete_after, unstored_ranges \
-     FROM es_checkpoint_staging_bundles LIMIT 0",
-    "SELECT id, log_index, part, topic, event_kind, headers, part_start, body_start, part_end, \
-     ingested_at, delete_after, deleted_by FROM es_checkpoint_staging LIMIT 0",
-];
+pub fn layout_probes() -> Vec<TursoStatement<Rows>> {
+    vec![
+        layout_probe(ES_BUNDLES, BUNDLE_COLUMNS),
+        layout_probe(ES_EVENTS, EVENT_COLUMNS),
+        layout_probe(ES_CHECKPOINT_STAGING_BUNDLES, BUNDLE_COLUMNS),
+        layout_probe(ES_CHECKPOINT_STAGING, EVENT_COLUMNS),
+    ]
+}
+
+fn layout_probe<const N: usize>(table: Ident, columns: [Ident; N]) -> TursoStatement<Rows> {
+    turso::select(Detached, columns)
+        .from(table)
+        .limit(int_literal(0))
+        .build()
+}
 
 /// The byte that a purge writes over every byte of an event's part in its bundle's stored
 /// bytes, in the same transaction that deletes the event's row. One fixed value, so that every
@@ -188,31 +240,31 @@ pub const LAYOUT_PROBES: &[&str] = &[
 /// bytes can survive in the WAL and in free pages (CONTEXT.md, **Shred**).
 pub const SHRED_BYTE: u8 = 0x55;
 
-/// The bundle store's table name; see [`INIT_SQL`].
+/// The bundle store's table name; see [`init_statements`].
 pub const BUNDLES_TABLE: &str = "es_bundles";
 
-/// The bundles of a checkpoint being received; see [`INIT_SQL`].
+/// The bundles of a checkpoint being received; see [`init_statements`].
 pub const STAGING_BUNDLES_TABLE: &str = "es_checkpoint_staging_bundles";
 
 /// The event store's table name, and `events.ttl_chunk`'s target.
 pub const EVENTS_TABLE: &str = "es_events";
 
-/// The reverse index over `es-links`; see [`INIT_SQL`].
+/// The reverse index over `es-links`; see [`init_statements`].
 pub const LINK_EDGES_TABLE: &str = "es_link_edges";
 
-/// The ongoing chain purges; see [`INIT_SQL`] and [`OngoingPurge`].
+/// The ongoing chain purges; see [`init_statements`] and [`OngoingPurge`].
 pub const PURGES_TABLE: &str = "es_evict_purges";
 
-/// The ongoing TTL recalculations; see [`INIT_SQL`] and [`OngoingRecalc`].
+/// The ongoing TTL recalculations; see [`init_statements`] and [`OngoingRecalc`].
 pub const RECALCS_TABLE: &str = "es_ttl_recalcs";
 
-/// The group-configuration projection; see [`INIT_SQL`].
+/// The group-configuration projection; see [`init_statements`].
 pub const GROUP_CONFIG_TABLE: &str = "es_group_config";
 
-/// The events of a checkpoint being received; see [`INIT_SQL`].
+/// The events of a checkpoint being received; see [`init_statements`].
 pub const STAGING_TABLE: &str = "es_checkpoint_staging";
 
-/// The core tables [`INIT_SQL`] creates.
+/// The core tables [`init_statements`] creates.
 pub const TABLES: &[&str] = &[
     BUNDLES_TABLE,
     EVENTS_TABLE,
@@ -223,6 +275,102 @@ pub const TABLES: &[&str] = &[
     STAGING_TABLE,
     STAGING_BUNDLES_TABLE,
 ];
+
+macro_rules! idents {
+    ($($name:ident = $text:literal),* $(,)?) => {
+        $(const $name: Ident = Ident::from_static($text);)*
+    };
+}
+
+idents! {
+    ES_BUNDLES = "es_bundles",
+    ES_EVENTS = "es_events",
+    ES_LINK_EDGES = "es_link_edges",
+    ES_EVICT_PURGES = "es_evict_purges",
+    ES_TTL_RECALCS = "es_ttl_recalcs",
+    ES_GROUP_CONFIG = "es_group_config",
+    ES_CHECKPOINT_STAGING = "es_checkpoint_staging",
+    ES_CHECKPOINT_STAGING_BUNDLES = "es_checkpoint_staging_bundles",
+    CHAIN = "chain",
+    EVENT = "e",
+    BUNDLE = "b",
+    LINK = "l",
+    CHAIN_MEMBER = "c",
+    NAME = "name",
+    TYPE = "type",
+    KEY = "key",
+    VALUE = "value",
+    ID = "id",
+    LOG_INDEX = "log_index",
+    PART = "part",
+    TOPIC = "topic",
+    EVENT_KIND = "event_kind",
+    HEADERS = "headers",
+    PART_START = "part_start",
+    BODY_START = "body_start",
+    PART_END = "part_end",
+    INGESTED_AT = "ingested_at",
+    DELETE_AFTER = "delete_after",
+    DELETED_BY = "deleted_by",
+    BYTES = "bytes",
+    UNSTORED_DELETE_AFTER = "unstored_delete_after",
+    UNSTORED_RANGES = "unstored_ranges",
+    LINK_KEY = "link_key",
+    TARGET_ID = "target_id",
+    SOURCE_ID = "source_id",
+    REQUEST_ID = "request_id",
+    START_OF_CHAIN = "start_of_chain",
+    AS_PROJECTION = "as_projection",
+    MODE = "mode",
+    TTL_MILLIS = "ttl_millis",
+    TOMBSTONE_TTL_MILLIS = "tombstone_ttl_millis",
+    TOMBSTONE_PURGE_AFTER = "tombstone_purge_after",
+    CURSOR_LOG_INDEX = "cursor_log_index",
+    CURSOR_PART = "cursor_part",
+    CURSOR_ID = "cursor_id",
+}
+
+/// The columns of `es_events` and `es_checkpoint_staging`, in [`row_values`]'s order.
+const EVENT_COLUMNS: [Ident; 12] = [
+    ID,
+    LOG_INDEX,
+    PART,
+    TOPIC,
+    EVENT_KIND,
+    HEADERS,
+    PART_START,
+    BODY_START,
+    PART_END,
+    INGESTED_AT,
+    DELETE_AFTER,
+    DELETED_BY,
+];
+
+/// The column list of `es_bundles` and `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
+const BUNDLE_COLUMNS: [Ident; 4] = [LOG_INDEX, BYTES, UNSTORED_DELETE_AFTER, UNSTORED_RANGES];
+
+const PURGE_COLUMNS: [Ident; 5] = [LOG_INDEX, PART, REQUEST_ID, START_OF_CHAIN, LINK_KEY];
+
+const RECALC_COLUMNS: [Ident; 13] = [
+    LOG_INDEX,
+    PART,
+    REQUEST_ID,
+    TOPIC,
+    AS_PROJECTION,
+    MODE,
+    TTL_MILLIS,
+    TOMBSTONE_TTL_MILLIS,
+    DELETE_AFTER,
+    TOMBSTONE_PURGE_AFTER,
+    CURSOR_LOG_INDEX,
+    CURSOR_PART,
+    CURSOR_ID,
+];
+
+/// A table name that arrives at run time, such as a projection table's, as an identifier.
+fn table_ident(name: &str) -> Result<Ident, LimboError> {
+    Ident::new(name).map_err(|e| LimboError::InvalidArgument(format!("table name {name:?}: {e}")))
+}
 
 /// An event's address within its group: `(log_index, part)`.
 pub type Position = (u64, u32);
@@ -347,10 +495,6 @@ pub struct Unstored {
     pub ranges: Ranges,
 }
 
-fn position(index: usize) -> std::num::NonZeroUsize {
-    std::num::NonZeroUsize::new(index).expect("bind positions are 1-based")
-}
-
 fn blob_at(row: &turso_core::Row, index: usize) -> Result<Vec<u8>, LimboError> {
     let value: &Value = row.get(index)?;
     match value {
@@ -381,43 +525,39 @@ fn nullable_int_at(row: &turso_core::Row, index: usize) -> Result<Option<i64>, L
 /// `docs/adr/0005-log-driven-ttl-eviction.md` and
 /// `docs/adr/0023-ttl-expiry-tombstones-an-event.md`.
 pub fn contains(conn: &Conn, id: &str) -> Result<bool, LimboError> {
-    exists(conn, "SELECT 1 FROM es_events WHERE id = ? LIMIT 1", id)
+    any_row(
+        conn.select([int_literal(1)])
+            .from(ES_EVENTS)
+            .where_(col(ID).eq(val(id)))
+            .limit(int_literal(1))
+            .prepare()?,
+    )
 }
 
 /// Is a live event with this id stored? This is the condition under which [`insert_links`]
 /// records an edge to it.
 pub fn contains_live(conn: &Conn, id: &str) -> Result<bool, LimboError> {
-    exists(
-        conn,
-        "SELECT 1 FROM es_events WHERE id = ? AND deleted_by IS NULL LIMIT 1",
-        id,
+    any_row(
+        conn.select([int_literal(1)])
+            .from(ES_EVENTS)
+            .where_(col(ID).eq(val(id)).and(col(DELETED_BY).is_null()))
+            .limit(int_literal(1))
+            .prepare()?,
     )
-}
-
-/// Does `sql`, with `id` bound as its one parameter, return a row?
-fn exists(conn: &Conn, sql: &'static str, id: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(sql)?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
-    let mut found = false;
-    stmt.run_with_row_callback(|_row| {
-        found = true;
-        Ok(())
-    })?;
-    Ok(found)
 }
 
 /// The position of the stored event with this id, if there is one. Looked up by the same id
 /// index as [`contains`].
 pub fn position_of(conn: &Conn, id: &str) -> Result<Option<Position>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "SELECT log_index, part FROM es_events WHERE id = ? LIMIT 1",
-    )?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = None;
-    stmt.run_with_row_callback(|row| {
-        found = Some((row.get::<i64>(0)? as u64, row.get::<i64>(1)? as u32));
-        Ok(())
-    })?;
+    conn.select([LOG_INDEX, PART])
+        .from(ES_EVENTS)
+        .where_(col(ID).eq(val(id)))
+        .limit(int_literal(1))
+        .query(|row| {
+            found = Some((row.get::<i64>(0)? as u64, row.get::<i64>(1)? as u32));
+            Ok(())
+        })?;
     Ok(found)
 }
 
@@ -427,48 +567,35 @@ pub fn position_of(conn: &Conn, id: &str) -> Result<Option<Position>, LimboError
 /// never a failure in either atomicity mode, so it must not be able to abort the
 /// transaction its bundle-mates are landing in.
 pub fn insert(conn: &Conn, event: EventRow) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT INTO es_events ({EVENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT (id) DO NOTHING"
-    ))?)?;
-    for (index, value) in row_values(event).into_iter().enumerate() {
-        stmt.bind_at(position(index + 1), value)?;
-    }
-    stmt.run_ignore_rows()
+    conn.insert_into(ES_EVENTS)
+        .columns(EVENT_COLUMNS)
+        .values(row_values(event).map(val))
+        .on_conflict([ID])
+        .do_nothing()
+        .execute()
 }
-
-/// The columns of `es_events` and `es_checkpoint_staging`, in [`row_values`]'s order.
-const EVENT_COLUMNS: &str = "id, log_index, part, topic, event_kind, headers, part_start, \
-                             body_start, part_end, ingested_at, delete_after, deleted_by";
 
 /// The values `insert` binds, in the column order of its `INSERT`. Takes the event by value so
 /// its headers move into the bound blob rather than being copied here. turso still copies bound
 /// blobs internally (see `issue-01a210ce-5a8a-...-turso-op-variable-clones-params.md` in
 /// earlye/nqaf).
-fn row_values(event: EventRow) -> [Value; 12] {
+fn row_values(event: EventRow) -> [Bound; 12] {
     [
-        /* 0: id */ Value::build_text(event.id),
-        /* 1: log_index */ Value::from_i64(event.log_index as i64),
-        /* 2: part */ Value::from_i64(event.part as i64),
-        /* 3: topic */ Value::build_text(event.topic),
-        /* 4: event_kind */ Value::build_text(event.event_kind),
-        /* 5: headers */ Value::Blob(event.headers),
-        /* 6: part_start */ Value::from_i64(event.span.start() as i64),
-        /* 7: body_start */ Value::from_i64(event.span.body_start() as i64),
-        /* 8: part_end */ Value::from_i64(event.span.end() as i64),
-        /* 9: ingested_at */ Value::from_i64(event.ingested_at),
+        /* 0: id */ Bound::Text(event.id),
+        /* 1: log_index */ Bound::Integer(event.log_index as i64),
+        /* 2: part */ Bound::Integer(event.part as i64),
+        /* 3: topic */ Bound::Text(event.topic),
+        /* 4: event_kind */ Bound::Text(event.event_kind),
+        /* 5: headers */ Bound::Blob(event.headers),
+        /* 6: part_start */ Bound::Integer(event.span.start() as i64),
+        /* 7: body_start */ Bound::Integer(event.span.body_start() as i64),
+        /* 8: part_end */ Bound::Integer(event.span.end() as i64),
+        /* 9: ingested_at */ Bound::Integer(event.ingested_at),
         /* 10: delete_after */
-        nullable_int(event.delete_after),
+        Bound::from(event.delete_after),
         /* 11: deleted_by */
-        event.deleted_by.map_or(Value::Null, Value::build_text),
+        Bound::from(event.deleted_by),
     ]
-}
-
-fn nullable_int(value: Option<i64>) -> Value {
-    match value {
-        Some(n) => Value::from_i64(n),
-        None => Value::Null,
-    }
 }
 
 /// Write `row` into `table` ([`BUNDLES_TABLE`] or [`STAGING_BUNDLES_TABLE`]), replacing any row
@@ -477,22 +604,24 @@ fn nullable_int(value: Option<i64>) -> Value {
 pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), LimboError> {
     let (delete_after, ranges) = match &row.unstored {
         Some(unstored) => (
-            Value::from_i64(unstored.delete_after),
-            Value::build_text(
+            Some(unstored.delete_after),
+            Some(
                 serde_json::to_string(&unstored.ranges)
                     .expect("a list of ranges is always serializable"),
             ),
         ),
-        None => (Value::Null, Value::Null),
+        None => (None, None),
     };
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT OR REPLACE INTO {table} ({BUNDLE_COLUMNS}) VALUES (?, ?, ?, ?)"
-    ))?)?;
-    stmt.bind_at(position(1), Value::from_i64(row.log_index as i64))?;
-    stmt.bind_at(position(2), Value::Blob(row.bytes))?;
-    stmt.bind_at(position(3), delete_after)?;
-    stmt.bind_at(position(4), ranges)?;
-    stmt.run_ignore_rows()
+    conn.insert_into(table_ident(table)?)
+        .or_replace()
+        .columns(BUNDLE_COLUMNS)
+        .values([
+            val(row.log_index as i64),
+            val(row.bytes),
+            val(delete_after),
+            val(ranges),
+        ])
+        .execute()
 }
 
 fn bundle_at(row: &turso_core::Row) -> Result<BundleRow, LimboError> {
@@ -540,17 +669,16 @@ pub fn read_bundles(
     from: u64,
     limit: u64,
 ) -> Result<Vec<BundleRow>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {BUNDLE_COLUMNS} FROM {table} \
-          WHERE log_index >= ? ORDER BY log_index LIMIT ?"
-    ))?)?;
-    stmt.bind_at(position(1), Value::from_i64(saturating_i64(from)))?;
-    stmt.bind_at(position(2), Value::from_i64(saturating_i64(limit)))?;
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push(bundle_at(row)?);
-        Ok(())
-    })?;
+    conn.select(BUNDLE_COLUMNS)
+        .from(table_ident(table)?)
+        .where_(col(LOG_INDEX).ge(val(saturating_i64(from))))
+        .order_by([LOG_INDEX])
+        .limit(val(saturating_i64(limit)))
+        .query(|row| {
+            out.push(bundle_at(row)?);
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -581,12 +709,10 @@ pub fn shred(conn: &Conn, log_index: u64, ranges: &[(usize, usize)]) -> Result<(
         )));
     };
     shred_bytes(&mut row.bytes, ranges);
-    let mut stmt = conn.prepare(Sql::new(
-        "UPDATE es_bundles SET bytes = ? WHERE log_index = ?",
-    )?)?;
-    stmt.bind_at(position(1), Value::Blob(row.bytes))?;
-    stmt.bind_at(position(2), Value::from_i64(log_index as i64))?;
-    stmt.run_ignore_rows()
+    conn.update(ES_BUNDLES)
+        .set(BYTES, val(row.bytes))
+        .where_(col(LOG_INDEX).eq(val(log_index as i64)))
+        .execute()
 }
 
 /// Overwrite each `(start, end)` range of `bytes` with [`SHRED_BYTE`]. Every range comes from a
@@ -608,15 +734,14 @@ pub fn shred_bytes(bytes: &mut [u8], ranges: &[(usize, usize)]) {
 
 /// The `(start, end)` ranges of the events stored at `log_index`.
 pub fn event_ranges_at(conn: &Conn, log_index: u64) -> Result<Ranges, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "SELECT part_start, part_end FROM es_events WHERE log_index = ?",
-    )?)?;
-    stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push((row.get::<i64>(0)? as usize, row.get::<i64>(1)? as usize));
-        Ok(())
-    })?;
+    conn.select([PART_START, PART_END])
+        .from(ES_EVENTS)
+        .where_(col(LOG_INDEX).eq(val(log_index as i64)))
+        .query(|row| {
+            out.push((row.get::<i64>(0)? as usize, row.get::<i64>(1)? as usize));
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -629,23 +754,35 @@ fn delete_unreferenced_bundles(
     now: i64,
 ) -> Result<(), LimboError> {
     for log_index in log_indexes {
-        let mut stmt = conn.prepare(Sql::new(
-            "DELETE FROM es_bundles WHERE log_index = ?1 \
-               AND (unstored_delete_after IS NULL OR unstored_delete_after < ?2) \
-               AND NOT EXISTS (SELECT 1 FROM es_events WHERE log_index = ?1)",
-        )?)?;
-        stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
-        stmt.bind_at(position(2), Value::from_i64(now))?;
-        stmt.run_ignore_rows()?;
+        let log_index = param(log_index as i64);
+        conn.delete()
+            .from(ES_BUNDLES)
+            .where_(
+                col(LOG_INDEX)
+                    .eq(&log_index)
+                    .and(
+                        col(UNSTORED_DELETE_AFTER)
+                            .is_null()
+                            .or(col(UNSTORED_DELETE_AFTER).lt(val(now))),
+                    )
+                    .and(not_exists(
+                        turso::select(Detached, [int_literal(1)])
+                            .from(ES_EVENTS)
+                            .where_(col(LOG_INDEX).eq(&log_index)),
+                    )),
+            )
+            .execute()?;
     }
     Ok(())
 }
 
 /// The `(log_index, part_start, part_end)` of every event that `select`, a statement over
 /// `es_events` returning `log_index, part_start, part_end`, finds, grouped by log index.
-fn ranges_by_bundle(stmt: &mut Prepared<'_>) -> Result<BTreeMap<u64, Ranges>, LimboError> {
+fn ranges_by_bundle(
+    stmt: PreparedStatement<'_, Conn, Rows>,
+) -> Result<BTreeMap<u64, Ranges>, LimboError> {
     let mut out: BTreeMap<u64, Ranges> = BTreeMap::new();
-    stmt.run_with_row_callback(|row| {
+    stmt.query(|row| {
         let log_index = row.get::<i64>(0)? as u64;
         let range = (row.get::<i64>(1)? as usize, row.get::<i64>(2)? as usize);
         out.entry(log_index).or_default().push(range);
@@ -676,9 +813,6 @@ fn shred_doomed(
     Ok((own, others))
 }
 
-/// The column list of `es_bundles` and `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
-const BUNDLE_COLUMNS: &str = "log_index, bytes, unstored_delete_after, unstored_ranges";
-
 /// Every stored event, in position order. Like every read for clients, it leaves tombstones out.
 ///
 /// `(log_index, part)` is the event's address, so ordering by it is ordering by
@@ -686,13 +820,14 @@ const BUNDLE_COLUMNS: &str = "log_index, bytes, unstored_delete_after, unstored_
 /// element.
 pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
     let mut out = Vec::new();
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "{SELECT_EVENTS} WHERE {LIVE} ORDER BY e.log_index, e.part"
-    ))?)?;
-    stmt.run_with_row_callback(|row| {
-        out.push(event_at(row, 0)?);
-        Ok(())
-    })?;
+    select_events()
+        .where_(live())
+        .order_by([EVENT.col(LOG_INDEX), EVENT.col(PART)])
+        .prepare(conn)?
+        .query(|row| {
+            out.push(event_at(row, 0)?);
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -702,16 +837,20 @@ pub fn read_all(conn: &Conn) -> Result<Vec<StoredEvent>, LimboError> {
 /// has expired or has been evicted: the caller addressed the event through `topic`, and it is not
 /// there.
 pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "{SELECT_EVENTS} WHERE e.id = ? AND e.topic = ? AND {LIVE}"
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
-    stmt.bind_at(position(2), Value::build_text(topic.to_string()))?;
     let mut found = None;
-    stmt.run_with_row_callback(|row| {
-        found = Some(event_at(row, 0)?);
-        Ok(())
-    })?;
+    select_events()
+        .where_(
+            EVENT
+                .col(ID)
+                .eq(val(id))
+                .and(EVENT.col(TOPIC).eq(val(topic)))
+                .and(live()),
+        )
+        .prepare(conn)?
+        .query(|row| {
+            found = Some(event_at(row, 0)?);
+            Ok(())
+        })?;
     Ok(found)
 }
 
@@ -719,15 +858,14 @@ pub fn read_one(conn: &Conn, topic: &str, id: &str) -> Result<Option<StoredEvent
 /// [`contains`]), so this is the stored copy that a resubmitted id was deduplicated against, or
 /// `None` when it was deduplicated against a tombstone.
 pub fn read_by_id(conn: &Conn, id: &str) -> Result<Option<StoredEvent>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "{SELECT_EVENTS} WHERE e.id = ? AND {LIVE}"
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = None;
-    stmt.run_with_row_callback(|row| {
-        found = Some(event_at(row, 0)?);
-        Ok(())
-    })?;
+    select_events()
+        .where_(EVENT.col(ID).eq(val(id)).and(live()))
+        .prepare(conn)?
+        .query(|row| {
+            found = Some(event_at(row, 0)?);
+            Ok(())
+        })?;
     Ok(found)
 }
 
@@ -772,42 +910,41 @@ pub fn read_range(
     topic: &str,
     range: &EventRange,
 ) -> Result<Vec<StoredEvent>, LimboError> {
-    let mut sql = format!("{SELECT_EVENTS} WHERE e.topic = ? AND {LIVE}");
-    let mut binds = vec![Value::build_text(topic.to_string())];
-    if let Some(since) = range.since {
-        sql.push_str(" AND e.log_index > ?");
-        binds.push(Value::from_i64(saturating_i64(since)));
-    }
-    if let Some(Until::Index(until)) = range.until {
-        sql.push_str(" AND e.log_index <= ?");
-        binds.push(Value::from_i64(saturating_i64(until)));
-    }
-    sql.push_str(" ORDER BY e.log_index, e.part");
-    if let Some(length) = range.length {
-        sql.push_str(" LIMIT ?");
-        binds.push(Value::from_i64(saturating_i64(length)));
-    }
-
-    let mut stmt = conn.prepare(Sql::new(sql)?)?;
-    for (index, value) in binds.into_iter().enumerate() {
-        stmt.bind_at(position(index + 1), value)?;
-    }
+    let since = range
+        .since
+        .map(|since| EVENT.col(LOG_INDEX).gt(val(saturating_i64(since))));
+    let until = match range.until {
+        Some(Until::Index(until)) => Some(EVENT.col(LOG_INDEX).le(val(saturating_i64(until)))),
+        _ => None,
+    };
     let mut out = Vec::new();
     let mut past_time_bound = false;
-    stmt.run_with_row_callback(|row| {
-        if past_time_bound {
-            return Ok(());
-        }
-        let event = event_at(row, 0)?;
-        if let Some(Until::IngestedAt(until)) = range.until {
-            if event.ingested_at > until {
-                past_time_bound = true;
+    select_events()
+        .where_(
+            EVENT
+                .col(TOPIC)
+                .eq(val(topic))
+                .and(live())
+                .and_opt(since)
+                .and_opt(until),
+        )
+        .order_by([EVENT.col(LOG_INDEX), EVENT.col(PART)])
+        .limit_opt(range.length.map(|length| val(saturating_i64(length))))
+        .prepare(conn)?
+        .query(|row| {
+            if past_time_bound {
                 return Ok(());
             }
-        }
-        out.push(event);
-        Ok(())
-    })?;
+            let event = event_at(row, 0)?;
+            if let Some(Until::IngestedAt(until)) = range.until {
+                if event.ingested_at > until {
+                    past_time_bound = true;
+                    return Ok(());
+                }
+            }
+            out.push(event);
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -825,16 +962,31 @@ fn saturating_i64(value: u64) -> i64 {
 /// read copies only the body rather than the whole bundle. A `LEFT JOIN`, so that an event whose
 /// bundle row is missing fails the read (`substr` of `NULL` is `NULL`, not a blob) rather than
 /// silently dropping out of the result.
-const SELECT_EVENTS: &str = "SELECT e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, \
-                             e.part_start, e.body_start, e.part_end, e.ingested_at, \
-                             e.delete_after, e.deleted_by, \
-                             substr(b.bytes, e.body_start + 1, e.part_end - e.body_start) \
-                             FROM es_events e LEFT JOIN es_bundles b ON b.log_index = e.log_index";
+fn select_events() -> turso::Select<Detached, Sourced> {
+    let mut columns: Vec<Expr> = EVENT_COLUMNS
+        .iter()
+        .map(|column| EVENT.col(column))
+        .collect();
+    columns.push(substr(
+        BUNDLE.col(BYTES),
+        EVENT.col(BODY_START).plus(int_literal(1)),
+        EVENT.col(PART_END).minus(EVENT.col(BODY_START)),
+    ));
+    let columns: [Expr; 13] = columns.try_into().expect("12 event columns and the body");
+    turso::select(Detached, columns)
+        .from(ES_EVENTS.alias(EVENT))
+        .left_join(
+            ES_BUNDLES.alias(BUNDLE),
+            BUNDLE.col(LOG_INDEX).eq(EVENT.col(LOG_INDEX)),
+        )
+}
 
 /// The condition, over `es_events e`, that leaves tombstones out.
-const LIVE: &str = "e.deleted_by IS NULL";
+fn live() -> Expr {
+    EVENT.col(DELETED_BY).is_null()
+}
 
-/// The columns of [`SELECT_EVENTS`], in its order, starting at column `first`.
+/// The columns of [`select_events`], in its order, starting at column `first`.
 fn event_at(row: &turso_core::Row, first: usize) -> Result<StoredEvent, LimboError> {
     let event = row_at(row, first)?;
     let body = blob_at(row, first + 12).map_err(|e| {
@@ -883,15 +1035,13 @@ fn row_at(row: &turso_core::Row, first: usize) -> Result<EventRow, LimboError> {
 /// How many rows `table` holds. `table` is the unquoted name, such as
 /// `crate::topic::ProjectionTable::name()`, never its quoted `Display`; this quotes it.
 pub fn count(conn: &Conn, table: &str) -> Result<u64, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT count(*) FROM {}",
-        quote_identifier(table)
-    ))?)?;
     let mut count = 0;
-    stmt.run_with_row_callback(|row| {
-        count = row.get::<i64>(0)? as u64;
-        Ok(())
-    })?;
+    conn.select([count_all()])
+        .from(table_ident(table)?)
+        .query(|row| {
+            count = row.get::<i64>(0)? as u64;
+            Ok(())
+        })?;
     Ok(count)
 }
 
@@ -905,24 +1055,31 @@ pub fn read_page(
     after: Option<Position>,
     limit: u64,
 ) -> Result<Vec<EventRow>, LimboError> {
-    let (index, part) = match after {
+    let (index, part) = after_bounds(after);
+    let index = param(index);
+    let mut out = Vec::new();
+    conn.select(EVENT_COLUMNS)
+        .from(table_ident(table)?)
+        .where_(
+            col(LOG_INDEX)
+                .ge(&index)
+                .and(col(LOG_INDEX).gt(&index).or(col(PART).gt(val(part)))),
+        )
+        .order_by([LOG_INDEX, PART])
+        .limit(val(saturating_i64(limit)))
+        .query(|row| {
+            out.push(row_at(row, 0)?);
+            Ok(())
+        })?;
+    Ok(out)
+}
+
+/// `(log_index, part)` of the position to read past, `(-1, -1)` for "from the start".
+fn after_bounds(after: Option<Position>) -> (i64, i64) {
+    match after {
         Some((index, part)) => (saturating_i64(index), i64::from(part)),
         None => (-1, -1),
-    };
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {EVENT_COLUMNS} FROM {table} \
-          WHERE log_index >= ?1 AND (log_index > ?1 OR part > ?2) \
-          ORDER BY log_index, part LIMIT ?3"
-    ))?)?;
-    stmt.bind_at(position(1), Value::from_i64(index))?;
-    stmt.bind_at(position(2), Value::from_i64(part))?;
-    stmt.bind_at(position(3), Value::from_i64(saturating_i64(limit)))?;
-    let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push(row_at(row, 0)?);
-        Ok(())
-    })?;
-    Ok(out)
+    }
 }
 
 /// The event rows stored at `log_index` past part `after_part`, in part order, without their
@@ -932,19 +1089,19 @@ pub fn rows_at(
     log_index: u64,
     after_part: Option<u32>,
 ) -> Result<Vec<EventRow>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {EVENT_COLUMNS} FROM es_events WHERE log_index = ? AND part > ? ORDER BY part"
-    ))?)?;
-    stmt.bind_at(position(1), Value::from_i64(saturating_i64(log_index)))?;
-    stmt.bind_at(
-        position(2),
-        Value::from_i64(after_part.map_or(-1, i64::from)),
-    )?;
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push(row_at(row, 0)?);
-        Ok(())
-    })?;
+    conn.select(EVENT_COLUMNS)
+        .from(ES_EVENTS)
+        .where_(
+            col(LOG_INDEX)
+                .eq(val(saturating_i64(log_index)))
+                .and(col(PART).gt(val(after_part.map_or(-1, i64::from)))),
+        )
+        .order_by([PART])
+        .query(|row| {
+            out.push(row_at(row, 0)?);
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -957,13 +1114,13 @@ pub fn read_after(
     after: Option<Position>,
     limit: u64,
 ) -> Result<Vec<StoredEvent>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(after_sql(SELECT_EVENTS, topic))?)?;
-    bind_after(&mut stmt, topic, after, limit)?;
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push(event_at(row, 0)?);
-        Ok(())
-    })?;
+    after_position(select_events(), topic, after, limit)
+        .prepare(conn)?
+        .query(|row| {
+            out.push(event_at(row, 0)?);
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -975,67 +1132,65 @@ pub fn count_after(
     after: Option<Position>,
     cap: u64,
 ) -> Result<u64, LimboError> {
-    let inner = after_sql("SELECT 1 FROM es_events e", topic);
-    let mut stmt = conn.prepare(Sql::new(format!("SELECT count(*) FROM ({inner})"))?)?;
-    bind_after(&mut stmt, topic, after, cap)?;
+    let inner = after_position(
+        turso::select(Detached, [int_literal(1)]).from(ES_EVENTS.alias(EVENT)),
+        topic,
+        after,
+        cap,
+    );
     let mut count = 0;
-    stmt.run_with_row_callback(|row| {
-        count = row.get::<i64>(0)? as u64;
-        Ok(())
-    })?;
+    turso::select(Detached, [count_all()])
+        .from(inner)
+        .prepare(conn)?
+        .query(|row| {
+            count = row.get::<i64>(0)? as u64;
+            Ok(())
+        })?;
     Ok(count)
 }
 
-/// `select` over `es_events`, past the position `?1, ?2`, leaving tombstones out, in topic `?4`
-/// when `topic` is set, in position order and limited to `?3` rows. See [`bind_after`].
-fn after_sql(select: &str, topic: Option<&str>) -> String {
-    let in_topic = if topic.is_some() {
-        " AND e.topic = ?4"
-    } else {
-        ""
-    };
-    format!(
-        "{select} WHERE e.log_index >= ?1 AND (e.log_index > ?1 OR e.part > ?2) \
-         AND {LIVE}{in_topic} ORDER BY e.log_index, e.part LIMIT ?3"
-    )
-}
-
-fn bind_after(
-    stmt: &mut Prepared<'_>,
+/// `head`, a select over `es_events e`, past the position `after`, leaving tombstones out, in
+/// `topic` when it is set, in position order and limited to `limit` rows.
+fn after_position(
+    head: turso::Select<Detached, Sourced>,
     topic: Option<&str>,
     after: Option<Position>,
     limit: u64,
-) -> Result<(), LimboError> {
-    let (index, part) = match after {
-        Some((index, part)) => (saturating_i64(index), i64::from(part)),
-        None => (-1, -1),
-    };
-    stmt.bind_at(position(1), Value::from_i64(index))?;
-    stmt.bind_at(position(2), Value::from_i64(part))?;
-    stmt.bind_at(position(3), Value::from_i64(saturating_i64(limit)))?;
-    if let Some(topic) = topic {
-        stmt.bind_at(position(4), Value::build_text(topic.to_string()))?;
-    }
-    Ok(())
+) -> turso::Select<Detached, Limited> {
+    let (index, part) = after_bounds(after);
+    let index = param(index);
+    head.where_(
+        EVENT
+            .col(LOG_INDEX)
+            .ge(&index)
+            .and(
+                EVENT
+                    .col(LOG_INDEX)
+                    .gt(&index)
+                    .or(EVENT.col(PART).gt(val(part))),
+            )
+            .and(live())
+            .and_opt(topic.map(|topic| EVENT.col(TOPIC).eq(val(topic)))),
+    )
+    .order_by([EVENT.col(LOG_INDEX), EVENT.col(PART)])
+    .limit(val(saturating_i64(limit)))
 }
 
 /// Add one event to the checkpoint being received.
 pub fn stage(conn: &Conn, event: EventRow) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT INTO es_checkpoint_staging ({EVENT_COLUMNS}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ))?)?;
-    for (index, value) in row_values(event).into_iter().enumerate() {
-        stmt.bind_at(position(index + 1), value)?;
-    }
-    stmt.run_ignore_rows()
+    conn.insert_into(ES_CHECKPOINT_STAGING)
+        .columns(EVENT_COLUMNS)
+        .values(row_values(event).map(val))
+        .execute()
 }
 
 /// Discard the checkpoint being received: its events and bundles, and its projection rows
 /// (`crate::storage::projection::STAGING_TABLE`).
 pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
-    conn.execute(Sql::new("DELETE FROM es_checkpoint_staging")?)?;
-    conn.execute(Sql::new("DELETE FROM es_checkpoint_staging_bundles")?)?;
+    conn.delete().from(ES_CHECKPOINT_STAGING).execute()?;
+    conn.delete()
+        .from(ES_CHECKPOINT_STAGING_BUNDLES)
+        .execute()?;
     crate::storage::projection::clear_staging(conn)
 }
 
@@ -1049,13 +1204,13 @@ pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
 /// skipped when its source was applied, and is skipped here too.
 pub fn replace_all_from_staging(conn: &Conn) -> Result<(), LimboError> {
     const PAGE: u64 = 256;
-    conn.execute(Sql::new("DELETE FROM es_link_edges")?)?;
-    conn.execute(Sql::new("DELETE FROM es_events")?)?;
-    conn.execute(Sql::new("DELETE FROM es_bundles")?)?;
-    conn.execute(Sql::new(format!(
-        "INSERT INTO es_bundles ({BUNDLE_COLUMNS}) \
-         SELECT {BUNDLE_COLUMNS} FROM es_checkpoint_staging_bundles"
-    ))?)?;
+    conn.delete().from(ES_LINK_EDGES).execute()?;
+    conn.delete().from(ES_EVENTS).execute()?;
+    conn.delete().from(ES_BUNDLES).execute()?;
+    conn.insert_into(ES_BUNDLES)
+        .columns(BUNDLE_COLUMNS)
+        .select(turso::select(Detached, BUNDLE_COLUMNS).from(ES_CHECKPOINT_STAGING_BUNDLES))
+        .execute()?;
     let mut after = None;
     loop {
         let page = read_page(conn, STAGING_TABLE, after, PAGE)?;
@@ -1112,14 +1267,18 @@ pub fn insert_links(
     links: &[(String, String)],
 ) -> Result<(), LimboError> {
     for (link_key, target_id) in links {
-        let mut stmt = conn.prepare(Sql::new(
-            "INSERT INTO es_link_edges (link_key, target_id, source_id) \
-             SELECT ?, id, ? FROM es_events WHERE id = ? AND deleted_by IS NULL",
-        )?)?;
-        stmt.bind_at(position(1), Value::build_text(link_key.clone()))?;
-        stmt.bind_at(position(2), Value::build_text(source_id.to_string()))?;
-        stmt.bind_at(position(3), Value::build_text(target_id.clone()))?;
-        stmt.run_ignore_rows()?;
+        conn.insert_into(ES_LINK_EDGES)
+            .columns([LINK_KEY, TARGET_ID, SOURCE_ID])
+            .select(
+                turso::select(Detached, [val(link_key.as_str()), col(ID), val(source_id)])
+                    .from(ES_EVENTS)
+                    .where_(
+                        col(ID)
+                            .eq(val(target_id.as_str()))
+                            .and(col(DELETED_BY).is_null()),
+                    ),
+            )
+            .execute()?;
     }
     Ok(())
 }
@@ -1133,58 +1292,68 @@ pub fn links_to(
     target_id: &str,
     link_key: Option<&str>,
 ) -> Result<Vec<(String, StoredEvent)>, LimboError> {
-    let key_filter = if link_key.is_some() {
-        "AND l.link_key = ?"
-    } else {
-        ""
-    };
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT l.link_key, e.id, e.log_index, e.part, e.topic, e.event_kind, e.headers, \
-                e.part_start, e.body_start, e.part_end, e.ingested_at, e.delete_after, \
-                e.deleted_by, substr(b.bytes, e.body_start + 1, e.part_end - e.body_start) \
-           FROM es_link_edges l JOIN es_events e ON e.id = l.source_id \
-           LEFT JOIN es_bundles b ON b.log_index = e.log_index \
-          WHERE l.target_id = ? {key_filter} \
-          ORDER BY e.log_index, e.part, l.link_key"
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(target_id.to_string()))?;
-    if let Some(key) = link_key {
-        stmt.bind_at(position(2), Value::build_text(key.to_string()))?;
-    }
+    let mut columns = vec![LINK.col(LINK_KEY)];
+    columns.extend(EVENT_COLUMNS.iter().map(|column| EVENT.col(column)));
+    columns.push(substr(
+        BUNDLE.col(BYTES),
+        EVENT.col(BODY_START).plus(int_literal(1)),
+        EVENT.col(PART_END).minus(EVENT.col(BODY_START)),
+    ));
+    let columns: [Expr; 14] = columns
+        .try_into()
+        .expect("the link key, 12 event columns and the body");
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push((row.get::<String>(0)?, event_at(row, 1)?));
-        Ok(())
-    })?;
+    turso::select(Detached, columns)
+        .from(ES_LINK_EDGES.alias(LINK))
+        .join(
+            ES_EVENTS.alias(EVENT),
+            EVENT.col(ID).eq(LINK.col(SOURCE_ID)),
+        )
+        .left_join(
+            ES_BUNDLES.alias(BUNDLE),
+            BUNDLE.col(LOG_INDEX).eq(EVENT.col(LOG_INDEX)),
+        )
+        .where_(
+            LINK.col(TARGET_ID)
+                .eq(val(target_id))
+                .and_opt(link_key.map(|key| LINK.col(LINK_KEY).eq(val(key)))),
+        )
+        .order_by([EVENT.col(LOG_INDEX), EVENT.col(PART), LINK.col(LINK_KEY)])
+        .prepare(conn)?
+        .query(|row| {
+            out.push((row.get::<String>(0)?, event_at(row, 1)?));
+            Ok(())
+        })?;
     Ok(out)
 }
 
 /// Does this table exist?
 ///
 /// Reading `sqlite_master` for a table *name* is apply-visible: every table this
-/// state machine has is created either by `INIT_SQL`, which is identical on
+/// state machine has is created either by `init_statements`, which is identical on
 /// every member, or by `apply()` itself. What would not be apply-visible is
 /// which indexes back it or how it is physically laid out, and this asks
 /// neither.
 pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-    )?)?;
-    stmt.bind_at(position(1), Value::build_text(name.to_string()))?;
-    let mut found = false;
-    stmt.run_with_row_callback(|_row| {
-        found = true;
-        Ok(())
-    })?;
-    Ok(found)
+    any_row(
+        conn.select([int_literal(1)])
+            .from(SQLITE_MASTER)
+            .where_(
+                col(TYPE)
+                    .eq(text_literal("table"))
+                    .and(col(NAME).eq(val(name))),
+            )
+            .limit(int_literal(1))
+            .prepare()?,
+    )
 }
 
 /// One bounded, deterministically ordered eviction chunk, in two steps
 /// (`docs/adr/0023-ttl-expiry-tombstones-an-event.md`).
 ///
-/// The pick (the `id IN (…)` subselect) has the spelling that
-/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures; the statement around it
-/// is a `SELECT`, and the writes that follow go one id at a time. Two properties of the pick
+/// The pick (the `id IN (…)` subselect, [`doomed_ids`]) is the text that the builder renders, and
+/// `turso-conformance/tests/claim_bounded_eviction_chunk.rs` measures that text; the statement
+/// around it is a `SELECT`, and the writes that follow go one id at a time. Two properties of the pick
 /// matter. **Bounded**, because the chunk runs on the single serial
 /// applier, and an unbounded `DELETE` after a TTL reduction stalls the log for
 /// its whole duration. **Ordered by `(delete_after, id)`**, because members may
@@ -1200,8 +1369,8 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// survives. [`probe`] must spell it the same way, or the two disagree
 /// about the boundary and the driver loop either spins or over-evicts.
 ///
-/// `cutoff` and `max_events` are interpolated rather than bound so the pick
-/// is textually the one the conformance test measures.
+/// `cutoff` and `max_events` are written into the text as integer literals rather than bound, so
+/// the pick is the one the conformance test measures.
 ///
 /// Live events and tombstones are picked together, in that one order and under that one bound,
 /// before anything changes, so a chunk never deletes a tombstone that it made. Then:
@@ -1234,18 +1403,18 @@ pub fn chunk(
     applying: u64,
     mut tombstone_ttl: impl FnMut(&str) -> Result<i64, LimboError>,
 ) -> Result<Ranges, LimboError> {
-    let doomed_ids = format!(
-        "SELECT id FROM {EVENTS_TABLE} \
-              WHERE delete_after < {cutoff} \
-              ORDER BY delete_after, id \
-              LIMIT {max_events}"
-    );
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT id, topic, deleted_by IS NULL, log_index, part_start, part_end \
-           FROM es_events WHERE id IN ({doomed_ids})"
-    ))?)?;
     let mut due = Vec::new();
-    stmt.run_with_row_callback(|row| {
+    conn.select([
+        col(ID),
+        col(TOPIC),
+        col(DELETED_BY).is_null(),
+        col(LOG_INDEX),
+        col(PART_START),
+        col(PART_END),
+    ])
+    .from(ES_EVENTS)
+    .where_(col(ID).in_(doomed_ids(&ES_EVENTS, cutoff, saturating_i64(max_events))))
+    .query(|row| {
         due.push((
             row.get::<String>(0)?,
             row.get::<String>(1)?,
@@ -1255,7 +1424,6 @@ pub fn chunk(
         ));
         Ok(())
     })?;
-    drop(stmt);
 
     let mut ttls: BTreeMap<String, i64> = BTreeMap::new();
     let mut expired: BTreeMap<u64, Ranges> = BTreeMap::new();
@@ -1288,14 +1456,26 @@ pub fn chunk(
         tombstone(conn, &id, delete_after)?;
     }
     for id in deleted {
-        let mut stmt = conn.prepare(Sql::new("DELETE FROM es_events WHERE id = ?")?)?;
-        stmt.bind_at(position(1), Value::build_text(id))?;
-        stmt.run_ignore_rows()?;
+        conn.delete()
+            .from(ES_EVENTS)
+            .where_(col(ID).eq(val(id)))
+            .execute()?;
     }
     bundles.remove(&applying);
     delete_unreferenced_bundles(conn, bundles, cutoff)?;
     evict_unstored(conn, cutoff, max_events)?;
     Ok(own)
+}
+
+/// The pick of rows to evict: the ids of the `limit` rows of `table` whose `delete_after` is below
+/// `cutoff`, ordered by `(delete_after, id)`. `cutoff` and `limit` are written into the text.
+fn doomed_ids(table: &Ident, cutoff: i64, limit: i64) -> Query {
+    turso::select(Detached, [ID])
+        .from(table)
+        .where_(col(DELETE_AFTER).lt(int_literal(cutoff)))
+        .order_by([DELETE_AFTER, ID])
+        .limit(int_literal(limit))
+        .into()
 }
 
 /// The stored headers of an event tombstone: an empty list.
@@ -1306,57 +1486,44 @@ pub(crate) fn tombstone_headers() -> Vec<u8> {
 /// Step 1 of [`chunk`] for an event that its topic keeps a tombstone of: clear its headers, mark
 /// it deleted by the TTL time check, expiring at `delete_after`, and delete its link edges.
 fn tombstone(conn: &Conn, id: &str, delete_after: i64) -> Result<(), LimboError> {
-    let headers = tombstone_headers();
-    let mut stmt = conn.prepare(Sql::new(
-        "UPDATE es_events SET headers = ?, delete_after = ?, deleted_by = ? WHERE id = ?",
-    )?)?;
-    stmt.bind_at(position(1), Value::Blob(headers))?;
-    stmt.bind_at(position(2), Value::from_i64(delete_after))?;
-    stmt.bind_at(
-        position(3),
-        Value::build_text(bundle::ES_TTL_TIME_CHECK.to_string()),
-    )?;
-    stmt.bind_at(position(4), Value::build_text(id.to_string()))?;
-    stmt.run_ignore_rows()?;
-    drop(stmt);
-    for column in ["source_id", "target_id"] {
-        let mut stmt = conn.prepare(Sql::new(format!(
-            "DELETE FROM es_link_edges WHERE {column} = ?"
-        ))?)?;
-        stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
-        stmt.run_ignore_rows()?;
+    conn.update(ES_EVENTS)
+        .set(HEADERS, val(tombstone_headers()))
+        .set(DELETE_AFTER, val(delete_after))
+        .set(DELETED_BY, val(bundle::ES_TTL_TIME_CHECK))
+        .where_(col(ID).eq(val(id)))
+        .execute()?;
+    for column in [SOURCE_ID, TARGET_ID] {
+        conn.delete()
+            .from(ES_LINK_EDGES)
+            .where_(col(column).eq(val(id)))
+            .execute()?;
     }
     Ok(())
 }
 
 /// The bundle half of an events chunk; see [`chunk`].
 fn evict_unstored(conn: &Conn, cutoff: i64, max_bundles: u64) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {BUNDLE_COLUMNS} FROM es_bundles \
-          WHERE unstored_delete_after < ? \
-          ORDER BY unstored_delete_after, log_index LIMIT ?"
-    ))?)?;
-    stmt.bind_at(position(1), Value::from_i64(cutoff))?;
-    stmt.bind_at(position(2), Value::from_i64(saturating_i64(max_bundles)))?;
     let mut due = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        due.push(bundle_at(row)?);
-        Ok(())
-    })?;
-    drop(stmt);
+    conn.select(BUNDLE_COLUMNS)
+        .from(ES_BUNDLES)
+        .where_(col(UNSTORED_DELETE_AFTER).lt(val(cutoff)))
+        .order_by([UNSTORED_DELETE_AFTER, LOG_INDEX])
+        .limit(val(saturating_i64(max_bundles)))
+        .query(|row| {
+            due.push(bundle_at(row)?);
+            Ok(())
+        })?;
     let log_indexes: Vec<u64> = due.iter().map(|row| row.log_index).collect();
     for mut row in due {
         if let Some(unstored) = &row.unstored {
             shred_bytes(&mut row.bytes, &unstored.ranges);
         }
-        let mut stmt = conn.prepare(Sql::new(
-            "UPDATE es_bundles SET bytes = ?, unstored_delete_after = NULL, \
-                    unstored_ranges = NULL \
-              WHERE log_index = ?",
-        )?)?;
-        stmt.bind_at(position(1), Value::Blob(row.bytes))?;
-        stmt.bind_at(position(2), Value::from_i64(row.log_index as i64))?;
-        stmt.run_ignore_rows()?;
+        conn.update(ES_BUNDLES)
+            .set(BYTES, val(row.bytes))
+            .set(UNSTORED_DELETE_AFTER, null())
+            .set(UNSTORED_RANGES, null())
+            .where_(col(LOG_INDEX).eq(val(row.log_index as i64)))
+            .execute()?;
     }
     delete_unreferenced_bundles(conn, log_indexes, cutoff)
 }
@@ -1397,27 +1564,30 @@ pub fn probe(conn: &Conn, table: &str, cutoff: i64) -> Result<Probe, LimboError>
         return Ok(Probe::NoSuchTable);
     }
     let mut found = any_row(
-        conn,
-        &format!(
-            "SELECT 1 FROM {} WHERE delete_after < {cutoff} LIMIT 1",
-            quote_identifier(table)
-        ),
+        conn.select([int_literal(1)])
+            .from(table_ident(table)?)
+            .where_(col(DELETE_AFTER).lt(int_literal(cutoff)))
+            .limit(int_literal(1))
+            .prepare()?,
     )?;
     // An events chunk also deals with bundles whose unstored parts are due (see [`chunk`]), so
     // one of those is work for it too.
     if !found && table == EVENTS_TABLE {
         found = any_row(
-            conn,
-            &format!("SELECT 1 FROM es_bundles WHERE unstored_delete_after < {cutoff} LIMIT 1"),
+            conn.select([int_literal(1)])
+                .from(ES_BUNDLES)
+                .where_(col(UNSTORED_DELETE_AFTER).lt(int_literal(cutoff)))
+                .limit(int_literal(1))
+                .prepare()?,
         )?;
     }
     Ok(if found { Probe::Expired } else { Probe::Quiet })
 }
 
-fn any_row(conn: &Conn, sql: &str) -> Result<bool, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(sql)?)?;
+/// Does the statement return a row?
+fn any_row(stmt: PreparedStatement<'_, Conn, Rows>) -> Result<bool, LimboError> {
     let mut found = false;
-    stmt.run_with_row_callback(|_row| {
+    stmt.query(|_row| {
         found = true;
         Ok(())
     })?;
@@ -1439,8 +1609,6 @@ pub struct OngoingPurge {
     pub link_key: String,
 }
 
-const PURGE_COLUMNS: &str = "log_index, part, request_id, start_of_chain, link_key";
-
 fn purge_at(row: &turso_core::Row) -> Result<OngoingPurge, LimboError> {
     let log_index: i64 = row.get(0)?;
     let part: i64 = row.get(1)?;
@@ -1455,53 +1623,45 @@ fn purge_at(row: &turso_core::Row) -> Result<OngoingPurge, LimboError> {
 
 /// Record an ongoing purge.
 pub fn insert_purge(conn: &Conn, purge: &OngoingPurge) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT INTO es_evict_purges ({PURGE_COLUMNS}) VALUES (?, ?, ?, ?, ?)"
-    ))?)?;
-    stmt.bind_at(position(1), Value::from_i64(purge.log_index as i64))?;
-    stmt.bind_at(position(2), Value::from_i64(purge.part as i64))?;
-    stmt.bind_at(position(3), Value::build_text(purge.request_id.clone()))?;
-    stmt.bind_at(position(4), Value::build_text(purge.start_of_chain.clone()))?;
-    stmt.bind_at(position(5), Value::build_text(purge.link_key.clone()))?;
-    stmt.run_ignore_rows()
+    conn.insert_into(ES_EVICT_PURGES)
+        .columns(PURGE_COLUMNS)
+        .values([
+            val(purge.log_index as i64),
+            val(purge.part as i64),
+            val(purge.request_id.as_str()),
+            val(purge.start_of_chain.as_str()),
+            val(purge.link_key.as_str()),
+        ])
+        .execute()
 }
 
-fn select_purges(
-    conn: &Conn,
-    sql: Sql,
-    request_id: Option<&str>,
+fn collect_purges(
+    stmt: PreparedStatement<'_, Conn, Rows>,
 ) -> Result<Vec<OngoingPurge>, LimboError> {
-    let mut stmt = conn.prepare(sql)?;
-    if let Some(request_id) = request_id {
-        stmt.bind_at(position(1), Value::build_text(request_id.to_string()))?;
-    }
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
+    stmt.query(|row| {
         out.push(purge_at(row)?);
         Ok(())
     })?;
     Ok(out)
 }
 
+fn purges() -> turso::Select<Detached, Sourced> {
+    turso::select(Detached, PURGE_COLUMNS).from(ES_EVICT_PURGES)
+}
+
 /// Every ongoing purge, in request order.
 pub fn read_purges(conn: &Conn) -> Result<Vec<OngoingPurge>, LimboError> {
-    select_purges(
-        conn,
-        Sql::new(format!(
-            "SELECT {PURGE_COLUMNS} FROM es_evict_purges ORDER BY log_index, part"
-        ))?,
-        None,
-    )
+    collect_purges(purges().order_by([LOG_INDEX, PART]).prepare(conn)?)
 }
 
 /// The oldest ongoing purge: the one the purge loop works on next.
 pub fn first_purge(conn: &Conn) -> Result<Option<OngoingPurge>, LimboError> {
-    Ok(select_purges(
-        conn,
-        Sql::new(format!(
-            "SELECT {PURGE_COLUMNS} FROM es_evict_purges ORDER BY log_index, part LIMIT 1"
-        ))?,
-        None,
+    Ok(collect_purges(
+        purges()
+            .order_by([LOG_INDEX, PART])
+            .limit(int_literal(1))
+            .prepare(conn)?,
     )?
     .pop())
 }
@@ -1515,30 +1675,31 @@ pub fn purge_for_request(
     conn: &Conn,
     request_id: &str,
 ) -> Result<Option<OngoingPurge>, LimboError> {
-    Ok(select_purges(
-        conn,
-        Sql::new(format!(
-            "SELECT {PURGE_COLUMNS} FROM es_evict_purges WHERE request_id = ? \
-              ORDER BY log_index, part LIMIT 1"
-        ))?,
-        Some(request_id),
+    Ok(collect_purges(
+        purges()
+            .where_(col(REQUEST_ID).eq(val(request_id)))
+            .order_by([LOG_INDEX, PART])
+            .limit(int_literal(1))
+            .prepare(conn)?,
     )?
     .pop())
 }
 
 /// Remove the purge recorded at this request position.
 pub fn delete_purge(conn: &Conn, log_index: u64, part: u32) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "DELETE FROM es_evict_purges WHERE log_index = ? AND part = ?",
-    )?)?;
-    stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
-    stmt.bind_at(position(2), Value::from_i64(part as i64))?;
-    stmt.run_ignore_rows()
+    conn.delete()
+        .from(ES_EVICT_PURGES)
+        .where_(
+            col(LOG_INDEX)
+                .eq(val(log_index as i64))
+                .and(col(PART).eq(val(part as i64))),
+        )
+        .execute()
 }
 
 /// Replace every ongoing purge with a checkpoint's.
 pub fn replace_purges(conn: &Conn, purges: &[OngoingPurge]) -> Result<(), LimboError> {
-    conn.execute(Sql::new("DELETE FROM es_evict_purges")?)?;
+    conn.delete().from(ES_EVICT_PURGES).execute()?;
     for purge in purges {
         insert_purge(conn, purge)?;
     }
@@ -1606,10 +1767,6 @@ pub enum RecalcCursor {
     Projection(Option<String>),
 }
 
-const RECALC_COLUMNS: &str = "log_index, part, request_id, topic, as_projection, mode, \
-    ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after, \
-    cursor_log_index, cursor_part, cursor_id";
-
 fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
     let log_index = row.get::<i64>(0)? as u64;
     let part = row.get::<i64>(1)? as u32;
@@ -1661,19 +1818,8 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
     })
 }
 
-fn nullable_text(value: Option<&str>) -> Value {
-    match value {
-        Some(text) => Value::build_text(text.to_string()),
-        None => Value::Null,
-    }
-}
-
 /// Record an ongoing TTL recalculation.
 pub fn insert_recalc(conn: &Conn, recalc: &OngoingRecalc) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ))?)?;
     let (ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after) =
         match recalc.target {
             RecalcTarget::Relative {
@@ -1689,109 +1835,106 @@ pub fn insert_recalc(conn: &Conn, recalc: &OngoingRecalc) -> Result<(), LimboErr
         RecalcCursor::Events(position) => (false, *position, None),
         RecalcCursor::Projection(id) => (true, None, id.as_deref()),
     };
-    let values = [
-        Value::from_i64(recalc.log_index as i64),
-        Value::from_i64(recalc.part as i64),
-        Value::build_text(recalc.request_id.clone()),
-        Value::build_text(recalc.topic.clone()),
-        Value::from_i64(as_projection as i64),
-        Value::build_text(recalc.target.mode().as_str().to_string()),
-        nullable_int(ttl_millis),
-        nullable_int(tombstone_ttl_millis),
-        nullable_int(delete_after),
-        nullable_int(tombstone_purge_after),
-        nullable_int(cursor_position.map(|(log_index, _)| log_index as i64)),
-        nullable_int(cursor_position.map(|(_, part)| part as i64)),
-        nullable_text(cursor_id),
-    ];
-    for (index, value) in values.into_iter().enumerate() {
-        stmt.bind_at(position(index + 1), value)?;
-    }
-    stmt.run_ignore_rows()
+    conn.insert_into(ES_TTL_RECALCS)
+        .columns(RECALC_COLUMNS)
+        .values([
+            val(recalc.log_index as i64),
+            val(recalc.part as i64),
+            val(recalc.request_id.as_str()),
+            val(recalc.topic.as_str()),
+            val(as_projection),
+            val(recalc.target.mode().as_str()),
+            val(ttl_millis),
+            val(tombstone_ttl_millis),
+            val(delete_after),
+            val(tombstone_purge_after),
+            val(cursor_position.map(|(log_index, _)| log_index as i64)),
+            val(cursor_position.map(|(_, part)| part as i64)),
+            val(cursor_id),
+        ])
+        .execute()
 }
 
-fn select_recalcs(
-    conn: &Conn,
-    filter: &str,
-    key: Option<Position>,
+fn collect_recalcs(
+    stmt: PreparedStatement<'_, Conn, Rows>,
 ) -> Result<Vec<OngoingRecalc>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {RECALC_COLUMNS} FROM es_ttl_recalcs {filter}"
-    ))?)?;
-    if let Some((log_index, part)) = key {
-        stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
-        stmt.bind_at(position(2), Value::from_i64(part as i64))?;
-    }
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
+    stmt.query(|row| {
         out.push(recalc_at(row)?);
         Ok(())
     })?;
     Ok(out)
 }
 
+fn recalcs() -> turso::Select<Detached, Sourced> {
+    turso::select(Detached, RECALC_COLUMNS).from(ES_TTL_RECALCS)
+}
+
+/// The condition that picks the recalculation at `(log_index, part)`.
+fn recalc_at_position((log_index, part): Position) -> Expr {
+    col(LOG_INDEX)
+        .eq(val(log_index as i64))
+        .and(col(PART).eq(val(part as i64)))
+}
+
 /// Every ongoing TTL recalculation, in log order.
 pub fn read_recalcs(conn: &Conn) -> Result<Vec<OngoingRecalc>, LimboError> {
-    select_recalcs(conn, "ORDER BY log_index, part", None)
+    collect_recalcs(recalcs().order_by([LOG_INDEX, PART]).prepare(conn)?)
 }
 
 /// The oldest ongoing TTL recalculation: the one the TTL loop works on next.
 pub fn first_recalc(conn: &Conn) -> Result<Option<OngoingRecalc>, LimboError> {
-    Ok(select_recalcs(conn, "ORDER BY log_index, part LIMIT 1", None)?.pop())
+    Ok(collect_recalcs(
+        recalcs()
+            .order_by([LOG_INDEX, PART])
+            .limit(int_literal(1))
+            .prepare(conn)?,
+    )?
+    .pop())
 }
 
 /// The ongoing TTL recalculation recorded at this position, if any.
 pub fn recalc(conn: &Conn, key: Position) -> Result<Option<OngoingRecalc>, LimboError> {
-    Ok(select_recalcs(conn, "WHERE log_index = ? AND part = ?", Some(key))?.pop())
+    Ok(collect_recalcs(recalcs().where_(recalc_at_position(key)).prepare(conn)?)?.pop())
 }
 
 /// Move the events cursor of the TTL recalculation recorded at `(log_index, part)` to `cursor`.
 pub fn set_recalc_events_cursor(
     conn: &Conn,
-    (log_index, part): Position,
+    key: Position,
     cursor: Position,
 ) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "UPDATE es_ttl_recalcs SET cursor_log_index = ?, cursor_part = ? \
-          WHERE log_index = ? AND part = ? AND as_projection = 0",
-    )?)?;
-    stmt.bind_at(position(1), Value::from_i64(cursor.0 as i64))?;
-    stmt.bind_at(position(2), Value::from_i64(cursor.1 as i64))?;
-    stmt.bind_at(position(3), Value::from_i64(log_index as i64))?;
-    stmt.bind_at(position(4), Value::from_i64(part as i64))?;
-    stmt.run_ignore_rows()
+    conn.update(ES_TTL_RECALCS)
+        .set(CURSOR_LOG_INDEX, val(cursor.0 as i64))
+        .set(CURSOR_PART, val(cursor.1 as i64))
+        .where_(recalc_at_position(key).and(col(AS_PROJECTION).eq(int_literal(0))))
+        .execute()
 }
 
 /// Move the projection cursor of the TTL recalculation recorded at `(log_index, part)` to row
 /// `cursor`.
 pub fn set_recalc_projection_cursor(
     conn: &Conn,
-    (log_index, part): Position,
+    key: Position,
     cursor: &str,
 ) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "UPDATE es_ttl_recalcs SET cursor_id = ? \
-          WHERE log_index = ? AND part = ? AND as_projection = 1",
-    )?)?;
-    stmt.bind_at(position(1), Value::build_text(cursor.to_string()))?;
-    stmt.bind_at(position(2), Value::from_i64(log_index as i64))?;
-    stmt.bind_at(position(3), Value::from_i64(part as i64))?;
-    stmt.run_ignore_rows()
+    conn.update(ES_TTL_RECALCS)
+        .set(CURSOR_ID, val(cursor))
+        .where_(recalc_at_position(key).and(col(AS_PROJECTION).eq(int_literal(1))))
+        .execute()
 }
 
 /// Remove the TTL recalculation recorded at this position.
-pub fn delete_recalc(conn: &Conn, (log_index, part): Position) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "DELETE FROM es_ttl_recalcs WHERE log_index = ? AND part = ?",
-    )?)?;
-    stmt.bind_at(position(1), Value::from_i64(log_index as i64))?;
-    stmt.bind_at(position(2), Value::from_i64(part as i64))?;
-    stmt.run_ignore_rows()
+pub fn delete_recalc(conn: &Conn, key: Position) -> Result<(), LimboError> {
+    conn.delete()
+        .from(ES_TTL_RECALCS)
+        .where_(recalc_at_position(key))
+        .execute()
 }
 
 /// Replace every ongoing TTL recalculation with a checkpoint's.
 pub fn replace_recalcs(conn: &Conn, recalcs: &[OngoingRecalc]) -> Result<(), LimboError> {
-    conn.execute(Sql::new("DELETE FROM es_ttl_recalcs")?)?;
+    conn.delete().from(ES_TTL_RECALCS).execute()?;
     for recalc in recalcs {
         insert_recalc(conn, recalc)?;
     }
@@ -1822,38 +1965,37 @@ pub fn recalc_events_page(
     after: Option<Position>,
     limit: u64,
 ) -> Result<Vec<RecalcEvent>, LimboError> {
-    let after_clause = if after.is_some() {
-        " AND (log_index > ?5 OR (log_index = ?5 AND part > ?6))"
-    } else {
-        ""
-    };
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT id, log_index, part, headers, ingested_at FROM es_events \
-          WHERE topic = ?1 AND deleted_by IS NULL \
-            AND (log_index < ?2 OR (log_index = ?2 AND part < ?3)){after_clause} \
-          ORDER BY log_index, part LIMIT ?4"
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(topic.to_string()))?;
-    stmt.bind_at(
-        position(2),
-        Value::from_i64(saturating_i64(bound_log_index)),
-    )?;
-    stmt.bind_at(position(3), Value::from_i64(bound_part as i64))?;
-    stmt.bind_at(position(4), Value::from_i64(saturating_i64(limit)))?;
-    if let Some((log_index, part)) = after {
-        stmt.bind_at(position(5), Value::from_i64(saturating_i64(log_index)))?;
-        stmt.bind_at(position(6), Value::from_i64(part as i64))?;
-    }
+    let bound_index = param(saturating_i64(bound_log_index));
+    let before = col(LOG_INDEX).lt(&bound_index).or(col(LOG_INDEX)
+        .eq(&bound_index)
+        .and(col(PART).lt(val(bound_part as i64))));
+    let past = after.map(|(log_index, part)| {
+        let index = param(saturating_i64(log_index));
+        col(LOG_INDEX).gt(&index).or(col(LOG_INDEX)
+            .eq(&index)
+            .and(col(PART).gt(val(part as i64))))
+    });
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push(RecalcEvent {
-            id: row.get::<String>(0)?,
-            position: (row.get::<i64>(1)? as u64, row.get::<i64>(2)? as u32),
-            headers: blob_at(row, 3)?,
-            ingested_at: row.get::<i64>(4)?,
-        });
-        Ok(())
-    })?;
+    conn.select([ID, LOG_INDEX, PART, HEADERS, INGESTED_AT])
+        .from(ES_EVENTS)
+        .where_(
+            col(TOPIC)
+                .eq(val(topic))
+                .and(col(DELETED_BY).is_null())
+                .and(before)
+                .and_opt(past),
+        )
+        .order_by([LOG_INDEX, PART])
+        .limit(val(saturating_i64(limit)))
+        .query(|row| {
+            out.push(RecalcEvent {
+                id: row.get::<String>(0)?,
+                position: (row.get::<i64>(1)? as u64, row.get::<i64>(2)? as u32),
+                headers: blob_at(row, 3)?,
+                ingested_at: row.get::<i64>(4)?,
+            });
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -1863,50 +2005,49 @@ pub fn set_delete_after(
     id: &str,
     delete_after: Option<i64>,
 ) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "UPDATE es_events SET delete_after = ? WHERE id = ?",
-    )?)?;
-    stmt.bind_at(position(1), nullable_int(delete_after))?;
-    stmt.bind_at(position(2), Value::build_text(id.to_string()))?;
-    stmt.run_ignore_rows()
+    conn.update(ES_EVENTS)
+        .set(DELETE_AFTER, val(delete_after))
+        .where_(col(ID).eq(val(id)))
+        .execute()
 }
 
 /// Set one group configuration key, replacing any earlier value.
 pub fn set_config(conn: &Conn, key: &str, value: &str) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "INSERT OR REPLACE INTO es_group_config (key, value) VALUES (?, ?)",
-    )?)?;
-    stmt.bind_at(position(1), Value::build_text(key.to_string()))?;
-    stmt.bind_at(position(2), Value::build_text(value.to_string()))?;
-    stmt.run_ignore_rows()
+    conn.insert_into(ES_GROUP_CONFIG)
+        .or_replace()
+        .columns([KEY, VALUE])
+        .values([val(key), val(value)])
+        .execute()
 }
 
 /// One group configuration key's value, if it has been set.
 pub fn config_value(conn: &Conn, key: &str) -> Result<Option<String>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new("SELECT value FROM es_group_config WHERE key = ?")?)?;
-    stmt.bind_at(position(1), Value::build_text(key.to_string()))?;
     let mut value = None;
-    stmt.run_with_row_callback(|row| {
-        value = Some(row.get::<String>(0)?);
-        Ok(())
-    })?;
+    conn.select([VALUE])
+        .from(ES_GROUP_CONFIG)
+        .where_(col(KEY).eq(val(key)))
+        .query(|row| {
+            value = Some(row.get::<String>(0)?);
+            Ok(())
+        })?;
     Ok(value)
 }
 
 /// Every group configuration key and its value.
 pub fn read_config(conn: &Conn) -> Result<BTreeMap<String, String>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new("SELECT key, value FROM es_group_config")?)?;
     let mut config = BTreeMap::new();
-    stmt.run_with_row_callback(|row| {
-        config.insert(row.get::<String>(0)?, row.get::<String>(1)?);
-        Ok(())
-    })?;
+    conn.select([KEY, VALUE])
+        .from(ES_GROUP_CONFIG)
+        .query(|row| {
+            config.insert(row.get::<String>(0)?, row.get::<String>(1)?);
+            Ok(())
+        })?;
     Ok(config)
 }
 
 /// Replace the whole group configuration with a checkpoint's.
 pub fn replace_config(conn: &Conn, config: &BTreeMap<String, String>) -> Result<(), LimboError> {
-    conn.execute(Sql::new("DELETE FROM es_group_config")?)?;
+    conn.delete().from(ES_GROUP_CONFIG).execute()?;
     for (key, value) in config {
         set_config(conn, key, value)?;
     }
@@ -1915,13 +2056,28 @@ pub fn replace_config(conn: &Conn, config: &BTreeMap<String, String>) -> Result<
 
 /// The chain under one link key: `?1` and every event that links to a member under `?2`,
 /// transitively. `UNION`, not `UNION ALL`, so a self-link or a cycle ends the walk.
-const CHAIN_CTE: &str = "\
-    WITH RECURSIVE chain(id) AS ( \
-      SELECT ?1 \
-      UNION \
-      SELECT e.source_id FROM es_link_edges e JOIN chain c ON e.target_id = c.id \
-       WHERE e.link_key = ?2 \
-    ) ";
+fn chain_cte(root: &str, link_key: &str) -> Cte {
+    Cte::new(
+        CHAIN,
+        [ID],
+        turso::select(Detached, [val(root)]).union(
+            turso::select(Detached, [EVENT.col(SOURCE_ID)])
+                .from(ES_LINK_EDGES.alias(EVENT))
+                .join(
+                    CHAIN.alias(CHAIN_MEMBER),
+                    EVENT.col(TARGET_ID).eq(CHAIN_MEMBER.col(ID)),
+                )
+                .where_(EVENT.col(LINK_KEY).eq(val(link_key))),
+        ),
+    )
+}
+
+/// The live events that are members of `chain`.
+fn in_chain() -> Expr {
+    col(ID)
+        .in_(turso::select(Detached, [ID]).from(CHAIN))
+        .and(col(DELETED_BY).is_null())
+}
 
 /// How many members of the chain from `root` under `link_key` are still stored and live.
 ///
@@ -1930,17 +2086,15 @@ const CHAIN_CTE: &str = "\
 /// root is the only tombstone that the walk can reach. Spelled as the companion query in
 /// `turso-conformance/tests/claim_recursive_cte_chain_delete.rs`.
 pub fn chain_count(conn: &Conn, root: &str, link_key: &str) -> Result<u64, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "{CHAIN_CTE}SELECT count(*) FROM es_events \
-           WHERE id IN (SELECT id FROM chain) AND deleted_by IS NULL"
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(root.to_string()))?;
-    stmt.bind_at(position(2), Value::build_text(link_key.to_string()))?;
     let mut count = 0;
-    stmt.run_with_row_callback(|row| {
-        count = row.get::<i64>(0)?;
-        Ok(())
-    })?;
+    conn.with_recursive(chain_cte(root, link_key))
+        .select([count_all()])
+        .from(ES_EVENTS)
+        .where_(in_chain())
+        .query(|row| {
+            count = row.get::<i64>(0)?;
+            Ok(())
+        })?;
     Ok(count as u64)
 }
 
@@ -1967,28 +2121,28 @@ pub fn chain_chunk(
     now: i64,
     applying: u64,
 ) -> Result<Ranges, LimboError> {
-    const DOOMED: &str = "SELECT id FROM es_events \
-                          WHERE id IN (SELECT id FROM chain) AND deleted_by IS NULL \
-                          ORDER BY log_index DESC, part DESC LIMIT ?3";
-    let bind = |stmt: &mut Prepared<'_>| -> Result<(), LimboError> {
-        stmt.bind_at(position(1), Value::build_text(root.to_string()))?;
-        stmt.bind_at(position(2), Value::build_text(link_key.to_string()))?;
-        stmt.bind_at(position(3), Value::from_i64(max_events as i64))
-    };
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "{CHAIN_CTE}SELECT log_index, part_start, part_end FROM es_events WHERE id IN ({DOOMED})"
-    ))?)?;
-    bind(&mut stmt)?;
-    let doomed = ranges_by_bundle(&mut stmt)?;
-    drop(stmt);
-    let (own, others) = shred_doomed(conn, doomed, applying)?;
+    // One chain and one pick of the newest members go into both statements.
+    let chain = chain_cte(root, link_key);
+    let doomed: Query = turso::select(Detached, [ID])
+        .from(ES_EVENTS)
+        .where_(in_chain())
+        .order_by([col(LOG_INDEX).desc(), col(PART).desc()])
+        .limit(val(max_events as i64))
+        .into();
+    let found = conn
+        .with_recursive(chain.clone())
+        .select([LOG_INDEX, PART_START, PART_END])
+        .from(ES_EVENTS)
+        .where_(col(ID).in_(doomed.clone()))
+        .prepare()?;
+    let doomed_ranges = ranges_by_bundle(found)?;
+    let (own, others) = shred_doomed(conn, doomed_ranges, applying)?;
 
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "{CHAIN_CTE}DELETE FROM es_events WHERE id IN ({DOOMED})"
-    ))?)?;
-    bind(&mut stmt)?;
-    stmt.run_ignore_rows()?;
-    drop(stmt);
+    conn.with_recursive(chain)
+        .delete()
+        .from(ES_EVENTS)
+        .where_(col(ID).in_(doomed))
+        .execute()?;
     delete_unreferenced_bundles(conn, others, now)?;
     Ok(own)
 }
@@ -2005,19 +2159,51 @@ mod tests {
         use crate::storage::{log, state_machine, turso_db, Storage};
         use std::sync::Arc;
 
+        /// `es_events` and `es_checkpoint_staging` as they were before `es_bundles`: the three
+        /// range columns are one `body` column.
+        fn old_events(table: Ident, id: Column, keyed: bool) -> TursoStatement<NoRows> {
+            let table = create_table(table)
+                .column(id)
+                .column(integer(LOG_INDEX).not_null())
+                .column(integer(PART).not_null())
+                .column(text(TOPIC).not_null())
+                .column(text(EVENT_KIND).not_null())
+                .column(blob(HEADERS).not_null())
+                .column(blob(Ident::from_static("body")).not_null())
+                .column(integer(INGESTED_AT).not_null())
+                .column(integer(DELETE_AFTER))
+                .column(text(DELETED_BY));
+            if keyed {
+                table.primary_key([LOG_INDEX, PART]).build()
+            } else {
+                table.build()
+            }
+        }
+
         let dir = tempfile::tempdir().expect("tempdir");
         let io: Arc<dyn turso_core::IO> =
             Arc::new(turso_core::PlatformIO::new().expect("platform io"));
         let storage = Storage::new(io, dir.path().join("group.db").to_str().expect("utf8"));
-        let ranges = "part_start INTEGER NOT NULL, body_start INTEGER NOT NULL, \
-                      part_end INTEGER NOT NULL,";
-        let init = format!("{}{}", log::INIT_SQL, state_machine::init_sql());
-        assert_eq!(init.matches(ranges).count(), 2);
-        let old_init: String = init
-            .replace(ranges, "body BLOB NOT NULL,")
-            .split_inclusive(';')
-            .filter(|statement| !statement.contains("_bundles"))
+        let mut replaced = 0;
+        let old_init: Vec<TursoStatement<NoRows>> = log::init_statements()
+            .into_iter()
+            .chain(state_machine::init_statements())
+            .filter(|statement| !statement.sql().as_str().contains("_bundles"))
+            .map(|statement| {
+                let sql = statement.sql().as_str();
+                if sql.starts_with(r#"CREATE TABLE IF NOT EXISTS "es_events" ("#) {
+                    replaced += 1;
+                    old_events(ES_EVENTS, text(ID).primary_key(), false)
+                } else if sql.starts_with(r#"CREATE TABLE IF NOT EXISTS "es_checkpoint_staging" ("#)
+                {
+                    replaced += 1;
+                    old_events(ES_CHECKPOINT_STAGING, text(ID).not_null(), true)
+                } else {
+                    statement
+                }
+            })
             .collect();
+        assert_eq!(replaced, 2);
         let old_tables: Vec<&str> = log::TABLES
             .iter()
             .chain(state_machine::TABLES)
@@ -2055,7 +2241,7 @@ mod tests {
 
         let values = row_values(event);
 
-        let Value::Blob(bound_headers) = &values[5] else {
+        let Bound::Blob(bound_headers) = &values[5] else {
             panic!("headers should bind as a blob, got {:?}", values[5]);
         };
         assert_eq!(bound_headers.as_ptr(), headers);
@@ -2086,7 +2272,7 @@ mod tests {
         let (db, _) = crate::storage::turso_db::open(
             &crate::storage::turso_db::scratch_storage(),
             TABLES,
-            INIT_SQL,
+            &init_statements(),
             &[],
             |_, _| Ok(()),
         )
@@ -2204,7 +2390,10 @@ mod tests {
     fn a_purge_of_an_event_whose_bundle_row_is_missing_is_a_storage_error() {
         let db = store_with(&[(1, 0, 0)]);
         let tx = db.blocking_begin().expect("begin");
-        tx.execute(Sql::new("DELETE FROM es_bundles WHERE log_index = 1").expect("sql"))
+        tx.delete()
+            .from(ES_BUNDLES)
+            .where_(col(LOG_INDEX).eq(val(1)))
+            .execute()
             .expect("delete the bundle row");
 
         let err = chain_chunk(&tx, "1.0", "actor", 10, 0, 2)
@@ -2235,33 +2424,43 @@ mod tests {
     #[test]
     fn a_malformed_recalculation_cursor_is_a_conversion_error() {
         for (as_projection, cursor_log_index, cursor_part, cursor_id, expected) in [
-            (0, "1", "NULL", "NULL", "the cursor is half null"),
+            (0, val(1), null(), null(), "the cursor is half null"),
             (
                 0,
-                "NULL",
-                "NULL",
-                "'row'",
+                null(),
+                null(),
+                val("row"),
                 "the cursor does not match the kind of topic",
             ),
             (
                 1,
-                "1",
-                "0",
-                "NULL",
+                val(1),
+                val(0),
+                null(),
                 "the cursor does not match the kind of topic",
             ),
         ] {
             let db = store_with(&[]);
             let tx = db.blocking_begin().expect("begin");
-            tx.execute(
-                Sql::new(format!(
-                    "INSERT INTO es_ttl_recalcs ({RECALC_COLUMNS}) VALUES \
-                     (5, 0, 'request', 't', {as_projection}, 'relative', 1000, NULL, NULL, NULL, \
-                      {cursor_log_index}, {cursor_part}, {cursor_id})"
-                ))
-                .expect("sql"),
-            )
-            .expect("insert");
+            tx.insert_into(ES_TTL_RECALCS)
+                .columns(RECALC_COLUMNS)
+                .values([
+                    val(5),
+                    val(0),
+                    val("request"),
+                    val("t"),
+                    val(as_projection),
+                    val("relative"),
+                    val(1000),
+                    null(),
+                    null(),
+                    null(),
+                    cursor_log_index,
+                    cursor_part,
+                    cursor_id,
+                ])
+                .execute()
+                .expect("insert");
             tx.commit().expect("commit");
 
             let err = read_recalcs(&db.blocking_read().expect("read guard"))

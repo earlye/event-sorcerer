@@ -29,18 +29,62 @@
 //! identifier. A namespaced type's table has a dot in its name (`"metrics.health_projections"`),
 //! so an unquoted name would not parse.
 
+use eaux_sql_builder::{
+    all_of, col, count_all, excluded, int_literal, not, param, turso, val, Column, ColumnType,
+    Detached, Expr, Ident, Query,
+};
 use turso_core::{LimboError, Value};
 
 use crate::bundle::{self, Headers};
 use crate::storage::event_store::{self, table_exists};
 use crate::storage::registry::keeps_tombstones;
-use crate::storage::turso_db::{Conn, Prepared, Sql};
+use crate::storage::turso_db::{Conn, SqlExt};
 use crate::topic::{ProjectionTable, ProjectionType};
 
 /// The rows of a checkpoint's projection tables that this member is receiving, until a checkpoint
 /// install copies them into their tables. Created when the first row is staged, so a db that
 /// never received one has no such table.
 pub const STAGING_TABLE: &str = "es_checkpoint_projection_staging";
+const STAGING: Ident = Ident::from_static(STAGING_TABLE);
+
+const ID: Ident = Ident::from_static("id");
+const SOURCE_INDEX: Ident = Ident::from_static("source_index");
+const HEADERS: Ident = Ident::from_static("headers");
+const BODY: Ident = Ident::from_static("body");
+const DELETE_AFTER: Ident = Ident::from_static("delete_after");
+const DELETED_BY: Ident = Ident::from_static("deleted_by");
+const UPSERTED_AT: Ident = Ident::from_static("upserted_at");
+const UPSERTED_LOG_INDEX: Ident = Ident::from_static("upserted_log_index");
+const UPSERTED_PART: Ident = Ident::from_static("upserted_part");
+const PROJECTION_TYPE: Ident = Ident::from_static("projection_type");
+
+/// The columns of a projection table, and of the staging table after its `projection_type`, in
+/// the order of [`row_values`].
+const ROW_COLUMNS: [Ident; 9] = [
+    ID,
+    SOURCE_INDEX,
+    HEADERS,
+    BODY,
+    DELETE_AFTER,
+    DELETED_BY,
+    UPSERTED_AT,
+    UPSERTED_LOG_INDEX,
+    UPSERTED_PART,
+];
+
+/// The columns of the staging table.
+const STAGED_COLUMNS: [Ident; 10] = [
+    PROJECTION_TYPE,
+    ID,
+    SOURCE_INDEX,
+    HEADERS,
+    BODY,
+    DELETE_AFTER,
+    DELETED_BY,
+    UPSERTED_AT,
+    UPSERTED_LOG_INDEX,
+    UPSERTED_PART,
+];
 
 /// One row of a projection table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,28 +203,33 @@ impl ProjectionWrite {
     }
 }
 
-fn position(index: usize) -> std::num::NonZeroUsize {
-    std::num::NonZeroUsize::new(index).expect("bind positions are 1-based")
+/// A table or index name that is chosen at run time. The builder refuses only an empty name and
+/// one with a NUL byte, and a checked projection type has neither.
+fn ident(name: impl Into<String>) -> Result<Ident, LimboError> {
+    Ident::new(name).map_err(|e| LimboError::InvalidArgument(e.to_string()))
+}
+
+/// `table`'s name as a builder identifier. A dot in it is part of the name.
+pub(crate) fn table_ident(table: &ProjectionTable) -> Result<Ident, LimboError> {
+    ident(table.name())
 }
 
 /// `source_index` as SQLite stores it. An index above `i64::MAX` is an error rather than a
 /// clamped value, because a clamped value would let later writes past the ordering guard.
-fn source_index_value(source_index: u64) -> Result<Value, LimboError> {
-    i64::try_from(source_index)
-        .map(Value::from_i64)
-        .map_err(|_| {
-            LimboError::ConversionError(format!("source index {source_index} exceeds i64::MAX"))
-        })
+fn source_index_value(source_index: u64) -> Result<Expr, LimboError> {
+    i64::try_from(source_index).map(val).map_err(|_| {
+        LimboError::ConversionError(format!("source index {source_index} exceeds i64::MAX"))
+    })
 }
 
-/// `delete_after` as SQLite stores it: `NULL` for never.
-fn delete_after_value(delete_after: Option<i64>) -> Value {
-    delete_after.map_or(Value::Null, Value::from_i64)
+/// The condition that leaves tombstones out.
+fn live() -> Expr {
+    col(DELETED_BY).is_null()
 }
 
-/// `deleted_by` as SQLite stores it: `NULL` for a live row.
-fn deleted_by_value(deleted_by: Option<String>) -> Value {
-    deleted_by.map_or(Value::Null, Value::build_text)
+/// `i64::MAX` for a count that does not fit.
+fn clamped(count: u64) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// Refuses a guarded write to the registry's table or to `es.consumers`. Only `apply()` writes
@@ -212,36 +261,34 @@ fn check_headers(headers: &[u8]) -> Result<(), LimboError> {
     Ok(())
 }
 
-/// The SQL that creates `table` and its eviction index, if they do not exist.
-fn create_sql(table: &ProjectionTable) -> String {
-    let index = table.delete_after_index();
-    format!(
-        "CREATE TABLE IF NOT EXISTS {table} ( \
-             id TEXT PRIMARY KEY, \
-             source_index INTEGER NOT NULL, \
-             headers BLOB NOT NULL, \
-             body BLOB NOT NULL, \
-             delete_after INTEGER, \
-             deleted_by TEXT, \
-             upserted_at INTEGER NOT NULL, \
-             upserted_log_index INTEGER NOT NULL, \
-             upserted_part INTEGER NOT NULL \
-         ); \
-         CREATE INDEX IF NOT EXISTS {index} ON {table} (delete_after, id);"
-    )
-}
-
-/// Creates `projection_type`'s table if it does not exist.
+/// Creates `projection_type`'s table, and its eviction index, if they do not exist.
 pub fn create_table(conn: &Conn, projection_type: &ProjectionType) -> Result<(), LimboError> {
-    conn.execute(Sql::new(create_sql(&projection_type.table()))?)
+    let table = projection_type.table();
+    let name = table_ident(&table)?;
+    let index = ident(format!("{}_delete_after_id", table.name()))?;
+    conn.create_table(&name)
+        .if_not_exists()
+        .column(Column::new(ID, ColumnType::Text).primary_key())
+        .column(Column::new(SOURCE_INDEX, ColumnType::Integer).not_null())
+        .column(Column::new(HEADERS, ColumnType::Blob).not_null())
+        .column(Column::new(BODY, ColumnType::Blob).not_null())
+        .column(Column::new(DELETE_AFTER, ColumnType::Integer))
+        .column(Column::new(DELETED_BY, ColumnType::Text))
+        .column(Column::new(UPSERTED_AT, ColumnType::Integer).not_null())
+        .column(Column::new(UPSERTED_LOG_INDEX, ColumnType::Integer).not_null())
+        .column(Column::new(UPSERTED_PART, ColumnType::Integer).not_null())
+        .execute()?;
+    conn.create_index(index)
+        .if_not_exists()
+        .on(name, [DELETE_AFTER, ID])
+        .execute()
 }
 
 /// Drops `projection_type`'s table, and its rows, if it exists.
 pub fn drop_table(conn: &Conn, projection_type: &ProjectionType) -> Result<(), LimboError> {
-    conn.execute(Sql::new(format!(
-        "DROP TABLE IF EXISTS {}",
-        projection_type.table()
-    ))?)
+    conn.drop_table(table_ident(&projection_type.table())?)
+        .if_exists()
+        .execute()
 }
 
 /// Does `projection_type`'s table exist?
@@ -258,12 +305,11 @@ pub(crate) fn put_row(
     projection_type: &ProjectionType,
     row: ProjectionRow,
 ) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT OR REPLACE INTO {} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        projection_type.table()
-    ))?)?;
-    bind_row(&mut stmt, row)?;
-    stmt.run_ignore_rows()
+    conn.insert_into(table_ident(&projection_type.table())?)
+        .or_replace()
+        .columns(ROW_COLUMNS)
+        .values(row_values(row)?)
+        .execute()
 }
 
 /// Writes `body` as JSON, as the row `id` of `projection_type`, without the ordering guard, and
@@ -303,37 +349,18 @@ pub(crate) fn put_json_row(
     Ok(())
 }
 
-/// Binds `row` to the first placeholders of a statement that lists [`ROW_COLUMNS`] in that order.
-fn bind_row(stmt: &mut Prepared<'_>, row: ProjectionRow) -> Result<(), LimboError> {
-    for (index, value) in row_values(row)?.into_iter().enumerate() {
-        stmt.bind_at(position(index + 1), value)?;
-    }
-    Ok(())
-}
-
-/// The `SET` list of an upsert that replaces every column in [`ROW_COLUMNS`] except `id` with the
-/// incoming value, so that the list cannot drift from the columns that are inserted.
-fn set_every_column() -> String {
-    ROW_COLUMNS
-        .split(", ")
-        .filter(|column| *column != "id")
-        .map(|column| format!("{column} = excluded.{column}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// The values of [`ROW_COLUMNS`], in order.
-fn row_values(row: ProjectionRow) -> Result<[Value; 9], LimboError> {
+fn row_values(row: ProjectionRow) -> Result<[Expr; 9], LimboError> {
     Ok([
-        Value::build_text(row.id),
+        val(row.id),
         source_index_value(row.source_index)?,
-        Value::Blob(row.headers),
-        Value::Blob(row.body),
-        delete_after_value(row.delete_after),
-        deleted_by_value(row.deleted_by),
-        Value::from_i64(row.upserted_at),
-        Value::from_i64(row.upserted_log_index as i64),
-        Value::from_i64(row.upserted_part as i64),
+        val(row.headers),
+        val(row.body),
+        val(row.delete_after),
+        val(row.deleted_by),
+        val(row.upserted_at),
+        val(row.upserted_log_index as i64),
+        val(row.upserted_part as i64),
     ])
 }
 
@@ -359,20 +386,26 @@ fn upsert_row(
 ) -> Result<bool, LimboError> {
     refuse_reserved(projection_type)?;
     check_headers(&row.headers)?;
-    let table = projection_type.table();
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT INTO {table} ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(id) DO UPDATE SET {set} \
-         WHERE excluded.source_index > {table}.source_index \
-         RETURNING id",
-        set = set_every_column()
-    ))?)?;
-    bind_row(&mut stmt, row)?;
+    let table = table_ident(&projection_type.table())?;
+    // Every column but `id` takes the incoming value, so the list cannot drift from the columns
+    // that are inserted.
+    let mut upsert = conn
+        .insert_into(&table)
+        .columns(ROW_COLUMNS)
+        .values(row_values(row)?)
+        .on_conflict([ID])
+        .do_update_set(SOURCE_INDEX, excluded(SOURCE_INDEX));
+    for column in &ROW_COLUMNS[2..] {
+        upsert = upsert.set(column, excluded(column));
+    }
     let mut written = false;
-    stmt.run_with_row_callback(|_| {
-        written = true;
-        Ok(())
-    })?;
+    upsert
+        .where_(excluded(SOURCE_INDEX).gt(table.col(SOURCE_INDEX)))
+        .returning([ID])
+        .query(|_| {
+            written = true;
+            Ok(())
+        })?;
     Ok(written)
 }
 
@@ -394,21 +427,23 @@ pub fn write_row(
         return upsert_row(conn, projection_type, row);
     }
     refuse_reserved(projection_type)?;
-    let table = projection_type.table();
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "DELETE FROM {table} WHERE id = ? AND source_index < ?"
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(row.id.clone()))?;
-    stmt.bind_at(position(2), source_index_value(row.source_index)?)?;
-    stmt.run_ignore_rows()?;
-    drop(stmt);
-    let mut stmt = conn.prepare(Sql::new(format!("SELECT 1 FROM {table} WHERE id = ?"))?)?;
-    stmt.bind_at(position(1), Value::build_text(row.id))?;
+    let table = table_ident(&projection_type.table())?;
+    conn.delete()
+        .from(&table)
+        .where_(
+            col(ID)
+                .eq(val(row.id.clone()))
+                .and(col(SOURCE_INDEX).lt(source_index_value(row.source_index)?)),
+        )
+        .execute()?;
     let mut kept = false;
-    stmt.run_with_row_callback(|_| {
-        kept = true;
-        Ok(())
-    })?;
+    conn.select([int_literal(1)])
+        .from(&table)
+        .where_(col(ID).eq(val(row.id)))
+        .query(|_| {
+            kept = true;
+            Ok(())
+        })?;
     Ok(!kept)
 }
 
@@ -469,34 +504,32 @@ pub fn expire(
     if !table_exists(conn, table.name())? {
         return Ok(Err(NoSuchTable(table.name().to_string())));
     }
+    let table = table_ident(&table)?;
     let keep_tombstones = keeps_tombstones(tombstone_ttl_millis);
     let tombstone_delete_after = cutoff.saturating_add(tombstone_ttl_millis);
-    let limit = i64::try_from(max_events).unwrap_or(i64::MAX);
-    let doomed_ids = format!(
-        "SELECT id FROM {table} \
-          WHERE delete_after < {cutoff} \
-          ORDER BY delete_after, id \
-          LIMIT {limit}"
-    );
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT id, source_index FROM {table} \
-          WHERE id IN ({doomed_ids}) AND {LIVE} \
-          ORDER BY delete_after, id"
-    ))?)?;
+    let doomed_ids: Query = turso::select(Detached, [ID])
+        .from(&table)
+        .where_(col(DELETE_AFTER).lt(int_literal(cutoff)))
+        .order_by([DELETE_AFTER, ID])
+        .limit(int_literal(clamped(max_events)))
+        .into();
     let mut expired = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        expired.push((row.get::<String>(0)?, row.get::<i64>(1)? as u64));
-        Ok(())
-    })?;
-    drop(stmt);
-    let only_tombstones = if keep_tombstones {
-        format!(" AND NOT ({LIVE})")
-    } else {
-        String::new()
-    };
-    conn.execute(Sql::new(format!(
-        "DELETE FROM {table} WHERE id IN ({doomed_ids}){only_tombstones}"
-    ))?)?;
+    conn.select([ID, SOURCE_INDEX])
+        .from(&table)
+        .where_(col(ID).in_(doomed_ids.clone()).and(live()))
+        .order_by([DELETE_AFTER, ID])
+        .query(|row| {
+            expired.push((row.get::<String>(0)?, row.get::<i64>(1)? as u64));
+            Ok(())
+        })?;
+    conn.delete()
+        .from(&table)
+        .where_(
+            col(ID)
+                .in_(doomed_ids)
+                .and_opt(keep_tombstones.then(|| not(live()))),
+        )
+        .execute()?;
 
     let mut writes = Vec::new();
     for (id, source_index) in expired {
@@ -561,39 +594,34 @@ pub fn recalc_page(
 ) -> Result<Vec<RecalcRow>, LimboError> {
     refuse_reserved(projection_type)?;
     let class = match classes {
-        RowClasses::All => String::new(),
-        RowClasses::Live => format!(" AND {LIVE}"),
-        RowClasses::Tombstones => format!(" AND NOT ({LIVE})"),
+        RowClasses::All => None,
+        RowClasses::Live => Some(live()),
+        RowClasses::Tombstones => Some(not(live())),
     };
-    let after_clause = if after.is_some() { " AND id > ?4" } else { "" };
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT id, upserted_at, deleted_by FROM {} \
-          WHERE (upserted_log_index < ?2 \
-                 OR (upserted_log_index = ?2 AND upserted_part < ?3)){class}{after_clause} \
-          ORDER BY id LIMIT ?1",
-        projection_type.table()
-    ))?)?;
-    stmt.bind_at(
-        position(1),
-        Value::from_i64(i64::try_from(limit).unwrap_or(i64::MAX)),
-    )?;
-    stmt.bind_at(
-        position(2),
-        Value::from_i64(i64::try_from(bound_log_index).unwrap_or(i64::MAX)),
-    )?;
-    stmt.bind_at(position(3), Value::from_i64(bound_part as i64))?;
-    if let Some(after) = after {
-        stmt.bind_at(position(4), Value::build_text(after.to_string()))?;
-    }
+    // The same value in two places is one parameter, so that its placeholder number is shared.
+    let bound_log_index = param(i64::try_from(bound_log_index).unwrap_or(i64::MAX));
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push(RecalcRow {
-            id: row.get::<String>(0)?,
-            upserted_at: row.get::<i64>(1)?,
-            tombstone: !matches!(row.get::<&Value>(2)?, Value::Null),
-        });
-        Ok(())
-    })?;
+    conn.select([ID, UPSERTED_AT, DELETED_BY])
+        .from(table_ident(&projection_type.table())?)
+        .where_(
+            col(UPSERTED_LOG_INDEX)
+                .lt(&bound_log_index)
+                .or(col(UPSERTED_LOG_INDEX)
+                    .eq(&bound_log_index)
+                    .and(col(UPSERTED_PART).lt(val(bound_part as i64))))
+                .and_opt(class)
+                .and_opt(after.map(|after| col(ID).gt(val(after)))),
+        )
+        .order_by([ID])
+        .limit(val(clamped(limit)))
+        .query(|row| {
+            out.push(RecalcRow {
+                id: row.get::<String>(0)?,
+                upserted_at: row.get::<i64>(1)?,
+                tombstone: !matches!(row.get::<&Value>(2)?, Value::Null),
+            });
+            Ok(())
+        })?;
     Ok(out)
 }
 
@@ -606,21 +634,11 @@ pub fn set_delete_after(
     delete_after: Option<i64>,
 ) -> Result<(), LimboError> {
     refuse_reserved(projection_type)?;
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "UPDATE {} SET delete_after = ? WHERE id = ?",
-        projection_type.table()
-    ))?)?;
-    stmt.bind_at(position(1), delete_after_value(delete_after))?;
-    stmt.bind_at(position(2), Value::build_text(id.to_string()))?;
-    stmt.run_ignore_rows()
+    conn.update(table_ident(&projection_type.table())?)
+        .set(DELETE_AFTER, val(delete_after))
+        .where_(col(ID).eq(val(id.to_string())))
+        .execute()
 }
-
-const ROW_COLUMNS: &str =
-    "id, source_index, headers, body, delete_after, deleted_by, upserted_at, upserted_log_index, \
-     upserted_part";
-
-/// The condition that leaves tombstones out.
-const LIVE: &str = "deleted_by IS NULL";
 
 fn row_at(row: &turso_core::Row, first: usize) -> Result<ProjectionRow, LimboError> {
     let blob = |index: usize| -> Result<Vec<u8>, LimboError> {
@@ -668,16 +686,14 @@ pub fn read_row(
     projection_type: &ProjectionType,
     id: &str,
 ) -> Result<Option<ProjectionRow>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {ROW_COLUMNS} FROM {} WHERE id = ? AND {LIVE}",
-        projection_type.table()
-    ))?)?;
-    stmt.bind_at(position(1), Value::build_text(id.to_string()))?;
     let mut found = None;
-    stmt.run_with_row_callback(|row| {
-        found = Some(row_at(row, 0)?);
-        Ok(())
-    })?;
+    conn.select(ROW_COLUMNS)
+        .from(table_ident(&projection_type.table())?)
+        .where_(col(ID).eq(val(id.to_string())).and(live()))
+        .query(|row| {
+            found = Some(row_at(row, 0)?);
+            Ok(())
+        })?;
     Ok(found)
 }
 
@@ -709,45 +725,36 @@ fn read_page(
     limit: u64,
     live_only: bool,
 ) -> Result<Vec<ProjectionRow>, LimboError> {
-    let conditions: Vec<&str> = [after.map(|_| "id > ?2"), live_only.then_some(LIVE)]
-        .into_iter()
-        .flatten()
-        .collect();
-    let filter = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT {ROW_COLUMNS} FROM {} {filter} ORDER BY id LIMIT ?1",
-        projection_type.table()
-    ))?)?;
-    stmt.bind_at(
-        position(1),
-        Value::from_i64(i64::try_from(limit).unwrap_or(i64::MAX)),
-    )?;
-    if let Some(after) = after {
-        stmt.bind_at(position(2), Value::build_text(after.to_string()))?;
-    }
     let mut out = Vec::new();
-    stmt.run_with_row_callback(|row| {
-        out.push(row_at(row, 0)?);
-        Ok(())
-    })?;
+    conn.select(ROW_COLUMNS)
+        .from(table_ident(&projection_type.table())?)
+        .where_opt(all_of(
+            [
+                after.map(|after| col(ID).gt(val(after.to_string()))),
+                live_only.then(live),
+            ]
+            .into_iter()
+            .flatten(),
+        ))
+        .order_by([ID])
+        .limit(val(clamped(limit)))
+        .query(|row| {
+            out.push(row_at(row, 0)?);
+            Ok(())
+        })?;
     Ok(out)
 }
 
 /// How many rows `projection_type`'s table holds, leaving out tombstones.
 pub fn count_rows(conn: &Conn, projection_type: &ProjectionType) -> Result<u64, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "SELECT count(*) FROM {} WHERE {LIVE}",
-        projection_type.table()
-    ))?)?;
     let mut count = 0;
-    stmt.run_with_row_callback(|row| {
-        count = row.get::<i64>(0)? as u64;
-        Ok(())
-    })?;
+    conn.select([count_all()])
+        .from(table_ident(&projection_type.table())?)
+        .where_(live())
+        .query(|row| {
+            count = row.get::<i64>(0)? as u64;
+            Ok(())
+        })?;
     Ok(count)
 }
 
@@ -758,21 +765,20 @@ pub fn count_stored_rows(conn: &Conn, projection_type: &ProjectionType) -> Resul
 
 /// Creates the staging table if it does not exist.
 pub fn create_staging(conn: &Conn) -> Result<(), LimboError> {
-    conn.execute(Sql::new(format!(
-        "CREATE TABLE IF NOT EXISTS {STAGING_TABLE} ( \
-             projection_type TEXT NOT NULL, \
-             id TEXT NOT NULL, \
-             source_index INTEGER NOT NULL, \
-             headers BLOB NOT NULL, \
-             body BLOB NOT NULL, \
-             delete_after INTEGER, \
-             deleted_by TEXT, \
-             upserted_at INTEGER NOT NULL, \
-             upserted_log_index INTEGER NOT NULL, \
-             upserted_part INTEGER NOT NULL, \
-             PRIMARY KEY (projection_type, id) \
-         )"
-    ))?)
+    conn.create_table(STAGING)
+        .if_not_exists()
+        .column(Column::new(PROJECTION_TYPE, ColumnType::Text).not_null())
+        .column(Column::new(ID, ColumnType::Text).not_null())
+        .column(Column::new(SOURCE_INDEX, ColumnType::Integer).not_null())
+        .column(Column::new(HEADERS, ColumnType::Blob).not_null())
+        .column(Column::new(BODY, ColumnType::Blob).not_null())
+        .column(Column::new(DELETE_AFTER, ColumnType::Integer))
+        .column(Column::new(DELETED_BY, ColumnType::Text))
+        .column(Column::new(UPSERTED_AT, ColumnType::Integer).not_null())
+        .column(Column::new(UPSERTED_LOG_INDEX, ColumnType::Integer).not_null())
+        .column(Column::new(UPSERTED_PART, ColumnType::Integer).not_null())
+        .primary_key([PROJECTION_TYPE, ID])
+        .execute()
 }
 
 /// Adds one row of a checkpoint being received to the staging table, which
@@ -783,19 +789,24 @@ pub fn stage(
     projection_type: &ProjectionType,
     row: ProjectionRow,
 ) -> Result<(), LimboError> {
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT OR REPLACE INTO {STAGING_TABLE} \
-             (projection_type, {ROW_COLUMNS}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ))?)?;
-    stmt.bind_at(
-        position(1),
-        Value::build_text(projection_type.name().to_string()),
-    )?;
-    for (index, value) in row_values(row)?.into_iter().enumerate() {
-        stmt.bind_at(position(index + 2), value)?;
-    }
-    stmt.run_ignore_rows()
+    let [id, source_index, headers, body, delete_after, deleted_by, at, log_index, part] =
+        row_values(row)?;
+    conn.insert_into(STAGING)
+        .or_replace()
+        .columns(STAGED_COLUMNS)
+        .values([
+            val(projection_type.name().to_string()),
+            id,
+            source_index,
+            headers,
+            body,
+            delete_after,
+            deleted_by,
+            at,
+            log_index,
+            part,
+        ])
+        .execute()
 }
 
 /// How many projection rows are staged.
@@ -811,7 +822,7 @@ pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
     if !table_exists(conn, STAGING_TABLE)? {
         return Ok(());
     }
-    conn.execute(Sql::new(format!("DELETE FROM {STAGING_TABLE}"))?)
+    conn.delete().from(STAGING).execute()
 }
 
 /// Creates `projection_type`'s table, empty, and copies its staged rows into it.
@@ -819,21 +830,20 @@ pub fn install_from_staging(
     conn: &Conn,
     projection_type: &ProjectionType,
 ) -> Result<(), LimboError> {
-    let table = projection_type.table();
+    let table = table_ident(&projection_type.table())?;
     create_table(conn, projection_type)?;
-    conn.execute(Sql::new(format!("DELETE FROM {table}"))?)?;
+    conn.delete().from(&table).execute()?;
     if !table_exists(conn, STAGING_TABLE)? {
         return Ok(());
     }
-    let mut stmt = conn.prepare(Sql::new(format!(
-        "INSERT INTO {table} ({ROW_COLUMNS}) \
-         SELECT {ROW_COLUMNS} FROM {STAGING_TABLE} WHERE projection_type = ?"
-    ))?)?;
-    stmt.bind_at(
-        position(1),
-        Value::build_text(projection_type.name().to_string()),
-    )?;
-    stmt.run_ignore_rows()
+    conn.insert_into(&table)
+        .columns(ROW_COLUMNS)
+        .select(
+            turso::select(Detached, ROW_COLUMNS)
+                .from(STAGING)
+                .where_(col(PROJECTION_TYPE).eq(val(projection_type.name().to_string()))),
+        )
+        .execute()
 }
 
 #[cfg(test)]
@@ -846,7 +856,7 @@ mod tests {
         let (db, _) = turso_db::open(
             &scratch_storage(),
             state_machine::TABLES,
-            &state_machine::init_sql(),
+            &state_machine::init_statements(),
             &[],
             |_, _| Ok(()),
         )

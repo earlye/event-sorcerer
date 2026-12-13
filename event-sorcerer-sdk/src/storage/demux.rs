@@ -1782,7 +1782,7 @@ mod tests {
         let (db, _) = turso_db::open(
             &scratch_storage(),
             state_machine::TABLES,
-            &state_machine::init_sql(),
+            &state_machine::init_statements(),
             &[],
             |_, _| Ok(()),
         )
