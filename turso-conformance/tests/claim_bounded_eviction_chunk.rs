@@ -131,8 +131,8 @@ fn direct_chunk(cutoff: i64, limit: i64) -> String {
 /// pick that `eaux-sql-builder` renders for `event_store::chunk` (every name quoted, `cutoff`
 /// and `limit` written into the text; case E28 of the eaux repository's
 /// `rust/sql/sql-builder/tests/inventory.rs`), and the same `DELETE` form as its statement for
-/// `metrics.health_projections` (case P9 in the same file). This test uses the table name `events`. The
-/// controls below change this spelling by one clause each.
+/// `metrics.health_projections` (case P9 in the same file). This test uses the table name
+/// `events`. The controls below change this spelling by one clause each.
 fn subselect_chunk(cutoff: i64, limit: i64) -> String {
     format!(
         r#"DELETE FROM "events" WHERE "id" IN (SELECT "id" FROM "events" WHERE "delete_after" < {cutoff} ORDER BY "delete_after", "id" LIMIT {limit})"#
