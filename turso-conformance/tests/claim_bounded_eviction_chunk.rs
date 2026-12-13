@@ -129,9 +129,9 @@ fn direct_chunk(cutoff: i64, limit: i64) -> String {
 /// The spelling the design uses. `ORDER BY` and `LIMIT` sit in a subselect, where
 /// both turso and stock SQLite accept them unconditionally. It has the same shape as the
 /// pick that `eaux-sql-builder` renders for `event_store::chunk` (every name quoted, `cutoff`
-/// and `limit` written into the text; case near line 1548 of the eaux repository's
+/// and `limit` written into the text; case E28 of the eaux repository's
 /// `rust/sql/sql-builder/tests/inventory.rs`), and the same `DELETE` form as its statement for
-/// `metrics.health_projections` (near line 2010). This test uses the table name `events`. The
+/// `metrics.health_projections` (case P9 in the same file). This test uses the table name `events`. The
 /// controls below change this spelling by one clause each.
 fn subselect_chunk(cutoff: i64, limit: i64) -> String {
     format!(

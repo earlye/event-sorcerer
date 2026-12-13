@@ -75,9 +75,10 @@ const ROOT: &str = "R";
 const CHUNK: i64 = 2;
 
 /// The statement under test, verbatim: the text that `eaux-sql-builder` renders for
-/// `event_store::chain_chunk`, as the eaux repository's acceptance test pins it
-/// (`rust/sql/sql-builder/tests/inventory.rs`: the chain-delete case (E56) for this
-/// statement and the chain-count case (E54) for the count). The builder quotes every
+/// `event_store::chain_chunk`. The eaux repository's acceptance test
+/// (`rust/sql/sql-builder/tests/inventory.rs`) covers this statement in its chain-delete case
+/// (E56) and the count in its chain-count case (E54). This crate copies the text because it
+/// cannot import it, so the copy is not pinned by that test. The builder quotes every
 /// name, numbers the placeholders, and writes `AS` before an alias. When the revision
 /// that `event-sorcerer-sdk/Cargo.toml` pins changes, compare this text with what the
 /// builder renders.
@@ -85,8 +86,9 @@ const CHUNK_SQL: &str = r#"WITH RECURSIVE "chain"("id") AS (SELECT ?1 UNION SELE
 
 /// The companion query: how many chain members are still stored and live. It counts
 /// stored events rather than `chain` rows, because the seed `SELECT ?1` puts the
-/// root into `chain` even after the root is deleted. As rendered by the builder for
-/// `event_store::chain_count`.
+/// root into `chain` even after the root is deleted. The text that the builder renders for
+/// `event_store::chain_count`, which the acceptance test's chain-count case (E54) also covers;
+/// copied here because this crate cannot import it.
 const COUNT_SQL: &str = r#"WITH RECURSIVE "chain"("id") AS (SELECT ?1 UNION SELECT "e"."source_id" FROM "es_link_edges" AS "e" JOIN "chain" AS "c" ON "e"."target_id" = "c"."id" WHERE "e"."link_key" = ?2) SELECT count(*) FROM "es_events" WHERE "id" IN (SELECT "id" FROM "chain") AND "deleted_by" IS NULL"#;
 
 /// Control only: the chunk with the recursion replaced by a single level.
