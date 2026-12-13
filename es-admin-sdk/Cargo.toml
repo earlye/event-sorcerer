@@ -8,6 +8,11 @@ rust-version.workspace = true
 # `event-sorcerer-client-sdk`, as any other client does, and never depends on the engine.
 [dependencies]
 event-sorcerer-client-sdk = { path = "../event-sorcerer-client-sdk" }
+event-sorcerer-wire = { path = "../event-sorcerer-wire" }
+reqwest = "0.12"
+serde_json = "1"
+uuid = { version = "1", features = ["v7"] }
+futures = "0.3"
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1.37", features = ["rt", "sync", "time", "macros"] }
 handlebars = "6"
@@ -20,4 +25,3 @@ tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tokio-tungstenite = "0.24"
-futures = "0.3"

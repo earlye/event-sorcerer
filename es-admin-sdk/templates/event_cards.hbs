@@ -1,0 +1,3 @@
+{{#each cards}}{{> es-event-card}}{{/each}}
+{{#if more_url}}<li class="es-more"><button type="button" hx-get="{{more_url}}" hx-target="closest li" hx-swap="outerHTML">load more</button></li>{{/if}}
+{{#if empty}}<li class="es-empty">No events.</li>{{/if}}

@@ -1,0 +1,10 @@
+<li class="es-error">{{text}}
+  <form action="{{action}}" method="get" hx-get="{{action}}" hx-target="#es-dialog-content">
+    <input type="hidden" name="group" value="{{group}}">
+    <input type="hidden" name="id" value="{{id}}">
+    <input type="hidden" name="mode" value="{{mode}}">
+    <input type="hidden" name="key" value="{{key}}">
+    <label>Topic <input name="topic" required></label>
+    <button type="submit">Look up</button>
+  </form>
+</li>

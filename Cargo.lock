@@ -830,15 +830,19 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "event-sorcerer-client-sdk",
+ "event-sorcerer-wire",
  "form_urlencoded",
  "futures",
  "handlebars",
  "http-body-util",
+ "reqwest",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-tungstenite",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
