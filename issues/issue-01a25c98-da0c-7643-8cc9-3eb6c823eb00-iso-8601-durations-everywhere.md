@@ -74,3 +74,8 @@ compatibility period.
   easier to relax later to also accept an absent field than to tighten
   the other way. Headers and flags have no `null`, so they need their
   own answer (Q5 below).
+- Q: Which units are allowed? — A: Accept `W` (7 days), `D` (24 hours),
+  `H`, `M` (minutes, after `T`) and `S`. Reject years and months
+  (`P1Y`, `P1M`) with a clear error; write `P30D` for roughly a month.
+  Durations are elapsed time from ingestion, so a day of exactly 24
+  hours is safe.
