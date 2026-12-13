@@ -1,3 +1,8 @@
+---
+depends_on:
+  - b2c7db9d224f
+  - 9ed42b3665f1
+---
 # Admin UI: generic well-known-projection view
 
 ## Context
@@ -20,6 +25,14 @@ instances — not three bespoke, hand-built views.
   sequencing dependency: needs a running admin-ui process/routing
   skeleton to mount into. Not a design dependency — this issue's own
   design is fully resolved below.
+
+- `issue-01a23f93-...-projection-schema.md` (b2c7db9d224f) — the
+  `fields` map in `topic.created` does not exist yet, and this view
+  builds its columns from it. Found 2026-12-13 when `md-issue-fix` tried
+  to implement this issue.
+- `issue-01a2719c-...-projections-registry-projection-type.md`
+  (9ed42b3665f1) — no `projections` projection type exists, so that
+  instance has no data source.
 
 ## Relevant files
 
