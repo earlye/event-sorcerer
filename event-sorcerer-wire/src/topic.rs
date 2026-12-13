@@ -233,9 +233,14 @@ impl ProjectionTable {
         &self.0
     }
 
+    /// The name, unquoted, of the table's index on `(delete_after, id)`.
+    pub fn delete_after_index_name(&self) -> String {
+        format!("{}_delete_after_id", self.0)
+    }
+
     /// The quoted SQL identifier of the table's index on `(delete_after, id)`.
     pub fn delete_after_index(&self) -> String {
-        quote_identifier(&format!("{}_delete_after_id", self.0))
+        quote_identifier(&self.delete_after_index_name())
     }
 }
 

@@ -5,10 +5,13 @@
 //! the log and the state machine on different tasks, and a turso `Connection` has one
 //! transaction state, so two consumers issuing bare `BEGIN`/`COMMIT` on it would interleave. The
 //! guard is what makes that impossible: nothing outside this module issues transaction-control
-//! SQL, and [`Sql`]'s constructor refuses it. Per-consumer handles are the seam for giving each
-//! consumer its own connection later (`BEGIN CONCURRENT`, or a dedicated reader) without
-//! touching their callers. A [`View`] is the one exception today: a read transaction on a
-//! connection of its own, which a checkpoint streams from.
+//! SQL. Transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` and `RELEASE`, sent by
+//! `Conn::control`, which only this module calls) and the one `PRAGMA foreign_keys = ON` in
+//! `connect` are raw strings. Every other statement is output of `eaux-sql-builder`, which cannot
+//! express transaction control. Per-consumer handles are the seam for giving each consumer its
+//! own connection later (`BEGIN CONCURRENT`, or a dedicated reader) without touching their
+//! callers. A [`View`] is the one exception today: a read transaction on a connection of its
+//! own, which a checkpoint streams from.
 //!
 //! Rollback on drop is synchronous and inline. `Connection::execute` is synchronous and drives
 //! its own IO, so tokio cannot cancel mid-statement, and a guard dropped by a cancelled future or
@@ -17,12 +20,18 @@
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
+#[cfg(test)]
 use std::num::NonZero;
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use anyhow::Context as _;
+use eaux_sql_builder::state::select::Projected;
+use eaux_sql_builder::state::{NoRows, Rows};
+use eaux_sql_builder::turso;
+use eaux_sql_builder::{col, text_literal, Connection, Cte, Expr, Ident, Turso, Value};
 use tokio::sync::Mutex;
 use tokio::sync::OwnedMutexGuard;
 use turso_core::LimboError;
@@ -96,7 +105,11 @@ const OPTIONAL_CORE_TABLES: &[&str] = &[
     crate::storage::projection::STAGING_TABLE,
 ];
 
-/// Opens the db named by `storage`, creating the core `tables` with `init_sql` if the db holds no
+/// A finished builder statement of the turso dialect. Statements that [`open`] takes are values of
+/// this type, so a test can filter or replace entries of the init script.
+pub type TursoStatement<R> = turso::Statement<R>;
+
+/// Opens the db named by `storage`, creating the core `tables` with `init` if the db holds no
 /// tables at all. See [`classify_schema`] for what counts as ours.
 ///
 /// The orphan-WAL policy is `Discard { empty: ZeroBytes, read_only: Ignore }`. A replayed
@@ -109,15 +122,16 @@ const OPTIONAL_CORE_TABLES: &[&str] = &[
 /// this `Discard` setting discard the orphan WAL after a rolled-back init.
 ///
 /// The connection runs with `PRAGMA foreign_keys = ON`: the pragma is per connection, so a schema
-/// that relies on `ON DELETE CASCADE` cannot carry it in `init_sql`, which runs only on creation.
+/// that relies on `ON DELETE CASCADE` cannot carry it in `init`, which runs only on creation.
 ///
-/// `init_sql` must create every table in `tables` and no other `es_` table; the result is
+/// `init` is run one statement at a time, in the transaction that creates the schema. It must
+/// create every table in `tables` and no other `es_` table; the result is
 /// checked against the freshness rule before the init commits, so a drift between the two fails
 /// the first open, not the first restart.
 ///
-/// `layout_probes` are statements that must prepare on an existing db, such as a `SELECT` of every
-/// column the code reads. The freshness rule checks only table names, so a probe is what catches
-/// a db whose tables have an older layout. This build does not migrate one; the error tells the
+/// `layout_probes` are builder statements that must prepare on an existing db, such as a `SELECT`
+/// of every column the code reads. The freshness rule checks only table names, so a probe is what
+/// catches a db whose tables have an older layout. This build does not migrate one; the error tells the
 /// operator to delete the db instead. The probes also run on a db that holds some of the core
 /// tables but not all of them, such as one written before a core table was added, so that it gets
 /// the same message rather than being refused as someone else's db.
@@ -128,8 +142,8 @@ const OPTIONAL_CORE_TABLES: &[&str] = &[
 pub fn open(
     storage: &Storage,
     tables: &[&str],
-    init_sql: &str,
-    layout_probes: &[&str],
+    init: &[TursoStatement<NoRows>],
+    layout_probes: &[TursoStatement<Rows>],
     on_open: impl FnOnce(&Conn, Freshness) -> anyhow::Result<()>,
 ) -> anyhow::Result<(GroupDb, Freshness)> {
     let context = || format!("opening group db {:?}", storage.name);
@@ -153,7 +167,7 @@ pub fn open(
         // whose core set was different. When a probe fails on it, it is an older layout of ours,
         // and the operator is told so rather than that the db is someone else's.
         let ours = tables.iter().any(|table| found.contains(*table));
-        let probe_error = first_probe_error(&tx, layout_probes)?;
+        let probe_error = first_probe_error(&tx, layout_probes);
         // A rollback failure is logged and poisons; the refusal is the error to return.
         let _ = tx.rollback();
         return Err(match probe_error {
@@ -162,13 +176,19 @@ pub fn open(
         });
     };
     if freshness == Freshness::Opened {
-        if let Some(e) = first_probe_error(&tx, layout_probes)? {
+        if let Some(e) = first_probe_error(&tx, layout_probes) {
             let _ = tx.rollback();
             return Err(older_layout(e));
         }
     }
     if freshness == Freshness::Created {
-        tx.execute(Sql::new(init_sql)?).with_context(context)?;
+        for statement in init {
+            statement
+                .clone()
+                .prepare(&*tx)
+                .and_then(|prepared| prepared.execute())
+                .with_context(context)?;
+        }
         let created = user_tables(&tx).with_context(context)?;
         if classify_schema(&created, tables) != Some(Freshness::Opened) {
             let _ = tx.rollback();
@@ -188,16 +208,10 @@ pub fn open(
 }
 
 /// The error from preparing the first of `probes` that does not prepare on `conn`, if any.
-fn first_probe_error(
-    conn: &Conn,
-    probes: &[&str],
-) -> Result<Option<LimboError>, ForbiddenStatement> {
-    for probe in probes {
-        if let Err(e) = conn.prepare(Sql::new(*probe)?) {
-            return Ok(Some(e));
-        }
-    }
-    Ok(None)
+fn first_probe_error(conn: &Conn, probes: &[TursoStatement<Rows>]) -> Option<LimboError> {
+    probes
+        .iter()
+        .find_map(|probe| probe.clone().prepare(conn).err())
 }
 
 /// Reads from the db named by `storage` without creating its schema: `None` if it holds no
@@ -242,15 +256,25 @@ fn connect(storage: &Storage) -> anyhow::Result<GroupDb> {
     )
     .with_context(context)?;
     let conn = db.connect().with_context(context)?;
-    // Per connection, off by default, and a no-op inside a transaction, so it runs here, before
-    // the init transaction and on every open. `es_link_edges` relies on its cascades.
-    conn.execute("PRAGMA foreign_keys = ON")
-        .with_context(context)?;
+    configure(&conn).with_context(context)?;
     let connect: Connect = Arc::new(move || {
-        let conn: Box<dyn Backend> = Box::new(db.connect()?);
+        let conn = db.connect()?;
+        configure(&conn)?;
+        let conn: Box<dyn Backend> = Box::new(conn);
         Ok(conn)
     });
     Ok(GroupDb::new(Box::new(conn), connect))
+}
+
+/// Per-connection settings, applied to every connection this module opens.
+fn configure(conn: &Arc<turso_core::Connection>) -> Result<(), LimboError> {
+    // Off by default, and a no-op inside a transaction, so it runs before the init transaction
+    // and on every open. `es_link_edges` relies on its cascades.
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    // The builder quotes every name. With turso's default, a quoted name that matches no column
+    // is read as a string, so a statement that names a missing column would still prepare.
+    conn.set_dqs_dml(false);
+    Ok(())
 }
 
 /// The topic registry's table before ADR 0021 moved the registry into the core's namespace. A
@@ -303,19 +327,22 @@ fn classify_schema(found: &BTreeSet<String>, core: &[&str]) -> Option<Freshness>
     (has_every_core_table && !has_unknown_core_table).then_some(Freshness::Opened)
 }
 
+const NAME: Ident = Ident::from_static("name");
+const TYPE: Ident = Ident::from_static("type");
+
 /// Every table in the db except the engine's own (see [`is_engine_table`]).
 fn user_tables(conn: &Conn) -> Result<BTreeSet<String>, LimboError> {
-    let mut stmt = conn.prepare(Sql::new(
-        "SELECT name FROM sqlite_schema WHERE type = 'table'",
-    )?)?;
     let mut names = BTreeSet::new();
-    stmt.run_with_row_callback(|row| {
-        let name = row.get::<String>(0)?;
-        if !is_engine_table(&name) {
-            names.insert(name);
-        }
-        Ok(())
-    })?;
+    conn.select([NAME])
+        .from(turso::SQLITE_SCHEMA)
+        .where_(col(TYPE).eq(text_literal("table")))
+        .query(|row| {
+            let name = row.get::<String>(0)?;
+            if !is_engine_table(&name) {
+                names.insert(name);
+            }
+            Ok(())
+        })?;
     Ok(names)
 }
 
@@ -327,11 +354,11 @@ fn is_engine_table(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// One SQL statement [`Conn::execute`] and [`Conn::prepare`] accept.
-///
-/// Orthogonal to how the SQL is produced, but every implementor hands over a checked [`Sql`], so
-/// none can bypass [`Sql::new`]'s leading-keyword check. [`Sql`] is the one implementor
-/// today.
+/// One raw SQL statement that [`Conn::execute`] and [`Conn::prepare`] accept. Test-only:
+/// production code reaches the connection through `eaux-sql-builder`, which has no way to write a
+/// raw string. Tests keep a raw path for literals that the builder's writers cannot produce, such
+/// as a malformed row.
+#[cfg(test)]
 pub trait Statement {
     fn sql(&self) -> &Sql;
 }
@@ -343,15 +370,19 @@ pub trait Statement {
 /// `COMMIT` would end another consumer's transaction on the shared connection.
 ///
 /// Only the leading keyword is checked, after whitespace and comments. A multi-statement string
-/// whose *later* statement is `COMMIT` gets through; the typed SQL builder is what closes that.
+/// whose *later* statement is `COMMIT` gets through. Production code does not use `Sql`: the
+/// builder cannot write transaction control, and `Conn::control` is private to this module.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct Sql(String);
 
 /// The leading keywords [`Sql::new`] refuses. `RELEASE` is here alongside `SAVEPOINT` because
 /// releasing the outermost savepoint commits.
+#[cfg(test)]
 const TRANSACTION_CONTROL: &[&str] =
     &["BEGIN", "COMMIT", "ROLLBACK", "END", "SAVEPOINT", "RELEASE"];
 
+#[cfg(test)]
 impl Sql {
     pub fn new(sql: impl Into<String>) -> Result<Self, ForbiddenStatement> {
         let sql = sql.into();
@@ -366,6 +397,7 @@ impl Sql {
     }
 }
 
+#[cfg(test)]
 impl Statement for Sql {
     fn sql(&self) -> &Sql {
         self
@@ -376,6 +408,7 @@ impl Statement for Sql {
 /// empty statements (`;`), which `execute` skips too.
 ///
 /// An unterminated block comment runs to the end of the input, as in SQLite.
+#[cfg(test)]
 fn leading_keyword(sql: &str) -> &str {
     let mut rest = sql;
     loop {
@@ -397,11 +430,13 @@ fn leading_keyword(sql: &str) -> &str {
 }
 
 /// [`Sql::new`]'s refusal.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForbiddenStatement {
     keyword: &'static str,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for ForbiddenStatement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -412,8 +447,10 @@ impl std::fmt::Display for ForbiddenStatement {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for ForbiddenStatement {}
 
+#[cfg(test)]
 impl From<ForbiddenStatement> for LimboError {
     fn from(e: ForbiddenStatement) -> Self {
         LimboError::InvalidArgument(e.to_string())
@@ -465,12 +502,14 @@ pub struct Conn {
 }
 
 impl Conn {
+    /// Runs a raw statement.
+    #[cfg(test)]
     pub fn execute(&self, statement: impl Statement) -> Result<(), LimboError> {
         self.backend.execute(&statement.sql().0)
     }
 
-    /// Prepares a statement that borrows this connection, so it cannot be stepped or dropped once
-    /// the guard that holds the mutex has gone.
+    /// Prepares a raw statement that borrows this connection.
+    #[cfg(test)]
     pub fn prepare(&self, statement: impl Statement) -> Result<Prepared<'_>, LimboError> {
         Ok(Prepared {
             inner: self.backend.prepare(&statement.sql().0)?,
@@ -494,6 +533,7 @@ pub struct Prepared<'c> {
     _conn: PhantomData<&'c Conn>,
 }
 
+#[cfg(test)]
 impl Prepared<'_> {
     pub fn bind_at(
         &mut self,
@@ -520,6 +560,91 @@ impl Prepared<'_> {
 impl Drop for Prepared<'_> {
     fn drop(&mut self) {}
 }
+
+impl Connection for Conn {
+    type Dialect = Turso;
+    type Error = LimboError;
+    type Prepared<'c> = Prepared<'c>;
+
+    /// The statement borrows this connection, so it cannot be stepped or dropped after the guard
+    /// that holds the mutex is gone.
+    fn prepare<'c>(&'c self, sql: &eaux_sql_builder::Sql) -> Result<Prepared<'c>, LimboError> {
+        Ok(Prepared {
+            inner: self.backend.prepare(sql.as_str())?,
+            _conn: PhantomData,
+        })
+    }
+}
+
+impl eaux_sql_builder::Prepared for Prepared<'_> {
+    type Error = LimboError;
+    type Row = turso_core::Row;
+
+    fn bind(&mut self, index: NonZeroUsize, value: Value) -> Result<(), LimboError> {
+        // The blob is moved into turso's value, not copied.
+        let value = match value {
+            Value::Null => turso_core::Value::Null,
+            Value::Integer(i) => turso_core::Value::from_i64(i),
+            Value::Real(f) => turso_core::Value::from_f64(f),
+            Value::Text(s) => turso_core::Value::build_text(s),
+            Value::Blob(b) => turso_core::Value::Blob(b),
+        };
+        self.inner.bind_at(index, value)
+    }
+
+    fn run(&mut self) -> Result<(), LimboError> {
+        self.inner.run_ignore_rows()
+    }
+
+    fn run_with_rows(
+        &mut self,
+        on_row: impl FnMut(&turso_core::Row) -> Result<(), LimboError>,
+    ) -> Result<(), LimboError> {
+        self.inner.run_with_row_callback(on_row)
+    }
+}
+
+/// The turso builder, started from a [`Conn`]. Every guard ([`Tx`], [`Savepoint`], [`Read`],
+/// [`View`]) dereferences to `Conn`, so `tx.delete().from(..).where_(..).execute()` works on each.
+/// Each method passes the connection to the builder, which keeps it for `execute` and `query`.
+pub trait SqlExt: Connection<Dialect = Turso> + Sized {
+    fn select<const N: usize>(
+        &self,
+        columns: [impl Into<Expr>; N],
+    ) -> turso::Select<&Self, Projected> {
+        turso::select(self, columns)
+    }
+
+    fn with_recursive(&self, cte: Cte) -> turso::With<&Self> {
+        turso::with_recursive(self, cte)
+    }
+
+    fn insert_into(&self, table: impl Into<Ident>) -> turso::InsertStart<&Self> {
+        turso::insert_into(self, table)
+    }
+
+    fn update(&self, table: impl Into<Ident>) -> turso::UpdateStart<&Self> {
+        turso::update(self, table)
+    }
+
+    fn delete(&self) -> turso::DeleteStart<&Self> {
+        turso::delete(self)
+    }
+
+    fn create_table(&self, name: impl Into<Ident>) -> turso::CreateTableStart<&Self> {
+        turso::create_table(self, name)
+    }
+
+    fn create_index(&self, name: impl Into<Ident>) -> turso::CreateIndexStart<&Self> {
+        turso::create_index(self, name)
+    }
+
+    fn drop_table(&self, name: impl Into<Ident>) -> turso::DropTable<&Self> {
+        turso::drop_table(self, name)
+    }
+}
+
+impl SqlExt for Conn {}
 
 /// The opened group db, from which each consumer takes its own [`Handle`].
 pub struct GroupDb {
@@ -986,18 +1111,30 @@ pub(crate) fn scratch_storage() -> Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eaux_sql_builder::{Column, ColumnType, Detached};
     use std::sync::Mutex as StdMutex;
+
+    const T: Ident = Ident::from_static("t");
+    const K: Ident = Ident::from_static("k");
+
+    /// `CREATE TABLE t (k INTEGER PRIMARY KEY)`, as an init script.
+    fn init_t() -> Vec<TursoStatement<NoRows>> {
+        vec![turso::create_table(Detached, T)
+            .column(Column::new(K, ColumnType::Integer).primary_key())
+            .build()]
+    }
+
+    /// `CREATE TABLE name (x INTEGER)`.
+    fn create_x(name: &'static str) -> TursoStatement<NoRows> {
+        turso::create_table(Detached, Ident::from_static(name))
+            .column(Column::new(Ident::from_static("x"), ColumnType::Integer))
+            .build()
+    }
 
     /// A one-table db, so the guard tests need no RAFT schema.
     fn scratch_db() -> Handle {
-        let (db, freshness) = open(
-            &scratch_storage(),
-            &["t"],
-            "CREATE TABLE t (k INTEGER PRIMARY KEY)",
-            &[],
-            |_, _| Ok(()),
-        )
-        .expect("open");
+        let (db, freshness) =
+            open(&scratch_storage(), &["t"], &init_t(), &[], |_, _| Ok(())).expect("open");
         assert_eq!(freshness, Freshness::Created);
         db.handle("test")
     }
@@ -1028,6 +1165,27 @@ mod tests {
         keys
     }
 
+    // --- connection settings ---
+
+    /// The builder quotes every name, so a missing column must fail to prepare rather than read as
+    /// a string. This needs `set_dqs_dml(false)` on the main connection and on a view's.
+    #[tokio::test]
+    async fn a_quoted_name_that_matches_no_column_fails_to_prepare() {
+        let db = scratch_db();
+        let bad = || sql(r#"SELECT "no_such_col" FROM t"#);
+        db.read()
+            .await
+            .expect("read")
+            .prepare(bad())
+            .map(drop)
+            .expect_err("the main connection must refuse a missing column");
+        db.view()
+            .expect("view")
+            .prepare(bad())
+            .map(drop)
+            .expect_err("a view's connection must refuse a missing column");
+    }
+
     // --- views ---
 
     /// A checkpoint streams out of a view while `apply()` commits on the shared connection, so
@@ -1036,14 +1194,7 @@ mod tests {
     async fn a_view_keeps_its_first_read_while_the_shared_connection_commits() {
         let dir = tempfile::tempdir().expect("tempdir");
         for storage in [scratch_storage(), platform_storage(dir.path())] {
-            let (db, _) = open(
-                &storage,
-                &["t"],
-                "CREATE TABLE t (k INTEGER PRIMARY KEY)",
-                &[],
-                |_, _| Ok(()),
-            )
-            .expect("open");
+            let (db, _) = open(&storage, &["t"], &init_t(), &[], |_, _| Ok(())).expect("open");
             let db = db.handle("test");
             let tx = db.begin().await.expect("begin");
             insert(&tx, 1);
@@ -1112,25 +1263,20 @@ mod tests {
         assert!(!missing.exists(), "open must not create the directory");
     }
 
-    /// `init_sql` and `tables` drifting apart fails the first open, not the first restart.
+    /// `init` and `tables` drifting apart fails the first open, not the first restart.
     #[test]
-    fn init_sql_that_does_not_create_exactly_the_core_tables_is_refused() {
-        for (tables, init_sql) in [
-            (&["es_a", "es_b"][..], "CREATE TABLE es_a (x)"),
-            (
-                &["es_a"][..],
-                "CREATE TABLE es_a (x); CREATE TABLE es_b (x)",
-            ),
+    fn init_that_does_not_create_exactly_the_core_tables_is_refused() {
+        for (tables, init) in [
+            (&["es_a", "es_b"][..], vec![create_x("es_a")]),
+            (&["es_a"][..], vec![create_x("es_a"), create_x("es_b")]),
         ] {
             let storage = scratch_storage();
             assert!(
-                open(&storage, tables, init_sql, &[], |_, _| Ok(())).is_err(),
+                open(&storage, tables, &init, &[], |_, _| Ok(())).is_err(),
                 "the init does not match the core list"
             );
-            let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[], |_, _| {
-                Ok(())
-            })
-            .expect("the refused init was rolled back");
+            let (_, freshness) = open(&storage, &["es_a"], &[create_x("es_a")], &[], |_, _| Ok(()))
+                .expect("the refused init was rolled back");
             assert_eq!(freshness, Freshness::Created);
         }
     }
@@ -1143,7 +1289,7 @@ mod tests {
         let err = open(
             &storage,
             &["es_a"],
-            "CREATE TABLE es_a (x)",
+            &[create_x("es_a")],
             &[],
             |_, freshness| {
                 assert_eq!(freshness, Freshness::Created);
@@ -1154,10 +1300,8 @@ mod tests {
         .expect("the on_open error is returned");
         assert!(err.to_string().contains("on_open refused"), "{err}");
 
-        let (_, freshness) = open(&storage, &["es_a"], "CREATE TABLE es_a (x)", &[], |_, _| {
-            Ok(())
-        })
-        .expect("the init was rolled back");
+        let (_, freshness) = open(&storage, &["es_a"], &[create_x("es_a")], &[], |_, _| Ok(()))
+            .expect("the init was rolled back");
         assert_eq!(freshness, Freshness::Created);
     }
 
@@ -1383,14 +1527,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_handle_shares_one_transaction_mutex() {
-        let (db, _) = open(
-            &scratch_storage(),
-            &["t"],
-            "CREATE TABLE t (k INTEGER PRIMARY KEY)",
-            &[],
-            |_, _| Ok(()),
-        )
-        .expect("open");
+        let (db, _) =
+            open(&scratch_storage(), &["t"], &init_t(), &[], |_, _| Ok(())).expect("open");
         let (first, second) = (db.handle("test"), db.handle("test"));
 
         let tx = first.begin().await.expect("begin");
@@ -1553,15 +1691,22 @@ mod tests {
     async fn a_commit_refused_by_turso_rolls_back_and_releases() {
         let (db, _) = open(
             &scratch_storage(),
-            &["parent", "child"],
-            "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
-             CREATE TABLE child (parent_id INTEGER \
-                 REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);",
+            &["parent"],
+            &[turso::create_table(Detached, Ident::from_static("parent"))
+                .column(Column::new(Ident::from_static("id"), ColumnType::Integer).primary_key())
+                .build()],
             &[],
             |_, _| Ok(()),
         )
         .expect("open");
         let db = db.handle("test");
+        // The builder has no `DEFERRABLE INITIALLY DEFERRED`, so the child table is a raw
+        // statement.
+        let tx = db.begin().await.expect("begin");
+        tx.execute(sql("CREATE TABLE child (parent_id INTEGER \
+                 REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)"))
+            .expect("create child");
+        tx.commit().expect("commit");
         db.read()
             .await
             .expect("read")

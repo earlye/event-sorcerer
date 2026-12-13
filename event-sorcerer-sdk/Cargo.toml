@@ -8,6 +8,7 @@ rust-version.workspace = true
 event-sorcerer-wire = { path = "../event-sorcerer-wire" }
 openraft = { version = "0.9.24", features = ["serde", "storage-v2", "generic-snapshot-data"] }
 turso_core = { git = "https://github.com/earlye-forks/turso.git" }
+eaux-sql-builder = { git = "https://github.com/earlye/eaux.git", rev = "67417bbe2d1844e3f9a2065520bf73ba2210f1c8" }
 uuid = { version = "1", features = ["v7", "serde"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 tokio = { version = "1", features = ["full"] }
