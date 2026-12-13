@@ -86,3 +86,14 @@ compatibility period.
   durations are integer milliseconds (`CONTEXT.md:495`, `vision.md:168`),
   so finer input would have nothing to act on. The rule can be relaxed
   later if timestamps ever move to microseconds.
+- Q: Field and flag names? — A: Hard rename, no compatibility: `ttlMillis`
+  becomes `ttl`, `tombstoneTtlMillis` becomes `tombstoneTtl`, and every
+  CLI flag and env var drops `-millis`/`-secs` (for example
+  `--heartbeat-interval`, `EVENT_SORCERER_HEARTBEAT_INTERVAL`). The
+  group-configuration key `governing-ttl-millis` becomes `governing-ttl`.
+  Headers `es-ttl` and `es-governing-ttl` keep their names; only the
+  value format changes. The old names are rejected as unknown fields.
+- Q5: How do headers and flags say "never"? — A: They already do not need
+  a value: `vision.md:1847` and `:1880` say an absent `es-ttl` counts as
+  infinity and an absent `es-governing-ttl` means unlimited. That stays;
+  absent header means no limit, and no flag gets a "never" value.
