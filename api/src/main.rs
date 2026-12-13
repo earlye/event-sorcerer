@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use api::cli::Cli;
 use api::routes;
@@ -57,10 +56,9 @@ async fn main() -> anyhow::Result<()> {
         // carry it (`docs/adr/0005-log-driven-ttl-eviction.md`). Every member runs this; only the
         // leader gets anywhere, and a follower's refusal is classified as routine rather than
         // logged as a fault. Without it a node stores `delete_after` and never acts on it.
-        if args.ttl_interval_secs > 0 {
+        if !args.ttl_interval.is_zero() {
             let manager = TtlManager::new(node.clone()).with_max_events(args.ttl_chunk_events);
-            let interval = Duration::from_secs(args.ttl_interval_secs);
-            tokio::spawn(manager.run(interval));
+            tokio::spawn(manager.run(args.ttl_interval));
         } else {
             tracing::warn!(group = %group.id, "ttl eviction disabled; events will outlive their retention");
         }
@@ -68,10 +66,9 @@ async fn main() -> anyhow::Result<()> {
         // Chain purges are recorded by `apply()`, but each chunk is a log entry that something
         // has to propose. Like the TTL loop, every member runs this, and only the leader's
         // proposals are accepted.
-        if args.evict_interval_secs > 0 {
+        if !args.evict_interval.is_zero() {
             let manager = PurgeManager::new(node.clone()).with_max_events(args.evict_chunk_events);
-            let interval = Duration::from_secs(args.evict_interval_secs);
-            tokio::spawn(manager.run(interval));
+            tokio::spawn(manager.run(args.evict_interval));
         } else {
             tracing::warn!(
                 group = %group.id,
@@ -87,14 +84,11 @@ async fn main() -> anyhow::Result<()> {
         // writes to the leader. The projection needs the group's topic registry; without one
         // the projector logs a warning and writes nothing.
         // The handles stop both when dropped, so they are kept for the life of the process.
-        if args.metrics_interval_secs > 0 {
-            let interval = Duration::from_secs(args.metrics_interval_secs);
-            let sample_ttl =
-                (args.metrics_ttl_secs > 0).then(|| Duration::from_secs(args.metrics_ttl_secs));
+        if !args.metrics_interval.is_zero() {
             metrics.push(api::metrics::start(
                 node.clone(),
-                interval,
-                sample_ttl,
+                args.metrics_interval,
+                args.metrics_ttl.0,
                 args.health_projector,
             )?);
         } else {
@@ -134,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
     let event_kinds = args.event_kind_allow_list();
     if let Some(allowed) = &event_kinds {
         tracing::info!(allowed_event_kinds = ?args.allowed_event_kinds, "publish routes: event-kind allow-list installed");
-        if args.metrics_interval_secs > 0
+        if !args.metrics_interval.is_zero()
             && !allowed.allows(event_sorcerer_sdk_metrics::METRICS_SAMPLED)
         {
             tracing::warn!(
@@ -151,7 +145,8 @@ async fn main() -> anyhow::Result<()> {
         // The check runs on the leader's publish route, against the leader's own list, so this
         // node's list matters for the followers that post to it, whatever this node's own
         // `--health-projector` is.
-        if args.metrics_interval_secs > 0 && !health_kinds.iter().all(|kind| allowed.allows(kind)) {
+        if !args.metrics_interval.is_zero() && !health_kinds.iter().all(|kind| allowed.allows(kind))
+        {
             tracing::warn!(
                 "--allowed-event-kinds does not include every kind that the health projector \
                  writes ({health_kinds:?}), so while this node leads it refuses the health \
@@ -171,7 +166,7 @@ async fn main() -> anyhow::Result<()> {
         Some(max_bundle_bytes),
         event_kinds,
         args.subscription_lag_limit,
-        Duration::from_millis(args.ws_until_grace_millis),
+        args.ws_until_grace,
     );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);

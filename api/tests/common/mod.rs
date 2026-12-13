@@ -210,21 +210,22 @@ pub async fn post_bundle(addr: &str, group: impl Display, parts: &[Part<'_>]) ->
 /// Declares the topic registry and the projection type `name` in `group`. Only the group's first
 /// application entry may declare the registry, so this must be the first publish to the group.
 pub async fn declare_projection_type(addr: &str, group: impl Display, name: &str) {
-    declare_projection_type_with_ttl(addr, group, name, i64::MAX).await;
+    declare_projection_type_with_ttl(addr, group, name, None).await;
 }
 
-/// [`declare_projection_type`], with `ttl_millis` as the type's TTL. The type's tombstones are
-/// in effect never evicted, and neither are its rows unless `ttl_millis` says otherwise.
+/// [`declare_projection_type`], with `ttl` as the type's TTL. The type's tombstones are never
+/// evicted, and neither are its rows unless `ttl` says otherwise (`None` is never).
 pub async fn declare_projection_type_with_ttl(
     addr: &str,
     group: impl Display,
     name: &str,
-    ttl_millis: i64,
+    ttl: Option<std::time::Duration>,
 ) {
     let group = group.to_string();
     let created = |body: serde_json::Value| {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, group.clone());
         headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -237,14 +238,14 @@ pub async fn declare_projection_type_with_ttl(
             created(serde_json::json!({
                 "name": topic::REGISTRY_TYPE,
                 "asProjection": true,
-                "ttlMillis": 0,
-                "tombstoneTtlMillis": 0,
+                "ttl": "PT0S",
+                "tombstoneTtl": "PT0S",
             })),
             created(serde_json::json!({
                 "name": name,
                 "asProjection": true,
-                "ttlMillis": ttl_millis,
-                "tombstoneTtlMillis": i64::MAX,
+                "ttl": ttl.map(bundle::duration::format),
+                "tombstoneTtl": null,
             })),
         ],
     )

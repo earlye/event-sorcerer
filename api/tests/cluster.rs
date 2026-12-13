@@ -27,7 +27,6 @@ use api::routes::Groups;
 use axum::response::IntoResponse as _;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::validate::SubmissionLimits;
-use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
@@ -60,6 +59,7 @@ const GROUP: Uuid = Uuid::from_u128(0x019f6760_0000_7000_8000_0000000000c1);
 fn one_event(body: &[u8]) -> Bundle<'static> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, "cluster-test");
     Bundle::single(Part::new(headers, body.to_vec()))
@@ -551,10 +551,11 @@ async fn single_member_mode_commits_immediately() {
     // handler composes the document's headers and body into one message, and this checks that
     // composition end to end.
     let body = format!(
-        "--{b}\r\n{kind}: test.happened\r\n{id}: {id1}\r\n{topic}: cluster-test\r\n\r\nfirst\r\n\
---{b}\r\n{kind}: test.happened\r\n{id}: {id2}\r\n{topic}: cluster-test\r\n\r\nsecond\r\n--{b}--\r\n",
+        "--{b}\r\n{kind}: test.happened\r\n{ttl}: null\r\n{id}: {id1}\r\n{topic}: cluster-test\r\n\r\nfirst\r\n\
+--{b}\r\n{kind}: test.happened\r\n{ttl}: null\r\n{id}: {id2}\r\n{topic}: cluster-test\r\n\r\nsecond\r\n--{b}--\r\n",
         b = "BOUNDARY",
         kind = bundle::ES_EVENT_KIND,
+        ttl = bundle::ES_TTL,
         id = bundle::ES_ID,
         topic = bundle::ES_TOPIC,
         id1 = Uuid::now_v7(),
@@ -1002,12 +1003,12 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
     expiring.push(bundle::ES_EVENT_KIND, "test.happened");
     expiring.push(bundle::ES_ID, Uuid::now_v7().to_string());
     expiring.push(bundle::ES_TOPIC, "ttl-test");
-    expiring.push(bundle::ES_TTL, "1");
+    expiring.push(bundle::ES_TTL, "PT0.001S");
     let bundle = Bundle::new(
         Headers::new(),
         vec![
             Part::new(expiring, b"transient".to_vec()),
-            // No `es-ttl` and no governing ceiling: never evict.
+            // An `es-ttl` of null and no governing ceiling: never evict.
             one_event(b"permanent").parts.remove(0),
         ],
     );
@@ -1096,7 +1097,7 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
     expiring.push(bundle::ES_EVENT_KIND, "test.happened");
     expiring.push(bundle::ES_ID, Uuid::now_v7().to_string());
     expiring.push(bundle::ES_TOPIC, "ttl-test");
-    expiring.push(bundle::ES_TTL, "1");
+    expiring.push(bundle::ES_TTL, "PT0.001S");
     leader
         .node
         .submit_bundle(Bundle::single(Part::new(expiring, b"transient".to_vec())))
@@ -1132,6 +1133,7 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
 async fn configure(node: &EventSorcererNode, key: &str, value: &str) {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, node.group_id.to_string());
     headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -1205,17 +1207,12 @@ async fn a_configured_governing_ttl_reaches_the_stored_event() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ceiling = 1_000u64;
 
-    let capped = spawn_single_member(
-        19701,
-        &dir.path().join("capped"),
-        Some(&ceiling.to_string()),
-    )
-    .await;
+    let capped = spawn_single_member(19701, &dir.path().join("capped"), Some("PT1S")).await;
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, "ttl-test");
-    headers.push(bundle::ES_TTL, "500000");
+    headers.push(bundle::ES_TTL, "PT500S");
     capped
         .node
         .submit_bundle(Bundle::single(Part::new(headers.clone(), b"x".to_vec())))
@@ -1266,7 +1263,7 @@ async fn a_ttl_pass_is_bounded_and_successive_passes_converge() {
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
         headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, "ttl-test");
-        headers.push(bundle::ES_TTL, "1");
+        headers.push(bundle::ES_TTL, "PT0.001S");
         node.node
             .submit_bundle(Bundle::single(Part::new(headers, b"x".to_vec())))
             .await
@@ -1327,6 +1324,7 @@ fn topic_control(
 ) -> Part<'static> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, kind);
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, node.group_id.to_string());
     headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -1358,8 +1356,8 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                     serde_json::json!({
                         "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
                         "asProjection": true,
-                        "ttlMillis": 0,
-                        "tombstoneTtlMillis": 0,
+                        "ttl": "PT0S",
+                        "tombstoneTtl": "PT0S",
                     }),
                 ),
                 topic_control(
@@ -1367,8 +1365,8 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
                     serde_json::json!({
                         "name": "orders",
-                        "ttlMillis": i64::MAX,
-                        "tombstoneTtlMillis": 0,
+                        "ttl": null,
+                        "tombstoneTtl": "PT0S",
                     }),
                 ),
                 topic_control(
@@ -1376,8 +1374,8 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
                     serde_json::json!({
                         "name": "metrics",
-                        "ttlMillis": i64::MAX,
-                        "tombstoneTtlMillis": 0,
+                        "ttl": null,
+                        "tombstoneTtl": "PT0S",
                     }),
                 ),
             ],
@@ -1392,6 +1390,7 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
     for topic in ["orders", "orders", "metrics"] {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, topic);
         node.node
@@ -1411,7 +1410,7 @@ async fn a_ttl_pass_runs_recalculations_oldest_first_and_then_evicts() {
                 event_sorcerer_sdk::topic::TOPIC_CHANGED,
                 serde_json::json!({
                     "name": topic,
-                    "ttlMillis": i64::MAX,
+                    "ttl": null,
                     "recalculateExisting": { "mode": "absolute", "deleteAfter": delete_after },
                 }),
             )))
@@ -1475,8 +1474,8 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
                     serde_json::json!({
                         "name": event_sorcerer_sdk::topic::REGISTRY_TYPE,
                         "asProjection": true,
-                        "ttlMillis": 0,
-                        "tombstoneTtlMillis": 0,
+                        "ttl": "PT0S",
+                        "tombstoneTtl": "PT0S",
                     }),
                 ),
                 topic_control(
@@ -1484,8 +1483,8 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
                     event_sorcerer_sdk::topic::TOPIC_CREATED,
                     serde_json::json!({
                         "name": "orders",
-                        "ttlMillis": i64::MAX,
-                        "tombstoneTtlMillis": 0,
+                        "ttl": null,
+                        "tombstoneTtl": "PT0S",
                     }),
                 ),
             ],
@@ -1499,6 +1498,7 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
     for _ in 0..3 {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, "orders");
         node.node
@@ -1513,7 +1513,7 @@ async fn a_ttl_pass_bounds_its_recalculation_chunks() {
             event_sorcerer_sdk::topic::TOPIC_CHANGED,
             serde_json::json!({
                 "name": "orders",
-                "ttlMillis": i64::MAX,
+                "ttl": null,
                 "recalculateExisting": { "mode": "absolute", "deleteAfter": 4_000_000_000_000i64 },
             }),
         )))
@@ -1564,6 +1564,7 @@ async fn the_publish_answer_reports_duplicate_and_rejected_outcomes() {
                 GROUP,
                 &[
                     (bundle::ES_EVENT_KIND, kind),
+                    (bundle::ES_TTL, "null"),
                     (bundle::ES_ID, &id),
                     (bundle::ES_TOPIC, "http-test"),
                 ],
@@ -1618,11 +1619,12 @@ async fn es_atomic_false_survives_the_publish_path() {
     let chunk = String::from_utf8(TtlChunkBody::projection("nonexistent", 10).encode())
         .expect("chunk body is utf-8");
     let body = format!(
-        "--{b}\r\n{kind}: test.happened\r\n{id}: {id0}\r\n{topic}: atomic-test\r\n\r\nfirst\r\n\
---{b}\r\n{kind}: {chunk_kind}\r\n{id}: {id1}\r\n{topic}: atomic-test\r\n\r\n{chunk}\r\n\
---{b}\r\n{kind}: test.happened\r\n{id}: {id2}\r\n{topic}: atomic-test\r\n\r\nthird\r\n--{b}--\r\n",
+        "--{b}\r\n{kind}: test.happened\r\n{ttl}: null\r\n{id}: {id0}\r\n{topic}: atomic-test\r\n\r\nfirst\r\n\
+--{b}\r\n{kind}: {chunk_kind}\r\n{ttl}: null\r\n{id}: {id1}\r\n{topic}: atomic-test\r\n\r\n{chunk}\r\n\
+--{b}\r\n{kind}: test.happened\r\n{ttl}: null\r\n{id}: {id2}\r\n{topic}: atomic-test\r\n\r\nthird\r\n--{b}--\r\n",
         b = "BOUNDARY",
         kind = bundle::ES_EVENT_KIND,
+        ttl = bundle::ES_TTL,
         id = bundle::ES_ID,
         topic = bundle::ES_TOPIC,
         chunk_kind = PROJECTION_ENTRY_TTL_CHUNK,
@@ -1668,21 +1670,42 @@ async fn es_atomic_false_survives_the_publish_path() {
     );
 }
 
-/// A governing ceiling too large to survive the stamp must not poison the group.
+/// A governing ceiling beyond the largest TTL is refused when it is configured, so it never
+/// reaches a stamp.
 ///
-/// The ceiling is stamped as a decimal string and read back as an `i64` at Gate 2. Reading it as
-/// `u64` makes a *negative* ceiling unusable, which is what it is for — but it also admits
-/// values above `i64::MAX`, and those parse-fail at Gate 2 and reject **every bundle the group
-/// accepts**, on every member, permanently, while the node starts normally and each publish is
-/// answered without an error but with every part `rejected`. Clamping is what keeps the round
-/// trip total.
+/// The ceiling is stamped as an ISO 8601 duration and read back at Gate 2, which refuses one
+/// above the largest TTL and so would reject **every bundle the group accepts**, on every
+/// member. The check on the `group.configured` value is what keeps the stamp total, and the
+/// group keeps writing with no ceiling.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the_group() {
+async fn a_governing_ttl_too_large_to_stamp_is_refused_rather_than_poisoning_the_group() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let node = spawn_single_member(19707, &dir.path().join("a"), Some(&u64::MAX.to_string())).await;
+    let node = spawn_single_member(19707, &dir.path().join("a"), None).await;
+
+    let mut config = Headers::new();
+    config.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    config.push(bundle::ES_TTL, "null");
+    config.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    config.push(bundle::ES_TOPIC, node.node.group_id.to_string());
+    config.push(bundle::CONTENT_TYPE, "application/json");
+    let response = node
+        .node
+        .submit_bundle(Bundle::single(Part::new(
+            config,
+            group_config::GroupConfiguredBody::new(group_config::GOVERNING_TTL_KEY, "P999999D")
+                .encode(),
+        )))
+        .await
+        .expect("submit group.configured");
+    assert!(
+        matches!(response.parts[0].outcome, Outcome::Rejected(_)),
+        "{:?}",
+        response.parts[0].outcome
+    );
 
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, "ttl-test");
     let response = node
@@ -1693,7 +1716,7 @@ async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the
 
     assert!(
         matches!(response.parts[0].outcome, Outcome::Applied),
-        "an absurd ceiling must clamp, not reject every write: {:?}",
+        "a refused ceiling must leave the group writable: {:?}",
         response.parts[0].outcome
     );
     let rows: Vec<_> = node
@@ -1705,10 +1728,9 @@ async fn a_governing_ttl_too_large_to_stamp_is_clamped_rather_than_poisoning_the
         .filter(|row| row.topic == "ttl-test")
         .collect();
     assert_eq!(rows.len(), 1);
-    // Clamped to the same ceiling a per-event `es-ttl` gets, so the two agree.
     assert_eq!(
-        rows[0].delete_after,
-        Some(rows[0].ingested_at + MAX_TTL_MILLIS)
+        rows[0].delete_after, None,
+        "no ceiling and no request: never"
     );
 }
 
@@ -1790,6 +1812,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
             reqwest::Client::new()
                 .post(format!("http://{addr}/events/v1/{GROUP}"))
                 .header(bundle::ES_EVENT_KIND, "test.happened")
+                .header(bundle::ES_TTL, "null")
                 .header(bundle::ES_ID, Uuid::now_v7().to_string())
                 .header(bundle::ES_TOPIC, "limit-test")
                 .body(vec![b'x'; size])
@@ -2003,9 +2026,9 @@ async fn spawn_with_gated_follower(
         };
         if i == 2 {
             options.raft_timeouts = RaftTimeouts {
-                heartbeat_interval_millis: 100,
-                election_timeout_min_millis: 60_000,
-                election_timeout_max_millis: 120_000,
+                heartbeat_interval: Duration::from_millis(100),
+                election_timeout_min: Duration::from_secs(60),
+                election_timeout_max: Duration::from_secs(120),
             };
             options.raft_gate = Some(gate.clone());
         }
@@ -2183,6 +2206,7 @@ async fn a_checkpoint_install_ends_a_subscription_whose_kind_it_contradicts() {
 fn linked_event(id: Uuid, body: &[u8], key: &str, target: Uuid) -> Part<'static> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, id.to_string());
     headers.push(bundle::ES_TOPIC, "cluster-test");
     headers.push(bundle::ES_LINKS, format!(r#"{{"{key}":"{target}"}}"#));
@@ -3434,11 +3458,13 @@ async fn remove_voters_can_remove_the_leader_itself() {
 fn bootstrap_document(group: Uuid, created_id: &str, name: &str) -> Vec<u8> {
     let mut created = Headers::new();
     created.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    created.push(bundle::ES_TTL, "null");
     created.push(bundle::ES_ID, created_id.to_string());
     created.push(bundle::ES_TOPIC, group.to_string());
     created.push(bundle::CONTENT_TYPE, "application/json");
     let mut named = Headers::new();
     named.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    named.push(bundle::ES_TTL, "null");
     named.push(bundle::ES_ID, Uuid::now_v7().to_string());
     named.push(bundle::ES_TOPIC, group.to_string());
     named.push(bundle::CONTENT_TYPE, "application/json");
@@ -3657,10 +3683,12 @@ async fn spawn_bootstrap_refuses_a_bundle_file_that_gate_2_would_reject() {
     let node = spawn_node(19959, &dir.path().join("a"), "/raft").await;
     let mut created = Headers::new();
     created.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    created.push(bundle::ES_TTL, "null");
     created.push(bundle::ES_ID, GROUP.to_string());
     created.push(bundle::ES_TOPIC, GROUP.to_string());
     let mut ttl = Headers::new();
     ttl.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+    ttl.push(bundle::ES_TTL, "null");
     ttl.push(bundle::ES_ID, Uuid::now_v7().to_string());
     ttl.push(bundle::ES_TOPIC, GROUP.to_string());
     let path = dir.path().join("bootstrap.bundle");
@@ -3827,6 +3855,7 @@ async fn two_groups_on_one_server_are_routed_independently() {
         one,
         &[
             (bundle::ES_EVENT_KIND, "test.happened"),
+            (bundle::ES_TTL, "null"),
             (bundle::ES_ID, &id),
             (bundle::ES_TOPIC, "orders"),
         ],
@@ -4182,6 +4211,9 @@ async fn post_event(
         (bundle::ES_ID, id.as_str()),
         (bundle::ES_TOPIC, topic),
     ];
+    if !extra.iter().any(|(name, _)| *name == bundle::ES_TTL) {
+        headers.push((bundle::ES_TTL, "null"));
+    }
     headers.extend_from_slice(extra);
     common::publish(addr, GROUP, &headers, body).await
 }
@@ -4223,10 +4255,11 @@ async fn a_narrowed_kind_allow_list_refuses_a_disallowed_kind() {
     );
 
     let body = format!(
-        "--{b}\r\n{kind}: order.placed\r\n{id}: {id0}\r\n{topic}: orders\r\n\r\nfirst\r\n\
---{b}\r\n{kind}: user.signed_up\r\n{id}: {id1}\r\n{topic}: users\r\n\r\nsecond\r\n--{b}--\r\n",
+        "--{b}\r\n{kind}: order.placed\r\n{ttl}: null\r\n{id}: {id0}\r\n{topic}: orders\r\n\r\nfirst\r\n\
+--{b}\r\n{kind}: user.signed_up\r\n{ttl}: null\r\n{id}: {id1}\r\n{topic}: users\r\n\r\nsecond\r\n--{b}--\r\n",
         b = "BOUNDARY",
         kind = bundle::ES_EVENT_KIND,
+        ttl = bundle::ES_TTL,
         id = bundle::ES_ID,
         topic = bundle::ES_TOPIC,
         id0 = Uuid::now_v7(),
@@ -4383,7 +4416,7 @@ async fn the_ttl_and_purge_loops_bypass_a_narrowed_kind_allow_list() {
         "test.happened",
         "ttl-test",
         b"x".to_vec(),
-        &[(bundle::ES_TTL, "1")],
+        &[(bundle::ES_TTL, "PT0.001S")],
     )
     .await
     .expect("publish");
@@ -4488,6 +4521,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     let part = |kind: &'static str, id: String, body: &str| {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::ES_ID, id);
         headers.push(bundle::ES_TOPIC, group_id.to_string());
         headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -4503,7 +4537,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
                 ),
             ],
         ))
@@ -4576,8 +4610,8 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
         .expect("lookup")
         .expect("the registry has a row for health");
     assert_eq!(
-        (entry.ttl_millis, entry.tombstone_ttl_millis),
-        (i64::MAX, i64::MAX),
+        (entry.ttl, entry.tombstone_ttl),
+        (None, None),
         "health is declared with rows and tombstones that are in effect never evicted"
     );
     assert!(
@@ -4715,6 +4749,7 @@ async fn a_followers_health_projector_writes_through_the_leader() {
     let part = |kind: &'static str, id: String, body: &str| {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::ES_ID, id);
         headers.push(bundle::ES_TOPIC, group_id.to_string());
         headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -4729,7 +4764,7 @@ async fn a_followers_health_projector_writes_through_the_leader() {
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
                 ),
             ],
         ))
@@ -4824,6 +4859,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
     let part = |kind: &'static str, id: String, body: &str| {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, kind);
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::ES_ID, id);
         headers.push(bundle::ES_TOPIC, node.node.group_id.to_string());
         headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -4842,7 +4878,7 @@ async fn metrics_wait_for_the_bootstrap_bundle_so_it_can_declare_the_registry() 
                 part(
                     topic::TOPIC_CREATED,
                     Uuid::now_v7().to_string(),
-                    r#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
+                    r#"{"name":"es.topics","asProjection":true,"ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
                 ),
             ],
         ))
@@ -4897,6 +4933,7 @@ async fn without_a_topic_registry_the_health_projector_stays_idle() {
     let node = spawn_single_member(19405, &dir.path().join("a"), None).await;
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CREATED);
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, node.node.group_id.to_string());
     headers.push(bundle::ES_TOPIC, node.node.group_id.to_string());
     headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -4970,6 +5007,7 @@ async fn declare_widgets_with_consensus(addr: &str, consensus: &str) {
     let created = |body: serde_json::Value| {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
+        headers.push(bundle::ES_TTL, "null");
         headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, GROUP.to_string());
         headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -4982,14 +5020,14 @@ async fn declare_widgets_with_consensus(addr: &str, consensus: &str) {
             created(serde_json::json!({
                 "name": topic::REGISTRY_TYPE,
                 "asProjection": true,
-                "ttlMillis": 0,
-                "tombstoneTtlMillis": 0,
+                "ttl": "PT0S",
+                "tombstoneTtl": "PT0S",
             })),
             created(serde_json::json!({
                 "name": common::WIDGETS,
                 "asProjection": true,
-                "ttlMillis": i64::MAX,
-                "tombstoneTtlMillis": i64::MAX,
+                "ttl": null,
+                "tombstoneTtl": null,
                 "consensus": consensus,
             })),
         ],
@@ -5166,6 +5204,7 @@ async fn bypassed_writes_reach_every_member(ports: [u16; 3], consensus: &str) {
 
     let mut ordinary = Headers::new();
     ordinary.push(bundle::ES_EVENT_KIND, "test.happened");
+    ordinary.push(bundle::ES_TTL, "null");
     ordinary.push(bundle::ES_ID, Uuid::now_v7().to_string());
     ordinary.push(bundle::ES_TOPIC, "cluster-test");
     let mixed = [

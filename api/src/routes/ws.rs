@@ -84,7 +84,7 @@
 //! an RFC 3339 time), or `length` events delivered. A time `until` is compared with each event's
 //! `es-ingested-at`, which the leader stamps before the entry commits. It ends the subscription
 //! at the first event stamped after it, or at its deadline, whichever comes first. The deadline
-//! is when this instance's clock passes `until` plus `until_grace` (`--ws-until-grace-millis`).
+//! is when this instance's clock passes `until` plus `until_grace` (`--ws-until-grace`).
 //! At the deadline, the server reads once more, at least up to the `last_applied` of that moment,
 //! sends the events stamped at or before `until`, and then sends `end`. Without the deadline, a
 //! subscription on a quiet topic would wait for an event that never comes. The grace period gives
@@ -281,12 +281,9 @@ use stage::DeliveryStage;
 /// before it is dropped with `lagged`.
 pub const DEFAULT_SUBSCRIPTION_LAG_LIMIT: u64 = 10_000;
 
-/// The default for `--ws-until-grace-millis`: how long past a time `until` a subscription waits
+/// The default for `--ws-until-grace` (`PT5S`): how long past a time `until` a subscription waits
 /// for an event stamped after it before it ends anyway.
-pub const DEFAULT_WS_UNTIL_GRACE_MILLIS: u64 = 5_000;
-
-/// [`DEFAULT_WS_UNTIL_GRACE_MILLIS`] as a [`Duration`], for [`router`].
-pub const DEFAULT_WS_UNTIL_GRACE: Duration = Duration::from_millis(DEFAULT_WS_UNTIL_GRACE_MILLIS);
+pub const DEFAULT_WS_UNTIL_GRACE: Duration = Duration::from_secs(5);
 
 /// Events, or rows, per store read for one subscription.
 const PAGE: u64 = 64;
@@ -1928,9 +1925,9 @@ mod tests {
         let registry = ProjectionType::registry;
         let widgets = || ProjectionType::new("widgets").expect("name");
         let projection =
-            br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
+            br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#;
         let events =
-            br#"{"name":"orders","asProjection":false,"ttlMillis":1,"tombstoneTtlMillis":1}"#;
+            br#"{"name":"orders","asProjection":false,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#;
         assert_eq!(
             check_after(
                 vec![

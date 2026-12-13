@@ -146,6 +146,7 @@ impl Server {
             group,
             &[
                 (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_TTL, "null"),
                 (bundle::ES_ID, id),
                 (bundle::ES_TOPIC, topic),
             ],
@@ -166,6 +167,7 @@ impl Server {
             .map(|id| {
                 let mut headers = Headers::new();
                 headers.push(bundle::ES_EVENT_KIND, "test.happened");
+                headers.push(bundle::ES_TTL, "null");
                 headers.push(bundle::ES_ID, id.clone());
                 headers.push(bundle::ES_TOPIC, topic.to_string());
                 Part::new(headers, id.as_bytes().to_vec())
@@ -241,6 +243,7 @@ async fn a_publish_on_the_socket_is_answered_with_published() {
             ],
             &[
                 (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_TTL, "null"),
                 (bundle::ES_ID, &id),
                 (bundle::ES_TOPIC, "orders"),
             ],
@@ -707,6 +710,7 @@ async fn an_unknown_group_is_an_error_and_the_connection_stays_open() {
             ],
             &[
                 (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_TTL, "null"),
                 (bundle::ES_ID, &Uuid::now_v7().to_string()),
                 (bundle::ES_TOPIC, "orders"),
             ],
@@ -829,6 +833,7 @@ fn publish_document(req: &str, id: &str, body: &[u8]) -> Vec<u8> {
         ],
         &[
             (bundle::ES_EVENT_KIND, "test.happened"),
+            (bundle::ES_TTL, "null"),
             (bundle::ES_ID, id),
             (bundle::ES_TOPIC, "orders"),
         ],
@@ -1035,6 +1040,7 @@ async fn publishes_are_answered_in_order_and_a_refused_one_is_rejected() {
             ],
             &[
                 (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_TTL, "null"),
                 (bundle::ES_TOPIC, "orders"),
             ],
             b"x",
@@ -1310,7 +1316,13 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
 async fn a_projection_subscription_hears_of_a_row_that_expires() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
-    common::declare_projection_type_with_ttl(&server.addr, GROUP, WIDGETS, 1).await;
+    common::declare_projection_type_with_ttl(
+        &server.addr,
+        GROUP,
+        WIDGETS,
+        Some(std::time::Duration::from_millis(1)),
+    )
+    .await;
     let ids = sorted_ids(1);
 
     let mut socket = server.connect().await;
@@ -1556,6 +1568,7 @@ async fn ack(server: &Server, consumer: &str, acked: &str) -> u64 {
         GROUP,
         &[
             (bundle::ES_EVENT_KIND, "ack"),
+            (bundle::ES_TTL, "null"),
             (bundle::ES_ID, &id),
             (bundle::ES_TOPIC, "es.acks"),
             (bundle::ES_LINKS, &links),
@@ -1814,6 +1827,7 @@ async fn a_consumers_position_is_readable_as_a_projection_row() {
         GROUP,
         &[
             (bundle::ES_EVENT_KIND, "nack"),
+            (bundle::ES_TTL, "null"),
             (bundle::ES_ID, &Uuid::now_v7().to_string()),
             (bundle::ES_TOPIC, "es.acks"),
             (bundle::ES_LINKS, &format!(r#"{{"acks":"{second}"}}"#)),
@@ -2073,14 +2087,15 @@ async fn an_events_subscription_ends_with_wrong_kind_after_the_feed_lags_past_it
 
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, TOPIC_CREATED);
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, GROUP);
     headers.push(bundle::CONTENT_TYPE, "application/json");
     let created = serde_json::json!({
         "name": "gadgets",
         "asProjection": true,
-        "ttlMillis": i64::MAX,
-        "tombstoneTtlMillis": i64::MAX,
+        "ttl": null,
+        "tombstoneTtl": null,
     });
     let mut parts = vec![Part::new(headers, created.to_string().into_bytes())];
     parts.extend(

@@ -143,6 +143,9 @@ fn wrapped(events: &[Event]) -> Vec<u8> {
             (bundle::ES_ID, event.id.clone()),
             (bundle::ES_TOPIC, event.topic.to_string()),
         ];
+        if !event.extra.iter().any(|(name, _)| *name == bundle::ES_TTL) {
+            headers.push((bundle::ES_TTL, "null".to_string()));
+        }
         headers.extend(event.extra.iter().cloned());
         for (name, value) in headers {
             body.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
@@ -197,6 +200,9 @@ impl Server {
             .header(bundle::ES_ID, &event.id)
             .header(bundle::ES_TOPIC, event.topic)
             .body(event.body.clone());
+        if !event.extra.iter().any(|(name, _)| *name == bundle::ES_TTL) {
+            request = request.header(bundle::ES_TTL, "null");
+        }
         for (name, value) in &event.extra {
             request = request.header(*name, value);
         }

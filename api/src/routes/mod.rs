@@ -10,7 +10,6 @@ pub use event_kinds::ALLOW_ALL;
 pub(crate) use events::NOT_THE_LEADER;
 pub use ws::DEFAULT_SUBSCRIPTION_LAG_LIMIT;
 pub use ws::DEFAULT_WS_UNTIL_GRACE;
-pub use ws::DEFAULT_WS_UNTIL_GRACE_MILLIS;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
