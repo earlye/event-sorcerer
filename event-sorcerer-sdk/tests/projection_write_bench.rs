@@ -6,7 +6,7 @@
 //! environment variables configure it:
 //!
 //! - `ES_BENCH_WRITERS`: concurrent writers per mode (default 16);
-//! - `ES_BENCH_SECS`: how long each mode runs, in seconds (default 10).
+//! - `ES_BENCH_DURATION`: how long each mode runs, as an ISO 8601 duration (default `PT10S`).
 //!
 //! Each member serves `raft_router` on a local port and keeps its db on disk
 //! through turso's `PlatformIO`, so a consensus write pays for the network hop
@@ -43,7 +43,7 @@ use event_sorcerer_sdk::NodeConfig;
 use event_sorcerer_sdk::RaftTimeouts;
 
 const DEFAULT_WRITERS: usize = 16;
-const DEFAULT_SECS: u64 = 10;
+const DEFAULT_DURATION: Duration = Duration::from_secs(10);
 const REQUIRED_TYPE: &str = "bench_required";
 const BYPASS_TYPE: &str = "bench_bypass";
 
@@ -52,6 +52,16 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
         Ok(value) => value
             .parse()
             .unwrap_or_else(|_| panic!("{name}={value:?} is not a valid value")),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
+/// The ISO 8601 duration in the environment variable `name`, or `default` when it is not set.
+fn env_duration_or(name: &str, default: Duration) -> Duration {
+    match std::env::var(name) {
+        Ok(value) => event_sorcerer_sdk::bundle::duration::parse(&value)
+            .unwrap_or_else(|e| panic!("{name}={value:?} is not a valid duration: {e}")),
         Err(std::env::VarError::NotPresent) => default,
         Err(e) => panic!("{name}: {e}"),
     }
@@ -259,7 +269,7 @@ async fn projection_write_throughput_required_vs_bypass() {
         .with_writer(std::io::stderr)
         .try_init();
     let writers = env_or("ES_BENCH_WRITERS", DEFAULT_WRITERS);
-    let duration = Duration::from_secs(env_or("ES_BENCH_SECS", DEFAULT_SECS));
+    let duration = env_duration_or("ES_BENCH_DURATION", DEFAULT_DURATION);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let group = GroupId::now_v7();
