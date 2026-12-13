@@ -43,10 +43,12 @@ compatibility period.
 
 - **"Never".** In JSON bodies, `null` means never and the field stays
   required. Internally `Option<Duration>`; no `i64::MAX` sentinel, so the
-  saturating-sum code becomes an explicit `None` branch. Headers: an
-  absent `es-ttl` is infinity and an absent `es-governing-ttl` is
-  unlimited (already the documented behavior). No flag gets a "never"
-  value.
+  saturating-sum code becomes an explicit `None` branch. The same rule
+  holds everywhere: never is written as an explicit `null` (the literal
+  text `null` in headers, flags and env vars), and a missing value is an
+  error. This replaces the documented "absent `es-ttl` is infinity" and
+  "absent `es-governing-ttl` is unlimited" (`vision.md:1847`, `:1880`),
+  which must be rewritten.
 - **Units.** Accept `W` (7 days), `D` (24 hours), `H`, `M` (minutes,
   after `T`) and `S`. Reject years and months with a clear error.
 - **Precision.** A fraction is allowed on the seconds component only,
@@ -100,7 +102,8 @@ compatibility period.
   group-configuration key `governing-ttl-millis` becomes `governing-ttl`.
   Headers `es-ttl` and `es-governing-ttl` keep their names; only the
   value format changes. The old names are rejected as unknown fields.
-- Q5: How do headers and flags say "never"? — A: They already do not need
-  a value: `vision.md:1847` and `:1880` say an absent `es-ttl` counts as
-  infinity and an absent `es-governing-ttl` means unlimited. That stays;
-  absent header means no limit, and no flag gets a "never" value.
+- Q5: How do headers and flags say "never"? — A: Same as bodies: an
+  explicit `null`, and a missing value is an error. (My first proposal,
+  keeping "absent means unlimited" for headers, was overruled: it is easy
+  to relax to accept absence later, and impossible to tighten.) The user
+  was interrupted mid-run to correct this.
