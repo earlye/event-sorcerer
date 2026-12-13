@@ -53,3 +53,15 @@ This issue is the later phase: use that crate here.
 
 - `eaux-sql-builder` being published from `github.com/earlye/eaux`, at
   a version that passes its acceptance test.
+
+## Resolution of the open questions
+
+
+
+- `Sql` survives only under `#[cfg(test)]`, together with `Conn::execute` and `Conn::prepare` that take it. Production code has no way to reach the connection with a string. Tests keep it for literals that the builder cannot write, such as a corrupt row, a `DEFERRABLE INITIALLY DEFERRED` foreign key, and the `PRAGMA`.
+
+- The conformance crate measures the text that the builder renders: the eviction pick, and the chain delete and count. The claim files cite the eaux acceptance test (cases E54, E56 and the eviction chunk) at the pinned revision.
+
+- The two tests that rebuilt an older schema from the init script as text now replace entries of the builder statement list, matched by rendered text.
+
+- No production statement is left raw. The builder lacks `DEFERRABLE INITIALLY DEFERRED`, which only a test needs. Connections now run `set_dqs_dml(false)`, because the builder quotes every name.

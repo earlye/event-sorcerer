@@ -74,29 +74,19 @@ const ROOT: &str = "R";
 /// One chunk's bound, `?3`.
 const CHUNK: i64 = 2;
 
-/// The statement under test, verbatim.
-const CHUNK_SQL: &str = "\
-    WITH RECURSIVE chain(id) AS ( \
-      SELECT ?1 \
-      UNION \
-      SELECT e.source_id FROM es_link_edges e JOIN chain c ON e.target_id = c.id \
-       WHERE e.link_key = ?2 \
-    ) \
-    DELETE FROM es_events WHERE id IN ( \
-      SELECT id FROM es_events WHERE id IN (SELECT id FROM chain) \
-      ORDER BY log_index DESC, part DESC LIMIT ?3)";
+/// The statement under test, verbatim: the text that `eaux-sql-builder` renders for
+/// `event_store::chain_chunk`, as the eaux repository's acceptance test pins it
+/// (`rust/sql/sql-builder/tests/inventory.rs`, cases E56 (this statement) and E54 (the count), at the revision that
+/// `event-sorcerer-sdk/Cargo.toml` pins). The builder quotes every name, numbers the
+/// placeholders, and writes `AS` before an alias. When the pinned revision changes, compare
+/// this text with what the builder renders.
+const CHUNK_SQL: &str = r#"WITH RECURSIVE "chain"("id") AS (SELECT ?1 UNION SELECT "e"."source_id" FROM "es_link_edges" AS "e" JOIN "chain" AS "c" ON "e"."target_id" = "c"."id" WHERE "e"."link_key" = ?2) DELETE FROM "es_events" WHERE "id" IN (SELECT "id" FROM "es_events" WHERE "id" IN (SELECT "id" FROM "chain") AND "deleted_by" IS NULL ORDER BY "log_index" DESC, "part" DESC LIMIT ?3)"#;
 
-/// The companion query: how many chain members are still stored. It counts
+/// The companion query: how many chain members are still stored and live. It counts
 /// stored events rather than `chain` rows, because the seed `SELECT ?1` puts the
-/// root into `chain` even after the root is deleted.
-const COUNT_SQL: &str = "\
-    WITH RECURSIVE chain(id) AS ( \
-      SELECT ?1 \
-      UNION \
-      SELECT e.source_id FROM es_link_edges e JOIN chain c ON e.target_id = c.id \
-       WHERE e.link_key = ?2 \
-    ) \
-    SELECT count(*) FROM es_events WHERE id IN (SELECT id FROM chain)";
+/// root into `chain` even after the root is deleted. As rendered by the builder for
+/// `event_store::chain_count`.
+const COUNT_SQL: &str = r#"WITH RECURSIVE "chain"("id") AS (SELECT ?1 UNION SELECT "e"."source_id" FROM "es_link_edges" AS "e" JOIN "chain" AS "c" ON "e"."target_id" = "c"."id" WHERE "e"."link_key" = ?2) SELECT count(*) FROM "es_events" WHERE "id" IN (SELECT "id" FROM "chain") AND "deleted_by" IS NULL"#;
 
 /// Control only: the chunk with the recursion replaced by a single level.
 const ONE_LEVEL_CHUNK_SQL: &str = "\
@@ -244,7 +234,8 @@ fn setup(tag: &str, mode: Mode) -> (Scratch, Conn) {
              log_index INTEGER NOT NULL, \
              part INTEGER NOT NULL, \
              topic TEXT NOT NULL, \
-             delete_after INTEGER)",
+             delete_after INTEGER, \
+             deleted_by TEXT)",
         "CREATE INDEX es_events_topic_log_index ON es_events (topic, log_index)",
         "CREATE INDEX es_events_delete_after_id ON es_events (delete_after, id)",
         "CREATE TABLE es_link_edges ( \

@@ -127,15 +127,15 @@ fn direct_chunk(cutoff: i64, limit: i64) -> String {
 }
 
 /// The spelling the design uses. `ORDER BY` and `LIMIT` sit in a subselect, where
-/// both turso and stock SQLite accept them unconditionally.
+/// both turso and stock SQLite accept them unconditionally. The pick is the text that
+/// `eaux-sql-builder` renders for `event_store::chunk` (every name quoted, `cutoff` and
+/// `limit` written into the text), as the eaux repository's acceptance test pins it
+/// (`rust/sql/sql-builder/tests/inventory.rs`, at the revision that
+/// `event-sorcerer-sdk/Cargo.toml` pins). The controls below change this spelling by one
+/// clause each.
 fn subselect_chunk(cutoff: i64, limit: i64) -> String {
     format!(
-        "DELETE FROM events WHERE id IN ( \
-             SELECT id FROM events \
-              WHERE delete_after < {cutoff} \
-              ORDER BY delete_after, id \
-              LIMIT {limit} \
-         )"
+        r#"DELETE FROM "events" WHERE "id" IN (SELECT "id" FROM "events" WHERE "delete_after" < {cutoff} ORDER BY "delete_after", "id" LIMIT {limit})"#
     )
 }
 
@@ -143,11 +143,7 @@ fn subselect_chunk(cutoff: i64, limit: i64) -> String {
 /// clause were treated as decoration. Exists only for a control.
 fn unordered_chunk(cutoff: i64, limit: i64) -> String {
     format!(
-        "DELETE FROM events WHERE id IN ( \
-             SELECT id FROM events \
-              WHERE delete_after < {cutoff} \
-              LIMIT {limit} \
-         )"
+        r#"DELETE FROM "events" WHERE "id" IN (SELECT "id" FROM "events" WHERE "delete_after" < {cutoff} LIMIT {limit})"#
     )
 }
 
@@ -157,12 +153,7 @@ fn unordered_chunk(cutoff: i64, limit: i64) -> String {
 /// than assuming.
 fn delete_after_only_chunk(cutoff: i64, limit: i64) -> String {
     format!(
-        "DELETE FROM events WHERE id IN ( \
-             SELECT id FROM events \
-              WHERE delete_after < {cutoff} \
-              ORDER BY delete_after \
-              LIMIT {limit} \
-         )"
+        r#"DELETE FROM "events" WHERE "id" IN (SELECT "id" FROM "events" WHERE "delete_after" < {cutoff} ORDER BY "delete_after" LIMIT {limit})"#
     )
 }
 
