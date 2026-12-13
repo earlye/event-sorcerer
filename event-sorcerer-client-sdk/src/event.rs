@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use event_sorcerer_wire as wire;
 use event_sorcerer_wire::Headers;
@@ -369,6 +370,7 @@ pub struct EventBuilder<K> {
     extra: Headers<'static>,
     links: BTreeMap<String, String>,
     body: Vec<u8>,
+    ttl: Option<Duration>,
 }
 
 impl<K: LogKind> EventBuilder<K> {
@@ -380,7 +382,18 @@ impl<K: LogKind> EventBuilder<K> {
             extra: Headers::new(),
             links: BTreeMap::new(),
             body: Vec::new(),
+            ttl: None,
         }
+    }
+
+    /// Sets the retention that the event asks for, from its ingestion, which is sent as the
+    /// `es-ttl` header in ISO 8601 form. `None` asks for no retention and is sent as the text
+    /// `null`; the group's governing TTL and the topic's TTL still apply. Without this call the
+    /// event is built as if `None` had been given, because the server requires the header on
+    /// every event. It has no effect on a projection write, which may not carry `es-ttl`.
+    pub fn ttl(mut self, ttl: Option<Duration>) -> EventBuilder<K> {
+        self.ttl = ttl;
+        self
     }
 
     /// Sets the event's `es-id`. Without it, [`EventBuilder::build`] mints a fresh UUIDv7.
@@ -416,6 +429,9 @@ impl<K: LogKind> EventBuilder<K> {
         headers.push(wire::ES_EVENT_KIND, self.kind.name().to_string());
         headers.push(wire::ES_ID, id.to_string());
         headers.push(wire::ES_TOPIC, self.topic);
+        if !wire::topic::is_projection_entry(self.kind.name()) {
+            headers.push(wire::ES_TTL, wire::duration::format_nullable(self.ttl));
+        }
         for (name, value) in self.extra.iter() {
             headers.push(name.to_string(), value.to_string());
         }
@@ -552,11 +568,33 @@ mod tests {
             BTreeMap::from([("cause".to_string(), target.to_string())])
         );
         let headers: Vec<_> = built.headers().iter().map(|(name, _)| name).collect();
-        assert_eq!(headers, ["es-event-kind", "es-id", "es-topic", "es-links"]);
+        assert_eq!(
+            headers,
+            ["es-event-kind", "es-id", "es-topic", "es-ttl", "es-links"]
+        );
+        assert_eq!(built.headers().get(wire::ES_TTL), Some("null"));
         assert_eq!(built.log_index(), None);
         assert_eq!(built.part(), None);
         assert_eq!(built.ingested_at(), None);
         assert_eq!(built.positions(), None);
+    }
+
+    #[test]
+    fn a_built_event_asks_for_its_ttl_as_an_iso_8601_duration() {
+        let built = event(kind("k"), "t")
+            .ttl(Some(Duration::from_secs(90)))
+            .build();
+        assert_eq!(built.headers().get(wire::ES_TTL), Some("PT1M30S"));
+    }
+
+    #[test]
+    fn a_projection_write_carries_no_es_ttl() {
+        let upsert = project_event("p", Uuid::now_v7(), 1)
+            .ttl(Some(Duration::from_secs(1)))
+            .build();
+        assert!(!upsert.headers().contains(wire::ES_TTL));
+        let delete = delete_projection_entry("p", Uuid::now_v7(), 1, Uuid::now_v7()).build();
+        assert!(!delete.headers().contains(wire::ES_TTL));
     }
 
     #[test]

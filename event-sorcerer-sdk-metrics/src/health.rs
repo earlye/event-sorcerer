@@ -8,7 +8,7 @@
 //!
 //! - when the registry has no row for it, the projector submits
 //!   `topic.created { name: "metrics.health", asProjection: true }` on the group-topic, with
-//!   `ttlMillis` and `tombstoneTtlMillis` both `i64::MAX`, so that rows and tombstones are in
+//!   `ttl` and `tombstoneTtl` both `null` (never), so that rows and tombstones are in
 //!   effect never evicted, and looks again;
 //! - when the group has no registry, or `metrics.health` is a plain topic, it logs one warning and
 //!   writes nothing until it next becomes active. Only a group's first application entry can
@@ -192,12 +192,13 @@ fn health_declaration(group_id: GroupId) -> Part<'static> {
     let body = TopicCreatedBody {
         name: HEALTH_TOPIC.to_string(),
         as_projection: true,
-        ttl_millis: i64::MAX,
-        tombstone_ttl_millis: i64::MAX,
+        ttl: None,
+        tombstone_ttl: None,
         consensus: topic::Consensus::Required,
     };
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, topic::TOPIC_CREATED);
+    headers.push(bundle::ES_TTL, bundle::duration::NEVER);
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, group_id.to_string());
     headers.push(bundle::CONTENT_TYPE, "application/json");
@@ -1238,8 +1239,9 @@ mod tests {
         let body = TopicCreatedBody::decode(&part.body).expect("a valid topic.created body");
         assert_eq!(body.name, HEALTH_TOPIC);
         assert!(body.projection_type.is_some());
-        assert_eq!(body.ttl_millis, i64::MAX);
-        assert_eq!(body.tombstone_ttl_millis, i64::MAX);
+        assert_eq!(body.ttl, None);
+        assert_eq!(body.tombstone_ttl, None);
+        assert_eq!(header(&part, bundle::ES_TTL), Some("null"));
     }
 
     #[test]

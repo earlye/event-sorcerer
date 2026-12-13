@@ -2,8 +2,9 @@
 //!
 //! Each sample is one event in `es-topic: metrics` of the group that it describes, with
 //! `es-event-kind: metrics.sampled`, a fresh UUIDv7 `es-id`, `content-type: application/json`,
-//! and, unless the emitter's [`crate::EmitterConfig::sample_ttl`] is `None`, an `es-ttl`: the
-//! sample's retention in integer milliseconds from its ingestion. The emitter's default is
+//! and an `es-ttl`: the sample's retention as an ISO 8601 duration from its ingestion, or the
+//! text `null` when the emitter's [`crate::EmitterConfig::sample_ttl`] is `None`. The emitter's
+//! default is
 //! [`DEFAULT_SAMPLE_TTL`], 14 days, so that the topic does not grow forever in a group with no
 //! governing TTL; a group whose governing TTL is shorter still evicts sooner, because the stored
 //! retention is the shorter of the two. Its body is a [`Sample`], serialized with serde, for
@@ -33,7 +34,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use event_sorcerer_sdk::bundle;
-use event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS;
+use event_sorcerer_sdk::bundle::duration;
 use event_sorcerer_sdk::bundle::Bundle;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
@@ -171,18 +172,18 @@ impl Sample {
     }
 
     /// The sample as one `metrics.sampled` event with a fresh UUIDv7 `es-id`. With a `ttl`, the
-    /// event carries it as `es-ttl` in milliseconds, capped at the most that `es-ttl` accepts;
-    /// without one it carries no `es-ttl`, and the group's governing TTL applies.
+    /// event carries it as an ISO 8601 `es-ttl`, capped at the most that `es-ttl` accepts;
+    /// without one it carries `es-ttl: null`, and the group's governing TTL applies.
     pub fn to_part(&self, ttl: Option<Duration>) -> Part<'static> {
         let mut headers = Headers::new();
         headers.push(bundle::ES_EVENT_KIND, METRICS_SAMPLED);
         headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
         headers.push(bundle::ES_TOPIC, METRICS_TOPIC);
         headers.push(bundle::CONTENT_TYPE, "application/json");
-        if let Some(ttl) = ttl {
-            let millis = ttl.as_millis().min(MAX_TTL_MILLIS as u128);
-            headers.push(bundle::ES_TTL, millis.to_string());
-        }
+        headers.push(
+            bundle::ES_TTL,
+            duration::format_nullable(ttl.map(|ttl| ttl.min(duration::MAX_TTL))),
+        );
         let body = serde_json::to_vec(self).expect("a sample is always serializable");
         Part::new(headers, body)
     }
@@ -256,7 +257,7 @@ pub(crate) mod tests {
         let part = sample.to_part(None);
 
         assert_eq!(part.headers.get(bundle::ES_TOPIC), Some(METRICS_TOPIC));
-        assert_eq!(part.headers.get(bundle::ES_TTL), None);
+        assert_eq!(part.headers.get(bundle::ES_TTL), Some("null"));
         assert_eq!(
             part.headers.get(bundle::ES_EVENT_KIND),
             Some(METRICS_SAMPLED)
@@ -320,7 +321,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sample_ttl_is_stamped_as_es_ttl_in_milliseconds() {
+    fn a_sample_ttl_is_stamped_as_an_iso_8601_es_ttl() {
         let sample = Sample::from_metrics(
             GroupId::from_u128(9),
             &leader_metrics(&[1]),
@@ -333,21 +334,21 @@ pub(crate) mod tests {
                 .to_part(Some(DEFAULT_SAMPLE_TTL))
                 .headers
                 .get(bundle::ES_TTL),
-            Some("1209600000")
+            Some("P14D")
         );
         assert_eq!(
             sample
                 .to_part(Some(Duration::from_millis(1_500)))
                 .headers
                 .get(bundle::ES_TTL),
-            Some("1500")
+            Some("PT1.5S")
         );
         assert_eq!(
             sample
                 .to_part(Some(Duration::MAX))
                 .headers
                 .get(bundle::ES_TTL),
-            Some(MAX_TTL_MILLIS.to_string().as_str()),
+            Some(duration::format(duration::MAX_TTL).as_str()),
             "a retention past what es-ttl accepts is capped, not rejected at Gate 1"
         );
     }

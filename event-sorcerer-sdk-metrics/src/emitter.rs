@@ -43,7 +43,7 @@ pub struct EmitterConfig {
     /// before the leader reports it down (see [`LeaderView`]).
     pub down_after: Duration,
     /// How long each sample is kept, stamped on it as `es-ttl` ([`crate::sample`]). `None`
-    /// stamps nothing, so samples live as long as the group's governing TTL allows.
+    /// stamps `es-ttl: null`, so samples live as long as the group's governing TTL allows.
     pub sample_ttl: Option<Duration>,
 }
 

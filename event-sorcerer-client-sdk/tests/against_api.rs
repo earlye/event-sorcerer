@@ -99,10 +99,9 @@ async fn next(subscription: &mut es::Subscription) -> es::Event {
 /// may declare the registry, so this must be the first publish to the group.
 async fn declare_widgets(connection: &es::Connection) {
     let created = |name: &str| -> es::Publishable {
-        let forever = i64::MAX;
         es::system_event(es::SystemKind::TopicCreated, GROUP)
             .body(format!(
-                r#"{{"name":"{name}","asProjection":true,"ttlMillis":{forever},"tombstoneTtlMillis":{forever}}}"#
+                r#"{{"name":"{name}","asProjection":true,"ttl":null,"tombstoneTtl":null}}"#
             ))
             .build()
             .into()
