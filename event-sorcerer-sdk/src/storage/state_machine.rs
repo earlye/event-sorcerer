@@ -506,8 +506,8 @@ impl StateMachineStore {
         let Ok(_receiving) = self.receiving.clone().try_lock_owned() else {
             return Ok(None);
         };
-        // Most passes find nothing stale. Check through a read, so that they neither take the
-        // write lock nor roll back an unused transaction.
+        // Most passes find nothing stale. Check through a read, so that they issue no BEGIN and
+        // no ROLLBACK.
         let stale = {
             let conn = self.db.read().await?;
             read_residue(&conn).map_err(unbox)?.staging_is_stale()
