@@ -1,0 +1,29 @@
+<li class="es-card" data-es-id="{{id}}">
+  <div class="es-card-header">
+    <strong>{{kind}}</strong>
+    <code>{{id}}</code>
+    <span>topic {{topic}}</span>
+    {{#if log_position}}<span>log {{log_position}}</span>{{/if}}
+    {{#if link_key}}<span>linked under {{link_key}}</span>{{/if}}
+    {{#if links}}<span>links:{{#each links}} <a href="{{href}}" hx-get="{{href}}" hx-target="#es-dialog-content" hx-on::after-request="var d = document.getElementById('es-dialog'); if (!d.open) d.showModal()">{{key}}</a>{{/each}}</span>{{/if}}
+  </div>
+  {{#if provenance}}
+  <details class="es-provenance">
+    <summary>provenance: {{provenance.count}} position(s){{#if provenance.hop_count}}, es-hop-count {{provenance.hop_count}}{{/if}}</summary>
+    {{#if provenance.hop_note}}<p>{{provenance.hop_note}}</p>{{/if}}
+    <ol>
+      {{#each provenance.positions}}
+      <li>group {{group}}, topic {{topic}}, index {{index}}.{{part}}; observed-at {{observed_at}}, group-observed-at {{group_observed_at}}; lag {{lag_ms}} ms{{#if skew}} (negative: clock skew between these groups, not an earlier arrival){{/if}}</li>
+      {{/each}}
+    </ol>
+    <p>Listed in the order the event carries them. Timestamps come from different clocks, so they may not give the true order.</p>
+  </details>
+  {{/if}}
+  {{#if body.text}}<pre class="es-body">{{body.text}}</pre>{{else}}<p class="es-body">{{body.summary}}</p>{{/if}}
+  {{#if children_url}}
+  <details class="es-children">
+    <summary hx-get="{{children_url}}" hx-trigger="click once" hx-target="next .es-children-list" hx-swap="innerHTML">{{children_label}}</summary>
+    <ul class="es-children-list"></ul>
+  </details>
+  {{/if}}
+</li>

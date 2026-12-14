@@ -25,7 +25,9 @@ async fn main() -> anyhow::Result<()> {
     let resolver = YamlTokens::load(args.tokens_file.clone())?;
     Upstream::check_url(&args.instance_url).context("checking --instance-url")?;
     let upstream = Upstream::connect(args.instance_url.clone());
-    let admin = AdminUi::new(upstream, Arc::new(resolver)).into_router();
+    let admin = AdminUi::new(upstream.clone(), Arc::new(resolver))
+        .mount(es_admin_sdk::events::view(&upstream))
+        .into_router();
     let app = match prefix {
         Some(prefix) => axum::Router::new().nest_service(prefix, admin),
         None => admin,

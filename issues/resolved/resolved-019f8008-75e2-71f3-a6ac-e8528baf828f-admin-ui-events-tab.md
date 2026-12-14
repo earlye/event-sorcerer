@@ -33,10 +33,9 @@ active mode:
 > **Updated 2026-11-29:** read routes moved from `/events/v1` to
 > `/topics/v1/{group}/{topic}[/entry/{id}]`
 > (`docs/adr/0010-topics-and-projection-types-are-one-concept.md`).
-> The reverse-link routes above are not built yet; per the update note
-> in `issue-019f6760-...-events-api.md` they belong at
-> `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]` (derived from
-> the ADR, not separately grilled).
+> **Updated 2026-12-13:** the reverse-link routes are built, at
+> `/topics/v1/{group}/{topic}/entry/{id}/links[/{key}]`
+> (`api/src/routes/topics.rs`).
 
 ## Blocked on
 
@@ -160,3 +159,47 @@ partial layout, HTMX attribute wiring specifics).
   provenance — though the comparison is diagnostic rather than a simple
   test, because merged alternate paths inflate the count while
   stripping deflates it.
+
+## Implementation notes (2026-12-13)
+
+Built in `es-admin-sdk/src/events/` (`events::view(&upstream)`, mounted by
+`es-admin-service`), with the card as the `es-event-card` Handlebars partial
+(`es-admin-sdk/templates/event_card.hbs`). Where the build differs from, or
+adds to, the design above:
+
+- **Two read paths, because neither covers the tab.** The plain-HTTP reads
+  (`/topics/v1/...`) return only the stored `es-*` headers: no log position,
+  no `es-positions`, no `es-hop-count`. The WebSocket delivers all three, but
+  has no point lookup and no reverse links. So linear mode reads a topic over
+  the WebSocket (a bounded subscription, started after a `{index}.{part}`
+  cursor, with one extra event for `has_more`), and `links[key]` mode and the
+  dialog read over HTTP.
+- **Provenance is rendered, but only for linear-mode cards.** Those cards list
+  `es-positions` in the order they are carried, show the per-hop lag
+  (`observed-at - group-observed-at`), mark a negative lag as clock skew, and
+  show `es-hop-count` with a note when `entries != hop-count + 1`. Cards in
+  `links[key]` mode and in the dialog have none, because the HTTP read does not
+  return those headers. Closing that gap means adding them (and a log position)
+  to the read routes.
+- **`links[key]` pagination cannot use `log_index`.** The reverse-link read has
+  no bounds and reports no log position, so the admin UI reads the whole list
+  and pages it by the last-shown event's id and link key. Linear mode pages by
+  log position as designed.
+- **Linear mode's children panel** lists the events after this one in the
+  topic. The issue says "next/previous"; only "next" is built.
+- **No has-children indicator.** The `EXISTS(...)` check would cost one extra
+  read per card on a page, so the toggle is always shown.
+- **A header link names only an event id**, and a link does not say which topic
+  holds its target (`CONTEXT.md`, Link). The dialog looks in the topic of the
+  card the link is on, and when it finds nothing it offers a topic field. A
+  read route that finds an event by id alone would remove the guess.
+- **The admin UI's reads are unauthenticated**, like its WebSocket, and
+  `Upstream` now keeps the instance URL so that it can make the HTTP reads.
+- **Dialog recursion replaces the dialog's content**: a link inside the dialog
+  replaces the dialog's content, with no way back.
+- **The WebSocket read has no end-to-end test.** No cheap in-process WebSocket
+  stand-in for an instance exists, so `UpstreamReader::page` is not run in a
+  test. Its cursor-to-`Since` mapping is a pure function with a unit test, and
+  the handlers are tested against an in-memory reader.
+- A fragment that cannot be produced (nothing found, instance unreachable) is
+  an error item with status 200, because HTMX does not swap error statuses.

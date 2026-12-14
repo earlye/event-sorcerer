@@ -16,6 +16,7 @@
 //!   placeholder until a view swaps its content in.
 //! - `GET /ws/v1` is the browser's live-update socket. The [`live`] module says what it relays.
 //! - `/{path}/...` for each [`View`] mounted with [`AdminUi::mount`].
+//!   [`events::view`] is the Events tab.
 //!
 //! Every route, including each view's, requires a bearer token whose [`SecurityContext`] holds
 //! [`ADMIN_ROLE`]; the [`auth`] module describes how the token is found and checked.
@@ -54,6 +55,7 @@
 //! ```
 
 pub mod auth;
+pub mod events;
 pub mod live;
 mod templates;
 mod upstream;

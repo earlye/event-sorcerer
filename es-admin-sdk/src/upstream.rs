@@ -55,6 +55,7 @@ pub struct Upstream {
 }
 
 struct Inner {
+    instance_url: String,
     status: watch::Sender<UpstreamStatus>,
     task: AbortHandle,
 }
@@ -71,9 +72,11 @@ impl Upstream {
     /// runtime.
     pub fn connect(instance_url: impl Into<String>) -> Self {
         let status = watch::Sender::new(UpstreamStatus::Connecting);
-        let task = tokio::spawn(keep_connecting(instance_url.into(), status.clone()));
+        let instance_url = instance_url.into();
+        let task = tokio::spawn(keep_connecting(instance_url.clone(), status.clone()));
         Upstream {
             inner: Arc::new(Inner {
+                instance_url,
                 status,
                 task: task.abort_handle(),
             }),
@@ -86,6 +89,20 @@ impl Upstream {
     /// instead. It does not check that the instance is reachable.
     pub fn check_url(instance_url: &str) -> Result<(), ConnectError> {
         check_instance_url(instance_url)
+    }
+
+    /// The instance's base address for plain-HTTP reads, from the URL given to
+    /// [`Upstream::connect`]: the same URL with a `ws` or `wss` scheme read as `http` or `https`,
+    /// and no trailing slash. Like the socket, these reads carry no credentials.
+    pub fn http_base(&self) -> String {
+        let url = self.inner.instance_url.trim_end_matches('/');
+        if let Some(rest) = url.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = url.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            url.to_owned()
+        }
     }
 
     /// The current status.
@@ -141,6 +158,20 @@ async fn keep_connecting(instance_url: String, status: watch::Sender<UpstreamSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_http_base_is_the_instance_url_read_as_http() {
+        for (given, expected) in [
+            ("ws://localhost:1", "http://localhost:1"),
+            ("wss://example.invalid", "https://example.invalid"),
+            ("http://localhost:1", "http://localhost:1"),
+            ("https://example.invalid", "https://example.invalid"),
+            ("http://localhost:1/", "http://localhost:1"),
+            ("ws://localhost:1/", "http://localhost:1"),
+        ] {
+            assert_eq!(Upstream::connect(given).http_base(), expected, "{given}");
+        }
+    }
 
     #[tokio::test]
     async fn an_unusable_url_fails_without_retrying() {
