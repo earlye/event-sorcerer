@@ -15,7 +15,8 @@ This revises two earlier decisions:
   topic's tombstone TTL.
 - `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md` said that a
   projection type without a `tombstoneTtl` keeps its tombstones
-  forever. Every topic now has one, and there is no "never" value.
+  forever. Every topic now has one, and never is written as an explicit
+  `null` (ADR 0026).
 
 Settled while grilling
 `issues/issue-01a244a6-bf86-7deb-864b-df62187ca749-event-ttl-tombstones.md`
@@ -106,8 +107,8 @@ values are not used.
   order and bound.
 - **Keep `tombstoneTtl` optional with "unset means forever"** —
   rejected. Forever is easy to reach by accident and grows storage
-  without bound. A required value makes the author choose, and a very
-  large value still expresses "forever".
+  without bound. A required value makes the author choose, and `null`
+  expresses "forever".
 
 ## Consequences
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate as bundle;
-use crate::duration::{self, check_ttl};
+use crate::duration::{self, check_ttl_or_never};
 use crate::validate::Rejection;
 use crate::Bundle;
 
@@ -430,8 +430,8 @@ impl TopicCreatedBody {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CREATED} body: {e}"))?;
         check_topic_name(&body.name)?;
-        check_ttl("ttl", body.ttl)?;
-        check_ttl("tombstoneTtl", body.tombstone_ttl)?;
+        check_ttl_or_never("ttl", body.ttl)?;
+        check_ttl_or_never("tombstoneTtl", body.tombstone_ttl)?;
         if !body.consensus.is_required() {
             if !body.as_projection {
                 return Err(format!(
@@ -627,9 +627,9 @@ impl TopicChangedBody {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CHANGED} body: {e}"))?;
         check_topic_name(&body.name)?;
-        check_ttl("ttl", body.ttl)?;
+        check_ttl_or_never("ttl", body.ttl)?;
         if let Some(tombstone_ttl) = body.tombstone_ttl {
-            check_ttl("tombstoneTtl", tombstone_ttl)?;
+            check_ttl_or_never("tombstoneTtl", tombstone_ttl)?;
         }
         if let Some(recalc) = &body.recalculate_existing {
             recalc.check()?;

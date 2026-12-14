@@ -744,7 +744,7 @@ pub fn check_es_ttl(value: &str) -> Result<(), String> {
     let requested = crate::duration::parse_nullable(value).map_err(|e| {
         format!("{ES_TTL} must be an ISO 8601 duration such as PT1H, or null: {e}, got {value:?}")
     })?;
-    crate::duration::check_ttl(ES_TTL, requested)
+    crate::duration::check_ttl_or_never(ES_TTL, requested)
 }
 
 #[cfg(test)]

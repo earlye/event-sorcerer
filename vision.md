@@ -1826,7 +1826,9 @@ The accepted subset is:
 - "Never" is not a duration. Where a value can mean never, it is
   written as an explicit `null`: JSON `null` in a body, and the literal
   text `null` in a header, flag or environment variable. A missing
-  value is always an error. (Relaxing this to accept an absent value
+  value is an error, with two exceptions: a `topic.changed` without
+  `tombstoneTtl` leaves the topic's tombstone TTL as it is, and a group
+  configuration key that was never set has no value. (Relaxing this to accept an absent value
   later would break nobody; tightening it would.) A TTL is at most one
   thousand years, which in effect is never; write `null` for that.
 - Group configuration `unstored-part-retention` takes a duration but

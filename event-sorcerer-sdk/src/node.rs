@@ -109,13 +109,13 @@ pub struct NodeConfig {
     pub checkpoints: CheckpointPolicy,
 }
 
-/// The openraft timeouts that this member runs with, in milliseconds.
+/// The openraft timeouts that this member runs with, as durations.
 ///
 /// They are per member, and nothing makes the members of a group agree on them. Startup checks
 /// only this member's own values, so a leader whose heartbeat is much longer than a follower's
 /// election timeouts makes that follower call elections. Give every member the same values.
 ///
-/// openraft also uses `heartbeat_interval_millis` as the time limit for each `append_entries`
+/// openraft also uses `heartbeat_interval` as the time limit for each `append_entries`
 /// call, so it sets the largest entry that can replicate. The leader's heartbeat is the one that
 /// matters for that.
 ///

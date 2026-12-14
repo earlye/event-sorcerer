@@ -65,7 +65,7 @@ pub struct Retention(pub Option<Duration>);
 
 fn parse_retention(text: &str) -> Result<Retention, String> {
     let ttl = duration::parse_nullable(text).map_err(|e| format!("{e}, got {text:?}"))?;
-    duration::check_ttl("the retention", ttl)?;
+    duration::check_ttl_or_never("the retention", ttl)?;
     Ok(Retention(ttl))
 }
 
@@ -580,6 +580,29 @@ impl FromStr for BootstrapGroup {
     }
 }
 
+/// Fails if any of `vars` is an `EVENT_SORCERER_*` variable named with a `_MILLIS` or `_SECS`
+/// suffix. Those names were renamed when durations became ISO 8601 strings. `clap` never reads
+/// them, so without this check a leftover value would be ignored and the default would apply.
+/// `main` passes it the process environment.
+pub fn reject_renamed_env_vars(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> anyhow::Result<()> {
+    for (name, _) in vars {
+        if !name.starts_with("EVENT_SORCERER_") {
+            continue;
+        }
+        for suffix in ["_MILLIS", "_SECS"] {
+            if let Some(new_name) = name.strip_suffix(suffix) {
+                anyhow::bail!(
+                    "{name} was renamed to {new_name}, whose value is an ISO 8601 duration \
+                     such as PT30S"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -732,6 +755,41 @@ mod tests {
         let mut args = base();
         args.extend(["--metrics-ttl", "P999999D"]);
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    fn env(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), "30".to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_leftover_unit_suffixed_env_var_is_refused_and_names_its_replacement() {
+        for (old, new) in [
+            (
+                "EVENT_SORCERER_HEARTBEAT_INTERVAL_MILLIS",
+                "EVENT_SORCERER_HEARTBEAT_INTERVAL",
+            ),
+            (
+                "EVENT_SORCERER_METRICS_INTERVAL_SECS",
+                "EVENT_SORCERER_METRICS_INTERVAL",
+            ),
+        ] {
+            let err = super::reject_renamed_env_vars(env(&["PATH", old])).expect_err("refused");
+            let message = err.to_string();
+            assert!(message.contains(old) && message.contains(new), "{message}");
+        }
+    }
+
+    #[test]
+    fn other_env_vars_pass_the_renamed_check() {
+        super::reject_renamed_env_vars(env(&[
+            "EVENT_SORCERER_HEARTBEAT_INTERVAL",
+            "EVENT_SORCERER_STORAGE_ROOT",
+            "OTHER_THING_SECS",
+        ]))
+        .expect("accepted");
     }
 
     /// The flags and environment variables that took milliseconds or seconds are gone.

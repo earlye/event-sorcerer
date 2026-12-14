@@ -1762,7 +1762,7 @@ fn outer_governing_ttl(bundle: &Bundle) -> Result<Option<Duration>, String> {
         .ok_or_else(|| format!("{name} is missing"))?;
     let ttl = bundle::duration::parse_nullable(value)
         .map_err(|e| format!("{name} must be an ISO 8601 duration or null: {e}, got {value:?}"))?;
-    bundle::duration::check_ttl(name, ttl)?;
+    bundle::duration::check_ttl_or_never(name, ttl)?;
     Ok(ttl)
 }
 
@@ -1774,10 +1774,6 @@ mod tests {
     use crate::storage::turso_db::{self, scratch_storage, Handle, Sql};
 
     const INGESTED_AT: i64 = 1_000_000;
-
-    /// Stands for never in the helpers that take a TTL in milliseconds: [`ms`] turns it into
-    /// `None`. It is a convenience of these tests, and no code under test reads it.
-    const FOREVER: i64 = i64::MAX;
 
     /// A connection with the production schema, driven the way `apply()` drives it: one outer
     /// transaction per batch, with each entry's demux savepointed inside it.
@@ -1802,27 +1798,29 @@ mod tests {
         Part::new(headers, body.as_bytes().to_vec())
     }
 
-    /// A TTL of `millis` as an ISO 8601 duration, or `null` for [`FOREVER`].
-    fn ttl_text(millis: i64) -> String {
-        bundle::duration::format_nullable(ms(millis))
+    /// A TTL in milliseconds as an ISO 8601 duration, or `null` for `None`: never.
+    fn ttl_text(millis: Option<i64>) -> String {
+        bundle::duration::format_nullable(millis.map(|millis| Duration::from_millis(millis as u64)))
     }
 
-    /// `millis` as a TTL, [`FOREVER`] being `None`: never.
+    /// A finite TTL of `millis`, as it reads back from the registry.
     fn ms(millis: i64) -> Option<Duration> {
-        (millis != FOREVER).then(|| Duration::from_millis(millis as u64))
+        Some(Duration::from_millis(millis as u64))
     }
 
-    /// `millis` as a body field: an ISO 8601 string, or `null` for [`FOREVER`].
-    fn ttl_json(millis: i64) -> serde_json::Value {
-        match ms(millis) {
-            Some(ttl) => serde_json::Value::String(bundle::duration::format(ttl)),
+    /// A TTL in milliseconds as a body field: an ISO 8601 string, or `null` for `None`: never.
+    fn ttl_json(millis: Option<i64>) -> serde_json::Value {
+        match millis {
+            Some(millis) => serde_json::Value::String(bundle::duration::format(
+                Duration::from_millis(millis as u64),
+            )),
             None => serde_json::Value::Null,
         }
     }
 
     /// Asks for a retention of `ttl_millis`, in place of the `es-ttl: null` that [`event`] sets.
     fn with_ttl(mut part: Part, ttl_millis: i64) -> Part {
-        part.headers.set(bundle::ES_TTL, ttl_text(ttl_millis));
+        part.headers.set(bundle::ES_TTL, ttl_text(Some(ttl_millis)));
         part
     }
 
@@ -1835,10 +1833,9 @@ mod tests {
         bundle
             .headers
             .set(bundle::ES_INGESTED_AT, INGESTED_AT.to_string());
-        bundle.headers.set(
-            bundle::ES_GOVERNING_TTL,
-            ttl_text(governing_ttl.unwrap_or(FOREVER)),
-        );
+        bundle
+            .headers
+            .set(bundle::ES_GOVERNING_TTL, ttl_text(governing_ttl));
         bundle::encode(&bundle)
     }
 
@@ -2382,6 +2379,57 @@ mod tests {
             panic!("expected a rejection, got {:?}", result[0]);
         };
         assert!(reason.contains(bundle::ES_INGESTED_AT), "{reason}");
+        assert!(stored(&db).is_empty());
+    }
+
+    /// Applies a bundle with the leader's `es-ingested-at` stamp and the given `es-governing-ttl`
+    /// value, or none, and returns the reason it was rejected.
+    fn rejection_for_governing_ttl(governing: Option<&str>) -> String {
+        let db = store();
+        let mut bundle = Bundle::single(event(&id(1), "alpha", "x"));
+        bundle
+            .headers
+            .set(bundle::ES_INGESTED_AT, INGESTED_AT.to_string());
+        if let Some(governing) = governing {
+            bundle.headers.set(bundle::ES_GOVERNING_TTL, governing);
+        }
+
+        let result = apply(&db, 1, &bundle::encode(&bundle));
+
+        let Outcome::Rejected(reason) = &result[0].outcome else {
+            panic!("expected a rejection, got {:?}", result[0]);
+        };
+        assert!(stored(&db).is_empty());
+        reason.clone()
+    }
+
+    #[test]
+    fn an_entry_missing_its_governing_ttl_stamp_is_rejected_rather_than_unlimited() {
+        let reason = rejection_for_governing_ttl(None);
+        assert!(reason.contains(bundle::ES_GOVERNING_TTL), "{reason}");
+    }
+
+    #[test]
+    fn an_entry_with_an_unparseable_governing_ttl_stamp_is_rejected() {
+        let reason = rejection_for_governing_ttl(Some("an hour"));
+        assert!(reason.contains(bundle::ES_GOVERNING_TTL), "{reason}");
+    }
+
+    #[test]
+    fn an_event_part_missing_its_es_ttl_is_rejected_rather_than_never_expiring() {
+        let db = store();
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_ID, id(1));
+        headers.push(bundle::ES_TOPIC, "alpha");
+        let part = Part::new(headers, b"x".to_vec());
+
+        let result = apply(&db, 1, &stamped(Bundle::single(part), None));
+
+        let Outcome::Rejected(reason) = &result[0].outcome else {
+            panic!("expected a rejection, got {:?}", result[0]);
+        };
+        assert!(reason.contains(bundle::ES_TTL), "{reason}");
         assert!(stored(&db).is_empty());
     }
 
@@ -3931,7 +3979,7 @@ mod tests {
     }
 
     /// A `topic.created` with `ttl` as its TTL, whose tombstones are in effect never evicted.
-    fn created(n: u8, name: &str, as_projection: bool, ttl: i64) -> Part<'static> {
+    fn created(n: u8, name: &str, as_projection: bool, ttl: Option<i64>) -> Part<'static> {
         control(
             n,
             topic::TOPIC_CREATED,
@@ -3939,12 +3987,12 @@ mod tests {
                 "name": name,
                 "asProjection": as_projection,
                 "ttl": ttl_json(ttl),
-                "tombstoneTtl": ttl_json(FOREVER),
+                "tombstoneTtl": ttl_json(None),
             }),
         )
     }
 
-    fn changed(n: u8, name: &str, ttl: i64) -> Part<'static> {
+    fn changed(n: u8, name: &str, ttl: Option<i64>) -> Part<'static> {
         control(
             n,
             topic::TOPIC_CHANGED,
@@ -3956,7 +4004,7 @@ mod tests {
     fn bootstrap() -> Vec<Part<'static>> {
         vec![
             group_created(),
-            created(200, topic::REGISTRY_TYPE, true, FOREVER),
+            created(200, topic::REGISTRY_TYPE, true, None),
         ]
     }
 
@@ -4009,7 +4057,7 @@ mod tests {
     fn a_declaration_in_the_first_entry_is_applied() {
         for parts in [
             bootstrap(),
-            vec![created(1, topic::REGISTRY_TYPE, true, FOREVER)],
+            vec![created(1, topic::REGISTRY_TYPE, true, None)],
         ] {
             let db = store();
             assert_eq!(bootstrapped(&db), None);
@@ -4077,7 +4125,7 @@ mod tests {
                 &db,
                 2,
                 &stamped(
-                    non_atomic(vec![created(1, topic::REGISTRY_TYPE, true, FOREVER)]),
+                    non_atomic(vec![created(1, topic::REGISTRY_TYPE, true, None)]),
                     None,
                 ),
             );
@@ -4101,7 +4149,7 @@ mod tests {
             &stamped(
                 non_atomic(vec![
                     configured(&id(1), group_config::BOOTSTRAPPED_KEY, "99"),
-                    created(2, topic::REGISTRY_TYPE, true, FOREVER),
+                    created(2, topic::REGISTRY_TYPE, true, None),
                 ]),
                 None,
             ),
@@ -4120,8 +4168,8 @@ mod tests {
             Some(RegistryRow {
                 name: topic::REGISTRY_TYPE.to_string(),
                 as_projection: true,
-                ttl: ms(FOREVER),
-                tombstone_ttl: ms(FOREVER),
+                ttl: None,
+                tombstone_ttl: None,
                 consensus: topic::Consensus::Required,
             })
         );
@@ -4133,7 +4181,7 @@ mod tests {
             &db,
             2,
             &stamped(
-                non_atomic(vec![created(3, topic::REGISTRY_TYPE, true, FOREVER)]),
+                non_atomic(vec![created(3, topic::REGISTRY_TYPE, true, None)]),
                 None,
             ),
         );
@@ -4148,9 +4196,9 @@ mod tests {
             1,
             &stamped(
                 non_atomic(vec![
-                    created(1, "orders", true, FOREVER),
-                    created(2, "orders", false, 1_000),
-                    changed(3, "orders", 5),
+                    created(1, "orders", true, None),
+                    created(2, "orders", false, Some(1_000)),
+                    changed(3, "orders", Some(5)),
                     event(&id(4), "orders", "stored"),
                 ]),
                 None,
@@ -4174,7 +4222,7 @@ mod tests {
         let outcomes = apply(
             &db,
             2,
-            &stamped(non_atomic(vec![created(1, "orders", true, FOREVER)]), None),
+            &stamped(non_atomic(vec![created(1, "orders", true, None)]), None),
         );
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         assert!(has_table(&db, "orders_projections"));
@@ -4183,8 +4231,8 @@ mod tests {
             Some(RegistryRow {
                 name: "orders".to_string(),
                 as_projection: true,
-                ttl: ms(FOREVER),
-                tombstone_ttl: ms(FOREVER),
+                ttl: None,
+                tombstone_ttl: None,
                 consensus: topic::Consensus::Required,
             })
         );
@@ -4202,8 +4250,8 @@ mod tests {
             3,
             &stamped(
                 non_atomic(vec![
-                    created(1, "orders", true, FOREVER),
-                    created(2, "orders", false, FOREVER),
+                    created(1, "orders", true, None),
+                    created(2, "orders", false, None),
                 ]),
                 None,
             ),
@@ -4234,7 +4282,7 @@ mod tests {
             &db,
             2,
             &stamped(
-                non_atomic(vec![with_ttls(1), created(2, "plain", false, FOREVER)]),
+                non_atomic(vec![with_ttls(1), created(2, "plain", false, None)]),
                 None,
             ),
         );
@@ -4246,7 +4294,7 @@ mod tests {
             &db,
             3,
             &stamped(
-                non_atomic(vec![with_ttls(3), created(4, "plain", false, FOREVER)]),
+                non_atomic(vec![with_ttls(3), created(4, "plain", false, None)]),
                 None,
             ),
         );
@@ -4275,14 +4323,17 @@ mod tests {
         let outcomes = apply(
             &db,
             2,
-            &stamped(Bundle::single(created(1, "orders", true, 60_000)), None),
+            &stamped(
+                Bundle::single(created(1, "orders", true, Some(60_000))),
+                None,
+            ),
         );
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
 
         let differing = vec![
-            created(2, "orders", false, 60_000),
-            created(3, "orders", true, FOREVER),
-            created(4, "orders", true, 1),
+            created(2, "orders", false, Some(60_000)),
+            created(3, "orders", true, None),
+            created(4, "orders", true, Some(1)),
             control(
                 5,
                 topic::TOPIC_CREATED,
@@ -4300,7 +4351,7 @@ mod tests {
         assert_eq!(registry_source_index(&db, "orders"), Some(2));
         assert_eq!(
             registry_row(&db, "orders").map(|row| (row.ttl, row.tombstone_ttl)),
-            Some((ms(60_000), ms(FOREVER)))
+            Some((ms(60_000), None))
         );
     }
 
@@ -4309,9 +4360,9 @@ mod tests {
     #[test]
     fn topic_control_events_off_the_group_topic_are_rejected() {
         let db = store_with_registry();
-        let mut create = created(1, "x", true, FOREVER);
+        let mut create = created(1, "x", true, None);
         create.headers.set(bundle::ES_TOPIC, "orders");
-        let mut change = changed(2, topic::REGISTRY_TYPE, 1);
+        let mut change = changed(2, topic::REGISTRY_TYPE, Some(1));
         change.headers.set(bundle::ES_TOPIC, "orders");
         let outcomes = apply(&db, 2, &stamped(non_atomic(vec![create, change]), None));
         let verdicts = verdicts(&outcomes);
@@ -4320,7 +4371,7 @@ mod tests {
         assert!(registry_row(&db, "x").is_none());
         assert_eq!(
             registry_row(&db, topic::REGISTRY_TYPE).map(|row| row.ttl),
-            Some(ms(FOREVER))
+            Some(None)
         );
     }
 
@@ -4335,14 +4386,14 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    created(1, &group_topic(), false, 1),
-                    created(2, evict::EVICT_TOPIC, false, 1),
-                    changed(3, &group_topic(), 1),
-                    changed(4, evict::EVICT_TOPIC, 1),
-                    created(5, bundle::kinds::ACKS_TOPIC, false, 1),
-                    changed(6, bundle::kinds::ACKS_TOPIC, 1),
-                    created(7, topic::CONSUMERS_TYPE, true, 1),
-                    changed(8, topic::CONSUMERS_TYPE, 1),
+                    created(1, &group_topic(), false, Some(1)),
+                    created(2, evict::EVICT_TOPIC, false, Some(1)),
+                    changed(3, &group_topic(), Some(1)),
+                    changed(4, evict::EVICT_TOPIC, Some(1)),
+                    created(5, bundle::kinds::ACKS_TOPIC, false, Some(1)),
+                    changed(6, bundle::kinds::ACKS_TOPIC, Some(1)),
+                    created(7, topic::CONSUMERS_TYPE, true, Some(1)),
+                    changed(8, topic::CONSUMERS_TYPE, Some(1)),
                 ]),
                 None,
             ),
@@ -4378,7 +4429,7 @@ mod tests {
         let outcomes = apply(
             &db,
             3,
-            &stamped(Bundle::single(created(2, "orders", true, FOREVER)), None),
+            &stamped(Bundle::single(created(2, "orders", true, None)), None),
         );
         assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
         assert!(!has_table(&db, "orders_projections"));
@@ -4398,7 +4449,7 @@ mod tests {
         let outcomes = apply(
             &db,
             2,
-            &stamped(Bundle::single(created(1, "widgets", true, FOREVER)), None),
+            &stamped(Bundle::single(created(1, "widgets", true, None)), None),
         );
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         let widgets = ProjectionType::new("widgets").expect("name");
@@ -4504,18 +4555,18 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    created(1, "es_widgets", true, FOREVER),
-                    created(2, "Widgets", true, FOREVER),
-                    created(3, "es", true, FOREVER),
-                    created(4, topic::REGISTRY_TYPE, false, FOREVER),
-                    created(5, "Any Plain Name", false, FOREVER),
-                    created(6, "sqlite", true, FOREVER),
-                    created(7, "sqlite_stat", true, FOREVER),
-                    created(8, "es.widgets", true, FOREVER),
-                    created(9, "es.widgets", false, FOREVER),
-                    created(10, "a.b.c", true, FOREVER),
-                    created(11, "sqlite.x", true, FOREVER),
-                    created(12, "metrics.health", true, FOREVER),
+                    created(1, "es_widgets", true, None),
+                    created(2, "Widgets", true, None),
+                    created(3, "es", true, None),
+                    created(4, topic::REGISTRY_TYPE, false, None),
+                    created(5, "Any Plain Name", false, None),
+                    created(6, "sqlite", true, None),
+                    created(7, "sqlite_stat", true, None),
+                    created(8, "es.widgets", true, None),
+                    created(9, "es.widgets", false, None),
+                    created(10, "a.b.c", true, None),
+                    created(11, "sqlite.x", true, None),
+                    created(12, "metrics.health", true, None),
                 ]),
                 None,
             ),
@@ -4540,9 +4591,9 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    changed(1, "unknown", 5),
-                    created(2, "orders", true, FOREVER),
-                    changed(3, "orders", 60_000),
+                    changed(1, "unknown", Some(5)),
+                    created(2, "orders", true, None),
+                    changed(3, "orders", Some(60_000)),
                 ]),
                 None,
             ),
@@ -4557,7 +4608,7 @@ mod tests {
                 name: "orders".to_string(),
                 as_projection: true,
                 ttl: ms(60_000),
-                tombstone_ttl: ms(FOREVER),
+                tombstone_ttl: None,
                 consensus: topic::Consensus::Required,
             })
         );
@@ -4565,7 +4616,7 @@ mod tests {
         apply(
             &db,
             3,
-            &stamped(non_atomic(vec![changed(4, "orders", 1)]), None),
+            &stamped(non_atomic(vec![changed(4, "orders", Some(1))]), None),
         );
         assert_eq!(registry_row(&db, "orders").map(|r| r.ttl), Some(ms(1)));
         assert_eq!(registry_source_index(&db, "orders"), Some(3));
@@ -4587,7 +4638,7 @@ mod tests {
                     serde_json::json!({
                         "name": "orders",
                         "asProjection": true,
-                        "ttl": ttl_json(FOREVER),
+                        "ttl": ttl_json(None),
                         "tombstoneTtl": "PT5S",
                     }),
                 )]),
@@ -4595,7 +4646,7 @@ mod tests {
             ),
         );
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
-        assert_eq!(ttls(&db), Some((ms(FOREVER), ms(5_000))));
+        assert_eq!(ttls(&db), Some((None, ms(5_000))));
 
         for (n, body, expected) in [
             (
@@ -4692,7 +4743,10 @@ mod tests {
         apply(
             &db,
             2,
-            &stamped(non_atomic(vec![created(1, "metrics", false, 1_000)]), None),
+            &stamped(
+                non_atomic(vec![created(1, "metrics", false, Some(1_000))]),
+                None,
+            ),
         );
         let delete_after = |db: &Handle, n: u8| {
             stored(db)
@@ -4735,9 +4789,9 @@ mod tests {
             &stamped(
                 non_atomic(vec![
                     event(&id(14), "metrics", "before the change"),
-                    changed(15, "metrics", 200),
+                    changed(15, "metrics", Some(200)),
                     event(&id(16), "metrics", "after the change"),
-                    changed(17, "metrics", FOREVER),
+                    changed(17, "metrics", None),
                     event(&id(18), "metrics", "after the change to forever"),
                 ]),
                 None,
@@ -4780,7 +4834,7 @@ mod tests {
             &db,
             2,
             &stamped(
-                non_atomic(vec![created(1, "metrics.health", true, 100)]),
+                non_atomic(vec![created(1, "metrics.health", true, Some(100))]),
                 None,
             ),
         );
@@ -4913,7 +4967,7 @@ mod tests {
     fn an_atomic_rollback_undoes_the_registry_and_projection_tables() {
         let db = store();
         let mut parts = bootstrap();
-        parts.push(created(1, "orders", true, FOREVER));
+        parts.push(created(1, "orders", true, None));
         parts.push(rejectable_part());
         let outcomes = apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
         assert!(
@@ -5388,12 +5442,15 @@ mod tests {
 
     /// A store with the registry, the projection type `widgets` with `ttl` and tombstones that are
     /// in effect never evicted, and the plain topic `orders`, all declared at log index 1.
-    fn store_with_widgets(ttl: i64) -> Handle {
-        store_with_widgets_and_tombstone_ttl(ttl, FOREVER)
+    fn store_with_widgets(ttl: Option<i64>) -> Handle {
+        store_with_widgets_and_tombstone_ttl(ttl, None)
     }
 
     /// [`store_with_widgets`], with `tombstone_ttl` as the tombstone TTL of `widgets`.
-    fn store_with_widgets_and_tombstone_ttl(ttl: i64, tombstone_ttl: i64) -> Handle {
+    fn store_with_widgets_and_tombstone_ttl(
+        ttl: Option<i64>,
+        tombstone_ttl: Option<i64>,
+    ) -> Handle {
         let db = store();
         let mut parts = bootstrap();
         parts.push(control(
@@ -5406,7 +5463,7 @@ mod tests {
                 "tombstoneTtl": ttl_json(tombstone_ttl),
             }),
         ));
-        parts.push(created(2, "orders", false, FOREVER));
+        parts.push(created(2, "orders", false, None));
         let outcomes = apply(&db, 1, &stamped(Bundle::new(Headers::new(), parts), None));
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied; 4]);
         db
@@ -5448,7 +5505,7 @@ mod tests {
     /// itself not stored.
     #[test]
     fn an_upsert_writes_its_row_and_nothing_to_the_event_store() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         let events_before = stored(&db);
         let target = &events_before[0].id;
 
@@ -5483,7 +5540,7 @@ mod tests {
     /// One whose source index does not outrank the stored row's is Applied and changes nothing.
     #[test]
     fn an_upsert_that_does_not_outrank_the_stored_row_is_applied_and_changes_nothing() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
 
         for (log_index, source_index) in [(3, 5), (4, 4)] {
@@ -5504,7 +5561,7 @@ mod tests {
     /// the stored row is Applied and changes nothing.
     #[test]
     fn a_delete_leaves_a_tombstone_only_when_it_outranks_the_row() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         let events_before = stored(&db);
 
@@ -5544,7 +5601,7 @@ mod tests {
     /// lower one is Applied, changes nothing, and leaves the row hidden.
     #[test]
     fn a_stale_upsert_after_a_delete_changes_nothing() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         apply_parts(&db, 3, vec![deleted(10, 9)]);
 
@@ -5561,7 +5618,7 @@ mod tests {
     /// An upsert that outranks the tombstone replaces it, and the row is live again.
     #[test]
     fn a_newer_upsert_after_a_delete_writes_the_row_again() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         apply_parts(&db, 3, vec![deleted(10, 9)]);
         assert_eq!(widget(&db, 10), None);
@@ -5578,7 +5635,7 @@ mod tests {
     /// that arrives after it.
     #[test]
     fn a_delete_with_no_row_blocks_a_stale_upsert() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         let (outcomes, writes) = apply_parts(&db, 2, vec![deleted(11, 9)]);
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         assert_eq!(writes.len(), 1);
@@ -5595,7 +5652,7 @@ mod tests {
     /// TTL again.
     #[test]
     fn a_tombstone_takes_its_types_tombstone_ttl() {
-        let db = store_with_widgets_and_tombstone_ttl(60_000, 5_000);
+        let db = store_with_widgets_and_tombstone_ttl(Some(60_000), Some(5_000));
         apply_parts(&db, 2, vec![upserted(10, 1, "{}")]);
         apply_parts(&db, 3, vec![deleted(10, 2)]);
         assert_eq!(
@@ -5608,7 +5665,7 @@ mod tests {
             Some(INGESTED_AT + 60_000)
         );
 
-        let db = store_with_widgets(60_000);
+        let db = store_with_widgets(Some(60_000));
         apply_parts(&db, 2, vec![upserted(10, 1, "{}")]);
         apply_parts(&db, 3, vec![deleted(10, 2)]);
         assert_eq!(
@@ -5644,7 +5701,7 @@ mod tests {
     /// upsert is no longer refused.
     #[test]
     fn a_projection_chunk_evicts_an_expired_tombstone() {
-        let db = store_with_widgets_and_tombstone_ttl(FOREVER, 10);
+        let db = store_with_widgets_and_tombstone_ttl(None, Some(10));
         apply_parts(&db, 2, vec![upserted(10, 5, "five"), deleted(11, 5)]);
         apply_parts(&db, 3, vec![deleted(10, 6)]);
         assert!(stored_widget(&db, 10).is_some());
@@ -5666,7 +5723,7 @@ mod tests {
     /// announces it as an ordinary delete.
     #[test]
     fn a_projection_chunk_tombstones_an_expired_live_row() {
-        let db = store_with_widgets_and_tombstone_ttl(100, 5_000);
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), Some(5_000));
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         let cutoff = INGESTED_AT + 101;
 
@@ -5705,13 +5762,13 @@ mod tests {
 
     /// A store with the registry and `widgets` declared with `consensus: bypass`, `ttl`, and
     /// tombstones that are in effect never evicted.
-    fn store_with_bypassed_widgets(ttl: i64) -> Handle {
+    fn store_with_bypassed_widgets(ttl: Option<i64>) -> Handle {
         store_with_widgets_consensus("bypass", ttl)
     }
 
     /// A store with the registry and `widgets` declared with `consensus`, `ttl`, and tombstones
     /// that are in effect never evicted.
-    fn store_with_widgets_consensus(consensus: &str, ttl: i64) -> Handle {
+    fn store_with_widgets_consensus(consensus: &str, ttl: Option<i64>) -> Handle {
         let db = store();
         let mut parts = bootstrap();
         parts.push(widgets_created(1, consensus, ttl));
@@ -5722,7 +5779,7 @@ mod tests {
 
     /// A `topic.created` that declares `widgets` with `consensus`, `ttl`, and tombstones that
     /// are in effect never evicted.
-    fn widgets_created(n: u8, consensus: &str, ttl: i64) -> Part<'static> {
+    fn widgets_created(n: u8, consensus: &str, ttl: Option<i64>) -> Part<'static> {
         control(
             n,
             topic::TOPIC_CREATED,
@@ -5730,7 +5787,7 @@ mod tests {
                 "name": "widgets",
                 "asProjection": true,
                 "ttl": ttl_json(ttl),
-                "tombstoneTtl": ttl_json(FOREVER),
+                "tombstoneTtl": ttl_json(None),
                 "consensus": consensus,
             }),
         )
@@ -5770,7 +5827,7 @@ mod tests {
     /// part of the comparison that makes a repeated `topic.created` a no-op.
     #[test]
     fn consensus_is_stored_in_the_registry_row_and_compared_on_re_create() {
-        let db = store_with_bypassed_widgets(FOREVER);
+        let db = store_with_bypassed_widgets(None);
         assert_eq!(
             registry_row(&db, "widgets").map(|row| row.consensus),
             Some(topic::Consensus::Bypass)
@@ -5800,8 +5857,8 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    widgets_created(2, "bypass", FOREVER),
-                    widgets_created(3, "required", FOREVER),
+                    widgets_created(2, "bypass", None),
+                    widgets_created(3, "required", None),
                 ]),
                 None,
             ),
@@ -5817,7 +5874,7 @@ mod tests {
         let outcomes = apply(
             &db,
             3,
-            &stamped(Bundle::single(created(4, "widgets", true, FOREVER)), None),
+            &stamped(Bundle::single(created(4, "widgets", true, None)), None),
         );
         assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
     }
@@ -5829,14 +5886,11 @@ mod tests {
             ("required", topic::Consensus::Required),
             ("bypass", topic::Consensus::Bypass),
         ] {
-            let db = store_with_widgets_consensus(consensus, FOREVER);
+            let db = store_with_widgets_consensus(consensus, None);
             let outcomes = apply(
                 &db,
                 2,
-                &stamped(
-                    Bundle::single(widgets_created(2, "optional", FOREVER)),
-                    None,
-                ),
+                &stamped(Bundle::single(widgets_created(2, "optional", None)), None),
             );
             assert!(rejected(&outcomes[0].outcome), "{consensus}: {outcomes:?}");
             assert_eq!(
@@ -5851,7 +5905,7 @@ mod tests {
     /// only when it also says `optional`.
     #[test]
     fn an_optional_type_cannot_be_re_created_with_another_setting() {
-        let db = store_with_widgets_consensus("optional", FOREVER);
+        let db = store_with_widgets_consensus("optional", None);
         assert_eq!(
             registry_row(&db, "widgets").map(|row| row.consensus),
             Some(topic::Consensus::Optional)
@@ -5861,9 +5915,9 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    widgets_created(2, "optional", FOREVER),
-                    widgets_created(3, "required", FOREVER),
-                    widgets_created(4, "bypass", FOREVER),
+                    widgets_created(2, "optional", None),
+                    widgets_created(3, "required", None),
+                    widgets_created(4, "bypass", None),
                 ]),
                 None,
             ),
@@ -5884,7 +5938,7 @@ mod tests {
     /// marker.
     #[test]
     fn a_requested_es_consensus_is_not_stored() {
-        let db = store_with_widgets_consensus("optional", FOREVER);
+        let db = store_with_widgets_consensus("optional", None);
         let mut logged = upserted(10, 5, "five");
         logged
             .headers
@@ -5912,7 +5966,7 @@ mod tests {
     /// not carry `es-consensus`, which marks only a write that skipped the log.
     #[test]
     fn a_logged_write_to_a_bypass_type_is_applied_without_the_header() {
-        let db = store_with_bypassed_widgets(FOREVER);
+        let db = store_with_bypassed_widgets(None);
         let (outcomes, writes) = apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         assert_eq!(verdicts(&outcomes), vec![Outcome::Applied]);
         assert_eq!(writes.len(), 1);
@@ -5925,7 +5979,7 @@ mod tests {
     /// bypassed.
     #[test]
     fn a_bypassed_row_expires_through_the_log_without_the_header() {
-        let db = store_with_bypassed_widgets(100);
+        let db = store_with_bypassed_widgets(Some(100));
         let (response, stored) = store_bypassed_parts(&db, vec![upserted(10, 5, "five")]);
         assert_eq!(verdicts(&response.parts), vec![Outcome::Applied]);
         assert_eq!(stored.len(), 1);
@@ -5948,7 +6002,7 @@ mod tests {
     /// no `delete_after`.
     #[test]
     fn a_tombstone_left_by_expiry_with_a_null_tombstone_ttl_never_expires() {
-        let db = store_with_widgets(100);
+        let db = store_with_widgets(Some(100));
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
 
         let (_, writes) = apply_announcing(
@@ -5969,7 +6023,7 @@ mod tests {
     /// source index is refused, and a higher one writes the row again.
     #[test]
     fn the_guard_holds_after_a_row_expires() {
-        let db = store_with_widgets(100);
+        let db = store_with_widgets(Some(100));
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         apply(
             &db,
@@ -5997,7 +6051,7 @@ mod tests {
     /// changes nothing and is not announced, and a higher one replaces the deleter.
     #[test]
     fn a_delete_after_a_row_expires_is_guarded() {
-        let db = store_with_widgets(100);
+        let db = store_with_widgets(Some(100));
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         apply(
             &db,
@@ -6030,7 +6084,7 @@ mod tests {
     /// writes it again.
     #[test]
     fn a_zero_tombstone_ttl_deletes_an_expired_row_outright() {
-        let db = store_with_widgets_and_tombstone_ttl(100, 0);
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), Some(0));
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         let cutoff = INGESTED_AT + 101;
 
@@ -6048,7 +6102,7 @@ mod tests {
     /// nothing behind.
     #[test]
     fn a_zero_tombstone_ttl_makes_a_delete_remove_the_row_outright() {
-        let db = store_with_widgets_and_tombstone_ttl(FOREVER, 0);
+        let db = store_with_widgets_and_tombstone_ttl(None, Some(0));
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
 
         let (_, writes) = apply_parts(&db, 3, vec![deleted(10, 5)]);
@@ -6074,7 +6128,7 @@ mod tests {
     /// A projection TTL chunk must name its projection type.
     #[test]
     fn a_projection_chunk_without_a_projection_type_is_rejected() {
-        let db = store_with_widgets(100);
+        let db = store_with_widgets(Some(100));
         let mut chunk = crate::ttl::chunk_bundle(
             GroupId::nil(),
             crate::ttl::PROJECTION_ENTRY_TTL_CHUNK,
@@ -6097,7 +6151,7 @@ mod tests {
     /// Live rows and tombstones share one `(delete_after, id)` order and one bound.
     #[test]
     fn a_projection_chunk_takes_rows_and_tombstones_in_one_order() {
-        let db = store_with_widgets_and_tombstone_ttl(100, 10);
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), Some(10));
         // Row 10 expires at INGESTED_AT + 100, and the tombstone of 11 at INGESTED_AT + 10.
         apply_parts(&db, 2, vec![upserted(10, 5, "five"), deleted(11, 5)]);
         let cutoff = INGESTED_AT + 101;
@@ -6116,7 +6170,7 @@ mod tests {
     /// with it.
     #[test]
     fn a_rolled_back_projection_chunk_announces_nothing() {
-        let db = store_with_widgets(100);
+        let db = store_with_widgets(Some(100));
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
 
         let mut chunk = widgets_chunk(INGESTED_AT + 101, 10);
@@ -6134,7 +6188,7 @@ mod tests {
     /// one to a verdict.
     #[test]
     fn a_delete_without_deleted_by_is_rejected() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         apply_parts(&db, 2, vec![upserted(10, 5, "five")]);
         let mut part = upserted(10, 6, "");
         part.headers
@@ -6148,7 +6202,7 @@ mod tests {
     /// A projection write needs a topic that is a projection type other than the registry.
     #[test]
     fn a_projection_write_to_a_topic_that_is_not_a_projection_type_is_rejected() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         let events_before = stored(&db);
         for topic in ["orders", "undeclared", topic::REGISTRY_TYPE] {
             for kind in [
@@ -6174,7 +6228,7 @@ mod tests {
     /// malformed one to a verdict.
     #[test]
     fn a_projection_write_with_a_missing_or_malformed_source_index_is_rejected() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         for source_index in [None, Some("-1")] {
             let mut part = upserted(10, 1, "{}");
             let mut headers = Headers::new();
@@ -6196,7 +6250,7 @@ mod tests {
     /// A projection type takes only projection writes; an ordinary event to it is not stored.
     #[test]
     fn an_ordinary_event_to_a_projection_type_is_rejected() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         let events_before = stored(&db);
         let (outcomes, _) = apply_parts(&db, 2, vec![event(&id(10), "widgets", "plain")]);
         assert!(rejected(&outcomes[0].outcome), "{outcomes:?}");
@@ -6208,7 +6262,7 @@ mod tests {
     /// the event window's, and does not apply.
     #[test]
     fn an_upserted_row_takes_its_types_ttl() {
-        let db = store_with_widgets(60_000);
+        let db = store_with_widgets(Some(60_000));
         apply_announcing(
             &db,
             2,
@@ -6223,7 +6277,7 @@ mod tests {
     /// An atomic rollback takes the row with it, and announces nothing.
     #[test]
     fn an_atomic_rollback_undoes_and_does_not_announce_projection_writes() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         let (outcomes, writes) = apply_announcing(
             &db,
             2,
@@ -6252,8 +6306,8 @@ mod tests {
             &db,
             2,
             vec![
-                created(1, "widgets", true, FOREVER),
-                changed(2, "widgets", 5_000),
+                created(1, "widgets", true, None),
+                changed(2, "widgets", Some(5_000)),
                 event(&id(3), "orders", "first"),
             ],
         );
@@ -6285,7 +6339,7 @@ mod tests {
 
     /// A store with the registry and the plain topic `orders`, declared at log index 1 with
     /// `ttl` and `tombstone_ttl`.
-    fn store_with_orders(ttl: i64, tombstone_ttl: i64) -> Handle {
+    fn store_with_orders(ttl: Option<i64>, tombstone_ttl: Option<i64>) -> Handle {
         let db = store();
         let mut parts = bootstrap();
         parts.push(control(
@@ -6322,7 +6376,7 @@ mod tests {
     /// deleted, while its bundle row stays. Every read skips it, and dedup still refuses its id.
     #[test]
     fn an_expired_event_becomes_a_tombstone_that_readers_skip_and_dedup_still_sees() {
-        let db = store_with_orders(100, 5_000);
+        let db = store_with_orders(Some(100), Some(5_000));
         let target = id(10);
         let message = stamped(
             non_atomic(vec![
@@ -6400,7 +6454,7 @@ mod tests {
     /// A new event cannot link to a tombstone.
     #[test]
     fn a_link_to_a_tombstone_is_skipped() {
-        let db = store_with_orders(100, 5_000);
+        let db = store_with_orders(Some(100), Some(5_000));
         let target = id(10);
         apply(
             &db,
@@ -6420,7 +6474,7 @@ mod tests {
     /// event it linked to no longer finds the tombstone among its linking events.
     #[test]
     fn a_tombstone_loses_the_links_it_made() {
-        let db = store_with_orders(100, 5_000);
+        let db = store_with_orders(Some(100), Some(5_000));
         let target = id(11);
         apply(
             &db,
@@ -6455,7 +6509,7 @@ mod tests {
     /// nothing points into. Only then is the id free to arrive again.
     #[test]
     fn a_later_chunk_deletes_the_tombstone_and_then_its_bundle() {
-        let db = store_with_orders(100, 5_000);
+        let db = store_with_orders(Some(100), Some(5_000));
         let target = id(10);
         let resubmit = || stamped(Bundle::single(event(&target, "orders", "again")), None);
         apply(
@@ -6493,7 +6547,7 @@ mod tests {
     /// and leaves nothing for dedup.
     #[test]
     fn a_zero_tombstone_ttl_deletes_an_expired_event_outright() {
-        let db = store_with_orders(100, 0);
+        let db = store_with_orders(Some(100), Some(0));
         let target = id(10);
         apply(
             &db,
@@ -6517,7 +6571,7 @@ mod tests {
     /// an event that `es-ttl` expires leaves a tombstone that is never deleted.
     #[test]
     fn null_ttls_never_expire() {
-        let db = store_with_orders(FOREVER, FOREVER);
+        let db = store_with_orders(None, None);
         apply(
             &db,
             2,
@@ -6554,7 +6608,7 @@ mod tests {
     /// picked before anything changes.
     #[test]
     fn an_events_chunk_takes_live_events_and_tombstones_in_one_order() {
-        let db = store_with_orders(100, 10);
+        let db = store_with_orders(Some(100), Some(10));
         apply(
             &db,
             2,
@@ -6587,7 +6641,7 @@ mod tests {
     /// the tombstone to its own TTL.
     #[test]
     fn a_purge_whose_root_is_a_tombstone_completes_with_zero() {
-        let db = store_with_orders(100, 5_000);
+        let db = store_with_orders(Some(100), Some(5_000));
         let root = id(10);
         apply(
             &db,
@@ -6620,7 +6674,7 @@ mod tests {
     /// no progress, as when the request is deleted outright (`a_purge_outlives_its_request`).
     #[test]
     fn a_purge_whose_request_becomes_a_tombstone_counts_no_progress() {
-        let db = store_with_orders(100, 5_000);
+        let db = store_with_orders(Some(100), Some(5_000));
         let root = id(2);
         apply(
             &db,
@@ -6687,10 +6741,9 @@ mod tests {
         bundle
             .headers
             .set(bundle::ES_INGESTED_AT, ingested_at.to_string());
-        bundle.headers.set(
-            bundle::ES_GOVERNING_TTL,
-            ttl_text(governing_ttl.unwrap_or(FOREVER)),
-        );
+        bundle
+            .headers
+            .set(bundle::ES_GOVERNING_TTL, ttl_text(governing_ttl));
         bundle::encode(&bundle)
     }
 
@@ -6699,7 +6752,7 @@ mod tests {
     fn recalculating(
         n: u8,
         name: &str,
-        ttl: i64,
+        ttl: Option<i64>,
         recalculate_existing: serde_json::Value,
         extra: serde_json::Value,
     ) -> Part<'static> {
@@ -6794,7 +6847,10 @@ mod tests {
         apply(
             &db,
             2,
-            &stamped(non_atomic(vec![created(1, "metrics", false, 1_000)]), None),
+            &stamped(
+                non_atomic(vec![created(1, "metrics", false, Some(1_000))]),
+                None,
+            ),
         );
         apply(
             &db,
@@ -6818,7 +6874,7 @@ mod tests {
                     recalculating(
                         15,
                         "metrics",
-                        3_000,
+                        Some(3_000),
                         serde_json::json!({ "mode": "relative" }),
                         serde_json::json!({}),
                     ),
@@ -6837,7 +6893,7 @@ mod tests {
                 topic: "metrics".to_string(),
                 target: RecalcTarget::Relative {
                     ttl: ms(3_000),
-                    tombstone_ttl: ms(FOREVER),
+                    tombstone_ttl: None,
                 },
                 cursor: RecalcCursor::Events(None),
             }]
@@ -6919,7 +6975,7 @@ mod tests {
                 non_atomic(vec![recalculating(
                     17,
                     "metrics",
-                    3_000,
+                    Some(3_000),
                     serde_json::json!({ "mode": "relative" }),
                     serde_json::json!({}),
                 )]),
@@ -6944,7 +7000,7 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    created(1, "metrics", false, 1_000),
+                    created(1, "metrics", false, Some(1_000)),
                     event(&id(10), "metrics", "e"),
                     with_ttl(event(&id(11), "metrics", "own es-ttl"), 500),
                 ]),
@@ -6960,7 +7016,7 @@ mod tests {
                 non_atomic(vec![recalculating(
                     15,
                     "metrics",
-                    FOREVER,
+                    None,
                     serde_json::json!({ "mode": "relative" }),
                     serde_json::json!({}),
                 )]),
@@ -6985,7 +7041,10 @@ mod tests {
         apply(
             &db,
             2,
-            &stamped(non_atomic(vec![created(1, "metrics", false, 1_000)]), None),
+            &stamped(
+                non_atomic(vec![created(1, "metrics", false, Some(1_000))]),
+                None,
+            ),
         );
         let message = stamped(
             Bundle::new(
@@ -6994,7 +7053,7 @@ mod tests {
                     recalculating(
                         15,
                         "metrics",
-                        3_000,
+                        Some(3_000),
                         serde_json::json!({ "mode": "relative" }),
                         serde_json::json!({}),
                     ),
@@ -7020,7 +7079,7 @@ mod tests {
         apply(
             &db,
             2,
-            &stamped(non_atomic(vec![created(1, "orders", false, FOREVER)]), None),
+            &stamped(non_atomic(vec![created(1, "orders", false, None)]), None),
         );
         apply(
             &db,
@@ -7048,7 +7107,7 @@ mod tests {
                 non_atomic(vec![recalculating(
                     15,
                     "orders",
-                    FOREVER,
+                    None,
                     serde_json::json!({ "mode": "absolute", "deleteAfter": INGESTED_AT + 50_000 }),
                     serde_json::json!({}),
                 )]),
@@ -7074,7 +7133,7 @@ mod tests {
         apply(
             &db,
             2,
-            &stamped(non_atomic(vec![created(1, "orders", false, FOREVER)]), None),
+            &stamped(non_atomic(vec![created(1, "orders", false, None)]), None),
         );
         apply(
             &db,
@@ -7099,7 +7158,7 @@ mod tests {
                 non_atomic(vec![recalculating(
                     15,
                     "orders",
-                    FOREVER,
+                    None,
                     serde_json::json!({ "mode": "absolute", "deleteAfter": 7 }),
                     serde_json::json!({}),
                 )]),
@@ -7138,7 +7197,7 @@ mod tests {
             2,
             &stamped(
                 non_atomic(vec![
-                    created(1, "orders", false, FOREVER),
+                    created(1, "orders", false, None),
                     event(&id(10), "orders", "e"),
                 ]),
                 None,
@@ -7157,7 +7216,7 @@ mod tests {
     /// duplicate.
     #[test]
     fn a_recalculation_that_does_not_apply_records_nothing() {
-        let db = store_with_widgets(FOREVER);
+        let db = store_with_widgets(None);
         let outcomes = apply_parts(
             &db,
             2,
@@ -7165,14 +7224,14 @@ mod tests {
                 recalculating(
                     15,
                     "orders",
-                    FOREVER,
+                    None,
                     serde_json::json!({ "mode": "absolute", "tombstonePurgeAfter": 1 }),
                     serde_json::json!({}),
                 ),
                 recalculating(
                     16,
                     topic::REGISTRY_TYPE,
-                    FOREVER,
+                    None,
                     serde_json::json!({ "mode": "relative" }),
                     serde_json::json!({}),
                 ),
@@ -7189,7 +7248,7 @@ mod tests {
             recalculating(
                 17,
                 "orders",
-                FOREVER,
+                None,
                 serde_json::json!({ "mode": "relative" }),
                 serde_json::json!({}),
             )
@@ -7204,7 +7263,7 @@ mod tests {
     /// tombstone that the TTL time check leaves.
     #[test]
     fn projection_rows_record_the_entry_that_wrote_them() {
-        let db = store_with_widgets_and_tombstone_ttl(100, FOREVER);
+        let db = store_with_widgets_and_tombstone_ttl(Some(100), None);
         apply_announcing(
             &db,
             2,
@@ -7248,7 +7307,7 @@ mod tests {
     /// governing TTL.
     #[test]
     fn a_relative_recalculation_recomputes_projection_rows_and_tombstones() {
-        let db = store_with_widgets_and_tombstone_ttl(60_000, 5_000);
+        let db = store_with_widgets_and_tombstone_ttl(Some(60_000), Some(5_000));
         apply_announcing(
             &db,
             2,
@@ -7269,7 +7328,7 @@ mod tests {
             vec![recalculating(
                 15,
                 "widgets",
-                10_000,
+                Some(10_000),
                 serde_json::json!({ "mode": "relative" }),
                 serde_json::json!({ "tombstoneTtl": "PT2S" }),
             )],
@@ -7304,7 +7363,7 @@ mod tests {
     /// raises it to 7_000 without touching the tombstone, so only the recalculation can move it.
     #[test]
     fn a_relative_recalculation_keeps_the_current_tombstone_ttl() {
-        let db = store_with_widgets_and_tombstone_ttl(60_000, 5_000);
+        let db = store_with_widgets_and_tombstone_ttl(Some(60_000), Some(5_000));
         apply_parts(&db, 2, vec![upserted(10, 1, "{}")]);
         apply_announcing(
             &db,
@@ -7335,7 +7394,7 @@ mod tests {
             vec![recalculating(
                 15,
                 "widgets",
-                10_000,
+                Some(10_000),
                 serde_json::json!({ "mode": "relative" }),
                 serde_json::json!({}),
             )],
@@ -7361,7 +7420,7 @@ mod tests {
     /// after it, a later part of the same entry included, keep the TTL they were written with.
     #[test]
     fn an_absolute_recalculation_sets_projection_rows_and_tombstones() {
-        let db = store_with_widgets_and_tombstone_ttl(60_000, 5_000);
+        let db = store_with_widgets_and_tombstone_ttl(Some(60_000), Some(5_000));
         apply_parts(&db, 2, vec![upserted(10, 1, "{}"), upserted(11, 1, "{}")]);
         apply_parts(&db, 3, vec![deleted(11, 2)]);
         apply_parts(
@@ -7372,7 +7431,7 @@ mod tests {
                 recalculating(
                     15,
                     "widgets",
-                    60_000,
+                    Some(60_000),
                     serde_json::json!({ "mode": "absolute", "deleteAfter": 777 }),
                     serde_json::json!({}),
                 ),
@@ -7412,7 +7471,7 @@ mod tests {
             vec![recalculating(
                 16,
                 "widgets",
-                60_000,
+                Some(60_000),
                 serde_json::json!({ "mode": "absolute", "tombstonePurgeAfter": 888 }),
                 serde_json::json!({}),
             )],
@@ -7438,7 +7497,7 @@ mod tests {
             vec![recalculating(
                 18,
                 "widgets",
-                60_000,
+                Some(60_000),
                 serde_json::json!({
                     "mode": "absolute",
                     "deleteAfter": 999,
@@ -7476,7 +7535,7 @@ mod tests {
     /// that its TTL chunk gave it, while the live events get the new value.
     #[test]
     fn a_recalculation_leaves_event_tombstones_alone() {
-        let db = store_with_orders(100, 5_000);
+        let db = store_with_orders(Some(100), Some(5_000));
         apply(
             &db,
             2,
@@ -7505,7 +7564,7 @@ mod tests {
             vec![recalculating(
                 15,
                 "orders",
-                100,
+                Some(100),
                 serde_json::json!({ "mode": "absolute", "deleteAfter": 7 }),
                 serde_json::json!({}),
             )],

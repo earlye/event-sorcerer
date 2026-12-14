@@ -76,7 +76,7 @@ The reasons:
   per node in the `health` projection type, keyed by node id. Each time it becomes active it
   declares `health` with `topic.created { asProjection: true }` and `ttl` and
   `tombstoneTtl` both `null`, if the registry has no row for it yet. So its rows
-  and tombstones are in effect never evicted, unless `health` was already declared with other
+  and tombstones are never evicted, unless `health` was already declared with other
   TTLs. A row is written only when a node's health changes, so a TTL could delete the only
   row of a node that stays healthy. A node that leaves the membership gets a tombstone
   instead of a row. Projection types need the topic registry, so a group whose bootstrap

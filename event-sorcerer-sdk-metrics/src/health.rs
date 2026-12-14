@@ -8,8 +8,8 @@
 //!
 //! - when the registry has no row for it, the projector submits
 //!   `topic.created { name: "metrics.health", asProjection: true }` on the group-topic, with
-//!   `ttl` and `tombstoneTtl` both `null` (never), so that rows and tombstones are in
-//!   effect never evicted, and looks again;
+//!   `ttl` and `tombstoneTtl` both `null` (never), so that rows and tombstones are
+//!   never evicted, and looks again;
 //! - when the group has no registry, or `metrics.health` is a plain topic, it logs one warning and
 //!   writes nothing until it next becomes active. Only a group's first application entry can
 //!   declare the registry, so a group bootstrapped without one never has a `metrics.health`
@@ -187,7 +187,7 @@ pub fn tombstone(node_id: NodeId, deleted_by: Uuid, source_index: u64) -> Part<'
 }
 
 /// The `topic.created` that declares `metrics.health` as a projection type in `group_id`, whose
-/// rows and tombstones are in effect never evicted.
+/// rows and tombstones are never evicted.
 fn health_declaration(group_id: GroupId) -> Part<'static> {
     let body = TopicCreatedBody {
         name: HEALTH_TOPIC.to_string(),

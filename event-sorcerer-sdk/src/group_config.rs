@@ -136,7 +136,7 @@ pub fn check_value(key: &str, value: &str) -> Result<(), String> {
         let ttl = duration::parse_nullable(value).map_err(|e| {
             format!("{key} must be an ISO 8601 duration such as P90D, or null, got {value:?}: {e}")
         })?;
-        duration::check_ttl(key, ttl)?;
+        duration::check_ttl_or_never(key, ttl)?;
     }
     if key == UNSTORED_PART_RETENTION_KEY {
         let retention = duration::parse(value).map_err(|e| {

@@ -1623,8 +1623,14 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
     let mode: String = row.get(5)?;
     let target = match RecalcMode::parse(&mode) {
         Some(RecalcMode::Relative) => RecalcTarget::Relative {
-            ttl: nullable_int_at(row, 6)?.map(duration_of_millis),
-            tombstone_ttl: nullable_int_at(row, 7)?.map(duration_of_millis),
+            ttl: nullable_int_at(row, 6)?
+                .map(|millis| duration_of_millis(millis, "ttl_millis"))
+                .transpose()
+                .map_err(|why| recalc_conversion(&why))?,
+            tombstone_ttl: nullable_int_at(row, 7)?
+                .map(|millis| duration_of_millis(millis, "tombstone_ttl_millis"))
+                .transpose()
+                .map_err(|why| recalc_conversion(&why))?,
         },
         Some(RecalcMode::Absolute) => RecalcTarget::Absolute {
             delete_after: nullable_int_at(row, 8)?,
@@ -1665,9 +1671,12 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
     })
 }
 
-/// A stored TTL in milliseconds, which is never negative.
-fn duration_of_millis(millis: i64) -> Duration {
-    Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+/// A stored TTL in milliseconds. A negative value is an error that names `column`, because
+/// reading it as zero would make the recalculation expire everything at once.
+fn duration_of_millis(millis: i64, column: &str) -> Result<Duration, String> {
+    u64::try_from(millis)
+        .map(Duration::from_millis)
+        .map_err(|_| format!("{column} is negative: {millis}"))
 }
 
 fn nullable_text(value: Option<&str>) -> Value {

@@ -4612,7 +4612,7 @@ async fn every_member_reports_metrics_and_the_leader_projects_their_health() {
     assert_eq!(
         (entry.ttl, entry.tombstone_ttl),
         (None, None),
-        "health is declared with rows and tombstones that are in effect never evicted"
+        "health is declared with rows and tombstones that are never evicted"
     );
     assert!(
         !leader()

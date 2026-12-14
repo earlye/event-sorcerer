@@ -47,7 +47,7 @@ compatibility period.
   holds everywhere: never is written as an explicit `null` (the literal
   text `null` in headers, flags and env vars), and a missing value is an
   error. This replaces the documented "absent `es-ttl` is infinity" and
-  "absent `es-governing-ttl` is unlimited" (`vision.md:1847`, `:1880`),
+  "absent `es-governing-ttl` is unlimited" (`vision.md:1847@04926b8`, `vision.md:1880@04926b8`),
   which must be rewritten.
 - **Units.** Accept `W` (7 days), `D` (24 hours), `H`, `M` (minutes,
   after `T`) and `S`. Reject years and months with a clear error.
@@ -92,7 +92,7 @@ compatibility period.
   (`PT0.5S`), with `.` as the separator, down to millisecond precision.
   Reject anything finer (`PT0.0005S`) with an error; never round.
   Microseconds were considered and declined: timestamps and stored
-  durations are integer milliseconds (`CONTEXT.md:495`, `vision.md:168`),
+  durations are integer milliseconds (`CONTEXT.md:495@04926b8`, `vision.md:168@04926b8`),
   so finer input would have nothing to act on. The rule can be relaxed
   later if timestamps ever move to microseconds.
 - Q: Field and flag names? — A: Hard rename, no compatibility: `ttlMillis`

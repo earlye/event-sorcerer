@@ -370,8 +370,23 @@ pub struct EventBuilder<K> {
     extra: Headers<'static>,
     links: BTreeMap<String, String>,
     body: Vec<u8>,
-    ttl: Option<Duration>,
+    /// `None` until [`EventBuilder::ttl`] is called; then `Some(None)` for never, or
+    /// `Some(Some(duration))`.
+    ttl: Option<Option<Duration>>,
 }
+
+/// [`EventBuilder::build`] was called on an event that needs an `es-ttl`, before the builder was
+/// given one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissingTtl;
+
+impl fmt::Display for MissingTtl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the event has no ttl: call `ttl(Some(duration))`, or `ttl(None)` for never")
+    }
+}
+
+impl std::error::Error for MissingTtl {}
 
 impl<K: LogKind> EventBuilder<K> {
     fn new(kind: K, topic: String) -> EventBuilder<K> {
@@ -387,12 +402,13 @@ impl<K: LogKind> EventBuilder<K> {
     }
 
     /// Sets the retention that the event asks for, from its ingestion, which is sent as the
-    /// `es-ttl` header in ISO 8601 form. `None` asks for no retention and is sent as the text
-    /// `null`; the group's governing TTL and the topic's TTL still apply. Without this call the
-    /// event is built as if `None` had been given, because the server requires the header on
-    /// every event. It has no effect on a projection write, which may not carry `es-ttl`.
+    /// `es-ttl` header in ISO 8601 form. `None` asks for no retention limit ("never") and is
+    /// sent as the text `null`; the group's governing TTL and the topic's TTL still apply. The
+    /// server requires the header on every event, so [`EventBuilder::build`] returns
+    /// [`MissingTtl`] if this was never called. A projection write needs no ttl, because it may
+    /// not carry `es-ttl`, and any value given to it is ignored.
     pub fn ttl(mut self, ttl: Option<Duration>) -> EventBuilder<K> {
-        self.ttl = ttl;
+        self.ttl = Some(ttl);
         self
     }
 
@@ -423,14 +439,18 @@ impl<K: LogKind> EventBuilder<K> {
     }
 
     /// The event. Its `es-id` is the one given to [`EventBuilder::id`], or else a fresh UUIDv7.
-    pub fn build(self) -> LogEvent<K> {
+    ///
+    /// Fails with [`MissingTtl`] if [`EventBuilder::ttl`] was never called, except on a
+    /// projection write.
+    pub fn build(self) -> Result<LogEvent<K>, MissingTtl> {
         let id = self.id.unwrap_or_else(Uuid::now_v7);
         let mut headers = Headers::new();
         headers.push(wire::ES_EVENT_KIND, self.kind.name().to_string());
         headers.push(wire::ES_ID, id.to_string());
         headers.push(wire::ES_TOPIC, self.topic);
         if !wire::topic::is_projection_entry(self.kind.name()) {
-            headers.push(wire::ES_TTL, wire::duration::format_nullable(self.ttl));
+            let ttl = self.ttl.ok_or(MissingTtl)?;
+            headers.push(wire::ES_TTL, wire::duration::format_nullable(ttl));
         }
         for (name, value) in self.extra.iter() {
             headers.push(name.to_string(), value.to_string());
@@ -439,13 +459,13 @@ impl<K: LogKind> EventBuilder<K> {
             let links = serde_json::to_string(&self.links).expect("a string map serializes");
             headers.push(wire::ES_LINKS, links);
         }
-        LogEvent {
+        Ok(LogEvent {
             kind: self.kind,
             id,
             headers,
             body: self.body,
             log: LogFields::default(),
-        }
+        })
     }
 }
 
@@ -536,9 +556,11 @@ impl AckOrNack {
             AckOrNack::Ack => SystemKind::Ack,
             AckOrNack::Nack => SystemKind::Nack,
         };
-        let mut builder = system_event(kind, ACKS_TOPIC).link(ACKED_LINK, acked);
+        let mut builder = system_event(kind, ACKS_TOPIC)
+            .ttl(None)
+            .link(ACKED_LINK, acked);
         builder.extra.push(wire::ES_CONSUMER, consumer.to_string());
-        builder.build().into()
+        builder.build().expect("an ack has its ttl").into()
     }
 }
 
@@ -558,7 +580,9 @@ mod tests {
             .id(id)
             .link("cause", target)
             .body(b"{}".to_vec())
-            .build();
+            .ttl(None)
+            .build()
+            .expect("a built event");
         assert_eq!(built.kind().as_str(), "order.placed");
         assert_eq!(built.id(), id);
         assert_eq!(built.topic(), "orders");
@@ -583,24 +607,37 @@ mod tests {
     fn a_built_event_asks_for_its_ttl_as_an_iso_8601_duration() {
         let built = event(kind("k"), "t")
             .ttl(Some(Duration::from_secs(90)))
-            .build();
+            .build()
+            .expect("a built event");
         assert_eq!(built.headers().get(wire::ES_TTL), Some("PT1M30S"));
+    }
+
+    #[test]
+    fn an_event_whose_ttl_was_never_set_does_not_build() {
+        assert_eq!(event(kind("k"), "t").build().unwrap_err(), MissingTtl);
+        assert_eq!(
+            system_event(SystemKind::Ack, "t").build().unwrap_err(),
+            MissingTtl
+        );
     }
 
     #[test]
     fn a_projection_write_carries_no_es_ttl() {
         let upsert = project_event("p", Uuid::now_v7(), 1)
             .ttl(Some(Duration::from_secs(1)))
-            .build();
+            .build()
+            .expect("a projection write");
         assert!(!upsert.headers().contains(wire::ES_TTL));
-        let delete = delete_projection_entry("p", Uuid::now_v7(), 1, Uuid::now_v7()).build();
+        let delete = delete_projection_entry("p", Uuid::now_v7(), 1, Uuid::now_v7())
+            .build()
+            .expect("a projection write");
         assert!(!delete.headers().contains(wire::ES_TTL));
     }
 
     #[test]
     fn a_built_event_without_an_id_gets_a_fresh_one() {
-        let first = event(kind("k"), "t").build();
-        let second = event(kind("k"), "t").build();
+        let first = event(kind("k"), "t").ttl(None).build().expect("built");
+        let second = event(kind("k"), "t").ttl(None).build().expect("built");
         assert_ne!(first.id(), second.id());
         assert_eq!(first.id().get_version_num(), 7);
         assert!(!first.headers().contains(wire::ES_LINKS));
@@ -609,14 +646,19 @@ mod tests {
     #[test]
     fn projection_writes_carry_the_headers_that_gate_one_needs() {
         let entity = Uuid::now_v7();
-        let upsert = project_event("widgets", entity, 7).body("{}").build();
+        let upsert = project_event("widgets", entity, 7)
+            .body("{}")
+            .build()
+            .expect("a projection write");
         assert_eq!(*upsert.kind(), SystemKind::ProjectionEntryUpserted);
         assert_eq!(upsert.id(), entity);
         assert_eq!(upsert.topic(), "widgets");
         assert_eq!(upsert.headers().get(wire::ES_SOURCE_INDEX), Some("7"));
 
         let cause = Uuid::now_v7();
-        let delete = delete_projection_entry("widgets", entity, 9, cause).build();
+        let delete = delete_projection_entry("widgets", entity, 9, cause)
+            .build()
+            .expect("a projection write");
         assert_eq!(*delete.kind(), SystemKind::ProjectionEntryDeleted);
         assert_eq!(delete.headers().get(wire::ES_SOURCE_INDEX), Some("9"));
         let cause = cause.to_string();
@@ -664,7 +706,7 @@ mod tests {
 
     #[test]
     fn only_a_meta_event_fails_to_become_publishable() {
-        let user = event(kind("k"), "t").build();
+        let user = event(kind("k"), "t").ttl(None).build().expect("built");
         assert_eq!(
             Publishable::try_from(Event::User(user.clone())),
             Ok(Publishable::User(user))

@@ -144,7 +144,7 @@
 //! out, so a subscriber hears of a delete from the feed, or else from the row's absence from the
 //! next current rows. A delete is sent even for an entity that the subscriber never received,
 //! because a delete of an id with no row leaves a tombstone too. A type whose tombstone TTL is
-//! `0` keeps no tombstones: a delete that wins the guard removes the row, and is sent all the
+//! `PT0S` keeps no tombstones: a delete that wins the guard removes the row, and is sent all the
 //! same.
 //!
 //! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, or is

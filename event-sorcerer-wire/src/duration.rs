@@ -37,10 +37,10 @@ pub const NEVER: &str = "null";
 
 /// The largest retention a TTL may name: a thousand years.
 ///
-/// Not an opinion about how long an event should live: a retention beyond this is
-/// indistinguishable from never, which is written `null`. It exists so that `ingestion_time +
-/// ttl` cannot overflow where the arithmetic happens, so that a caller who fat-fingers a
-/// retention hears about it on the connection.
+/// A retention beyond this is indistinguishable from never, which is written `null`, so the limit
+/// is not an opinion about how long an event should live. It exists so that `ingestion_time +
+/// ttl` cannot overflow where the arithmetic happens, and so that a caller who mistypes a
+/// retention is told so on the connection.
 pub const MAX_TTL: Duration = Duration::from_secs(1_000 * 365 * 24 * 60 * 60);
 
 /// Why a string is not an accepted duration.
@@ -50,7 +50,7 @@ pub enum DurationError {
     Malformed(String),
     /// The text uses years or months.
     CalendarUnit(char),
-    /// The seconds fraction has digits below a millisecond.
+    /// The seconds fraction has more than three digits.
     SubMillisecond,
     /// The duration is larger than the largest representable number of milliseconds.
     Overflow,
@@ -70,7 +70,7 @@ impl fmt::Display for DurationError {
                  after the T, as in PT5M)",
             ),
             Self::SubMillisecond => f.write_str(
-                "durations have millisecond precision; the seconds have a finer fraction",
+                "the seconds fraction has more than three digits, which is finer than a millisecond",
             ),
             Self::Overflow => f.write_str("the duration is too large"),
         }
@@ -256,16 +256,26 @@ pub fn format_nullable(duration: Option<Duration>) -> String {
     duration.map_or_else(|| NEVER.to_string(), format)
 }
 
-/// Checks that a TTL is no larger than [`MAX_TTL`]. `field` names it in the error.
+/// Checks that a TTL is no larger than [`MAX_TTL`]. `field` names it in the error, which does
+/// not offer `null`, so that it fits a key that refuses it. A caller that accepts `null` uses
+/// [`check_ttl_or_never`].
 pub fn check_ttl(field: &str, ttl: Option<Duration>) -> Result<(), String> {
     match ttl {
         Some(ttl) if ttl > MAX_TTL => Err(format!(
-            "{field} must be at most {}, or null for never, got {}",
+            "{field} must be at most {}, got {}",
             format(MAX_TTL),
             format(ttl)
         )),
         _ => Ok(()),
     }
+}
+
+/// [`check_ttl`] for a field that accepts `null`: its error adds "or null for never".
+pub fn check_ttl_or_never(field: &str, ttl: Option<Duration>) -> Result<(), String> {
+    check_ttl(field, ttl).map_err(|e| {
+        let (limit, got) = e.split_once(", got ").unwrap_or((&e, ""));
+        format!("{limit}, or null for never, got {got}")
+    })
 }
 
 /// `Duration` as the whole milliseconds of `duration`, which [`MAX_TTL`] keeps within `i64`.
@@ -546,6 +556,9 @@ mod tests {
         assert_eq!(check_ttl("ttl", Some(MAX_TTL)), Ok(()));
         let error = check_ttl("ttl", Some(MAX_TTL + ms(1))).expect_err("over the cap");
         assert!(error.contains("ttl"), "{error}");
+        assert!(!error.contains("null"), "{error}");
+        let error = check_ttl_or_never("ttl", Some(MAX_TTL + ms(1))).expect_err("over the cap");
+        assert!(error.contains("or null for never, got"), "{error}");
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
