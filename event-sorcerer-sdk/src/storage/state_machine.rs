@@ -506,9 +506,20 @@ impl StateMachineStore {
         let Ok(_receiving) = self.receiving.clone().try_lock_owned() else {
             return Ok(None);
         };
+        // Most passes find nothing stale. Check through a read, so that they issue no BEGIN and
+        // no ROLLBACK.
+        let stale = {
+            let conn = self.db.read().await?;
+            read_residue(&conn).map_err(unbox)?.staging_is_stale()
+        };
+        if !stale {
+            return Ok(None);
+        }
         let tx = self.db.begin().await?;
+        // The state can change between the read and the begin.
         let residue = read_residue(&tx).map_err(unbox)?;
         if !residue.staging_is_stale() {
+            tx.rollback()?;
             return Ok(None);
         }
         event_store::clear_staging(&tx)?;
@@ -697,6 +708,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let tx = self.db.begin().await.map_err(to_io)?;
         let staged = read_staged(&tx).map_err(unbox)?;
         if staged.map(|staged| staged.id) != Some(received.id) {
+            tx.rollback().map_err(to_io)?;
             return Err(to_io(std::io::Error::other(format!(
                 "checkpoint {} is no longer staged ({staged:?} is)",
                 received.id
