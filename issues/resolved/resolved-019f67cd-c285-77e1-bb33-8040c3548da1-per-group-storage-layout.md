@@ -197,6 +197,17 @@ deterministic: every replica reads identical topic/authz state at the
 same log index, so an apply-time rejection is a consistent decision
 rather than a divergence.
 
+## Resolution (2026-12-13)
+
+Closed without code. Everything this issue left open has been built under other issues:
+
+- One turso file per group with `es_raft_log`, `es_raft_log_meta`, `es_raft_state_machine_meta` and the shared `es_events` table: `resolved-01a0c5c3-e521-73b1-a208-57373c478240-single-turso-db-per-group.md`.
+- Topic and projection-type metadata as an Atomic-tier projection (`es.topics`, written inside `apply()` by `storage/registry.rs` and `storage/demux.rs`): ADR 0010, ADR 0013 and `resolved-01a214ba-...-topic-registry-and-ttl-recalculation.md`.
+- `{type-id}_projections` tables and `projection-entry.upserted` / `.deleted` handling (`storage/projection.rs`, `storage/demux.rs`), including the per-type `consensus: bypass` opt-out: `resolved-019f6761-6de9-...-projections-api.md`, `resolved-01a23f8a-...-per-type-consensus-bypass.md`.
+- The per-topic `{topic-id}_events` demux was dropped by ADR 0004. Eviction is log-driven: `resolved-01a09fd3-9df9-7cad-be81-362474e168a1-ttl-eviction-determinism.md`.
+
+The "Relevant files" and "Next steps" sections below describe the state before that work and are kept as history.
+
 ## Relevant files
 
 - `event-sorcerer-sdk/src/storage/log.rs`, `state_machine.rs`,

@@ -39,11 +39,11 @@ identity to be a conjunction across two independently-wipeable stores.
 
 ## Relationship to the per-group storage layout issue
 
-`issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+`issues/resolved-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
 already made the one-file decision. Its Context section records that it began as
 exactly this question — "What started as 'does a group's log and state
 machine need separate files' grew into a full per-group storage
-design" — and its `issue-019f67cd-...-per-group-storage-layout.md#one-file-per-group-many-tables` paragraph settles it:
+design" — and its `resolved-019f67cd-...-per-group-storage-layout.md#one-file-per-group-many-tables` paragraph settles it:
 
 > **Storage layout: one shared turso file per group, many tables, not
 > one file per topic/type.** Considered and rejected: physically
@@ -566,7 +566,7 @@ are both gitignored (`.gitignore:3-4@9bb6cdb`). There is no installed base.
   schema-presence check no longer depends on the fork policy alone; we
   keep the policy as a second layer of defence (see Open path).
 - Precedes
-  `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+  `issues/resolved-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   (grill Q11).
 
 ## Grill Log

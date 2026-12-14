@@ -271,7 +271,7 @@ holds. Three fall out:
 - Q: Should this issue's scope include "topics"? — A: No. Topic
   tagging of events belongs to `events-api`; per-topic/per-projection
   storage layout and compaction became its own large design thread,
-  spun out as `issue-019f67cd-...-per-group-storage-layout.md`; topic
+  spun out as `resolved-019f67cd-...-per-group-storage-layout.md`; topic
   metadata (name, RBAC) is a projection type, covered there and in
   `projections-api`. This issue was renamed from "Groups/topics data
   model" to "Multi-group instantiation & routing" to reflect that —

@@ -457,7 +457,7 @@ rejected. This section is the scope of the fix.
   refutes itself — it cites `vision.md`'s "one file per group" framing
   and then does "one file per store, per node", while `vision.md#one-file-per-group-matches-8245`
   says "one file per group matches cleanly" (quoted forward into ADR
-  0004). `issue-019f67cd-...-per-group-storage-layout.md#one-file-per-group-many-tables` has
+  0004). `resolved-019f67cd-...-per-group-storage-layout.md#one-file-per-group-many-tables` has
   already decided on "one shared turso file per group, many tables",
   explicitly rejecting physically separate files for losing cross-table
   atomicity, and lists these three files as "to be superseded".
@@ -473,7 +473,7 @@ rejected. This section is the scope of the fix.
   `replace_all` included. Two connections to one file needs
   `PRAGMA journal_mode = mvcc` and `BEGIN CONCURRENT`, which is
   upstream-experimental and is why the turso-conformance crate exists
-  (ADR 0003). That is `issue-019f67cd`'s problem.
+  (ADR 0003). That is `resolved-019f67cd`'s problem.
 
   <a name="independent-fates"></a>
   The split has one genuine virtue nobody wrote down: independent

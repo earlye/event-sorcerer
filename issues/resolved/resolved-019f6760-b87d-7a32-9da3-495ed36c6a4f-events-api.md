@@ -26,7 +26,7 @@ first, since every route here is `{group}`-scoped.
 
 Per-topic storage (how a published event actually gets demuxed into a
 durable, TTL-governed table) is designed in
-`issue-019f67cd-...-per-group-storage-layout.md` — this issue owns the
+`resolved-019f67cd-...-per-group-storage-layout.md` — this issue owns the
 wire-level event shape (type, payload, identity, topic tag); that one
 owns where it's stored.
 
