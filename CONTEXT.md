@@ -58,20 +58,20 @@ so a topic comes into existence by being published to. **As registry
 metadata** it is a row in the **topic registry**, the reserved
 `es.topics` projection that `topic.created` and `topic.changed`
 maintain. The row carries the topic's name, whether it is a projection
-type, its `ttlMillis` and `tombstoneTtlMillis`, and for a projection
-type whether its writes bypass consensus. Both TTLs are required on
-every topic: a `topic.created` without either is Rejected, and
-`topic.changed` cannot remove either. There is no "never" value; a very
-large value, up to `i64::MAX`, means "in effect never" for the topic
-itself (an event's `es-ttl` or the governing TTL can still expire it),
-and every sum with a TTL saturates. A topic that a publish auto-creates
-gets `ttlMillis = i64::MAX` and `tombstoneTtlMillis = 0` (ADR 0023).
+type, its `ttl` and `tombstoneTtl` (ISO 8601 durations, ADR 0026), and
+for a projection type whether its writes bypass consensus. Both TTLs
+are required on every topic: a `topic.created` without either is
+Rejected, and `topic.changed` cannot leave `ttl` out. Never is an
+explicit `null`: `ttl: null` means that the topic itself does not
+expire its events or rows (an event's `es-ttl` or the governing TTL can
+still expire it). A topic that a publish auto-creates gets `ttl = null`
+and `tombstoneTtl = PT0S` (ADR 0023).
 The first sense needs no bootstrap. The second does: only the group's
 first application entry, normally its bootstrap bundle, can declare
 the registry, and a group whose first entry does not declare it never
 has registry rows (ADR 0013).
 A `topic.created` for a topic that already has a row is Applied as a
-no-op when its `asProjection`, `ttlMillis`, `tombstoneTtlMillis` and
+no-op when its `asProjection`, `ttl`, `tombstoneTtl` and
 `consensus` match the row exactly. Nothing is stored and the row does
 not change. One whose attributes differ is Rejected; `topic.changed` is
 how a topic's TTLs change. So a writer can declare its topic each time
@@ -201,14 +201,14 @@ _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 **Tombstone**:
 What is left of a projection row that has been deleted or has expired,
 or of an event that has expired, until its topic's
-`tombstoneTtlMillis` runs out. Readers never see a tombstone;
-checkpoints carry it. A topic whose
-`tombstoneTtlMillis` is `0` keeps none: the row or event is removed
+`tombstoneTtl` runs out (never, when it is `null`). Readers never see a
+tombstone; checkpoints carry it. A topic whose
+`tombstoneTtl` is `PT0S` keeps none: the row or event is removed
 outright.
 For a projection row, a `projection-entry.deleted` leaves the delete's
 `es-source-index` and `es-deleted-by`, with no body and no headers,
 except `es-consensus: bypass` when the delete was a **Bypassed
-write**. A row that passes its type's `ttlMillis` becomes one too,
+write**. A row that passes its type's `ttl` becomes one too,
 keeping the row's own `es-source-index`, with `ES_TTL_TIME_CHECK` as
 its `es-deleted-by` (ADR 0018). The tombstone lets the ordering guard
 refuse a stale upsert that arrives after the delete or the expiry.
@@ -217,7 +217,7 @@ tombstone: it keeps the event's id, position, topic, kind and ingestion
 stamp, with `ES_TTL_TIME_CHECK` as its `deleted_by`; its bytes are
 shredded, its headers cleared and its link edges deleted. The
 tombstone keeps dedup refusing the event's id, so the dedup window is
-the event's retention plus its topic's `tombstoneTtlMillis`
+the event's retention plus its topic's `tombstoneTtl`
 (ADR 0023). An event that a chain purge evicts leaves no tombstone, so
 its id is free to arrive again at once.
 
@@ -284,7 +284,7 @@ them, the client's message with the leader's stamp headers in front,
 one row per log index. A stored event points into its bundle's row by
 byte range instead of holding its own copy of the body. The row lives
 until no event is stored in it and the retention for its unstored
-parts (the group config key `unstored-part-retention-millis`) has
+parts (the group config key `unstored-part-retention`, an ISO 8601 duration) has
 passed or is unset
 (`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`).
 

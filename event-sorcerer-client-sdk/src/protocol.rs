@@ -357,7 +357,9 @@ mod tests {
     fn user(kind: &str) -> Publishable {
         event(UserKind::new(kind).expect("a user kind"), "t")
             .body("x")
+            .ttl(None)
             .build()
+            .expect("a built event")
             .into()
     }
 
@@ -384,7 +386,10 @@ mod tests {
     fn several_events_are_published_as_one_envelope() {
         let events = vec![
             user("a"),
-            project_event("widgets", Uuid::now_v7(), 3).build().into(),
+            project_event("widgets", Uuid::now_v7(), 3)
+                .build()
+                .expect("a projection write")
+                .into(),
         ];
         let doc = Document::parse(&publish_document("r2", group(), &events)).expect("a document");
         let mut headers = Headers::new();

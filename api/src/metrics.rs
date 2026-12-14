@@ -254,7 +254,7 @@ pub struct GroupMetrics {
 }
 
 /// Starts, for `node`'s group, the emitter (sampling every `interval`, and stamping `sample_ttl`
-/// on each sample as its `es-ttl` unless it is `None`) and, as `health` says, the health
+/// on each sample as its `es-ttl`, which is `null` for `None`) and, as `health` says, the health
 /// projector: always for [`HealthProjector::On`], only while `node` leads for
 /// [`HealthProjector::WhenLeader`], and not at all for [`HealthProjector::Off`].
 ///

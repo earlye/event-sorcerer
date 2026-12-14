@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Parser;
+use event_sorcerer_sdk::bundle::duration;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::RaftTimeouts;
@@ -11,10 +13,10 @@ use event_sorcerer_sdk::RaftTimeouts;
 use crate::metrics::HealthProjector;
 use crate::routes;
 
-/// The default for `--max-bundle-bytes` at a 100 ms `--heartbeat-interval-millis`: 64 MiB, a
+/// The default for `--max-bundle-bytes` at a 100 ms (`PT0.1S`) `--heartbeat-interval`: 64 MiB, a
 /// quarter of the largest bundle measured to replicate. At any other heartbeat the default is
-/// scaled in proportion, by `heartbeat_interval_millis` /
-/// [`DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT_MILLIS`] (see [`Cli::max_bundle_bytes`]),
+/// scaled in proportion, by `heartbeat_interval` /
+/// [`DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT`] (see [`Cli::max_bundle_bytes`]),
 /// because the heartbeat is also the time that each `append_entries` call has to finish. Only the
 /// 100 ms figure was measured; the scaling assumes that the ceiling grows linearly with the time
 /// allowed.
@@ -33,12 +35,39 @@ pub const DEFAULT_MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 /// The heartbeat that [`DEFAULT_MAX_BUNDLE_BYTES`] was measured at, so the heartbeat at which the
 /// default bundle limit is exactly 64 MiB. It is kept apart from the default heartbeat so that
 /// changing that default later does not move the measured point.
-pub const DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT_MILLIS: u64 = 100;
+pub const DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT: Duration = Duration::from_millis(100);
 
 /// The largest value that each timeout flag accepts: one hour. openraft adds these durations to
 /// clock readings and subtracts them from clock readings, and a value far beyond any sensible
 /// timeout can make that arithmetic overflow and panic instead of returning an error.
-const MAX_RAFT_TIMEOUT_MILLIS: u64 = 60 * 60 * 1000;
+const MAX_RAFT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// A flag value that is an ISO 8601 duration such as `PT30S`. `PT0S` is zero.
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    duration::parse(text).map_err(|e| format!("{e}, got {text:?}"))
+}
+
+/// A timeout flag value: an ISO 8601 duration of at least a millisecond and at most
+/// [`MAX_RAFT_TIMEOUT`].
+fn parse_raft_timeout(text: &str) -> Result<Duration, String> {
+    let timeout = parse_duration(text)?;
+    if timeout.as_millis() == 0 || timeout > MAX_RAFT_TIMEOUT {
+        return Err(format!(
+            "must be at least PT0.001S and at most PT1H, got {text:?}"
+        ));
+    }
+    Ok(timeout)
+}
+
+/// A flag value that is an ISO 8601 duration, or the text `null` for never.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention(pub Option<Duration>);
+
+fn parse_retention(text: &str) -> Result<Retention, String> {
+    let ttl = duration::parse_nullable(text).map_err(|e| format!("{e}, got {text:?}"))?;
+    duration::check_ttl_or_never("the retention", ttl)?;
+    Ok(Retention(ttl))
+}
 
 /// One instance, one HTTP server, and one RAFT member per `--group`. `main` reads each group's
 /// member id from that group's storage, or mints one when the storage is fresh.
@@ -94,8 +123,8 @@ pub struct Cli {
     )]
     pub bootstrap_groups: Vec<BootstrapGroup>,
 
-    /// How often the leader sends heartbeats to the other members, in milliseconds. Applies to
-    /// every group.
+    /// How often the leader sends heartbeats to the other members, as an ISO 8601 duration
+    /// (`PT0.1S`). Applies to every group.
     ///
     /// openraft also uses this as the time limit for each `append_entries` call, so it caps the
     /// size of a bundle that can replicate. The default for `--max-bundle-bytes` follows it.
@@ -104,56 +133,56 @@ pub struct Cli {
     /// timeouts are replicated group configuration, every member of a group should be given the
     /// same value: startup checks only this member's own values, and a leader whose heartbeat is
     /// much longer than a follower's election timeouts makes that follower call elections. Must
-    /// be below this member's `--election-timeout-min-millis`, or the node refuses to start.
+    /// be below this member's `--election-timeout-min`, or the node refuses to start.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
         long,
-        env = "EVENT_SORCERER_HEARTBEAT_INTERVAL_MILLIS",
-        default_value_t = RaftTimeouts::DEFAULT.heartbeat_interval_millis,
-        value_parser = clap::value_parser!(u64).range(1..=MAX_RAFT_TIMEOUT_MILLIS),
+        env = "EVENT_SORCERER_HEARTBEAT_INTERVAL",
+        default_value = "PT0.1S",
+        value_parser = parse_raft_timeout,
     )]
-    pub heartbeat_interval_millis: u64,
+    pub heartbeat_interval: Duration,
 
-    /// The lower bound of this member's election timeout, in milliseconds. Applies to every
-    /// group. At startup openraft picks a random election timeout between this and
-    /// `--election-timeout-max-millis` for each group, and keeps it for the life of the process. A follower that has not heard from a leader for
-    /// that long calls an election; one that knows its leader first waits out a lease of
-    /// `--election-timeout-max-millis` as well.
+    /// The lower bound of this member's election timeout, as an ISO 8601 duration (`PT0.3S`).
+    /// Applies to every group. At startup openraft picks a random election timeout between this
+    /// and `--election-timeout-max` for each group, and keeps it for the life of the process. A
+    /// follower that has not heard from a leader for that long calls an election; one that knows
+    /// its leader first waits out a lease of `--election-timeout-max` as well.
     ///
     /// Each member reads its own value; nothing makes the members agree. Until these
     /// timeouts are replicated group configuration, every member of a group should be given the
-    /// same value. Must be above `--heartbeat-interval-millis` and below
-    /// `--election-timeout-max-millis`, or the node refuses to start. Startup checks only this
+    /// same value. Must be above `--heartbeat-interval` and below
+    /// `--election-timeout-max`, or the node refuses to start. Startup checks only this
     /// member's own values, so a leader whose heartbeat is much longer than these timeouts can
     /// still make this member call elections.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
         long,
-        env = "EVENT_SORCERER_ELECTION_TIMEOUT_MIN_MILLIS",
-        default_value_t = RaftTimeouts::DEFAULT.election_timeout_min_millis,
-        value_parser = clap::value_parser!(u64).range(1..=MAX_RAFT_TIMEOUT_MILLIS),
+        env = "EVENT_SORCERER_ELECTION_TIMEOUT_MIN",
+        default_value = "PT0.3S",
+        value_parser = parse_raft_timeout,
     )]
-    pub election_timeout_min_millis: u64,
+    pub election_timeout_min: Duration,
 
-    /// The upper bound of this member's election timeout, in milliseconds (see
-    /// `--election-timeout-min-millis`). Applies to every group. openraft also uses it as the leader lease: a follower
+    /// The upper bound of this member's election timeout, as an ISO 8601 duration (`PT0.6S`; see
+    /// `--election-timeout-min`). Applies to every group. openraft also uses it as the leader lease: a follower
     /// that knows its leader waits this long, plus its election timeout, before it calls an
     /// election.
     ///
     /// Each member reads its own value; nothing makes the members agree. Until these
     /// timeouts are replicated group configuration, every member of a group should be given the
-    /// same value. Must be above `--election-timeout-min-millis`, or the node refuses to start.
+    /// same value. Must be above `--election-timeout-min`, or the node refuses to start.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
         long,
-        env = "EVENT_SORCERER_ELECTION_TIMEOUT_MAX_MILLIS",
-        default_value_t = RaftTimeouts::DEFAULT.election_timeout_max_millis,
-        value_parser = clap::value_parser!(u64).range(1..=MAX_RAFT_TIMEOUT_MILLIS),
+        env = "EVENT_SORCERER_ELECTION_TIMEOUT_MAX",
+        default_value = "PT0.6S",
+        value_parser = parse_raft_timeout,
     )]
-    pub election_timeout_max_millis: u64,
+    pub election_timeout_max: Duration,
 
     /// Largest bundle this node will admit, in bytes. Applies to every group.
     ///
@@ -164,14 +193,14 @@ pub struct Cli {
     /// gets a 413 (`too-large` on the WebSocket) instead.
     ///
     /// The limit exists because replication has a ceiling. openraft uses
-    /// `--heartbeat-interval-millis` as the time limit for each `append_entries` call, and sends
+    /// `--heartbeat-interval` as the time limit for each `append_entries` call, and sends
     /// the entry again when a call runs out of time. A bundle that a follower cannot receive and
     /// append in about that time is sent over and over, and a follower that goes too long
     /// without a complete request calls an election, so the write fails with a 503 or hangs.
     /// So the heartbeat and the speed of the link between members set the ceiling.
     ///
     /// When this flag is not given, the default follows the heartbeat: 64 MiB at 100 ms, scaled
-    /// by `--heartbeat-interval-millis` / 100 (128 MiB at 200 ms, for example). A value given
+    /// by `--heartbeat-interval` / 100 ms (128 MiB at `PT0.2S`, for example). A value given
     /// here wins over that scaling. The 64 MiB figure was measured with members talking over
     /// loopback; on a real network, set this lower. Only the leader enforces this limit, and it is
     /// the leader's heartbeat that sets the ceiling.
@@ -209,30 +238,36 @@ pub struct Cli {
     )]
     pub subscription_lag_limit: u64,
 
-    /// How long past a time `es-meta-until` a WebSocket subscription waits, in milliseconds,
-    /// before it ends without an event stamped after `until`.
+    /// How long past a time `es-meta-until` a WebSocket subscription waits, as an ISO 8601
+    /// duration, before it ends without an event stamped after `until`.
     ///
     /// Such a subscription ends at the first event stamped after `until`, or when this
     /// instance's clock passes `until` plus this grace period, whichever comes first. The grace
     /// period gives an event that was stamped just before `until` time to commit, and covers a
     /// leader clock that runs behind this one; an event slower than that, or a larger clock
-    /// difference, can still be missed. Zero ends the subscription as soon as the clock passes
+    /// difference, can still be missed. `PT0S` ends the subscription as soon as the clock passes
     /// `until`.
     #[arg(
         long,
-        env = "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",
-        default_value_t = routes::DEFAULT_WS_UNTIL_GRACE_MILLIS,
+        env = "EVENT_SORCERER_WS_UNTIL_GRACE",
+        default_value = "PT5S",
+        value_parser = parse_duration,
     )]
-    pub ws_until_grace_millis: u64,
+    pub ws_until_grace: Duration,
 
-    /// How often this node runs a TTL eviction pass for each group, in seconds. Zero disables
-    /// it. Each pass first proposes chunks for the group's ongoing TTL recalculations
+    /// How often this node runs a TTL eviction pass for each group, as an ISO 8601 duration.
+    /// `PT0S` disables it. Each pass first proposes chunks for the group's ongoing TTL recalculations
     /// (`topic.changed { recalculateExisting }`), then its eviction chunks.
     ///
     /// Every member may run the loop; only the leader gets anywhere, since proposing a chunk is
     /// an ordinary write. A follower's pass is refused with `ForwardToLeader` and stays quiet.
-    #[arg(long, env = "EVENT_SORCERER_TTL_INTERVAL_SECS", default_value_t = 30)]
-    pub ttl_interval_secs: u64,
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_TTL_INTERVAL",
+        default_value = "PT30S",
+        value_parser = parse_duration,
+    )]
+    pub ttl_interval: Duration,
 
     /// Rows one eviction chunk may remove, and one TTL recalculation chunk may update. Larger
     /// trades a longer applier stall for fewer log entries; the value is reasoned about but
@@ -250,12 +285,17 @@ pub struct Cli {
     pub ttl_chunk_events: u64,
 
     /// How often this node checks each group for ongoing chain purges (`events.evict_immediately`)
-    /// and proposes chunks for them, in seconds. Zero disables it.
+    /// and proposes chunks for them, as an ISO 8601 duration. `PT0S` disables it.
     ///
     /// Shorter than the TTL interval by default, because a purge is a response to a leak and
     /// an idle pass costs one indexed read. As with TTL, only the leader's pass proposes anything.
-    #[arg(long, env = "EVENT_SORCERER_EVICT_INTERVAL_SECS", default_value_t = 1)]
-    pub evict_interval_secs: u64,
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_EVICT_INTERVAL",
+        default_value = "PT1S",
+        value_parser = parse_duration,
+    )]
+    pub evict_interval: Duration,
 
     /// Events one chain-purge chunk may delete. Bounded like `--ttl-chunk-events`, for the same
     /// reasons.
@@ -267,8 +307,8 @@ pub struct Cli {
     )]
     pub evict_chunk_events: u64,
 
-    /// How often this node samples its own metrics in each group, in seconds. Zero disables
-    /// metrics.
+    /// How often this node samples its own metrics in each group, as an ISO 8601 duration.
+    /// `PT0S` disables metrics.
     ///
     /// Each sample is a `metrics.sampled` event in the group's `metrics.samples` topic. A node also
     /// samples at once when its role, its leader or the membership changes. Where
@@ -287,28 +327,29 @@ pub struct Cli {
     /// default `when-leader` on every node the rows stay up to date.
     #[arg(
         long,
-        env = "EVENT_SORCERER_METRICS_INTERVAL_SECS",
-        default_value_t = 10
+        env = "EVENT_SORCERER_METRICS_INTERVAL",
+        default_value = "PT10S",
+        value_parser = parse_duration,
     )]
-    pub metrics_interval_secs: u64,
+    pub metrics_interval: Duration,
 
-    /// How long each metrics sample is kept, in seconds. Zero stamps no retention on samples, so
-    /// they are kept as long as the group's TTL ceiling allows, which may be forever.
+    /// How long each metrics sample is kept, as an ISO 8601 duration, or the text `null` to
+    /// request no retention, so that samples are kept as long as the group's TTL ceiling allows,
+    /// which may be forever.
     ///
-    /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is 14 days, so that a
+    /// Each `metrics.sampled` event carries this as its `es-ttl`. The default is `P14D`, so that a
     /// group with no TTL ceiling does not keep every sample forever. A ceiling shorter than this
-    /// still applies. The projector declares `metrics.health` with TTLs of `i64::MAX`, so its rows
-    /// do not expire in practice, unless `metrics.health` was already declared with a shorter TTL.
+    /// still applies. The projector declares `metrics.health` with TTLs of `null`, so its rows
+    /// do not expire, unless `metrics.health` was already declared with a shorter TTL.
     /// A row is written only when a node's health changes, so a TTL could delete the only row of
     /// a node that stays healthy.
     #[arg(
         long,
-        env = "EVENT_SORCERER_METRICS_TTL_SECS",
-        default_value_t = 14 * 24 * 60 * 60,
-        value_parser = clap::value_parser!(u64)
-            .range(0..=(event_sorcerer_sdk::bundle::validate::MAX_TTL_MILLIS / 1_000) as u64),
+        env = "EVENT_SORCERER_METRICS_TTL",
+        default_value = "P14D",
+        value_parser = parse_retention,
     )]
-    pub metrics_ttl_secs: u64,
+    pub metrics_ttl: Retention,
 
     /// Where this node runs each group's health projector. `when-leader` (the default) runs it
     /// only while this node leads the group. `on` runs it on this node whatever its role; while
@@ -317,7 +358,7 @@ pub struct Cli {
     /// Several nodes may run the projector at once, for example `on` everywhere, without
     /// fighting over the rows; see "Why several members can run it" in
     /// `event-sorcerer-sdk-metrics/src/health.rs`. With `off` on every node, nothing in the
-    /// cluster keeps the `metrics.health` projection. Ignored when `--metrics-interval-secs` is zero.
+    /// cluster keeps the `metrics.health` projection. Ignored when `--metrics-interval` is `PT0S`.
     #[arg(
         long,
         env = "EVENT_SORCERER_HEALTH_PROJECTOR",
@@ -379,24 +420,23 @@ impl Cli {
     /// The openraft timeouts this node runs with, from the three timeout flags.
     pub fn raft_timeouts(&self) -> RaftTimeouts {
         RaftTimeouts {
-            heartbeat_interval_millis: self.heartbeat_interval_millis,
-            election_timeout_min_millis: self.election_timeout_min_millis,
-            election_timeout_max_millis: self.election_timeout_max_millis,
+            heartbeat_interval: self.heartbeat_interval,
+            election_timeout_min: self.election_timeout_min,
+            election_timeout_max: self.election_timeout_max,
         }
     }
 
     /// The bundle size limit in force: `--max-bundle-bytes` when it is given, and otherwise
-    /// [`DEFAULT_MAX_BUNDLE_BYTES`] scaled by `heartbeat_interval_millis` /
-    /// [`DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT_MILLIS`].
+    /// [`DEFAULT_MAX_BUNDLE_BYTES`] scaled by `heartbeat_interval` /
+    /// [`DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT`].
     ///
     /// The scaling is done in `u128` so that it cannot overflow. A result above `usize::MAX`,
     /// which only a 32-bit target can reach, is clamped to `usize::MAX`. The result is never
     /// zero, because the heartbeat is at least 1 ms and 64 MiB / 100 is well above zero.
     pub fn max_bundle_bytes(&self) -> usize {
         self.max_bundle_bytes.unwrap_or_else(|| {
-            let scaled = DEFAULT_MAX_BUNDLE_BYTES as u128
-                * u128::from(self.heartbeat_interval_millis)
-                / u128::from(DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT_MILLIS);
+            let scaled = DEFAULT_MAX_BUNDLE_BYTES as u128 * self.heartbeat_interval.as_millis()
+                / DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT.as_millis();
             usize::try_from(scaled).unwrap_or(usize::MAX)
         })
     }
@@ -540,15 +580,72 @@ impl FromStr for BootstrapGroup {
     }
 }
 
+/// The environment variables removed when durations became ISO 8601 strings, each with its
+/// replacement.
+const RENAMED_ENV_VARS: [(&str, &str); 8] = [
+    (
+        "EVENT_SORCERER_HEARTBEAT_INTERVAL_MILLIS",
+        "EVENT_SORCERER_HEARTBEAT_INTERVAL",
+    ),
+    (
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MIN_MILLIS",
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MIN",
+    ),
+    (
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MAX_MILLIS",
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MAX",
+    ),
+    (
+        "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",
+        "EVENT_SORCERER_WS_UNTIL_GRACE",
+    ),
+    (
+        "EVENT_SORCERER_METRICS_INTERVAL_SECS",
+        "EVENT_SORCERER_METRICS_INTERVAL",
+    ),
+    (
+        "EVENT_SORCERER_METRICS_TTL_SECS",
+        "EVENT_SORCERER_METRICS_TTL",
+    ),
+    (
+        "EVENT_SORCERER_TTL_INTERVAL_SECS",
+        "EVENT_SORCERER_TTL_INTERVAL",
+    ),
+    (
+        "EVENT_SORCERER_EVICT_INTERVAL_SECS",
+        "EVENT_SORCERER_EVICT_INTERVAL",
+    ),
+];
+
+/// Fails if any of `vars` is one of the [`RENAMED_ENV_VARS`]. `clap` never reads them, so
+/// without this check a leftover value would be ignored and the default would apply. `main`
+/// passes it the process environment.
+pub fn reject_renamed_env_vars(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> anyhow::Result<()> {
+    for (name, _) in vars {
+        if let Some((_, new_name)) = RENAMED_ENV_VARS.iter().find(|(old, _)| *old == name) {
+            anyhow::bail!(
+                "{name} was renamed to {new_name}, whose value is an ISO 8601 duration \
+                 such as PT30S"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::str::FromStr;
+    use std::time::Duration;
 
     use super::BootstrapGroup;
     use super::Cli;
     use super::GroupSpec;
     use super::HealthProjector;
+    use super::Retention;
+    use crate::routes;
     use clap::Parser;
     use event_sorcerer_sdk::RaftTimeouts;
 
@@ -583,20 +680,26 @@ mod tests {
             cli.ttl_chunk_events,
             event_sorcerer_sdk::ttl::DEFAULT_MAX_EVENTS
         );
-        assert_eq!(cli.ttl_interval_secs, 30);
+        assert_eq!(cli.ttl_interval, Duration::from_secs(30));
         assert_eq!(cli.max_bundle_bytes(), super::DEFAULT_MAX_BUNDLE_BYTES);
-        assert_eq!(cli.evict_interval_secs, 1);
+        assert_eq!(cli.evict_interval, Duration::from_secs(1));
+        assert_eq!(cli.metrics_interval, Duration::from_secs(10));
+        assert_eq!(
+            cli.metrics_ttl,
+            Retention(Some(Duration::from_secs(14 * 86_400)))
+        );
         assert_eq!(
             cli.evict_chunk_events,
             event_sorcerer_sdk::ttl::DEFAULT_MAX_EVENTS
         );
         assert!(cli.bootstrap_groups.is_empty());
         assert_eq!(cli.raft_timeouts(), RaftTimeouts::DEFAULT);
-        assert_eq!(cli.heartbeat_interval_millis, 100);
-        assert_eq!(cli.election_timeout_min_millis, 300);
-        assert_eq!(cli.election_timeout_max_millis, 600);
+        assert_eq!(cli.heartbeat_interval, Duration::from_millis(100));
+        assert_eq!(cli.election_timeout_min, Duration::from_millis(300));
+        assert_eq!(cli.election_timeout_max, Duration::from_millis(600));
         assert_eq!(cli.allowed_event_kinds, ["*"]);
-        assert_eq!(cli.ws_until_grace_millis, 5_000);
+        assert_eq!(cli.ws_until_grace, Duration::from_secs(5));
+        assert_eq!(cli.ws_until_grace, routes::DEFAULT_WS_UNTIL_GRACE);
         assert_eq!(cli.health_projector, HealthProjector::WhenLeader);
         assert_eq!(cli.health_projector, HealthProjector::default());
     }
@@ -621,9 +724,156 @@ mod tests {
     #[test]
     fn a_zero_ws_until_grace_is_accepted() {
         let mut args = base();
-        args.extend(["--ws-until-grace-millis", "0"]);
+        args.extend(["--ws-until-grace", "PT0S"]);
         let cli = Cli::try_parse_from(args).expect("zero is allowed");
-        assert_eq!(cli.ws_until_grace_millis, 0);
+        assert_eq!(cli.ws_until_grace, Duration::ZERO);
+    }
+
+    /// A bare number is not a duration: the unit has to be written.
+    #[test]
+    fn a_duration_flag_takes_iso_8601_and_nothing_else() {
+        for (flag, value) in [
+            ("--ws-until-grace", "5000"),
+            ("--ws-until-grace", "null"),
+            ("--ws-until-grace", "P1M"),
+            ("--ws-until-grace", "PT0.0005S"),
+            ("--ttl-interval", "30"),
+            ("--evict-interval", "PT-1S"),
+            ("--metrics-interval", "10s"),
+            ("--metrics-ttl", "1209600"),
+            ("--metrics-ttl", "P1Y"),
+            ("--heartbeat-interval", "100"),
+        ] {
+            let mut args = base();
+            args.extend([flag, value]);
+            let err = Cli::try_parse_from(args).expect_err("should be refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{flag} {value}: {err}"
+            );
+        }
+        let mut args = base();
+        args.extend([
+            "--ttl-interval",
+            "PT1M30S",
+            "--evict-interval",
+            "PT0.5S",
+            "--metrics-interval",
+            "PT0S",
+        ]);
+        let cli = Cli::try_parse_from(args).expect("parses");
+        assert_eq!(cli.ttl_interval, Duration::from_secs(90));
+        assert_eq!(cli.evict_interval, Duration::from_millis(500));
+        assert_eq!(cli.metrics_interval, Duration::ZERO);
+    }
+
+    /// `null` is never, and a metrics sample that is never expired carries `es-ttl: null`.
+    #[test]
+    fn the_metrics_ttl_is_a_duration_or_explicit_null() {
+        let mut args = base();
+        args.extend(["--metrics-ttl", "null"]);
+        assert_eq!(
+            Cli::try_parse_from(args).expect("parses").metrics_ttl,
+            Retention(None)
+        );
+        let mut args = base();
+        args.extend(["--metrics-ttl", "PT1H"]);
+        assert_eq!(
+            Cli::try_parse_from(args).expect("parses").metrics_ttl,
+            Retention(Some(Duration::from_secs(3600)))
+        );
+        let mut args = base();
+        args.extend(["--metrics-ttl", "P999999D"]);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    fn env(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), "30".to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_leftover_unit_suffixed_env_var_is_refused_and_names_its_replacement() {
+        for (old, new) in [
+            (
+                "EVENT_SORCERER_HEARTBEAT_INTERVAL_MILLIS",
+                "EVENT_SORCERER_HEARTBEAT_INTERVAL",
+            ),
+            (
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MIN_MILLIS",
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MIN",
+            ),
+            (
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MAX_MILLIS",
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MAX",
+            ),
+            (
+                "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",
+                "EVENT_SORCERER_WS_UNTIL_GRACE",
+            ),
+            (
+                "EVENT_SORCERER_METRICS_INTERVAL_SECS",
+                "EVENT_SORCERER_METRICS_INTERVAL",
+            ),
+            (
+                "EVENT_SORCERER_METRICS_TTL_SECS",
+                "EVENT_SORCERER_METRICS_TTL",
+            ),
+            (
+                "EVENT_SORCERER_TTL_INTERVAL_SECS",
+                "EVENT_SORCERER_TTL_INTERVAL",
+            ),
+            (
+                "EVENT_SORCERER_EVICT_INTERVAL_SECS",
+                "EVENT_SORCERER_EVICT_INTERVAL",
+            ),
+        ] {
+            let err = super::reject_renamed_env_vars(env(&["PATH", old])).expect_err("refused");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{old} was renamed to {new}, whose value is an ISO 8601 duration such as PT30S"
+                )
+            );
+        }
+        assert_eq!(super::RENAMED_ENV_VARS.len(), 8);
+    }
+
+    #[test]
+    fn other_env_vars_pass_the_renamed_check() {
+        super::reject_renamed_env_vars(env(&[
+            "EVENT_SORCERER_HEARTBEAT_INTERVAL",
+            "EVENT_SORCERER_STORAGE_ROOT",
+            "OTHER_THING_SECS",
+            "EVENT_SORCERER_FOO_SECS",
+        ]))
+        .expect("accepted");
+    }
+
+    /// The flags and environment variables that took milliseconds or seconds are gone.
+    #[test]
+    fn the_unit_suffixed_flags_are_not_flags() {
+        for flag in [
+            "--heartbeat-interval-millis",
+            "--election-timeout-min-millis",
+            "--election-timeout-max-millis",
+            "--ws-until-grace-millis",
+            "--metrics-interval-secs",
+            "--metrics-ttl-secs",
+            "--ttl-interval-secs",
+            "--evict-interval-secs",
+        ] {
+            let mut args = base();
+            args.extend([flag, "PT1S"]);
+            let err = Cli::try_parse_from(args).expect_err("should be refused");
+            assert!(
+                err.to_string().contains("unexpected argument"),
+                "{flag}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -677,11 +927,11 @@ mod tests {
     #[test]
     fn a_raft_timeout_outside_its_range_is_refused_at_startup() {
         for flag in [
-            "--heartbeat-interval-millis",
-            "--election-timeout-min-millis",
-            "--election-timeout-max-millis",
+            "--heartbeat-interval",
+            "--election-timeout-min",
+            "--election-timeout-max",
         ] {
-            for value in ["0", "3600001"] {
+            for value in ["PT0S", "PT0.0005S", "PT1H0.001S", "P1D", "3600001"] {
                 let mut args = base();
                 args.extend([flag, value]);
 
@@ -701,14 +951,14 @@ mod tests {
     #[test]
     fn the_default_bundle_limit_scales_with_the_heartbeat() {
         let mut args = base();
-        args.extend(["--heartbeat-interval-millis", "200"]);
+        args.extend(["--heartbeat-interval", "PT0.2S"]);
         let cli = Cli::try_parse_from(args).expect("parses");
         assert_eq!(cli.max_bundle_bytes(), 128 * 1024 * 1024);
 
         let mut args = base();
         args.extend([
-            "--heartbeat-interval-millis",
-            "200",
+            "--heartbeat-interval",
+            "PT0.2S",
             "--max-bundle-bytes",
             "1000",
         ]);
@@ -723,12 +973,12 @@ mod tests {
         assert!(err.to_string().contains("--group"), "{err}");
     }
 
-    /// There is no `--governing-ttl-millis` flag: the ceiling is the `governing-ttl-millis` group
+    /// There is no `--governing-ttl` flag: the ceiling is the `governing-ttl` group
     /// configuration key.
     #[test]
-    fn governing_ttl_millis_is_not_a_flag() {
+    fn governing_ttl_is_not_a_flag() {
         let mut args = base();
-        args.extend(["--governing-ttl-millis", "60000"]);
+        args.extend(["--governing-ttl", "PT1M"]);
 
         let err = Cli::try_parse_from(args).expect_err("should be refused");
 

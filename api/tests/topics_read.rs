@@ -103,6 +103,7 @@ impl Server {
     async fn publish(&self, topic: &str, id: &str, body: &str, extra: &[(&str, &str)]) -> u64 {
         let mut headers = vec![
             (bundle::ES_EVENT_KIND, "test.happened"),
+            (bundle::ES_TTL, "null"),
             (bundle::ES_ID, id),
             (bundle::ES_TOPIC, topic),
         ];
@@ -239,6 +240,7 @@ async fn only_envelope_headers_are_returned() {
     let id = Uuid::now_v7().to_string();
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, id.clone());
     headers.push(bundle::ES_TOPIC, "orders");
     let body = b"a body longer than one byte".to_vec();
@@ -286,6 +288,7 @@ async fn only_envelope_headers_are_returned() {
         names,
         [
             bundle::ES_EVENT_KIND,
+            bundle::ES_TTL,
             bundle::ES_ID,
             bundle::ES_TOPIC,
             "content-type",
@@ -892,6 +895,7 @@ async fn writes_of_the_wrong_kind_for_their_topic_are_rejected() {
 
     let mut ordinary = Headers::new();
     ordinary.push(bundle::ES_EVENT_KIND, "test.happened");
+    ordinary.push(bundle::ES_TTL, "null");
     ordinary.push(bundle::ES_ID, Uuid::now_v7().to_string());
     ordinary.push(bundle::ES_TOPIC, WIDGETS);
     let id = Uuid::now_v7().to_string();

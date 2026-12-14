@@ -17,6 +17,7 @@
 //! (`docs/adr/0005-log-driven-ttl-eviction.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use eaux_sql_builder::state::select::{Limited, Sourced};
 use eaux_sql_builder::state::{NoRows, Rows};
@@ -1380,8 +1381,8 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// 1. Each live event's range is overwritten with [`SHRED_BYTE`]. If `tombstone_ttl` gives its
 ///    topic `0`, its row is deleted, and its link edges go by cascade. Otherwise it becomes a
 ///    tombstone: `deleted_by` is [`bundle::ES_TTL_TIME_CHECK`], `headers` an empty list,
-///    `delete_after` the cutoff plus the topic's tombstone TTL, saturating, and its link edges
-///    are deleted.
+///    `delete_after` the cutoff plus the topic's tombstone TTL (unset when that is never), and its
+///    link edges are deleted.
 /// 2. Each tombstone's row is deleted.
 ///
 /// A chunk also looks after `es_bundles` ([`BundleRow`]), in the same transaction. A bundle that
@@ -1403,7 +1404,7 @@ pub fn chunk(
     cutoff: i64,
     max_events: u64,
     applying: u64,
-    mut tombstone_ttl: impl FnMut(&str) -> Result<i64, LimboError>,
+    mut tombstone_ttl: impl FnMut(&str) -> Result<Option<Duration>, LimboError>,
 ) -> Result<Ranges, LimboError> {
     let mut due = Vec::new();
     conn.select([
@@ -1427,7 +1428,7 @@ pub fn chunk(
         Ok(())
     })?;
 
-    let mut ttls: BTreeMap<String, i64> = BTreeMap::new();
+    let mut ttls: BTreeMap<String, Option<Duration>> = BTreeMap::new();
     let mut expired: BTreeMap<u64, Ranges> = BTreeMap::new();
     let mut bundles = BTreeSet::new();
     let mut tombstoned = Vec::new();
@@ -1448,7 +1449,7 @@ pub fn chunk(
             }
         };
         if crate::storage::registry::keeps_tombstones(ttl) {
-            tombstoned.push((id, cutoff.saturating_add(ttl)));
+            tombstoned.push((id, crate::storage::registry::expires_at(cutoff, ttl)));
         } else {
             deleted.push(id);
         }
@@ -1487,7 +1488,7 @@ pub(crate) fn tombstone_headers() -> Vec<u8> {
 
 /// Step 1 of [`chunk`] for an event that its topic keeps a tombstone of: clear its headers, mark
 /// it deleted by the TTL time check, expiring at `delete_after`, and delete its link edges.
-fn tombstone(conn: &Conn, id: &str, delete_after: i64) -> Result<(), LimboError> {
+fn tombstone(conn: &Conn, id: &str, delete_after: Option<i64>) -> Result<(), LimboError> {
     conn.update(ES_EVENTS)
         .set(HEADERS, val(tombstone_headers()))
         .set(DELETE_AFTER, val(delete_after))
@@ -1735,10 +1736,10 @@ pub struct OngoingRecalc {
 pub enum RecalcTarget {
     /// Recompute each row from its base time and the TTLs after the change.
     Relative {
-        /// The topic's TTL after the change.
-        ttl_millis: Option<i64>,
-        /// The projection type's tombstone TTL after the change.
-        tombstone_ttl_millis: Option<i64>,
+        /// The topic's TTL after the change, `None` meaning never.
+        ttl: Option<Duration>,
+        /// The projection type's tombstone TTL after the change, `None` meaning never.
+        tombstone_ttl: Option<Duration>,
     },
     /// Set fixed timestamps. An absent one leaves that class of rows alone.
     Absolute {
@@ -1778,8 +1779,14 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
     let mode: String = row.get(5)?;
     let target = match RecalcMode::parse(&mode) {
         Some(RecalcMode::Relative) => RecalcTarget::Relative {
-            ttl_millis: nullable_int_at(row, 6)?,
-            tombstone_ttl_millis: nullable_int_at(row, 7)?,
+            ttl: nullable_int_at(row, 6)?
+                .map(|millis| duration_of_millis(millis, "ttl_millis"))
+                .transpose()
+                .map_err(|why| recalc_conversion(&why))?,
+            tombstone_ttl: nullable_int_at(row, 7)?
+                .map(|millis| duration_of_millis(millis, "tombstone_ttl_millis"))
+                .transpose()
+                .map_err(|why| recalc_conversion(&why))?,
         },
         Some(RecalcMode::Absolute) => RecalcTarget::Absolute {
             delete_after: nullable_int_at(row, 8)?,
@@ -1820,14 +1827,24 @@ fn recalc_at(row: &turso_core::Row) -> Result<OngoingRecalc, LimboError> {
     })
 }
 
+/// A stored TTL in milliseconds. A negative value is an error that names `column`, because
+/// reading it as zero would make the recalculation expire everything at once.
+fn duration_of_millis(millis: i64, column: &str) -> Result<Duration, String> {
+    u64::try_from(millis)
+        .map(Duration::from_millis)
+        .map_err(|_| format!("{column} is negative: {millis}"))
+}
+
 /// Record an ongoing TTL recalculation.
 pub fn insert_recalc(conn: &Conn, recalc: &OngoingRecalc) -> Result<(), LimboError> {
     let (ttl_millis, tombstone_ttl_millis, delete_after, tombstone_purge_after) =
         match recalc.target {
-            RecalcTarget::Relative {
-                ttl_millis,
-                tombstone_ttl_millis,
-            } => (ttl_millis, tombstone_ttl_millis, None, None),
+            RecalcTarget::Relative { ttl, tombstone_ttl } => (
+                ttl.map(crate::bundle::duration::as_millis_i64),
+                tombstone_ttl.map(crate::bundle::duration::as_millis_i64),
+                None,
+                None,
+            ),
             RecalcTarget::Absolute {
                 delete_after,
                 tombstone_purge_after,
@@ -2152,6 +2169,18 @@ pub fn chain_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_negative_stored_ttl_is_an_error_that_names_its_column() {
+        assert_eq!(
+            duration_of_millis(1_500, "ttl_millis"),
+            Ok(Duration::from_millis(1_500))
+        );
+        for column in ["ttl_millis", "tombstone_ttl_millis"] {
+            let error = duration_of_millis(-1, column).expect_err("negative");
+            assert!(error.contains(column), "{error}");
+        }
+    }
 
     /// A db written before `es_bundles`, whose `es_events` holds each body in a `body` column,
     /// must be refused when it is opened, with the message that says to delete it, rather than

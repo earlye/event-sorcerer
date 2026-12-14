@@ -35,8 +35,9 @@
 //!
 //! Start from [`event`] for a user kind, [`system_event`] for a system kind, or [`project_event`]
 //! and [`delete_projection_entry`] for projection writes; add [`EventBuilder::link`]s and an
-//! [`EventBuilder::body`]; then [`EventBuilder::build`]. A built event gets a fresh UUIDv7
-//! `es-id` unless [`EventBuilder::id`] gives one.
+//! [`EventBuilder::body`]; set its retention with [`EventBuilder::ttl`], where `None` means never
+//! and leaving it unset is an error; then [`EventBuilder::build`]. A projection write needs no
+//! ttl. A built event gets a fresh UUIDv7 `es-id` unless [`EventBuilder::id`] gives one.
 //!
 //! # Publishing
 //!
@@ -76,7 +77,8 @@
 //!
 //! let placed = es::event(es::UserKind::new("order.placed")?, "orders")
 //!     .body(r#"{"order":42}"#)
-//!     .build();
+//!     .ttl(None) // keep it until the topic's and group's limits apply; `Some(duration)` asks for less
+//!     .build()?;
 //! // `into_result` turns a bundle that the group rejected into an error.
 //! connection.send_events(group, vec![placed.into()]).await?.into_result()?;
 //!
@@ -126,6 +128,7 @@ pub use event::Event;
 pub use event::EventBuilder;
 pub use event::LogEvent;
 pub use event::MetaEvent;
+pub use event::MissingTtl;
 pub use event::Publishable;
 pub use event::ServerError;
 pub use event::SystemEvent;

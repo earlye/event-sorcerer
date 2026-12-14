@@ -149,6 +149,7 @@ pub fn request_bundle(id: impl Into<String>, body: &EvictRequestBody) -> Bundle<
     headers.push(bundle::ES_EVENT_KIND, EVENTS_EVICT_IMMEDIATELY);
     headers.push(bundle::ES_ID, id.into());
     headers.push(bundle::ES_TOPIC, EVICT_TOPIC);
+    headers.push(bundle::ES_TTL, bundle::duration::NEVER);
     headers.push(bundle::CONTENT_TYPE, "application/json");
     Bundle::single(Part::new(headers, body.encode()))
 }
@@ -159,6 +160,7 @@ pub fn chunk_bundle(body: &EvictChunkBody) -> Bundle<'static> {
     headers.push(bundle::ES_EVENT_KIND, EVENTS_EVICT_CHUNK);
     headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, EVICT_TOPIC);
+    headers.push(bundle::ES_TTL, bundle::duration::NEVER);
     Bundle::single(Part::new(headers, body.encode()))
 }
 

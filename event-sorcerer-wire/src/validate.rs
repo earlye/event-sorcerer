@@ -170,19 +170,6 @@ impl fmt::Display for RejectionReport {
 
 impl std::error::Error for RejectionReport {}
 
-/// The largest retention [`ES_TTL`] may ask for: a thousand years in milliseconds.
-///
-/// Not an opinion about how long an event should live — a retention beyond this is
-/// indistinguishable from never-evict, which `es-ttl`'s absence already expresses. It exists so
-/// that `ingestion_time + ttl` cannot overflow at Gate 2, where the arithmetic happens. Gate 2
-/// saturates as well, since it must be total for whatever the log holds; catching it here is what
-/// lets a caller who fat-fingered a retention hear about it on the connection instead of
-/// silently receiving a different one.
-///
-/// Unlike [`SubmissionLimits`] this is not operator-tunable, because it is not a policy: it is
-/// the point past which the arithmetic stops being representable.
-pub const MAX_TTL_MILLIS: i64 = 1_000 * 365 * 24 * 60 * 60 * 1_000;
-
 /// Operator-set admission limits. event-sorcerer imposes none of its own — a bundle is bounded
 /// by what one RAFT entry and one `apply()` pass can carry, which is a deployment property, not
 /// something this crate should pick a number for.
@@ -560,6 +547,14 @@ fn gate_one_only_checks(bundle: &Bundle) -> Vec<Rejection> {
                 ),
             ));
         }
+        // A missing value is an error, so that a caller who wants no retention request says
+        // `null` rather than leaving it to a default.
+        if !kind.is_some_and(crate::topic::is_projection_entry) && !part.headers.contains(ES_TTL) {
+            out.push(Rejection::part(
+                index,
+                format!("{ES_TTL} is required: an ISO 8601 duration such as PT1H, or null for no request"),
+            ));
+        }
         if kind == Some(PROJECTION_ENTRY_DELETED) {
             match crate::topic::deleted_by(&part.headers) {
                 Err(e) => out.push(Rejection::part(index, e)),
@@ -734,19 +729,22 @@ pub fn structural_checks(bundle: &Bundle) -> Vec<Rejection> {
         // value there would have to be treated as "no request" — silently granting the longest
         // retention the group allows, which is the wrong way for this to fail.
         if let Some(requested) = part.headers.get(ES_TTL) {
-            if !matches!(requested.trim().parse::<i64>(), Ok(0..=MAX_TTL_MILLIS)) {
-                out.push(Rejection::part(
-                    index,
-                    format!(
-                        "{ES_TTL} must be a non-negative integer of at most {MAX_TTL_MILLIS} \
-                         milliseconds, got {requested:?}"
-                    ),
-                ));
+            if let Err(reason) = check_es_ttl(requested) {
+                out.push(Rejection::part(index, reason));
             }
         }
     }
 
     out
+}
+
+/// Why `value` is not an acceptable [`ES_TTL`]: an ISO 8601 duration of at most
+/// [`crate::duration::MAX_TTL`], or the text `null` for no request.
+pub fn check_es_ttl(value: &str) -> Result<(), String> {
+    let requested = crate::duration::parse_nullable(value).map_err(|e| {
+        format!("{ES_TTL} must be an ISO 8601 duration such as PT1H, or null: {e}, got {value:?}")
+    })?;
+    crate::duration::check_ttl_or_never(ES_TTL, requested)
 }
 
 #[cfg(test)]
@@ -760,6 +758,7 @@ mod tests {
         headers.push(ES_EVENT_KIND, "test.happened");
         headers.push(ES_ID, uuid::Uuid::now_v7().to_string());
         headers.push(ES_TOPIC, "t");
+        headers.push(ES_TTL, "null");
         Part::new(headers, b"body".to_vec())
     }
 
@@ -832,8 +831,9 @@ mod tests {
     fn rejects_a_part_missing_required_headers() {
         let bundle = Bundle::single(Part::new(Headers::new(), b"x".to_vec()));
         let report = check(&bundle).expect_err("should reject");
-        assert_eq!(report.len(), 3);
+        assert_eq!(report.len(), 4, "{report}");
         assert!(reasons(&report).iter().all(|r| r.starts_with("part 0:")));
+        assert!(reasons(&report).iter().any(|r| r.contains(ES_TTL)));
     }
 
     #[test]
@@ -848,7 +848,7 @@ mod tests {
         );
         let report = check(&bundle).expect_err("should reject");
         let text = report.to_string();
-        assert!(text.starts_with("bundle rejected (6 problems):"), "{text}");
+        assert!(text.starts_with("bundle rejected (8 problems):"), "{text}");
         assert!(text.contains("part 1:") && text.contains("part 2:"));
     }
 
@@ -1202,7 +1202,7 @@ mod tests {
     #[test]
     fn an_unwrapped_event_validates_after_decode_splits_its_headers() {
         let raw = b"es-atomic: true\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
-es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
+es-ttl: null\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         let bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
     }
@@ -1225,12 +1225,12 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     #[test]
     fn structural_checks_pass_on_a_stamped_re_encoded_bundle() {
         let raw = b"es-atomic: false\r\nes-event-kind: test.happened\r\nes-topic: t\r\n\
-es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
+es-ttl: null\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         let mut bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok());
 
         bundle.headers.set(crate::ES_INGESTED_AT, "1757548800000");
-        bundle.headers.set(crate::ES_GOVERNING_TTL, "7776000000");
+        bundle.headers.set(crate::ES_GOVERNING_TTL, "P90D");
         let encoded = crate::encode(&bundle);
         let replicated = crate::decode(&encoded).expect("decode");
 
@@ -1248,7 +1248,7 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     #[test]
     fn rejects_a_caller_supplied_governing_ttl() {
         let mut outer = Headers::new();
-        outer.push(ES_GOVERNING_TTL, "1000");
+        outer.push(ES_GOVERNING_TTL, "PT1S");
         let bundle = Bundle::new(outer, vec![good_part()]);
 
         let report = check(&bundle).expect_err("should reject");
@@ -1259,14 +1259,37 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         assert!(structural_checks(&bundle).is_empty());
     }
 
-    #[test]
-    fn rejects_an_es_ttl_that_is_not_a_non_negative_integer() {
-        for bad in ["soon", "-1", "1.5", ""] {
-            let mut part = good_part();
-            part.headers.push(ES_TTL, bad);
-            let bundle = Bundle::new(Headers::new(), vec![part]);
+    /// `good_part` carries `es-ttl: null`: the header is required, and `null` is "no request".
+    fn with_es_ttl(value: Option<&str>) -> Bundle<'static> {
+        let mut headers = Headers::new();
+        headers.push(ES_EVENT_KIND, "test.happened");
+        headers.push(ES_ID, uuid::Uuid::now_v7().to_string());
+        headers.push(ES_TOPIC, "t");
+        if let Some(value) = value {
+            headers.push(ES_TTL, value.to_string());
+        }
+        Bundle::single(Part::new(headers, b"body".to_vec()))
+    }
 
-            let report = check(&bundle).expect_err("{bad:?} should be rejected");
+    #[test]
+    fn rejects_an_es_ttl_that_is_not_an_iso_8601_duration_or_null() {
+        for bad in [
+            "soon",
+            "-1",
+            "1000",
+            "1.5",
+            "",
+            "NULL",
+            "PT1.5M",
+            "P1Y",
+            "P1M",
+            "PT0.0005S",
+            "PT-5S",
+            "P366000D",
+        ] {
+            let report = check(&with_es_ttl(Some(bad)));
+            assert!(report.is_err(), "{bad:?} should be rejected");
+            let report = report.unwrap_err();
 
             assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
             assert!(reasons(&report)[0].contains(ES_TTL), "{bad:?}");
@@ -1274,13 +1297,30 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     }
 
     #[test]
+    fn an_es_ttl_is_required_and_a_missing_one_is_not_never() {
+        let report = check(&with_es_ttl(None)).expect_err("missing es-ttl");
+
+        assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
+        assert!(reasons(&report)[0].contains(ES_TTL), "{report}");
+        assert!(reasons(&report)[0].contains("required"), "{report}");
+        // `structural_checks` does not require it, because `apply()` re-runs them on every
+        // logged entry. `apply()` enforces the header itself, and Gate 1 enforces it on
+        // submission.
+        assert!(structural_checks(&with_es_ttl(None)).is_empty());
+    }
+
+    #[test]
+    fn accepts_an_es_ttl_duration_or_null() {
+        for good in ["PT0S", "PT1H", "P90D", "PT0.5S", "P1W", "P1DT12H", "null"] {
+            assert!(check(&with_es_ttl(Some(good))).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
     fn accepts_a_zero_es_ttl() {
         // Zero is "expire at ingestion", not a malformed value — an odd thing to ask for, but a
         // coherent one, and rejecting it would be the gate inventing policy.
-        let mut part = good_part();
-        part.headers.push(ES_TTL, "0");
-
-        assert!(check(&Bundle::new(Headers::new(), vec![part])).is_ok());
+        assert!(check(&with_es_ttl(Some("PT0S"))).is_ok());
     }
 
     #[test]
@@ -1289,7 +1329,7 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         // apply to every part would otherwise have it silently dropped, and every part would
         // quietly take the governing ceiling instead.
         let mut outer = Headers::new();
-        outer.push(ES_TTL, "1000");
+        outer.push(ES_TTL, "PT1S");
         let bundle = Bundle::new(outer, vec![good_part()]);
 
         let report = check(&bundle).expect_err("should reject");
@@ -1301,7 +1341,7 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     #[test]
     fn rejects_a_governing_ttl_on_a_part() {
         let mut part = good_part();
-        part.headers.push(ES_GOVERNING_TTL, "1000");
+        part.headers.push(ES_GOVERNING_TTL, "PT1S");
         let bundle = Bundle::new(Headers::new(), vec![part]);
 
         let report = check(&bundle).expect_err("should reject");
@@ -1367,7 +1407,7 @@ es-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     #[test]
     fn an_unwrapped_event_carries_es_get_duplicate_position_on_the_outer_message() {
         let raw = b"es-get-duplicate-position: false\r\nes-event-kind: test.happened\r\n\
-es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
+es-topic: t\r\nes-ttl: null\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         let bundle = crate::decode(raw).expect("decode");
         assert!(check(&bundle).is_ok(), "{:?}", check(&bundle).err());
         assert!(!bundle.gets_duplicate_position());
@@ -1546,7 +1586,11 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     }
 
     fn projection_entry(kind: &str, source_index: Option<&str>) -> Part<'static> {
-        let mut part = good_part();
+        // A projection write may not carry `es-ttl`, which `good_part` has.
+        let mut headers = Headers::new();
+        headers.push(ES_ID, uuid::Uuid::now_v7().to_string());
+        headers.push(ES_TOPIC, "t");
+        let mut part = Part::new(headers, b"body".to_vec());
         part.headers.set(ES_EVENT_KIND, kind.to_string());
         if let Some(source_index) = source_index {
             part.headers
@@ -1621,7 +1665,7 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
     fn a_projection_write_may_not_carry_a_ttl() {
         for kind in [PROJECTION_ENTRY_UPSERTED, PROJECTION_ENTRY_DELETED] {
             let mut part = projection_entry(kind, Some("1"));
-            part.headers.push(ES_TTL, "1000");
+            part.headers.push(ES_TTL, "PT1S");
             let report = check(&Bundle::single(part.clone())).expect_err("should reject");
             assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
             assert!(reasons(&report)[0].contains(ES_TTL), "{kind}");
@@ -1633,9 +1677,9 @@ es-topic: t\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
             );
         }
 
-        // An event that is not a projection write may still ask for a retention.
+        // An event that is not a projection write asks for a retention, or for none with null.
         let mut ordinary = good_part();
-        ordinary.headers.push(ES_TTL, "1000");
+        ordinary.headers.set(ES_TTL, "PT1S");
         assert!(check(&Bundle::single(ordinary)).is_ok());
     }
 

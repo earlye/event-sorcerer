@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
 
+use crate::bundle::duration;
 use crate::bundle::{self, Bundle, Headers, Part};
 use crate::node::EventSorcererNode;
 use crate::storage::event_store::{self, OngoingRecalc, Probe};
@@ -137,11 +138,14 @@ impl TtlChunkBody {
 /// The chunk is published to the group-topic, whose name is the group's id, where the group's
 /// other control-plane events live. A chunk is not stored, so the topic only labels the
 /// submission. If chunks are later kept as eviction records, they already carry the right topic.
+/// Like every part that is not a projection write, it carries `es-ttl: null`, which Gate 1
+/// requires.
 pub fn chunk_bundle<'a>(group: GroupId, event_kind: &'a str, body: &TtlChunkBody) -> Bundle<'a> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, event_kind);
     headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, group.to_string());
+    headers.push(bundle::ES_TTL, duration::NEVER);
     Bundle::single(Part::new(headers, body.encode()))
 }
 
@@ -210,6 +214,7 @@ pub fn recalc_chunk_bundle(group: GroupId, body: &TtlRecalcChunkBody) -> Bundle<
     headers.push(bundle::ES_EVENT_KIND, TOPIC_TTL_RECALC_CHUNK);
     headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
     headers.push(bundle::ES_TOPIC, group.to_string());
+    headers.push(bundle::ES_TTL, duration::NEVER);
     Bundle::single(Part::new(headers, body.encode()))
 }
 

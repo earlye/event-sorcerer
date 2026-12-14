@@ -11,7 +11,7 @@ test:
 # cluster, under `consensus: required` and `consensus: bypass`. Prints writes
 # per second and p50/p99 latency per mode. The test is #[ignore]d, so `test`
 # does not run it. ES_BENCH_WRITERS (default 16) sets the number of concurrent
-# writers, and ES_BENCH_SECS (default 10) sets how many seconds each mode runs.
+# writers, and ES_BENCH_DURATION (an ISO 8601 duration, default PT10S) sets how long each mode runs.
 bench:
     cargo test --release -p event-sorcerer-sdk --test projection_write_bench -- --ignored --nocapture
 

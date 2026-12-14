@@ -8,9 +8,12 @@
 //! [`REGISTRY_TYPE`], which only a group's first application entry, normally its bootstrap
 //! bundle, can declare (`docs/adr/0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate as bundle;
+use crate::duration::{self, check_ttl_or_never};
 use crate::validate::Rejection;
 use crate::Bundle;
 
@@ -381,8 +384,8 @@ pub fn consensus_request(headers: &bundle::Headers) -> Result<Option<ConsensusRe
     }
 }
 
-/// A `topic.created` event's body. `ttl_millis` and `tombstone_ttl_millis` are required on every
-/// topic. On [`REGISTRY_TYPE`] they are required by this shape but have no effect: registry rows
+/// A `topic.created` event's body. `ttl` and `tombstone_ttl` are required on every
+/// topic, as ISO 8601 durations or an explicit `null` for never. On [`REGISTRY_TYPE`] they are required by this shape but have no effect: registry rows
 /// never expire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -390,17 +393,18 @@ pub struct TopicCreatedBody {
     pub name: String,
     #[serde(default)]
     pub as_projection: bool,
-    /// How long the topic keeps an event or a projection row, in milliseconds from its
-    /// ingestion, before a TTL chunk turns it into a tombstone, or deletes it when
-    /// `tombstone_ttl_millis` is `0`. There is no "never" value: with a very large value, up to
-    /// `i64::MAX`, the topic itself in effect never expires it. An event's own `es-ttl` and the
-    /// group's governing TTL can still expire it sooner.
-    pub ttl_millis: i64,
-    /// How long a tombstone of the topic is kept, in milliseconds: from the delete's ingestion for
-    /// a projection delete, and from the TTL chunk's cutoff when expiry made the tombstone. `0`
-    /// means that a TTL chunk, or a projection delete, removes the event or row outright and
-    /// leaves no tombstone.
-    pub tombstone_ttl_millis: i64,
+    /// How long the topic keeps an event or a projection row from its ingestion, before a TTL
+    /// chunk turns it into a tombstone, or deletes it when `tombstone_ttl` is zero. `None`
+    /// (JSON `null`) means never: the topic itself does not expire it. An event's own `es-ttl`
+    /// and the group's governing TTL can still expire it sooner.
+    #[serde(with = "duration::nullable")]
+    pub ttl: Option<Duration>,
+    /// How long a tombstone of the topic is kept: from the delete's ingestion for a projection
+    /// delete, and from the TTL chunk's cutoff when expiry made the tombstone. Zero means that a
+    /// TTL chunk, or a projection delete, removes the event or row outright and leaves no
+    /// tombstone. `None` (JSON `null`) means that a tombstone is never purged.
+    #[serde(with = "duration::nullable")]
+    pub tombstone_ttl: Option<Duration>,
     /// Absent means [`Consensus::Required`].
     #[serde(default, skip_serializing_if = "Consensus::is_required")]
     pub consensus: Consensus,
@@ -413,10 +417,12 @@ impl TopicCreatedBody {
 
     /// Parses and checks a body; the error is a rejection reason. Refuses:
     ///
-    /// - a body that is not `{ name, asProjection?, ttlMillis, tombstoneTtlMillis, consensus? }`,
-    ///   or has other fields;
+    /// - a body that is not `{ name, asProjection?, ttl, tombstoneTtl, consensus? }`, or has
+    ///   other fields, or lacks `ttl` or `tombstoneTtl` (which may each be `null`, but not
+    ///   missing);
     /// - a name that [`check_topic_name`] refuses;
-    /// - a negative `ttlMillis` or `tombstoneTtlMillis`;
+    /// - a `ttl` or `tombstoneTtl` that is not an ISO 8601 duration of at most
+    ///   [`duration::MAX_TTL`];
     /// - a `consensus` other than `"required"` without `asProjection: true`;
     /// - a `consensus` other than `"required"` on [`REGISTRY_TYPE`];
     /// - with `asProjection: true`, a name that [`ProjectionType::new_or_reserved`] refuses;
@@ -429,8 +435,8 @@ impl TopicCreatedBody {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CREATED} body: {e}"))?;
         check_topic_name(&body.name)?;
-        check_ttl_millis("ttlMillis", body.ttl_millis)?;
-        check_ttl_millis("tombstoneTtlMillis", body.tombstone_ttl_millis)?;
+        check_ttl_or_never("ttl", body.ttl)?;
+        check_ttl_or_never("tombstoneTtl", body.tombstone_ttl)?;
         if !body.consensus.is_required() {
             if !body.as_projection {
                 return Err(format!(
@@ -458,8 +464,8 @@ impl TopicCreatedBody {
         Ok(TopicCreated {
             name: body.name,
             projection_type,
-            ttl_millis: body.ttl_millis,
-            tombstone_ttl_millis: body.tombstone_ttl_millis,
+            ttl: body.ttl,
+            tombstone_ttl: body.tombstone_ttl,
             consensus: body.consensus,
         })
     }
@@ -471,14 +477,14 @@ pub struct TopicCreated {
     pub name: String,
     /// The topic's projection type, when the body has `asProjection: true`.
     pub projection_type: Option<ProjectionType>,
-    pub ttl_millis: i64,
-    pub tombstone_ttl_millis: i64,
+    pub ttl: Option<Duration>,
+    pub tombstone_ttl: Option<Duration>,
     pub consensus: Consensus,
 }
 
-/// A `topic.changed` event's body. `ttl_millis` is required. `tombstone_ttl_millis` is optional:
-/// `None` leaves the topic's tombstone TTL unchanged. Neither may be `null`, because neither can
-/// be removed.
+/// A `topic.changed` event's body. `ttl` is required, and `null` means never. `tombstone_ttl` is
+/// optional: `None` (absent) leaves the topic's tombstone TTL unchanged, `Some(None)` (`null`)
+/// sets it to never, and `Some(Some(_))` sets it.
 ///
 /// There is no `asProjection` or `consensus` field: neither can change after `topic.created`, and
 /// a body that carries one is refused rather than ignored.
@@ -486,13 +492,14 @@ pub struct TopicCreated {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TopicChangedBody {
     pub name: String,
-    pub ttl_millis: i64,
+    #[serde(with = "duration::nullable")]
+    pub ttl: Option<Duration>,
     #[serde(
         default,
-        deserialize_with = "present_not_null",
+        with = "duration::nullable_optional",
         skip_serializing_if = "Option::is_none"
     )]
-    pub tombstone_ttl_millis: Option<i64>,
+    pub tombstone_ttl: Option<Option<Duration>>,
     /// Absent means the change applies only to rows written after it. `null` is refused.
     #[serde(
         default,
@@ -533,8 +540,8 @@ impl RecalcMode {
 /// `{ "mode": "absolute", "deleteAfter"?, "tombstonePurgeAfter"? }`.
 ///
 /// In relative mode, each row is recomputed from its own base time as if it were written under
-/// the new TTLs: an event gets `ingested_at + min(es-ttl, ttlMillis, governing TTL)`, a live
-/// projection row `upserted_at + ttlMillis`, and a projection tombstone `upserted_at` plus the
+/// the new TTLs: an event gets `ingested_at + min(es-ttl, ttl, governing TTL)`, a live
+/// projection row `upserted_at + ttl`, and a projection tombstone `upserted_at` plus the
 /// resulting tombstone TTL. In absolute mode, an event gets
 /// `min(deleteAfter, ingested_at + governing TTL)`, a live projection row `deleteAfter`, and a
 /// projection tombstone `tombstonePurgeAfter`, which only a projection type takes. Both are epoch
@@ -615,8 +622,9 @@ impl TopicChangedBody {
     }
 
     /// Parses and checks a body; the error is a rejection reason. Refuses a body that is not
-    /// `{ name, ttlMillis, tombstoneTtlMillis?, recalculateExisting? }`, a name that
-    /// [`check_topic_name`] refuses, a negative `ttlMillis` or `tombstoneTtlMillis`, and a
+    /// `{ name, ttl, tombstoneTtl?, recalculateExisting? }`, a name that
+    /// [`check_topic_name`] refuses, a `ttl` or `tombstoneTtl` that is not an ISO 8601 duration of
+    /// at most [`duration::MAX_TTL`] or `null`, a missing `ttl`, and a
     /// `recalculateExisting` that [`RecalculateExisting::check`] refuses. Whether the topic is a
     /// projection type, which `tombstonePurgeAfter` needs, is the registry's to say, so `apply()`
     /// checks it ([`Self::needs_projection_type`]).
@@ -624,9 +632,9 @@ impl TopicChangedBody {
         let body: Self = serde_json::from_slice(body)
             .map_err(|e| format!("malformed {TOPIC_CHANGED} body: {e}"))?;
         check_topic_name(&body.name)?;
-        check_ttl_millis("ttlMillis", body.ttl_millis)?;
-        if let Some(tombstone_ttl_millis) = body.tombstone_ttl_millis {
-            check_ttl_millis("tombstoneTtlMillis", tombstone_ttl_millis)?;
+        check_ttl_or_never("ttl", body.ttl)?;
+        if let Some(tombstone_ttl) = body.tombstone_ttl {
+            check_ttl_or_never("tombstoneTtl", tombstone_ttl)?;
         }
         if let Some(recalc) = &body.recalculate_existing {
             recalc.check()?;
@@ -635,7 +643,7 @@ impl TopicChangedBody {
     }
 
     /// The first field of the body that only a projection type takes, if any. A
-    /// `tombstoneTtlMillis` is not one: every topic has a tombstone TTL.
+    /// `tombstoneTtl` is not one: every topic has a tombstone TTL.
     pub fn needs_projection_type(&self) -> Option<&'static str> {
         self.recalculate_existing
             .as_ref()
@@ -648,15 +656,6 @@ impl TopicChangedBody {
 /// not one.
 pub fn field_needs_projection_type(field: &str, name: &str) -> String {
     format!("{field} needs a projection type, and topic {name:?} is not one")
-}
-
-/// A topic's TTL may be as large as `i64::MAX`, so every sum of a time and a topic's TTL
-/// saturates.
-fn check_ttl_millis(field: &str, ttl: i64) -> Result<(), String> {
-    if ttl < 0 {
-        return Err(format!("{field} must be a non-negative integer, got {ttl}"));
-    }
-    Ok(())
 }
 
 /// Gate 1's checks on the topic control events in `bundle`: each `topic.created` and
@@ -828,16 +827,16 @@ mod tests {
             vec![
                 part(
                     TOPIC_CREATED,
-                    br#"{"name":"es.consumers","ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                    br#"{"name":"es.consumers","ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
                 ),
                 part(
                     TOPIC_CREATED,
-                    br#"{"name":"es.consumers","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                    br#"{"name":"es.consumers","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
                 ),
-                part(TOPIC_CHANGED, br#"{"name":"es.consumers","ttlMillis":1}"#),
+                part(TOPIC_CHANGED, br#"{"name":"es.consumers","ttl":"PT0.001S"}"#),
                 part(
                     TOPIC_CREATED,
-                    br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1}"#,
+                    br#"{"name":"orders","ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
                 ),
             ],
         );
@@ -861,43 +860,49 @@ mod tests {
     fn topic_created_bodies_are_checked() {
         assert_eq!(
             TopicCreatedBody::decode(
-                br#"{"name":"any string at all","ttlMillis":0,"tombstoneTtlMillis":0}"#
+                br#"{"name":"any string at all","ttl":"PT0S","tombstoneTtl":"PT0S"}"#
             ),
             Ok(TopicCreated {
                 name: "any string at all".to_string(),
                 projection_type: None,
-                ttl_millis: 0,
-                tombstone_ttl_millis: 0,
+                ttl: Some(Duration::ZERO),
+                tombstone_ttl: Some(Duration::ZERO),
                 consensus: Consensus::Required,
             })
         );
         assert_eq!(
             TopicCreatedBody::decode(
-                br#"{"name":"orders","asProjection":true,"ttlMillis":5,"tombstoneTtlMillis":7}"#
+                br#"{"name":"orders","asProjection":true,"ttl":"PT0.005S","tombstoneTtl":"PT0.007S"}"#
             ),
             Ok(TopicCreated {
                 name: "orders".to_string(),
                 projection_type: Some(ProjectionType::new("orders").expect("valid")),
-                ttl_millis: 5,
-                tombstone_ttl_millis: 7,
+                ttl: Some(Duration::from_millis(5)),
+                tombstone_ttl: Some(Duration::from_millis(7)),
                 consensus: Consensus::Required,
             })
         );
-        // There is no "never" value; i64::MAX is in effect permanent.
+        // An explicit `null` is never.
         assert_eq!(
-            TopicCreatedBody::decode(
-                br#"{"name":"orders","ttlMillis":9223372036854775807,"tombstoneTtlMillis":9223372036854775807}"#
-            )
-            .map(|created| (created.ttl_millis, created.tombstone_ttl_millis)),
-            Ok((i64::MAX, i64::MAX))
+            TopicCreatedBody::decode(br#"{"name":"orders","ttl":null,"tombstoneTtl":null}"#)
+                .map(|created| (created.ttl, created.tombstone_ttl)),
+            Ok((None, None))
+        );
+        assert_eq!(
+            TopicCreatedBody::decode(br#"{"name":"orders","ttl":"P7D","tombstoneTtl":"PT1H30M"}"#)
+                .map(|created| (created.ttl, created.tombstone_ttl)),
+            Ok((
+                Some(Duration::from_secs(7 * 86_400)),
+                Some(Duration::from_secs(5_400))
+            ))
         );
         for good in [
-            &br#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#[..],
-            br#"{"name":"metrics.health","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
-            br#"{"name":"es_x","ttlMillis":0,"tombstoneTtlMillis":0}"#,
-            br#"{"name":"es","ttlMillis":0,"tombstoneTtlMillis":0}"#,
-            br#"{"name":"es.evict","ttlMillis":0,"tombstoneTtlMillis":0}"#,
-            br#"{"name":"es.acks","ttlMillis":0,"tombstoneTtlMillis":0}"#,
+            &br#"{"name":"es.topics","asProjection":true,"ttl":"PT0S","tombstoneTtl":"PT0S"}"#[..],
+            br#"{"name":"metrics.health","asProjection":true,"ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
+            br#"{"name":"es_x","ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
+            br#"{"name":"es","ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
+            br#"{"name":"es.evict","ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
+            br#"{"name":"es.acks","ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
         ] {
             assert!(
                 TopicCreatedBody::decode(good).is_ok(),
@@ -907,15 +912,15 @@ mod tests {
         }
         for (body, consensus) in [
             (
-                &br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"bypass"}"#[..],
+                &br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"bypass"}"#[..],
                 Consensus::Bypass,
             ),
             (
-                br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"required"}"#,
+                br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"required"}"#,
                 Consensus::Required,
             ),
             (
-                br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"optional"}"#,
+                br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"optional"}"#,
                 Consensus::Optional,
             ),
         ] {
@@ -927,27 +932,35 @@ mod tests {
             );
         }
         for bad in [
-            &br#"{"name":"","ttlMillis":1,"tombstoneTtlMillis":1}"#[..],
-            br#"{"name":"Orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#,
-            br#"{"name":"es_x","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#,
-            br#"{"name":"es.topics","ttlMillis":1,"tombstoneTtlMillis":1}"#,
-            br#"{"name":"es.anything","ttlMillis":1,"tombstoneTtlMillis":1}"#,
-            br#"{"name":"es.anything","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1}"#,
+            &br#"{"name":"","ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#[..],
+            br#"{"name":"Orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
+            br#"{"name":"es_x","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
+            br#"{"name":"es.topics","ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
+            br#"{"name":"es.anything","ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
+            br#"{"name":"es.anything","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#,
             br#"{"name":"orders"}"#,
-            br#"{"name":"orders","ttlMillis":1}"#,
-            br#"{"name":"orders","tombstoneTtlMillis":1}"#,
-            br#"{"name":"orders","asProjection":true,"ttlMillis":1}"#,
-            br#"{"name":"orders","ttlMillis":null,"tombstoneTtlMillis":1}"#,
-            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":null}"#,
-            br#"{"name":"orders","ttlMillis":-1,"tombstoneTtlMillis":1}"#,
-            br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":-1}"#,
-            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1,"fields":{}}"#,
-            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"bypass"}"#,
-            br#"{"name":"orders","asProjection":false,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"bypass"}"#,
-            br#"{"name":"es.topics","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"bypass"}"#,
-            br#"{"name":"orders","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"maybe"}"#,
-            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"optional"}"#,
-            br#"{"name":"es.topics","asProjection":true,"ttlMillis":1,"tombstoneTtlMillis":1,"consensus":"optional"}"#,
+            br#"{"name":"orders","ttl":"PT0.001S"}"#,
+            br#"{"name":"orders","tombstoneTtl":"PT0.001S"}"#,
+            br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S"}"#,
+            br#"{"name":"orders","ttl":"PT-0.001S","tombstoneTtl":"PT0.001S"}"#,
+            br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT-0.001S"}"#,
+            br#"{"name":"orders","ttl":1000,"tombstoneTtl":"PT1S"}"#,
+            br#"{"name":"orders","ttl":"PT1S","tombstoneTtl":1000}"#,
+            br#"{"name":"orders","ttl":"1000","tombstoneTtl":"PT1S"}"#,
+            br#"{"name":"orders","ttl":"PT1S","tombstoneTtl":"P1M"}"#,
+            br#"{"name":"orders","ttl":"P1Y","tombstoneTtl":"PT1S"}"#,
+            br#"{"name":"orders","ttl":"PT0.0005S","tombstoneTtl":"PT1S"}"#,
+            br#"{"name":"orders","ttl":"PT1S","tombstoneTtl":"null"}"#,
+            br#"{"name":"orders","ttl":"P365001D","tombstoneTtl":"PT1S"}"#,
+            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":1}"#,
+            br#"{"name":"orders","ttl":"PT1S","tombstoneTtl":"PT1S","ttlMillis":1}"#,
+            br#"{"name":"orders","ttl":"PT0.001S","tombstoneTtl":"PT0.001S","fields":{}}"#,
+            br#"{"name":"orders","ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"bypass"}"#,
+            br#"{"name":"orders","asProjection":false,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"bypass"}"#,
+            br#"{"name":"es.topics","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"bypass"}"#,
+            br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"maybe"}"#,
+            br#"{"name":"orders","ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"optional"}"#,
+            br#"{"name":"es.topics","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S","consensus":"optional"}"#,
             b"not json",
         ] {
             assert!(
@@ -963,42 +976,66 @@ mod tests {
     #[test]
     fn a_tombstone_ttl_is_allowed_on_any_topic() {
         assert_eq!(
-            TopicCreatedBody::decode(br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":5}"#)
-                .map(|created| created.tombstone_ttl_millis),
-            Ok(5)
+            TopicCreatedBody::decode(
+                br#"{"name":"orders","ttl":"PT0.001S","tombstoneTtl":"PT0.005S"}"#
+            )
+            .map(|created| created.tombstone_ttl),
+            Ok(Some(Duration::from_millis(5)))
         );
     }
 
     #[test]
-    fn topic_changed_needs_ttl_millis_and_cannot_remove_either_ttl() {
+    fn topic_changed_needs_a_ttl_and_takes_null_as_never() {
         assert_eq!(
-            TopicChangedBody::decode(br#"{"name":"orders","ttlMillis":0}"#),
+            TopicChangedBody::decode(br#"{"name":"orders","ttl":"PT0S"}"#),
             Ok(TopicChangedBody {
                 name: "orders".to_string(),
-                ttl_millis: 0,
-                tombstone_ttl_millis: None,
+                ttl: Some(Duration::ZERO),
+                tombstone_ttl: None,
                 recalculate_existing: None,
             })
         );
         assert_eq!(
-            TopicChangedBody::decode(br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":9}"#)
-                .map(|b| (b.ttl_millis, b.tombstone_ttl_millis)),
-            Ok((1, Some(9)))
+            TopicChangedBody::decode(
+                br#"{"name":"orders","ttl":"PT0.001S","tombstoneTtl":"PT0.009S"}"#
+            )
+            .map(|b| (b.ttl, b.tombstone_ttl)),
+            Ok((
+                Some(Duration::from_millis(1)),
+                Some(Some(Duration::from_millis(9)))
+            ))
         );
         assert_eq!(
-            TopicChangedBody::decode(br#"{"name":"orders","ttlMillis":9223372036854775807}"#)
-                .map(|b| b.ttl_millis),
-            Ok(i64::MAX)
+            TopicChangedBody::decode(br#"{"name":"orders","ttl":null,"tombstoneTtl":null}"#)
+                .map(|b| (b.ttl, b.tombstone_ttl)),
+            Ok((None, Some(None)))
         );
+        // An encoded body decodes to itself.
+        let changed = TopicChangedBody {
+            name: "orders".to_string(),
+            ttl: None,
+            tombstone_ttl: Some(None),
+            recalculate_existing: None,
+        };
+        assert_eq!(
+            String::from_utf8(changed.encode()).expect("utf-8"),
+            r#"{"name":"orders","ttl":null,"tombstoneTtl":null}"#
+        );
+        assert_eq!(TopicChangedBody::decode(&changed.encode()), Ok(changed));
         for bad in [
             &br#"{"name":"orders"}"#[..],
-            br#"{"name":"orders","ttlMillis":null}"#,
-            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":null}"#,
-            br#"{"name":"orders","ttlMillis":1,"asProjection":true}"#,
-            br#"{"name":"orders","ttlMillis":1,"consensus":"required"}"#,
-            br#"{"name":"orders","ttlMillis":-5}"#,
-            br#"{"name":"orders","ttlMillis":1,"tombstoneTtlMillis":-5}"#,
-            br#"{"name":"es.anything","ttlMillis":1}"#,
+            br#"{"name":"orders","tombstoneTtl":"PT1S"}"#,
+            br#"{"name":"orders","ttl":"P1M"}"#,
+            br#"{"name":"orders","ttl":"PT1S","tombstoneTtl":"PT0.0005S"}"#,
+            br#"{"name":"orders","ttl":"P366000D"}"#,
+            br#"{"name":"orders","ttl":"PT1S","tombstoneTtl":"P366000D"}"#,
+            br#"{"name":"orders","ttl":"PT1S","tombstoneTtl":"null"}"#,
+            br#"{"name":"orders","ttlMillis":1}"#,
+            br#"{"name":"orders","ttl":"PT0.001S","asProjection":true}"#,
+            br#"{"name":"orders","ttl":"PT0.001S","consensus":"required"}"#,
+            br#"{"name":"orders","ttl":"PT-0.005S"}"#,
+            br#"{"name":"orders","ttl":"PT0.001S","tombstoneTtl":"PT-0.005S"}"#,
+            br#"{"name":"es.anything","ttl":"PT0.001S"}"#,
         ] {
             assert!(
                 TopicChangedBody::decode(bad).is_err(),
@@ -1012,7 +1049,7 @@ mod tests {
     fn recalculate_existing_is_checked() {
         let decode = |recalc: &str| {
             TopicChangedBody::decode(
-                format!(r#"{{"name":"orders","ttlMillis":5,"recalculateExisting":{recalc}}}"#)
+                format!(r#"{{"name":"orders","ttl":"PT0.005S","recalculateExisting":{recalc}}}"#)
                     .as_bytes(),
             )
         };
@@ -1078,7 +1115,7 @@ mod tests {
     fn gate_one_checks_the_bodies_and_leaves_the_registry_to_apply() {
         // Only `apply()` knows whether this will be the group's first entry.
         let registry =
-            br#"{"name":"es.topics","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#;
+            br#"{"name":"es.topics","asProjection":true,"ttl":"PT0S","tombstoneTtl":"PT0S"}"#;
         let alone = Bundle::new(Headers::new(), vec![part(TOPIC_CREATED, registry)]);
         assert_eq!(gate_one_checks(&alone), vec![]);
 
@@ -1087,7 +1124,7 @@ mod tests {
             vec![
                 part(
                     TOPIC_CREATED,
-                    br#"{"name":"es_x","asProjection":true,"ttlMillis":0,"tombstoneTtlMillis":0}"#,
+                    br#"{"name":"es_x","asProjection":true,"ttl":"PT0S","tombstoneTtl":"PT0S"}"#,
                 ),
                 part(TOPIC_CHANGED, br#"{"name":"orders"}"#),
             ],

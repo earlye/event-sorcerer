@@ -2,10 +2,10 @@
 
 When an event passes its TTL, the events TTL chunk (`events.ttl_chunk`)
 turns it into a **tombstone** instead of deleting it. A second TTL, the
-topic's `tombstoneTtlMillis`, later deletes the tombstone. Projection
+topic's `tombstoneTtl`, later deletes the tombstone. Projection
 rows already work this way (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
-To make the second TTL always defined, `ttlMillis` and
-`tombstoneTtlMillis` become required on every topic, events and
+To make the second TTL always defined, `ttl` and
+`tombstoneTtl` become required on every topic, events and
 projections alike.
 
 This revises two earlier decisions:
@@ -14,8 +14,9 @@ This revises two earlier decisions:
   matches the event's retention. It is now the retention plus the
   topic's tombstone TTL.
 - `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md` said that a
-  projection type without a `tombstoneTtlMillis` keeps its tombstones
-  forever. Every topic now has one, and there is no "never" value.
+  projection type without a `tombstoneTtl` keeps its tombstones
+  forever. Every topic now has one, and never is written as an explicit
+  `null` (ADR 0026).
 
 Settled while grilling
 `issues/issue-01a244a6-bf86-7deb-864b-df62187ca749-event-ttl-tombstones.md`
@@ -30,10 +31,10 @@ event whose `es-id` is already in `es_events`, so once the row was
 gone, a resubmitted event with the same id was stored again. The dedup
 window therefore ended the moment the payload expired.
 
-A topic's `ttlMillis` and a projection type's `tombstoneTtlMillis` were
+A topic's `ttl` and a projection type's `tombstoneTtl` were
 optional, and an absent value meant "never". An event can expire
 through its own `es-ttl` or through the group's governing TTL even when
-its topic has no `ttlMillis`, so an optional tombstone TTL would leave
+its topic has no `ttl`, so an optional tombstone TTL would leave
 such an event's tombstone without a defined lifetime.
 
 ## Decision
@@ -43,7 +44,7 @@ such an event's tombstone without a defined lifetime.
    `ES_TTL_TIME_CHECK`. It keeps `id`, `log_index`, `part`, `topic`,
    `event_kind`, `ingested_at` and its range in the bundle
    (`part_start`, `body_start`, `part_end`). Its `delete_after` becomes
-   the chunk's cutoff plus the topic's `tombstoneTtlMillis`. The chunk
+   the chunk's cutoff plus the topic's `tombstoneTtl`. The chunk
    shreds the event's bytes with `0x55`, as before, clears its
    `headers` to an empty list, and deletes its link edges in both
    directions, so a chain purge stops reaching past it as it did when
@@ -54,9 +55,9 @@ such an event's tombstone without a defined lifetime.
    `max_events` rows whose `delete_after` is below the cutoff, live
    events and tombstones together, in `(delete_after, id)` order, before
    it changes any of them. It never deletes a tombstone that it made.
-4. **`tombstoneTtlMillis = 0` means no tombstone.** Step 1 deletes the
+4. **`tombstoneTtl = PT0S` means no tombstone.** Step 1 deletes the
    event outright, which is the behaviour from before this decision. A
-   projection type with `0` keeps no tombstones either: its TTL chunk
+   projection type with `PT0S` keeps no tombstones either: its TTL chunk
    deletes an expired row outright, and a `projection-entry.deleted`
    that wins the ordering guard removes the row instead of replacing
    it. Both are still announced as deletes. Such a type's ordering
@@ -72,23 +73,22 @@ such an event's tombstone without a defined lifetime.
    cannot be parsed back. A bundle row is kept while any event row,
    live or a tombstone, points into it (ADR 0016 is unchanged).
 6. **Both TTLs are required on every topic.** `topic.created` without
-   `ttlMillis` or `tombstoneTtlMillis` is refused, and `topic.changed`
-   cannot set either to `null`. `tombstoneTtlMillis` is no longer
-   refused on a topic that is not a projection type. Each value is a
-   non-negative integer up to `i64::MAX`. There is no "never" value: a
-   topic that wants events, rows or tombstones that are in effect
-   permanent sets a very large value, so every sum of a time and a TTL
-   saturates. A topic's TTLs are therefore no longer capped at
-   `MAX_TTL_MILLIS`, which still bounds `es-ttl` and the governing TTL.
+   `ttl` or `tombstoneTtl` is refused, and `topic.changed`
+   cannot leave out `ttl`. `tombstoneTtl` is no longer
+   refused on a topic that is not a projection type. Each value is an
+   ISO 8601 duration, or `null` for never (ADR 0026, which replaced the
+   earlier rule that a very large integer in milliseconds, up to
+   `i64::MAX`, was in effect never). Every TTL is capped at one
+   thousand years, so a sum of a time and a TTL cannot overflow.
 7. **`es-ttl` and the governing TTL affect only step 1.** The effective
-   TTL is still the smallest of `es-ttl`, the topic's `ttlMillis` and
+   TTL is still the smallest of `es-ttl`, the topic's `ttl` and
    the governing TTL. Step 2 always uses the topic's
-   `tombstoneTtlMillis`.
+   `tombstoneTtl`.
 8. **A topic without a registry row keeps no tombstones.** That covers
    the group-topic, the evict topic and the acks topic, which are never
    declared, and every topic in a group without a registry. A topic
-   that a publish auto-creates gets `ttlMillis = i64::MAX` and
-   `tombstoneTtlMillis = 0`, which is what such a topic had before:
+   that a publish auto-creates gets `ttl = null` and
+   `tombstoneTtl = PT0S`, which is what such a topic had before:
    the topic itself never expires an event, and an event that `es-ttl`
    or the governing TTL expires leaves no tombstone.
 
@@ -105,21 +105,21 @@ values are not used.
   tombstone row in `es_events` needs no second table, no second index
   and no second checkpoint section, and it reuses the chunk's existing
   order and bound.
-- **Keep `tombstoneTtlMillis` optional with "unset means forever"** —
+- **Keep `tombstoneTtl` optional with "unset means forever"** —
   rejected. Forever is easy to reach by accident and grows storage
-  without bound. A required value makes the author choose, and a very
-  large value still expresses "forever".
+  without bound. A required value makes the author choose, and `null`
+  expresses "forever".
 
 ## Consequences
 
 - **Storage grows by one small row per expired event** for as long as
-  its topic's `tombstoneTtlMillis`. The bundle row that the tombstone
+  its topic's `tombstoneTtl`. The bundle row that the tombstone
   points into is also kept, with the event's bytes shredded.
 - **An expired event takes two chunks to leave `es_events`**, unless
-  its topic's `tombstoneTtlMillis` is `0`.
+  its topic's `tombstoneTtl` is `PT0S`.
 - **An event's `delete_after` is set whenever its topic has a registry
-  row**, because `ttlMillis` is always set. A topic with `i64::MAX`
-  gives `delete_after = i64::MAX`, where the column used to be `NULL`.
+  row with a ttl, or the event has an es-ttl or a governing TTL.** With
+  all of those null it is `NULL`.
 - **Subscribers are not told that an event expired.** The tombstone
   stays at the event's log index, which a live subscriber has already
   passed. An ephemeral broadcast is tracked in

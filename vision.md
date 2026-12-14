@@ -329,15 +329,15 @@ delete of an id with no row leaves a tombstone too. Readers never see
 a tombstone: point lookups answer 404, collection reads and the rows a
 subscription starts with leave it out, and only checkpoints carry it,
 because it is state. A tombstone expires by its type's own
-`tombstoneTtlMillis` (set by `topic.created`, changed by
+`tombstoneTtl` (set by `topic.created`, changed by
 `topic.changed`), counted from the delete's ingestion and independent
-of the type's `ttlMillis`. Every topic has one: a very large value
-keeps tombstones in effect forever, and `0` keeps none, so a delete
+of the type's `ttl`. Every topic has one: `null` keeps tombstones
+forever, and `PT0S` keeps none, so a delete
 removes the row outright
 (`docs/adr/0023-ttl-expiry-tombstones-an-event.md`). A row that
-passes its type's `ttlMillis` becomes a tombstone too (or is removed,
-when the type's `tombstoneTtlMillis` is `0`). That tombstone
-keeps the row's own `es-source-index`, and its `tombstoneTtlMillis`
+passes its type's `ttl` becomes a tombstone too (or is removed,
+when the type's `tombstoneTtl` is `PT0S`). That tombstone
+keeps the row's own `es-source-index`, and its `tombstoneTtl`
 counts from the TTL chunk that made it. Subscribers hear of it as a
 delete (`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
 
@@ -857,7 +857,7 @@ gets that status just for being foundational-*feeling*. In particular,
 the topic-metadata registry itself (what `topic.created` populates)
 isn't assumed to exist either. It self-registers in the same
 bootstrap bundle with `topic.created { name: "es.topics",
-asProjection: true, ttlMillis, tombstoneTtlMillis }`, the way any
+asProjection: true, ttl, tombstoneTtl }`, the way any
 other `asProjection: true` topic would (Core model > Projections). It
 is special in one way: its name is reserved, and only the bootstrap
 bundle can declare it
@@ -1802,6 +1802,42 @@ ordinary project-specific namespacing, chosen short over
 `event-sorcerer-` given how much repeated per-header overhead a
 many-part bundle on a high-volume topic could otherwise accumulate.
 
+<a name="durations"></a>
+**Durations are ISO 8601 strings, and never is an explicit `null`.**
+Every user-facing duration is written the same way: topic bodies
+(`ttl`, `tombstoneTtl`), the `es-ttl` and `es-governing-ttl` headers,
+group configuration (`governing-ttl`, `unstored-part-retention`), CLI
+flags and their environment variables (`--heartbeat-interval`,
+`--ws-until-grace`, `EVENT_SORCERER_HEARTBEAT_INTERVAL`), and benchmark
+settings. `PT30S` is thirty seconds and `P1DT12H` is a day and a half.
+The accepted subset is:
+
+- `W` (seven days), `D` (exactly 24 hours), then `T` with `H`, `M`
+  (minutes, only after the `T`) and `S`, in that order. At least one
+  component is required, and there is no sign.
+- Years and months (`P1Y`, `P1M`) are rejected with an error that says
+  so, because their length depends on a calendar. Write `P30D` for
+  roughly a month. A duration is elapsed time from a timestamp, so a
+  day of exactly 24 hours has no daylight-saving ambiguity.
+- A fraction is allowed on the seconds component only, with `.` as the
+  separator, down to a millisecond (`PT0.5S`). A finer fraction
+  (`PT0.0005S`) is an error and is never rounded, because timestamps and
+  stored durations are integer milliseconds.
+- "Never" is not a duration. Where a value can mean never, it is
+  written as an explicit `null`: JSON `null` in a body, and the literal
+  text `null` in a header, flag or environment variable. A missing
+  value is an error, with two exceptions: a `topic.changed` without
+  `tombstoneTtl` leaves the topic's tombstone TTL as it is, and a group
+  configuration key that was never set has no value. (Relaxing this to accept an absent value
+  later would break nobody; tightening it would.) A TTL is at most one
+  thousand years, which in effect is never; write `null` for that.
+- Group configuration `unstored-part-retention` takes a duration but
+  no `null`.
+
+`docs/adr/0026-durations-are-iso-8601-and-never-is-null.md` records the
+decision. Timestamps are not durations and stay integer milliseconds
+since the Unix epoch.
+
 <a name="publish-header-set"></a>
 **Concrete header set, as settled by grilling `events-api`:**
 
@@ -1844,9 +1880,13 @@ many-part bundle on a high-volume topic could otherwise accumulate.
   caller — the log index does not exist until the entry is appended.
 - `es-hop-count` — integer, counting forwards from `0`; makes
   provenance stripping detectable (see Event provenance).
-- `es-ttl` — integer milliseconds of requested retention, from this
-  event's ingestion. Optional, and absent counts as *infinity* rather
-  than as zero, so an event that asks for nothing takes the group's
+- `es-ttl` — the requested retention, from this event's ingestion, as
+  an ISO 8601 duration (see [Durations](#durations)) such as `PT1H`, or
+  the text `null` for "no request". It is **required** on every event
+  part except a projection write, which must not carry it. A missing
+  `es-ttl` is an error, not a default, so that a caller says what it
+  means. `null` counts as *infinity* rather than as zero, so an event
+  that asks for nothing takes the group's
   governing ceiling. The stored `delete_after` is
   `ingestion_time + min(requested, governing)`; shorter per-event
   retentions are honoured and only longer ones are clamped, so a
@@ -1876,9 +1916,13 @@ is rejected at Gate 1 rather than having it silently overwritten:
   derives `delete_after` from this rather than reading its own clock,
   and an eviction chunk reads its cutoff from it for the same reason
   (`docs/adr/0005-log-driven-ttl-eviction.md`).
-- `es-governing-ttl` — the group's governing TTL ceiling in
-  milliseconds, absent meaning unlimited. The leader reads it from the
-  `governing-ttl-millis` key of the group configuration (set by a
+- `es-governing-ttl` — the group's governing TTL ceiling as an ISO 8601
+  duration, or the text `null` for no ceiling. The leader always stamps
+  it, and a bundle that arrives without it is rejected: a missing value
+  is an error, not "unlimited". The leader reads it from the
+  `governing-ttl` key of the group configuration (an ISO 8601 duration
+  or `null`; a group that has not set the key has no ceiling and gets
+  `null`) (set by a
   `group.configured` event) and stamps it, rather than each member
   reading it at apply time, because the clamp above happens at apply
   time and members consulting their own copy could compute different
@@ -1971,7 +2015,7 @@ early with `unsubscribe`, which is also answered with `end`.
 **A time `until` ends at the first event past it, or at a deadline.**
 The subscription ends at the first event ingested after `until`, or
 when the clock of the server that holds the subscription passes `until`
-plus a grace period (`--ws-until-grace-millis`, 5000 by default),
+plus a grace period (`--ws-until-grace`, `PT5S` by default),
 whichever comes first. At the deadline, the server reads once more, at
 least up to the `last_applied` of that moment, sends the events
 ingested at or before `until`, and then sends `end`. Without the
@@ -1981,7 +2025,7 @@ taken before the entry commits: a timer at `until` itself would drop an
 entry that is still going through consensus, or one stamped by a leader
 whose clock runs behind the clock of the server that holds the
 subscription. An entry that takes longer than the grace period, or a
-larger clock difference, can still be missed. Zero turns the grace
+larger clock difference, can still be missed. `PT0S` turns the grace
 period off
 (`docs/adr/0012-one-multiplexed-websocket-per-client.md#time-until-deadline`).
 

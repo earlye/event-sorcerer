@@ -68,15 +68,15 @@ The reasons:
   `api` turns metrics on by default, so without a limit the `metrics` topic would grow, and add
   replication traffic, forever in a group with no governing TTL. The emitter therefore stamps
   an `es-ttl` on every sample: 14 days unless configured otherwise (`EmitterConfig::sample_ttl`,
-  and `--metrics-ttl-secs` in `api`, where 0 stamps none). A group whose governing TTL is
+  and `--metrics-ttl` in `api`, where `null` stamps `es-ttl: null`, no request). A group whose governing TTL is
   shorter still evicts sooner, since the stored retention is the shorter of the two. In a
   group with a topic registry, a per-topic TTL on `metrics` also applies, and the stored
   retention is the shortest of the three.
 - **Health is a projection, and its rows do not expire.** The health projector keeps one row
   per node in the `health` projection type, keyed by node id. Each time it becomes active it
-  declares `health` with `topic.created { asProjection: true }` and `ttlMillis` and
-  `tombstoneTtlMillis` both `i64::MAX`, if the registry has no row for it yet. So its rows
-  and tombstones are in effect never evicted, unless `health` was already declared with other
+  declares `health` with `topic.created { asProjection: true }` and `ttl` and
+  `tombstoneTtl` both `null`, if the registry has no row for it yet. So its rows
+  and tombstones are never evicted, unless `health` was already declared with other
   TTLs. A row is written only when a node's health changes, so a TTL could delete the only
   row of a node that stays healthy. A node that leaves the membership gets a tombstone
   instead of a row. Projection types need the topic registry, so a group whose bootstrap
@@ -114,7 +114,7 @@ The reasons:
 
 ## Follow-ups
 
-- Now that `topic.changed { ttlMillis }` exists
+- Now that `topic.changed { ttl }` exists
   (`0013-the-topic-registry-is-reserved-and-declared-only-at-bootstrap.md`), decide whether a
   14-day per-topic TTL on `metrics` should replace the `es-ttl` that the emitter stamps on every
   sample. A per-topic TTL needs the group's registry, which only the group's first application

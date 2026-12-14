@@ -84,7 +84,9 @@ fn user_event(topic: &str, body: &str) -> es::UserEvent {
         topic,
     )
     .body(body)
+    .ttl(None)
     .build()
+    .expect("a built event")
 }
 
 async fn next(subscription: &mut es::Subscription) -> es::Event {
@@ -99,12 +101,13 @@ async fn next(subscription: &mut es::Subscription) -> es::Event {
 /// may declare the registry, so this must be the first publish to the group.
 async fn declare_widgets(connection: &es::Connection) {
     let created = |name: &str| -> es::Publishable {
-        let forever = i64::MAX;
         es::system_event(es::SystemKind::TopicCreated, GROUP)
             .body(format!(
-                r#"{{"name":"{name}","asProjection":true,"ttlMillis":{forever},"tombstoneTtlMillis":{forever}}}"#
+                r#"{{"name":"{name}","asProjection":true,"ttl":null,"tombstoneTtl":null}}"#
             ))
+            .ttl(None)
             .build()
+            .expect("a built event")
             .into()
     };
     connection
@@ -501,6 +504,7 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
             vec![es::project_event("widgets", entity, 1)
                 .body(r#"{"n":1}"#)
                 .build()
+                .expect("a projection write")
                 .into()],
         )
         .await
@@ -555,6 +559,7 @@ async fn a_projection_type_delivers_its_rows_which_cannot_be_acked() {
             vec![
                 es::delete_projection_entry("widgets", entity, 2, Uuid::now_v7())
                     .build()
+                    .expect("a projection write")
                     .into(),
             ],
         )
@@ -627,6 +632,7 @@ async fn a_notifier_publishes_only_the_follow_ons_of_a_projection_row() {
             group(),
             vec![es::project_event("widgets", Uuid::now_v7(), 1)
                 .build()
+                .expect("a projection write")
                 .into()],
         )
         .await
