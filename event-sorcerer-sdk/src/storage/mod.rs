@@ -24,7 +24,9 @@ use openraft::StorageError;
 
 use crate::types::GroupId;
 use crate::types::NodeId;
+use eaux_sql_builder::state::{NoRows, Rows};
 use turso_db::Conn;
+use turso_db::TursoStatement;
 
 /// What the RAFT stores' private helpers return. openraft's storage traits fix `StorageError` as
 /// the error type, and it is large, so the helpers box it and the trait methods unbox it with
@@ -44,11 +46,18 @@ fn core_tables() -> Vec<&'static str> {
 }
 
 /// Every layout probe of the group db: the log's and the event store's.
-fn layout_probes() -> Vec<&'static str> {
-    log::LAYOUT_PROBES
-        .iter()
-        .chain(event_store::LAYOUT_PROBES)
-        .copied()
+fn layout_probes() -> Vec<TursoStatement<Rows>> {
+    log::layout_probes()
+        .into_iter()
+        .chain(event_store::layout_probes())
+        .collect()
+}
+
+/// The init script of the group db: the log's statements, then the state machine's.
+fn init_statements() -> Vec<TursoStatement<NoRows>> {
+    log::init_statements()
+        .into_iter()
+        .chain(state_machine::init_statements())
         .collect()
 }
 
@@ -61,11 +70,10 @@ pub fn open(
     group: GroupId,
     instance_id: NodeId,
 ) -> anyhow::Result<(LogStore, StateMachineStore, Freshness)> {
-    let init_sql = format!("{}{}", log::INIT_SQL, state_machine::init_sql());
     let (db, freshness) = turso_db::open(
         storage,
         &core_tables(),
-        &init_sql,
+        &init_statements(),
         &layout_probes(),
         |conn, freshness| check_instance_id(conn, freshness, storage, instance_id),
     )?;

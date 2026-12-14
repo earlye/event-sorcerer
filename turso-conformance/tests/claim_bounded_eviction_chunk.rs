@@ -127,15 +127,15 @@ fn direct_chunk(cutoff: i64, limit: i64) -> String {
 }
 
 /// The spelling the design uses. `ORDER BY` and `LIMIT` sit in a subselect, where
-/// both turso and stock SQLite accept them unconditionally.
+/// both turso and stock SQLite accept them unconditionally. It has the same shape as the
+/// pick that `eaux-sql-builder` renders for `event_store::chunk` (every name quoted, `cutoff`
+/// and `limit` written into the text; case E28 of the eaux repository's
+/// `rust/sql/sql-builder/tests/inventory.rs`), and the same `DELETE` form as its statement for
+/// `metrics.health_projections` (case P9 in the same file). This test uses the table name
+/// `events`. The controls below change this spelling by one clause each.
 fn subselect_chunk(cutoff: i64, limit: i64) -> String {
     format!(
-        "DELETE FROM events WHERE id IN ( \
-             SELECT id FROM events \
-              WHERE delete_after < {cutoff} \
-              ORDER BY delete_after, id \
-              LIMIT {limit} \
-         )"
+        r#"DELETE FROM "events" WHERE "id" IN (SELECT "id" FROM "events" WHERE "delete_after" < {cutoff} ORDER BY "delete_after", "id" LIMIT {limit})"#
     )
 }
 
@@ -143,11 +143,7 @@ fn subselect_chunk(cutoff: i64, limit: i64) -> String {
 /// clause were treated as decoration. Exists only for a control.
 fn unordered_chunk(cutoff: i64, limit: i64) -> String {
     format!(
-        "DELETE FROM events WHERE id IN ( \
-             SELECT id FROM events \
-              WHERE delete_after < {cutoff} \
-              LIMIT {limit} \
-         )"
+        r#"DELETE FROM "events" WHERE "id" IN (SELECT "id" FROM "events" WHERE "delete_after" < {cutoff} LIMIT {limit})"#
     )
 }
 
@@ -157,12 +153,7 @@ fn unordered_chunk(cutoff: i64, limit: i64) -> String {
 /// than assuming.
 fn delete_after_only_chunk(cutoff: i64, limit: i64) -> String {
     format!(
-        "DELETE FROM events WHERE id IN ( \
-             SELECT id FROM events \
-              WHERE delete_after < {cutoff} \
-              ORDER BY delete_after \
-              LIMIT {limit} \
-         )"
+        r#"DELETE FROM "events" WHERE "id" IN (SELECT "id" FROM "events" WHERE "delete_after" < {cutoff} ORDER BY "delete_after" LIMIT {limit})"#
     )
 }
 

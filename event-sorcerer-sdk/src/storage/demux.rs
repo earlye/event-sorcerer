@@ -1782,7 +1782,7 @@ mod tests {
         let (db, _) = turso_db::open(
             &scratch_storage(),
             state_machine::TABLES,
-            &state_machine::init_sql(),
+            &state_machine::init_statements(),
             &[],
             |_, _| Ok(()),
         )
@@ -3923,11 +3923,10 @@ mod tests {
     /// None is needed for correctness, which is why deleting the `CREATE INDEX` lines leaves
     /// every other test green: the eviction chunk is ordered by its query so that it does not
     /// depend on a plan, and without `es_link_edges_source_id` the source-side cascade
-    /// scans `es_link_edges` instead of failing. But `event_store::INIT_SQL`'s doc and
+    /// scans `es_link_edges` instead of failing. But `event_store::init_statements`'s doc and
     /// `claim_bounded_eviction_chunk.rs` both assert `(delete_after, id)` is "the shape
-    /// production actually has", and `INIT_SQL`'s doc names `es_link_edges_source_id` as serving
-    /// that cascade; those cross-references should be true rather than aspirational.
-    /// It incidentally pins that a multi-statement `execute` runs every statement.
+    /// production actually has", and `init_statements`'s doc names `es_link_edges_source_id` as
+    /// serving that cascade; those cross-references should be true rather than aspirational.
     #[test]
     fn the_schema_creates_its_indexes() {
         let db = store();

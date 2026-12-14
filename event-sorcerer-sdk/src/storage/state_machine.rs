@@ -30,6 +30,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use eaux_sql_builder::state::NoRows;
+use eaux_sql_builder::turso;
+use eaux_sql_builder::{col, val, Column, ColumnType, Detached, Ident};
 use futures::Stream;
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -56,7 +59,8 @@ use crate::storage::registry;
 use crate::storage::registry::TopicEntry;
 use crate::storage::turso_db::Conn;
 use crate::storage::turso_db::Handle;
-use crate::storage::turso_db::Sql;
+use crate::storage::turso_db::SqlExt;
+use crate::storage::turso_db::TursoStatement;
 use crate::storage::turso_db::Tx;
 use crate::storage::unbox;
 use crate::storage::HelperResult;
@@ -80,13 +84,20 @@ pub const TABLES: &[&str] = &[
     event_store::STAGING_BUNDLES_TABLE,
 ];
 
-const SM_META_SQL: &str = "\
-    CREATE TABLE IF NOT EXISTS es_raft_state_machine_meta (key TEXT PRIMARY KEY, value_json BLOB NOT NULL);\
-";
+const SM_META: Ident = Ident::from_static("es_raft_state_machine_meta");
+const KEY: Ident = Ident::from_static("key");
+const VALUE_JSON: Ident = Ident::from_static("value_json");
 
-/// This store's schema, the event store's included.
-pub fn init_sql() -> String {
-    format!("{SM_META_SQL}{}", event_store::INIT_SQL)
+/// This store's schema, the event store's included, as statements to run in order.
+pub fn init_statements() -> Vec<TursoStatement<NoRows>> {
+    let meta = turso::create_table(Detached, SM_META)
+        .if_not_exists()
+        .column(Column::new(KEY, ColumnType::Text).primary_key())
+        .column(Column::new(VALUE_JSON, ColumnType::Blob).not_null())
+        .build();
+    std::iter::once(meta)
+        .chain(event_store::init_statements())
+        .collect()
 }
 
 /// Meta-table keys as constants rather than bare string literals scattered across call sites —
@@ -535,52 +546,34 @@ fn corrupt(context: &str, e: serde_json::Error) -> turso_core::LimboError {
 
 fn write_sm_meta<T: Serialize>(conn: &Conn, key: &str, value: &T) -> HelperResult<()> {
     let json = serde_json::to_vec(value).map_err(to_io)?;
-    let mut stmt = conn
-        .prepare(
-            Sql::new(
-                "INSERT OR REPLACE INTO es_raft_state_machine_meta (key, value_json) VALUES (?, ?)",
-            )
-            .map_err(to_io)?,
-        )
+    conn.insert_into(SM_META)
+        .or_replace()
+        .columns([KEY, VALUE_JSON])
+        .values([val(key), val(json)])
+        .execute()
         .map_err(to_io)?;
-    stmt.bind_at(
-        1.try_into().unwrap(),
-        turso_core::Value::build_text(key.to_string()),
-    )
-    .map_err(to_io)?;
-    stmt.bind_at(2.try_into().unwrap(), turso_core::Value::Blob(json))
-        .map_err(to_io)?;
-    stmt.run_ignore_rows().map_err(to_io)?;
     Ok(())
 }
 
 fn read_sm_meta<T: serde::de::DeserializeOwned>(conn: &Conn, key: &str) -> HelperResult<Option<T>> {
     let mut result = None;
-    let mut stmt = conn
-        .prepare(
-            Sql::new("SELECT value_json FROM es_raft_state_machine_meta WHERE key = ?")
-                .map_err(to_io)?,
-        )
+    conn.select([VALUE_JSON])
+        .from(SM_META)
+        .where_(col(KEY).eq(val(key)))
+        .query(|row| {
+            let value: &turso_core::Value = row.get(0)?;
+            let turso_core::Value::Blob(bytes) = value else {
+                return Err(turso_core::LimboError::ConversionError(
+                    "expected blob".into(),
+                ));
+            };
+            result = Some(
+                serde_json::from_slice(bytes)
+                    .map_err(|e| corrupt("es_raft_state_machine_meta value", e))?,
+            );
+            Ok(())
+        })
         .map_err(to_io)?;
-    stmt.bind_at(
-        1.try_into().unwrap(),
-        turso_core::Value::build_text(key.to_string()),
-    )
-    .map_err(to_io)?;
-    stmt.run_with_row_callback(|row| {
-        let value: &turso_core::Value = row.get(0)?;
-        let turso_core::Value::Blob(bytes) = value else {
-            return Err(turso_core::LimboError::ConversionError(
-                "expected blob".into(),
-            ));
-        };
-        result = Some(
-            serde_json::from_slice(bytes)
-                .map_err(|e| corrupt("es_raft_state_machine_meta value", e))?,
-        );
-        Ok(())
-    })
-    .map_err(to_io)?;
     Ok(result)
 }
 
@@ -626,15 +619,11 @@ pub(super) fn read_residue(conn: &Conn) -> HelperResult<Residue> {
 }
 
 pub(super) fn clear_staged(conn: &Conn) -> HelperResult<()> {
-    let mut stmt = conn
-        .prepare(Sql::new("DELETE FROM es_raft_state_machine_meta WHERE key = ?").map_err(to_io)?)
+    conn.delete()
+        .from(SM_META)
+        .where_(col(KEY).eq(val(META_STAGED_CHECKPOINT)))
+        .execute()
         .map_err(to_io)?;
-    stmt.bind_at(
-        1.try_into().unwrap(),
-        turso_core::Value::build_text(META_STAGED_CHECKPOINT.to_string()),
-    )
-    .map_err(to_io)?;
-    stmt.run_ignore_rows().map_err(to_io)?;
     Ok(())
 }
 
@@ -810,6 +799,7 @@ pub(crate) mod tests {
     use crate::storage;
     use crate::storage::event_store::Position;
     use crate::storage::turso_db::scratch_storage;
+    use crate::storage::turso_db::Sql;
     use crate::storage::Storage;
     use crate::types::AppRequest;
     use crate::types::Outcome;
