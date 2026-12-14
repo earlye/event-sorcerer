@@ -94,7 +94,7 @@ applied, and applies it differently.
 Constraining TTL deletion to parts whose entry is already below the
 compaction point restores safety and destroys the point: it re-couples
 TTL to compaction, the coupling
-`issue-019f67cd-...-per-group-storage-layout.md#per-topic-copies-purge-independently` exists to break
+`resolved-019f67cd-...-per-group-storage-layout.md#per-topic-copies-purge-independently` exists to break
 ("each topic's own copy is purged independently by that topic's own
 TTL. No shared cadence, no conflict") and which
 `resolved-019f8c19-...#bundles-table-recouples-compaction` names as the reason a bundles-table
@@ -271,8 +271,8 @@ with it.
   retention objection (`resolved-019f8c19-...-event-bundle-mechanism.md#pointer-design-rejected`, `resolved-019f8c19-...-event-bundle-mechanism.md#bundles-table-recouples-compaction`), raw bytes as the entry payload
   (`resolved-019f8c19-...-event-bundle-mechanism.md#entry-payload-is-raw-bytes`), and the effects-inside-the-transaction rule
   (`resolved-019f8c19-...-event-bundle-mechanism.md#plugin-effects-inside-transaction`).
-- `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
-  — independent purge cadences (`issue-019f67cd-...-per-group-storage-layout.md#per-topic-copies-purge-independently`), the rejected
+- `issues/resolved-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+  — independent purge cadences (`resolved-019f67cd-...-per-group-storage-layout.md#per-topic-copies-purge-independently`), the rejected
   `sorcery_events` pre-routing table, and the eviction loop this
   interacts with.
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`

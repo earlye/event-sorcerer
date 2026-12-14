@@ -303,7 +303,7 @@ guards.
 - `issues/issue-019f6bef-...-global-per-group-event-store.md` — the
   table whose expansion motivates this, and the source of the
   `ON DELETE CASCADE` rider.
-- `issues/issue-019f67cd-...-per-group-storage-layout.md` — original
+- `issues/resolved-019f67cd-...-per-group-storage-layout.md` — original
   per-topic-table MVCC rationale; TTL-eviction chunking/pacing.
 - `issues/issue-019f6c82-...-topic-projection-unification-consequences.md`
   — External-tier writes' consensus bypass, the actual concurrent-writer

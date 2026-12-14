@@ -55,8 +55,8 @@ there is no tombstone table, no id index, no bloom filter.
 **The eviction half.** Eviction is a chunked loop, each chunk its own
 small transaction, paced by a configurable **nicety duration** and
 falling back to an idle cadence when caught up
-(`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), executing
-`DELETE WHERE delete_after < now()` (`issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`). `now()` is read by
+(`resolved-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), executing
+`DELETE WHERE delete_after < now()` (`resolved-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`). `now()` is read by
 whichever process runs the sweep, at whatever moment it runs.
 `docs/adr/0004-...#eviction-is-a-background-writer` names eviction explicitly as a writer
 distinct from `apply()` — "The shared event-store table has exactly
@@ -85,7 +85,7 @@ at that exact log index." Two things are wrong with that as applied to
 the event store. The state is not maintained by `apply()` alone —
 `docs/adr/0004-...#eviction-is-a-background-writer` names two other writers. And the claim was
 widened without argument from the one it derives from:
-`issue-019f67cd-...#apply-time-validation-is-deterministic` establishes it for **topic and authz
+`resolved-019f67cd-...#apply-time-validation-is-deterministic` establishes it for **topic and authz
 state** — "every replica reads identical topic/authz state at the same
 log index, so an apply-time rejection is a consistent decision rather
 than a divergence." Topic and authz state have no TTL and no
@@ -363,7 +363,7 @@ stall length* against *log traffic*. A million-row backlog at chunk
 1000 is 1000 entries and 1000 bounded stalls; at chunk 100, 10000
 entries and shorter stalls. The old knob's
 group-default-with-per-topic-override scoping
-(`issue-019f67cd-...#nicety-duration`) does not carry over either, since one
+(`resolved-019f67cd-...#nicety-duration`) does not carry over either, since one
 chunk sweeps a whole shared table against a group-wide cutoff and has
 no per-topic meaning.
 
@@ -427,7 +427,7 @@ Two operative rules fall out:
   is defensible; it needs stating rather than discovering.
 - **Eviction work moves onto `apply()`'s critical path.** The
   chunking and pacing design at
-  `issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks` assumed
+  `resolved-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks` assumed
   eviction was off to the side and latency-insensitive. Under this
   resolution eviction occupies the applier instead. That design has
   now been revisited rather than merely flagged: chunking survives as
@@ -497,10 +497,10 @@ is deferred rather than answered:**
 
 - `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
   dedup's substrate and window (`resolved-019f6760-...-events-api.md#dedup-against-live-event-rows`).
-- `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
-  — the chunking and pacing design (`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), the uniform eviction
-  query (`issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`), and the Atomic-tier determinism argument this
-  extends (`issue-019f67cd-...-per-group-storage-layout.md#apply-time-validation-is-deterministic`).
+- `issues/resolved-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+  — the chunking and pacing design (`resolved-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`), the uniform eviction
+  query (`resolved-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`), and the Atomic-tier determinism argument this
+  extends (`resolved-019f67cd-...-per-group-storage-layout.md#apply-time-validation-is-deterministic`).
 - `issues/issue-019f6bef-6442-7f51-95f0-d21f9cd2def3-global-per-group-event-store.md`
   — `delete_after`, the governing TTL, and the `ingestion_time`
   determinism fix (`resolved-019f6bef-...-global-per-group-event-store.md#ingestion-time-is-leader-assigned`) that is this issue's precedent.
@@ -710,7 +710,7 @@ is deferred rather than answered:**
   total work, different distribution. This is the revisiting
   `docs/adr/0005-...` called for, not a rename: the old knob's
   group-default-with-per-topic-override scoping
-  (`issue-019f67cd-...#nicety-duration`) does not carry over either, since one
+  (`resolved-019f67cd-...#nicety-duration`) does not carry over either, since one
   chunk sweeps the whole shared table against a group-wide cutoff and
   has no per-topic meaning.
 - Q: Is ttl-manager leader-only? — A: **No.** It submits like any other

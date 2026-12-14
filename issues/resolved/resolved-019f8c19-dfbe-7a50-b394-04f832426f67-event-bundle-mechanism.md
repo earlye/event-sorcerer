@@ -119,7 +119,7 @@ was spun out as its own issue rather than absorbed there.
   all touched by this grill.
 - `issues/issue-019f6760-b87d-7a32-9da3-495ed36c6a4f-events-api.md` —
   owns the route handlers, header set, and subscribe semantics.
-- `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+- `issues/resolved-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
 - `issues/issue-019f6bef-...-global-per-group-event-store.md` — the
   shared-table design this grill leans on, and now owns the topic
   questions raised here.
@@ -563,7 +563,7 @@ Nothing from this grill is left parked here. Where it landed:
   unknown topic auto-declares; the group-level governing TTL** ->
   `issue-019f6bef-...-global-per-group-event-store.md`, which owns
   `delete_after` and the shared-table design, with a back-reference in
-  `issue-019f67cd-...-per-group-storage-layout.md`.
+  `resolved-019f67cd-...-per-group-storage-layout.md`.
 - **Whether RBAC/TTL/registry are plugins or core, and the constraint
   that optionality must be group-scoped rather than per-instance** ->
   `issue-01a08744-...-plugin-lifecycle.md` (open questions).

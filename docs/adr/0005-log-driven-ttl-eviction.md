@@ -8,7 +8,7 @@ log entry, never `now()` read in `apply()` — or members compute
 different `delete_after` values and diverge." The *moment of deletion*
 was left to a local mechanism: a chunked, self-paced background sweep
 running `DELETE WHERE delete_after < now()`
-(`issue-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`, `issue-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`),
+(`resolved-019f67cd-...-per-group-storage-layout.md#eviction-always-chunks`, `resolved-019f67cd-...-per-group-storage-layout.md#uniform-eviction-delete`),
 named in `docs/adr/0004-...#eviction-is-a-background-writer` as a writer distinct from `apply()`
 and, per `0004-one-shared-event-store-table-per-group.md#row-granularity-is-a-performance-property`, able to "run genuinely concurrently with it".
 
@@ -91,7 +91,7 @@ cutoff and making it authoritative is the change.
   is defensible; it is recorded here so it is a known property rather
   than a discovered one.
 - **Eviction competes with publishing for the applier.**
-  `issue-019f67cd-...#eviction-always-chunks` designed chunking and a **nicety
+  `resolved-019f67cd-...#eviction-always-chunks` designed chunking and a **nicety
   duration** on the assumption that eviction was a background,
   latency-insensitive second writer that at worst contended for the
   table — an assumption `docs/adr/0004-...#eviction-is-a-background-writer` then relied on. Under

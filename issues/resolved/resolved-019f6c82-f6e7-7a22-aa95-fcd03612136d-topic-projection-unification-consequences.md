@@ -122,7 +122,7 @@ ordinary-topic events go to the group's shared `es_events` table
 - `issues/issue-019f6bef-...-global-per-group-event-store.md`
 - `issues/resolved/resolved-019f6bef-...-event-point-lookup-api.md`
 - `issues/resolved-019f76f4-...-verify-mvcc-single-global-event-store.md`
-- `issues/issue-019f67cd-...-per-group-storage-layout.md` —
+- `issues/resolved-019f67cd-...-per-group-storage-layout.md` —
   Durability tiers axis reconciliation.
 
 ## Grill Log

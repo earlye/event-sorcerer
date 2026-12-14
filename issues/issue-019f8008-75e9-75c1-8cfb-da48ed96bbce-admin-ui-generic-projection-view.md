@@ -39,7 +39,7 @@ instances — not three bespoke, hand-built views.
 - `issues/resolved/resolved-019f3da9-...-implement-admin-ui.md` — parent issue.
 - `issues/resolved/resolved-019f6761-...-metrics-as-events-convention.md` — the
   `metrics.health` instance's data source.
-- `issues/issue-019f67cd-...-per-group-storage-layout.md` — topic/
+- `issues/resolved-019f67cd-...-per-group-storage-layout.md` — topic/
   projection-type metadata, the `topics`/`projections` instances' data
   source.
 

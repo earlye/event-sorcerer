@@ -260,7 +260,7 @@ Owned jointly with `event-bundle-mechanism`, which owns the bundle half.
 - `issues/issue-019f80ae-...-generational-archival.md` — the
   never-TTL/eternal-history population that needs genesis replay, hence
   multi-fingerprint plugins.
-- `issues/issue-019f67cd-...-per-group-storage-layout.md` — Atomic-tier
+- `issues/resolved-019f67cd-...-per-group-storage-layout.md` — Atomic-tier
   projections, the execution model plugins participate in.
 - `vision.md` (In-process projectors section) — native vs WASM,
   `Extism` as adoptable prior art, the sandboxing/trust argument.
