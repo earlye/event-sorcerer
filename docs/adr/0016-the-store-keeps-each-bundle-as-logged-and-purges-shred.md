@@ -65,7 +65,7 @@ every member.
   writes, parts rejected in a non-atomic bundle, duplicates, and every
   part of an atomic bundle that a rejection rolled back) are governed
   by the group config key
-  `unstored-part-retention-millis`, clamped by the bundle's governing
+  `unstored-part-retention`, clamped by the bundle's governing
   TTL. When it is unset, `apply()` shreds their ranges as it writes the
   row, and a bundle in which no part was stored gets no row at all.
   When it is set, the row records `unstored_delete_after`, which is

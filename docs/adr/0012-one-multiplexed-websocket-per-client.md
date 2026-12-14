@@ -72,8 +72,8 @@ clock reading when it stamps an entry, and that happens before the entry commits
 that fired at `until` itself could drop events that belong in the range, in two ways: an entry
 stamped just before `until` may still be going through consensus, and the clock of the server that
 holds the subscription may run ahead of the leader's. The grace period covers both cases up to its
-length. It is set by `--ws-until-grace-millis`
-(`EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS`), 5000 by default. Zero means no grace period, so the
+length. It is set by `--ws-until-grace`
+(`EVENT_SORCERER_WS_UNTIL_GRACE`), `PT5S` by default. `PT0S` means no grace period, so the
 subscription ends as soon as the clock passes `until`. An event that takes longer than the grace
 period to commit, or a clock difference larger than it, can still be missed, and on a quiet
 topic `end` arrives one grace period after `until`. We rejected keeping the earlier rule, which

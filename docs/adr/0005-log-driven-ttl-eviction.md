@@ -166,7 +166,7 @@ open and correct one expectation it carried.
   it announces as a delete, and deletes only expired tombstones.
   Amended by `0023-ttl-expiry-tombstones-an-event.md`: the events
   chunk does the same for events, so the dedup window is now the
-  event's retention plus its topic's `tombstoneTtlMillis`, not the
+  event's retention plus its topic's `tombstoneTtl`, not the
   retention alone.
 - **`generational-archival` is reconciled**, discharging the
   consequence above that left it inconsistent. It needs no promotion

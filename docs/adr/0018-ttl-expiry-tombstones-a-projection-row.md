@@ -1,13 +1,13 @@
 # TTL expiry tombstones a projection row, and is announced as a delete
 
-When a live projection row passes its type's `ttlMillis`, the
+When a live projection row passes its type's `ttl`, the
 projection TTL chunk (`projection-entry.ttl_chunk`) turns it into a
 tombstone instead of deleting it. The tombstone keeps the row's own
 `source_index` and has `deleted_by = ES_TTL_TIME_CHECK`, a fixed UUID
 that means "deleted by the TTL time check". Each such tombstone is
 announced on the projection feed as an ordinary
 `projection-entry.deleted`. When a tombstone passes its type's
-`tombstoneTtlMillis`, the chunk deletes it, and that is not announced.
+`tombstoneTtl`, the chunk deletes it, and that is not announced.
 
 This amends `docs/adr/0005-log-driven-ttl-eviction.md`, whose chunk
 deletes every expired row, and
@@ -43,7 +43,7 @@ delete, and nothing triggered this one.
    `ES_TTL_TIME_CHECK` (`event-sorcerer-sdk/src/bundle/mod.rs`,
    `00000000-0000-7000-8000-000000000000`). The tombstone's
    `delete_after` is the chunk's cutoff plus the type's
-   `tombstoneTtlMillis`, or never when the type has none (revised by
+   `tombstoneTtl`, or never when the type has none (revised by
    ADR 0023: every type has one). This matches
    a delete's tombstone, which counts from the delete's ingestion stamp.
 2. **The tombstone is announced as an ordinary delete.** The chunk
@@ -59,7 +59,7 @@ delete, and nothing triggered this one.
    by `(delete_after, id)`, live rows and tombstones together, so that
    every member changes the same rows at the same log index. It picks
    its rows before it changes any, so it never deletes a tombstone that
-   it made. Because `tombstoneTtlMillis` is never negative, a new
+   it made. Because `tombstoneTtl` is never negative, a new
    tombstone is not yet due at that cutoff either.
 5. **Only the TTL time check produces `ES_TTL_TIME_CHECK`.** Gate 1
    rejects a client's `projection-entry.deleted` whose `es-deleted-by`
@@ -80,9 +80,9 @@ higher one writes the row again.
 Events were out of scope here.
 `docs/adr/0023-ttl-expiry-tombstones-an-event.md` gives
 `events.ttl_chunk` the same two steps. It also revises this decision:
-`tombstoneTtlMillis` is now required on every topic, so there is no
+`tombstoneTtl` is now required on every topic, so there is no
 "unset means the tombstone is kept forever", and a type whose
-`tombstoneTtlMillis` is `0` keeps no tombstones at all: its chunk
+`tombstoneTtl` is `PT0S` keeps no tombstones at all: its chunk
 deletes an expired row outright and still announces it.
 
 ## Considered Options
@@ -104,11 +104,11 @@ deletes an expired row outright and still announces it.
 
 ## Consequences
 
-- **Storage grows for types with `ttlMillis` and no
-  `tombstoneTtlMillis`.** Each expired row now leaves a tombstone that
+- **Storage grows for types with `ttl` and no
+  `tombstoneTtl`.** Each expired row now leaves a tombstone that
   is kept forever, as explicit deletes already do. The type's owner
-  bounds it by setting `tombstoneTtlMillis`. (ADR 0023 makes
-  `tombstoneTtlMillis` required, so this case no longer exists.)
+  bounds it by setting `tombstoneTtl`. (ADR 0023 makes
+  `tombstoneTtl` required, so this case no longer exists.)
 - **An expired row takes two chunks to leave the table**: one to
   tombstone it, and one after its tombstone TTL to delete it.
 - **`event_store::chunk` is now used only for the event store.** The
