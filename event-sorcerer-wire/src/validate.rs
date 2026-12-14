@@ -831,8 +831,9 @@ mod tests {
     fn rejects_a_part_missing_required_headers() {
         let bundle = Bundle::single(Part::new(Headers::new(), b"x".to_vec()));
         let report = check(&bundle).expect_err("should reject");
-        assert_eq!(report.len(), 3);
+        assert_eq!(report.len(), 4, "{report}");
         assert!(reasons(&report).iter().all(|r| r.starts_with("part 0:")));
+        assert!(reasons(&report).iter().any(|r| r.contains(ES_TTL)));
     }
 
     #[test]
@@ -847,7 +848,7 @@ mod tests {
         );
         let report = check(&bundle).expect_err("should reject");
         let text = report.to_string();
-        assert!(text.starts_with("bundle rejected (6 problems):"), "{text}");
+        assert!(text.starts_with("bundle rejected (8 problems):"), "{text}");
         assert!(text.contains("part 1:") && text.contains("part 2:"));
     }
 
