@@ -36,7 +36,7 @@ Per-projection-type storage (one `{type-id}_projections` table per
 type, in the shared per-group turso file, with placement-tier choice —
 Atomic/Durable-Relayed/External per `vision.md`'s In-process
 projectors section) is designed in
-`issue-019f67cd-...-per-group-storage-layout.md`, including a concrete
+`resolved-019f67cd-...-per-group-storage-layout.md`, including a concrete
 worked example: topic/projection-type metadata itself (name, RBAC) is
 an Atomic-tier projection, not special internal state — this issue's
 `GET`/`PUT` API is exactly how that metadata would be read/written

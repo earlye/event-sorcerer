@@ -328,7 +328,7 @@ can't rescue it, since bundles are inherently cross-topic.
 
 - `issues/issue-019f6761-...-causal-tracing-links.md` — where the
   original id→topic need surfaced.
-- `issues/issue-019f67cd-...-per-group-storage-layout.md` — Atomic
+- `issues/resolved-019f67cd-...-per-group-storage-layout.md` — Atomic
   tier placement precedent; TTL-eviction chunking/pacing design; the
   per-topic-table split this issue's expansion may simplify or replace.
 - `vision.md` (Causal tracing) — `replica-origin`'s existing

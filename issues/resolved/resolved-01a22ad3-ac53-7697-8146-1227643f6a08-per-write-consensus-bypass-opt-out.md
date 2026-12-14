@@ -46,7 +46,7 @@ asks for that.
   — the grill log entry for consequence #1.
 - `issues/resolved/resolved-019f6761-6de9-7703-bfd2-d46212111129-projections-api.md`
   — `es-source-index` conditional upsert.
-- `issues/issue-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
+- `issues/resolved-019f67cd-c285-77e1-bb33-8040c3548da1-per-group-storage-layout.md`
   — Durability tiers axes.
 
 ## Grill Log

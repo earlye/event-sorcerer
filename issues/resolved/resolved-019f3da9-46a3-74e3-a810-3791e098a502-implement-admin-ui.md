@@ -47,7 +47,7 @@ independent sibling issues (may get consolidated later):
 - `issue-019f6761-...-client-sdk-crate.md`
 - `issue-019f6761-...-metrics-as-events-convention.md`
 - `issue-019f6762-...-minimal-admin-scoped-authz.md`
-- `issue-019f67cd-...-per-group-storage-layout.md` (new — spun out of
+- `resolved-019f67cd-...-per-group-storage-layout.md` (new — spun out of
   grilling multi-group-instantiation-routing)
 - `issue-019f6bef-...-global-per-group-event-store.md` (renamed/
   expanded from "event-topic-index" — reopened while scoping this
