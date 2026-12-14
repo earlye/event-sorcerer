@@ -2017,6 +2017,18 @@ pub fn chain_chunk(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_negative_stored_ttl_is_an_error_that_names_its_column() {
+        assert_eq!(
+            duration_of_millis(1_500, "ttl_millis"),
+            Ok(Duration::from_millis(1_500))
+        );
+        for column in ["ttl_millis", "tombstone_ttl_millis"] {
+            let error = duration_of_millis(-1, column).expect_err("negative");
+            assert!(error.contains(column), "{error}");
+        }
+    }
+
     /// A db written before `es_bundles`, whose `es_events` holds each body in a `body` column,
     /// must be refused when it is opened, with the message that says to delete it, rather than
     /// failing on the first read with a missing-column error.

@@ -580,24 +580,55 @@ impl FromStr for BootstrapGroup {
     }
 }
 
-/// Fails if any of `vars` is an `EVENT_SORCERER_*` variable named with a `_MILLIS` or `_SECS`
-/// suffix. Those names were renamed when durations became ISO 8601 strings. `clap` never reads
-/// them, so without this check a leftover value would be ignored and the default would apply.
-/// `main` passes it the process environment.
+/// The environment variables removed when durations became ISO 8601 strings, each with its
+/// replacement.
+const RENAMED_ENV_VARS: [(&str, &str); 8] = [
+    (
+        "EVENT_SORCERER_HEARTBEAT_INTERVAL_MILLIS",
+        "EVENT_SORCERER_HEARTBEAT_INTERVAL",
+    ),
+    (
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MIN_MILLIS",
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MIN",
+    ),
+    (
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MAX_MILLIS",
+        "EVENT_SORCERER_ELECTION_TIMEOUT_MAX",
+    ),
+    (
+        "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",
+        "EVENT_SORCERER_WS_UNTIL_GRACE",
+    ),
+    (
+        "EVENT_SORCERER_METRICS_INTERVAL_SECS",
+        "EVENT_SORCERER_METRICS_INTERVAL",
+    ),
+    (
+        "EVENT_SORCERER_METRICS_TTL_SECS",
+        "EVENT_SORCERER_METRICS_TTL",
+    ),
+    (
+        "EVENT_SORCERER_TTL_INTERVAL_SECS",
+        "EVENT_SORCERER_TTL_INTERVAL",
+    ),
+    (
+        "EVENT_SORCERER_EVICT_INTERVAL_SECS",
+        "EVENT_SORCERER_EVICT_INTERVAL",
+    ),
+];
+
+/// Fails if any of `vars` is one of the [`RENAMED_ENV_VARS`]. `clap` never reads them, so
+/// without this check a leftover value would be ignored and the default would apply. `main`
+/// passes it the process environment.
 pub fn reject_renamed_env_vars(
     vars: impl IntoIterator<Item = (String, String)>,
 ) -> anyhow::Result<()> {
     for (name, _) in vars {
-        if !name.starts_with("EVENT_SORCERER_") {
-            continue;
-        }
-        for suffix in ["_MILLIS", "_SECS"] {
-            if let Some(new_name) = name.strip_suffix(suffix) {
-                anyhow::bail!(
-                    "{name} was renamed to {new_name}, whose value is an ISO 8601 duration \
-                     such as PT30S"
-                );
-            }
+        if let Some((_, new_name)) = RENAMED_ENV_VARS.iter().find(|(old, _)| *old == name) {
+            anyhow::bail!(
+                "{name} was renamed to {new_name}, whose value is an ISO 8601 duration \
+                 such as PT30S"
+            );
         }
     }
     Ok(())
@@ -772,14 +803,43 @@ mod tests {
                 "EVENT_SORCERER_HEARTBEAT_INTERVAL",
             ),
             (
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MIN_MILLIS",
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MIN",
+            ),
+            (
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MAX_MILLIS",
+                "EVENT_SORCERER_ELECTION_TIMEOUT_MAX",
+            ),
+            (
+                "EVENT_SORCERER_WS_UNTIL_GRACE_MILLIS",
+                "EVENT_SORCERER_WS_UNTIL_GRACE",
+            ),
+            (
                 "EVENT_SORCERER_METRICS_INTERVAL_SECS",
                 "EVENT_SORCERER_METRICS_INTERVAL",
             ),
+            (
+                "EVENT_SORCERER_METRICS_TTL_SECS",
+                "EVENT_SORCERER_METRICS_TTL",
+            ),
+            (
+                "EVENT_SORCERER_TTL_INTERVAL_SECS",
+                "EVENT_SORCERER_TTL_INTERVAL",
+            ),
+            (
+                "EVENT_SORCERER_EVICT_INTERVAL_SECS",
+                "EVENT_SORCERER_EVICT_INTERVAL",
+            ),
         ] {
             let err = super::reject_renamed_env_vars(env(&["PATH", old])).expect_err("refused");
-            let message = err.to_string();
-            assert!(message.contains(old) && message.contains(new), "{message}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{old} was renamed to {new}, whose value is an ISO 8601 duration such as PT30S"
+                )
+            );
         }
+        assert_eq!(super::RENAMED_ENV_VARS.len(), 8);
     }
 
     #[test]
@@ -788,6 +848,7 @@ mod tests {
             "EVENT_SORCERER_HEARTBEAT_INTERVAL",
             "EVENT_SORCERER_STORAGE_ROOT",
             "OTHER_THING_SECS",
+            "EVENT_SORCERER_FOO_SECS",
         ]))
         .expect("accepted");
     }

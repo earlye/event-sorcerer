@@ -23,7 +23,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    api::cli::reject_renamed_env_vars(std::env::vars())?;
+    api::cli::reject_renamed_env_vars(
+        std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }),
+    )?;
     let args = Cli::parse();
     args.validate()?;
     // Gate 1 and the transport's body ceiling use this one value.

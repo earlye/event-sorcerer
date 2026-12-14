@@ -77,8 +77,9 @@ pub fn expires_at(at: i64, ttl: Option<Duration>) -> Option<i64> {
     ttl.map(|ttl| plus(at, ttl))
 }
 
-/// Whether a topic with this tombstone TTL keeps tombstones. With `0` it keeps none: an expired
-/// event, or a deleted or expired projection row, is removed outright.
+/// Whether a topic with this tombstone TTL keeps tombstones. With zero it keeps none: an expired
+/// event, or a deleted or expired projection row, is removed outright. With `None` (never) it
+/// keeps them until the topic changes.
 pub fn keeps_tombstones(tombstone_ttl: Option<Duration>) -> bool {
     tombstone_ttl != Some(Duration::ZERO)
 }

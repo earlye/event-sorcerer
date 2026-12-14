@@ -118,8 +118,8 @@ values are not used.
 - **An expired event takes two chunks to leave `es_events`**, unless
   its topic's `tombstoneTtl` is `PT0S`.
 - **An event's `delete_after` is set whenever its topic has a registry
-  row**, because `ttl` is always set. A topic with `ttl: null`
-  still gives `NULL`, as the column did before.
+  row with a ttl, or the event has an es-ttl or a governing TTL.** With
+  all of those null it is `NULL`.
 - **Subscribers are not told that an event expired.** The tombstone
   stays at the event's log index, which a live subscriber has already
   passed. An ephemeral broadcast is tracked in

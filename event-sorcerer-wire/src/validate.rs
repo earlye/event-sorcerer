@@ -1286,7 +1286,9 @@ es-ttl: null\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
             "PT-5S",
             "P366000D",
         ] {
-            let report = check(&with_es_ttl(Some(bad))).expect_err("{bad:?} should be rejected");
+            let report = check(&with_es_ttl(Some(bad)));
+            assert!(report.is_err(), "{bad:?} should be rejected");
+            let report = report.unwrap_err();
 
             assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
             assert!(reasons(&report)[0].contains(ES_TTL), "{bad:?}");
@@ -1300,7 +1302,9 @@ es-ttl: null\r\nes-id: 019f8c19-0000-7000-8000-000000000000\r\n\r\nbody";
         assert_eq!(report.rejections()[0].scope, VerdictScope::Part(0));
         assert!(reasons(&report)[0].contains(ES_TTL), "{report}");
         assert!(reasons(&report)[0].contains("required"), "{report}");
-        // Only Gate 1 requires it, as it does every check that was added after Gate 2 froze.
+        // `structural_checks` does not require it, because `apply()` re-runs them on every
+        // logged entry. `apply()` enforces the header itself, and Gate 1 enforces it on
+        // submission.
         assert!(structural_checks(&with_es_ttl(None)).is_empty());
     }
 

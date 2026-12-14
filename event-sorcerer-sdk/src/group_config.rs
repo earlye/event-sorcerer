@@ -114,8 +114,8 @@ pub fn check_configured(group: GroupId, part: &Part<'_>) -> Result<GroupConfigur
 
 /// Refuses a value that the SDK cannot read for `key`. Only a key the SDK reads is checked:
 /// [`GOVERNING_TTL_KEY`] must be an ISO 8601 duration of at most [`duration::MAX_TTL`] or `null`,
-/// [`UNSTORED_PART_RETENTION_KEY`] must be such a duration (it has no `null`: a retention that
-/// never ends is not one that this key offers), and [`BOOTSTRAPPED_KEY`] cannot be set at all,
+/// [`UNSTORED_PART_RETENTION_KEY`] must be such a duration (it takes no `null`: the key has no
+/// way to say never), and [`BOOTSTRAPPED_KEY`] cannot be set at all,
 /// because only `apply()` writes it. Every other key is accepted as is.
 pub fn check_value(key: &str, value: &str) -> Result<(), String> {
     if key == BOOTSTRAPPED_KEY {

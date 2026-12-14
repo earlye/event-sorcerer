@@ -503,8 +503,9 @@ fn store_event(
 
     // Rejected rather than folded into `None`, which would mean "asked for nothing" and so
     // silently grant the *longest* retention the group allows. Gate 1 rejects an unparseable
-    // `es-ttl` for that exact reason, and re-running `structural_checks` above means this cannot
-    // fire today — but the two must not be able to drift into disagreeing about it.
+    // `es-ttl` for that exact reason. Re-running `structural_checks` above means that an
+    // unparseable or over-cap `es-ttl` cannot reach here, but a missing one can, because
+    // `structural_checks` does not require it.
     let requested_ttl = match requested_ttl(&part.headers) {
         Ok(ttl) => ttl,
         Err(reason) => return Ok(Outcome::Rejected(reason)),
@@ -2412,6 +2413,12 @@ mod tests {
     #[test]
     fn an_entry_with_an_unparseable_governing_ttl_stamp_is_rejected() {
         let reason = rejection_for_governing_ttl(Some("an hour"));
+        assert!(reason.contains(bundle::ES_GOVERNING_TTL), "{reason}");
+    }
+
+    #[test]
+    fn an_entry_with_a_governing_ttl_stamp_above_the_cap_is_rejected() {
+        let reason = rejection_for_governing_ttl(Some("P366000D"));
         assert!(reason.contains(bundle::ES_GOVERNING_TTL), "{reason}");
     }
 

@@ -3,7 +3,7 @@
 //! configuration, CLI flags and environment variables. `PT30S` is thirty seconds, `P1DT12H` is
 //! a day and a half.
 //!
-//! The accepted grammar is a deliberate subset:
+//! The accepted grammar is a subset:
 //!
 //! ```text
 //! duration = "P" [ weeks "W" ] [ days "D" ] [ "T" [ hours "H" ] [ minutes "M" ] [ seconds "S" ] ]
@@ -260,9 +260,13 @@ pub fn format_nullable(duration: Option<Duration>) -> String {
 /// not offer `null`, so that it fits a key that refuses it. A caller that accepts `null` uses
 /// [`check_ttl_or_never`].
 pub fn check_ttl(field: &str, ttl: Option<Duration>) -> Result<(), String> {
+    check_ttl_with(field, ttl, "")
+}
+
+fn check_ttl_with(field: &str, ttl: Option<Duration>, suffix: &str) -> Result<(), String> {
     match ttl {
         Some(ttl) if ttl > MAX_TTL => Err(format!(
-            "{field} must be at most {}, got {}",
+            "{field} must be at most {}{suffix}, got {}",
             format(MAX_TTL),
             format(ttl)
         )),
@@ -272,10 +276,7 @@ pub fn check_ttl(field: &str, ttl: Option<Duration>) -> Result<(), String> {
 
 /// [`check_ttl`] for a field that accepts `null`: its error adds "or null for never".
 pub fn check_ttl_or_never(field: &str, ttl: Option<Duration>) -> Result<(), String> {
-    check_ttl(field, ttl).map_err(|e| {
-        let (limit, got) = e.split_once(", got ").unwrap_or((&e, ""));
-        format!("{limit}, or null for never, got {got}")
-    })
+    check_ttl_with(field, ttl, ", or null for never")
 }
 
 /// `Duration` as the whole milliseconds of `duration`, which [`MAX_TTL`] keeps within `i64`.

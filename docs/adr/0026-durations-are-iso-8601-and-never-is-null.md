@@ -10,10 +10,9 @@ the literal text `null` in a header, flag or environment variable. A
 missing value is an error. One hand-written parser and formatter,
 `event_sorcerer_wire::duration`, serves every caller.
 
-Settled while grilling the replacement of millisecond and second
-durations
-(`issues/issue-01a25c98-da0c-7643-8cc9-3eb6c823eb00-iso-8601-durations-everywhere.md`,
-2026-12-13).
+Tracked in
+`issues/issue-01a25c98-da0c-7643-8cc9-3eb6c823eb00-iso-8601-durations-everywhere.md`
+(2026-12-13).
 
 ## Decisions
 
@@ -85,10 +84,9 @@ durations
 - **Allow years and months.** They have no fixed length, and a
   retention counted in elapsed time cannot be defined with them.
 - **Round a finer fraction to a millisecond.** It hides a mistake.
-- **An absent value means never in headers and flags.** It was the
-  first proposal for headers, and was overruled in favor of
-  one rule everywhere. It is easy to add later and impossible to take
-  back.
+- **An absent value means never in headers and flags.** One rule
+  everywhere is simpler. It is easy to add later and impossible to
+  take back.
 - **A dependency for ISO 8601 parsing.** The accepted subset is small,
   and a general parser would accept calendar units that we refuse.
 
