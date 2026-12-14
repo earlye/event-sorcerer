@@ -4685,9 +4685,10 @@ mod tests {
     }
 
     /// Every topic, a plain one included, has both TTLs: `topic.created` without either is
-    /// refused, and `topic.changed` cannot remove either.
+    /// refused. `topic.changed` may set either to `null`, which means never, and a field it
+    /// omits is left unchanged.
     #[test]
-    fn every_topic_has_both_ttls_and_topic_changed_cannot_remove_them() {
+    fn every_topic_has_both_ttls_and_topic_changed_accepts_null_as_never() {
         let db = store_with_registry();
         let outcomes = apply(
             &db,
@@ -4734,8 +4735,11 @@ mod tests {
         );
         let verdicts = verdicts(&outcomes);
         assert_eq!(verdicts[0], Outcome::Applied);
-        assert!(verdicts[1..5].iter().all(rejected), "{verdicts:?}");
-        assert_eq!(verdicts[5], Outcome::Applied);
+        assert!(verdicts[1..3].iter().all(rejected), "{verdicts:?}");
+        assert!(
+            verdicts[3..].iter().all(|v| *v == Outcome::Applied),
+            "{verdicts:?}"
+        );
         assert_eq!(
             registry_row(&db, "plain").map(|r| (r.ttl, r.tombstone_ttl)),
             Some((ms(2), ms(7)))
