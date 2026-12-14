@@ -10,7 +10,6 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use super::reader::Card;
-use super::reader::Cursor;
 use super::reader::EventReader;
 use super::reader::LogPosition;
 use super::reader::ReadError;
@@ -20,7 +19,7 @@ use super::PAGE_SIZE;
 const GROUP: &str = "00000000-0000-7000-8000-000000000001";
 
 /// One `page` call's `after` and `limit`.
-type PageCall = (Option<Cursor>, usize);
+type PageCall = (Option<LogPosition>, usize);
 
 /// An in-memory instance. `log` is the one topic's events in log order, `entries` is what a
 /// point lookup finds, and `linkers` is `(target id, event that links to it)`.
@@ -38,7 +37,7 @@ impl EventReader for Fake {
         &self,
         _group: super::GroupId,
         topic: &str,
-        after: Option<Cursor>,
+        after: Option<LogPosition>,
         limit: usize,
     ) -> Result<Vec<Card>, ReadError> {
         self.pages.lock().unwrap().push((after, limit));
@@ -103,8 +102,12 @@ fn card(id: &str, topic: &str, index: u64) -> Card {
 }
 
 async fn get(fake: Fake, uri: &str) -> (StatusCode, String) {
+    get_with(fake, uri).await
+}
+
+async fn get_with<R: EventReader>(reader: R, uri: &str) -> (StatusCode, String) {
     // Mounted under a prefix, the way `AdminUi` nests a view.
-    let app = Router::new().nest("/admin/events", router(fake));
+    let app = Router::new().nest("/admin/events", router(reader));
     let response = app
         .oneshot(Request::get(uri).body(Body::empty()).unwrap())
         .await
@@ -429,4 +432,63 @@ async fn provenance_keeps_the_carried_order_and_shows_negative_lag_as_skew() {
         1,
         "{html}"
     );
+}
+
+#[tokio::test]
+async fn a_links_cursor_that_matches_no_card_says_the_list_changed() {
+    let fake = Fake {
+        entries: vec![card("root", "orders", 1)],
+        linkers: vec![("root".to_owned(), card("c1", "orders", 2))],
+        ..Fake::default()
+    };
+    let (status, html) = get(
+        fake,
+        &format!("/admin/events/cards?group={GROUP}&topic=orders&mode=links&of=root&after=gone"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("The list changed since"), "{html}");
+    assert!(!html.contains(r#"data-es-id="c1""#), "{html}");
+}
+
+#[test]
+fn a_truncated_body_reports_its_shown_and_total_sizes_and_cuts_on_a_character() {
+    // One ASCII byte first, so that the limit falls inside a two-byte character.
+    let text = format!("a{}", "é".repeat(super::MAX_BODY_SHOWN / 2 + 10));
+    let total = text.len();
+    let shown = super::body_view(&Card {
+        content_type: Some("text/plain".to_owned()),
+        body: text.into_bytes(),
+        ..Card::default()
+    })
+    .text;
+    let end = super::MAX_BODY_SHOWN - 1;
+    assert!(
+        shown.ends_with(&format!("\n... shown {end} of {total} bytes")),
+        "{}",
+        &shown[shown.len() - 60..]
+    );
+}
+
+/// An instance that answers every request with status 500.
+async fn failing_instance() -> String {
+    let app = Router::new().fallback(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn an_instance_failure_other_than_not_found_is_an_error_item_with_status_200() {
+    let upstream = crate::Upstream::connect(failing_instance().await);
+    let reader = super::reader::UpstreamReader::new(upstream);
+    let (status, html) = get_with(
+        reader,
+        &format!("/admin/events/card?group={GROUP}&topic=orders&id=e1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"<li class="es-error">"#), "{html}");
+    assert!(html.contains("500"), "{html}");
 }

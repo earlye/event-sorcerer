@@ -44,9 +44,6 @@ pub(crate) struct LogPosition {
     pub part: u32,
 }
 
-/// A position in the log to read after, written `{index}.{part}` in a query string.
-pub(crate) type Cursor = LogPosition;
-
 impl fmt::Display for LogPosition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.index, self.part)
@@ -89,22 +86,36 @@ pub(crate) struct Card {
 
 impl Card {
     /// The card of an event read over HTTP, from its envelope headers and payload.
-    pub(crate) fn from_envelope(headers: &Headers<'_>, body: Vec<u8>) -> Card {
-        Card {
-            id: headers.get(wire::ES_ID).unwrap_or_default().to_owned(),
-            topic: headers.get(wire::ES_TOPIC).unwrap_or_default().to_owned(),
-            kind: headers
-                .get(wire::ES_EVENT_KIND)
-                .unwrap_or_default()
-                .to_owned(),
-            links: headers
-                .get(wire::ES_LINKS)
-                .and_then(|links| serde_json::from_str(links).ok())
-                .unwrap_or_default(),
+    ///
+    /// Fails, naming the header, when the instance left out `es-id`, `es-topic` or
+    /// `es-event-kind`. A malformed `es-links` is logged and the card has no links.
+    pub(crate) fn from_envelope(headers: &Headers<'_>, body: Vec<u8>) -> Result<Card, ReadError> {
+        let required = |name: &str| {
+            headers.get(name).map(str::to_owned).ok_or_else(|| {
+                ReadError::Failed(format!(
+                    "the instance's response has no {name} header, so it is not a readable event"
+                ))
+            })
+        };
+        let id = required(wire::ES_ID)?;
+        let topic = required(wire::ES_TOPIC)?;
+        let kind = required(wire::ES_EVENT_KIND)?;
+        let links = match headers.get(wire::ES_LINKS) {
+            None => BTreeMap::new(),
+            Some(links) => serde_json::from_str(links).unwrap_or_else(|e| {
+                tracing::warn!(event_id = %id, error = %e, "ignoring a malformed es-links header");
+                BTreeMap::new()
+            }),
+        };
+        Ok(Card {
+            id,
+            topic,
+            kind,
+            links,
             content_type: headers.get(wire::CONTENT_TYPE).map(str::to_owned),
             body,
             ..Card::default()
-        }
+        })
     }
 
     fn from_log_event<K: LogKind>(event: &LogEvent<K>) -> Card {
@@ -152,7 +163,7 @@ pub(crate) trait EventReader: Clone + Send + Sync + 'static {
         &self,
         group: GroupId,
         topic: &str,
-        after: Option<Cursor>,
+        after: Option<LogPosition>,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Card>, ReadError>> + Send;
 
@@ -217,6 +228,20 @@ pub(crate) fn path_segment(value: &str) -> String {
     out
 }
 
+/// Where a subscription starts to read the events after `after`, or the whole log with `None`.
+fn since_after(after: Option<LogPosition>) -> Since {
+    match after {
+        Some(after) => Since {
+            index: after.index,
+            part: Some(after.part),
+        },
+        None => Since {
+            index: 0,
+            part: None,
+        },
+    }
+}
+
 fn headers_of(response: &reqwest::Response) -> Headers<'static> {
     let mut headers = Headers::new();
     for (name, value) in response.headers() {
@@ -238,24 +263,14 @@ impl EventReader for UpstreamReader {
         &self,
         group: GroupId,
         topic: &str,
-        after: Option<Cursor>,
+        after: Option<LogPosition>,
         limit: usize,
     ) -> Result<Vec<Card>, ReadError> {
         let connection = self.upstream.connection().ok_or(ReadError::NotConnected)?;
-        // Naming `since` keeps the subscription from starting after a consumer's saved position,
-        // and leaves that position where it is. This consumer never acks, so it saves nothing.
-        let since = after.map_or(
-            Since {
-                index: 0,
-                part: None,
-            },
-            |after| Since {
-                index: after.index,
-                part: Some(after.part),
-            },
-        );
+        // A new consumer id each time, and no acks, so a page read leaves no saved position
+        // behind.
         let options = SubscribeOptions {
-            since: Some(since),
+            since: Some(since_after(after)),
             until: None,
             length: Some(limit as u64),
         };
@@ -268,13 +283,17 @@ impl EventReader for UpstreamReader {
             )
             .map_err(|e| ReadError::Failed(e.to_string()))?;
         let mut cards = Vec::new();
+        let mut finished = false;
         let read = async {
             while let Some(delivery) = subscription.next().await {
                 match delivery.map_err(|e| ReadError::Failed(e.to_string()))? {
                     Event::User(event) => cards.push(Card::from_log_event(&event)),
                     Event::System(event) => cards.push(Card::from_log_event(&event)),
                     // The history is read; what follows is live and not part of a page.
-                    Event::Meta(MetaEvent::CaughtUp | MetaEvent::End) => break,
+                    Event::Meta(MetaEvent::CaughtUp | MetaEvent::End) => {
+                        finished = true;
+                        break;
+                    }
                     Event::Meta(MetaEvent::Error(e)) => {
                         return Err(ReadError::Failed(e.to_string()))
                     }
@@ -286,6 +305,11 @@ impl EventReader for UpstreamReader {
         tokio::time::timeout(READ_TIMEOUT, read)
             .await
             .map_err(|_| ReadError::Failed("the instance did not answer in time".to_owned()))??;
+        if !finished {
+            return Err(ReadError::Failed(
+                "the instance closed the subscription before the page was complete".to_owned(),
+            ));
+        }
         Ok(cards)
     }
 
@@ -313,11 +337,7 @@ impl EventReader for UpstreamReader {
             .bytes()
             .await
             .map_err(|e| ReadError::Failed(e.to_string()))?;
-        let mut card = Card::from_envelope(&headers, body.to_vec());
-        if card.id.is_empty() {
-            card.id = id.to_owned();
-        }
-        Ok(Some(card))
+        Ok(Some(Card::from_envelope(&headers, body.to_vec())?))
     }
 
     async fn links(
@@ -358,14 +378,14 @@ impl EventReader for UpstreamReader {
         let cards = parts
             .iter()
             .map(|part| {
-                let mut card = Card::from_envelope(&part.headers, part.body.to_vec());
+                let mut card = Card::from_envelope(&part.headers, part.body.to_vec())?;
                 card.link_key = part
                     .headers
                     .get(wire::ES_LINK_KEY)
                     .map(|key| wire::percent_decode(key).unwrap_or_else(|_| key.to_owned()));
-                card
+                Ok(card)
             })
-            .collect();
+            .collect::<Result<Vec<_>, ReadError>>()?;
         Ok(Some(cards))
     }
 }
@@ -380,6 +400,37 @@ mod tests {
         assert_eq!(position.to_string().parse(), Ok(position));
         assert!("12".parse::<LogPosition>().is_err());
         assert!("a.1".parse::<LogPosition>().is_err());
+    }
+
+    #[test]
+    fn a_page_reads_after_its_cursor_or_from_the_start() {
+        assert_eq!(
+            since_after(Some(LogPosition { index: 7, part: 2 })),
+            Since {
+                index: 7,
+                part: Some(2)
+            }
+        );
+        assert_eq!(
+            since_after(None),
+            Since {
+                index: 0,
+                part: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_envelope_without_its_identifying_headers_is_an_error_naming_the_header() {
+        let mut headers = Headers::new();
+        headers.push(wire::ES_ID.to_owned(), "e1".to_owned());
+        headers.push(wire::ES_TOPIC.to_owned(), "orders".to_owned());
+        let e = Card::from_envelope(&headers, Vec::new()).unwrap_err();
+        assert!(e.to_string().contains(wire::ES_EVENT_KIND), "{e}");
+        headers.push(wire::ES_EVENT_KIND.to_owned(), "order.placed".to_owned());
+        headers.push(wire::ES_LINKS.to_owned(), "not json".to_owned());
+        let card = Card::from_envelope(&headers, Vec::new()).unwrap();
+        assert!(card.links.is_empty());
     }
 
     #[test]

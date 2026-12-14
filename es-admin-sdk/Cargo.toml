@@ -4,8 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
-# The admin UI as a mountable router. It reaches an event-sorcerer instance only through
-# `event-sorcerer-client-sdk`, as any other client does, and never depends on the engine.
+# The admin UI as a mountable router. It reaches an event-sorcerer instance through
+# `event-sorcerer-client-sdk` (the WebSocket) plus plain HTTP reads, as any other client does,
+# and never depends on the engine.
 [dependencies]
 event-sorcerer-client-sdk = { path = "../event-sorcerer-client-sdk" }
 event-sorcerer-wire = { path = "../event-sorcerer-wire" }

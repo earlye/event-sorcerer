@@ -160,6 +160,20 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn the_http_base_is_the_instance_url_read_as_http() {
+        for (given, expected) in [
+            ("ws://localhost:1", "http://localhost:1"),
+            ("wss://example.invalid", "https://example.invalid"),
+            ("http://localhost:1", "http://localhost:1"),
+            ("https://example.invalid", "https://example.invalid"),
+            ("http://localhost:1/", "http://localhost:1"),
+            ("ws://localhost:1/", "http://localhost:1"),
+        ] {
+            assert_eq!(Upstream::connect(given).http_base(), expected, "{given}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_unusable_url_fails_without_retrying() {
         let upstream = Upstream::connect("not a url");
         let mut status = upstream.watch();

@@ -16,7 +16,7 @@
       <li>group {{group}}, topic {{topic}}, index {{index}}.{{part}}; observed-at {{observed_at}}, group-observed-at {{group_observed_at}}; lag {{lag_ms}} ms{{#if skew}} (negative: clock skew between these groups, not an earlier arrival){{/if}}</li>
       {{/each}}
     </ol>
-    <p>Listed in the order the event carries them. Timestamps come from unsynchronized clocks, so they are not an order.</p>
+    <p>Listed in the order the event carries them. Timestamps come from different clocks, so they may not give the true order.</p>
   </details>
   {{/if}}
   {{#if body.text}}<pre class="es-body">{{body.text}}</pre>{{else}}<p class="es-body">{{body.summary}}</p>{{/if}}

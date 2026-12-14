@@ -121,8 +121,8 @@ enum Mode {
 }
 
 impl Mode {
-    fn parse(mode: Option<&str>, key: Option<&str>) -> Result<Mode, String> {
-        match mode.unwrap_or("linear") {
+    fn parse(mode: &str, key: Option<&str>) -> Result<Mode, String> {
+        match mode {
             "" | "linear" => Ok(Mode::Linear),
             "links" => Ok(Mode::Links(key.map(str::to_owned))),
             other => Err(format!("unknown mode {other:?}; use linear or links")),
@@ -169,6 +169,20 @@ struct Context<'a> {
     base: &'a str,
     group: &'a str,
     mode: &'a Mode,
+}
+
+/// The URL of the page of `topic`'s events that follow `position` in log order.
+fn linear_after_url(base: &str, group: &str, topic: &str, position: LogPosition) -> String {
+    url(
+        base,
+        "cards",
+        &[
+            ("group", group),
+            ("topic", topic),
+            ("mode", "linear"),
+            ("after", &position.to_string()),
+        ],
+    )
 }
 
 fn url(base: &str, route: &str, pairs: &[(&str, &str)]) -> String {
@@ -246,9 +260,11 @@ fn body_view(card: &Card) -> BodyView {
     let lower = content_type.to_ascii_lowercase();
     let is_json = lower.contains("json");
     let is_text = content_type.is_empty() || lower.starts_with("text/") || is_json;
-    let text = is_text
-        .then(|| std::str::from_utf8(&card.body).ok())
-        .flatten();
+    let text = if is_text {
+        std::str::from_utf8(&card.body).ok()
+    } else {
+        None
+    };
     let Some(text) = text else {
         let what = if content_type.is_empty() {
             "binary data"
@@ -265,13 +281,14 @@ fn body_view(card: &Card) -> BodyView {
     } else {
         text.to_owned()
     };
-    if shown.len() > MAX_BODY_SHOWN {
+    let total = shown.len();
+    if total > MAX_BODY_SHOWN {
         let mut end = MAX_BODY_SHOWN;
         while !shown.is_char_boundary(end) {
             end -= 1;
         }
         shown.truncate(end);
-        shown.push_str(&format!("\n... shown {end} of {} bytes", card.body.len()));
+        shown.push_str(&format!("\n... shown {end} of {total} bytes"));
     }
     BodyView {
         text: shown,
@@ -301,12 +318,11 @@ fn provenance_view(card: &Card) -> Option<ProvenanceView> {
     let hop_note = card
         .hop_count
         .as_deref()
-        .map(|hops| match hops.parse::<u64>() {
+        .and_then(|hops| match hops.parse::<u64>() {
             Ok(hops) if hops.saturating_add(1) == positions.len() as u64 => None,
             Ok(hops) => Some(format!(
                 "es-hop-count is {hops}, so {} positions would be expected, but {} are listed. A \
-             hop may have dropped some, or merged alternate paths may have added some. This is a \
-             hint, not proof of either.",
+             hop may have dropped some, or merged alternate paths may have added some.",
                 hops.saturating_add(1),
                 positions.len()
             )),
@@ -315,7 +331,7 @@ fn provenance_view(card: &Card) -> Option<ProvenanceView> {
     Some(ProvenanceView {
         count: positions.len(),
         hop_count: card.hop_count.clone(),
-        hop_note: hop_note.flatten(),
+        hop_note,
         positions,
     })
 }
@@ -341,18 +357,8 @@ fn card_view(ctx: &Context<'_>, card: &Card) -> CardView {
         .collect();
     let (children_url, children_label) = match ctx.mode {
         Mode::Linear => (
-            card.log.map(|position| {
-                url(
-                    ctx.base,
-                    "cards",
-                    &[
-                        ("group", ctx.group),
-                        ("topic", &card.topic),
-                        ("mode", "linear"),
-                        ("after", &position.to_string()),
-                    ],
-                )
-            }),
+            card.log
+                .map(|position| linear_after_url(ctx.base, ctx.group, &card.topic, position)),
             "next events".to_owned(),
         ),
         Mode::Links(key) => {
@@ -391,11 +397,8 @@ fn render<T: Serialize>(templates: &Templates, name: &str, data: &T) -> Response
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = %e, template = name, "cannot render the events fragment");
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "cannot render the page",
-            )
-                .into_response()
+            // Status 200 and a fixed fragment, because HTMX does not swap an error status.
+            Html(r#"<li class="es-error">Cannot render this page.</li>"#).into_response()
         }
     }
 }
@@ -445,7 +448,10 @@ async fn cards<R: EventReader>(
     if query.topic.is_empty() {
         return message(templates, "Choose a topic.");
     }
-    let mode = match Mode::parse(query.mode.as_deref(), nonempty(&query.key)) {
+    let mode = match Mode::parse(
+        query.mode.as_deref().unwrap_or("linear"),
+        nonempty(&query.key),
+    ) {
         Ok(mode) => mode,
         Err(e) => return message(templates, e),
     };
@@ -471,21 +477,16 @@ async fn cards<R: EventReader>(
             };
             let has_more = found.len() > PAGE_SIZE;
             found.truncate(PAGE_SIZE);
-            let more_url = has_more
-                .then(|| found.last().and_then(|card| card.log))
-                .flatten()
-                .map(|position| {
-                    url(
-                        &base,
-                        "cards",
-                        &[
-                            ("group", &group_text),
-                            ("topic", topic),
-                            ("mode", "linear"),
-                            ("after", &position.to_string()),
-                        ],
-                    )
-                });
+            let last_position = found.last().and_then(|card| card.log);
+            if has_more && last_position.is_none() {
+                tracing::warn!(
+                    topic,
+                    "the last card of a page has no log position, so \"load more\" is left out"
+                );
+            }
+            let more_url = last_position
+                .filter(|_| has_more)
+                .map(|position| linear_after_url(&base, &group_text, topic, position));
             (found, more_url)
         }
         Mode::Links(key) => {
@@ -509,13 +510,24 @@ async fn cards<R: EventReader>(
                 }
                 Err(e) => return read_failed(templates, &e),
             };
-            let start = nonempty(&query.after)
-                .and_then(|after| {
+            let start = match nonempty(&query.after) {
+                None => 0,
+                Some(after) => {
                     let after_key = nonempty(&query.after_key);
-                    all.iter()
+                    match all
+                        .iter()
                         .position(|card| card.id == after && card.link_key.as_deref() == after_key)
-                })
-                .map_or(0, |at| at + 1);
+                    {
+                        Some(at) => at + 1,
+                        None => {
+                            return message(
+                                templates,
+                                "The list changed since this page was loaded; reload it.",
+                            );
+                        }
+                    }
+                }
+            };
             let remaining = &all[start..];
             let shown = remaining[..remaining.len().min(PAGE_SIZE)].to_vec();
             let more_url = (remaining.len() > PAGE_SIZE)
@@ -571,10 +583,8 @@ async fn card<R: EventReader>(
     if query.id.is_empty() {
         return message(templates, "No event id was given.");
     }
-    let mode = match Mode::parse(
-        Some(query.mode.as_deref().unwrap_or("links")),
-        nonempty(&query.key),
-    ) {
+    let mode_name = query.mode.as_deref().unwrap_or("links");
+    let mode = match Mode::parse(mode_name, nonempty(&query.key)) {
         Ok(mode) => mode,
         Err(e) => return message(templates, e),
     };
@@ -608,7 +618,7 @@ async fn card<R: EventReader>(
                 action: format!("{base}/card"),
                 group: &group_text,
                 id: &query.id,
-                mode: query.mode.as_deref().unwrap_or("links"),
+                mode: mode_name,
                 key: nonempty(&query.key).unwrap_or_default(),
             };
             render(templates, "event_miss", &miss)

@@ -196,6 +196,10 @@ adds to, the design above:
 - **The admin UI's reads are unauthenticated**, like its WebSocket, and
   `Upstream` now keeps the instance URL so that it can make the HTTP reads.
 - **Dialog recursion replaces the dialog's content**: a link inside the dialog
-  loads its target into the same dialog, with no stack to go back through.
+  replaces the dialog's content, with no way back.
+- **The WebSocket read has no end-to-end test.** No cheap in-process WebSocket
+  stand-in for an instance exists, so `UpstreamReader::page` is not run in a
+  test. Its cursor-to-`Since` mapping is a pure function with a unit test, and
+  the handlers are tested against an in-memory reader.
 - A fragment that cannot be produced (nothing found, instance unreachable) is
   an error item with status 200, because HTMX does not swap error statuses.
