@@ -41,3 +41,12 @@ further right now.
   `issue-01a27a79-2da1-70ae-9135-957fe68450ec-wire-query-filter-into-endpoints.md`,
   which also covers the `event-kind` to `event_kind` change needed to stay
   within GraphQL's name rules.
+- Q: What does a query look like, and which operators ship first? — A: The
+  root field is always `entries`. An event and a projection row are both an
+  **entry**, so `entries` serves both, and `vision.md` is to standardize on
+  the one term "entry". Filtering is a `where:` argument. Operators are the
+  Hasura-style set: `_eq`, `_neq`, `_gt`, `_gte`, `_lt`, `_lte`, `_in`,
+  `_nin`, `_is_null`, `_and`, `_or`, `_not`. A bare `{status: "open"}` is
+  shorthand for `_eq`, and several keys in one object mean AND. `_like` and
+  `_regex` are deferred to
+  `issue-01a27a91-746c-7637-a946-d2c2d11f2207-query-filter-like-and-regex-operators.md`.
