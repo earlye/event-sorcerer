@@ -10,3 +10,5 @@ turso-conformance/target
 
 .claude/worktrees/
 .babysit-pr-auto/
+
+jepsen/store

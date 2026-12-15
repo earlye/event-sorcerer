@@ -72,3 +72,33 @@ check-citations:
 # still fails when it should, on this machine's awk.
 check-citations-selftest:
     .github/scripts/check-citations-selftest.sh
+
+# Jepsen safety test: builds the images (including the Linux `api` binary), brings up
+# the three-node Docker Compose cluster, runs the test, and prints PASS or FAIL. `time_limit` is
+# the number of seconds of load and faults. The first run compiles the whole Rust workspace
+# inside Docker and takes a while. Results land in jepsen/store/latest. The cluster is left
+# running for inspection and for a quicker next run; `just jepsen-down` removes it. Needs Docker
+# with Compose. See jepsen/README.md.
+jepsen time_limit="120":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    compose="docker compose -f jepsen/docker-compose.yml"
+    mkdir -p jepsen/store
+    $compose up -d --build --wait || { echo "jepsen: could not start the cluster" >&2; exit 2; }
+    $compose exec control lein run test \
+        --node n1 --node n2 --node n3 \
+        --username root --password root \
+        --concurrency 6 \
+        --time-limit {{time_limit}}
+    status=$?
+    case $status in
+        0) echo "jepsen: PASS. Results: jepsen/store/latest" ;;
+        1) echo "jepsen: FAIL. A check found a violation. Results: jepsen/store/latest" ;;
+        2) echo "jepsen: UNKNOWN. A check could not decide, such as a node with no final read. Results: jepsen/store/latest" ;;
+        *) echo "jepsen: the test crashed (exit $status). Look at its output above and at jepsen/store/latest" ;;
+    esac
+    exit $status
+
+# Stops and removes the Jepsen cluster that `just jepsen` leaves running. Keeps jepsen/store.
+jepsen-down:
+    docker compose -f jepsen/docker-compose.yml down --volumes

@@ -1,0 +1,125 @@
+# Jepsen safety test
+
+This directory holds a [Jepsen](https://github.com/jepsen-io/jepsen) test for
+Event Sorcerer. It runs a real three-node cluster in Docker, injects faults
+while clients publish events, and then checks what the nodes stored.
+
+The test is a first version. It runs on a laptop only and is not part of CI.
+Its design and the decisions behind it are in the Grill Log of the issue
+`jepsen-safety-validation` under `issues/`.
+
+## What it tests
+
+The cluster has three nodes, `n1` to `n3`, and one group. Each node runs the
+Linux `api` binary, started with the flags that `dev-cluster/tmprocs.yml` uses,
+adapted to container hostnames. `n1` also has `--bootstrap-group`, so it
+creates the group from `resources/bootstrap.bundle` once its peers answer.
+
+**Workload.** Concurrent clients append events to three topics with
+`POST /events/v1/:group`, each to a node of its own choosing. A client follows
+a 307 or 503 not-the-leader answer to another node. If an attempt times out,
+the client sends the event again with the same `es-id`.
+
+**Faults.** The nemesis alternates faults with heal periods:
+
+- kill a random node, then restart it;
+- kill the leader, then restart it;
+- partition the leader from the other two nodes, then heal the partition;
+- pause a random node or the leader with SIGSTOP, then resume it.
+
+**Checks.** After the last fault is healed and the cluster has had time to
+settle, every client reads every topic from its own node. The checker then
+requires, for each topic:
+
+1. Every acknowledged publish appears on every node.
+2. The topic reads as the same sequence of ids on every node.
+3. No id appears twice, so an event that a client retried left exactly one
+   entry.
+
+An id that a node returns but that no client tried to publish is also a
+failure. The read API shows no log indexes, so "gap-free" means that no node
+lacks an entry that the others hold or that a client was told was committed.
+
+## Claims it checks
+
+These come from `vision.md`:
+
+- An acknowledged publish survives a leader crash or partition, as long as only
+  a minority of nodes fail.
+- Per-topic order is the RAFT log order: it is gap-free and identical across
+  nodes.
+- Publishing with the same `es-id` again is idempotent.
+
+It makes no claim about reads during faults, writes that bypass consensus,
+membership changes or clock behaviour. See the follow-up issues below.
+
+## How to run it
+
+Prerequisite: Docker with the Compose plugin. Podman is untested.
+
+```sh
+just jepsen          # 120 seconds of load and faults
+just jepsen 30       # a shorter run
+just jepsen-down     # remove the containers when you are finished
+```
+
+`just jepsen` builds three images from `Dockerfile`: a builder that compiles
+the Linux `api` binary, a node image, and a control image that holds
+OpenJDK, Leiningen, this project and the binary. It then starts the cluster,
+runs the test in the control container, and prints `PASS`, `FAIL` or `UNKNOWN`.
+The first run compiles the entire Rust workspace inside Docker, which takes a
+long time. Later runs reuse Docker's build cache.
+
+The cluster stays up after a run, so that you can inspect it and run again
+quickly. The node containers are privileged and use the root password `root`.
+They publish no ports, but run `just jepsen-down` when you are finished.
+
+The test accepts more options. To change them, run the test directly:
+
+```sh
+docker compose -f jepsen/docker-compose.yml exec control lein run test --help
+```
+
+The options that this project adds are `--nemesis-interval`, `--rate` and
+`--settle-time`.
+
+## How to read the results
+
+Each run writes a directory under `jepsen/store/`, and `jepsen/store/latest`
+points to the newest one. In it:
+
+- `jepsen.log` is the full log of the run.
+- `results.edn` holds the checker's verdict. The `:event-sorcerer` entry
+  reports, for each topic, the number of entries each node stores, the number
+  of acknowledged writes, and the ids that were lost, duplicated, unexpected,
+  or in a different place on a node. A topic's `:valid?` is false if any of
+  those lists is not empty.
+- `history.edn` is every operation, including the nemesis operations, in
+  order. Writes that ended with `:type :info` timed out with their outcome
+  unknown; the test allows such an event to be present or absent.
+- `n1/api.log`, `n2/api.log` and `n3/api.log` are each node's server log.
+- `latency-raw.png`, `rate.png` and the other plots show the faults as shaded
+  bands.
+
+A verdict of `UNKNOWN` means that some node never answered its final read, so
+the checker could not compare it. A failure that the test finds is a result,
+not a bug in the test. Write it up as its own issue, with the store directory
+for that run.
+
+The test has not yet been run against a real cluster
+(Docker was not available when it was written), so expect to fix the test itself first. The
+pinned Jepsen version is in `project.clj`.
+
+## Follow-up work
+
+These are tracked as issues under `issues/`:
+
+- `jepsen-clock-skew-nemesis`
+- `jepsen-membership-changes`
+- `jepsen-large-payloads`
+- `jepsen-checkpoint-catch-up`
+- `jepsen-bypass-optional-consensus-writes`
+- `jepsen-read-linearizability-during-faults`
+- `jepsen-five-node-cluster`
+- `jepsen-ci-workflow`
+- `rust-jepsen-replacement`

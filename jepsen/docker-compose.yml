@@ -1,0 +1,47 @@
+# The Jepsen test cluster: one control container and three privileged nodes, n1 to n3, on a shared
+# network. Modelled on the upstream Jepsen docker setup. Run it with `just jepsen`.
+#
+# The nodes are privileged, with NET_ADMIN, because the nemesis changes their iptables rules. The
+# root password is "root", which is acceptable only because the nodes are reachable on the compose
+# network alone and publish no ports.
+name: es-jepsen
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: jepsen/Dockerfile
+    target: node
+  privileged: true
+  cap_add:
+    - ALL
+  healthcheck:
+    test: ["CMD-SHELL", "ss -ltn | grep -q ':22 '"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+
+services:
+  n1:
+    <<: *node
+    hostname: n1
+  n2:
+    <<: *node
+    hostname: n2
+  n3:
+    <<: *node
+    hostname: n3
+  control:
+    build:
+      context: ..
+      dockerfile: jepsen/Dockerfile
+      target: control
+    hostname: control
+    depends_on:
+      n1:
+        condition: service_healthy
+      n2:
+        condition: service_healthy
+      n3:
+        condition: service_healthy
+    volumes:
+      - ./store:/jepsen/store
