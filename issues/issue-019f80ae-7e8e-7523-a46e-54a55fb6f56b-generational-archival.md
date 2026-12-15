@@ -113,3 +113,10 @@ completion signal. Not resolved here.
   period, with body resolution checking the hot column then the archive.
   Does not depend on `file-backed-bundle-storage`; that issue's format
   replaces this one's if it lands later.
+- Q: When is a bundle's body eligible for archival, given a bundle can
+  hold parts with different TTLs? — A: Whole bundles only (ADR 0016 keeps
+  bundles as logged). Eligible when no live TTL'd part remains (every
+  part is never-TTL, tombstoned, or purged) and the grace period has
+  elapsed since the bundle's `log_index` was applied. Mixed bundles stay
+  hot until their TTL'd parts expire. Per-part splitting rejected: it
+  needs a split `es_bundles.bytes` representation, contradicting ADR 0016.
