@@ -70,3 +70,4 @@ URL it can use, and will adapt to whatever format is chosen.
 ### 2026-12-15
 
 - Q: Header name and value format? — A: The `es-meta-` prefix is reserved (CONTEXT.md "`es-meta-` headers"), so a bare `es-meta` header is rejected. Use `es-meta-cluster: leader=<url>`, a `key=value` list that can grow. CONTEXT.md gets a note that the prefix also covers these response headers.
+- Q: No leader known? — A: Always send `es-meta-cluster`; omit the `leader=` pair (empty value) when no leader or no leader address is known. Presence of the header means "server supports it".
