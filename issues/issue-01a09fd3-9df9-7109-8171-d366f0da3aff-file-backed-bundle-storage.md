@@ -318,3 +318,14 @@ with it.
   and the other ideas above later, and it keeps turso rows uniformly
   sized (no large BLOB rows). `explode()`, `compact()`, `es-compact`
   and the shape threshold are not built here.
+- Q: A file scrub is outside the SQL transaction. How does purge stay
+  crash-safe? — A: A local (never replicated) `es_pending_scrub(
+  log_index, start, end)` table. The purge transaction inserts the
+  ranges with the row deletions; the scrub runs after commit and then
+  deletes its pending rows; startup replays what remains. Scrubbing is
+  idempotent. The guarantee is **eventual consistency, best-effort
+  ASAP**, not atomicity: purge/scrub is used after sensitive data has
+  already leaked, so prompt cleanup matters more than atomicity.
+- Follow-ups to file as separate issues: (1) an out-of-band way for an
+  admin UI to read the length and contents of `es_pending_scrub`;
+  (2) `explode()` / `compact()` and the locator table they need.
