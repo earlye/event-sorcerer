@@ -98,3 +98,18 @@ completion signal. Not resolved here.
 - `issues/resolved/resolved-019f80ab-...-events-evict-immediately.md` — related
   but opposite-direction concern: getting rid of data faster, not
   keeping it longer.
+
+## Grill Log
+
+### 2026-12-15
+
+- Q: The issue assumes file-backed generational bundle storage, but
+  `file-backed-bundle-storage` is an unimplemented exploratory plan; bodies
+  live in the `es_bundles.bytes` column today (no compact files, offset
+  index, or generations in code). What should this issue deliver? — A:
+  Narrow it to what can ship now: a member-local archive step moving
+  never-TTL bundle bodies out of `es_bundles.bytes` into an archive file,
+  leaving `es_events` rows untouched, triggered by a per-member grace
+  period, with body resolution checking the hot column then the archive.
+  Does not depend on `file-backed-bundle-storage`; that issue's format
+  replaces this one's if it lands later.
