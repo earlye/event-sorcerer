@@ -58,3 +58,18 @@ checks, because `vision.md` says they can be lost on a leader change.
 
 `vision.md` makes no explicit linearizability claim. Which reads are
 linearizable is still to be decided.
+
+**Q: How do nodes run?**
+
+A: Use the upstream-style Jepsen Docker Compose setup: privileged Debian
+node containers `n1` through `n5` plus a control container. The Linux
+`api` binary is built in a container stage and copied to the nodes by
+Jepsen. OpenJDK is sufficient. Docker is the supported runtime, and
+`docker compose` already works on the owner's machine. Podman is untested
+and unsupported for now. The context is due diligence ahead of
+production.
+
+**Q: Where does it run?**
+
+A: On a laptop only, for the first version. This issue adds no CI job. A
+separate issue tracks CI.
