@@ -2,7 +2,7 @@
 
 ## Context
 
-Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run.
+Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run.
 
 Drive cluster membership changes while faults run, using the admin routes
 `/cluster/{group}/init`, `/cluster/{group}/add-learner`,

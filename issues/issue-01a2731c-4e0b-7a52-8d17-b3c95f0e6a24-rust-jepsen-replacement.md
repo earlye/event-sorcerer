@@ -3,7 +3,7 @@
 ## Context
 
 Status: not started. Blocked on the Jepsen issue
-(`issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`)
+(`resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`)
 producing a working baseline.
 
 The Jepsen issue adopts real Jepsen first, accepting a JVM and a
@@ -28,7 +28,7 @@ Alternatives considered:
 
 ## Relevant files
 
-- `issues/issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation.md`
+- `issues/resolved/resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation.md`
   — the Jepsen issue whose baseline this one depends on.
 - `api/tests/cluster.rs` and `event-sorcerer-sdk/src/network.rs` — the
   existing fault-injecting TCP proxy.

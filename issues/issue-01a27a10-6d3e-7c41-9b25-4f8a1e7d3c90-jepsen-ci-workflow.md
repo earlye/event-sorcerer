@@ -3,7 +3,7 @@
 ## Context
 
 Status: not started. Blocked on the Jepsen issue
-(`issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`)
+(`resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`)
 producing a working local run.
 
 The Jepsen issue gets Jepsen running locally with `docker compose`. This
@@ -22,5 +22,5 @@ Open questions to settle when this is picked up:
 
 ## Relevant files
 
-- `issues/issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation.md`
+- `issues/resolved/resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation.md`
   — the Jepsen issue whose local run this one depends on.

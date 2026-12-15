@@ -2,7 +2,7 @@
 
 ## Context
 
-Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run.
+Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run.
 
 This item starts with a decision, not code. vision.md makes no explicit
 claim about read linearizability, and axis 2 allows optimistic
