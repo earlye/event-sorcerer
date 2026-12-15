@@ -2,8 +2,7 @@
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
   :read returns every topic's ids, in the order that this node stores them."
-  (:require [clojure.tools.logging :refer [info warn]]
-            [event-sorcerer.jepsen.config :as config]
+  (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.http :as http]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
@@ -57,6 +56,7 @@
           (assoc op :type :fail :error :no-leader))
         (let [result (try (publish node topic id)
                           (catch ConnectException e {:definitely-not-sent (.getMessage e)})
+                          (catch InterruptedException e (throw e))
                           (catch Exception e {:unknown (str (class e) ": " (.getMessage e))}))
               {:keys [status body location]} result]
           (cond
@@ -67,11 +67,11 @@
             (do (Thread/sleep 200) (recur (other-node test node) true))
 
             (= 200 status)
-            (case (parse-outcome body)
-              ("applied" "duplicate") (assoc op :type :ok :retried uncertain?
-                                             :outcome (parse-outcome body))
-              "rejected" (assoc op :type :fail :error :rejected :body body)
-              (assoc op :type :info :error :unparseable-response :body body))
+            (let [outcome (parse-outcome body)]
+              (case outcome
+                ("applied" "duplicate") (assoc op :type :ok :retried uncertain? :outcome outcome)
+                "rejected" (assoc op :type :fail :error :rejected :body body)
+                (assoc op :type :info :error :unparseable-response :body body)))
 
             (and (#{307 308} status) location)
             (let [target (.getHost (URI. location))]
@@ -80,8 +80,9 @@
             (= 503 status)
             (do (Thread/sleep 200) (recur (other-node test node) uncertain?))
 
-            (and (<= 400 status 499))
-            (assoc op :type :fail :error :client-error :status status :body body)
+            (<= 400 status 499)
+            (assoc op :type (if uncertain? :info :fail) :error :client-error :status status
+                   :body body :retried uncertain?)
 
             :else
             (do (Thread/sleep 200) (recur (other-node test node) true))))))))

@@ -3,12 +3,13 @@
   follows redirects: the caller decides what a 307 means."
   (:require [cheshire.core :as json])
   (:import (java.net URI)
-           (java.net.http HttpClient HttpClient$Redirect HttpRequest HttpRequest$Builder
+           (java.net.http HttpClient HttpClient$Redirect HttpClient$Version HttpRequest HttpRequest$Builder
                           HttpRequest$BodyPublishers HttpResponse HttpResponse$BodyHandlers)
            (java.time Duration)))
 
 (def ^HttpClient client
   (-> (HttpClient/newBuilder)
+      (.version HttpClient$Version/HTTP_1_1)
       (.followRedirects HttpClient$Redirect/NEVER)
       (.connectTimeout (Duration/ofSeconds 2))
       (.build)))

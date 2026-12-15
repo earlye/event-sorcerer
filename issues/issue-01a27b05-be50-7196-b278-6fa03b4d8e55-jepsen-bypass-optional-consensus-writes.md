@@ -2,7 +2,7 @@
 
 ## Context
 
-Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run. This issue extends that test and cannot start until the harness runs locally.
+Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run.
 
 Projection writes can choose whether they use consensus (ADR "optional
 consensus lets each write choose"), and bypassed projection writes go

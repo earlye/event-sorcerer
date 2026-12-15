@@ -2,7 +2,7 @@
 
 ## Context
 
-Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run. This issue extends that test and cannot start until the harness runs locally.
+Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `issue-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run.
 
 Add a nemesis that skews and jumps node clocks (forward, backward, and
 gradual drift) while the normal workload and the other faults run.
@@ -17,8 +17,8 @@ data early or late relative to the others.
 
 Claims to check under skew:
 
-- No safety violation: the history stays linearizable for the writes the
-  system acknowledges, with no lost acknowledged writes.
+- No safety violation: no acknowledged write is lost, and each topic keeps
+  the same order on every node.
 - Election timeouts: the cluster still elects a leader after skew stops,
   and does not flap into repeated elections or hold two leaders in
   different terms with overlapping effects.

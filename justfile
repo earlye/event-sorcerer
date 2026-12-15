@@ -84,13 +84,19 @@ jepsen time_limit="120":
     set -uo pipefail
     compose="docker compose -f jepsen/docker-compose.yml"
     mkdir -p jepsen/store
-    $compose up -d --build --wait || { echo "jepsen: could not start the cluster" >&2; exit 2; }
-    $compose exec control lein run test \
+    $compose up -d --build --wait || { echo "jepsen: could not start the cluster" >&2; exit 3; }
+    marker=$(mktemp)
+    $compose exec -T control lein run test \
         --node n1 --node n2 --node n3 \
         --username root --password root \
         --concurrency 6 \
         --time-limit {{time_limit}}
     status=$?
+    # lein also exits 1 for a load error before the test starts, so look for fresh results.
+    if [ $status -eq 1 ] && ! [ jepsen/store/latest/results.edn -nt "$marker" ]; then
+        status=255
+    fi
+    rm -f "$marker"
     case $status in
         0) echo "jepsen: PASS. Results: jepsen/store/latest" ;;
         1) echo "jepsen: FAIL. A check found a violation. Results: jepsen/store/latest" ;;

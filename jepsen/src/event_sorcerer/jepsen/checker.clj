@@ -74,9 +74,10 @@
                          :unexpected      unexpected
                          :differs-from-first-node diverged}])))
         topic-valid?   (every? :valid? (vals per-topic))
-        retried-acked  (count (filter #(and (ok? %) (:retried %)) writes))]
+        retried-acked  (count (filter :retried acked))]
     {:valid?                (cond (not topic-valid?) false
                                   (seq missing-nodes) :unknown
+                                  (empty? acked) :unknown
                                   :else true)
      :nodes-without-final-read missing-nodes
      :writes-attempted      (count attempted-ids)

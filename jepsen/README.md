@@ -16,8 +16,9 @@ adapted to container hostnames. `n1` also has `--bootstrap-group`, so it
 creates the group from `resources/bootstrap.bundle` once its peers answer.
 
 **Workload.** Concurrent clients append events to three topics with
-`POST /events/v1/:group`, each to a node of its own choosing. A client follows
-a 307 or 503 not-the-leader answer to another node. If an attempt times out,
+`POST /events/v1/:group`. Each client starts at the node that Jepsen assigns
+it, and moves to another node when a node answers 503 (not the leader) or
+fails. If an attempt times out,
 the client sends the event again with the same `es-id`.
 
 **Faults.** The nemesis alternates faults with heal periods:
@@ -101,14 +102,29 @@ points to the newest one. In it:
 - `latency-raw.png`, `rate.png` and the other plots show the faults as shaded
   bands.
 
-A verdict of `UNKNOWN` means that some node never answered its final read, so
-the checker could not compare it. A failure that the test finds is a result,
-not a bug in the test. Write it up as its own issue, with the store directory
-for that run.
+A verdict of `UNKNOWN` means that some node never answered its final read, or
+that no write was acknowledged, so the checker had nothing to compare. Write
+each failure up as its own issue, with the store directory for that run.
 
-The test has not yet been run against a real cluster
-(Docker was not available when it was written), so expect to fix the test itself first. The
-pinned Jepsen version is in `project.clj`.
+## Known risks
+
+This test has never run against a real cluster, so expect to fix the test
+itself first. These details were written from memory of Jepsen 0.3.x and have
+not been checked against the library:
+
+- The option names passed to `jepsen.nemesis.combined/nemesis-package`
+  (`:partition`, `:kill` and `:pause` with `:targets`, including `:primaries`)
+  and the `:plot {:nemeses (:perf pkg)}` entry that draws fault bands.
+- `jepsen.control.util/start-daemon!` option keys (`:logfile`, `:pidfile`,
+  `:chdir`).
+- An exit code of 1 from `lein run` can also mean a load error before the test
+  starts. `just jepsen` only reports `FAIL` when a fresh `results.edn` exists.
+- Whether Debian's packaged `leiningen` and its OpenSSH 9.2 sshd work with
+  Jepsen's SSH library.
+- A 503 answer is treated as "nothing was proposed". That has not been checked
+  against openraft's behaviour after a leader change.
+
+The pinned Jepsen version is in `project.clj`.
 
 ## Follow-up work
 

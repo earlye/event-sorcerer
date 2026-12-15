@@ -64,9 +64,18 @@
          binary
          (flags test node)))
 
-(defn kill-node! [_test _node]
-  (meh (c/exec :pkill :-9 :-x process-name))
-  (meh (c/exec :rm :-f pidfile)))
+(defn signal!
+  "Sends `sig` to the api process. pkill exits 1 when no process matched, which is expected for a
+  node that is already dead. Any other failure, such as a lost SSH session, is rethrown so that the
+  nemesis operation is not reported as done."
+  [sig]
+  (try (c/exec :pkill sig :-x process-name)
+       (catch clojure.lang.ExceptionInfo e
+         (when-not (= 1 (:exit (ex-data e))) (throw e)))))
+
+(defn kill-node! []
+  (signal! :-9)
+  (c/exec :rm :-f pidfile))
 
 (defn db []
   (reify
@@ -83,7 +92,7 @@
 
     (teardown! [_ _test node]
       (info node "tearing down")
-      (kill-node! nil node)
+      (meh (kill-node!))
       (meh (c/exec :rm :-rf data-dir)))
 
     db/LogFiles
@@ -91,20 +100,23 @@
 
     db/Kill
     (start! [_ test node] (start-node! test node) :started)
-    (kill! [_ test node] (kill-node! test node) :killed)
+    (kill! [_ _test _node] (kill-node!) :killed)
 
     db/Pause
     (pause! [_ _test _node]
-      (c/exec :pkill :-STOP :-x process-name)
+      (signal! :-STOP)
       :paused)
     (resume! [_ _test _node]
-      (c/exec :pkill :-CONT :-x process-name)
+      (signal! :-CONT)
       :resumed)
 
     db/Primary
     (primaries [_ test]
-      (->> (:nodes test)
-           (pmap (fn [node] (when (= "Leader" (:state (metrics node))) node)))
-           (remove nil?)
-           vec))
+      (let [leaders (->> (:nodes test)
+                         (pmap (fn [node] (when (= "Leader" (:state (metrics node))) node)))
+                         (remove nil?)
+                         vec)]
+        (when (empty? leaders)
+          (info "no node reports itself leader; a fault aimed at the leader will do nothing"))
+        leaders))
     (setup-primary! [_ _test _node])))

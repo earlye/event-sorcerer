@@ -1,8 +1,7 @@
 (ns event-sorcerer.jepsen.core
   "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined, and the
   checks in event-sorcerer.jepsen.checker. Run it with `just jepsen`."
-  (:require [clojure.tools.logging :refer [info]]
-            [event-sorcerer.jepsen.checker :as es-checker]
+  (:require [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
@@ -40,12 +39,13 @@
             :db        db
             :client    (es-client/client)
             :nemesis   (:nemesis pkg)
+            :plot      {:nemeses (:perf pkg)}
             :checker   (checker/compose
                         {:event-sorcerer (es-checker/checker config/topics)
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
             :generator (gen/phases
-                        (->> (gen/stagger (/ 1 (:rate opts)) (fn [] (write-op)))
+                        (->> (gen/stagger (/ 1 (:rate opts)) write-op)
                              (gen/nemesis (:generator pkg))
                              (gen/time-limit (:time-limit opts)))
                         (gen/log "Healing every fault")
