@@ -286,3 +286,20 @@ with it.
 - `issues/issue-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
   — generational rewrite, which the compact shape's space reclaim
   would reuse.
+
+## Grill Log
+
+### 2026-12-15
+
+- Q: Defer, narrow, or build the full proposal? — A: Undecided; the
+  grill continues. Two constraints stated: crypto-shredding is a
+  security enhancement that can wait (scrubbing is good enough for now,
+  so the compact shape's per-part keys are not a driver), and as many of
+  these storage questions as possible should be settled before a
+  production deployment exists.
+- Survey of current code (2026-12-15): nothing for this proposal is
+  built (no `fs` trait, hardlinks or `es-compact`). The log's
+  `es_raft_log.payload` and `es_bundles` still hold the same bytes twice
+  as turso BLOBs. Purge scrubs ranges with `0x55` in place
+  (`event_store.rs shred_bytes`). `single-turso-db-per-group` is
+  resolved.
