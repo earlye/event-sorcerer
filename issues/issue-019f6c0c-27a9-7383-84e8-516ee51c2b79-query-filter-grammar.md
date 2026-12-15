@@ -29,3 +29,15 @@ further right now.
   defers here.
 - `issues/resolved/resolved-019f6761-...-projections-api.md` — collection
   filtering/field-selection defers here.
+
+## Grill Log
+
+### 2026-12-15
+
+- Q: What counts as done for this issue? (spec only / spec plus standalone
+  crate / spec, crate, and endpoint wiring) — A: Spec plus a standalone
+  crate that parses a query and evaluates it against a JSON entity or event
+  envelope, not wired to any endpoint. Wiring is tracked separately in
+  `issue-01a27a79-2da1-70ae-9135-957fe68450ec-wire-query-filter-into-endpoints.md`,
+  which also covers the `event-kind` to `event_kind` change needed to stay
+  within GraphQL's name rules.
