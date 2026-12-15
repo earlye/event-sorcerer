@@ -64,3 +64,9 @@ URL it can use, and will adapt to whatever format is chosen.
   existing clients.
 - hydra's use of the header. That is a follow-up in hydra once the header
   exists.
+
+## Grill Log
+
+### 2026-12-15
+
+- Q: Header name and value format? — A: The `es-meta-` prefix is reserved (CONTEXT.md "`es-meta-` headers"), so a bare `es-meta` header is rejected. Use `es-meta-cluster: leader=<url>`, a `key=value` list that can grow. CONTEXT.md gets a note that the prefix also covers these response headers.
