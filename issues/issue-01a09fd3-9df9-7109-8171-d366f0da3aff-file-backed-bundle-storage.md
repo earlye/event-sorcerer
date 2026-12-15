@@ -303,3 +303,18 @@ with it.
   as turso BLOBs. Purge scrubs ranges with `0x55` in place
   (`event_store.rs shred_bytes`). `single-turso-db-per-group` is
   resolved.
+- Q: Which problem does this design solve? — A: Discussed B (real
+  deletion on purge), which needs per-part files; compact files cannot
+  free a part. With hardlinks, a part's space is freed at the later of
+  TTL expiry and log compaction.
+- Idea raised (not decided): a lazy `explode()` (compact file plus db
+  connection in; exploded files out; repoint entries; unlink the
+  bundle; skip unreferenced parts) and its inverse `compact()`. Both
+  need a locator mapping `(log_index, part_no)` to `(file, offset,
+  len)`. Cross-bundle packing belongs to
+  `issue-019f80ae-...-generational-archival.md`.
+- Q: What is this issue's scope? — A: **Write bundle files instead of
+  the `es_bundles` table.** Reasons: it enables `explode()`/`compact()`
+  and the other ideas above later, and it keeps turso rows uniformly
+  sized (no large BLOB rows). `explode()`, `compact()`, `es-compact`
+  and the shape threshold are not built here.
