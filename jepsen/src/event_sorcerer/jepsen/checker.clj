@@ -11,7 +11,7 @@
 
   The result is :unknown, not valid, when some node has no final read to check, when no write was
   acknowledged, or when the share of writes that were not acknowledged (failed or indeterminate)
-  exceeds `max-unacknowledged-share`. Checks 1 to 3 say nothing about a write that was not
+  exceeds `max-unacknowledged-share`. Checks 1 to 3 require nothing of a write that was not
   acknowledged, so a run in which most writes crashed would otherwise pass without exercising the
   system."
   (:require [clojure.set :as set]

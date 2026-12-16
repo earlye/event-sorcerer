@@ -74,7 +74,7 @@
     :validate [#(>= % 0) "must not be negative"]]
    [nil "--max-unacknowledged-share SHARE"
     (str "Largest share of writes that may fail or be indeterminate before the result is UNKNOWN."
-         " From 0 to 1.")
+         " From 0 to 1; 1 turns the check off.")
     :default es-checker/default-max-unacknowledged-share
     :parse-fn #(Double/parseDouble %)
     :validate [#(<= 0 % 1) "must be between 0 and 1"]]])

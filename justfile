@@ -111,7 +111,7 @@ jepsen time_limit="120":
     case $status in
         0) echo "jepsen: PASS. Results: jepsen/store/latest" ;;
         1) echo "jepsen: FAIL. A check found a violation. Results: jepsen/store/latest" ;;
-        2) echo "jepsen: UNKNOWN. A check could not decide, such as a node with no final read. Results: jepsen/store/latest" ;;
+        2) echo "jepsen: UNKNOWN. A check could not decide: a node had no final read, no write was acknowledged, or too many writes failed or were indeterminate (see --max-unacknowledged-share). Results: jepsen/store/latest" ;;
         *) echo "jepsen: the test crashed (exit $status). Look at its output above and at jepsen/store/latest" ;;
     esac
     exit $status
