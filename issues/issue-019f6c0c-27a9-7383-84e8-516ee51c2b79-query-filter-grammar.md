@@ -20,10 +20,11 @@ dislikes this language can fork `api` and use another. Wiring is
 
 Deliverables:
 
-- The crate, with unit tests for every operator, nested objects, arrays,
+- The crate, with tests for every operator, nested objects, arrays,
   aggregates, missing fields, type mismatches, rejected queries, the limits
   below, and the deformed-shape example.
-- A `vision.md` update (details below).
+- `vision.md` now holds the Entry query language section (the grammar, the
+  `q` and `gql` parameters of the default implementation, and the limits).
 - A `CONTEXT.md` definition of **Entry**: one item in a topic, either an
   event or a projection row. "RAFT log entry" keeps its qualifier.
 - An ADR for the grammar, since the choice of a GraphQL subset with explicit
@@ -59,10 +60,16 @@ header and field names is decided in the wiring issue.
 `issue-01a27a91-746c-7637-a946-d2c2d11f2207-query-filter-like-and-regex-operators.md`.
 
 **Nested, missing, mismatched.** A nested object recurses, for both `where`
-and selection. A missing field counts as `null`: `_is_null: true` matches it
-and every other operator does not. A type mismatch is a non-match, not an
-error, and adds a warning. An invalid query (unknown operator, non-object
-`where`, syntax error, over a limit) is rejected before evaluation.
+and selection. A missing field counts as `null`. A condition is true, false
+or unknown, as in SQL. A missing field under any operator other than
+`_is_null`, and any type mismatch, is unknown. `_not` of unknown is unknown,
+`_and` and `_or` follow the usual rules (false and unknown is false, true or
+unknown is true), and `_some`, `_every` and `_none` follow the same rules
+over their elements. Only true matches at the top level, so `_is_null: true`
+matches a missing field, and `{a: {_not: {_eq: 9}}}` does not. A type
+mismatch is never an error: it is unknown and adds a warning. An invalid
+query (unknown operator, non-object `where`, repeated key in an object,
+syntax error, over a limit) is rejected before evaluation.
 
 **Arrays.** Explicit quantifiers only: `_some`, `_every`, `_none` (each takes
 a filter for an array of objects, or a comparison for an array of scalars)
@@ -87,12 +94,6 @@ because every message is a MIME document.
 **Limits** on untrusted queries, enforced at parse time: query text up to
 8 KiB, nesting depth up to 8, up to 64 operators in one `where`, and up to
 1,000 values in an `_in` or `_nin` list.
-
-**`vision.md` changes.** Use "entry" throughout where it now says event or
-projection row in the query context; describe `q` and `gql` as the default
-query language's parameters; replace `event-kind` examples with
-`event_kind`; describe the operators, `entries`, arrays, aggregates and
-warnings; replace the `?query=` name.
 
 ## Relevant files
 
@@ -169,7 +170,8 @@ warnings; replace the `?query=` name.
   `(where: {absDeflection: {_max: {_gt: 0.25}}})`. No `_abs` operator;
   producers store `absDeflection`. Deferred to
   `issue-01a27ab3-5c20-7a41-9d38-0e6b1f7c4a52-query-filter-field-references-and-arithmetic.md`.
-- Q: Does this issue wire the new `event-sorcerer-query` crate into the
+- Q: Does this issue wire the new `event-sorcerer-query` crate (since renamed
+  to `event-sorcerer-query-graphql`) into the
   `api` crate? — A: No. The crate stands alone, with no dependency on `api`,
   the SDK, the wire crate, or the RAFT layer, so that anyone who dislikes
   the language can fork `api` and use their own. Wiring is the separate
