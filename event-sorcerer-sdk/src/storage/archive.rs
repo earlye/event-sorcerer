@@ -38,7 +38,7 @@
 //! [`SHRED_BYTE`] overwrite in the db, which leaves old bytes in the WAL. The difference is that
 //! the old bytes stay in the file for as long as the interval between sweeps. [`run`] sweeps before it archives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -310,6 +310,18 @@ pub fn archived_file(conn: &Conn, log_index: u64) -> Result<Option<String>, Limb
             Ok(())
         })?;
     Ok(found)
+}
+
+/// The log index of every archived bundle.
+fn archived_log_indexes(conn: &Conn) -> Result<HashSet<u64>, LimboError> {
+    let mut out = HashSet::new();
+    conn.select([LOG_INDEX])
+        .from(ES_ARCHIVE_INDEX)
+        .query(|row| {
+            out.insert(row.get::<i64>(0)? as u64);
+            Ok(())
+        })?;
+    Ok(out)
 }
 
 /// The pending scrubs of the bundle at `log_index` in `file`: a hot file's name
@@ -766,13 +778,17 @@ pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, Li
         .bundles()
         .names()
         .map_err(|e| fs_error("listing the bundle files", e))?;
+    // Two reads for the whole sweep, so that its cost under the db lock does not grow with a
+    // query per file.
+    let with_row: HashSet<u64> = event_store::bundle_log_indexes(conn)?.into_iter().collect();
+    let archived = archived_log_indexes(conn)?;
     let mut removed = 0;
     for name in names {
         let orphan = match bundle_files::parse_file_name(&name) {
             Some(log_index) => {
                 last_applied.is_none_or(|last| log_index > last)
-                    || !event_store::bundle_exists(conn, log_index)?
-                    || archived_file(conn, log_index)?.is_some()
+                    || !with_row.contains(&log_index)
+                    || archived.contains(&log_index)
             }
             None => name
                 .strip_suffix(TEMP_SUFFIX)
