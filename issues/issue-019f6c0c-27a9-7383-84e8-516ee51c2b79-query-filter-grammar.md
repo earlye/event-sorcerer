@@ -107,3 +107,11 @@ further right now.
   default adapter is behind a default-on feature, and the implementation is
   chosen in code at startup. Recorded in the wiring issue; it does not
   change the scope of this issue.
+- Q: Who owns the query parameter names? — A: The trait implementation. The
+  trait's `build_query` takes the request's raw query string, and `q` and
+  `gql` are parameters of the default GraphQL-subset implementation, not of
+  the API, because `gql` abbreviates "graphql" and would be odd for another
+  language. API-level names (`since`, `until`, `length`) stay reserved. The
+  `es-query-warning` header and the `400` for a bad query remain API
+  contract. `vision.md` must therefore describe `q` and `gql` as the default
+  query language's parameters.

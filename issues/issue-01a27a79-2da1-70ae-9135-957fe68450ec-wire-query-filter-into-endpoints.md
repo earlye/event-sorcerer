@@ -24,8 +24,11 @@ not be spread through the route handlers.
 Proposed shape for that seam:
 
 - A trait defined in `api`, not in the query crate, so that a replacement
-  language never depends on the query crate. It takes the raw `q` and `gql`
-  strings and returns a compiled query with two methods: `matches(&Value)`,
+  language never depends on the query crate. Its `build_query` method takes
+  the request's raw query string and returns a compiled query (or a
+  `QueryError`, which becomes a `400`). The implementation finds and decodes
+  its own parameters: `q` and `gql` belong to the default implementation, not
+  to the API. The compiled query has two methods: `matches(&Value)`,
   which returns match or no-match plus any `es-query-warning` values, and
   `select(&Value)`, which returns the reduced entry. Nothing in it mentions
   GraphQL.
@@ -35,9 +38,15 @@ Proposed shape for that seam:
 - Cargo features are additive, so the feature only decides whether the default
   implementation exists. `api` picks the implementation in code when it is
   built up at startup.
-- The parameter names `?q=` and `?gql=`, the `es-query-warning` header, and
-  the `400` for a bad query stay part of the API contract; an implementation
-  can change the language but not those.
+- The `es-query-warning` header and the `400` for a bad query stay part of
+  the API contract, so clients handle errors the same way whichever language
+  is installed. Parameter names do not: the implementation chooses them.
+- API-level parameters (`since`, `until`, `length`, and any others) are
+  reserved. An implementation must ignore them and must not claim them, and
+  `api` must not reject a parameter only because it does not recognize it,
+  since it may belong to the query implementation.
+- Check how a WebSocket subscribe carries its parameters, and confirm that the
+  same raw-string interface fits it.
 
 ## Adhere to GraphQL parsing limitations
 
