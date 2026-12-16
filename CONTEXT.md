@@ -93,6 +93,13 @@ does not exist — events in it are still stored and addressable.
 _Avoid_: `"es.ttl"` — the fixed-string label TTL chunks used to carry,
 retired in favour of the group-topic.
 
+**Entry**:
+One item in a topic: an event in an event topic, or a row in a projection
+type. The query language's root field is `entries` because one language
+filters and selects both.
+_Avoid_: using bare "entry" for a RAFT log entry — that keeps its
+qualifier, **RAFT log entry**.
+
 **Namespace**:
 The part of a topic's name before its first dot: `{namespace}.{name}`
 (ADR 0021). It keeps topics that different crates ship from colliding,

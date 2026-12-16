@@ -49,7 +49,7 @@ No WebSocket code exists in `api/src` today.
   Grill Log entries for 2026-07-16 and 2026-09-03.
 - `docs/adr/0010-topics-and-projection-types-are-one-concept.md` —
   the route path.
-- `issues/issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`
+- `issues/resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`
   — the `?query=` filter grammar that subscribe filtering defers to.
 - `api/src/routes/topics.rs` — existing `/topics/v1` read routes,
   where this route will live.
