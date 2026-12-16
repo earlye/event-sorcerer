@@ -2,7 +2,9 @@
 
 ## Context
 
-Status: not started. Blocked on the first Jepsen version (issue `54b3bf0f98a7`, `resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`) having a working local run.
+Status: resolved for the safety, leader-election and ordering claims. The nemesis skews each node's wall clock per process with libfaketime, because `clock_settime` would skew all node containers at once (they share the host kernel clock). The TTL expiry and ISO-8601 duration claims below are not checked, because the workload sets no TTLs or durations. They need a workload change and remain open.
+
+Originally blocked on the first Jepsen version (issue `54b3bf0f98a7`, `resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation`).
 
 Add a nemesis that skews and jumps node clocks (forward, backward, and
 gradual drift) while the normal workload and the other faults run.
