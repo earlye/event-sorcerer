@@ -98,15 +98,13 @@ gh workflow run jepsen.yml -f time_limit=600
 gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 ```
 
-GitHub only lets you dispatch a workflow once its file is on the default
-branch. Until the PR that adds it has merged, the workflow also runs on every
-push to the PR branch that changes `jepsen/**` or the workflow file, with a
-600 second limit. Remove that temporary `push` trigger after the merge.
+The workflow runs only on dispatch. To run it against a branch, pass
+`--ref <branch>`.
 
 Any nonzero exit code of `just jepsen` fails the job, including `UNKNOWN`.
 
-The first run on an x86_64 runner is untested, because every local run so far
-was on aarch64.
+The workflow has run on GitHub-hosted x86_64 runners. Its runs with a
+deliberate bug (below) each completed the whole recipe there.
 
 ## How to read the results
 
@@ -129,6 +127,41 @@ points to the newest one. In it:
 A verdict of `UNKNOWN` means that some node never answered its final read, or
 that no write was acknowledged, so the checker had nothing to compare. Write
 each failure up as its own issue, with the store directory for that run.
+
+## Validation of the checks
+
+Each check has been shown to fail on a deliberate bug. Each run used a scratch
+branch with one small bug, dispatched with `time_limit=300` on GitHub-hosted
+`ubuntu-latest` runners. The scratch branches were deleted afterwards.
+
+| Class | Injected bug | Verdict | Run |
+| --- | --- | --- | --- |
+| Lost acknowledged writes | Every 20th publish was acknowledged as applied without being proposed (`node.rs`, PR #79). | FAIL, exit 1 | PR #79 |
+| Duplicate id | `GET /topics/v1/:group/:topic` listed the first entry twice, on every node (`api/src/routes/topics.rs`). | FAIL, exit 1 | https://github.com/earlye/event-sorcerer/actions/runs/49891594618 |
+| Order divergence | Node `n2` served each topic in reverse order. | FAIL, exit 1 | https://github.com/earlye/event-sorcerer/actions/runs/49891601426 |
+| Unexpected entry | Node `n3` appended a copy of its last entry, with its id replaced by one that no client published. | FAIL, exit 1 | https://github.com/earlye/event-sorcerer/actions/runs/49891608115 |
+| Node without a final read | Node `n3` answered every topic read with a 500. | UNKNOWN, exit 2 | https://github.com/earlye/event-sorcerer/actions/runs/49891614279 |
+
+Which checks caught each bug, from `results.edn`:
+
+- **Duplicate id.** `:duplicated` named one id per topic on all three nodes.
+  `:lost`, `:unexpected` and `:differs-from-first-node` were empty, because
+  every node repeated the same id. Each topic and the top-level `:valid?` were
+  false.
+- **Order divergence.** `:differs-from-first-node` named `n2` at index 0 on all
+  three topics. The other lists were empty, and each topic had the same number
+  of entries on every node. Top-level `:valid?` was false.
+- **Unexpected entry.** `:unexpected` named the fabricated id on `n3` for all
+  three topics. `:differs-from-first-node` also named `n3`, at the index past
+  the end of the other nodes' topics. Top-level `:valid?` was false.
+- **Node without a final read.** `:nodes-without-final-read` was `["n3"]` and
+  every topic was valid on `n1` and `n2`, so top-level `:valid?` was
+  `:unknown`. The recipe printed `UNKNOWN` and exited with 2.
+
+The duplicate id bug is injected at the read path, because the primary key on
+`es_events.id` makes a stored duplicate impossible. The run therefore proves
+that the checker reports a repeated id. It does not prove that the cluster
+ignores a retried es-id.
 
 ## Known risks
 
@@ -166,8 +199,12 @@ Still unverified:
   verdict.
 - An exit code of 1 from `lein run` can also mean a load error before the test
   starts. `just jepsen` only reports `FAIL` when a fresh `results.edn` exists.
-  Neither the FAIL path nor the UNKNOWN path has been seen.
-- Runs on x86_64 hosts and in CI.
+  The FAIL and UNKNOWN paths have been seen, only with the deliberate bugs below.
+  They have not been seen from a bug that the project itself introduced.
+- Every deliberate bug below is in the topic read path, except the lost write
+  bug, so they test the checker. They do not test whether the write path
+  itself can duplicate an entry: the `es_events` primary key on the id
+  prevents that, so a retried es-id cannot store two copies.
 
 The pinned Jepsen version is in `project.clj`.
 
