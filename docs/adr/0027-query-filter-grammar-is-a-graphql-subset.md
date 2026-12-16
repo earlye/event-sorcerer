@@ -8,8 +8,8 @@ standalone crate `event-sorcerer-query-graphql`. It depends on neither
 can plug in another language.
 
 Tracked in
-`issues/issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`
-(2026-12-15). Wiring the crate into the endpoints is
+`issues/issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`.
+Wiring the crate into the endpoints is
 `issues/issue-01a27a79-2da1-70ae-9135-957fe68450ec-wire-query-filter-into-endpoints.md`.
 
 ## Context
@@ -44,13 +44,24 @@ reverse, because clients write queries in it.
    `_nin`, `_is_null`, `_and`, `_or` and `_not`. A nested object
    recurses for both `where` and selection. A key that starts with
    `_` must be an operator, so an unknown one is an error and a
-   misspelling never silently becomes a field name.
-4. **Missing is null, and a mismatch is a warning.** A missing field
-   counts as `null`: only `_is_null: true` matches it. A type mismatch
-   is a non-match and adds a warning (field path and message) to a
-   list that the crate returns with the result. The `api` layer writes
-   the warnings as `es-query-warning` headers. An invalid query is
-   rejected before evaluation.
+   misspelling never silently becomes a field name. A key
+   that repeats within one object literal is also an error, because
+   the parser keeps only one value per key and would drop the other
+   condition silently.
+4. **Missing is null, a mismatch is a warning, and logic has three
+   values.** A missing field counts as `null`. A condition evaluates
+   to true, false or unknown, as in SQL. A missing field under any
+   operator other than `_is_null`, and any type mismatch, is unknown.
+   `_not` of unknown is unknown. `_and` and `_or` use the Kleene
+   rules: false and unknown is false, and true or unknown is true.
+   `_some`, `_every` and `_none` follow the same rules over the
+   elements of the array, and `_none` is `_not` of `_some`. Only true
+   matches at the top level. So `{a: {_not: {_eq: 9}}}` does not match
+   an entry that lacks `a`, and `{tags: {_none: {_gt: 5}}}` does not
+   match `["a"]`. A type mismatch also adds a warning (field path and
+   message) to a list that the crate returns with the result. The
+   `api` layer writes the warnings as `es-query-warning` headers. An
+   invalid query is rejected before evaluation.
 5. **Arrays need explicit quantifiers.** `_some`, `_every`, `_none`
    and `_size`. `_every` and `_none` are true on an empty array, and
    `_some` is false. A plain comparison on an array is a type
@@ -72,20 +83,22 @@ reverse, because clients write queries in it.
    `issues/issue-01a27a91-746c-7637-a946-d2c2d11f2207-query-filter-like-and-regex-operators.md`.
 8. **The parser is `graphql-parser`.** It parses a document into a
    small owned syntax tree, which is all that the evaluator needs. It
-   brings in `combine` and `thiserror` only. `apollo-parser` is a
-   lossless, error-recovering parser built for tooling, and walking
-   its concrete syntax tree for a language this small takes more code
-   and a larger dependency. Neither parser limits nesting, so the
-   crate checks the bracket depth before parsing, so that 8 KiB of
-   `{` cannot exhaust the stack.
+   brings in `combine` and `thiserror`, with their own dependencies.
+   `apollo-parser` is a lossless, error-recovering parser built for
+   tooling, and walking its concrete syntax tree for a language this
+   small takes more code and a larger dependency. Neither parser
+   limits nesting. The crate therefore checks the bracket depth
+   before parsing, so that 8 KiB of `{` cannot exhaust the stack.
 9. **Limits apply to untrusted queries, at parse time:** text up to 8
    KiB, nesting up to 8 levels (objects and lists in `where`, braces
    in a selection), up to 64 operators in one `where`, and up to 1,000
    values in an `_in` or `_nin` list. Each is an error that names the
    limit.
-10. **Numbers compare as 64-bit floats.** Integers above 2^53 lose
-    precision in a comparison. An integer constant that does not fit
-    in 64 bits is rejected.
+10. **Integers compare exactly, and other numbers compare as 64-bit
+    floats.** When both numbers are integers, they compare as `i64` or
+    `u64`, so ids and sequence numbers above 2^53 stay distinct. A
+    comparison that involves a non-integer converts both numbers to
+    `f64`. An integer constant that does not fit in `i64` is rejected.
 
 ## Rejected alternatives
 
@@ -100,9 +113,9 @@ reverse, because clients write queries in it.
 - **Wiring the language into `api` directly.** A fork that dislikes
   the language would have to rewrite `api`. A trait in `api` with the
   default behind a feature keeps the language replaceable.
-- **`?query=` as the parameter name.** `q` and `gql` belong to this
-  implementation, because `gql` abbreviates "graphql" and would be odd
-  for another language.
+- **A fixed `?query=` parameter in the API.** The `gql` parameter
+  abbreviates "graphql" and would be odd for another language, so the
+  parameter names belong to the implementation, not to the API.
 
 ## Consequences
 
@@ -114,6 +127,7 @@ reverse, because clients write queries in it.
 - **Quantifiers make the common array questions longer to write**,
   such as `{members: {_some: {dy: {_max: {_gt: 0.9}}}}}`. This is the
   cost of having no ambiguity.
-- **Warnings depend on short-circuit evaluation.** `_and`, `_or` and
-  the array quantifiers stop at the first decisive result, so a
-  warning appears only when evaluation reached the mismatch.
+- **Warnings depend on short-circuit evaluation.** `_and`, `_or`,
+  `_some` and `_every` stop at the first decisive result (false for
+  `_and` and `_every`, true for `_or` and `_some`), so a warning
+  appears only when evaluation reached the mismatch.

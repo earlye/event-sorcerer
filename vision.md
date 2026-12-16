@@ -1695,8 +1695,7 @@ An event and a projection row are both an *entry*: one item in a topic.
 The query language therefore has one root field, `entries`, for
 collection filtering, field selection and subscribe filters alike.
 
-**The language belongs to a replaceable implementation, not to the
-API.** The reference implementation is the standalone crate
+The reference implementation is the standalone crate
 `event-sorcerer-query-graphql`, which parses a query and evaluates it
 against one JSON entry. It does not depend on `api`, the SDK, the
 wire crate or the RAFT layer, so a fork of `api` can use another
@@ -1728,9 +1727,14 @@ names `event_kind`, never `event-kind`.
 `_eq`, `_neq`, `_gt`, `_gte`, `_lt`, `_lte`, `_in`, `_nin`,
 `_is_null`, `_and`, `_or` and `_not`. Comparisons are against
 constants only: a string, number or boolean. A nested object recurses,
-for `where` and for selection alike. A missing field counts as `null`:
-`_is_null: true` matches it and every other operator does not.
-`_like` and `_regex` are deferred
+for `where` and for selection alike. A key that repeats within one
+object is rejected. A missing field counts as `null`. A condition is
+true, false or unknown, as in SQL: a missing field under any operator
+other than `_is_null`, and any type mismatch, is unknown, and `_not`
+of unknown is unknown. `_and` and `_or` follow the usual rules (false
+and unknown is false, true or unknown is true), and only true
+matches. So `_is_null: true` matches a missing field, and
+`{a: {_not: {_eq: 9}}}` does not. `_like` and `_regex` are deferred
 (`issues/issue-01a27a91-746c-7637-a946-d2c2d11f2207-query-filter-like-and-regex-operators.md`),
 as are field references and arithmetic
 (`issues/issue-01a27ab3-5c20-7a41-9d38-0e6b1f7c4a52-query-filter-field-references-and-arithmetic.md`).
@@ -1755,7 +1759,8 @@ constant, or the producer stores a derived field such as
 `absDeflection`.
 
 **A type mismatch is a warning, not an error.** Comparing `_gt: 2`
-with a string is a non-match, and the response says so. The query
+with a string is unknown, so it never matches (not even under `_not`),
+and the response says so. The query
 implementation returns a list of warnings (the field path and what
 mismatched) and knows no header name. The `api` layer writes each as
 an `es-query-warning` header. Every HTTP response and every WebSocket
