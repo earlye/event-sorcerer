@@ -1,0 +1,9 @@
+.git
+.claude
+target
+**/target
+data
+**/data
+issues
+docs
+jepsen/store

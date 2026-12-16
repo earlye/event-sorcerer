@@ -1,5 +1,5 @@
 //! The hot tier of bundle storage: one file per bundle, named by log index
-//! (`docs/adr/0028-hot-bundle-bytes-live-in-files.md`).
+//! (`docs/adr/0029-hot-bundle-bytes-live-in-files.md`).
 //!
 //! A [`BundleStore`] is a group's [`BundleFs`] and the in-memory pin counts of its files. It is
 //! per member and never replicated, like the archive of ADR 0027.
