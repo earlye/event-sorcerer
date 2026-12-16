@@ -23,13 +23,14 @@ use eaux_sql_builder::state::select::{Limited, Sourced};
 use eaux_sql_builder::state::{NoRows, Rows};
 use eaux_sql_builder::turso::{self, SQLITE_MASTER};
 use eaux_sql_builder::{
-    col, count_all, int_literal, not_exists, null, param, substr, text_literal, val, Column,
-    ColumnType, Cte, Detached, Expr, Ident, PreparedStatement, Query, References, Value as Bound,
+    col, count_all, int_literal, not_exists, null, param, text_literal, val, Column, ColumnType,
+    Cte, Detached, Expr, Ident, PreparedStatement, Query, References, Value as Bound,
 };
 use serde::{Deserialize, Serialize};
 use turso_core::{LimboError, Value};
 
 use crate::storage::archive;
+use crate::storage::bundle_files;
 use crate::storage::turso_db::{Conn, SqlExt, TursoStatement};
 
 use crate::bundle::{self, Headers, PartSpan};
@@ -78,27 +79,31 @@ use crate::topic::RecalcMode;
 /// `es_group_config` is the group-configuration projection: the latest value of each key set by
 /// an applied `group.configured` event (`crate::group_config`).
 ///
-/// `es_bundles` holds each applied bundle's bytes as they were logged, keyed by log index, and
-/// `es_events` points into it: `part_start`, `body_start` and `part_end` are the event's
-/// [`PartSpan`] within the row's `bytes`. An event's body is read from there, so the bytes are
-/// stored once, and the parsed `headers` beside them are what reads filter on. See
-/// [`BundleRow`] for when a row exists and for its `unstored_*` columns, and [`SHRED_BYTE`] for
-/// what a purge does to the bytes. Nothing here ever changes `es_raft_log`.
+/// `es_bundles` has one row for each applied bundle, keyed by log index, and the bundle's bytes
+/// as they were logged are in a file named for that index
+/// (`crate::storage::bundle_files`, `docs/adr/0028-hot-bundle-bytes-live-in-files.md`). The row
+/// holds only the `unstored_*` metadata of [`BundleRow`]. `es_events` points into the bytes:
+/// `part_start`, `body_start` and `part_end` are the event's [`PartSpan`] within them. An event's
+/// body is read from there, so the bytes are stored once, and the parsed `headers` beside them are
+/// what reads filter on. See [`BundleRow`] for when a row exists, and [`SHRED_BYTE`] for what a
+/// purge does to the bytes. Nothing here ever changes `es_raft_log`.
 ///
-/// `es_archive_index` and `es_archive_shreds` are member-local and not replicated: once a bundle's
-/// body is archived, `bytes` is `NULL` and `es_archive_index` names the file that holds it.
-/// `apply()` never reads an archived body, and a purge of one is recorded in `es_archive_shreds`
+/// `es_archive_index` and `es_pending_scrub` are member-local and not replicated: once a bundle's
+/// body is archived, `es_archive_index` names the archive file that holds it, and the hot file is
+/// gone. `apply()` never reads an archived body. A purge records the ranges it must overwrite in
+/// `es_pending_scrub`, whether the bytes are in a hot file or an archive file, and a sweep
+/// overwrites them after the transaction commits
 /// (`crate::storage::archive`, `docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
 ///
 /// `es_checkpoint_staging` holds the events of a checkpoint that this member is receiving, with
 /// `es_events`'s columns, and `es_checkpoint_staging_bundles` holds their bundles, with
-/// `es_bundles`'s columns, until [`replace_all_from_staging`] swaps them in
+/// `es_bundles`'s columns and the bytes, until [`replace_all_from_staging`] swaps them in
 /// (`crate::storage::checkpoint`). The events table has no `id` index: rows arrive in position
 /// order, and are read back only in that order.
 pub fn init_statements() -> Vec<TursoStatement<NoRows>> {
     let event = || References::new(ES_EVENTS, ID).on_delete_cascade();
     vec![
-        bundle_table(ES_BUNDLES, blob(BYTES)),
+        bundle_table(ES_BUNDLES, None),
         index(
             Ident::from_static("es_bundles_unstored_delete_after"),
             ES_BUNDLES,
@@ -162,20 +167,20 @@ pub fn init_statements() -> Vec<TursoStatement<NoRows>> {
         event_table_columns(create_table(ES_CHECKPOINT_STAGING), text(ID).not_null())
             .primary_key([LOG_INDEX, PART])
             .build(),
-        bundle_table(ES_CHECKPOINT_STAGING_BUNDLES, blob(BYTES).not_null()),
+        bundle_table(ES_CHECKPOINT_STAGING_BUNDLES, Some(blob(BYTES).not_null())),
         create_table(ES_ARCHIVE_INDEX)
             .column(integer(LOG_INDEX).primary_key())
             .column(text(FILE).not_null())
             .build(),
-        create_table(ES_ARCHIVE_SHREDS)
+        create_table(ES_PENDING_SCRUB)
             .column(integer(LOG_INDEX).not_null())
             .column(text(FILE).not_null())
             .column(integer(RANGE_START).not_null())
             .column(integer(RANGE_END).not_null())
             .build(),
         index(
-            Ident::from_static("es_archive_shreds_position"),
-            ES_ARCHIVE_SHREDS,
+            Ident::from_static("es_pending_scrub_position"),
+            ES_PENDING_SCRUB,
             [LOG_INDEX, FILE],
         ),
     ]
@@ -218,11 +223,15 @@ fn event_table_columns(
 }
 
 /// The columns of `es_bundles` and `es_checkpoint_staging_bundles`, which differ only in
-/// `bytes`: it is `NULL` in `es_bundles` once the body is archived, and never in staging.
-fn bundle_table(name: Ident, bytes: Column) -> TursoStatement<NoRows> {
-    create_table(name)
-        .column(integer(LOG_INDEX).primary_key())
-        .column(bytes)
+/// `bytes`: `es_bundles` has none, because its bytes are in a file, and staging holds them
+/// (`bytes`).
+fn bundle_table(name: Ident, bytes: Option<Column>) -> TursoStatement<NoRows> {
+    let table = create_table(name).column(integer(LOG_INDEX).primary_key());
+    let table = match bytes {
+        Some(bytes) => table.column(bytes),
+        None => table,
+    };
+    table
         .column(integer(UNSTORED_DELETE_AFTER))
         .column(text(UNSTORED_RANGES))
         .build()
@@ -240,12 +249,12 @@ fn index<const N: usize>(name: Ident, table: Ident, columns: [Ident; N]) -> Turs
 /// (`crate::storage::turso_db::open`).
 pub fn layout_probes() -> Vec<TursoStatement<Rows>> {
     vec![
-        layout_probe(ES_BUNDLES, BUNDLE_COLUMNS),
+        layout_probe(ES_BUNDLES, BUNDLE_META_COLUMNS),
         layout_probe(ES_EVENTS, EVENT_COLUMNS),
         layout_probe(ES_CHECKPOINT_STAGING_BUNDLES, BUNDLE_COLUMNS),
         layout_probe(ES_CHECKPOINT_STAGING, EVENT_COLUMNS),
         layout_probe(ES_ARCHIVE_INDEX, [LOG_INDEX, FILE]),
-        layout_probe(ES_ARCHIVE_SHREDS, [LOG_INDEX, FILE, RANGE_START, RANGE_END]),
+        layout_probe(ES_PENDING_SCRUB, [LOG_INDEX, FILE, RANGE_START, RANGE_END]),
     ]
 }
 
@@ -293,9 +302,9 @@ pub const STAGING_TABLE: &str = "es_checkpoint_staging";
 /// see [`init_statements`] and [`crate::storage::archive`].
 pub const ARCHIVE_INDEX_TABLE: &str = "es_archive_index";
 
-/// The purges of archived bodies that have not yet been written to their archive files,
-/// member-local and not replicated; see [`crate::storage::archive`].
-pub const ARCHIVE_SHREDS_TABLE: &str = "es_archive_shreds";
+/// The ranges of bundle files, hot or archived, that purges have recorded and the sweep has not
+/// yet overwritten, member-local and not replicated; see [`crate::storage::archive`].
+pub const PENDING_SCRUB_TABLE: &str = "es_pending_scrub";
 
 /// The core tables [`init_statements`] creates.
 pub const TABLES: &[&str] = &[
@@ -308,7 +317,7 @@ pub const TABLES: &[&str] = &[
     STAGING_TABLE,
     STAGING_BUNDLES_TABLE,
     ARCHIVE_INDEX_TABLE,
-    ARCHIVE_SHREDS_TABLE,
+    PENDING_SCRUB_TABLE,
 ];
 
 macro_rules! idents {
@@ -327,7 +336,7 @@ idents! {
     ES_CHECKPOINT_STAGING = STAGING_TABLE,
     ES_CHECKPOINT_STAGING_BUNDLES = STAGING_BUNDLES_TABLE,
     ES_ARCHIVE_INDEX = ARCHIVE_INDEX_TABLE,
-    ES_ARCHIVE_SHREDS = ARCHIVE_SHREDS_TABLE,
+    ES_PENDING_SCRUB = PENDING_SCRUB_TABLE,
     PURGE = "p",
     FILE = "file",
     RANGE_START = "range_start",
@@ -387,8 +396,11 @@ const EVENT_COLUMNS: [Ident; 12] = [
     DELETED_BY,
 ];
 
-/// The column list of `es_bundles` and `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
+/// The column list of `es_checkpoint_staging_bundles`, in [`bundle_at`]'s order.
 const BUNDLE_COLUMNS: [Ident; 4] = [LOG_INDEX, BYTES, UNSTORED_DELETE_AFTER, UNSTORED_RANGES];
+
+/// The column list of `es_bundles`, which has no bytes: [`BUNDLE_COLUMNS`] without `bytes`.
+const BUNDLE_META_COLUMNS: [Ident; 3] = [LOG_INDEX, UNSTORED_DELETE_AFTER, UNSTORED_RANGES];
 
 /// The columns of `es_evict_purges`, in [`OngoingPurge`]'s order.
 const PURGE_COLUMNS: [Ident; 5] = [LOG_INDEX, PART, REQUEST_ID, START_OF_CHAIN, LINK_KEY];
@@ -644,6 +656,12 @@ fn row_values(event: EventRow) -> [Bound; 12] {
 /// Write `row` into `table` ([`BUNDLES_TABLE`] or [`STAGING_BUNDLES_TABLE`]), replacing any row
 /// at its log index. A resumed checkpoint stream sends a bundle again, and the replace makes
 /// that harmless.
+///
+/// A row of [`BUNDLES_TABLE`] has its bytes written first, to the bundle's file, durable under its
+/// final name before the row is inserted. The caller's transaction commits after that, so a
+/// committed row always has its file. A transaction that does not commit leaves the file behind,
+/// and the sweep removes it, or a replay of the same entry writes the same bytes again. A staged
+/// row keeps its bytes in the table.
 pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), LimboError> {
     let (delete_after, ranges) = match &row.unstored {
         Some(unstored) => (
@@ -655,6 +673,15 @@ pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), Lim
         ),
         None => (None, None),
     };
+    if table == BUNDLES_TABLE {
+        conn.bundles().write(row.log_index, &row.bytes)?;
+        return conn
+            .insert_into(ES_BUNDLES)
+            .or_replace()
+            .columns(BUNDLE_META_COLUMNS)
+            .values([val(row.log_index as i64), val(delete_after), val(ranges)])
+            .execute();
+    }
     conn.insert_into(table_ident(table)?)
         .or_replace()
         .columns(BUNDLE_COLUMNS)
@@ -667,11 +694,13 @@ pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), Lim
         .execute()
 }
 
-/// The bundle in `row` (`BUNDLE_COLUMNS`), and whether its body is archived: `bytes` is `NULL`.
-/// An archived row's `bytes` is empty here, and [`resolve_archived`] fills it in.
-fn bundle_at(row: &turso_core::Row) -> Result<(BundleRow, bool), LimboError> {
+/// The bundle in `row`: `BUNDLE_COLUMNS` for a staged one, with its bytes, or
+/// `BUNDLE_META_COLUMNS` for one of `es_bundles`, whose `bytes` are empty here and which
+/// [`read_bundles`] fills in from the file.
+fn bundle_at(row: &turso_core::Row, with_bytes: bool) -> Result<BundleRow, LimboError> {
+    let (delete_after_column, ranges_column) = if with_bytes { (2, 3) } else { (1, 2) };
     let log_index: i64 = row.get(0)?;
-    let ranges: &Value = row.get(3)?;
+    let ranges: &Value = row.get(ranges_column)?;
     let ranges: Option<Ranges> = match ranges {
         Value::Null => None,
         other => {
@@ -687,7 +716,7 @@ fn bundle_at(row: &turso_core::Row) -> Result<(BundleRow, bool), LimboError> {
             })?)
         }
     };
-    let unstored = match (nullable_int_at(row, 2)?, ranges) {
+    let unstored = match (nullable_int_at(row, delete_after_column)?, ranges) {
         (Some(delete_after), Some(ranges)) => Some(Unstored {
             delete_after,
             ranges,
@@ -699,92 +728,98 @@ fn bundle_at(row: &turso_core::Row) -> Result<(BundleRow, bool), LimboError> {
             )))
         }
     };
-    let bytes: &Value = row.get(1)?;
-    let (bytes, archived) = match bytes {
-        Value::Null => (Vec::new(), true),
-        _ => (blob_at(row, 1)?, false),
+    let bytes = if with_bytes {
+        blob_at(row, 1)?
+    } else {
+        Vec::new()
     };
-    Ok((
-        BundleRow {
-            log_index: log_index as u64,
-            bytes,
-            unstored,
-        },
-        archived,
-    ))
+    Ok(BundleRow {
+        log_index: log_index as u64,
+        bytes,
+        unstored,
+    })
 }
 
-/// The stored bytes of the bundle at `log_index`, from its hot `es_bundles.bytes` or, once the
-/// body is archived, from the archive ([`crate::storage::archive`]). `None` if there is no row.
+/// The stored bytes of the bundle at `log_index`, with every pending scrub applied: from the
+/// bundle's hot file or, once it is archived, from the archive
+/// ([`crate::storage::archive`]). `None` if there is no row.
 ///
-/// This is the body-resolution function. A body that is archived in a file that is missing or
-/// unreadable is an error to the caller. `apply()` never calls it: it reads bodies only from the
-/// entry that it is applying.
+/// A file that is missing or unreadable is an error to the caller. `apply()` never calls this: it
+/// reads bodies only from the entry that it is applying, and from the hot bundles of earlier
+/// entries that it has to (a chain purge's progress events).
 pub fn resolve_bundle_bytes(conn: &Conn, log_index: u64) -> Result<Option<Vec<u8>>, LimboError> {
-    match hot_bytes(conn, log_index)? {
-        None => Ok(None),
-        Some(Some(bytes)) => Ok(Some(bytes)),
-        Some(None) => archive::read_archived(conn, log_index).map(Some),
+    if !bundle_exists(conn, log_index)? {
+        return Ok(None);
     }
+    if archive::archived_file(conn, log_index)?.is_some() {
+        return archive::read_archived(conn, log_index).map(Some);
+    }
+    let mut bytes = conn.bundles().read(log_index)?;
+    let pending = archive::pending_ranges(conn, log_index, &bundle_files::file_name(log_index))?;
+    shred_bytes(&mut bytes, &pending);
+    Ok(Some(bytes))
 }
 
-/// The hot bytes of the bundle at `log_index`: `None` if it has no row, `Some(None)` if its
-/// body is archived.
-pub(crate) fn hot_bytes(
-    conn: &Conn,
-    log_index: u64,
-) -> Result<Option<Option<Vec<u8>>>, LimboError> {
-    let mut found = None;
-    conn.select([BYTES])
+/// Does `es_bundles` have a row at `log_index`?
+pub(crate) fn bundle_exists(conn: &Conn, log_index: u64) -> Result<bool, LimboError> {
+    any_row(
+        conn.select([int_literal(1)])
+            .from(ES_BUNDLES)
+            .where_(col(LOG_INDEX).eq(val(saturating_i64(log_index))))
+            .limit(int_literal(1))
+            .prepare()?,
+    )
+}
+
+/// The log index of every `es_bundles` row, in order.
+pub(crate) fn bundle_log_indexes(conn: &Conn) -> Result<Vec<u64>, LimboError> {
+    let mut out = Vec::new();
+    conn.select([LOG_INDEX])
         .from(ES_BUNDLES)
-        .where_(col(LOG_INDEX).eq(val(saturating_i64(log_index))))
+        .order_by([LOG_INDEX])
         .query(|row| {
-            let bytes: &Value = row.get(0)?;
-            found = Some(match bytes {
-                Value::Null => None,
-                _ => Some(blob_at(row, 0)?),
-            });
+            out.push(row.get::<i64>(0)? as u64);
             Ok(())
         })?;
-    Ok(found)
+    Ok(out)
 }
 
 /// At most `limit` bundles from `table` ([`BUNDLES_TABLE`] or [`STAGING_BUNDLES_TABLE`]) from
-/// log index `from` on, in log index order.
+/// log index `from` on, in log index order. The bytes of an `es_bundles` row are read from its
+/// file ([`resolve_bundle_bytes`]).
 pub fn read_bundles(
     conn: &Conn,
     table: &str,
     from: u64,
     limit: u64,
 ) -> Result<Vec<BundleRow>, LimboError> {
-    let mut out: Vec<(BundleRow, bool)> = Vec::new();
-    conn.select(BUNDLE_COLUMNS)
+    let hot = table == BUNDLES_TABLE;
+    let mut rows: Vec<BundleRow> = Vec::new();
+    let select = if hot {
+        conn.select(BUNDLE_META_COLUMNS)
+    } else {
+        conn.select(BUNDLE_COLUMNS)
+    };
+    select
         .from(table_ident(table)?)
         .where_(col(LOG_INDEX).ge(val(saturating_i64(from))))
         .order_by([LOG_INDEX])
         .limit(val(saturating_i64(limit)))
         .query(|row| {
-            out.push(bundle_at(row)?);
+            rows.push(bundle_at(row, !hot)?);
             Ok(())
         })?;
-    let mut rows = Vec::with_capacity(out.len());
-    for (mut row, archived) in out {
-        if archived {
-            row.bytes = resolve_archived(conn, table, row.log_index)?;
+    if hot {
+        for row in &mut rows {
+            row.bytes = resolve_bundle_bytes(conn, row.log_index)?.ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "bundle {} has a row and no bytes",
+                    row.log_index
+                ))
+            })?;
         }
-        rows.push(row);
     }
     Ok(rows)
-}
-
-/// The bytes of an archived row of `table`. Only `es_bundles` can hold one.
-fn resolve_archived(conn: &Conn, table: &str, log_index: u64) -> Result<Vec<u8>, LimboError> {
-    if table != BUNDLES_TABLE {
-        return Err(LimboError::InternalError(format!(
-            "bundle {log_index} in {table} has no bytes"
-        )));
-    }
-    archive::read_archived(conn, log_index)
 }
 
 /// The bundle at `log_index`, if it has a row.
@@ -794,46 +829,29 @@ pub fn read_bundle(conn: &Conn, log_index: u64) -> Result<Option<BundleRow>, Lim
         .find(|row| row.log_index == log_index))
 }
 
-/// Overwrite each `(start, end)` range of the bundle at `log_index` with [`SHRED_BYTE`], in the
-/// caller's transaction.
+/// Purge each `(start, end)` range of the bundle at `log_index`, in the caller's transaction:
+/// record it in `es_pending_scrub`. Reads apply the recorded ranges from the moment this
+/// transaction commits, so a purged range is unreadable through the store at once, and
+/// [`archive::sweep_shreds`] overwrites it with [`SHRED_BYTE`] in the bundle's file afterwards
+/// (ADR 0028). The sweep is eventual and best-effort: a purge is made after sensitive data has
+/// already leaked, so prompt cleanup matters more than atomicity.
 ///
 /// The bundle must have a row, because an event is stored at `log_index`. A missing row is a
 /// storage error. The entry that `apply()` is applying has no row yet, so its own ranges never
-/// come here: [`chunk`] and [`chain_chunk`] return them, and `apply()` shreds them as it writes
-/// the row.
+/// come here: [`chunk`] and [`chain_chunk`] return them, and `apply()` shreds them in memory as it
+/// writes the file.
 ///
-/// The bytes are read, changed and written back here rather than in SQL, because SQLite's `||`
-/// turns blobs into text and there is no function that overwrites part of a blob.
-///
-/// If the bundle's body is archived, there are no hot bytes to overwrite, and this must not read
-/// the archive file, because it runs inside `apply()`. It records the ranges in
-/// `es_archive_shreds` instead. A read of the archived body applies them, and
-/// [`archive::sweep_shreds`] overwrites them in the file.
+/// This touches no file, so it is safe inside `apply()`.
 pub fn shred(conn: &Conn, log_index: u64, ranges: &[(usize, usize)]) -> Result<(), LimboError> {
     if ranges.is_empty() {
         return Ok(());
     }
-    let mut bytes = match hot_bytes(conn, log_index)? {
-        Some(Some(bytes)) => bytes,
-        Some(None) => {
-            if archive::record_shreds(conn, log_index, ranges)? {
-                return Ok(());
-            }
-            return Err(LimboError::InternalError(format!(
-                "bundle {log_index} has no bytes in {BUNDLES_TABLE} and is not archived"
-            )));
-        }
-        None => {
-            return Err(LimboError::InternalError(format!(
-                "events are stored at log index {log_index}, but it has no {BUNDLES_TABLE} row"
-            )))
-        }
-    };
-    shred_bytes(&mut bytes, ranges);
-    conn.update(ES_BUNDLES)
-        .set(BYTES, val(bytes))
-        .where_(col(LOG_INDEX).eq(val(log_index as i64)))
-        .execute()
+    if !bundle_exists(conn, log_index)? {
+        return Err(LimboError::InternalError(format!(
+            "events are stored at log index {log_index}, but it has no {BUNDLES_TABLE} row"
+        )));
+    }
+    archive::record_shreds(conn, log_index, ranges)
 }
 
 /// Overwrite each `(start, end)` range of `bytes` with [`SHRED_BYTE`]. Every range comes from a
@@ -1059,7 +1077,7 @@ pub fn read_range(
             }
             let event = event_at(row, 0)?;
             if let Some(Until::IngestedAt(until)) = range.until {
-                if event.row.ingested_at > until {
+                if event.ingested_at > until {
                     past_time_bound = true;
                     return Ok(());
                 }
@@ -1078,29 +1096,15 @@ fn saturating_i64(value: u64) -> i64 {
 }
 
 /// The columns that [`event_at`] reads, in its order, over `es_events e`: those of
-/// [`EVENT_COLUMNS`], then the body.
-///
-/// The body is cut from the event's bundle with `substr`, which works on bytes for a blob, so a
-/// read copies only the body rather than the whole bundle. A `LEFT JOIN`, so that an event whose
-/// bundle row is missing fails the read (`substr` of `NULL` is `NULL`, not a blob) rather than
-/// silently dropping out of the result.
+/// [`EVENT_COLUMNS`]. The body is not among them; it is cut from the bundle's bytes by
+/// [`resolve_bodies`].
 fn select_events() -> turso::Select<Detached, Sourced> {
-    let mut columns: Vec<Expr> = EVENT_COLUMNS
+    let columns: Vec<Expr> = EVENT_COLUMNS
         .iter()
         .map(|column| EVENT.col(column))
         .collect();
-    columns.push(substr(
-        BUNDLE.col(BYTES),
-        EVENT.col(BODY_START).plus(int_literal(1)),
-        EVENT.col(PART_END).minus(EVENT.col(BODY_START)),
-    ));
-    let columns: [Expr; 13] = columns.try_into().expect("12 event columns and the body");
-    turso::select(Detached, columns)
-        .from(ES_EVENTS.alias(EVENT))
-        .left_join(
-            ES_BUNDLES.alias(BUNDLE),
-            BUNDLE.col(LOG_INDEX).eq(EVENT.col(LOG_INDEX)),
-        )
+    let columns: [Expr; 12] = columns.try_into().expect("12 event columns");
+    turso::select(Detached, columns).from(ES_EVENTS.alias(EVENT))
 }
 
 /// The condition, over `es_events e`, that leaves tombstones out.
@@ -1108,60 +1112,79 @@ fn live() -> Expr {
     EVENT.col(DELETED_BY).is_null()
 }
 
-/// An event read from `es_events` whose body is not resolved yet: `body` is `None` when the
-/// bundle's hot bytes had none to cut it from, because the bundle's body is archived or has no row.
-struct Unresolved {
-    row: EventRow,
-    body: Option<Vec<u8>>,
-}
-
 /// The columns of [`select_events`], in its order, starting at column `first`.
-fn event_at(row: &turso_core::Row, first: usize) -> Result<Unresolved, LimboError> {
-    let event = row_at(row, first)?;
-    let body: &Value = row.get(first + 12)?;
-    let body = match body {
-        Value::Null => None,
-        _ => Some(blob_at(row, first + 12).map_err(|e| {
-            LimboError::ConversionError(format!(
-                "event {} has no body in bundle {}: {e}",
-                event.id, event.log_index
-            ))
-        })?),
-    };
-    Ok(Unresolved { row: event, body })
+fn event_at(row: &turso_core::Row, first: usize) -> Result<EventRow, LimboError> {
+    row_at(row, first)
 }
 
-/// The events of `reads`, each with its body. An event with no hot body is cut from its bundle's
-/// resolved bytes ([`resolve_bundle_bytes`]), which are read once for each run of events in
-/// one bundle.
-fn resolve_bodies(conn: &Conn, reads: Vec<Unresolved>) -> Result<Vec<StoredEvent>, LimboError> {
-    let mut bundle: Option<(u64, Vec<u8>)> = None;
-    let mut out = Vec::with_capacity(reads.len());
-    for Unresolved { row, body } in reads {
-        let body = match body {
-            Some(body) => body,
-            None => {
-                if bundle.as_ref().map(|(log_index, _)| *log_index) != Some(row.log_index) {
-                    let bytes = resolve_bundle_bytes(conn, row.log_index)?.ok_or_else(|| {
+/// Where the bytes of one bundle come from when bodies are cut from them.
+enum BodySource {
+    /// The hot file, read a range at a time, with the pending scrub ranges that the file does not
+    /// show yet.
+    Hot(Ranges),
+    /// The archive file's record, read whole, with its pending scrub ranges already applied.
+    Archived(Vec<u8>),
+}
+
+impl BodySource {
+    /// How `log_index`'s bytes are kept, or an error if it has no `es_bundles` row.
+    fn open(conn: &Conn, event: &EventRow) -> Result<Self, LimboError> {
+        let log_index = event.log_index;
+        if !bundle_exists(conn, log_index)? {
+            return Err(LimboError::ConversionError(format!(
+                "event {} has no body in bundle {log_index}: the bundle has no row",
+                event.id
+            )));
+        }
+        if archive::archived_file(conn, log_index)?.is_some() {
+            return archive::read_archived(conn, log_index).map(Self::Archived);
+        }
+        archive::pending_ranges(conn, log_index, &bundle_files::file_name(log_index)).map(Self::Hot)
+    }
+
+    /// The body of `event`, bytes `body_start..end` of its bundle.
+    fn body(&self, conn: &Conn, event: &EventRow) -> Result<Vec<u8>, LimboError> {
+        let (start, end) = (event.span.body_start(), event.span.end());
+        match self {
+            Self::Archived(bytes) => bytes.get(start..end).map(<[u8]>::to_vec).ok_or_else(|| {
+                LimboError::ConversionError(format!(
+                    "event {} has a range outside bundle {}",
+                    event.id, event.log_index
+                ))
+            }),
+            Self::Hot(pending) => {
+                let mut body = conn
+                    .bundles()
+                    .read_range(event.log_index, start, end)
+                    .map_err(|e| {
                         LimboError::ConversionError(format!(
-                            "event {} has no body in bundle {}: the bundle has no row",
-                            row.id, row.log_index
+                            "event {} has no body in bundle {}: {e}",
+                            event.id, event.log_index
                         ))
                     })?;
-                    bundle = Some((row.log_index, bytes));
+                for &(from, to) in pending {
+                    let (from, to) = (from.max(start), to.min(end));
+                    if from < to {
+                        body[from - start..to - start].fill(SHRED_BYTE);
+                    }
                 }
-                let bytes = &bundle.as_ref().expect("set above").1;
-                bytes
-                    .get(row.span.body_start()..row.span.end())
-                    .ok_or_else(|| {
-                        LimboError::ConversionError(format!(
-                            "event {} has a range outside bundle {}",
-                            row.id, row.log_index
-                        ))
-                    })?
-                    .to_vec()
+                Ok(body)
             }
-        };
+        }
+    }
+}
+
+/// The events of `reads`, each with its body, which is read from its bundle's file with every
+/// pending scrub applied. How a bundle is kept is looked up once for each run of events in one
+/// bundle.
+fn resolve_bodies(conn: &Conn, reads: Vec<EventRow>) -> Result<Vec<StoredEvent>, LimboError> {
+    let mut source: Option<(u64, BodySource)> = None;
+    let mut out = Vec::with_capacity(reads.len());
+    for row in reads {
+        if source.as_ref().map(|(log_index, _)| *log_index) != Some(row.log_index) {
+            source = Some((row.log_index, BodySource::open(conn, &row)?));
+        }
+        let body = source.as_ref().expect("set above").1.body(conn, &row)?;
         out.push(row.with_body(body));
     }
     Ok(out)
@@ -1373,14 +1396,24 @@ pub fn clear_staging(conn: &Conn) -> Result<(), LimboError> {
 /// skipped when its source was applied, and is skipped here too.
 pub fn replace_all_from_staging(conn: &Conn) -> Result<(), LimboError> {
     const PAGE: u64 = 256;
+    /// Bundles can be large, so they move a few at a time.
+    const BUNDLE_PAGE: u64 = 8;
     conn.delete().from(ES_LINK_EDGES).execute()?;
     conn.delete().from(ES_EVENTS).execute()?;
     conn.delete().from(ES_BUNDLES).execute()?;
     archive::clear_index(conn)?;
-    conn.insert_into(ES_BUNDLES)
-        .columns(BUNDLE_COLUMNS)
-        .select(turso::select(Detached, BUNDLE_COLUMNS).from(ES_CHECKPOINT_STAGING_BUNDLES))
-        .execute()?;
+    // The staged bundles are written as hot files. A pending scrub of an old hot file must not
+    // reach the new file of the same log index; the archive files' pending scrubs stay.
+    archive::clear_hot_pending(conn)?;
+    let mut from = 0;
+    loop {
+        let page = read_bundles(conn, STAGING_BUNDLES_TABLE, from, BUNDLE_PAGE)?;
+        let Some(last) = page.last() else { break };
+        from = last.log_index.saturating_add(1);
+        for row in page {
+            insert_bundle(conn, BUNDLES_TABLE, row)?;
+        }
+    }
     let mut after = None;
     loop {
         let page = read_page(conn, STAGING_TABLE, after, PAGE)?;
@@ -1475,24 +1508,15 @@ pub fn links_to_of_kind(
 ) -> Result<Vec<(String, StoredEvent)>, LimboError> {
     let mut columns = vec![LINK.col(LINK_KEY)];
     columns.extend(EVENT_COLUMNS.iter().map(|column| EVENT.col(column)));
-    columns.push(substr(
-        BUNDLE.col(BYTES),
-        EVENT.col(BODY_START).plus(int_literal(1)),
-        EVENT.col(PART_END).minus(EVENT.col(BODY_START)),
-    ));
-    let columns: [Expr; 14] = columns
+    let columns: [Expr; 13] = columns
         .try_into()
-        .expect("the link key, 12 event columns and the body");
+        .expect("the link key and 12 event columns");
     let mut out = Vec::new();
     turso::select(Detached, columns)
         .from(ES_LINK_EDGES.alias(LINK))
         .join(
             ES_EVENTS.alias(EVENT),
             EVENT.col(ID).eq(LINK.col(SOURCE_ID)),
-        )
-        .left_join(
-            ES_BUNDLES.alias(BUNDLE),
-            BUNDLE.col(LOG_INDEX).eq(EVENT.col(LOG_INDEX)),
         )
         .where_(
             LINK.col(TARGET_ID)
@@ -1687,28 +1711,21 @@ fn tombstone(conn: &Conn, id: &str, delete_after: Option<i64>) -> Result<(), Lim
 /// The bundle half of an events chunk; see [`chunk`].
 fn evict_unstored(conn: &Conn, cutoff: i64, max_bundles: u64) -> Result<(), LimboError> {
     let mut due = Vec::new();
-    conn.select(BUNDLE_COLUMNS)
+    conn.select(BUNDLE_META_COLUMNS)
         .from(ES_BUNDLES)
         .where_(col(UNSTORED_DELETE_AFTER).lt(val(cutoff)))
         .order_by([UNSTORED_DELETE_AFTER, LOG_INDEX])
         .limit(val(saturating_i64(max_bundles)))
         .query(|row| {
-            due.push(bundle_at(row)?);
+            due.push(bundle_at(row, false)?);
             Ok(())
         })?;
-    let log_indexes: Vec<u64> = due.iter().map(|(row, _)| row.log_index).collect();
-    for (mut row, archived) in due {
-        if archived {
-            return Err(LimboError::InternalError(format!(
-                "bundle {} keeps unstored parts but its body is archived",
-                row.log_index
-            )));
-        }
+    let log_indexes: Vec<u64> = due.iter().map(|row| row.log_index).collect();
+    for row in due {
         if let Some(unstored) = &row.unstored {
-            shred_bytes(&mut row.bytes, &unstored.ranges);
+            shred(conn, row.log_index, &unstored.ranges)?;
         }
         conn.update(ES_BUNDLES)
-            .set(BYTES, val(row.bytes))
             .set(UNSTORED_DELETE_AFTER, null())
             .set(UNSTORED_RANGES, null())
             .where_(col(LOG_INDEX).eq(val(row.log_index as i64)))
