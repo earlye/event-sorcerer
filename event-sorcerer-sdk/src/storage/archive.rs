@@ -739,6 +739,38 @@ mod tests {
         tx.commit().expect("commit");
     }
 
+    /// One bundle at `log_index` that holds several events, `(id, ingested_at, delete_after)`,
+    /// with each event's body at its own offset in the bundle's bytes.
+    async fn put_bundle(db: &Handle, log_index: u64, events: &[(&str, i64, Option<i64>)]) {
+        let mut bytes = Vec::new();
+        let tx = db.begin().await.expect("begin");
+        for (part, (id, ingested_at, delete_after)) in events.iter().enumerate() {
+            let body = body_of(id);
+            let start = bytes.len();
+            bytes.extend_from_slice(&body);
+            let event = EventRow {
+                id: id.to_string(),
+                log_index,
+                part: part as u32,
+                topic: "t".to_string(),
+                event_kind: "k".to_string(),
+                headers: b"[]".to_vec(),
+                span: PartSpan::new(start, start, bytes.len()).expect("span"),
+                ingested_at: *ingested_at,
+                delete_after: *delete_after,
+                deleted_by: None,
+            };
+            insert(&tx, event).expect("insert");
+        }
+        let bundle = BundleRow {
+            log_index,
+            bytes,
+            unstored: None,
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, bundle).expect("insert bundle");
+        tx.commit().expect("commit");
+    }
+
     async fn put_old(db: &Handle, log_index: u64, id: &str) {
         put(db, log_index, id, "k", OLD, None).await;
     }
@@ -794,6 +826,63 @@ mod tests {
         std::fs::write(&path, bytes).expect("truncate");
 
         assert!(read_record(dir.path(), &name, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bundle_is_judged_as_a_whole_and_its_events_resolve_from_the_archive() {
+        let (db, _dir) = open(Some(AFTER));
+        // Bundle 1 holds a live TTL'd event, bundle 2 a young event: both stay hot.
+        put_bundle(&db, 1, &[("a", OLD, None), ("b", OLD, Some(NOW + 1))]).await;
+        put_bundle(&db, 2, &[("c", OLD, None), ("d", NOW - 1_000, None)]).await;
+        put_bundle(
+            &db,
+            3,
+            &[("e", OLD, None), ("f", OLD, None), ("g", OLD, None)],
+        )
+        .await;
+        let before = {
+            let conn = db.read().await.expect("read");
+            read_all(&conn).expect("read all")
+        };
+
+        let report = run_now(&db).await;
+
+        assert_eq!(report.archived, vec![3]);
+        let conn = db.read().await.expect("read");
+        assert!(hot_row_bytes(&conn, 1).is_some());
+        assert!(hot_row_bytes(&conn, 2).is_some());
+        assert_eq!(hot_row_bytes(&conn, 3), None);
+        assert_eq!(read_all(&conn).expect("read all"), before);
+        for id in ["e", "f", "g"] {
+            let row = event_store::read_by_id(&conn, id)
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.body, body_of(id), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_left_by_a_crash_before_the_transaction_is_harmless() {
+        let (db, dir) = open(Some(AFTER));
+        put_old(&db, 1, "a").await;
+        // The crash: the file was written, and the transaction never ran.
+        let orphan = write_file(dir.path(), &[(1, &body_of("a"))]).expect("write");
+        {
+            let conn = db.read().await.expect("read");
+            assert_eq!(hot_row_bytes(&conn, 1), Some(body_of("a")));
+        }
+        assert!(archived(&db).await.is_empty());
+
+        let report = run_now(&db).await;
+
+        assert_eq!(report.archived, vec![1]);
+        assert_ne!(report.file.as_deref(), Some(orphan.as_str()));
+        assert!(dir.path().join(&orphan).exists());
+        let conn = db.read().await.expect("read");
+        assert_eq!(
+            resolve_bundle_bytes(&conn, 1).expect("resolve"),
+            Some(body_of("a"))
+        );
     }
 
     #[test]
