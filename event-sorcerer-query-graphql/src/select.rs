@@ -3,7 +3,8 @@ use serde_json::Value;
 
 use crate::{join, kind, warn, QueryError, Warning, MAX_DEPTH};
 
-/// The fields to keep, in query order. A field with a sub-selection keeps only
+/// The fields to keep, evaluated in query order (the output object is sorted
+/// by key, because `serde_json::Map` does not preserve order). A field with a sub-selection keeps only
 /// those fields of the object, or of each element when the value is an array.
 #[derive(Debug, Clone)]
 pub(crate) struct Fields(Vec<(String, Option<Fields>)>);
@@ -60,12 +61,15 @@ pub(crate) fn apply(
                 })
                 .collect(),
         ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| apply(Some(fields), item, &format!("{path}[]"), warnings))
-                .collect(),
-        ),
+        Value::Array(items) => {
+            let item_path = format!("{path}[]");
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| apply(Some(fields), item, &item_path, warnings))
+                    .collect(),
+            )
+        }
         Value::Null => Value::Null,
         other => {
             warn(

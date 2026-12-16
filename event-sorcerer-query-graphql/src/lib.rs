@@ -8,9 +8,19 @@
 //! (`{ entries(where: {status: "open"}) { id name } }`) restricted to what the
 //! short form can express.
 //!
-//! A type mismatch never fails evaluation. It is a non-match and adds a
+//! A condition has three outcomes: true, false or unknown. A missing field
+//! under any operator other than `_is_null`, and any type mismatch, is
+//! unknown, and `_not` of unknown is unknown. `_and`, `_or` and the array
+//! quantifiers follow the usual three-valued rules (false and unknown is
+//! false, true or unknown is true). Only true matches at the top level, so
+//! `{a: {_not: {_eq: 9}}}` does not match an entry without `a`. A type
+//! mismatch never fails evaluation: it makes the condition unknown and adds a
 //! [`Warning`] to the returned [`Evaluated`]. An invalid query is rejected
 //! with a [`QueryError`] before any entry is seen.
+//!
+//! The query text is also scanned for a key that repeats within one object
+//! literal, such as `{status: "open", status: "closed"}`, which is rejected
+//! as invalid because the parser would keep only one of the values.
 
 mod error;
 mod filter;
@@ -39,6 +49,10 @@ pub struct Warning {
 }
 
 /// The result of evaluating a query, with the warnings that it produced.
+///
+/// Warnings are best-effort. `_and`, `_or`, `_some` and `_every` stop at the
+/// first decisive result, so a mismatch that evaluation never reached is not
+/// reported.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Evaluated<T> {
     pub value: T,
@@ -56,7 +70,8 @@ impl Query {
     /// Parses the text that follows the root field name `entries`.
     pub fn parse(text: &str) -> Result<Query, QueryError> {
         parse::check_text(text)?;
-        parse::compile(&format!("{{ entries{text} }}"))
+        // The newline keeps a trailing `#` comment from swallowing the brace.
+        parse::compile(&format!("{{ entries{text}\n}}"))
     }
 
     /// Parses a full document such as `{ entries(where: ...) { id name } }`.
@@ -69,15 +84,16 @@ impl Query {
     /// matches every entry.
     pub fn matches(&self, entry: &Value) -> Evaluated<bool> {
         let mut warnings = Vec::new();
-        let value = self
-            .filter
-            .as_ref()
-            .is_none_or(|filter| filter::eval(filter, Some(entry), "", &mut warnings));
+        let value = self.filter.as_ref().is_none_or(|filter| {
+            filter::eval(filter, Some(entry), "", &mut warnings) == filter::Tri::True
+        });
         Evaluated { value, warnings }
     }
 
     /// The entry reduced to the selected fields. A query without a selection
-    /// set returns the whole entry.
+    /// set returns the whole entry. A selected field that is absent becomes
+    /// `null` with no warning. A sub-selection on a scalar becomes `null` with
+    /// a warning.
     pub fn select(&self, entry: &Value) -> Evaluated<Value> {
         let mut warnings = Vec::new();
         let value = select::apply(self.selection.as_ref(), entry, "", &mut warnings);

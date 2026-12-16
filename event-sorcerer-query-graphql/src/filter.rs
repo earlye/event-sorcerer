@@ -2,11 +2,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use graphql_parser::query::Value as Gql;
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use crate::{join, kind, warn, QueryError, Warning, MAX_DEPTH, MAX_LIST_VALUES, MAX_OPERATORS};
 
-/// A condition on one value, where `None` stands for a missing field.
+/// A condition on one value. [`Tri`] says how conditions combine when a
+/// field is missing or has the wrong type.
 #[derive(Debug, Clone)]
 pub(crate) enum Pred {
     Cmp(Cmp, Value),
@@ -171,18 +172,83 @@ fn constant(value: &Gql<String>) -> Result<Value, QueryError> {
     }
 }
 
+/// The result of evaluating a condition, in three-valued logic as SQL has it.
+/// A missing field under any operator other than `_is_null`, and any type
+/// mismatch, is `Unknown`. `!Unknown` is `Unknown`, `all` is `False` if any
+/// part is `False`, and `any` is `True` if any part is `True`. Only `True`
+/// matches at the top level, so negating a missing or mismatched field never
+/// turns it into a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+impl std::ops::Not for Tri {
+    type Output = Tri;
+
+    fn not(self) -> Tri {
+        match self {
+            Tri::True => Tri::False,
+            Tri::False => Tri::True,
+            Tri::Unknown => Tri::Unknown,
+        }
+    }
+}
+
+impl Tri {
+    fn of(b: bool) -> Tri {
+        if b {
+            Tri::True
+        } else {
+            Tri::False
+        }
+    }
+
+    /// `False` if any result is `False` (stopping there), else `Unknown` if
+    /// any is `Unknown`, else `True`. An empty list is `True`.
+    fn all(results: impl Iterator<Item = Tri>) -> Tri {
+        let mut all = Tri::True;
+        for result in results {
+            match result {
+                Tri::False => return Tri::False,
+                Tri::Unknown => all = Tri::Unknown,
+                Tri::True => {}
+            }
+        }
+        all
+    }
+
+    /// `True` if any result is `True` (stopping there), else `Unknown` if any
+    /// is `Unknown`, else `False`. An empty list is `False`.
+    fn any(results: impl Iterator<Item = Tri>) -> Tri {
+        let mut any = Tri::False;
+        for result in results {
+            match result {
+                Tri::True => return Tri::True,
+                Tri::Unknown => any = Tri::Unknown,
+                Tri::False => {}
+            }
+        }
+        any
+    }
+}
+
+/// Evaluates a condition against `value`, where `None` stands for a missing
+/// field.
 pub(crate) fn eval(
     pred: &Pred,
     value: Option<&Value>,
     path: &str,
     warnings: &mut Vec<Warning>,
-) -> bool {
+) -> Tri {
     // A missing field counts as null.
     let value = value.filter(|v| !v.is_null());
     match pred {
-        Pred::IsNull(expected) => value.is_none() == *expected,
-        Pred::And(preds) => preds.iter().all(|p| eval(p, value, path, warnings)),
-        Pred::Or(preds) => preds.iter().any(|p| eval(p, value, path, warnings)),
+        Pred::IsNull(expected) => Tri::of(value.is_none() == *expected),
+        Pred::And(preds) => Tri::all(preds.iter().map(|p| eval(p, value, path, warnings))),
+        Pred::Or(preds) => Tri::any(preds.iter().map(|p| eval(p, value, path, warnings))),
         Pred::Not(inner) => !eval(inner, value, path, warnings),
         Pred::Field(name, inner) => match value {
             None => eval(inner, None, &join(path, name), warnings),
@@ -195,18 +261,20 @@ pub(crate) fn eval(
                     path,
                     format!("cannot read field `{name}` of {}", kind(other)),
                 );
-                false
+                Tri::Unknown
             }
         },
-        // Every remaining condition fails on a missing or null value.
-        _ => value.is_some_and(|value| eval_present(pred, value, path, warnings)),
+        // Every remaining condition is unknown on a missing or null value.
+        _ => value.map_or(Tri::Unknown, |value| {
+            eval_present(pred, value, path, warnings)
+        }),
     }
 }
 
-fn eval_present(pred: &Pred, value: &Value, path: &str, warnings: &mut Vec<Warning>) -> bool {
+fn eval_present(pred: &Pred, value: &Value, path: &str, warnings: &mut Vec<Warning>) -> Tri {
     match pred {
         Pred::Cmp(op, expected) => match value.ordering(expected) {
-            Some(ordering) => op.test(ordering),
+            Some(ordering) => Tri::of(op.test(ordering)),
             None => mismatch(warnings, path, value, expected),
         },
         Pred::In(candidates) | Pred::Nin(candidates) => {
@@ -216,29 +284,31 @@ fn eval_present(pred: &Pred, value: &Value, path: &str, warnings: &mut Vec<Warni
             let found = candidates
                 .iter()
                 .any(|c| value.ordering(c) == Some(Ordering::Equal));
-            found == matches!(pred, Pred::In(_))
+            Tri::of(found == matches!(pred, Pred::In(_)))
         }
         Pred::Quantify(quantifier, inner) => {
             let Some(items) = array(value, path, warnings) else {
-                return false;
+                return Tri::Unknown;
             };
             let item_path = format!("{path}[]");
-            let mut test = |item| eval(inner, Some(item), &item_path, warnings);
+            let results = items
+                .iter()
+                .map(|item| eval(inner, Some(item), &item_path, warnings));
             match quantifier {
-                Quantifier::Some => items.iter().any(&mut test),
-                Quantifier::Every => items.iter().all(&mut test),
-                Quantifier::None => !items.iter().any(&mut test),
+                Quantifier::Some => Tri::any(results),
+                Quantifier::Every => Tri::all(results),
+                Quantifier::None => !Tri::any(results),
             }
         }
         Pred::Size(inner) => {
             let Some(items) = array(value, path, warnings) else {
-                return false;
+                return Tri::Unknown;
             };
             eval(inner, Some(&Value::from(items.len())), path, warnings)
         }
         Pred::Aggregate(aggregate, inner) => {
             let Some(items) = array(value, path, warnings) else {
-                return false;
+                return Tri::Unknown;
             };
             let Some(numbers) = items.iter().map(Value::as_f64).collect::<Option<Vec<_>>>() else {
                 warn(
@@ -246,13 +316,17 @@ fn eval_present(pred: &Pred, value: &Value, path: &str, warnings: &mut Vec<Warni
                     path,
                     "array has elements that are not numbers".into(),
                 );
-                return false;
+                return Tri::Unknown;
             };
-            // The aggregate of an empty array is null, which never matches.
-            aggregate
-                .of(&numbers)
-                .and_then(serde_json::Number::from_f64)
-                .is_some_and(|n| eval(inner, Some(&Value::Number(n)), path, warnings))
+            // The aggregate of an empty array is null, which is unknown.
+            let Some(result) = aggregate.of(&numbers) else {
+                return Tri::Unknown;
+            };
+            let Some(number) = Number::from_f64(result) else {
+                warn(warnings, path, "aggregate is not finite".into());
+                return Tri::Unknown;
+            };
+            eval(inner, Some(&Value::Number(number)), path, warnings)
         }
         // Handled by `eval`, which sees missing and null values.
         Pred::IsNull(_) | Pred::And(_) | Pred::Or(_) | Pred::Not(_) | Pred::Field(..) => {
@@ -273,13 +347,13 @@ fn array<'a>(value: &'a Value, path: &str, warnings: &mut Vec<Warning>) -> Optio
     items
 }
 
-fn mismatch(warnings: &mut Vec<Warning>, path: &str, actual: &Value, expected: &Value) -> bool {
+fn mismatch(warnings: &mut Vec<Warning>, path: &str, actual: &Value, expected: &Value) -> Tri {
     warn(
         warnings,
         path,
         format!("cannot compare {} with {}", kind(actual), kind(expected)),
     );
-    false
+    Tri::Unknown
 }
 
 trait Ordered {
@@ -290,11 +364,23 @@ trait Ordered {
 impl Ordered for Value {
     fn ordering(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
-            (Value::Number(a), Value::Number(b)) => a.as_f64()?.partial_cmp(&b.as_f64()?),
+            (Value::Number(a), Value::Number(b)) => compare_numbers(a, b),
             (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             _ => None,
         }
+    }
+}
+
+/// Compares integers exactly, as `i64` or `u64`, and anything else as `f64`.
+fn compare_numbers(a: &Number, b: &Number) -> Option<Ordering> {
+    match (a.as_i64(), b.as_i64(), a.as_u64(), b.as_u64()) {
+        (Some(a), Some(b), _, _) => Some(a.cmp(&b)),
+        (_, _, Some(a), Some(b)) => Some(a.cmp(&b)),
+        // An `i64` is always below a `u64` that does not fit in an `i64`.
+        (Some(_), None, _, Some(_)) => Some(Ordering::Less),
+        (None, Some(_), Some(_), _) => Some(Ordering::Greater),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }
 }
 

@@ -7,48 +7,126 @@ pub(crate) fn check_text(text: &str) -> Result<(), QueryError> {
         return Err(QueryError::TextTooLong);
     }
     // The parser recurses once per level, so bound the depth before it runs.
-    // The exact limits are checked on the parsed query.
+    // The exact limits are checked on the parsed query. The bound here is
+    // deliberately looser than `MAX_DEPTH`: `(`, `{` and `[` each count as a
+    // level, and the short form starts inside `(`. It only guards the stack.
     if bracket_depth(text) > 2 * MAX_DEPTH {
         return Err(QueryError::TooDeep);
     }
-    Ok(())
+    // The parser keeps one value per key of an object literal, so it would
+    // silently drop a condition. This needs the depth bound above, which
+    // limits the size of its stack.
+    check_duplicate_keys(text)
+}
+
+enum Token<'a> {
+    Open(u8),
+    Close,
+    Colon,
+    Name(&'a str),
+}
+
+/// The brackets, colons and names of GraphQL text, skipping strings,
+/// comments and everything else.
+struct Tokens<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        let bytes = self.text.as_bytes();
+        let is_name_byte = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
+        while self.at < bytes.len() {
+            let start = self.at;
+            let byte = bytes[start];
+            self.at += 1;
+            match byte {
+                b'"' if bytes[start..].starts_with(b"\"\"\"") => {
+                    self.at = start + 3;
+                    while self.at < bytes.len() && !bytes[self.at..].starts_with(b"\"\"\"") {
+                        self.at += if bytes[self.at] == b'\\' { 2 } else { 1 };
+                    }
+                    self.at += 3;
+                }
+                b'"' => {
+                    while self.at < bytes.len() && bytes[self.at] != b'"' {
+                        self.at += if bytes[self.at] == b'\\' { 2 } else { 1 };
+                    }
+                    self.at += 1;
+                }
+                // The parser ends a comment at `\r` as well as `\n`.
+                b'#' => {
+                    while self.at < bytes.len() && !matches!(bytes[self.at], b'\n' | b'\r') {
+                        self.at += 1;
+                    }
+                }
+                b'{' | b'[' | b'(' => return Some(Token::Open(byte)),
+                b'}' | b']' | b')' => return Some(Token::Close),
+                b':' => return Some(Token::Colon),
+                b if is_name_byte(b) => {
+                    while self.at < bytes.len() && is_name_byte(bytes[self.at]) {
+                        self.at += 1;
+                    }
+                    // A run that starts with a digit is a number, not a name.
+                    if !b.is_ascii_digit() {
+                        return Some(Token::Name(&self.text[start..self.at]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+fn tokens(text: &str) -> Tokens<'_> {
+    Tokens { text, at: 0 }
 }
 
 /// The deepest nesting of `{`, `[` and `(` outside strings and comments.
 fn bracket_depth(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let (mut depth, mut max, mut i) = (0usize, 0usize, 0usize);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' if bytes[i..].starts_with(b"\"\"\"") => {
-                i += 3;
-                while i < bytes.len() && !bytes[i..].starts_with(b"\"\"\"") {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 3;
-                continue;
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'{' | b'[' | b'(' => {
+    let (mut depth, mut max) = (0usize, 0usize);
+    for token in tokens(text) {
+        match token {
+            Token::Open(_) => {
                 depth += 1;
                 max = max.max(depth);
             }
-            b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            Token::Close => depth = depth.saturating_sub(1),
             _ => {}
         }
-        i += 1;
     }
     max
+}
+
+/// Rejects an object literal that has the same key twice. Commas are not
+/// significant in GraphQL, so a key is a name that a `:` follows directly
+/// while the innermost open bracket is a `{`.
+fn check_duplicate_keys(text: &str) -> Result<(), QueryError> {
+    // One entry per open bracket: the keys seen so far if it is a `{`.
+    let mut open: Vec<Option<Vec<&str>>> = Vec::new();
+    let mut tokens = tokens(text).peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::Open(bracket) => open.push((bracket == b'{').then(Vec::new)),
+            Token::Close => {
+                open.pop();
+            }
+            Token::Name(name) => {
+                if let (Some(Some(keys)), Some(Token::Colon)) = (open.last_mut(), tokens.peek()) {
+                    if keys.contains(&name) {
+                        return Err(QueryError::Invalid(format!("repeated key `{name}`")));
+                    }
+                    keys.push(name);
+                }
+            }
+            Token::Colon => {}
+        }
+    }
+    Ok(())
 }
 
 /// Compiles a full document that has exactly one root field, `entries`.
