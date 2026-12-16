@@ -335,3 +335,18 @@ with it.
   to file-backed storage. Until then a member holds two copies (log in
   turso, bundle in a file). Bundle files are named by log index so the
   later issue can link the log's copy to the same file.
+- Q: Are hardlinks / link counts needed outside the RAFT log? — A: No.
+  The one candidate, checkpoint capture, is covered by a **pin
+  counter**: a checkpoint increments an in-memory per-bundle count
+  before streaming and decrements after. The count is in memory
+  because a pin only matters while a stream runs and a crash ends every
+  stream, so a persisted count could only go stale. A pin defers both
+  the unlink and the scrub of that bundle (the scrub worker skips
+  pinned bundles and leaves their `es_pending_scrub` rows), so a
+  stream never sees a file vanish or a live event's range overwritten.
+  Hardlink and link-count operations are left out of the `fs` trait
+  until the log-to-file issue. Not verified: that `checkpoint.rs` takes
+  its metadata and bytes from one database transaction today.
+- Third follow-up issue: move the RAFT log to file-backed storage
+  (brings the hardlink / link-count operations and the
+  `proposed/`→`accepted/` questions with it).
