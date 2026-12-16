@@ -50,3 +50,12 @@ further right now.
   shorthand for `_eq`, and several keys in one object mean AND. `_like` and
   `_regex` are deferred to
   `issue-01a27a91-746c-7637-a946-d2c2d11f2207-query-filter-like-and-regex-operators.md`.
+- Q: How does a client send the query, and does the wrapper stay? — A: Two
+  query parameters, both supported from the start. `?q=` is the short form:
+  its value is everything after the root field name, parsed as
+  `entries` plus that text, for example
+  `?q=(where: {status: "open"}) { id name }`. `?gql=` is the long form: a
+  full document such as `{ entries(where: ...) { id name } }`, restricted for
+  now to what `q` could express. This replaces the `?query=` name in
+  `vision.md`, which is to be updated. The subscribe filter in a WebSocket
+  message uses the same two forms.
