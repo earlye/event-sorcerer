@@ -1674,6 +1674,36 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn drain_reports_a_bundle_that_the_group_rejects_and_releases_it() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let sent = spawn_send(&apprentice);
+            let lost = Err(PublishError::Connection(ConnectionError::Closed));
+            next_publish(&mut server).await.send(lost).expect("sent");
+            let _ = sent.await;
+
+            let drained = spawn_drain(&apprentice);
+            let rejected = Ok(Published {
+                group: Uuid::nil(),
+                parts: vec![crate::protocol::PartOutcome {
+                    id: Uuid::now_v7(),
+                    outcome: crate::protocol::Outcome::Rejected {
+                        reason: "no".to_string(),
+                    },
+                }],
+            });
+            next_publish(&mut server)
+                .await
+                .send(rejected)
+                .expect("sent");
+            assert!(matches!(
+                drained.await.expect("joined"),
+                Err(PublishError::Rejected(_))
+            ));
+            assert!(!has_unanswered(&apprentice));
+        }
+
+        #[tokio::test]
         async fn a_local_read_wakes_a_subscription_that_waits_for_room() {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(1);
