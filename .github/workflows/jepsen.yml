@@ -41,9 +41,10 @@ jobs:
     # ubuntu-latest. The labels input is a JSON array, because the expression
     # language has no function that splits a comma-separated string.
     runs-on: ${{ inputs.runner_group != '' && fromJSON(format('{0}"group":{1},"labels":{2}{3}', '{', toJSON(inputs.runner_group), inputs.runner_labels || '["ubuntu-latest"]', '}')) || fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
-    # The time limit plus 60 minutes for the first Docker build, cluster
-    # start, the settle time and the final reads. Capped at 120.
-    timeout-minutes: ${{ (fromJSON(inputs.time_limit || '600') / 60 + 60) > 120 && 120 || (fromJSON(inputs.time_limit || '600') / 60 + 60) }}
+    # Actions expressions have no arithmetic, so the timeout cannot be computed
+    # from time_limit. 120 minutes is the cap: it covers the first Docker build,
+    # the cluster start, the settle time and a time_limit of up to about an hour.
+    timeout-minutes: 120
     env:
       TIME_LIMIT: ${{ inputs.time_limit || '600' }}
     steps:

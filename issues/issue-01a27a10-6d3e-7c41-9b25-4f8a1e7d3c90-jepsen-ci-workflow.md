@@ -31,7 +31,7 @@ Still open:
   Actions cache by itself, so this needs a bake file or a registry cache.
 - Runner requirements: Docker, privileged containers, CPU and RAM. The
   GitHub-hosted size that is enough is not known.
-- Whether the 60 minute build margin on the job timeout is right.
+- Whether the fixed 120 minute job timeout is right. Actions expressions cannot compute it from `time_limit`.
 
 The Jepsen issue gets Jepsen running locally with `docker compose`. This
 issue adds an on-demand GitHub Actions workflow (`workflow_dispatch`)
