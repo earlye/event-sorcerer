@@ -39,7 +39,7 @@ jobs:
     # With a runner group: the group plus the labels. Without: the labels
     # alone. On a push the inputs are empty, so this falls back to
     # ubuntu-latest. The labels string is split on commas.
-    runs-on: ${{ inputs.runner_group != '' && fromJSON(format('{{"group":{0},"labels":{1}}}', toJSON(inputs.runner_group), toJSON(split(inputs.runner_labels || 'ubuntu-latest', ',')))) || fromJSON(toJSON(split(inputs.runner_labels || 'ubuntu-latest', ','))) }}
+    runs-on: ${{ inputs.runner_group != '' && fromJSON(format('{0}"group":{1},"labels":{2}{3}', '{', toJSON(inputs.runner_group), toJSON(split(inputs.runner_labels || 'ubuntu-latest', ',')), '}')) || fromJSON(toJSON(split(inputs.runner_labels || 'ubuntu-latest', ','))) }}
     # The time limit plus 60 minutes for the first Docker build, cluster
     # start, the settle time and the final reads. Capped at 120.
     timeout-minutes: ${{ (fromJSON(inputs.time_limit || '600') / 60 + 60) > 120 && 120 || (fromJSON(inputs.time_limit || '600') / 60 + 60) }}
