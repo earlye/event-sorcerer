@@ -234,6 +234,28 @@ event, such as its log index or deletion time in a checkpoint stream
 (`docs/adr/0011-checkpoints-stream-as-mime-documents.md`). No published
 part may carry a header with this prefix.
 
+The prefix also covers three response headers that say where a group's
+leader is, so that a client can send writes to it, or try another voter
+when the leader dies. Each is a scalar, and a URL is a member's advertised
+`base_url`, reduced to its origin (scheme, host and port, no path), which is
+what the 307 `Location` resolves to. The `base_url` itself is the raft RPC base
+and carries `/raft/<group>`:
+
+- `es-meta-group`: the group that the response concerns.
+- `es-meta-leader`: the leader's origin. A leader names itself. Omitted while
+  no leader, or no address for it, is known (an election).
+- `es-meta-voters`: the origins of every **Voting member**, the leader
+  included, separated by `, `. Learners are left out, and so is a voter
+  whose address is unknown. During a joint-consensus change it lists the
+  voters of both configs.
+
+Every HTTP response of a route that names a group carries them
+(`/events/v1/{group}`, `/topics/v1/{group}/...`, `/cluster/{group}/...`, the
+group's RAFT routes), errors included. A group that this instance does not run, or refuses, gets
+`es-meta-group` alone. On `/ws/v1`, the `published` message and the `error`
+that answers a publish carry them; the 101 response and delivered events do
+not.
+
 **Member**:
 Umbrella term for any instance participating in a group's replication —
 covers both **Voting member** and **Learner**. Use the specific term

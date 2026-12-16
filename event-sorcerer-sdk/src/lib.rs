@@ -15,6 +15,7 @@ pub use bundle::Bundle;
 pub use node::Bootstrapped;
 pub use node::CheckpointPolicy;
 pub use node::EventSorcererNode;
+pub use node::GroupTopology;
 pub use node::NodeConfig;
 pub use node::RaftTimeouts;
 pub use routes::raft_router;
