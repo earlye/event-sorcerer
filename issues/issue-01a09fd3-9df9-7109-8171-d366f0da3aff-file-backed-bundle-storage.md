@@ -329,3 +329,9 @@ with it.
 - Follow-ups to file as separate issues: (1) an out-of-band way for an
   admin UI to read the length and contents of `es_pending_scrub`;
   (2) `explode()` / `compact()` and the locator table they need.
+- Q: Does the RAFT log's payload also move to files here? — A: No.
+  Only `es_bundles` moves. Uniform row size is one reason for this
+  issue, not the only one. A third follow-up issue moves the RAFT log
+  to file-backed storage. Until then a member holds two copies (log in
+  turso, bundle in a file). Bundle files are named by log index so the
+  later issue can link the log's copy to the same file.
