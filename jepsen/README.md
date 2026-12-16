@@ -130,13 +130,15 @@ each failure up as its own issue, with the store directory for that run.
 
 ## Validation of the checks
 
-Each check has been shown to fail on a deliberate bug. Each run used a scratch
-branch with one small bug, dispatched with `time_limit=300` on GitHub-hosted
-`ubuntu-latest` runners. The scratch branches were deleted afterwards.
+Each check has been shown to report a verdict on a deliberate bug. The four
+read-path bugs each ran on a scratch branch with one small bug, dispatched with
+`time_limit=300` on GitHub-hosted `ubuntu-latest` runners, and the scratch
+branches were deleted afterwards. The lost-write bug came from the push-triggered
+run on PR #79's branch, with a 600 second limit and the same kind of runner.
 
 | Class | Injected bug | Verdict | Run |
 | --- | --- | --- | --- |
-| Lost acknowledged writes | Every 20th publish was acknowledged as applied without being proposed (`node.rs`, PR #79). | FAIL, exit 1 | PR #79 |
+| Lost acknowledged writes | Every 20th publish was acknowledged as applied without being proposed (`node.rs`, PR #79). | FAIL, exit 1 | https://github.com/earlye/event-sorcerer/actions/runs/49722332700 |
 | Duplicate id | `GET /topics/v1/:group/:topic` listed the first entry twice, on every node (`api/src/routes/topics.rs`). | FAIL, exit 1 | https://github.com/earlye/event-sorcerer/actions/runs/49891594618 |
 | Order divergence | Node `n2` served each topic in reverse order. | FAIL, exit 1 | https://github.com/earlye/event-sorcerer/actions/runs/49891601426 |
 | Unexpected entry | Node `n3` appended a copy of its last entry, with its id replaced by one that no client published. | FAIL, exit 1 | https://github.com/earlye/event-sorcerer/actions/runs/49891608115 |
@@ -144,6 +146,8 @@ branch with one small bug, dispatched with `time_limit=300` on GitHub-hosted
 
 Which checks caught each bug, from `results.edn`:
 
+- **Lost acknowledged writes.** `:lost` was non-empty on all three topics.
+  Top-level `:valid?` was false.
 - **Duplicate id.** `:duplicated` named one id per topic on all three nodes.
   `:lost`, `:unexpected` and `:differs-from-first-node` were empty, because
   every node repeated the same id. Each topic and the top-level `:valid?` were
@@ -157,11 +161,6 @@ Which checks caught each bug, from `results.edn`:
 - **Node without a final read.** `:nodes-without-final-read` was `["n3"]` and
   every topic was valid on `n1` and `n2`, so top-level `:valid?` was
   `:unknown`. The recipe printed `UNKNOWN` and exited with 2.
-
-The duplicate id bug is injected at the read path, because the primary key on
-`es_events.id` makes a stored duplicate impossible. The run therefore proves
-that the checker reports a repeated id. It does not prove that the cluster
-ignores a retried es-id.
 
 ## Known risks
 
@@ -194,17 +193,18 @@ Things that the runs found and that you may meet again:
 
 Still unverified:
 
-- Only runs of 30 and 120 seconds have been done, so rare interleavings are
-  untested. Try a longer run, such as `just jepsen 600`, before relying on the
-  verdict.
+- Local runs lasted 30 and 120 seconds (aarch64), and the CI validation runs
+  lasted 300 seconds. Rare interleavings in longer runs are untested. Try a
+  longer run, such as `just jepsen 600`, before relying on the verdict.
 - An exit code of 1 from `lein run` can also mean a load error before the test
   starts. `just jepsen` only reports `FAIL` when a fresh `results.edn` exists.
-  The FAIL and UNKNOWN paths have been seen, only with the deliberate bugs below.
-  They have not been seen from a bug that the project itself introduced.
-- Every deliberate bug below is in the topic read path, except the lost write
-  bug, so they test the checker. They do not test whether the write path
-  itself can duplicate an entry: the `es_events` primary key on the id
-  prevents that, so a retried es-id cannot store two copies.
+  The FAIL and UNKNOWN paths have been seen only with the deliberate bugs listed
+  in "Validation of the checks", not from a bug the project introduced itself.
+- Every deliberate bug above is in the topic read path, except the lost write
+  bug, so they test the checker. The duplicate id bug is injected at the read
+  path because the primary key on `es_events.id` makes a stored duplicate
+  impossible. The runs prove that the checker reports a repeated id. They do
+  not prove that the cluster ignores a retried es-id.
 
 The pinned Jepsen version is in `project.clj`.
 
