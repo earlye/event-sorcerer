@@ -89,13 +89,13 @@ The options that this project adds are `--nemesis-interval`, `--rate` and
 The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand. It
 is not part of `ci.yml` and is not a required check. Its inputs are
 `time_limit` (seconds, default 600), `runner_group` (empty means GitHub-hosted
-runners) and `runner_labels` (comma-separated, no spaces, default
-`ubuntu-latest`). It uploads `jepsen/store` as the `jepsen-store` artifact for
+runners) and `runner_labels` (a JSON array, default `["ubuntu-latest"]`; the expression
+language cannot split a comma-separated string). It uploads `jepsen/store` as the `jepsen-store` artifact for
 14 days and writes the verdict to the job summary.
 
 ```sh
 gh workflow run jepsen.yml -f time_limit=600
-gh workflow run jepsen.yml -f runner_group=my-group -f runner_labels=linux,x64
+gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 ```
 
 GitHub only lets you dispatch a workflow once its file is on the default

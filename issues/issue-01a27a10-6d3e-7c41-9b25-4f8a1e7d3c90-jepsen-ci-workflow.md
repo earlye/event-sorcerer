@@ -8,7 +8,7 @@ x86_64. The local run that this depended on works (see
 
 Implemented: `.github/workflows/jepsen.yml`, started with `workflow_dispatch`.
 Inputs are `time_limit` (default 600 s), `runner_group` (empty means
-GitHub-hosted) and `runner_labels`. It runs `just jepsen`, always runs
+GitHub-hosted) and `runner_labels` (a JSON array). It runs `just jepsen`, always runs
 `just jepsen-down`, uploads `jepsen/store` for 14 days and writes the verdict
 to the job summary. Every nonzero exit code (FAIL, UNKNOWN, cluster start,
 crash) fails the job. Permissions are `contents: read`. It is not in `ci.yml`

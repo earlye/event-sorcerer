@@ -6,7 +6,7 @@ name: Jepsen
 #
 # Start it with:
 #   gh workflow run jepsen.yml -f time_limit=600
-#   gh workflow run jepsen.yml -f runner_group=my-group -f runner_labels=linux,x64
+#   gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 on:
   workflow_dispatch:
     inputs:
@@ -19,9 +19,9 @@ on:
         type: string
         default: ""
       runner_labels:
-        description: Comma-separated runner labels, with no spaces
+        description: 'Runner labels as a JSON array, for example ["self-hosted","x64"]'
         type: string
-        default: ubuntu-latest
+        default: '["ubuntu-latest"]'
   # TEMPORARY. This trigger exists only because a workflow_dispatch workflow
   # cannot be dispatched until its file is on the default branch. Remove the
   # whole `push` block after the PR that adds this file has merged.
@@ -38,8 +38,9 @@ jobs:
   jepsen:
     # With a runner group: the group plus the labels. Without: the labels
     # alone. On a push the inputs are empty, so this falls back to
-    # ubuntu-latest. The labels string is split on commas.
-    runs-on: ${{ inputs.runner_group != '' && fromJSON(format('{0}"group":{1},"labels":{2}{3}', '{', toJSON(inputs.runner_group), toJSON(split(inputs.runner_labels || 'ubuntu-latest', ',')), '}')) || fromJSON(toJSON(split(inputs.runner_labels || 'ubuntu-latest', ','))) }}
+    # ubuntu-latest. The labels input is a JSON array, because the expression
+    # language has no function that splits a comma-separated string.
+    runs-on: ${{ inputs.runner_group != '' && fromJSON(format('{0}"group":{1},"labels":{2}{3}', '{', toJSON(inputs.runner_group), inputs.runner_labels || '["ubuntu-latest"]', '}')) || fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
     # The time limit plus 60 minutes for the first Docker build, cluster
     # start, the settle time and the final reads. Capped at 120.
     timeout-minutes: ${{ (fromJSON(inputs.time_limit || '600') / 60 + 60) > 120 && 120 || (fromJSON(inputs.time_limit || '600') / 60 + 60) }}
