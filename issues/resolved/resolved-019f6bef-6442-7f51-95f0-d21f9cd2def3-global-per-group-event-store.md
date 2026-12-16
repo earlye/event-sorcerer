@@ -132,7 +132,7 @@ copy per member, referenced by both the RAFT log and this store under
 independent lifetimes, so eviction and compaction each release their
 own reference and neither constrains the other; it also changes how a
 part is read and how its bytes are destroyed. Exploratory, in
-`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+`resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
 Nothing about `delete_after`, the governing TTL ceiling, or `link_edges`
 depends on the outcome.
 

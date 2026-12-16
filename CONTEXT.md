@@ -93,6 +93,13 @@ does not exist — events in it are still stored and addressable.
 _Avoid_: `"es.ttl"` — the fixed-string label TTL chunks used to carry,
 retired in favour of the group-topic.
 
+**Entry**:
+One item in a topic: an event in an event topic, or a row in a projection
+type. The query language's root field is `entries` because one language
+filters and selects both.
+_Avoid_: using bare "entry" for a RAFT log entry — that keeps its
+qualifier, **RAFT log entry**.
+
 **Namespace**:
 The part of a topic's name before its first dot: `{namespace}.{name}`
 (ADR 0021). It keeps topics that different crates ship from colliding,
@@ -234,6 +241,28 @@ event, such as its log index or deletion time in a checkpoint stream
 (`docs/adr/0011-checkpoints-stream-as-mime-documents.md`). No published
 part may carry a header with this prefix.
 
+The prefix also covers three response headers that say where a group's
+leader is, so that a client can send writes to it, or try another voter
+when the leader dies. Each is a scalar, and a URL is a member's advertised
+`base_url`, reduced to its origin (scheme, host and port, no path), which is
+what the 307 `Location` resolves to. The `base_url` itself is the raft RPC base
+and carries `/raft/<group>`:
+
+- `es-meta-group`: the group that the response concerns.
+- `es-meta-leader`: the leader's origin. A leader names itself. Omitted while
+  no leader, or no address for it, is known (an election).
+- `es-meta-voters`: the origins of every **Voting member**, the leader
+  included, separated by `, `. Learners are left out, and so is a voter
+  whose address is unknown. During a joint-consensus change it lists the
+  voters of both configs.
+
+Every HTTP response of a route that names a group carries them
+(`/events/v1/{group}`, `/topics/v1/{group}/...`, `/cluster/{group}/...`, the
+group's RAFT routes), errors included. A group that this instance does not run, or refuses, gets
+`es-meta-group` alone. On `/ws/v1`, the `published` message and the `error`
+that answers a publish carry them; the 101 response and delivered events do
+not.
+
 **Member**:
 Umbrella term for any instance participating in a group's replication —
 covers both **Voting member** and **Learner**. Use the specific term
@@ -279,14 +308,62 @@ bundle as an event (retired — it briefly had its own `es-id`
 publishing into the group-topic, which the address makes unnecessary)
 
 **Bundle store**:
-The `es_bundles` table: each bundle's bytes as the RAFT log holds
-them, the client's message with the leader's stamp headers in front,
-one row per log index. A stored event points into its bundle's row by
-byte range instead of holding its own copy of the body. The row lives
-until no event is stored in it and the retention for its unstored
+Each bundle's bytes as the RAFT log holds them, the client's message
+with the leader's stamp headers in front, one **Bundle file** per log
+index, with an `es_bundles` row beside it for the bundle's metadata. A
+stored event points into its bundle's bytes by byte range instead of
+holding its own copy of the body. The bundle lives until no event is
+stored in it and the retention for its unstored
 parts (the group config key `unstored-part-retention`, an ISO 8601 duration) has
 passed or is unset
-(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`).
+(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`,
+`docs/adr/0028-hot-bundle-bytes-live-in-files.md`). Its body can move to an **Archive** file, which
+unlinks the **Bundle file**.
+
+**Bundle file**:
+The file `<log_index>.bundle` that holds a **Bundle**'s stored bytes,
+in a flat directory that belongs to the group. `apply()` writes it,
+durably, before the transaction that inserts the bundle's `es_bundles`
+row commits, so a file can outlive a transaction that did not commit.
+Opening a db and **Sweep**s remove such files. It is member-local, like
+the group db's `io` and `name`: members may keep their files on
+different media, and nothing replicated records where one is.
+A checkpoint pins the bundle files it streams, in memory, until it
+ends; a pinned file is neither unlinked nor scrubbed
+(`docs/adr/0028-hot-bundle-bytes-live-in-files.md`).
+_Avoid_: "hot column" (retired — the bytes were a blob column of
+`es_bundles` until ADR 0028)
+
+**Sweep**:
+The step that overwrites, in **Bundle file**s and **Archive** files, the
+ranges that purges recorded in the member-local `es_pending_scrub`, and
+then removes the bundle files that nothing needs. It runs when a db is
+opened and when the host calls it. Eventual and best-effort: a purge is
+made after sensitive data has leaked, so the cleanup must be prompt but
+need not be atomic with the purge.
+
+**Archive**:
+A member's append-only files of **archived bodies**, one file per
+archive step, named `archive-<first_log_index>-<last_log_index>.bundles`.
+It is member-local: not replicated, not in a checkpoint, and not
+**apply-visible state**. A member turns it on with its storage setting
+`archive_after`, an ISO 8601 duration; unset or `null` is off, the
+default. A bundle moves into the archive when no live TTL'd event
+remains in it and `archive_after` has passed since its events were
+applied, so archival never extends the life of an event that has a TTL.
+Archival moves bytes and never rows: `es_events` is untouched, and no
+replicated column records which file holds a body
+(`docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
+_Avoid_: "cold storage" as the name of the feature (it is where an
+operator may put the files)
+
+**Archived body**:
+The stored bytes of a whole **Bundle** that now live in an **Archive**
+file instead of a **Bundle file**, which the archive step unlinks. A
+read finds it through the member-local `es_archive_index`; a missing
+file is an error to the reader. `apply()` never reads one. A **Shred** of
+an archived body is recorded in `es_pending_scrub` and applied to reads
+at once, and the file is overwritten by the next **Sweep**.
 
 **Event identity**:
 An event's UUID — logical, permanent, and shared across every copy of
@@ -379,16 +456,19 @@ that index).
 _Avoid_: "secure delete", "erasure" — the purge guarantees neither.
 
 **Shred**:
-To overwrite an evicted event's byte range in its **Bundle store** row
-with a fixed byte (`0x55`), in the same transaction that deletes the
-event's row. TTL eviction and **Chain purge** both shred, whatever the
+To overwrite an evicted event's byte range in its **Bundle store**
+bytes with a fixed byte (`0x55`). The transaction that deletes the
+event's row records the range in `es_pending_scrub`, and reads apply it
+from the moment that transaction commits; the **Sweep** then writes it
+into the **Bundle file**. TTL eviction and **Chain purge** both shred, whatever the
 retention for unstored parts, even when the purge comes later in the
 same entry as the event. `apply()` also shreds the parts that never
 became events, when no retention is set for them. Every member shreds
 the same ranges at the same log index.
 Shredding gives the guarantee that `DELETE` gives, no more: old bytes
 can survive in the WAL, in free pages, in the RAFT log until
-compaction, and in checkpoint copies.
+compaction, in checkpoint copies, and in a **Bundle file** until the
+next **Sweep**.
 _Avoid_: "crypto-shred" — that is a separate, deferred design
 (`issue-01a24292-fef2-775c-b32b-385617b7de26-crypto-shred-event-data.md`);
 "secure delete", "erasure".

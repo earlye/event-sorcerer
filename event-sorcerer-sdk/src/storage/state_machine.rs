@@ -1,13 +1,16 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
 //! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_ttl_recalcs`,
-//! `es_group_config`, `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the
-//! group db (`turso_db`).
+//! `es_group_config`, `es_checkpoint_staging`, `es_checkpoint_staging_bundles`, `es_archive_index` and
+//! `es_pending_scrub` tables of the group db (`turso_db`). The last two are member-local and hold
+//! no replicated state; see `docs/adr/0027-archived-bundle-bodies-are-member-local.md`.
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
-//! logged in `es_bundles`, and each event points into them by byte range, so the bytes outlive
-//! the log's compaction for as long as an event stored in them lives. A purge overwrites an
-//! evicted event's range in the same transaction that deletes its row. The parts that never
+//! logged in a file named for its log index, and each event points into them by byte range, so
+//! the bytes outlive the log's compaction for as long as an event stored in them lives
+//! (`docs/adr/0028-hot-bundle-bytes-live-in-files.md`). A purge records an evicted event's range
+//! in `es_pending_scrub` in the same transaction that deletes its row, and a sweep overwrites it in
+//! the file afterwards. The parts that never
 //! became events are overwritten when the entry is applied, unless the group sets a retention
 //! for them, in which case they stay until a TTL chunk passes that retention; see
 //! `docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`.
@@ -38,6 +41,8 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use crate::bundle::Bundle;
+use crate::storage::archive;
+use crate::storage::archive::SweepReport;
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
 use crate::storage::checkpoint::ReceiveError;
@@ -82,6 +87,8 @@ pub const TABLES: &[&str] = &[
     event_store::GROUP_CONFIG_TABLE,
     event_store::STAGING_TABLE,
     event_store::STAGING_BUNDLES_TABLE,
+    event_store::ARCHIVE_INDEX_TABLE,
+    event_store::PENDING_SCRUB_TABLE,
 ];
 
 const SM_META: Ident = Ident::from_static("es_raft_state_machine_meta");
@@ -330,6 +337,30 @@ impl StateMachineStore {
         event_store::probe(&conn, table, cutoff).map_err(anyhow::Error::from)
     }
 
+    /// One archive step: move the bodies of eligible bundles into an archive file
+    /// ([`crate::storage::archive::run`]). Does nothing when this member has no archive or its
+    /// `archive_after` is unset. `now_ms` is this member's own clock.
+    pub async fn archive(
+        &self,
+        now_ms: i64,
+        max_bundles: u64,
+    ) -> anyhow::Result<crate::storage::ArchiveReport> {
+        crate::storage::archive::run(&self.db, now_ms, max_bundles).await
+    }
+
+    /// One sweep of the bundle files: overwrite, in the hot and archive files, the ranges that
+    /// purges have recorded ([`crate::storage::archive::sweep_shreds`]), then remove the files
+    /// that nothing needs ([`crate::storage::archive::collect_orphans`]). A file that a
+    /// checkpoint is streaming waits for a later sweep. A purge has reached the files only
+    /// once it has run. Opening the db runs it once, and `EventSorcererNode` runs it every few
+    /// seconds.
+    pub async fn sweep_bundle_files(&self) -> anyhow::Result<SweepReport> {
+        let tx = self.db.begin().await?;
+        let report = sweep_bundle_files(&tx)?;
+        tx.commit()?;
+        Ok(report)
+    }
+
     /// Every ongoing chain purge, in request order.
     pub async fn read_purges(&self) -> anyhow::Result<Vec<OngoingPurge>> {
         let conn = self.db.read().await?;
@@ -528,14 +559,24 @@ impl StateMachineStore {
         Ok(residue.staged)
     }
 
-    /// Opens a view and reads the checkpoint's meta inside it.
-    fn open_source(&self) -> HelperResult<Source> {
+    /// Opens a view, reads the checkpoint's meta inside it, and pins the bundles that it lists.
+    ///
+    /// The db is held from the view's first read until the pins are in, so no sweep can unlink or
+    /// scrub a file of the snapshot's bundles in between. A bundle that is purged later keeps its
+    /// file until the checkpoint ends.
+    async fn open_source(&self) -> HelperResult<Source> {
+        let held = self.db.read().await.map_err(to_read_io)?;
         let view = self.db.view().map_err(to_read_io)?;
         let last_applied_log = read_sm_meta::<LogId<NodeId>>(&view, META_LAST_APPLIED_LOG)?;
         let last_membership =
             read_sm_meta::<StoredMembership<NodeId, Node>>(&view, META_LAST_MEMBERSHIP)?
                 .unwrap_or_default();
-        Ok(Source::new(view, last_applied_log, last_membership))
+        let pins = self
+            .db
+            .bundles()
+            .pin(event_store::bundle_log_indexes(&view).map_err(to_read_io)?);
+        drop(held);
+        Ok(Source::new(view, last_applied_log, last_membership, pins))
     }
 }
 
@@ -638,11 +679,23 @@ pub(super) fn clear_staged(conn: &Conn) -> HelperResult<()> {
     Ok(())
 }
 
+/// One sweep of the bundle files in `conn`'s transaction: write the recorded purges to the files,
+/// then remove the files that nothing needs. It holds the db for the length of the file work, so
+/// that no `apply()` runs between its write of a bundle file and its commit of the row.
+pub(crate) fn sweep_bundle_files(conn: &Conn) -> anyhow::Result<SweepReport> {
+    let scrubbed = archive::sweep_pending(conn)?;
+    let last_applied = read_sm_meta::<LogId<NodeId>>(conn, META_LAST_APPLIED_LOG)
+        .map_err(unbox)?
+        .map(|log_id| log_id.index);
+    let removed = archive::collect_orphans(conn, last_applied)?;
+    Ok(SweepReport { scrubbed, removed })
+}
+
 impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
     /// openraft keeps only the meta of a snapshot it builds, so this reads only the meta. The view
     /// that it reads through closes as soon as openraft drops the data.
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let source = self.open_source().map_err(unbox)?;
+        let source = self.open_source().await.map_err(unbox)?;
         Ok(Snapshot {
             meta: source.meta().clone(),
             snapshot: Box::new(CheckpointData::Source(source)),
@@ -736,7 +789,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        let source = self.open_source().map_err(unbox)?;
+        let source = self.open_source().await.map_err(unbox)?;
         if source.meta().last_log_id.is_none() {
             return Ok(None);
         }
@@ -910,6 +963,57 @@ pub(crate) mod tests {
         let after = resume_point(target, &view).await;
         let bytes = stream_bytes(&view, after).await;
         install(target, &meta, &bytes).await;
+    }
+
+    /// A checkpoint pins the bundles of its snapshot until it is dropped, so that a sweep leaves
+    /// their files alone while it streams.
+    #[tokio::test]
+    async fn an_open_checkpoint_pins_its_bundles_until_it_is_dropped() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, leader_stamped(vec![event(1, "first")]))])
+            .await
+            .expect("apply");
+        assert!(!source.db.bundles().is_pinned(1));
+
+        let (_, view) = checkpoint_of(&mut source).await;
+        assert!(source.db.bundles().is_pinned(1));
+        drop(view);
+
+        assert!(!source.db.bundles().is_pinned(1));
+    }
+
+    /// Opening a db sweeps the bundle files: what a crash left is removed, and files that are not
+    /// bundle files are left alone.
+    #[test]
+    fn opening_a_db_removes_the_bundle_files_that_nothing_needs() {
+        use crate::storage::bundle_fs::BundleFs as _;
+        let fs = Arc::new(crate::storage::bundle_fs::MemoryFs::new());
+        let storage = scratch_storage().with_bundle_fs(fs.clone());
+        fs.write_atomic("7.bundle", b"written, never committed")
+            .expect("write");
+        fs.write_atomic("7.bundle.tmp", b"half").expect("write");
+        fs.write_atomic("notes.txt", b"not ours").expect("write");
+
+        let _store = open(&storage);
+
+        assert_eq!(fs.list().expect("list"), ["notes.txt"]);
+    }
+
+    /// The sweep needs the last applied index, so a file of an applied entry survives it.
+    #[tokio::test]
+    async fn the_sweep_keeps_the_files_of_applied_entries() {
+        let mut store = open(&scratch_storage());
+        store
+            .apply([entry(1, leader_stamped(vec![event(1, "first")]))])
+            .await
+            .expect("apply");
+
+        let report = store.sweep_bundle_files().await.expect("sweep");
+
+        assert_eq!(report, SweepReport::default());
+        assert_eq!(store.db.bundles().names().expect("names"), ["1.bundle"]);
+        assert_eq!(store.read_events().await.expect("read")[0].body, b"first");
     }
 
     async fn install(

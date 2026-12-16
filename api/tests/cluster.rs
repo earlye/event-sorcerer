@@ -2573,6 +2573,133 @@ async fn every_member_compacts_its_log_past_a_completed_purge() {
     }
 }
 
+/// The value of response header `name`, or `None` when the response has none.
+fn meta_header(response: &reqwest::Response, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .map(|v| v.to_str().expect("ascii header").to_string())
+}
+
+/// Every route of a group says where the group's leader is, and who its voters are, on the
+/// leader and on a follower alike, including the responses that axum produces itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn group_routes_report_the_leader_and_the_voters_on_every_member() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let roots = ["a", "b", "c"].map(|name| dir.path().join(name));
+    let mut nodes = Vec::new();
+    for (port, root) in [19841, 19842, 19843].iter().zip(&roots) {
+        nodes.push(spawn_node(*port, root, "/raft").await);
+    }
+    let members = nodes.iter().collect::<Vec<_>>();
+    let leader = bootstrap_group(&members).await;
+    let leader_url = leader.base_url.origin().ascii_serialization();
+    let expected_voters: std::collections::BTreeSet<String> = nodes
+        .iter()
+        .map(|n| n.base_url.origin().ascii_serialization())
+        .collect();
+    let http = reqwest::Client::new();
+
+    for node in &nodes {
+        let response = http
+            .get(format!("http://{}/cluster/{GROUP}/metrics", node.addr))
+            .send()
+            .await
+            .expect("metrics");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            meta_header(&response, "es-meta-group"),
+            Some(GROUP.to_string())
+        );
+        assert_eq!(
+            meta_header(&response, "es-meta-leader"),
+            Some(leader_url.clone()),
+            "leader as seen by {}",
+            node.addr
+        );
+        let voters = meta_header(&response, "es-meta-voters").expect("es-meta-voters");
+        assert_eq!(
+            voters
+                .split(", ")
+                .map(str::to_string)
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected_voters
+        );
+
+        let missing = http
+            .get(format!("{}/{GROUP}/no-such-route", node.raft_base))
+            .send()
+            .await
+            .expect("missing raft route");
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(
+            meta_header(&missing, "es-meta-leader"),
+            Some(leader_url.clone())
+        );
+
+        let wrong_method = http
+            .delete(format!("http://{}/cluster/{GROUP}/metrics", node.addr))
+            .send()
+            .await
+            .expect("wrong method");
+        assert_eq!(
+            wrong_method.status(),
+            reqwest::StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            meta_header(&wrong_method, "es-meta-leader"),
+            Some(leader_url.clone())
+        );
+    }
+
+    let other = Uuid::from_u128(0x019f6760_0000_7000_8000_0000000000c2);
+    let unknown = http
+        .get(format!("http://{}/cluster/{other}/metrics", nodes[0].addr))
+        .send()
+        .await
+        .expect("unknown group");
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        meta_header(&unknown, "es-meta-group"),
+        Some(other.to_string())
+    );
+    assert_eq!(meta_header(&unknown, "es-meta-leader"), None);
+    assert_eq!(meta_header(&unknown, "es-meta-voters"), None);
+
+    let not_a_uuid = http
+        .get(format!("http://{}/cluster/nope/metrics", nodes[0].addr))
+        .send()
+        .await
+        .expect("not a uuid");
+    assert_eq!(not_a_uuid.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(meta_header(&not_a_uuid, "es-meta-group"), None);
+
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// A member of a group that has not been bootstrapped knows no leader and no voters, so its
+/// responses carry `es-meta-group` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn group_routes_omit_the_leader_and_voters_when_none_are_known() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19844, dir.path(), "/raft").await;
+    let response = reqwest::Client::new()
+        .get(format!("http://{}/cluster/{GROUP}/metrics", node.addr))
+        .send()
+        .await
+        .expect("metrics");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        meta_header(&response, "es-meta-group"),
+        Some(GROUP.to_string())
+    );
+    assert_eq!(meta_header(&response, "es-meta-leader"), None);
+    assert_eq!(meta_header(&response, "es-meta-voters"), None);
+    node.kill().await;
+}
+
 /// Bootstraps `nodes` as one group and returns its leader once every node names the same one.
 async fn bootstrap_group<'a>(nodes: &[&'a TestNode]) -> &'a TestNode {
     nodes[0]
@@ -2960,6 +3087,22 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
 
+    let metrics = reqwest::get(format!("http://{}/cluster/{GROUP}/metrics", leader.addr))
+        .await
+        .expect("metrics");
+    let listed = meta_header(&metrics, "es-meta-voters").expect("es-meta-voters");
+    assert_eq!(
+        listed
+            .split(", ")
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>(),
+        [&a, &b, &c]
+            .iter()
+            .map(|n| n.base_url.origin().ascii_serialization())
+            .collect::<std::collections::BTreeSet<_>>(),
+        "a learner is not listed as a voter"
+    );
+
     let stranger = Uuid::now_v7();
     for ids in [vec![stranger], vec![learner, stranger]] {
         let (status, body) = post_admin(&leader.addr, "promote-learners", &ids).await;
@@ -3079,12 +3222,22 @@ async fn membership_routes_at_a_follower_redirect_to_the_leader() {
             .headers()
             .get(reqwest::header::LOCATION)
             .map(|l| l.to_str().expect("Location is text").to_owned());
+        let leader_header = meta_header(&resp, "es-meta-leader");
+        let group_header = meta_header(&resp, "es-meta-group");
+        let voters_header = meta_header(&resp, "es-meta-voters");
         let body = resp.text().await.expect("response text");
         assert_eq!(
             status,
             reqwest::StatusCode::TEMPORARY_REDIRECT,
             "{op}: {body}"
         );
+        assert_eq!(group_header, Some(GROUP.to_string()), "{op}");
+        assert_eq!(
+            leader_header,
+            Some(leader.base_url.origin().ascii_serialization()),
+            "{op}"
+        );
+        assert!(voters_header.is_some(), "{op}: es-meta-voters");
         assert_eq!(
             location,
             Some(format!("http://{}/cluster/{GROUP}/{op}", leader.addr)),

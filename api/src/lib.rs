@@ -16,6 +16,7 @@ use event_sorcerer_sdk::group_config;
 use event_sorcerer_sdk::group_config::GROUP_CONFIGURED;
 use event_sorcerer_sdk::group_config::GROUP_CREATED;
 use event_sorcerer_sdk::storage::recorded_instance_id;
+use event_sorcerer_sdk::storage::PosixFs;
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::topic;
 use event_sorcerer_sdk::turso_core;
@@ -29,13 +30,17 @@ use event_sorcerer_sdk::EventSorcererNode;
 
 use crate::routes::Groups;
 
-/// The reference server's layout: `PlatformIO` at `{root}/{group}/group.db`, creating the
-/// directory if it is missing. The SDK makes no directories and names no files, so this is where
-/// both happen. Reused by both the `api` binary and the cluster integration tests.
+/// The reference server's layout: `PlatformIO` at `{root}/{group}/group.db`, and the group's hot
+/// bundle files in `{root}/{group}/bundles/`, creating both directories if they are missing. The
+/// SDK makes no directories and names no files, so this is where both happen. Reused by both the
+/// `api` binary and the cluster integration tests.
 pub fn platform_storage(root: &Path, group: GroupId) -> anyhow::Result<Storage> {
     let dir = root.join(group.to_string());
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating storage directory {}", dir.display()))?;
+    let bundles = dir.join("bundles");
+    std::fs::create_dir_all(&bundles)
+        .with_context(|| format!("creating bundle directory {}", bundles.display()))?;
     let name = dir
         .join("group.db")
         .into_os_string()
@@ -44,7 +49,7 @@ pub fn platform_storage(root: &Path, group: GroupId) -> anyhow::Result<Storage> 
     let io: Arc<dyn turso_core::IO> = Arc::new(
         turso_core::PlatformIO::new().context("creating turso PlatformIO for group storage")?,
     );
-    Ok(Storage::new(io, name))
+    Ok(Storage::new(io, name).with_bundle_fs(Arc::new(PosixFs::new(bundles))))
 }
 
 /// The reference server's identity policy: the member id `storage` records, or a new one when

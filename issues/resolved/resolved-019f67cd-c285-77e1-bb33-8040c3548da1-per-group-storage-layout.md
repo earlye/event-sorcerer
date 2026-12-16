@@ -336,6 +336,6 @@ itself if needed) is follow-on work.
   member, referenced by both the RAFT log and the event store under
   independent lifetimes so that compaction and TTL stay decoupled — the
   property this issue's central decision exists to secure. See
-  `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+  `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
   Exploratory; it would change the demux's write target, not its
   semantics.

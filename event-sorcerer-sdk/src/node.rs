@@ -202,11 +202,27 @@ pub struct EventSorcererNode {
     /// One semaphore per member, holding [`MAX_PUSHES_IN_FLIGHT`] permits, so that a member that
     /// hangs cannot make the leader hold an unbounded number of pushes.
     push_slots: std::sync::Mutex<BTreeMap<NodeId, Arc<tokio::sync::Semaphore>>>,
+    /// The task that sweeps the bundle files ([`BUNDLE_SWEEP_EVERY`]); it ends with the node.
+    _bundle_sweeper: AbortOnDrop,
 }
 
 /// How many pushes of bypassed writes may wait on one member at once. A push beyond this is
 /// dropped and logged, as a push that fails is.
 const MAX_PUSHES_IN_FLIGHT: usize = 64;
+
+/// How often a node writes the purges that `apply()` recorded into the bundle files and removes
+/// the files that nothing needs (`StateMachineStore::sweep_bundle_files`). A purge reaches the
+/// files within this long, plus the length of a sweep.
+const BUNDLE_SWEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// Aborts its task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Counts one running cleanup loop on a node until it is dropped, which happens when the loop's
 /// task ends or is aborted.
@@ -336,6 +352,18 @@ impl EventSorcererNode {
 
         let raft = Raft::new(id, config, network, log_store, state_machine.clone()).await?;
 
+        let sweeper = state_machine.clone();
+        let bundle_sweeper = AbortOnDrop(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(BUNDLE_SWEEP_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if let Err(e) = sweeper.sweep_bundle_files().await {
+                    tracing::warn!(error = %e, "a sweep of the bundle files failed");
+                }
+            }
+        }));
+
         Ok(Self {
             group_id,
             id,
@@ -348,6 +376,7 @@ impl EventSorcererNode {
             cleanup_loops: AtomicUsize::new(0),
             push_client: reqwest::Client::new(),
             push_slots: std::sync::Mutex::default(),
+            _bundle_sweeper: bundle_sweeper,
         })
     }
 
@@ -1201,6 +1230,12 @@ impl EventSorcererNode {
         self.raft.metrics().borrow().clone()
     }
 
+    /// The leader and the voting members that this member currently knows, for a client that
+    /// wants to find the leader, or to try another voter when the leader is gone.
+    pub fn topology(&self) -> GroupTopology {
+        GroupTopology::from_metrics(&self.metrics())
+    }
+
     /// This member's progress removing the copies of evicted events that survive the `DELETE`:
     /// what `GET /cluster/{group}/eviction-cleanup` reports.
     pub async fn eviction_cleanup(&self) -> anyhow::Result<EvictionCleanup> {
@@ -1485,18 +1520,46 @@ impl std::fmt::Display for LearnersBehind {
 
 impl std::error::Error for LearnersBehind {}
 
-/// openraft's own refusal for a membership change on a node that is not the leader, naming the
-/// leader that `metrics` knows, if any.
-fn forward_to_leader(
-    metrics: &RaftMetrics<NodeId, Node>,
-) -> RaftError<NodeId, ClientWriteError<NodeId, Node>> {
-    let leader_node = metrics.current_leader.and_then(|leader| {
+/// Who leads a group and who can vote in it, as one member sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupTopology {
+    /// The leader, or `None` while there is none (an election) or its address is not known.
+    pub leader: Option<Node>,
+    /// Every voting member, in id order. During a joint-consensus change this is the union of
+    /// the voters of both configs. Learners are left out, and so is a voter whose address is not
+    /// known. The leader is in the list when its address is known.
+    pub voters: Vec<Node>,
+}
+
+impl GroupTopology {
+    fn from_metrics(metrics: &RaftMetrics<NodeId, Node>) -> Self {
+        let membership = metrics.membership_config.membership();
+        Self {
+            leader: leader_node(metrics),
+            voters: membership
+                .voter_ids()
+                .filter_map(|id| membership.get_node(&id).cloned())
+                .collect(),
+        }
+    }
+}
+
+fn leader_node(metrics: &RaftMetrics<NodeId, Node>) -> Option<Node> {
+    metrics.current_leader.and_then(|leader| {
         metrics
             .membership_config
             .membership()
             .get_node(&leader)
             .cloned()
-    });
+    })
+}
+
+/// openraft's own refusal for a membership change on a node that is not the leader, naming the
+/// leader that `metrics` knows, if any.
+fn forward_to_leader(
+    metrics: &RaftMetrics<NodeId, Node>,
+) -> RaftError<NodeId, ClientWriteError<NodeId, Node>> {
+    let leader_node = leader_node(metrics);
     RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader {
         leader_id: metrics.current_leader,
         leader_node,

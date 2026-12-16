@@ -1,3 +1,6 @@
+pub mod archive;
+pub mod bundle_files;
+pub mod bundle_fs;
 pub mod checkpoint;
 mod demux;
 pub mod event_store;
@@ -7,6 +10,8 @@ pub mod registry;
 mod state_machine;
 mod turso_db;
 
+pub use archive::{ArchiveReport, ArchiveSettings, SweepReport};
+pub use bundle_fs::{BundleFs, MemoryFs, PosixFs};
 pub use event_store::StoredEvent;
 pub use log::LogStore;
 pub use state_machine::Link;
@@ -75,7 +80,12 @@ pub fn open(
         &core_tables(),
         &init_statements(),
         &layout_probes(),
-        |conn, freshness| check_instance_id(conn, freshness, storage, instance_id),
+        |conn, freshness| {
+            check_instance_id(conn, freshness, storage, instance_id)?;
+            // What a crash left: purges not yet written to files, and files nothing needs.
+            state_machine::sweep_bundle_files(conn)?;
+            Ok(())
+        },
     )?;
     Ok((
         LogStore::new(db.handle("log")),

@@ -44,7 +44,7 @@ event-sourced. If the window closes on an event before it's
 projected, that data is gone.
 
 **A deliberately-scoped, narrower reconsideration is tracked, not
-assumed to already comply with this:** `issue-019f80ae-...-generational-archival.md`
+assumed to already comply with this:** `resolved-019f80ae-...-generational-archival.md`
 proposes moving already-projected, explicitly never-evicted
 (`delete_after = NULL`) events to cold storage — not extending any
 TTL'd event's life, not a fallback anyone can rely on for
@@ -1646,18 +1646,19 @@ id.
 - c2ed - **`GET /topics/v1/{group}/{topic}[/entry/{id}]`** on a
   projection type (formerly `GET /projections/v1/{group}/{type}[/{id}]`;
   `/projections/v1` is dropped) — read projected entities. With
-  `/entry/{id}`: one entity — no selector means the full denormalized
-  entity, a selector (header or query param, see below) means a sparse
+  `/entry/{id}`: one entry — no selector means the full denormalized
+  entry, a selector (header or query param, see below) means a sparse
   fieldset instead. Without `/entry/{id}`: a *collection* of that
-  type, filtered by a `?query=` selector, with the same
-  field-selection mechanism applying per entity returned.
+  type, filtered by a query in the default query language (the `q` or
+  `gql` parameter, see Entry query language, below), with the same
+  field-selection mechanism applying per entry returned.
 
 Both reads support optional response shaping: a client can request a
-subset of fields instead of the whole entity, selectable via either an
+subset of fields instead of the whole entry, selectable via either an
 `Accept`-style header or a query parameter — whichever fits the
 caller's tooling better (query param wins if both are given, since
 it's the more visible/debuggable choice for a `curl`-and-share
-workflow). No selector at all means "give me the whole entity."
+workflow). No selector at all means "give me the whole entry."
 
 This resolves `c745` (REST vs. GraphQL): the answer is both, but not
 *full* GraphQL. Every projected entity is already a fully denormalized,
@@ -1687,6 +1688,91 @@ querying a type's collection by field, which folds into the
 already-open storage-engine question (`fab8`) rather than being a new
 concern on its own. (A narrow, trust-scoped exception to the no-joins
 default exists — see In-process BFF plugins, below.)
+
+### Entry query language: filtering and field selection
+
+An event and a projection row are both an *entry*: one item in a topic.
+The query language therefore has one root field, `entries`, for
+collection filtering, field selection and subscribe filters alike.
+
+The reference implementation is the standalone crate
+`event-sorcerer-query-graphql`, which parses a query and evaluates it
+against one JSON entry. It does not depend on `api`, the SDK, the
+wire crate or the RAFT layer, so a fork of `api` can use another
+language instead
+(`docs/adr/0028-query-filter-grammar-is-a-graphql-subset.md`). The
+query parameter names `q` and `gql` below are the default
+implementation's, not the API's. The API's own names (`since`,
+`until`, `length`) stay reserved. The `api` side, a trait that the
+default implementation fills in, how a hyphenated name such as
+`es-event-kind` maps onto a GraphQL name such as `event_kind`, and
+the `400` for a bad query are specified in
+`issues/issue-01a27a79-2da1-70ae-9135-957fe68450ec-wire-query-filter-into-endpoints.md`.
+
+**Two forms.** `?q=` takes the text after the root field name, parsed
+as `entries` followed by that text:
+
+- `?q=(where: {status: "open"}) { id name }` filters and selects.
+- `?q={ id name }` selects only.
+- `?q=(where: {status: "open"})` filters only.
+
+`?gql=` takes a full document, `{ entries(where: {status: "open"}) {
+id name } }`, restricted for now to what `q` can express. A subscribe
+filter uses the same two forms. A single-entry read takes a selection
+set only. GraphQL names are `[_A-Za-z][_0-9A-Za-z]*`, so a query
+names `event_kind`, never `event-kind`.
+
+**Filtering.** `where:` takes an object. A bare `{status: "open"}` means
+`_eq`, and several keys in one object mean AND. The operators are
+`_eq`, `_neq`, `_gt`, `_gte`, `_lt`, `_lte`, `_in`, `_nin`,
+`_is_null`, `_and`, `_or` and `_not`. Comparisons are against
+constants only: a string, number or boolean. A nested object recurses,
+for `where` and for selection alike. A key that repeats within one
+object is rejected. A missing field counts as `null`. A condition is
+true, false or unknown, as in SQL: a missing field under any operator
+other than `_is_null`, and any type mismatch, is unknown, and `_not`
+of unknown is unknown. `_and` and `_or` follow the usual rules (false
+and unknown is false, true or unknown is true), and only true
+matches. So `_is_null: true` matches a missing field, and
+`{a: {_not: {_eq: 9}}}` does not. `_like` and `_regex` are deferred
+(`issues/issue-01a27a91-746c-7637-a946-d2c2d11f2207-query-filter-like-and-regex-operators.md`),
+as are field references and arithmetic
+(`issues/issue-01a27ab3-5c20-7a41-9d38-0e6b1f7c4a52-query-filter-field-references-and-arithmetic.md`).
+
+**Arrays use explicit quantifiers.** `_some`, `_every` and `_none` each
+take a filter when the array holds objects, or a comparison when it
+holds scalars, and `_size` takes a comparison on the length. On an
+empty array `_every` and `_none` are true and `_some` is false. A
+plain comparison on an array field is a type mismatch, and there is
+no indexing. Selection applies its sub-selection to each element of
+an array, and an array of scalars is selectable whole. A structural
+model may carry `members: [{id: 1, length: 3, dx: [0, 1, 0], dy: [0,
+0.25, 1]}, ...]`, and `{ members { id dx dy } }` returns those three
+fields of every member.
+
+**Aggregates.** `_max`, `_min`, `_sum` and `_avg` apply to an array of
+numbers and take a comparison. The aggregate of an empty array is
+`null`, which never matches. `(where: {absDeflection: {_max: {_gt:
+0.25}}})` finds entries whose largest deflection exceeds 0.25, which
+is `length / 240` for a length of 60. The caller computes that
+constant, or the producer stores a derived field such as
+`absDeflection`.
+
+**A type mismatch is a warning, not an error.** Comparing `_gt: 2`
+with a string is unknown, so it never matches (not even under `_not`),
+and the response says so. The query
+implementation returns a list of warnings (the field path and what
+mismatched) and knows no header name. The `api` layer writes each as
+an `es-query-warning` header. Every HTTP response and every WebSocket
+message is a MIME document, so the same header serves both. A query
+that is invalid (an unknown operator, a `where` that is not an
+object, a syntax error, or a limit exceeded) is rejected before any
+entry is evaluated.
+
+**Limits on untrusted queries**, enforced when the query is parsed:
+the text is at most 8 KiB, nesting is at most 8 levels deep, one
+`where` has at most 64 operators, and an `_in` or `_nin` list has at
+most 1,000 values.
 
 ### In-process BFF plugins: ad-hoc read composition, opt-in and trust-scoped
 
@@ -2061,12 +2147,12 @@ protocol
 
 **Filtering reuses the Projections API's selection-set syntax
 (`c745`), not a new grammar**: a subscription's filter is the same
-GraphQL-selection-set-derived expression (`events(where: {event-kind:
-"foo"})`) that `?query=` takes for collection filtering on `GET
-/topics/v1/{group}/{topic}` for a projection type. One
-filter-expression implementation serves both read paths; the exact
-grammar is specified wherever that mechanism is designed in full, not
-duplicated here. Filtering is not built yet.
+GraphQL-selection-set-derived expression (`entries(where: {event_kind:
+"foo"})`) that the default query language's `q` and `gql` parameters
+take for collection filtering on `GET /topics/v1/{group}/{topic}` for
+a projection type. One filter-expression implementation serves both
+read paths; the grammar is specified in Entry query language, above,
+and not duplicated here. Filtering is not built yet.
 
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not

@@ -511,10 +511,10 @@ is deferred rather than answered:**
 - `issues/issue-01a08744-476f-7866-abff-c4e6e8d7f1fc-plugin-lifecycle.md`
   — the ordinary-event-fires-a-local-trigger convention
   (`issue-01a08744-...-plugin-lifecycle.md#log-anchored-trigger`, `issue-01a08744-...-plugin-lifecycle.md#convention-worth-naming`).
-- `issues/issue-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
+- `issues/resolved-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
   — a second wall-clock trigger, resolved here as safe once re-scoped
-  to bytes-only (`issue-019f80ae-...-generational-archival.md#the-proposal`, `issue-019f80ae-...-generational-archival.md#grace-period`).
-- `issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+  to bytes-only (`resolved-019f80ae-...-generational-archival.md#the-proposal`, `resolved-019f80ae-...-generational-archival.md#grace-period`).
+- `issues/resolved/resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — hardlinked lifetimes, the two storage shapes, and the
   no-replicated-state-depends-on-shape invariant this issue's
   apply-visible rule generalises.
@@ -827,7 +827,7 @@ is deferred rather than answered:**
 - Q: Does `generational-archival` need the same promotion (the issue's
   original open question)? — A: **No — provided it is re-scoped to
   move bytes rather than rows**, which is a change to that issue, not
-  just a reading of it. As written (`issue-019f80ae-...#the-proposal`, predating
+  just a reading of it. As written (`resolved-019f80ae-...#the-proposal`, predating
   `file-backed-bundle-storage`) "removed from the current/active file"
   most naturally means deleting rows, and *that* version has the
   defect: dedup is row existence, so an archived and an unarchived

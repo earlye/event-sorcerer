@@ -22,7 +22,7 @@ and in free pages.
 An earlier exploratory idea: encrypt each part under its own key,
 hold the key in the event's row, and have the leader generate the key
 and carry it in the entry. Deleting the row then destroys the key.
-See `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+See `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
 and, in `resolved/resolved-019f8c19-dfbe-7a50-b394-04f832426f67-event-bundle-mechanism.md`
 under "Decided design", the paragraph that begins "The retention
 objection has an answer".
