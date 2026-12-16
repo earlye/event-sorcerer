@@ -286,7 +286,31 @@ byte range instead of holding its own copy of the body. The row lives
 until no event is stored in it and the retention for its unstored
 parts (the group config key `unstored-part-retention`, an ISO 8601 duration) has
 passed or is unset
-(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`).
+(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`). Its body can move to an **Archive** file, which leaves
+`bytes` null.
+
+**Archive**:
+A member's append-only files of **archived bodies**, one file per
+archive step, named `archive-<first_log_index>-<last_log_index>.bundles`.
+It is member-local: not replicated, not in a checkpoint, and not
+**apply-visible state**. A member turns it on with its storage setting
+`archive_after`, an ISO 8601 duration; unset or `null` is off, the
+default. A bundle moves into the archive when no live TTL'd event
+remains in it and `archive_after` has passed since its events were
+applied, so archival never extends the life of an event that has a TTL.
+Archival moves bytes and never rows: `es_events` is untouched, and no
+replicated column records which file holds a body
+(`docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
+_Avoid_: "cold storage" as the name of the feature (it is where an
+operator may put the files)
+
+**Archived body**:
+The stored bytes of a whole **Bundle** that now live in an **Archive**
+file instead of `es_bundles.bytes`, which is then `NULL`. A read finds
+it through the member-local `es_archive_index`; a missing file is an
+error to the reader. `apply()` never reads one. A **Shred** of an
+archived body is recorded in `es_archive_shreds` and applied to reads
+at once, and the file is overwritten by the next sweep.
 
 **Event identity**:
 An event's UUID — logical, permanent, and shared across every copy of

@@ -1677,10 +1677,12 @@ fn store_report(
 /// the total counts none of them.
 fn recorded_total(conn: &Conn, request: &str) -> Result<u64, LimboError> {
     let mut total = 0u64;
-    for (_, event) in event_store::links_to(conn, request, Some(evict::TALLY_LINK))? {
-        if event.event_kind != evict::EVENTS_EVICT_PROGRESS {
-            continue;
-        }
+    for (_, event) in event_store::links_to_of_kind(
+        conn,
+        request,
+        Some(evict::TALLY_LINK),
+        Some(evict::EVENTS_EVICT_PROGRESS),
+    )? {
         match evict::EvictTallyBody::decode(&event.body) {
             Ok(tally) if tally.request == request => {
                 total = total.saturating_add(tally.deleted);
@@ -1771,6 +1773,7 @@ fn outer_governing_ttl(bundle: &Bundle) -> Result<Option<Duration>, String> {
 mod tests {
     use super::*;
     use crate::bundle::Headers;
+    use crate::storage::archive;
     use crate::storage::event_store::StoredEvent;
     use crate::storage::turso_db::{self, scratch_storage, Handle, Sql};
 
@@ -3429,6 +3432,80 @@ mod tests {
         state_machine::read_residue(&conn)
             .expect("read residue")
             .compact_through
+    }
+
+    /// `apply()` reads bodies only from the entry that it is applying. The bundles of the chain
+    /// are marked archived, in files that do not exist, so an `apply()` that resolved one of
+    /// their bodies would fail. Dedup, links, and a whole chain purge, with its completion total,
+    /// all apply. The purge of the archived bytes is recorded for the sweep, with no file read.
+    #[test]
+    fn apply_never_reads_an_archived_body() {
+        let db = store();
+        chain_fixture(&db);
+        let tx = db.blocking_begin().expect("begin");
+        for log_index in 1..=6 {
+            archive::mark_archived_for_test(&tx, log_index, "missing.bundles").expect("mark");
+        }
+        tx.commit().expect("commit");
+
+        // Dedup against an archived event, and a new event that links to one.
+        let again = apply(
+            &db,
+            7,
+            &stamped(Bundle::single(event(&id(1), "alpha", "Z again")), None),
+        );
+        assert_eq!(verdicts(&again), vec![Outcome::Duplicate]);
+        let linked = apply(
+            &db,
+            8,
+            &stamped(
+                Bundle::single(with_link(event(&id(20), "alpha", "L"), "logical", &id(7))),
+                None,
+            ),
+        );
+        assert_eq!(verdicts(&linked), vec![Outcome::Applied]);
+
+        let request = id(50);
+        let root = id(2);
+        apply(&db, 9, &evict_request(&request, &root, "physical"));
+        // A client event that links to the request under the tally key is not a progress event,
+        // and its archived body must stay unread when the purge completes.
+        apply(
+            &db,
+            10,
+            &stamped(
+                Bundle::single(with_link(
+                    event(&id(21), "alpha", "tally lookalike"),
+                    evict::TALLY_LINK,
+                    &request,
+                )),
+                None,
+            ),
+        );
+        let tx = db.blocking_begin().expect("begin");
+        archive::mark_archived_for_test(&tx, 10, "missing.bundles").expect("mark");
+        tx.commit().expect("commit");
+        for log_index in 11..=13 {
+            evict_chunk(&db, log_index, &request, &root, "physical", 2);
+        }
+
+        assert!(purges(&db).is_empty());
+        let conn = db.blocking_read().expect("read guard");
+        // Read only the `es.evict` topic: `tallies()` reads every stored event, and the archived
+        // lookalike in `alpha` has no file to resolve.
+        let completed: Vec<_> = event_store::read_after(&conn, Some(evict::EVICT_TOPIC), None, 100)
+            .expect("read the evict topic")
+            .into_iter()
+            .filter(|e| e.event_kind == evict::EVENTS_EVICT_COMPLETED)
+            .map(|e| evict::EvictTallyBody::decode(&e.body).expect("a tally body"))
+            .collect();
+        assert_eq!(completed, vec![evict::EvictTallyBody::new(&request, 5)]);
+        assert_eq!(
+            event_store::count(&conn, event_store::ARCHIVE_SHREDS_TABLE).expect("count"),
+            5
+        );
+        // A read for a client does resolve the body, and with no file it is an error.
+        assert!(event_store::read_all(&conn).is_err());
     }
 
     /// The entry that completes a purge is the one every node compacts its log through: every

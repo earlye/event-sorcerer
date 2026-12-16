@@ -148,7 +148,7 @@ immediately before the paragraph or block it names:
 **Genuinely hard, unresolved question, not assumed: ...**
 ```
 
-Cite it as `issue-019f80ae-...#grace-period`. Name the anchor for the
+Cite it as `resolved-019f80ae-...#grace-period`. Name the anchor for the
 **claim**, not the location, so renaming one signals a change in
 meaning rather than a change in position. `<a name>` rather than
 `<a id>` is the longer-established form on GitHub; both render as
