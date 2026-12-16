@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: docker/setup-buildx-action@v4
-      - uses: extractions/setup-just@v3
+      - uses: extractions/setup-just@v4
       - name: Check the time limit
         run: |
           case "$TIME_LIMIT" in
