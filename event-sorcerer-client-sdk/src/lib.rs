@@ -1,10 +1,12 @@
 //! A thin client for a remote event-sorcerer instance, over the instance's one multiplexed
 //! WebSocket, `GET /ws/v1` (`docs/adr/0012-one-multiplexed-websocket-per-client.md`).
 //!
-//! It is the wire protocol and nothing more: it keeps no local log, supplies no `es-positions`
-//! entry of its own, and its publishes fail when the connection is down. It depends on
-//! `event-sorcerer-wire` for the codec, and never on the engine. This crate's documentation is the
-//! reference for its API; clients in other languages follow it.
+//! [`Connection`] is the thin tier: the wire protocol and nothing more. It keeps no local log,
+//! supplies no `es-positions` entry of its own, and its publishes fail when the connection is
+//! down. With the `apprentice` cargo feature (on by default), `Connection::apprentice` makes an
+//! `Apprentice`, the ephemeral apprentice tier described under "Apprentice" below. The crate
+//! depends on `event-sorcerer-wire` for the codec, and never on the engine. This crate's
+//! documentation is the reference for its API; clients in other languages follow it.
 //!
 //! # Connecting
 //!
@@ -68,6 +70,71 @@
 //! or nack names the subscription's consumer in the header `es-consumer`, and an ack raises that
 //! consumer's position to the acked event's. A nack does not move it.
 //!
+//! # Apprentice
+//!
+//! An `Apprentice` (feature `apprentice`) has the same `send_events`, `subscribe` and
+//! `subscribe_rows` as [`Connection`], and the caller picks the tier by which one it builds. Its
+//! subscriptions read as a [`futures::Stream`], by `pending_event`, or by `notify_to`, all through
+//! the window, and have `ack` and `nack`. An ack or nack, with its follow-on events, goes straight to
+//! the connection: it has no `es-positions` entry of the apprentice's and is not kept in the
+//! window. It keeps an in-memory, bounded **window** of the events that it published and
+//! received, and acts as a session-scoped single-voter group of its own, under a UUIDv7 group id
+//! that it mints when it is made. Nothing survives the process.
+//!
+//! - Each window entry has a counter that only grows and is independent of the entry's place in
+//!   the window, so a position never repeats after an eviction.
+//! - Publishing appends to the window, then sends upstream. The event stays until the server
+//!   answers, never merely until it is sent. Each published event carries a real `es-positions`
+//!   entry (group, counter, part 0, topic, and both timestamps) that is valid for the session
+//!   only: nobody can resolve it, because the upstream never dials a client. A publish that
+//!   fails without an answer, or that the server refuses as `Internal` or `Unavailable`, leaves its events in the window, and `Apprentice::drain` sends
+//!   them again. `drain` leaves alone events that another send is still waiting on, so it does
+//!   not send a bundle twice at once. An event whose answer is unreadable three times is given
+//!   up and released as if answered, because sending again does not fix an answer that this
+//!   crate cannot read; each of those sends returns [`PublishError::BadReply`], and the give-up
+//!   is logged as a warning. An event whose own `es-positions` does not parse is refused with
+//!   `PublishError::MalformedPositions`, instead of having its header replaced.
+//! - `Apprentice::send_events` is synchronous: it appends to the window, sends upstream, and
+//!   awaits the upstream's answer before it returns. The window keeps events until they are
+//!   answered so that `drain` can send them again; it does not decouple the caller from the
+//!   upstream. `PublishError::BufferFull` therefore arises from concurrent sends, or from
+//!   unanswered events that failed sends left in the window.
+//! - Follow-on events and acks sent through `ApprenticeSubscription::ack`, `nack` and
+//!   `notify_to` go straight upstream, as the thin client does. They are not appended to the
+//!   window, get no `es-positions` entry from the apprentice's group, are not subject to
+//!   `BufferFull`, and are not kept for `drain`. A caller who needs ordering must await
+//!   `send_events` (and `drain` after a failure) before it acks, because an ack can reach the
+//!   upstream ahead of an earlier send that failed. A background drain, and ack and nack as
+//!   event builders, are tracked in
+//!   `issues/issue-01a27d22-b84d-71af-b9e6-3f72eb6df661-apprentice-background-drain-and-ack-builders.md`.
+//! - The bound has no default. `Connection::apprentice` takes the initial target bound, and
+//!   `Apprentice::set_target_bound` changes it. The smallest bound is 1: 0 is raised to 1.
+//!   Raising the target grows the window at once. Lowering it shrinks the window lazily: each
+//!   eviction lowers the current bound by one, instead of freeing a slot, until the current
+//!   bound equals the target.
+//! - Unacked published events are never evicted: a publish into a window full of them fails with
+//!   `PublishError::BufferFull`. Received events that a subscription has not yet read are never
+//!   evicted either: the apprentice stops reading that subscription's upstream queue until space
+//!   frees. Events that have been read, and published ones that the server answered, are evicted
+//!   oldest first.
+//! - Two consequences of those rules are deliberate. A `LocalCursor` that is alive but not read
+//!   holds every published event that it has not read, so a program that makes one and never
+//!   reads it fills the window, and publishes then fail with `PublishError::BufferFull`: drop
+//!   a cursor that is not in use. And the window is shared by every subscription of the
+//!   apprentice, so one subscription that is not polled keeps its received events in the
+//!   window, which can stall the other subscriptions and publishes, until it is polled or
+//!   dropped.
+//! - A cursor that missed events that were already evicted when it started, such as a
+//!   `LocalCursor` made after published events were answered and evicted, gets
+//!   `LocalItem::Lagged` with the number of events that it missed.
+//!
+//! The wire protocol has no way to ask the server to pause a subscription, so "stops reading"
+//! means that the apprentice stops taking events off the connection's queue for that
+//! subscription, after holding one event outside the window. They wait in that queue, in
+//! memory, which has no size limit. A meta event, the end of the subscription, or a lost
+//! connection that comes next in the queue is yielded even when the window is full; one that
+//! comes behind queued events is seen after those events have been read.
+//!
 //! ```no_run
 //! use event_sorcerer_client_sdk as es;
 //! use futures::StreamExt;
@@ -100,11 +167,23 @@
 //! # }
 //! ```
 
+#[cfg(feature = "apprentice")]
+mod apprentice;
 mod connection;
 mod event;
 mod kind;
 mod protocol;
 
+#[cfg(feature = "apprentice")]
+pub use apprentice::Apprentice;
+#[cfg(feature = "apprentice")]
+pub use apprentice::ApprenticeSubscription;
+#[cfg(feature = "apprentice")]
+pub use apprentice::LocalCursor;
+#[cfg(feature = "apprentice")]
+pub use apprentice::LocalItem;
+#[cfg(feature = "apprentice")]
+pub use apprentice::Windowed;
 pub use connection::check_instance_url;
 pub use connection::connect;
 pub use connection::ConnectError;
