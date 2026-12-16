@@ -184,10 +184,10 @@ impl FromRequestParts<Groups> for GroupNode {
 /// layers go on that group's own `raft_router` before it is nested, which covers all of its
 /// routes and nothing else.
 ///
-/// The one router-wide layer is the exception that this needs the whole router for: it adds
-/// `es-meta-group`, `es-meta-leader` and `es-meta-voters` (CONTEXT.md, `es-meta-` headers) to
-/// every response of a route that names a group, including the ones that axum produces itself.
-/// It is added after the `.nest(...)` loop, so that it covers the nested RAFT routes too.
+/// One layer is the exception: it covers the whole router, because it must also reach the
+/// responses that axum produces itself. It adds `es-meta-group`, `es-meta-leader` and
+/// `es-meta-voters` (CONTEXT.md, `es-meta-` headers) to every response of a route that names a
+/// group. It is added after the `.nest(...)` loop, so that it covers the nested RAFT routes too.
 ///
 /// Only groups in `groups` when this is called get RAFT routes. A refused group keeps its mount,
 /// and its RAFT routes answer 503 with the reason.
@@ -254,8 +254,13 @@ pub fn router(
                 let mut response = next.run(request).await;
                 if let Some(group) = group {
                     for (name, value) in group_meta(&groups, group) {
-                        if let Ok(value) = HeaderValue::from_str(&value) {
-                            response.headers_mut().insert(name, value);
+                        match HeaderValue::from_str(&value) {
+                            Ok(value) => {
+                                response.headers_mut().insert(name, value);
+                            }
+                            Err(error) => {
+                                tracing::warn!(header = name, %error, "not a valid header value");
+                            }
                         }
                     }
                 }
@@ -287,15 +292,15 @@ fn route_group(path: &str, raft_prefix: &str) -> Option<GroupId> {
 
 /// The `es-meta-` headers that describe `group` on a response: `es-meta-group` always, and
 /// `es-meta-leader` and `es-meta-voters` only while this instance serves the group.
-pub(crate) fn group_meta(groups: &Groups, group: GroupId) -> Vec<(&'static str, String)> {
+fn group_meta(groups: &Groups, group: GroupId) -> Vec<(&'static str, String)> {
     match groups.node(group) {
         Ok(node) => node_meta(&node),
         Err(_) => vec![(GROUP, group.to_string())],
     }
 }
 
-/// `es-meta-group`, then `es-meta-leader` when `node` knows an address for its leader, then
-/// `es-meta-voters` when it knows an address for any voter.
+/// The `es-meta-` headers that describe `node`'s group: `es-meta-group`, plus `es-meta-leader` and
+/// `es-meta-voters` when `node` knows an address for them.
 pub(crate) fn node_meta(node: &EventSorcererNode) -> Vec<(&'static str, String)> {
     let topology = node.topology();
     let mut meta = vec![(GROUP, node.group_id.to_string())];

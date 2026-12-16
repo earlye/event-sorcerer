@@ -1496,9 +1496,9 @@ impl std::error::Error for LearnersBehind {}
 pub struct GroupTopology {
     /// The leader, or `None` while there is none (an election) or its address is not known.
     pub leader: Option<Node>,
-    /// Every voting member, the leader included, in id order. During a joint-consensus change
-    /// this is the union of the voters of both configs. Learners are left out, and so is a voter
-    /// whose address is not known.
+    /// Every voting member, in id order. During a joint-consensus change this is the union of
+    /// the voters of both configs. Learners are left out, and so is a voter whose address is not
+    /// known. The leader is in the list when its address is known.
     pub voters: Vec<Node>,
 }
 

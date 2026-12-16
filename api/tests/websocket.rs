@@ -1072,6 +1072,75 @@ async fn publishes_are_answered_in_order_and_a_refused_one_is_rejected() {
     }
 }
 
+/// The `error` that answers a publish carries `es-meta-group`, `es-meta-leader` and
+/// `es-meta-voters`, and so does the `too-large` one. A delivered event carries neither
+/// `es-meta-leader` nor `es-meta-voters`.
+#[tokio::test]
+async fn a_publish_error_carries_the_group_metadata_and_a_delivered_event_does_not() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    let own_url = server.nodes[0]
+        .topology()
+        .leader
+        .expect("a leader")
+        .base_url()
+        .to_string();
+
+    send(
+        &mut socket,
+        document(
+            &[
+                ("es-meta-op", "publish"),
+                ("es-meta-req", "no-id"),
+                ("es-meta-group", GROUP),
+            ],
+            &[
+                (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_TTL, "null"),
+                (bundle::ES_TOPIC, "orders"),
+            ],
+            b"x",
+        ),
+    )
+    .await;
+    let big = vec![b'x'; MAX_BUNDLE_BYTES + 1];
+    send(
+        &mut socket,
+        publish_document("big", &Uuid::now_v7().to_string(), &big),
+    )
+    .await;
+    for (req, code) in [("no-id", "rejected"), ("big", "too-large")] {
+        let error = receive(&mut socket).await;
+        assert_eq!(op(&error), "error");
+        assert_eq!(header(&error, "es-meta-code"), code);
+        assert_eq!(header(&error, "es-meta-req"), req);
+        assert_eq!(header(&error, "es-meta-group"), GROUP);
+        assert_eq!(header(&error, "es-meta-leader"), own_url);
+        assert_eq!(header(&error, "es-meta-voters"), own_url);
+    }
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s1"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    let id = Uuid::now_v7().to_string();
+    send(&mut socket, publish_document("r1", &id, b"one")).await;
+    let mut documents = [receive(&mut socket).await, receive(&mut socket).await];
+    documents.sort_by_key(|d| op(d) != "event");
+    let event = assert_event(&documents[0], "s1", &id);
+    assert!(event.headers.get("es-meta-leader").is_none());
+    assert!(event.headers.get("es-meta-voters").is_none());
+    assert_eq!(op(&documents[1]), "published");
+}
+
 /// One socket carries subscriptions to two groups that the instance holds, and each delivers its
 /// own group's live events.
 #[tokio::test]

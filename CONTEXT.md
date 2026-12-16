@@ -247,9 +247,9 @@ when the leader dies. Each is a scalar, and a URL is a member's advertised
   whose address is unknown. During a joint-consensus change it lists the
   voters of both configs.
 
-Every HTTP response of a route that names a group carries them (`/events/v1/{group}`,
-`/topics/v1/{group}/...`, `/cluster/{group}/...`, the group's RAFT routes),
-errors included. A group that this instance does not run, or refuses, gets
+Every HTTP response of a route that names a group carries them
+(`/events/v1/{group}`, `/topics/v1/{group}/...`, `/cluster/{group}/...`, the
+group's RAFT routes), errors included. A group that this instance does not run, or refuses, gets
 `es-meta-group` alone. On `/ws/v1`, the `published` message and the `error`
 that answers a publish carry them; the 101 response and delivered events do
 not.

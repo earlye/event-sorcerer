@@ -57,7 +57,7 @@
 //! - `error`, with `es-meta-code`, the `es-meta-sub` or `es-meta-req` that it is about (if the
 //!   request carried one), and a `text/plain` message as its body. It ends that subscription or
 //!   request only; the connection stays open. The codes are listed on [`Code`]. An `error` that
-//!   answers a publish that reached its group's node also carries `es-meta-group`,
+//!   answers a publish for a group that this instance runs also carries `es-meta-group`,
 //!   `es-meta-leader` and `es-meta-voters`. Delivered events do not carry them, and neither does
 //!   the 101 response that opens the connection.
 //!
@@ -824,13 +824,14 @@ impl Connection {
         let node = self.node(doc, about)?;
         if let Some(max) = self.settings.max_bundle_bytes {
             if doc.body.len() > max {
-                return Err(error_document(
+                return Err(error_document_with(
                     Code::TooLarge,
                     about,
                     &format!(
                         "the publish body is {} bytes, over the {max}-byte limit",
                         doc.body.len()
                     ),
+                    super::node_meta(&node),
                 ));
             }
         }
@@ -842,15 +843,16 @@ impl Connection {
         }
         let publish = Publish {
             req: req.to_string(),
-            node,
+            node: node.clone(),
             message: bundle::compose_message(&headers, &doc.body),
         };
         if publish_tx.send(publish).await.is_err() {
             tracing::error!(request = req, "the connection's publish task has stopped");
-            return Err(error_document(
+            return Err(error_document_with(
                 Code::Internal,
                 about,
                 "the connection's publish task has stopped",
+                super::node_meta(&node),
             ));
         }
         Ok(Vec::new())

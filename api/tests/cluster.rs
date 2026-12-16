@@ -3085,6 +3085,22 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
 
+    let metrics = reqwest::get(format!("http://{}/cluster/{GROUP}/metrics", leader.addr))
+        .await
+        .expect("metrics");
+    let listed = meta_header(&metrics, "es-meta-voters").expect("es-meta-voters");
+    assert_eq!(
+        listed
+            .split(", ")
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>(),
+        [&a, &b, &c]
+            .iter()
+            .map(|n| n.base_url.to_string())
+            .collect::<std::collections::BTreeSet<_>>(),
+        "a learner is not listed as a voter"
+    );
+
     let stranger = Uuid::now_v7();
     for ids in [vec![stranger], vec![learner, stranger]] {
         let (status, body) = post_admin(&leader.addr, "promote-learners", &ids).await;
@@ -3204,12 +3220,18 @@ async fn membership_routes_at_a_follower_redirect_to_the_leader() {
             .headers()
             .get(reqwest::header::LOCATION)
             .map(|l| l.to_str().expect("Location is text").to_owned());
+        let leader_header = meta_header(&resp, "es-meta-leader");
+        let group_header = meta_header(&resp, "es-meta-group");
+        let voters_header = meta_header(&resp, "es-meta-voters");
         let body = resp.text().await.expect("response text");
         assert_eq!(
             status,
             reqwest::StatusCode::TEMPORARY_REDIRECT,
             "{op}: {body}"
         );
+        assert_eq!(group_header, Some(GROUP.to_string()), "{op}");
+        assert_eq!(leader_header, Some(leader.base_url.to_string()), "{op}");
+        assert!(voters_header.is_some(), "{op}: es-meta-voters");
         assert_eq!(
             location,
             Some(format!("http://{}/cluster/{GROUP}/{op}", leader.addr)),
