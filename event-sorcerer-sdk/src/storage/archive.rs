@@ -4,13 +4,14 @@
 //! An archive step moves the whole body of an eligible bundle out of the hot column and into an
 //! append-only file. It moves bytes and never rows: `es_events` is untouched, and nothing
 //! replicated records which file holds a body. Which bundles are archived, when, and where the
-//! files live differ from member to member, the way page layout does. `apply()` therefore never
+//! files live differ from member to member. `apply()` therefore never
 //! reads an archived body, and nothing in this module is apply-visible state.
 //!
 //! # File format
 //!
-//! One file per run, named `archive-<first_log_index>-<last_log_index>.bundles`. All integers
-//! are little-endian `u64`.
+//! One file per run, named `archive-<first_log_index>-<last_log_index>.bundles`, with
+//! a `-<n>` suffix before the extension when that name is taken. All integers are little-endian
+//! `u64`.
 //!
 //! ```text
 //! record*                 log_index, length, then `length` bytes: the bundle's stored bytes
@@ -19,8 +20,7 @@
 //! magic                   the eight bytes "ESARCH01"
 //! ```
 //!
-//! `length` is the byte length of the stored bundle, the same figure that the wire's mandatory
-//! `Content-Length` gives for each part inside it. The footer is how a reader finds a record
+//! `length` is the byte length of the whole stored bundle, which spans every part. The footer is how a reader finds a record
 //! without scanning the file.
 //!
 //! # Purges of archived bodies
@@ -31,9 +31,9 @@
 //! archived bytes applies those ranges before it returns them, so a purged range is unreadable
 //! through the store from the moment the purge commits. [`sweep_shreds`] then overwrites the
 //! ranges in the file with [`SHRED_BYTE`] in place, syncs it, and removes the rows. The file
-//! holds the old bytes until that sweep runs. That is the same physical guarantee as a
-//! [`SHRED_BYTE`] overwrite in the db, which leaves old bytes in the WAL, with one difference:
-//! the window is as long as the interval between sweeps. [`run`] sweeps before it archives.
+//! holds the old bytes until that sweep runs. This is the same guarantee as a
+//! [`SHRED_BYTE`] overwrite in the db, which leaves old bytes in the WAL. The difference is that
+//! the old bytes stay in the file for as long as the interval between sweeps. [`run`] sweeps before it archives.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -71,7 +71,8 @@ pub const DEFAULT_MAX_BUNDLES: u64 = 64;
 pub struct ArchiveSettings {
     /// The directory that holds the archive files. It must exist; the SDK makes no directories.
     pub dir: PathBuf,
-    /// How long after a bundle was applied it may be archived, once it is eligible. `None` means
+    /// How long after the leader stamped a bundle's events (`es-ingested-at`) it may be archived,
+    /// once it is eligible, measured on this member's clock. `None` means
     /// the member archives nothing, and is the default. A member with `None` can still read
     /// bodies that an earlier run archived.
     pub archive_after: Option<Duration>,
@@ -114,8 +115,13 @@ fn archive_error(what: impl std::fmt::Display, e: io::Error) -> LimboError {
     LimboError::InternalError(format!("archive: {what}: {e}"))
 }
 
-fn file_name(first: u64, last: u64) -> String {
-    format!("archive-{first}-{last}.bundles")
+/// The name of an archive file for a run over `first..=last`. `attempt` 0 is the plain name;
+/// later attempts add a suffix, for when the plain name is already taken.
+fn file_name(first: u64, last: u64, attempt: u32) -> String {
+    match attempt {
+        0 => format!("archive-{first}-{last}.bundles"),
+        n => format!("archive-{first}-{last}-{n}.bundles"),
+    }
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
@@ -123,15 +129,15 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 /// Write `records`, `(log_index, bytes)` in ascending log index order, as one archive file in
-/// `dir`, and return its name. The file is written under a temporary name, synced, renamed into
-/// place, and the directory is synced, so a file with its final name is complete.
+/// `dir`, and return its name. The file is written under a temporary name, synced, linked into
+/// place, and the directory is synced, so a file with its final name is complete. A name that
+/// is already taken is never replaced: the file gets the next free name instead.
 fn write_file(dir: &Path, records: &[(u64, &[u8])]) -> io::Result<String> {
     let (Some(first), Some(last)) = (records.first(), records.last()) else {
         return Err(io::Error::other(
             "an archive file needs at least one record",
         ));
     };
-    let name = file_name(first.0, last.0);
     let mut out = Vec::new();
     let mut footer = Vec::new();
     for (log_index, bytes) in records {
@@ -147,12 +153,24 @@ fn write_file(dir: &Path, records: &[(u64, &[u8])]) -> io::Result<String> {
     out.extend_from_slice(&(footer.len() as u64).to_le_bytes());
     out.extend_from_slice(MAGIC);
 
-    let tmp = dir.join(format!("{name}.tmp"));
+    let tmp = dir.join(format!("{}.tmp", file_name(first.0, last.0, 0)));
     let mut file = File::create(&tmp)?;
     file.write_all(&out)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, dir.join(&name))?;
+    let mut attempt = 0;
+    let name = loop {
+        let name = file_name(first.0, last.0, attempt);
+        match std::fs::hard_link(&tmp, dir.join(&name)) {
+            Ok(()) => break name,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    };
+    std::fs::remove_file(&tmp)?;
     File::open(dir)?.sync_all()?;
     Ok(name)
 }
@@ -200,7 +218,18 @@ fn locate(file: &mut File, log_index: u64) -> io::Result<Option<(u64, u64)>> {
             format!("the footer places log index {log_index} at an offset that holds another"),
         ));
     }
-    Ok(Some((offset, u64_at(&header, 8))))
+    let length = u64_at(&header, 8);
+    let file_len = file.metadata()?.len();
+    if offset
+        .checked_add(RECORD_HEADER + length)
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the record for log index {log_index} runs past the end of the file"),
+        ));
+    }
+    Ok(Some((offset, length)))
 }
 
 /// The stored bytes of `log_index` as written to `dir/file`, with no purge applied.
@@ -483,8 +512,8 @@ pub async fn run(db: &Handle, now_ms: i64, max_bundles: u64) -> anyhow::Result<A
     let archived = match committed {
         Ok(archived) => archived,
         Err(e) => {
-            // Best effort: the file only duplicates bodies that are still in the db.
-            let _ = std::fs::remove_file(settings.dir.join(&file));
+            // The commit may have become durable before the error was reported, so the file
+            // can be the only holder of these bodies. Leave it in place.
             return Err(e);
         }
     };
@@ -493,12 +522,17 @@ pub async fn run(db: &Handle, now_ms: i64, max_bundles: u64) -> anyhow::Result<A
         .map(|(log_index, _)| *log_index)
         .filter(|log_index| !archived.contains(log_index))
         .collect();
-    if archived.is_empty() {
-        let _ = std::fs::remove_file(settings.dir.join(&file));
-    } else {
+    let removed = archived.is_empty()
+        && match std::fs::remove_file(settings.dir.join(&file)) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(file, error = %e, "could not remove an archive file that holds no archived body");
+                false
+            }
+        };
+    if !removed {
         for log_index in skipped {
-            shred_whole_record(&settings.dir, &file, log_index)
-                .map_err(|e| anyhow::anyhow!("overwriting a skipped archive record: {e}"))?;
+            shred_skipped(&settings.dir, &file, log_index);
         }
     }
     Ok(ArchiveReport {
@@ -506,6 +540,14 @@ pub async fn run(db: &Handle, now_ms: i64, max_bundles: u64) -> anyhow::Result<A
         archived,
         swept,
     })
+}
+
+/// Overwrite the record of a bundle that stayed hot. The move is already committed, so a failure
+/// is logged and does not fail the run.
+fn shred_skipped(dir: &Path, file: &str, log_index: u64) {
+    if let Err(e) = shred_whole_record(dir, file, log_index) {
+        tracing::warn!(file, log_index, error = %e, "could not overwrite a skipped archive record");
+    }
 }
 
 /// The transaction half of [`run`]: returns the log indexes that moved.
@@ -538,7 +580,8 @@ async fn move_into(
 /// Overwrite, in the archive files, every range that a purge has recorded in
 /// `es_archive_shreds`, and remove the rows. Returns how many ranges it wrote.
 ///
-/// A file that is missing counts as done: its bytes are gone. Run it on a schedule, and whenever
+/// A file that is missing counts as done unless a bundle is still indexed to it: then the rows
+/// stay, so that the purge still reaches the file if the directory is restored. Run it on a schedule, and whenever
 /// an operator needs a purge to have reached the files; [`run`] runs it first.
 pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
     let Some(settings) = db.archive().cloned() else {
@@ -558,15 +601,27 @@ pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
             })?;
     }
     let mut written = 0;
+    let mut done = Vec::new();
     for ((log_index, file), ranges) in &pending {
         match shred_record(&settings.dir, file, *log_index, ranges) {
-            Ok(()) => written += ranges.len() as u64,
+            Ok(()) => {
+                written += ranges.len() as u64;
+                done.push((*log_index, file.clone()));
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                tracing::warn!(
-                    file,
-                    log_index,
-                    "archive file is missing; its purge is moot"
-                );
+                let indexed = {
+                    let conn = db.read().await?;
+                    archived_file(&conn, *log_index)?.as_deref() == Some(file.as_str())
+                };
+                if indexed {
+                    tracing::warn!(
+                        file,
+                        log_index,
+                        "archive file is missing; keeping its pending purge"
+                    );
+                } else {
+                    done.push((*log_index, file.clone()));
+                }
             }
             Err(e) => {
                 return Err(anyhow::anyhow!(
@@ -575,11 +630,12 @@ pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
             }
         }
     }
-    if pending.is_empty() {
-        return Ok(0);
+    if done.is_empty() {
+        return Ok(written);
     }
     let tx = db.begin().await?;
-    for ((log_index, file), ranges) in &pending {
+    for (log_index, file) in &done {
+        let ranges = &pending[&(*log_index, file.clone())];
         for &(start, end) in ranges {
             tx.delete()
                 .from(ES_ARCHIVE_SHREDS)
@@ -738,6 +794,32 @@ mod tests {
         std::fs::write(&path, bytes).expect("truncate");
 
         assert!(read_record(dir.path(), &name, 1).is_err());
+    }
+
+    #[test]
+    fn a_taken_file_name_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = write_file(dir.path(), &[(1, b"one"), (5, b"five")]).expect("write");
+        let second = write_file(dir.path(), &[(1, b"uno"), (5, b"cinco")]).expect("write");
+
+        assert_eq!(first, "archive-1-5.bundles");
+        assert_eq!(second, "archive-1-5-1.bundles");
+        assert_eq!(read_record(dir.path(), &first, 1).expect("read"), b"one");
+        assert_eq!(read_record(dir.path(), &second, 1).expect("read"), b"uno");
+        assert!(!dir.path().join("archive-1-5.bundles.tmp").exists());
+    }
+
+    #[test]
+    fn a_record_length_that_runs_past_the_file_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = write_file(dir.path(), &[(1, b"one")]).expect("write");
+        let path = dir.path().join(&name);
+        let mut bytes = std::fs::read(&path).expect("read");
+        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&path, bytes).expect("corrupt");
+
+        let err = read_record(dir.path(), &name, 1).expect_err("must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

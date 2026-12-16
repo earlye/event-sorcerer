@@ -302,7 +302,7 @@ Archival moves bytes and never rows: `es_events` is untouched, and no
 replicated column records which file holds a body
 (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
 _Avoid_: "cold storage" as the name of the feature (it is where an
-operator may put the files); "generation" (the retired working title)
+operator may put the files)
 
 **Archived body**:
 The stored bytes of a whole **Bundle** that now live in an **Archive**

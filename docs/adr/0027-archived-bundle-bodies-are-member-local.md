@@ -5,11 +5,7 @@ A member can move the whole body of an old bundle out of
 never rows: `es_events` is untouched, no replicated column says which
 file holds a body, and `apply()` never reads an archived body. Which
 bundles are archived, when, and where the files live are choices of the
-member, in the same way that page layout is.
-
-Settled while grilling
-`issues/issue-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
-(2026-12-15).
+member.
 
 ## Context
 
@@ -33,7 +29,8 @@ nothing replicated depends on it.
    or not at all. A bundle is eligible when its body is hot, no live
    event in it has a TTL (every event is never-TTL or a tombstone, and a
    purged event has no row), it keeps no unstored parts, and every event
-   in it was applied at least `archive_after` ago. A bundle with a live
+   in it was stamped by the leader (`es-ingested-at`) at least
+   `archive_after` ago, by this member's clock. A bundle with a live
    TTL'd event stays hot until that event expires, so archival never
    lengthens the life of an event that has one.
 2. **`archive_after` is a per-member storage setting.** It is an ISO 8601
