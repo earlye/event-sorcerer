@@ -65,9 +65,13 @@
   marked :retried. If time runs out with the outcome still unknown, the op is :info.
 
   A 413 means that the body was over --max-bundle-bytes. The node refuses it before proposing
-  anything, so the op is a :fail with :error :too-large, whatever the earlier attempts did."
+  anything. The op is a :fail with :error :too-large for a write that is over the limit, whatever
+  the earlier attempts did. An in-limit write that gets a 413 after an indeterminate attempt is
+  :info, as with other 4xx answers. A node may reset the connection while it receives an over-limit
+  body, so an exception on an over-limit write is also a :fail :too-large."
   [test op start-node]
   (let [{:keys [topic id size]} (:value op)
+        over-limit? (and size (config/over-limit? size))
         deadline (+ (now-ms) write-deadline-ms (* 3 (extra-ms size)))]
     (loop [node start-node
            uncertain? false]
@@ -83,6 +87,9 @@
           (cond
             (:definitely-not-sent result)
             (do (Thread/sleep 200) (recur (other-node test node) uncertain?))
+
+            (and (:unknown result) over-limit?)
+            (assoc op :type :fail :error :too-large :retried uncertain?)
 
             (:unknown result)
             (do (Thread/sleep 200) (recur (other-node test node) true))
@@ -102,7 +109,8 @@
             (do (Thread/sleep 200) (recur (other-node test node) uncertain?))
 
             (= 413 status)
-            (assoc op :type :fail :error :too-large :status status :retried uncertain?)
+            (assoc op :type (if (and uncertain? (not over-limit?)) :info :fail)
+                   :error :too-large :status status :retried uncertain?)
 
             (<= 400 status 499)
             (assoc op :type (if uncertain? :info :fail) :error :client-error :status status
@@ -124,7 +132,7 @@
       (throw (ex-info "topic read failed" {:node node :topic topic :status status})))))
 
 (defn read!
-  "Reads every topic from this node, trying again for up to a minute, because right after a heal
+  "Reads every topic from this node, trying again up to 30 times, 2 s apart, because right after a heal
   the node may still be catching up. The read timeout is longer than a small topic needs, because
   a topic that holds large entries is several MiB."
   [op node]

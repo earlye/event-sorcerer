@@ -103,8 +103,8 @@ one of these body sizes:
 
 A body is the id, a colon, and `x` repeated up to the chosen length, so the
 checker can verify a read-back body from the id alone. For large writes the
-client allows 5 ms per KiB of body on top of the usual attempt timeout and
-write deadline.
+client adds 5 ms per KiB of body to the usual attempt timeout, and 15 ms per
+KiB to the write deadline.
 
 With the flag, the checker also requires that:
 
@@ -113,17 +113,23 @@ With the flag, the checker also requires that:
   with only filler after the id, so an acknowledged large write reads back
   byte for byte.
 
+The checker also requires that an over-limit write ends as a `:fail` with
+`:too-large` (an indeterminate one makes the result `:unknown`), that an
+in-limit large write is never refused with `:too-large` or `:client-error`, and
+that at least one in-limit large write is acknowledged (otherwise the result is
+`:unknown`).
+
 The checks on order, loss and duplicates are the same as without the flag.
 
-This test may fail until
-`issues/issue-01a2537f-c071-7154-a52b-0fc70f533da0-append-entries-timeout-ignores-payload-size.md`
-is fixed. openraft times each append-entries call out after one heartbeat
-(100 ms), and a large entry can take longer than that to send and decode, so a
-follower can stay behind and acknowledged writes may stall or time out. A
-failure with large payloads and a healthy run without them points at that
-issue. That is a known risk, and it is the reason that the flag is off by
-default: the existing run and `.github/workflows/jepsen.yml` are unchanged. The
-flag has not been run yet, because Jepsen needs Docker.
+With the flag, the test may fail until the issue
+`append-entries-timeout-ignores-payload-size` is fixed. openraft times each
+append-entries call out after one heartbeat (100 ms), and a large entry can take
+longer than that to send and decode, so a follower can stay behind and
+acknowledged writes may stall or time out. A failure with large payloads and a
+healthy run without them points at that issue.
+
+Without the flag, the default run sends the same writes as before. Only the node
+limit (`--max-bundle-bytes`) and the final-read timeout changed.
 
 ## Running it from CI
 

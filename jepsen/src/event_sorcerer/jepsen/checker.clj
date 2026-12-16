@@ -11,9 +11,14 @@
   5. Every entry that a node returns has the body length that the client sent, and the body is
      the id followed by filler (see config/payload), so a large entry reads back intact.
 
+  6. With large payloads on (see `checker`), an over-limit write ends as :fail :too-large, and an
+     in-limit large write is never refused with :too-large or :client-error.
+
   An id that a node returns but that no client ever tried to publish is also a failure.
 
-  The result is :unknown, not valid, when some node has no final read to check."
+  The result is :unknown, not valid, when some node has no final read to check. With large payloads
+  on, it is also :unknown when an over-limit write is indeterminate or no in-limit large write was
+  acknowledged."
   (:require [clojure.set :as set]
             [event-sorcerer.jepsen.config :as config]
             [jepsen.checker :as checker]))
@@ -37,8 +42,10 @@
 (defn- limited [xs] (vec (take 20 xs)))
 
 (defn check-history
-  "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history."
-  [nodes topics history]
+  "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history.
+  `large-payloads?` turns on check 6."
+  ([nodes topics history] (check-history nodes topics history false))
+  ([nodes topics history large-payloads?]
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
         attempted-ids  (into #{} (comp (filter invoke?) (map (comp :id :value))) writes)
@@ -53,6 +60,24 @@
                              writes)
         over-limit-acked (->> acked (map :value) (filter #(contains? over-limit-ids (:id %)))
                               (map :id) sort limited)
+        completed-large (->> writes (remove invoke?) (filter #(:size (:value %))))
+        over-limit-bad (->> completed-large
+                            (filter #(config/over-limit? (:size (:value %))))
+                            (remove #(or (= :info (:type %))
+                                         (and (= :fail (:type %)) (= :too-large (:error %)))))
+                            (map (comp :id :value)) sort limited)
+        over-limit-indeterminate (->> completed-large
+                                      (filter #(and (config/over-limit? (:size (:value %)))
+                                                    (= :info (:type %))))
+                                      (map (comp :id :value)) sort limited)
+        in-limit-refused (->> completed-large
+                              (remove #(config/over-limit? (:size (:value %))))
+                              (filter #(and (= :fail (:type %))
+                                            (#{:too-large :client-error} (:error %))))
+                              (map (comp :id :value)) sort limited)
+        large-acked    (count (filter #(and (:size (:value %))
+                                            (not (config/over-limit? (:size (:value %)))))
+                                      acked))
         retried-ids    (into #{} (comp (filter :retried) (map (comp :id :value))) writes)
         final-reads    (->> history
                             (filter #(and (= :read (:f %)) (ok? %)))
@@ -106,11 +131,16 @@
                          :over-limit-applied over-applied
                          :corrupted       corrupted
                          :differs-from-first-node diverged}])))
-        topic-valid?   (and (every? :valid? (vals per-topic)) (empty? over-limit-acked))
+        topic-valid?   (and (every? :valid? (vals per-topic)) (empty? over-limit-acked)
+                            (or (not large-payloads?)
+                                (and (empty? over-limit-bad) (empty? in-limit-refused))))
         retried-acked  (count (filter :retried acked))]
     {:valid?                (cond (not topic-valid?) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
+                                  (and large-payloads?
+                                       (or (seq over-limit-indeterminate) (zero? large-acked)))
+                                  :unknown
                                   :else true)
      :over-limit-acknowledged over-limit-acked
      :nodes-without-final-read missing-nodes
@@ -119,16 +149,18 @@
      :writes-indeterminate  (count (filter #(= :info (:type %)) writes))
      :writes-over-limit     (count over-limit-ids)
      :writes-too-large      (count (filter #(= :too-large (:error %)) writes))
-     :large-writes-acknowledged (count (filter #(and (:size (:value %))
-                                                     (not (config/over-limit? (:size (:value %)))))
-                                               acked))
+     :large-writes-acknowledged large-acked
+     :over-limit-not-too-large over-limit-bad
+     :over-limit-indeterminate over-limit-indeterminate
+     :in-limit-refused      in-limit-refused
      :writes-retried        (count retried-ids)
      :retried-then-acknowledged retried-acked
-     :topics                per-topic}))
+     :topics                per-topic})))
 
 (defn checker
-  "A jepsen.checker/Checker for the checks above."
-  [topics]
+  "A jepsen.checker/Checker for the checks above. `large-payloads?` is the test's --large-payloads
+  flag."
+  [topics large-payloads?]
   (reify checker/Checker
     (check [_ test history _opts]
-      (check-history (:nodes test) topics history))))
+      (check-history (:nodes test) topics history large-payloads?))))

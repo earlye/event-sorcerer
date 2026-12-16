@@ -12,3 +12,4 @@ turso-conformance/target
 .babysit-pr-auto/
 
 jepsen/store
+review-*.md

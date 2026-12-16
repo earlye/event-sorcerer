@@ -52,7 +52,7 @@
             :nemesis   (:nemesis pkg)
             :plot      {:nemeses (:perf pkg)}
             :checker   (checker/compose
-                        {:event-sorcerer (es-checker/checker config/topics)
+                        {:event-sorcerer (es-checker/checker config/topics (:large-payloads opts))
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
             :generator (gen/phases
@@ -68,9 +68,8 @@
 
 (def cli-opts
   [[nil "--large-payloads"
-    (str "Mix in writes near, above and just over the " config/max-bundle-bytes
-         "-byte --max-bundle-bytes limit. May fail until the append-entries timeout scales with"
-         " payload size.")]
+    (str "Mix in writes just under the " config/max-bundle-bytes
+         "-byte --max-bundle-bytes limit, at 600 KiB, and over the limit.")]
    [nil "--nemesis-interval SECONDS" "Mean seconds between fault operations."
     :default 8
     :parse-fn #(Double/parseDouble %)
