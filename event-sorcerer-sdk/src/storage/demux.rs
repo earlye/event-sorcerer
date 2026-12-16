@@ -3490,13 +3490,16 @@ mod tests {
         }
 
         assert!(purges(&db).is_empty());
-        let completed: Vec<_> = tallies(&db)
-            .into_iter()
-            .filter(|(kind, _, _)| kind == evict::EVENTS_EVICT_COMPLETED)
-            .collect();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0].2, evict::EvictTallyBody::new(&request, 5));
         let conn = db.blocking_read().expect("read guard");
+        // Read only the `es.evict` topic: `tallies()` reads every stored event, and the archived
+        // lookalike in `alpha` has no file to resolve.
+        let completed: Vec<_> = event_store::read_after(&conn, Some(evict::EVICT_TOPIC), None, 100)
+            .expect("read the evict topic")
+            .into_iter()
+            .filter(|e| e.event_kind == evict::EVENTS_EVICT_COMPLETED)
+            .map(|e| evict::EvictTallyBody::decode(&e.body).expect("a tally body"))
+            .collect();
+        assert_eq!(completed, vec![evict::EvictTallyBody::new(&request, 5)]);
         assert_eq!(
             event_store::count(&conn, event_store::ARCHIVE_SHREDS_TABLE).expect("count"),
             5
