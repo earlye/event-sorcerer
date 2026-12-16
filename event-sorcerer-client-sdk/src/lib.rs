@@ -87,7 +87,7 @@
 //!   answers, never merely until it is sent. Each published event carries a real `es-positions`
 //!   entry (group, counter, part 0, topic, and both timestamps) that is valid for the session
 //!   only: nobody can resolve it, because the upstream never dials a client. A publish that
-//!   fails without an answer leaves its events in the window, and `Apprentice::drain` sends
+//!   fails without an answer, or that the server refuses as `Internal` or `Unavailable`, leaves its events in the window, and `Apprentice::drain` sends
 //!   them again. `drain` leaves alone events that another send is still waiting on, so it does
 //!   not send a bundle twice at once. An event whose answer is unreadable three times is given
 //!   up and released as if answered, because sending again does not fix an answer that this

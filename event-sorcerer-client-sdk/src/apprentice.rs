@@ -52,9 +52,9 @@ enum Feed {
 /// succeed; a bound of 0 is raised to this.
 const MIN_BOUND: usize = 1;
 
-/// How many unreadable answers to one published event are tolerated. An unreadable answer is
-/// probably a mismatch with the server that sending again does not fix, so after this many the
-/// event is given up: released from the window as if answered, and no longer sent by `drain`.
+/// The number of unreadable answers to one published event after which the event is given up. An
+/// unreadable answer is probably a mismatch with the server that sending again does not fix, so
+/// at this many the event is given up: released from the window as if answered, and no longer sent by `drain`.
 const BAD_REPLY_LIMIT: u32 = 3;
 
 /// Where a published event stands with the server.
@@ -109,7 +109,8 @@ enum Answer {
     Answered,
     /// The server answered, but the answer could not be read.
     Unreadable,
-    /// No answer: the connection was lost, or the send was cancelled.
+    /// No usable answer: the connection was lost, the send was cancelled, or the server refused
+    /// with an error that can pass (`Internal`, which can come after a commit, or `Unavailable`).
     None,
 }
 
@@ -224,7 +225,15 @@ impl<T: Clone> Window<T> {
             return false;
         };
         let entry = self.entries.remove(index).expect("the index is in range");
-        *self.evicted.entry(entry.feed()).or_default() += 1;
+        let feed = entry.feed();
+        // A feed whose subscription is gone has no cursor left to start late, so it needs no count.
+        let feed_is_live = match feed {
+            Feed::Published => true,
+            Feed::Received(id) => self.cursors.contains_key(&id),
+        };
+        if feed_is_live {
+            *self.evicted.entry(feed).or_default() += 1;
+        }
         if self.current_bound > self.target_bound {
             self.current_bound -= 1;
         }
@@ -446,8 +455,13 @@ impl Flight {
     fn land(&mut self, answer: &Result<Published, PublishError>) {
         self.answer = match answer {
             // The server can send an internal error after it committed, and a repeated publish
-            // is safe, so that refusal leaves the events to be sent again.
-            Err(PublishError::Refused(error)) if error.code == ErrorCode::Internal => Answer::None,
+            // is safe, so that refusal leaves the events to be sent again. So does `Unavailable`:
+            // the member is not the leader, or its raft has stopped, which can pass.
+            Err(PublishError::Refused(error))
+                if matches!(error.code, ErrorCode::Internal | ErrorCode::Unavailable) =>
+            {
+                Answer::None
+            }
             Ok(_) | Err(PublishError::Refused(_)) => Answer::Answered,
             Err(PublishError::BadReply(_)) => Answer::Unreadable,
             Err(_) => Answer::None,
@@ -565,7 +579,9 @@ impl Apprentice {
     /// stay too, but only until it has been unreadable three times for them, counting the sends
     /// of `drain`: then they are given up and released as if answered, because sending again
     /// does not fix an answer that this crate cannot read. Each failed send returns its error,
-    /// so the caller sees it, and a give-up is also logged as a warning.
+    /// so the caller sees it, and a give-up is also logged as a warning. A refusal with
+    /// `Internal` or `Unavailable` leaves the events in the window like a lost connection. Any
+    /// other refusal, and a rejection of the bundle by the group, releases them.
     pub async fn send_events(
         &self,
         group: GroupId,
@@ -583,7 +599,8 @@ impl Apprentice {
 
     /// Sends again every published event that the server has not answered and that no other
     /// send waits on, one bundle at a time, as it was first sent. It stops at the first failure,
-    /// and returns its error. Events that a [`Apprentice::send_events`] call is still sending are
+    /// and returns its error, which includes [`PublishError::Rejected`] if the group rejects a
+    /// bundle; that bundle's events are released all the same. Events that a [`Apprentice::send_events`] call is still sending are
     /// left to that call. Sending an event twice is safe, because the server reports a repeated
     /// `es-id` as a duplicate.
     pub async fn drain(&self) -> Result<(), PublishError> {
@@ -622,7 +639,7 @@ impl Apprentice {
                 .send_events(*group, std::mem::take(events))
                 .await;
             flight.land(&answer);
-            answer?;
+            answer?.into_result()?;
         }
         Ok(())
     }
@@ -665,10 +682,14 @@ impl Apprentice {
                 .expect("can_push held, so there is room");
             counters.push(counter);
         }
-        debug_assert!(counters
-            .iter()
-            .enumerate()
-            .all(|(offset, &c)| c == bundle + offset as u64));
+        // The `es-positions` index of each event was set from this sequence before the pushes.
+        assert!(
+            counters
+                .iter()
+                .enumerate()
+                .all(|(offset, &c)| c == bundle + offset as u64),
+            "the window gave counters that differ from the positions that were sent"
+        );
         window.mark_in_flight(&counters);
         Ok((counters, positioned))
     }
@@ -904,7 +925,9 @@ pub struct LocalCursor {
 }
 
 impl LocalCursor {
-    /// The next published event that this cursor has not read, if there is one. Returns at once.
+    /// The next published event that this cursor has not read, if there is one, or
+    /// [`LocalItem::Lagged`] first if events were evicted before the cursor started. Returns at
+    /// once.
     pub fn pending(&mut self) -> Option<LocalItem> {
         match lock(&self.window).read(self.cursor)? {
             Read::Lagged(n) => Some(LocalItem::Lagged(n)),
@@ -1114,6 +1137,17 @@ mod tests {
         assert_eq!(window.push_published(|_| "b"), Err(Full));
         window.read(cursor);
         assert_eq!(window.push_published(|_| "b"), Ok(1));
+    }
+
+    #[test]
+    fn evicting_the_events_of_a_dropped_subscription_leaves_no_count_behind() {
+        let mut window = Window::new(2);
+        let cursor = window.register(false);
+        window.push_received(cursor, "a").expect("room");
+        window.unregister(cursor);
+        publish_acked(&mut window);
+        publish_acked(&mut window);
+        assert!(window.evicted.keys().all(|f| *f == Feed::Published));
     }
 
     #[test]
@@ -1576,6 +1610,130 @@ mod tests {
                 *seen.lock().expect("not poisoned"),
                 [Event::User(received), Event::Meta(MetaEvent::End)]
             );
+        }
+
+        fn refused(code: ErrorCode) -> Result<Published, PublishError> {
+            Err(PublishError::Refused(crate::event::ServerError {
+                code,
+                message: String::new(),
+                log_index: None,
+                part: None,
+            }))
+        }
+
+        #[tokio::test]
+        async fn a_refusal_that_can_pass_leaves_the_event_and_a_final_one_releases_it() {
+            for (code, kept) in [
+                (ErrorCode::Internal, true),
+                (ErrorCode::Unavailable, true),
+                (ErrorCode::Rejected, false),
+                (ErrorCode::Malformed, false),
+            ] {
+                let (connection, mut server) = Connection::fake();
+                let apprentice = connection.apprentice(2);
+                let sent = spawn_send(&apprentice);
+                next_publish(&mut server)
+                    .await
+                    .send(refused(code.clone()))
+                    .expect("sent");
+                assert!(matches!(
+                    sent.await.expect("joined"),
+                    Err(PublishError::Refused(_))
+                ));
+                assert_eq!(has_unanswered(&apprentice), kept, "{code:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn drain_that_fails_releases_the_bundles_it_did_not_send() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(4);
+            let lost = || Err(PublishError::Connection(ConnectionError::Closed));
+            for _ in 0..2 {
+                let sent = spawn_send(&apprentice);
+                next_publish(&mut server).await.send(lost()).expect("sent");
+                let _ = sent.await;
+            }
+
+            let drained = spawn_drain(&apprentice);
+            next_publish(&mut server).await.send(lost()).expect("sent");
+            assert!(matches!(
+                drained.await.expect("joined"),
+                Err(PublishError::Connection(_))
+            ));
+
+            let drained = spawn_drain(&apprentice);
+            for _ in 0..2 {
+                next_publish(&mut server)
+                    .await
+                    .send(answer())
+                    .expect("sent");
+            }
+            drained.await.expect("joined").expect("drained");
+            assert!(!has_unanswered(&apprentice));
+        }
+
+        #[tokio::test]
+        async fn a_local_read_wakes_a_subscription_that_waits_for_room() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(1);
+            let mut cursor = apprentice.local_cursor();
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let sent = spawn_send(&apprentice);
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            sent.await.expect("joined").expect("published");
+            let received = built("t");
+            deliveries
+                .send(Ok(Event::User(received.clone())))
+                .expect("delivered");
+
+            let reader = tokio::spawn(async move { subscription.next().await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!reader.is_finished());
+
+            assert!(matches!(cursor.pending(), Some(LocalItem::Event { .. })));
+            let item = tokio::time::timeout(Duration::from_secs(5), reader)
+                .await
+                .expect("woken in time")
+                .expect("joined");
+            assert_eq!(
+                item.expect("an item").expect("ok"),
+                Windowed::Event(Event::User(received))
+            );
+        }
+
+        #[tokio::test]
+        async fn notify_to_publishes_what_the_callback_returns() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let subscription = apprentice
+                .subscribe_rows(Uuid::nil(), "rows")
+                .expect("subscribed");
+            let Command::Subscribe { deliveries, .. } = server.try_recv().expect("a subscribe")
+            else {
+                panic!("expected a subscribe");
+            };
+            let notifier = subscription.notify_to(|event| match event {
+                Event::User(_) => Some((AckOrNack::Ack, vec![publishable("follow-on")])),
+                _ => None,
+            });
+            deliveries
+                .send(Ok(Event::User(built("t"))))
+                .expect("delivered");
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            deliveries
+                .send(Ok(Event::Meta(MetaEvent::End)))
+                .expect("delivered");
+            tokio::time::timeout(Duration::from_secs(5), notifier)
+                .await
+                .expect("ended in time")
+                .expect("ended with End");
         }
 
         #[tokio::test]
