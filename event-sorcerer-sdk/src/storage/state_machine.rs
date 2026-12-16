@@ -351,8 +351,9 @@ impl StateMachineStore {
     /// One sweep of the bundle files: overwrite, in the hot and archive files, the ranges that
     /// purges have recorded ([`crate::storage::archive::sweep_shreds`]), then remove the files
     /// that nothing needs ([`crate::storage::archive::collect_orphans`]). A file that a
-    /// checkpoint is streaming waits for a later sweep. A host runs this on a schedule, and a
-    /// purge has reached the files only once it has run; opening the db runs it once.
+    /// checkpoint is streaming waits for a later sweep. A purge has reached the files only
+    /// once it has run. Opening the db runs it once, and `EventSorcererNode` runs it every few
+    /// seconds.
     pub async fn sweep_bundle_files(&self) -> anyhow::Result<SweepReport> {
         let tx = self.db.begin().await?;
         let report = sweep_bundle_files(&tx)?;

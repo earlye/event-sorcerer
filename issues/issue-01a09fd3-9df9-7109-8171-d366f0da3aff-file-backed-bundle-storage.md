@@ -19,11 +19,18 @@ become possible without a schema change.
   (every member stores the same bytes in one layout, so the offsets are
   the same everywhere and remain replicated state).
 - **Write order.** Write a temporary file, fsync it, rename it into
-  place, fsync the directory, then run the SQL transaction that inserts
-  the event rows. A crash before the commit leaves a file with no rows;
-  replaying `apply()` for that index writes identical bytes, so the
-  write is idempotent. One file create and two fsyncs per bundle, no
-  batching.
+  place and fsync the directory, all before the SQL transaction
+  commits. The grill proposed doing this before the transaction began;
+  the implementation does it inside `apply()`'s transaction, at the end
+  of the entry's demux, because the bytes are final only once every part,
+  purge and retention rule has applied (ADR 0028). The commit still
+  comes after the durable file. A crash before the commit leaves a file
+  with no rows; replaying `apply()` for that index writes identical
+  bytes, so the write is idempotent. One file create and two fsyncs per
+  bundle, no batching.
+- **Sweep schedule.** A purge reaches the files when the sweep runs.
+  Each node runs it every few seconds and when the db opens
+  (`BUNDLE_SWEEP_EVERY` in `node.rs`).
 - **Orphan collection at startup.** Unlink a bundle file that no
   `es_events` row references, and any file whose log index is above the
   last applied index (apply rewrites it on replay).

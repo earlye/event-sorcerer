@@ -121,9 +121,11 @@ nothing replicated depends on it.
   the member is wiped and rebuilt from a checkpoint.
 - **A member with no `archive_after` can still read.** A member whose
   setting was turned off keeps reading bodies that earlier runs moved.
-- **Nothing schedules the step yet.** `StateMachineStore::archive` and
-  `sweep_archive_shreds` are the entry points, and the host decides when
-  to call them. The reference server does not set an archive directory.
+- **Nothing schedules the archive step yet.** `StateMachineStore::archive`
+  is the entry point, and the host decides when to call it. The reference
+  server does not set an archive directory. The scrub sweep is scheduled:
+  `EventSorcererNode` runs `sweep_bundle_files` every few seconds
+  (ADR 0028).
 - **The db has two more tables.** A db from before this change is
   refused as an older layout, with no migration, because nothing is
   deployed (the same stance as ADR 0026, decision 7).
