@@ -69,3 +69,20 @@ further right now.
   first production version, not deferred: the first real user is a
   structural-analysis system where in-member stress checks are arrays of
   result values. Array semantics are still to be settled.
+- Q: How does a filter match against an array? — A: Explicit quantifiers,
+  with no implicit any-element meaning: `_some`, `_every`, `_none` (each
+  takes a filter for an array of objects, or a comparison for an array of
+  scalars) and `_size`. On an empty array `_every` and `_none` are true and
+  `_some` is false. A plain comparison on an array field is a type
+  mismatch (non-match plus warning). No indexing in the first version.
+  Selection on an array applies the sub-selection to each element.
+  Arrays of scalars must be selectable whole, because the structural-analysis
+  consumer ships deformed shapes such as
+  `members: [{id: 1, length: 3, dx: [0,1,0], dy: [0,0.25,1]}, ...]`.
+  Aggregate functions are also required: the common question is "maximum
+  deflection greater than length / 240 (or 360)". Aggregate and
+  cross-field-expression syntax is still to be settled.
+- Q: Where does the mismatch warning go on a WebSocket, which has no HTTP
+  headers? — A: Every message, on HTTP and WebSocket alike, is a MIME
+  document (`vision.md` around line 2122), so a warning is an ordinary
+  per-message MIME header.
