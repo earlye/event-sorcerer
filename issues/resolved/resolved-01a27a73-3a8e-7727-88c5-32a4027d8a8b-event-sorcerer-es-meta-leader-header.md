@@ -73,12 +73,13 @@ Responses gain group metadata headers. Each is a scalar, like every other
 - `es-meta-group: <group uuid>`: the group that the response concerns. Same
   format and meaning as the existing `es-meta-group` that clients send on
   `subscribe` and `publish`.
-- `es-meta-leader: <url>`: the advertised `base_url` of the group's leader
-  (the same source as the 307 `Location`). A node that is the leader names its
-  own advertised `base_url`. Omitted when no leader, or no address for the
+- `es-meta-leader: <url>`: the origin of the advertised `base_url` of the
+  group's leader, i.e. what the 307 `Location` resolves to; the `base_url`
+  itself is the raft RPC base and carries `/raft/<group>`. A node that is the
+  leader names its own origin. Omitted when no leader, or no address for the
   leader, is known (an election).
-- `es-meta-voters: <url>, <url>, ...`: the advertised `base_url` of every
-  **voting member** of the group, the leader included, so that the list is
+- `es-meta-voters: <url>, <url>, ...`: the origin of the advertised `base_url` of
+  every **voting member** of the group, the leader included, so that the list is
   still present during an election. A client whose leader died tries the
   others. Learners are left out, because they cannot become leader. During a
   joint-consensus change, list the union of the voters of both configs
@@ -109,7 +110,7 @@ Not in scope: the 503 body and 307 behavior stay as they are; hydra's use of
 the headers is a follow-up in hydra.
 
 Needs: a public helper in `event-sorcerer-sdk` that returns the leader's
-`Node` (from `forward_to_leader`, node.rs:1490, now private) and the voters'
+`Node` (from `forward_to_leader`, node.rs:1490@92b0eac, now private) and the voters'
 `Node`s from `metrics()`. Tests in `api/tests/` (an HTTP test on a follower
 and on a leader; a WebSocket `published` test). Update `CONTEXT.md`.
 

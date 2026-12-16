@@ -37,6 +37,7 @@ use event_sorcerer_sdk::bundle::socket::LEADER;
 use event_sorcerer_sdk::bundle::socket::VOTERS;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::types::GroupId;
+use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::EventSorcererNode;
 
 pub(crate) use events::message_from_request;
@@ -300,22 +301,25 @@ fn group_meta(groups: &Groups, group: GroupId) -> Vec<(&'static str, String)> {
 }
 
 /// The `es-meta-` headers that describe `node`'s group: `es-meta-group`, plus `es-meta-leader` and
-/// `es-meta-voters` when `node` knows an address for them.
+/// `es-meta-voters` when `node` knows an address for them. Each address is the origin of the
+/// member's `base_url` (scheme, host and port, no path), which is what the 307 `Location`
+/// resolves to. The `base_url` itself is the raft RPC base and carries `/raft/<group>`.
 pub(crate) fn node_meta(node: &EventSorcererNode) -> Vec<(&'static str, String)> {
     let topology = node.topology();
     let mut meta = vec![(GROUP, node.group_id.to_string())];
     if let Some(leader) = topology.leader {
-        meta.push((LEADER, leader.base_url().to_string()));
+        meta.push((LEADER, origin(&leader)));
     }
     if !topology.voters.is_empty() {
-        let voters: Vec<&str> = topology
-            .voters
-            .iter()
-            .map(|v| v.base_url().as_str())
-            .collect();
+        let voters: Vec<String> = topology.voters.iter().map(origin).collect();
         meta.push((VOTERS, voters.join(", ")));
     }
     meta
+}
+
+/// The origin of `member`'s advertised `base_url`, such as `http://host:8080`.
+fn origin(member: &Node) -> String {
+    member.base_url().origin().ascii_serialization()
 }
 
 /// Several parts as one `multipart/mixed` response. The publish response and the topic reads

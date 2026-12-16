@@ -2593,9 +2593,11 @@ async fn group_routes_report_the_leader_and_the_voters_on_every_member() {
     }
     let members = nodes.iter().collect::<Vec<_>>();
     let leader = bootstrap_group(&members).await;
-    let leader_url = leader.base_url.to_string();
-    let expected_voters: std::collections::BTreeSet<String> =
-        nodes.iter().map(|n| n.base_url.to_string()).collect();
+    let leader_url = leader.base_url.origin().ascii_serialization();
+    let expected_voters: std::collections::BTreeSet<String> = nodes
+        .iter()
+        .map(|n| n.base_url.origin().ascii_serialization())
+        .collect();
     let http = reqwest::Client::new();
 
     for node in &nodes {
@@ -3096,7 +3098,7 @@ async fn voter_routes_refuse_a_stranger_every_voter_and_an_empty_array() {
             .collect::<std::collections::BTreeSet<_>>(),
         [&a, &b, &c]
             .iter()
-            .map(|n| n.base_url.to_string())
+            .map(|n| n.base_url.origin().ascii_serialization())
             .collect::<std::collections::BTreeSet<_>>(),
         "a learner is not listed as a voter"
     );
@@ -3230,7 +3232,11 @@ async fn membership_routes_at_a_follower_redirect_to_the_leader() {
             "{op}: {body}"
         );
         assert_eq!(group_header, Some(GROUP.to_string()), "{op}");
-        assert_eq!(leader_header, Some(leader.base_url.to_string()), "{op}");
+        assert_eq!(
+            leader_header,
+            Some(leader.base_url.origin().ascii_serialization()),
+            "{op}"
+        );
         assert!(voters_header.is_some(), "{op}: es-meta-voters");
         assert_eq!(
             location,

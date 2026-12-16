@@ -45,7 +45,7 @@
 //!   event's body.
 //! - `published`, with `es-meta-req` and `es-meta-group`, whose `Content-Type` and body are those
 //!   of the `POST /events/v1/{group}` response. It also carries `es-meta-leader` and
-//!   `es-meta-voters`, the advertised base URLs of the group's leader (absent while none is
+//!   `es-meta-voters`, the origins of the advertised base URLs of the group's leader (absent while none is
 //!   known) and of its voting members, as the HTTP responses of a group's routes do (CONTEXT.md,
 //!   `es-meta-` headers).
 //! - `current-rows`, with `es-meta-sub`, on a projection subscription only: a pass of the current

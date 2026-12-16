@@ -261,7 +261,8 @@ async fn a_publish_on_the_socket_is_answered_with_published() {
         .leader
         .expect("a leader")
         .base_url()
-        .to_string();
+        .origin()
+        .ascii_serialization();
     assert_eq!(header(&published, "es-meta-leader"), own_url);
     assert_eq!(header(&published, "es-meta-voters"), own_url);
     let parts = common::parts_of(header(&published, "content-type"), &published.body);
@@ -1085,7 +1086,8 @@ async fn a_publish_error_carries_the_group_metadata_and_a_delivered_event_does_n
         .leader
         .expect("a leader")
         .base_url()
-        .to_string();
+        .origin()
+        .ascii_serialization();
 
     let no_id = document(
         &[
