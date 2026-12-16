@@ -12,7 +12,7 @@ crate. This issue connects that crate to the two places that need it:
 
 ## Keep the query crate independent of the API
 
-The `event-sorcerer-query` crate (built under the grammar issue) must not
+The `event-sorcerer-query-graphql` crate (built under the grammar issue) must not
 depend on the `api` crate, the SDK, the wire crate, or the RAFT layer. This
 issue adds the dependency in one direction only, from `api` to the query
 crate. The goal is that someone who dislikes this query language can fork
@@ -32,7 +32,7 @@ Proposed shape for that seam:
   which returns match or no-match plus any `es-query-warning` values, and
   `select(&Value)`, which returns the reduced entry. Nothing in it mentions
   GraphQL.
-- The default implementation is a thin adapter to `event-sorcerer-query`,
+- The default implementation is a thin adapter to `event-sorcerer-query-graphql`,
   behind a cargo feature (for example `query-graphql`) that is on by default.
   A fork turns the feature off, and the GraphQL parser is then not compiled.
 - Cargo features are additive, so the feature only decides whether the default

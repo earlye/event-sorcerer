@@ -9,18 +9,90 @@ subscribe filtering), per `vision.md`'s `c745` resolution: "GraphQL
 selection-set syntax, repurposed for two narrow jobs... not full
 GraphQL."
 
-High-level direction leaned toward, but not committed: field-selection
-reuses real GraphQL selection-set syntax (`{ id name status }`),
-parsed via a standalone GraphQL grammar/AST parser (e.g. a crate like
-`graphql-parser`), not a full GraphQL execution engine (no
-resolvers/introspection). Collection filtering would layer a `where:`
-argument convention on top (Hasura/PostGraphile-style) — not part of
-the GraphQL spec itself, but a common de facto shape.
+## What this issue delivers
 
-Explicitly out of scope for now: actual comparison operators,
-nested-filtering rules, pagination interaction, exact query-param
-encoding. This is a genuine placeholder — deliberately not designed
-further right now.
+A specification, plus a standalone reference crate named
+`event-sorcerer-query-graphql`. The crate parses a query and evaluates it
+against a JSON entry. It is not wired to any endpoint and has no dependency
+on `api`, the SDK, the wire crate, or the RAFT layer, so that anyone who
+dislikes this language can fork `api` and use another. Wiring is
+`issue-01a27a79-2da1-70ae-9135-957fe68450ec-wire-query-filter-into-endpoints.md`.
+
+Deliverables:
+
+- The crate, with unit tests for every operator, nested objects, arrays,
+  aggregates, missing fields, type mismatches, rejected queries, the limits
+  below, and the deformed-shape example.
+- A `vision.md` update (details below).
+- A `CONTEXT.md` definition of **Entry**: one item in a topic, either an
+  event or a projection row. "RAFT log entry" keeps its qualifier.
+- An ADR for the grammar, since the choice of a GraphQL subset with explicit
+  quantifiers is hard to reverse.
+
+## Decided design
+
+**Entry.** An event and a projection row are both an *entry*, so the root
+field is always `entries`. `vision.md` standardizes on the word "entry".
+
+**Query text.** The query is the text after the root field name, parsed as
+`entries` plus that text. Examples: `(where: {status: "open"}) { id name }`,
+`{ id name }` (selection only), `(where: {status: "open"})` (filter only).
+The default implementation reads it from `?q=`. A long form, `?gql=`, takes a
+full document such as `{ entries(where: ...) { id name } }`, restricted for
+now to what `q` can express. `q` and `gql` are parameters of this
+implementation, not of the API; the wiring issue's trait owns the names. A
+subscribe filter uses the same two forms. A single-entity read takes a
+selection set only.
+
+**Parser.** Use a standalone GraphQL parser crate (`graphql-parser` or
+`apollo-parser`) for parsing only, chosen during implementation. The
+evaluator is our own code. No resolvers or introspection.
+
+**Names.** GraphQL names are `[_A-Za-z][_0-9A-Za-z]*`, so hyphenated names
+such as `event-kind` cannot appear in a query. The mapping from hyphenated
+header and field names is decided in the wiring issue.
+
+**Filtering.** `where:` takes an object. A bare `{status: "open"}` means
+`_eq`, and several keys in one object mean AND. Operators: `_eq`, `_neq`,
+`_gt`, `_gte`, `_lt`, `_lte`, `_in`, `_nin`, `_is_null`, `_and`, `_or`,
+`_not`. `_like` and `_regex` are deferred to
+`issue-01a27a91-746c-7637-a946-d2c2d11f2207-query-filter-like-and-regex-operators.md`.
+
+**Nested, missing, mismatched.** A nested object recurses, for both `where`
+and selection. A missing field counts as `null`: `_is_null: true` matches it
+and every other operator does not. A type mismatch is a non-match, not an
+error, and adds a warning. An invalid query (unknown operator, non-object
+`where`, syntax error, over a limit) is rejected before evaluation.
+
+**Arrays.** Explicit quantifiers only: `_some`, `_every`, `_none` (each takes
+a filter for an array of objects, or a comparison for an array of scalars)
+and `_size`. On an empty array `_every` and `_none` are true and `_some` is
+false. A plain comparison on an array field is a type mismatch. No indexing.
+Selection on an array applies the sub-selection to each element, and arrays
+of scalars are selectable whole.
+
+**Aggregates.** `_max`, `_min`, `_sum`, `_avg` over an array of numbers, each
+taking a comparison. An aggregate of an empty array is `null` and never
+matches. Example: `(where: {absDeflection: {_max: {_gt: 0.25}}})`.
+Comparisons are against constants only. Field references and arithmetic are
+deferred to
+`issue-01a27ab3-5c20-7a41-9d38-0e6b1f7c4a52-query-filter-field-references-and-arithmetic.md`.
+
+**Warnings.** The crate collects warnings (field path and what mismatched)
+into a list returned with the result. It does not know any header name. The
+`api` layer carries the warnings to the caller and writes them as
+`es-query-warning` MIME headers, which works on HTTP and WebSocket alike
+because every message is a MIME document.
+
+**Limits** on untrusted queries, enforced at parse time: query text up to
+8 KiB, nesting depth up to 8, up to 64 operators in one `where`, and up to
+1,000 values in an `_in` or `_nin` list.
+
+**`vision.md` changes.** Use "entry" throughout where it now says event or
+projection row in the query context; describe `q` and `gql` as the default
+query language's parameters; replace `event-kind` examples with
+`event_kind`; describe the operators, `entries`, arrays, aggregates and
+warnings; replace the `?query=` name.
 
 ## Relevant files
 
@@ -115,3 +187,9 @@ further right now.
   `es-query-warning` header and the `400` for a bad query remain API
   contract. `vision.md` must therefore describe `q` and `gql` as the default
   query language's parameters.
+- Q: Final confirmation of crate name, parser, limits, warning header and
+  deliverables. — A: Accepted, with two changes. The crate is named
+  `event-sorcerer-query-graphql`, since it is now the reference
+  implementation for GraphQL. The crate only fills in a list of warnings and
+  does not know any header name; the `api` layer carries them to the caller,
+  who writes the `es-query-warning` header.
