@@ -8,7 +8,7 @@ standalone crate `event-sorcerer-query-graphql`. It depends on neither
 can plug in another language.
 
 Tracked in
-`issues/issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`.
+`issues/resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`.
 Wiring the crate into the endpoints is
 `issues/issue-01a27a79-2da1-70ae-9135-957fe68450ec-wire-query-filter-into-endpoints.md`.
 

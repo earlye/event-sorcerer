@@ -2,7 +2,7 @@
 
 ## Context
 
-Depends on `issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`,
+Depends on `resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`,
 which supplies the specification and a standalone parse-and-evaluate
 crate. This issue connects that crate to the two places that need it:
 
@@ -64,7 +64,7 @@ This issue must:
 
 ## Blocked by
 
-- `issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md` — it
+- `resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md` — it
   provides the grammar and the evaluator crate.
 - The events API issue (subscribe route) and the projections read route; these
   must exist before there is anything to wire into.

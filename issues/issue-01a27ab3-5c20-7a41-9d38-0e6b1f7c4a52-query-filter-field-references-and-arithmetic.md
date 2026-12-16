@@ -3,7 +3,7 @@
 ## Context
 
 The first version of the query/filter grammar (see
-`issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`) compares a
+`resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`) compares a
 field only against constants. This issue would let the right-hand side of a
 comparison read another field and do arithmetic on it. The motivating query is
 "maximum deflection is greater than length / 240", where `length` differs per
@@ -31,4 +31,4 @@ Questions to settle before building it:
 
 ## Blocked by
 
-- `issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`
+- `resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`

@@ -3,7 +3,7 @@
 ## Context
 
 The first version of the query/filter grammar (see
-`issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`) ships
+`resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`) ships
 without pattern-matching operators. This issue adds them:
 
 - `_like` — SQL-style wildcard match on a string field.
@@ -21,4 +21,4 @@ Open design points, not yet discussed:
 
 ## Blocked by
 
-- `issue-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`
+- `resolved-019f6c0c-27a9-7383-84e8-516ee51c2b79-query-filter-grammar.md`
