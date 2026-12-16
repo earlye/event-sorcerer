@@ -1,6 +1,23 @@
 //! The ephemeral apprentice tier: [`Apprentice`], an in-memory bounded window of the events that
 //! it published and received, in front of a [`Connection`]. The crate documentation describes the
 //! behaviour; [`Window`] is the logic, kept free of I/O so that it can be tested alone.
+//!
+//! Two properties of the publishing path are easy to miss:
+//!
+//! - `Apprentice::send_events` is synchronous. It appends to the window, sends upstream, and
+//!   awaits the upstream's answer before it returns. The window keeps events until they are
+//!   answered so that `drain` can send them again; it does not decouple the caller from the
+//!   upstream. `PublishError::BufferFull` therefore arises from concurrent sends, or from
+//!   unanswered events that failed sends left behind.
+//! - Follow-ons and acks sent through `ApprenticeSubscription::ack`, `nack` and `notify_to` go
+//!   straight upstream, as the thin client does. They are not appended to the window, get no
+//!   `es-positions` entry from the apprentice's group, are not subject to `BufferFull`, and are
+//!   not kept for `drain`. A caller who needs ordering must await `send_events` (and `drain`
+//!   after a failure) before it acks, because an ack can reach the upstream ahead of an earlier
+//!   send that failed.
+//!
+//! A background drain, and ack and nack as event builders, are tracked in
+//! `issues/issue-01a27d22-b84d-71af-b9e6-3f72eb6df661-apprentice-background-drain-and-ack-builders.md`.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;

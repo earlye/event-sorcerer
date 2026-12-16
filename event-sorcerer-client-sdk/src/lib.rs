@@ -94,6 +94,19 @@
 //!   crate cannot read; each of those sends returns [`PublishError::BadReply`], and the give-up
 //!   is logged as a warning. An event whose own `es-positions` does not parse is refused with
 //!   `PublishError::MalformedPositions`, instead of having its header replaced.
+//! - `Apprentice::send_events` is synchronous: it appends to the window, sends upstream, and
+//!   awaits the upstream's answer before it returns. The window keeps events until they are
+//!   answered so that `drain` can send them again; it does not decouple the caller from the
+//!   upstream. `PublishError::BufferFull` therefore arises from concurrent sends, or from
+//!   unanswered events that failed sends left in the window.
+//! - Follow-on events and acks sent through `ApprenticeSubscription::ack`, `nack` and
+//!   `notify_to` go straight upstream, as the thin client does. They are not appended to the
+//!   window, get no `es-positions` entry from the apprentice's group, are not subject to
+//!   `BufferFull`, and are not kept for `drain`. A caller who needs ordering must await
+//!   `send_events` (and `drain` after a failure) before it acks, because an ack can reach the
+//!   upstream ahead of an earlier send that failed. A background drain, and ack and nack as
+//!   event builders, are tracked in
+//!   `issues/issue-01a27d22-b84d-71af-b9e6-3f72eb6df661-apprentice-background-drain-and-ack-builders.md`.
 //! - The bound has no default. `Connection::apprentice` takes the initial target bound, and
 //!   `Apprentice::set_target_bound` changes it. The smallest bound is 1: 0 is raised to 1.
 //!   Raising the target grows the window at once. Lowering it shrinks the window lazily: each

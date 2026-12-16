@@ -20,9 +20,11 @@ in the "Two tiers: thin client and apprentice" section of the
   positions never repeat after eviction.
 - Publishing appends locally, then drains upstream. An event is dropped
   on ack, never on send.
-- The bound is the retention knob. Evict-on-ack gives drain-and-forget
-  for high-rate publishers. A larger bound gives local projections, as
-  the admin UI's live views want.
+- The bound is the retention knob. Evict-on-ack releases answered
+  events promptly, but `send_events` is synchronous, so it does not
+  give drain-and-forget: the caller still waits for each answer. A
+  larger bound gives local projections, as the admin UI's live views
+  want.
 - Overflow policy: see "Decisions" below.
 - It supplies real `es-positions` entries, valid for the session only.
   Nobody can ever resolve one, because the upstream never dials a
@@ -76,8 +78,15 @@ Settled in the 2026-12-15 grill. No open questions remain.
 - Q: Does the ephemeral tier live in `event-sorcerer-client-sdk` or a wrapper crate? — A: Inside `event-sorcerer-client-sdk`, behind a new cargo feature `apprentice` (on by default). Rust's linker drops unreferenced code and no new dependencies are needed, so wire-only users pay no binary-size cost. The feature gives a hard guarantee anyway. No measurement needed.
 - Q: Publish-side and receive-side overflow (the two directions)? — A: Publish side fails the write with `BufferFull`. Receive side protects unread events, stops pulling for backpressure, evicts read events oldest-first, and reports `Lagged(n)` to cursors that lost events.
 - Q: Should the bound be constant? — A: No. Use `target_bound` and `current_bound`. Raising the target grows the buffer immediately. Lowering it shrinks lazily: each eviction decrements `current_bound` by 1 until it equals the target.
+- Q: Do `UnknownGroup` and `Other` refusals keep the event for retry? — A: No. They release the events, as answered; only `Internal` and `Unavailable` refusals leave events in the window for `drain`.
+- Q: Keep `PublishError` as `non_exhaustive`? — A: Yes, kept.
+- Q: Keep `Windowed::Lagged`? — A: Yes, kept.
+- Q: Is it acceptable that a held event delays a queued connection error? — A: Yes, accepted.
+- Q: Keep `send_events` synchronous? — A: Yes, for this PR. A background drain is tracked separately in `issues/issue-01a27d22-b84d-71af-b9e6-3f72eb6df661-apprentice-background-drain-and-ack-builders.md`.
 
 ## Follow-ups
+
+- `ApprenticeSubscription::ack`, `nack` and `notify_to` send follow-ons and acks straight upstream, bypassing the window: no window entry, no `es-positions` entry from the apprentice's group, no `BufferFull`, no retention for `drain`. An ack can therefore reach the upstream ahead of an earlier failed `send_events`. A background drain and ack/nack as event builders are tracked in `issues/issue-01a27d22-b84d-71af-b9e6-3f72eb6df661-apprentice-background-drain-and-ack-builders.md`.
 
 - The subscription protocol has no way to ask the server to pause a subscription (`vision.md` notes no flow control). The apprentice therefore stops reading its upstream `Subscription` queue when the window has no room, and unread events wait in that queue, which is unbounded memory, instead of being lost. A protocol-level pause or credit scheme would make the backpressure real.
 - `Lagged(n)` is reachable only for a cursor that starts after evictions (for example `Apprentice::local_cursor` after answered events were evicted), because a registered cursor's unread events are never evicted.
