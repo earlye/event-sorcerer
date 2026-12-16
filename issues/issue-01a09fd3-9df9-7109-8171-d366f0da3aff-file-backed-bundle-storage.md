@@ -212,7 +212,7 @@ where the filesystem would permit it. Reclaiming space inside a
 compact file is a rewrite-and-rename into a new generation, leaving
 the previous one until nothing references it — which is standard LSM
 compaction and composes with
-`issue-019f80ae-...-generational-archival.md` rather than competing
+`resolved-019f80ae-...-generational-archival.md` rather than competing
 with it.
 
 ## Costs
@@ -283,7 +283,7 @@ with it.
   node-local timing) arriving by a different route.
 - `issues/issue-01a08ebe-eea3-7d74-9f1a-31a16f9d4ca6-zero-copy-event-payload-path.md`
   — the copy costs this shape would remove on the demux path.
-- `issues/issue-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
+- `issues/resolved-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
   — generational rewrite, which the compact shape's space reclaim
   would reuse.
 

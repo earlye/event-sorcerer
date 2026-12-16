@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod checkpoint;
 mod demux;
 pub mod event_store;
@@ -7,6 +8,7 @@ pub mod registry;
 mod state_machine;
 mod turso_db;
 
+pub use archive::{ArchiveReport, ArchiveSettings};
 pub use event_store::StoredEvent;
 pub use log::LogStore;
 pub use state_machine::Link;

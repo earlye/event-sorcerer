@@ -36,6 +36,8 @@ use tokio::sync::Mutex;
 use tokio::sync::OwnedMutexGuard;
 use turso_core::LimboError;
 
+use crate::storage::archive::ArchiveSettings;
+
 /// Where a group's db lives: a live turso IO and a name that IO interprets.
 ///
 /// `name` is opaque to event-sorcerer — a filesystem path for `PlatformIO`, a map key for
@@ -57,6 +59,10 @@ use turso_core::LimboError;
 pub struct Storage {
     pub io: Arc<dyn turso_core::IO>,
     pub name: String,
+    /// Where this member keeps archived bundle bodies, and when it archives them. `None` means
+    /// the member has no archive: it never archives, and a read of an archived body is an error.
+    /// Member-local; see [`ArchiveSettings`].
+    pub archive: Option<ArchiveSettings>,
 }
 
 impl Storage {
@@ -64,7 +70,14 @@ impl Storage {
         Self {
             io,
             name: name.into(),
+            archive: None,
         }
+    }
+
+    /// This storage, with an archive at `settings`.
+    pub fn with_archive(mut self, settings: ArchiveSettings) -> Self {
+        self.archive = Some(settings);
+        self
     }
 }
 
@@ -263,7 +276,11 @@ fn connect(storage: &Storage) -> anyhow::Result<GroupDb> {
         let conn: Box<dyn Backend> = Box::new(conn);
         Ok(conn)
     });
-    Ok(GroupDb::new(Box::new(conn), connect))
+    Ok(GroupDb::new(
+        Box::new(conn),
+        connect,
+        storage.archive.clone().map(Arc::new),
+    ))
 }
 
 /// Per-connection settings, applied to every connection this module opens.
@@ -499,9 +516,15 @@ type Connect = Arc<dyn Fn() -> Result<Box<dyn Backend>, LimboError> + Send + Syn
 /// Reached through a [`Tx`], a [`Savepoint`] or a [`Read`], each of which holds the mutex.
 pub struct Conn {
     backend: Box<dyn Backend>,
+    archive: Option<Arc<ArchiveSettings>>,
 }
 
 impl Conn {
+    /// This member's archive settings, if it has an archive.
+    pub fn archive(&self) -> Option<&ArchiveSettings> {
+        self.archive.as_deref()
+    }
+
     /// Runs a raw statement.
     #[cfg(test)]
     pub fn execute(&self, statement: impl Statement) -> Result<(), LimboError> {
@@ -651,14 +674,23 @@ pub struct GroupDb {
     conn: Arc<Mutex<Conn>>,
     poison: Arc<Poison>,
     connect: Connect,
+    archive: Option<Arc<ArchiveSettings>>,
 }
 
 impl GroupDb {
-    fn new(backend: Box<dyn Backend>, connect: Connect) -> Self {
+    fn new(
+        backend: Box<dyn Backend>,
+        connect: Connect,
+        archive: Option<Arc<ArchiveSettings>>,
+    ) -> Self {
         Self {
-            conn: Arc::new(Mutex::new(Conn { backend })),
+            conn: Arc::new(Mutex::new(Conn {
+                backend,
+                archive: archive.clone(),
+            })),
             poison: Arc::new(Poison::default()),
             connect,
+            archive,
         }
     }
 
@@ -670,6 +702,7 @@ impl GroupDb {
             conn: self.conn.clone(),
             poison: self.poison.clone(),
             connect: self.connect.clone(),
+            archive: self.archive.clone(),
             consumer,
         }
     }
@@ -708,10 +741,16 @@ pub struct Handle {
     conn: Arc<Mutex<Conn>>,
     poison: Arc<Poison>,
     connect: Connect,
+    archive: Option<Arc<ArchiveSettings>>,
     consumer: &'static str,
 }
 
 impl Handle {
+    /// This member's archive settings, if it has an archive.
+    pub fn archive(&self) -> Option<&ArchiveSettings> {
+        self.archive.as_deref()
+    }
+
     /// Takes the mutex and issues `BEGIN`.
     pub async fn begin(&self) -> Result<Tx, LimboError> {
         Tx::begin(
@@ -738,7 +777,10 @@ impl Handle {
         self.poison.check()?;
         let backend = (self.connect)()?;
         backend.set_query_only(true);
-        let conn = Conn { backend };
+        let conn = Conn {
+            backend,
+            archive: self.archive.clone(),
+        };
         conn.control("BEGIN")?;
         Ok(View {
             conn,
@@ -1772,6 +1814,7 @@ mod tests {
                         "the fake opens no other connection".into(),
                     ))
                 }),
+                None,
             )
         }
     }

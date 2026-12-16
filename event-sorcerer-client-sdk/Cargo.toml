@@ -4,6 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["apprentice"]
+# The ephemeral apprentice tier: an in-memory local stream window in front of the wire client
+# (`Connection::apprentice`). Without it, this crate is the thin wire client only.
+apprentice = []
+
 # The thin wire client for a remote instance. It depends on the wire codec, never on the engine
 # (`event-sorcerer-sdk`), so that it does not compile turso or openraft.
 [dependencies]

@@ -44,7 +44,7 @@ event-sourced. If the window closes on an event before it's
 projected, that data is gone.
 
 **A deliberately-scoped, narrower reconsideration is tracked, not
-assumed to already comply with this:** `issue-019f80ae-...-generational-archival.md`
+assumed to already comply with this:** `resolved-019f80ae-...-generational-archival.md`
 proposes moving already-projected, explicitly never-evicted
 (`delete_after = NULL`) events to cold storage — not extending any
 TTL'd event's life, not a fallback anyone can rely on for

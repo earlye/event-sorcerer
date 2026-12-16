@@ -108,7 +108,7 @@ cutoff and making it authoritative is the change.
   the claim remains pinned in `turso-conformance`, but the event store
   is no longer the reason.
 - **`generational-archival` is left inconsistent with this and should
-  be reconciled.** `issue-019f80ae-...#grace-period` triggers archival on a
+  be reconciled.** `resolved-019f80ae-...#grace-period` triggers archival on a
   configurable grace period — a second non-log-anchored wall-clock
   mechanism that moves rows out of the active store. Whether it needs
   the same promotion depends on whether archived rows stay readable to
