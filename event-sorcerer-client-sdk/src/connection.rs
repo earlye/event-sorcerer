@@ -673,6 +673,11 @@ pub enum PublishError {
     /// The group rejected at least one event as it applied the entry. Only
     /// [`Published::into_result`] returns it, and [`Subscription::notify_to`] through it.
     Rejected(Published),
+    /// An apprentice's window is full of events that cannot be evicted yet: unacked published
+    /// events, and received events that a subscription has not read. Nothing was published or
+    /// kept. Retry after the window has drained, or raise the bound.
+    #[cfg(feature = "apprentice")]
+    BufferFull,
 }
 
 impl fmt::Display for PublishError {
@@ -697,6 +702,10 @@ impl fmt::Display for PublishError {
             PublishError::Refused(error) => write!(f, "the server refused the publish: {error}"),
             PublishError::BadReply(why) => write!(f, "the server's answer is unreadable: {why}"),
             PublishError::Connection(e) => e.fmt(f),
+            #[cfg(feature = "apprentice")]
+            PublishError::BufferFull => {
+                f.write_str("the local window is full of events that cannot be evicted yet")
+            }
         }
     }
 }

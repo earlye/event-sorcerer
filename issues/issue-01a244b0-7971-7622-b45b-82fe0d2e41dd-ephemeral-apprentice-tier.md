@@ -76,3 +76,8 @@ Settled in the 2026-12-15 grill. No open questions remain.
 - Q: Does the ephemeral tier live in `event-sorcerer-client-sdk` or a wrapper crate? — A: Inside `event-sorcerer-client-sdk`, behind a new cargo feature `apprentice` (on by default). Rust's linker drops unreferenced code and no new dependencies are needed, so wire-only users pay no binary-size cost. The feature gives a hard guarantee anyway. No measurement needed.
 - Q: Publish-side and receive-side overflow (the two directions)? — A: Publish side fails the write with `BufferFull`. Receive side protects unread events, stops pulling for backpressure, evicts read events oldest-first, and reports `Lagged(n)` to cursors that lost events.
 - Q: Should the bound be constant? — A: No. Use `target_bound` and `current_bound`. Raising the target grows the buffer immediately. Lowering it shrinks lazily: each eviction decrements `current_bound` by 1 until it equals the target.
+
+## Follow-ups
+
+- The subscription protocol has no way to ask the server to pause a subscription (`vision.md` notes no flow control). The apprentice therefore stops reading its upstream `Subscription` queue when the window has no room, and unread events wait in that queue, which is unbounded memory, instead of being lost. A protocol-level pause or credit scheme would make the backpressure real.
+- `Lagged(n)` is reachable only for a cursor that starts after evictions (for example `Apprentice::local_cursor` after answered events were evicted), because a registered cursor's unread events are never evicted.

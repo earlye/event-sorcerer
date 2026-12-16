@@ -238,6 +238,16 @@ impl<K: LogKind> LogEvent<K> {
         }
     }
 
+    /// The event with `entry` appended to its `es-positions`.
+    #[cfg(feature = "apprentice")]
+    pub(crate) fn with_position(mut self, entry: PositionEntry) -> LogEvent<K> {
+        let mut positions = self.positions().unwrap_or_default();
+        positions.push(entry);
+        let json = serde_json::to_string(&positions).expect("position entries serialize");
+        self.headers.set(wire::ES_POSITIONS, json);
+        self
+    }
+
     /// The event's kind.
     pub fn kind(&self) -> &K {
         &self.kind
@@ -335,6 +345,15 @@ impl Publishable {
         match self {
             Publishable::System(event) => event.topic(),
             Publishable::User(event) => event.topic(),
+        }
+    }
+
+    /// The event with `entry` appended to its `es-positions`.
+    #[cfg(feature = "apprentice")]
+    pub(crate) fn with_position(self, entry: PositionEntry) -> Publishable {
+        match self {
+            Publishable::System(event) => Publishable::System(event.with_position(entry)),
+            Publishable::User(event) => Publishable::User(event.with_position(entry)),
         }
     }
 

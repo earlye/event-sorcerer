@@ -1,10 +1,12 @@
 //! A thin client for a remote event-sorcerer instance, over the instance's one multiplexed
 //! WebSocket, `GET /ws/v1` (`docs/adr/0012-one-multiplexed-websocket-per-client.md`).
 //!
-//! It is the wire protocol and nothing more: it keeps no local log, supplies no `es-positions`
-//! entry of its own, and its publishes fail when the connection is down. It depends on
-//! `event-sorcerer-wire` for the codec, and never on the engine. This crate's documentation is the
-//! reference for its API; clients in other languages follow it.
+//! [`Connection`] is the thin tier: the wire protocol and nothing more. It keeps no local log,
+//! supplies no `es-positions` entry of its own, and its publishes fail when the connection is
+//! down. With the `apprentice` cargo feature (on by default), `Connection::apprentice` makes an
+//! `Apprentice`, the ephemeral apprentice tier described under "Apprentice" below. The crate
+//! depends on `event-sorcerer-wire` for the codec, and never on the engine. This crate's
+//! documentation is the reference for its API; clients in other languages follow it.
 //!
 //! # Connecting
 //!
@@ -68,6 +70,39 @@
 //! or nack names the subscription's consumer in the header `es-consumer`, and an ack raises that
 //! consumer's position to the acked event's. A nack does not move it.
 //!
+//! # Apprentice
+//!
+//! An `Apprentice` (feature `apprentice`) has the same `send_events`, `subscribe`,
+//! `subscribe_rows`, `ack` and `nack` as [`Connection`], and the caller picks the tier by which
+//! one it builds. It keeps an in-memory, bounded **window** of the events that it published and
+//! received, and acts as a session-scoped single-voter group of its own, under a UUIDv7 group id
+//! that it mints when it is made. Nothing survives the process.
+//!
+//! - Each window entry has a counter that only grows and is independent of the entry's place in
+//!   the window, so a position never repeats after an eviction.
+//! - Publishing appends to the window, then sends upstream. The event stays until the server
+//!   answers, never merely until it is sent. Each published event carries a real `es-positions`
+//!   entry (group, counter, part 0, topic, and both timestamps) that is valid for the session
+//!   only: nobody can resolve it, because the upstream never dials a client. A publish that
+//!   fails without an answer leaves its events in the window, and `Apprentice::drain` sends
+//!   them again.
+//! - The bound has no default. `Connection::apprentice` takes the initial target bound, and
+//!   `Apprentice::set_target_bound` changes it. Raising the target grows the window at once.
+//!   Lowering it shrinks the window lazily: each eviction lowers the current bound by one,
+//!   instead of freeing a slot, until the current bound equals the target.
+//! - Unacked published events are never evicted: a publish into a window full of them fails with
+//!   [`PublishError::BufferFull`]. Received events that a subscription has not yet read are never
+//!   evicted either: the apprentice stops reading that subscription's upstream queue until space
+//!   frees. Events that have been read, and published ones that the server answered, are evicted
+//!   oldest first.
+//! - A cursor that missed events that were already evicted when it started, such as a
+//!   `LocalCursor` made after published events were answered and evicted, gets
+//!   `Windowed::Lagged` with the number of events that it missed.
+//!
+//! The wire protocol has no way to ask the server to pause a subscription, so "stops reading"
+//! means that the apprentice stops taking events off the connection's queue for that
+//! subscription. They wait in that queue, in memory, which has no size limit.
+//!
 //! ```no_run
 //! use event_sorcerer_client_sdk as es;
 //! use futures::StreamExt;
@@ -100,11 +135,23 @@
 //! # }
 //! ```
 
+#[cfg(feature = "apprentice")]
+mod apprentice;
 mod connection;
 mod event;
 mod kind;
 mod protocol;
 
+#[cfg(feature = "apprentice")]
+pub use apprentice::Apprentice;
+#[cfg(feature = "apprentice")]
+pub use apprentice::ApprenticeSubscription;
+#[cfg(feature = "apprentice")]
+pub use apprentice::LocalCursor;
+#[cfg(feature = "apprentice")]
+pub use apprentice::LocalItem;
+#[cfg(feature = "apprentice")]
+pub use apprentice::Windowed;
 pub use connection::check_instance_url;
 pub use connection::connect;
 pub use connection::ConnectError;
