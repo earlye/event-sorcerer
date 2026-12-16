@@ -86,3 +86,14 @@ further right now.
   headers? — A: Every message, on HTTP and WebSocket alike, is a MIME
   document (`vision.md` around line 2122), so a warning is an ordinary
   per-message MIME header.
+- Q: How are aggregates and "max deflection > length / 240" written? — A:
+  Aggregates are `_max`, `_min`, `_sum`, `_avg` over an array of numbers,
+  each taking a comparison; an aggregate of an empty array is `null` and
+  never matches. Comparisons are against constants only: `_ref` and
+  arithmetic are out of the first version, because they require defining
+  what a reference is relative to (entry root or array element). The
+  caller computes the constant, or the producer stores a derived field.
+  Example: with `length / 240 = 0.25`,
+  `(where: {absDeflection: {_max: {_gt: 0.25}}})`. No `_abs` operator;
+  producers store `absDeflection`. Deferred to
+  `issue-01a27ab3-5c20-7a41-9d38-0e6b1f7c4a52-query-filter-field-references-and-arithmetic.md`.
