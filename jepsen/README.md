@@ -102,6 +102,11 @@ The workflow also runs on every push to a pull request, with the default
 600 second limit. A newer push to the same PR cancels the run in progress.
 It is still not a required check.
 
+Anonymous Docker Hub pulls from a shared GitHub runner can fail with HTTP 429.
+When the repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` are set, the
+workflow logs in before it builds. Use a token with read-only access to public
+repositories. Without the secrets, such as on a fork PR, it pulls anonymously.
+
 Any nonzero exit code of `just jepsen` fails the job, including `UNKNOWN`.
 
 The first run on an x86_64 runner is untested, because every local run so far
