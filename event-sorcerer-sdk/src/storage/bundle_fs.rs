@@ -89,6 +89,13 @@ impl BundleFs for PosixFs {
             .read(true)
             .write(true)
             .open(self.dir.join(name))?;
+        let file_len = file.metadata()?.len();
+        let within = start
+            .checked_add(bytes.len() as u64)
+            .is_some_and(|end| end <= file_len);
+        if !within {
+            return Err(past_the_end(name));
+        }
         file.seek(SeekFrom::Start(start))?;
         file.write_all(bytes)?;
         file.sync_all()
