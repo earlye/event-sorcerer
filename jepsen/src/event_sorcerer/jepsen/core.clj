@@ -1,8 +1,9 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined, and the
+  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and event-sorcerer.jepsen.clock, and the
   checks in event-sorcerer.jepsen.checker. Run it with `just jepsen`."
   (:require [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
+            [event-sorcerer.jepsen.clock :as es-clock]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
             [jepsen.checker :as checker]
@@ -25,7 +26,7 @@
   (let [db  (es-db/db)
         fault-opts {:db        db
                     :interval  (:nemesis-interval opts)
-                    :faults    #{:partition :kill :pause}
+                    :faults    #{:partition :kill :pause :clock}
                     ;; Partition the leader, one node or a majority. Aiming only at the leader
                     ;; does nothing while a kill or pause has left no reachable leader. Kill and
                     ;; pause either a random node or the leader.
@@ -35,7 +36,8 @@
         ;; Not nc/nemesis-package: it always composes the file-corruption nemesis, whose setup
         ;; downloads an x86_64 bitflip binary onto every node even when that fault is disabled.
         pkg (nc/compose-packages [(nc/partition-package fault-opts)
-                                  (nc/db-package fault-opts)])]
+                                  (nc/db-package fault-opts)
+                                  (es-clock/clock-package fault-opts)])]
     (merge tests/noop-test
            opts
            {:name      "event-sorcerer"
