@@ -28,8 +28,9 @@ the client sends the event again with the same `es-id`.
 - partition the leader from the other two nodes, then heal the partition;
 - pause a random node or the leader with SIGSTOP, then resume it;
 - skew the wall clock of one node, a majority or all nodes, then reset it.
-  Each skewed node gets its own jump forward or backward (5 seconds to 1 day)
-  or its own drift (a clock running at 0.5, 2 or 10 times real speed).
+  Each operation picks one kind of skew for all of its target nodes: a jump
+  forward or backward (5 seconds to 1 day) or a drift (a clock running at 0.5,
+  2 or 10 times real speed). Each target node draws its own size or rate.
 
 **Clock fault.** `jepsen.nemesis.time` sets a node's clock with
 `clock_settime`. That does not work here, because the node containers share the

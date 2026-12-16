@@ -1,6 +1,6 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and event-sorcerer.jepsen.clock, and the
-  checks in event-sorcerer.jepsen.checker. Run it with `just jepsen`."
+  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and
+  event-sorcerer.jepsen.clock, and the checks in event-sorcerer.jepsen.checker. Run it with `just jepsen`."
   (:require [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
             [event-sorcerer.jepsen.clock :as es-clock]
