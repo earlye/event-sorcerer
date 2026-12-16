@@ -81,7 +81,7 @@ use crate::topic::RecalcMode;
 ///
 /// `es_bundles` has one row for each applied bundle, keyed by log index, and the bundle's bytes
 /// as they were logged are in a file named for that index
-/// (`crate::storage::bundle_files`, `docs/adr/0028-hot-bundle-bytes-live-in-files.md`). The row
+/// (`crate::storage::bundle_files`, `docs/adr/0029-hot-bundle-bytes-live-in-files.md`). The row
 /// holds only the `unstored_*` metadata of [`BundleRow`]. `es_events` points into the bytes:
 /// `part_start`, `body_start` and `part_end` are the event's [`PartSpan`] within them. An event's
 /// body is read from there, so the bytes are stored once, and the parsed `headers` beside them are
@@ -833,7 +833,7 @@ pub fn read_bundle(conn: &Conn, log_index: u64) -> Result<Option<BundleRow>, Lim
 /// record it in `es_pending_scrub`. Reads apply the recorded ranges from the moment this
 /// transaction commits, so a purged range is unreadable through the store at once, and
 /// [`archive::sweep_shreds`] overwrites it with [`SHRED_BYTE`] in the bundle's file afterwards
-/// (ADR 0028). The sweep is eventual and best-effort: a purge is made after sensitive data has
+/// (ADR 0029). The sweep is eventual and best-effort: a purge is made after sensitive data has
 /// already leaked, so prompt cleanup matters more than atomicity.
 ///
 /// The bundle must have a row, because an event is stored at `log_index`. A missing row is a

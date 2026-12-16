@@ -1938,7 +1938,7 @@ mod tests {
         assert_eq!(rows[1].topic, "beta");
     }
 
-    /// The bundle's file is written before the transaction commits (ADR 0028). A crash in between
+    /// The bundle's file is written before the transaction commits (ADR 0029). A crash in between
     /// leaves the file and no rows, and applying the same entry again writes the same bytes.
     #[test]
     fn replaying_an_entry_whose_transaction_was_lost_writes_the_same_file() {

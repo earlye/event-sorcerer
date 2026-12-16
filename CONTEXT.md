@@ -317,7 +317,7 @@ stored in it and the retention for its unstored
 parts (the group config key `unstored-part-retention`, an ISO 8601 duration) has
 passed or is unset
 (`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`,
-`docs/adr/0028-hot-bundle-bytes-live-in-files.md`). Its body can move to an **Archive** file, which
+`docs/adr/0029-hot-bundle-bytes-live-in-files.md`). Its body can move to an **Archive** file, which
 unlinks the **Bundle file**.
 
 **Bundle file**:
@@ -330,9 +330,9 @@ the group db's `io` and `name`: members may keep their files on
 different media, and nothing replicated records where one is.
 A checkpoint pins the bundle files it streams, in memory, until it
 ends; a pinned file is neither unlinked nor scrubbed
-(`docs/adr/0028-hot-bundle-bytes-live-in-files.md`).
+(`docs/adr/0029-hot-bundle-bytes-live-in-files.md`).
 _Avoid_: "hot column" (retired — the bytes were a blob column of
-`es_bundles` until ADR 0028)
+`es_bundles` until ADR 0029)
 
 **Sweep**:
 The step that overwrites, in **Bundle file**s and **Archive** files, the

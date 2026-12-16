@@ -15,7 +15,7 @@ Settled while grilling
 `issues/resolved/resolved-01a23226-50a9-7220-a3d2-0fcd0406c803-retain-raw-mime-bytes.md`
 (2026-12-04).
 
-> **Amended by ADR 0028 (2026-12-15).** The bytes of a bundle are now a
+> **Amended by ADR 0029 (2026-12-15).** The bytes of a bundle are now a
 > file named by its log index, not a blob of `es_bundles`, and a purge
 > records the range in `es_pending_scrub` in the purge's transaction
 > while a sweep overwrites it in the file afterwards. Reads apply the

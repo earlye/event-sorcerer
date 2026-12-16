@@ -23,7 +23,7 @@ become possible without a schema change.
   commits. The grill proposed doing this before the transaction began;
   the implementation does it inside `apply()`'s transaction, at the end
   of the entry's demux, because the bytes are final only once every part,
-  purge and retention rule has applied (ADR 0028). The commit still
+  purge and retention rule has applied (ADR 0029). The commit still
   comes after the durable file. A crash before the commit leaves a file
   with no rows; replaying `apply()` for that index writes identical
   bytes, so the write is idempotent. One file create and two fsyncs per

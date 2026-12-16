@@ -7,7 +7,7 @@ file holds a body, and `apply()` never reads an archived body. Which
 bundles are archived, when, and where the files live are choices of the
 member.
 
-> **Amended by ADR 0028 (2026-12-15).** The hot tier is now a file per
+> **Amended by ADR 0029 (2026-12-15).** The hot tier is now a file per
 > bundle, not the `es_bundles.bytes` column, and `es_archive_shreds` is
 > now `es_pending_scrub`, which also records the purges of hot files.
 > Decisions 3, 4, 5 and 7 below say what changed.
@@ -125,7 +125,7 @@ nothing replicated depends on it.
   is the entry point, and the host decides when to call it. The reference
   server does not set an archive directory. The scrub sweep is scheduled:
   `EventSorcererNode` runs `sweep_bundle_files` every few seconds
-  (ADR 0028).
+  (ADR 0029).
 - **The db has two more tables.** A db from before this change is
   refused as an older layout, with no migration, because nothing is
   deployed (the same stance as ADR 0026, decision 7).

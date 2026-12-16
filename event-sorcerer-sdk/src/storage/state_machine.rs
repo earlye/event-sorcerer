@@ -8,7 +8,7 @@
 //! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
 //! logged in a file named for its log index, and each event points into them by byte range, so
 //! the bytes outlive the log's compaction for as long as an event stored in them lives
-//! (`docs/adr/0028-hot-bundle-bytes-live-in-files.md`). A purge records an evicted event's range
+//! (`docs/adr/0029-hot-bundle-bytes-live-in-files.md`). A purge records an evicted event's range
 //! in `es_pending_scrub` in the same transaction that deletes its row, and a sweep overwrites it in
 //! the file afterwards. The parts that never
 //! became events are overwritten when the entry is applied, unless the group sets a retention

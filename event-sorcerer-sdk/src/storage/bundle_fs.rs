@@ -1,5 +1,5 @@
 //! The `fs` of a group's storage: the operations that hot bundle files need and `turso_core::IO`
-//! does not offer (`docs/adr/0028-hot-bundle-bytes-live-in-files.md`).
+//! does not offer (`docs/adr/0029-hot-bundle-bytes-live-in-files.md`).
 //!
 //! It is a flat namespace of files, so a name never holds a separator. Like the group db's `io`
 //! and `name`, it is per member and never replicated: members may keep their bundle files on

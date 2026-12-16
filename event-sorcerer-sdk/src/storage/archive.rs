@@ -1,6 +1,6 @@
 //! The archive: the cold tier of bundle storage, a member-local copy of bundle bodies that have
 //! left their hot files (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`,
-//! `docs/adr/0028-hot-bundle-bytes-live-in-files.md`).
+//! `docs/adr/0029-hot-bundle-bytes-live-in-files.md`).
 //!
 //! An archive step packs the whole body of an eligible bundle out of its hot file and into an
 //! append-only file, then unlinks the hot file. It moves bytes and never rows: `es_events` is
@@ -659,7 +659,7 @@ async fn move_into(
 ///
 /// This is the one sweep for both tiers, run in a transaction of its own
 /// ([`sweep_shreds`]) and when a db is opened, which replays whatever a crash left. It is
-/// eventual and best-effort (ADR 0028): a purge is made after sensitive data has already leaked,
+/// eventual and best-effort (ADR 0029): a purge is made after sensitive data has already leaked,
 /// so it matters that the sweep runs promptly and not that it is atomic with the purge. Scrubbing
 /// a range again changes nothing.
 ///
