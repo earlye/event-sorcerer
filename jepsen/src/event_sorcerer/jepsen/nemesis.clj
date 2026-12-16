@@ -40,7 +40,7 @@
                         (n/complete-grudge [[leader] others]))
       :isolate-leader-follower (let [[leader others] (leader-and-followers db test)]
                                  (n/complete-grudge [[leader (first others)] (rest others)]))
-      :bridge (n/bridge nodes))))
+      :bridge (n/bridge (shuffle nodes)))))
 
 (defn nemesis
   "Handles :start-shape, whose value is a shape, and :stop-shape, which heals the network."
