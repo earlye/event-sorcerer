@@ -56,6 +56,11 @@ jobs:
           case "$TIME_LIMIT" in
             ''|*[!0-9]*) echo "time_limit must be a whole number of seconds" >&2; exit 1 ;;
           esac
+      # The nodes' iptables is the legacy one, and it needs the host kernel's
+      # filter table. A fresh GitHub-hosted runner has not loaded the module,
+      # which made the nemesis fail with "Table does not exist".
+      - name: Load the iptables kernel modules
+        run: sudo -n modprobe -a ip_tables iptable_filter || echo "could not load the iptables modules; continuing"
       # Exit codes of `just jepsen`. Every nonzero code fails this step and
       # so the job:
       #   0    PASS.
