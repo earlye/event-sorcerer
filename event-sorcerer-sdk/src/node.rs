@@ -452,6 +452,21 @@ impl EventSorcererNode {
             return self.submit_bypassed(bundle, message.len()).await;
         }
         let stamps = self.stamps().await?;
+        // JEPSEN-VALIDATION: deliberate bug, reverted in the next commit
+        static PUBLISHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if PUBLISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 20 == 19 {
+            return Ok(AppResponse {
+                index: 1,
+                ingested_at: Some(0),
+                parts: (0..bundle.parts.len() as u32)
+                    .map(|part| crate::types::PartOutcome {
+                        part,
+                        outcome: crate::types::Outcome::Applied,
+                        stored: true,
+                    })
+                    .collect(),
+            });
+        }
         self.propose(bundle::prepend_headers(&stamps, message))
             .await
     }
