@@ -26,9 +26,10 @@
         fault-opts {:db        db
                     :interval  (:nemesis-interval opts)
                     :faults    #{:partition :kill :pause}
-                    ;; Partition the leader from the other two. Kill and pause either a random
-                    ;; node or the leader.
-                    :partition {:targets [:primaries]}
+                    ;; Partition the leader, one node or a majority. Aiming only at the leader
+                    ;; does nothing while a kill or pause has left no reachable leader. Kill and
+                    ;; pause either a random node or the leader.
+                    :partition {:targets [:primaries :one :majority]}
                     :kill      {:targets [:one :primaries]}
                     :pause     {:targets [:one :primaries]}}
         ;; Not nc/nemesis-package: it always composes the file-corruption nemesis, whose setup
