@@ -59,3 +59,13 @@ further right now.
   now to what `q` could express. This replaces the `?query=` name in
   `vision.md`, which is to be updated. The subscribe filter in a WebSocket
   message uses the same two forms.
+- Q: How does a filter behave on nested, missing, mismatched, or array
+  fields? — A: A nested object recurses, for both `where` and selection. A
+  missing field counts as `null`: `_is_null: true` matches it and every
+  other operator does not. A type mismatch (such as `_gt: 2` against a
+  string) is a non-match, not an error, and the response carries a warning
+  header. Invalid queries (unknown operator, non-object `where`, syntax
+  error) are rejected before evaluation. Arrays must be supported from the
+  first production version, not deferred: the first real user is a
+  structural-analysis system where in-member stress checks are arrays of
+  result values. Array semantics are still to be settled.
