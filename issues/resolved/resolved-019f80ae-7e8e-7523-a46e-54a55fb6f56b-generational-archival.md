@@ -98,3 +98,61 @@ completion signal. Not resolved here.
 - `issues/resolved/resolved-019f80ab-...-events-evict-immediately.md` — related
   but opposite-direction concern: getting rid of data faster, not
   keeping it longer.
+
+## Grill Log
+
+### 2026-12-15
+
+- Q: The issue assumes file-backed generational bundle storage, but
+  `file-backed-bundle-storage` is an unimplemented exploratory plan; bodies
+  live in the `es_bundles.bytes` column today (no compact files, offset
+  index, or generations in code). What should this issue deliver? — A:
+  Narrow it to what can ship now: a member-local archive step moving
+  never-TTL bundle bodies out of `es_bundles.bytes` into an archive file,
+  leaving `es_events` rows untouched, triggered by a per-member grace
+  period, with body resolution checking the hot column then the archive.
+  Does not depend on `file-backed-bundle-storage`; that issue's format
+  replaces this one's if it lands later.
+- Q: When is a bundle's body eligible for archival, given a bundle can
+  hold parts with different TTLs? — A: Whole bundles only (ADR 0016 keeps
+  bundles as logged). Eligible when no live TTL'd part remains (every
+  part is never-TTL, tombstoned, or purged) and the grace period has
+  elapsed since the bundle's `log_index` was applied. Mixed bundles stay
+  hot until their TTL'd parts expire. Per-part splitting rejected: it
+  needs a split `es_bundles.bytes` representation, contradicting ADR 0016.
+- Q: Grace-period setting and archive file format? — A: Accepted as
+  proposed (see "Decided design" below). User added: every entry should
+  carry a `content-size: {value}`. Finding: the wire frame already
+  requires `Content-Length` on every part (`network/frame.rs`, rejected if
+  absent or if it disagrees with the digest), and no `content-size`
+  header exists. Interpreted as that same header; no new header added.
+  The archive record `length` field is consistent with it.
+
+## Decided design (post-grill; supersedes "the proposal" above where they differ)
+
+- **Scope.** Member-local archive of never-TTL bundle bodies. Does not
+  depend on `file-backed-bundle-storage`; its format replaces this one if
+  it lands. Bodies live today in `es_bundles.bytes`.
+- **Moves bytes, never rows.** `es_events` rows are untouched, and no
+  column records which archive file holds a body.
+- **Eligibility.** Whole bundles only. A bundle is eligible when no live
+  TTL'd part remains (every part is never-TTL, tombstoned, or purged) and
+  the grace period has elapsed since the bundle's `log_index` was applied.
+  This never extends the life of a TTL'd event.
+- **Setting.** Per-member storage setting `archive_after`, an ISO 8601
+  duration (ADR 0026); null or absent means archival is off (the
+  default). Not replicated group config.
+- **"Already projected".** Resolved as the grace period, not a cursor
+  registry; relies on `vision.md`'s "projectors stay ahead of TTL".
+- **Archive file.** Append-only, one per run, named
+  `archive-<first_log_index>-<last_log_index>.bundles`: records of
+  `log_index`, length, bytes, then a footer index `log_index → offset`.
+  Write and fsync the file, then in one transaction set
+  `es_bundles.bytes` to NULL for the archived rows and record them in the
+  member-local, non-replicated table `es_archive_index (log_index → file)`.
+  A crash before the transaction leaves a harmless duplicate copy.
+- **Reads.** A body-resolution function checks the hot column, then the
+  archive. A missing archive file is an error to the caller, never inside
+  `apply()`. `apply()` reads bodies only from the entry it is applying;
+  add a test for that rule.
+- **Docs.** Add ADR 0027 and `CONTEXT.md` terms (archive, archived body).

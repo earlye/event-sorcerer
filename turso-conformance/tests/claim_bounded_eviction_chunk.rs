@@ -216,7 +216,7 @@ const DESC_ID_INDEX: Option<&str> = Some("delete_after, id DESC");
 
 /// `delete_after` is deliberately **nullable**, matching the production column:
 /// `delete_after = NULL` is the design's never-evict marker, and
-/// `issue-019f80ae-...-generational-archival.md` now leans on it too, since a
+/// `resolved-019f80ae-...-generational-archival.md` now leans on it too, since a
 /// bytes-only archive keeps the row with `delete_after = NULL`.
 ///
 /// This is fixture realism, **not** a pinned turso claim, and the distinction

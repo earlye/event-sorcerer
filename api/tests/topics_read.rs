@@ -130,11 +130,15 @@ impl Server {
 }
 
 /// The `es-*` headers and `content-type` of a response, which is everything the envelope
-/// carries in headers. Transport headers such as `date` and `content-length` are left out.
+/// carries in headers. Transport headers such as `date` and `content-length` are left out, and so
+/// are the reserved `es-meta-` headers, which are bookkeeping and not envelope.
 fn envelope_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     let mut out: Vec<_> = headers
         .iter()
-        .filter(|(name, _)| name.as_str().starts_with("es-") || name.as_str() == "content-type")
+        .filter(|(name, _)| {
+            name.as_str().starts_with("es-") && !name.as_str().starts_with("es-meta-")
+                || name.as_str() == "content-type"
+        })
         .map(|(name, value)| {
             (
                 name.as_str().to_string(),

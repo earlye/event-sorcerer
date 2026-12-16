@@ -70,7 +70,7 @@ independent sibling issues (may get consolidated later):
 - `resolved-019f80ab-...-events-evict-immediately.md` (new — deferred
   placeholder, surfaced while grilling global-per-group-event-store's
   retroactive-TTL/compliance-eviction design)
-- `issue-019f80ae-...-generational-archival.md` (new — deferred
+- `resolved-019f80ae-...-generational-archival.md` (new — deferred
   placeholder, a deliberately-scoped reconsideration of the
   windowed-event-sourcing/no-tiered-storage stance for never-evicted
   events specifically)

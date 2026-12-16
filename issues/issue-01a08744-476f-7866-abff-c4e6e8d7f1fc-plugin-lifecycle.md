@@ -257,7 +257,7 @@ Owned jointly with `event-bundle-mechanism`, which owns the bundle half.
 - `issues/resolved/resolved-019f80ab-...-events-evict-immediately.md` —
   `events.gc_requested`, the sibling instance of promoting a local
   maintenance operation into a replicated event.
-- `issues/issue-019f80ae-...-generational-archival.md` — the
+- `issues/resolved-019f80ae-...-generational-archival.md` — the
   never-TTL/eternal-history population that needs genesis replay, hence
   multi-fingerprint plugins.
 - `issues/resolved-019f67cd-...-per-group-storage-layout.md` — Atomic-tier
