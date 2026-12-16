@@ -1,0 +1,625 @@
+use event_sorcerer_query_graphql::{Query, QueryError, MAX_TEXT_BYTES};
+use serde_json::{json, Value};
+
+fn matches(text: &str, entry: Value) -> bool {
+    Query::parse(text).unwrap().matches(&entry).value
+}
+
+fn select(text: &str, entry: Value) -> Value {
+    Query::parse(text).unwrap().select(&entry).value
+}
+
+fn error(text: &str) -> QueryError {
+    Query::parse(text).unwrap_err()
+}
+
+fn warnings(text: &str, entry: Value) -> Vec<(String, String)> {
+    Query::parse(text)
+        .unwrap()
+        .matches(&entry)
+        .warnings
+        .into_iter()
+        .map(|w| (w.path, w.message))
+        .collect()
+}
+
+// Query forms
+
+#[test]
+fn an_empty_query_matches_everything_and_selects_the_whole_entry() {
+    let entry = json!({"a": 1});
+    let query = Query::parse("").unwrap();
+    assert!(query.matches(&entry).value);
+    assert_eq!(query.select(&entry).value, entry);
+}
+
+#[test]
+fn a_filter_only_query_selects_the_whole_entry() {
+    let entry = json!({"a": 1, "b": 2});
+    assert_eq!(select("(where: {a: 1})", entry.clone()), entry);
+}
+
+#[test]
+fn a_selection_only_query_matches_everything() {
+    assert!(matches("{ a }", json!({"a": 1})));
+}
+
+#[test]
+fn the_document_form_accepts_what_the_short_form_can_express() {
+    let entry = json!({"status": "open", "id": 1, "name": "x", "other": true});
+    for text in [
+        r#"{ entries(where: {status: "open"}) { id name } }"#,
+        r#"query { entries(where: {status: "open"}) { id name } }"#,
+        r#"query Open { entries(where: {status: "open"}) { id name } }"#,
+    ] {
+        let query = Query::parse_document(text).unwrap();
+        assert!(query.matches(&entry).value);
+        assert_eq!(query.select(&entry).value, json!({"id": 1, "name": "x"}));
+    }
+}
+
+// Filter operators
+
+#[test]
+fn bare_value_means_eq_and_several_keys_mean_and() {
+    let entry = json!({"status": "open", "n": 2});
+    assert!(matches(r#"(where: {status: "open"})"#, entry.clone()));
+    assert!(!matches(r#"(where: {status: "closed"})"#, entry.clone()));
+    assert!(matches(r#"(where: {status: "open", n: 2})"#, entry.clone()));
+    assert!(!matches(r#"(where: {status: "open", n: 3})"#, entry));
+}
+
+#[test]
+fn eq_and_neq() {
+    let entry = json!({"n": 2, "s": "x", "b": true});
+    assert!(matches("(where: {n: {_eq: 2}})", entry.clone()));
+    assert!(matches("(where: {n: {_eq: 2.0}})", entry.clone()));
+    assert!(!matches("(where: {n: {_neq: 2}})", entry.clone()));
+    assert!(matches(r#"(where: {s: {_neq: "y"}})"#, entry.clone()));
+    assert!(matches("(where: {b: {_eq: true}})", entry.clone()));
+    assert!(!matches("(where: {b: {_eq: false}})", entry));
+}
+
+#[test]
+fn ordering_operators_on_numbers_and_strings() {
+    let entry = json!({"n": 5, "s": "b"});
+    assert!(matches("(where: {n: {_gt: 4}})", entry.clone()));
+    assert!(!matches("(where: {n: {_gt: 5}})", entry.clone()));
+    assert!(matches("(where: {n: {_gte: 5}})", entry.clone()));
+    assert!(matches("(where: {n: {_lt: 5.5}})", entry.clone()));
+    assert!(!matches("(where: {n: {_lt: 5}})", entry.clone()));
+    assert!(matches("(where: {n: {_lte: 5}})", entry.clone()));
+    assert!(matches("(where: {n: {_gt: 1, _lt: 9}})", entry.clone()));
+    assert!(matches(
+        r#"(where: {s: {_gt: "a", _lt: "c"}})"#,
+        entry.clone()
+    ));
+    assert!(!matches(r#"(where: {s: {_gt: "b"}})"#, entry));
+}
+
+#[test]
+fn in_and_nin() {
+    let entry = json!({"s": "open"});
+    assert!(matches(
+        r#"(where: {s: {_in: ["open", "new"]}})"#,
+        entry.clone()
+    ));
+    assert!(!matches(r#"(where: {s: {_in: ["done"]}})"#, entry.clone()));
+    assert!(!matches(r#"(where: {s: {_in: []}})"#, entry.clone()));
+    assert!(matches(r#"(where: {s: {_nin: ["done"]}})"#, entry.clone()));
+    assert!(!matches(r#"(where: {s: {_nin: ["open"]}})"#, entry.clone()));
+    assert!(matches(r#"(where: {s: {_nin: []}})"#, entry));
+}
+
+#[test]
+fn is_null() {
+    assert!(matches(
+        "(where: {a: {_is_null: true}})",
+        json!({"a": null})
+    ));
+    assert!(matches("(where: {a: {_is_null: true}})", json!({})));
+    assert!(!matches("(where: {a: {_is_null: true}})", json!({"a": 1})));
+    assert!(matches("(where: {a: {_is_null: false}})", json!({"a": 1})));
+    assert!(!matches("(where: {a: {_is_null: false}})", json!({})));
+}
+
+#[test]
+fn and_or_not() {
+    let entry = json!({"a": 1, "b": 2});
+    assert!(matches("(where: {_and: [{a: 1}, {b: 2}]})", entry.clone()));
+    assert!(!matches("(where: {_and: [{a: 1}, {b: 3}]})", entry.clone()));
+    assert!(matches("(where: {_or: [{a: 9}, {b: 2}]})", entry.clone()));
+    assert!(!matches("(where: {_or: [{a: 9}, {b: 9}]})", entry.clone()));
+    assert!(matches("(where: {_not: {a: 9}})", entry.clone()));
+    assert!(!matches("(where: {_not: {a: 1}})", entry.clone()));
+    assert!(matches("(where: {a: {_not: {_eq: 9}}})", entry));
+}
+
+#[test]
+fn nested_objects_recurse_in_where() {
+    let entry = json!({"a": {"b": {"c": 3}}});
+    assert!(matches("(where: {a: {b: {c: 3}}})", entry.clone()));
+    assert!(matches("(where: {a: {b: {c: {_gt: 2}}}})", entry.clone()));
+    assert!(!matches("(where: {a: {b: {c: 4}}})", entry));
+}
+
+// Missing fields and type mismatches
+
+#[test]
+fn a_missing_field_is_null_and_only_is_null_matches_it() {
+    let entry = json!({});
+    assert!(!matches("(where: {a: 1})", entry.clone()));
+    assert!(!matches("(where: {a: {_neq: 1}})", entry.clone()));
+    assert!(!matches("(where: {a: {_nin: [1]}})", entry.clone()));
+    assert!(!matches("(where: {a: {_some: {_eq: 1}}})", entry.clone()));
+    assert!(!matches("(where: {a: {_every: {_eq: 1}}})", entry.clone()));
+    assert!(matches(
+        "(where: {a: {b: {_is_null: true}}})",
+        entry.clone()
+    ));
+    assert!(warnings("(where: {a: {_neq: 1}})", entry).is_empty());
+}
+
+#[test]
+fn a_type_mismatch_is_a_non_match_with_a_warning() {
+    let found = warnings("(where: {a: {_gt: 2}})", json!({"a": "x"}));
+    assert_eq!(
+        found,
+        vec![(
+            "a".to_owned(),
+            "cannot compare string with number".to_owned()
+        )]
+    );
+    assert!(!matches("(where: {a: {_gt: 2}})", json!({"a": "x"})));
+    assert!(!matches("(where: {a: {_neq: 2}})", json!({"a": "x"})));
+    assert!(!matches(
+        r#"(where: {a: {_in: [1, 2]}})"#,
+        json!({"a": "x"})
+    ));
+    assert_eq!(
+        warnings(r#"(where: {a: {_nin: [1]}})"#, json!({"a": "x"})).len(),
+        1
+    );
+}
+
+#[test]
+fn a_nested_mismatch_warns_with_the_full_path() {
+    let found = warnings("(where: {a: {b: 1}})", json!({"a": "x"}));
+    assert_eq!(
+        found,
+        vec![("a".to_owned(), "cannot read field `b` of string".to_owned())]
+    );
+    let found = warnings("(where: {a: {b: {c: 1}}})", json!({"a": {"b": "x"}}));
+    assert_eq!(found[0].0, "a.b");
+}
+
+#[test]
+fn a_matching_evaluation_has_no_warnings() {
+    assert!(warnings("(where: {a: 1})", json!({"a": 1})).is_empty());
+}
+
+// Arrays
+
+#[test]
+fn some_every_none_on_arrays_of_objects() {
+    let entry = json!({"items": [{"n": 1}, {"n": 2}]});
+    assert!(matches(
+        "(where: {items: {_some: {n: {_gt: 1}}}})",
+        entry.clone()
+    ));
+    assert!(!matches(
+        "(where: {items: {_some: {n: {_gt: 2}}}})",
+        entry.clone()
+    ));
+    assert!(matches(
+        "(where: {items: {_every: {n: {_gt: 0}}}})",
+        entry.clone()
+    ));
+    assert!(!matches(
+        "(where: {items: {_every: {n: {_gt: 1}}}})",
+        entry.clone()
+    ));
+    assert!(matches("(where: {items: {_none: {n: 5}}})", entry.clone()));
+    assert!(!matches("(where: {items: {_none: {n: 2}}})", entry));
+}
+
+#[test]
+fn quantifiers_on_arrays_of_scalars_take_a_comparison() {
+    let entry = json!({"tags": ["a", "b"]});
+    assert!(matches(
+        r#"(where: {tags: {_some: {_eq: "a"}}})"#,
+        entry.clone()
+    ));
+    assert!(!matches(
+        r#"(where: {tags: {_some: {_eq: "z"}}})"#,
+        entry.clone()
+    ));
+    assert!(matches(
+        r#"(where: {tags: {_every: {_in: ["a", "b", "c"]}}})"#,
+        entry.clone()
+    ));
+    assert!(matches(r#"(where: {tags: {_none: {_eq: "z"}}})"#, entry));
+}
+
+#[test]
+fn empty_arrays_follow_the_vacuous_truth_rules() {
+    let entry = json!({"tags": []});
+    assert!(!matches(
+        "(where: {tags: {_some: {_eq: 1}}})",
+        entry.clone()
+    ));
+    assert!(matches(
+        "(where: {tags: {_every: {_eq: 1}}})",
+        entry.clone()
+    ));
+    assert!(matches("(where: {tags: {_none: {_eq: 1}}})", entry));
+}
+
+#[test]
+fn size_takes_a_comparison() {
+    let entry = json!({"tags": ["a", "b"]});
+    assert!(matches("(where: {tags: {_size: {_eq: 2}}})", entry.clone()));
+    assert!(matches("(where: {tags: {_size: {_gt: 1}}})", entry.clone()));
+    assert!(!matches("(where: {tags: {_size: {_eq: 0}}})", entry));
+    assert!(matches(
+        "(where: {tags: {_size: {_eq: 0}}})",
+        json!({"tags": []})
+    ));
+}
+
+#[test]
+fn a_plain_comparison_on_an_array_is_a_type_mismatch() {
+    let entry = json!({"tags": ["a"]});
+    assert!(!matches(r#"(where: {tags: "a"})"#, entry.clone()));
+    assert_eq!(
+        warnings(r#"(where: {tags: "a"})"#, entry.clone()),
+        vec![(
+            "tags".to_owned(),
+            "cannot compare array with string".to_owned()
+        )]
+    );
+    let found = warnings("(where: {tags: {n: 1}})", entry);
+    assert_eq!(found[0].1, "cannot read field `n` of array");
+}
+
+#[test]
+fn a_quantifier_on_a_non_array_warns() {
+    let found = warnings("(where: {a: {_some: {_eq: 1}}})", json!({"a": "x"}));
+    assert_eq!(
+        found,
+        vec![("a".to_owned(), "expected an array, found string".to_owned())]
+    );
+}
+
+#[test]
+fn one_warning_covers_every_element_that_mismatches() {
+    let entry = json!({"items": [{"n": "a"}, {"n": "b"}, {"n": "c"}]});
+    let found = warnings("(where: {items: {_some: {n: {_gt: 1}}}})", entry);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, "items[].n");
+}
+
+// Aggregates
+
+#[test]
+fn aggregates_take_a_comparison() {
+    let entry = json!({"v": [1, 2, 3]});
+    assert!(matches("(where: {v: {_max: {_eq: 3}}})", entry.clone()));
+    assert!(matches("(where: {v: {_min: {_eq: 1}}})", entry.clone()));
+    assert!(matches("(where: {v: {_sum: {_eq: 6}}})", entry.clone()));
+    assert!(matches("(where: {v: {_avg: {_eq: 2}}})", entry.clone()));
+    assert!(!matches("(where: {v: {_max: {_gt: 3}}})", entry.clone()));
+    assert!(matches("(where: {v: {_avg: {_gt: 1.5, _lt: 2.5}}})", entry));
+}
+
+#[test]
+fn the_deflection_example_compares_the_maximum_to_a_constant() {
+    let entry = json!({"absDeflection": [0.1, 0.3, 0.2]});
+    assert!(matches(
+        "(where: {absDeflection: {_max: {_gt: 0.25}}})",
+        entry.clone()
+    ));
+    assert!(!matches(
+        "(where: {absDeflection: {_max: {_gt: 0.3}}})",
+        entry
+    ));
+}
+
+#[test]
+fn an_aggregate_of_an_empty_array_is_null_and_never_matches() {
+    let entry = json!({"v": []});
+    for op in ["_max", "_min", "_sum", "_avg"] {
+        for cmp in ["_eq: 0", "_neq: 0", "_gt: -1", "_lt: 1", "_is_null: true"] {
+            let text = format!("(where: {{v: {{{op}: {{{cmp}}}}}}})");
+            assert!(!matches(&text, entry.clone()), "{text}");
+        }
+    }
+}
+
+#[test]
+fn an_aggregate_of_non_numbers_warns() {
+    let found = warnings("(where: {v: {_max: {_gt: 0}}})", json!({"v": [1, "x"]}));
+    assert_eq!(
+        found,
+        vec![(
+            "v".to_owned(),
+            "array has elements that are not numbers".to_owned()
+        )]
+    );
+    assert_eq!(
+        warnings("(where: {v: {_max: {_gt: 0}}})", json!({"v": 1})).len(),
+        1
+    );
+}
+
+// Selection
+
+#[test]
+fn selection_keeps_only_the_named_fields() {
+    let entry = json!({"id": 1, "name": "x", "extra": true});
+    assert_eq!(select("{ id name }", entry), json!({"id": 1, "name": "x"}));
+}
+
+#[test]
+fn a_selected_missing_field_is_null() {
+    assert_eq!(
+        select("{ id gone }", json!({"id": 1})),
+        json!({"id": 1, "gone": null})
+    );
+}
+
+#[test]
+fn nested_selection_recurses() {
+    let entry = json!({"a": {"b": 1, "c": 2}, "d": 3});
+    assert_eq!(select("{ a { b } }", entry), json!({"a": {"b": 1}}));
+}
+
+#[test]
+fn selecting_a_whole_object_keeps_it_whole() {
+    let entry = json!({"a": {"b": 1, "c": 2}});
+    assert_eq!(select("{ a }", entry.clone()), entry);
+}
+
+#[test]
+fn selection_on_an_array_applies_to_each_element() {
+    let entry = json!({"items": [{"a": 1, "b": 2}, {"a": 3, "b": 4}]});
+    assert_eq!(
+        select("{ items { a } }", entry),
+        json!({"items": [{"a": 1}, {"a": 3}]})
+    );
+}
+
+#[test]
+fn an_array_of_scalars_is_selectable_whole() {
+    let entry = json!({"tags": ["a", "b"], "x": 1});
+    assert_eq!(select("{ tags }", entry), json!({"tags": ["a", "b"]}));
+}
+
+#[test]
+fn a_sub_selection_on_a_scalar_is_null_with_a_warning() {
+    let result = Query::parse("{ a { b } }")
+        .unwrap()
+        .select(&json!({"a": 1}));
+    assert_eq!(result.value, json!({"a": null}));
+    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(result.warnings[0].path, "a");
+    assert_eq!(result.warnings[0].message, "cannot select fields of number");
+}
+
+#[test]
+fn a_null_selected_with_a_sub_selection_stays_null() {
+    let result = Query::parse("{ a { b } }")
+        .unwrap()
+        .select(&json!({"a": null}));
+    assert_eq!(result.value, json!({"a": null}));
+    assert!(result.warnings.is_empty());
+}
+
+// The deformed-shape example
+
+fn deformed() -> Value {
+    json!({
+        "id": "frame-7",
+        "members": [
+            {"id": 1, "length": 3, "dx": [0, 1, 0], "dy": [0, 0.25, 1]},
+            {"id": 2, "length": 4, "dx": [0, 0, 0], "dy": [0, 0.1, 0.2]},
+        ],
+    })
+}
+
+#[test]
+fn deformed_shape_selection_keeps_arrays_of_scalars_whole() {
+    let member = deformed()["members"][0].clone();
+    assert_eq!(
+        select("{ id length dx dy }", member),
+        json!({"id": 1, "length": 3, "dx": [0, 1, 0], "dy": [0, 0.25, 1]})
+    );
+}
+
+#[test]
+fn deformed_shape_nested_selection_applies_per_member() {
+    assert_eq!(
+        select("{ members { id dx dy } }", deformed()),
+        json!({"members": [
+            {"id": 1, "dx": [0, 1, 0], "dy": [0, 0.25, 1]},
+            {"id": 2, "dx": [0, 0, 0], "dy": [0, 0.1, 0.2]},
+        ]})
+    );
+}
+
+#[test]
+fn deformed_shape_filter_reaches_into_members() {
+    let query = "(where: {members: {_some: {dy: {_max: {_gt: 0.9}}}}})";
+    assert!(matches(query, deformed()));
+    let query = "(where: {members: {_every: {dy: {_max: {_gt: 0.9}}}}})";
+    assert!(!matches(query, deformed()));
+}
+
+// Rejected queries
+
+#[test]
+fn unknown_and_deferred_operators_are_rejected() {
+    for operator in ["_like", "_regex", "_ref", "_abs", "_add", "_nope"] {
+        let text = format!(r#"(where: {{a: {{{operator}: "x"}}}})"#);
+        assert_eq!(
+            error(&text),
+            QueryError::UnknownOperator(operator.to_owned())
+        );
+    }
+}
+
+#[test]
+fn a_leading_underscore_key_at_the_root_of_where_must_be_an_operator() {
+    assert_eq!(
+        error("(where: {_hidden: 1})"),
+        QueryError::UnknownOperator("_hidden".to_owned())
+    );
+}
+
+#[test]
+fn a_malformed_where_is_rejected() {
+    for text in [
+        "(where: 1)",
+        r#"(where: "x")"#,
+        "(where: [1])",
+        "(where: {a: null})",
+        "(where: {a: {_eq: null}})",
+        "(where: {a: {_eq: [1]}})",
+        "(where: {a: {_eq: {b: 1}}})",
+        "(where: {a: [1, 2]})",
+        "(where: {a: OPEN})",
+        "(where: {a: $x})",
+        "(where: {a: {_is_null: 1}})",
+        "(where: {a: {_in: 1}})",
+        "(where: {a: {_in: [null]}})",
+        "(where: {_and: {a: 1}})",
+        "(where: {_not: [{a: 1}]})",
+        "(where: {a: {_size: 1}})",
+        "(where: {a: {_max: 1}})",
+    ] {
+        assert!(matches!(error(text), QueryError::Invalid(_)), "{text}");
+    }
+}
+
+#[test]
+fn an_integer_beyond_64_bits_is_rejected() {
+    assert!(Query::parse("(where: {a: 99999999999999999999})").is_err());
+}
+
+#[test]
+fn a_syntax_error_is_rejected() {
+    for text in ["(where: {", "{ id", "(where {a: 1})"] {
+        assert!(matches!(error(text), QueryError::Syntax(_)), "{text}");
+    }
+}
+
+#[test]
+fn only_the_entries_root_field_with_a_where_argument_is_accepted() {
+    for text in [
+        "(limit: 3)",
+        "(where: {a: 1}, where: {b: 2})",
+        "{ x: id }",
+        "{ id(a: 1) }",
+        "{ id @skip(if: true) }",
+        "{ ...F }",
+        "{ ... on T { id } }",
+        "{ id } other { x }",
+        " } query B { entries",
+    ] {
+        assert!(Query::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn the_document_form_rejects_what_the_short_form_cannot_express() {
+    for text in [
+        "{ other { id } }",
+        "{ entries { id } other { id } }",
+        "{ e: entries { id } }",
+        "{ entries @skip(if: true) { id } }",
+        "mutation { entries }",
+        "subscription { entries }",
+        "query ($a: Int) { entries }",
+        "query @d { entries }",
+        "{ entries { ...F } } fragment F on T { id }",
+        "{ entries } { entries }",
+        "",
+    ] {
+        assert!(Query::parse_document(text).is_err(), "{text}");
+    }
+}
+
+// Limits
+
+#[test]
+fn query_text_is_limited_to_8_kib() {
+    assert!(Query::parse(&" ".repeat(MAX_TEXT_BYTES)).is_ok());
+    assert_eq!(
+        error(&" ".repeat(MAX_TEXT_BYTES + 1)),
+        QueryError::TextTooLong
+    );
+    assert_eq!(
+        Query::parse_document(&" ".repeat(MAX_TEXT_BYTES + 1)).unwrap_err(),
+        QueryError::TextTooLong
+    );
+}
+
+fn nested_where(depth: usize) -> String {
+    format!("(where: {}1{})", "{a: ".repeat(depth), "}".repeat(depth))
+}
+
+fn nested_selection(depth: usize) -> String {
+    format!("{}{{ a{}", "{ a ".repeat(depth - 1), " }".repeat(depth))
+}
+
+#[test]
+fn where_nesting_is_limited_to_8_levels() {
+    assert!(Query::parse(&nested_where(8)).is_ok());
+    assert_eq!(error(&nested_where(9)), QueryError::TooDeep);
+}
+
+#[test]
+fn selection_nesting_is_limited_to_8_levels() {
+    assert!(Query::parse(&nested_selection(8)).is_ok());
+    assert_eq!(error(&nested_selection(9)), QueryError::TooDeep);
+}
+
+#[test]
+fn absurd_nesting_is_rejected_without_recursing_through_the_parser() {
+    assert_eq!(error(&"{".repeat(4000)), QueryError::TooDeep);
+    assert_eq!(error(&"(where: [".repeat(800)), QueryError::TooDeep);
+}
+
+#[test]
+fn brackets_inside_strings_do_not_count_toward_depth() {
+    let text = format!(r#"(where: {{a: "{}"}})"#, "(".repeat(100));
+    assert!(Query::parse(&text).is_ok());
+}
+
+fn operators(count: usize) -> String {
+    // `_and` is one operator, and each item adds one more.
+    let items = vec!["{a: {_gt: 1}}"; count - 1].join(", ");
+    format!("(where: {{_and: [{items}]}})")
+}
+
+#[test]
+fn a_where_is_limited_to_64_operators() {
+    assert!(Query::parse(&operators(64)).is_ok());
+    assert_eq!(error(&operators(65)), QueryError::TooManyOperators);
+}
+
+fn list_of(count: usize, operator: &str) -> String {
+    let values = vec!["1"; count].join(", ");
+    format!("(where: {{a: {{{operator}: [{values}]}}}})")
+}
+
+#[test]
+fn in_and_nin_are_limited_to_1000_values() {
+    for operator in ["_in", "_nin"] {
+        assert!(Query::parse(&list_of(1000, operator)).is_ok());
+        assert_eq!(
+            error(&list_of(1001, operator)),
+            QueryError::TooManyListValues
+        );
+    }
+}
