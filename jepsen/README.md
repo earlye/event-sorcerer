@@ -4,7 +4,7 @@ This directory holds a [Jepsen](https://github.com/jepsen-io/jepsen) test for
 Event Sorcerer. It runs a real three-node cluster in Docker, injects faults
 while clients publish events, and then checks what the nodes stored.
 
-The test is a first version. It runs on a laptop only and is not part of CI.
+The test is a first version. It runs on a laptop, and on demand in CI (see below).
 Its design and the decisions behind it are in the Grill Log of the issue
 `jepsen-safety-validation` under `issues/`.
 
@@ -83,6 +83,30 @@ docker compose -f jepsen/docker-compose.yml exec control lein run test --help
 
 The options that this project adds are `--nemesis-interval`, `--rate` and
 `--settle-time`.
+
+## Running it from CI
+
+The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand. It
+is not part of `ci.yml` and is not a required check. Its inputs are
+`time_limit` (seconds, default 600), `runner_group` (empty means GitHub-hosted
+runners) and `runner_labels` (comma-separated, no spaces, default
+`ubuntu-latest`). It uploads `jepsen/store` as the `jepsen-store` artifact for
+14 days and writes the verdict to the job summary.
+
+```sh
+gh workflow run jepsen.yml -f time_limit=600
+gh workflow run jepsen.yml -f runner_group=my-group -f runner_labels=linux,x64
+```
+
+GitHub only lets you dispatch a workflow once its file is on the default
+branch. Until the PR that adds it has merged, the workflow also runs on every
+push to the PR branch that changes `jepsen/**` or the workflow file, with a
+600 second limit. Remove that temporary `push` trigger after the merge.
+
+Any nonzero exit code of `just jepsen` fails the job, including `UNKNOWN`.
+
+The first run on an x86_64 runner is untested, because every local run so far
+was on aarch64.
 
 ## How to read the results
 
