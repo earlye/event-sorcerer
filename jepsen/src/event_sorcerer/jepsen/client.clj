@@ -55,9 +55,9 @@
           (assoc op :type :info :error :timeout :retried true)
           (assoc op :type :fail :error :no-leader))
         (let [result (try (publish node topic id)
-                          (catch ConnectException e {:definitely-not-sent (.getMessage e)})
+                          (catch ConnectException e {:definitely-not-sent (str e)})
                           (catch InterruptedException e (throw e))
-                          (catch Exception e {:unknown (str (class e) ": " (.getMessage e))}))
+                          (catch Exception e {:unknown (str e)}))
               {:keys [status body location]} result]
           (cond
             (:definitely-not-sent result)
