@@ -23,15 +23,18 @@
   "Builds the test map from the command-line options."
   [opts]
   (let [db  (es-db/db)
-        pkg (nc/nemesis-package
-             {:db        db
-              :interval  (:nemesis-interval opts)
-              :faults    #{:partition :kill :pause}
-              ;; Partition the leader from the other two. Kill and pause either a random node
-              ;; or the leader.
-              :partition {:targets [:primaries]}
-              :kill      {:targets [:one :primaries]}
-              :pause     {:targets [:one :primaries]}})]
+        fault-opts {:db        db
+                    :interval  (:nemesis-interval opts)
+                    :faults    #{:partition :kill :pause}
+                    ;; Partition the leader from the other two. Kill and pause either a random
+                    ;; node or the leader.
+                    :partition {:targets [:primaries]}
+                    :kill      {:targets [:one :primaries]}
+                    :pause     {:targets [:one :primaries]}}
+        ;; Not nc/nemesis-package: it always composes the file-corruption nemesis, whose setup
+        ;; downloads an x86_64 bitflip binary onto every node even when that fault is disabled.
+        pkg (nc/compose-packages [(nc/partition-package fault-opts)
+                                  (nc/db-package fault-opts)])]
     (merge tests/noop-test
            opts
            {:name      "event-sorcerer"
