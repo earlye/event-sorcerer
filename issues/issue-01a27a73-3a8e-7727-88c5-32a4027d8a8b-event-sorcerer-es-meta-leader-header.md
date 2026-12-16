@@ -71,3 +71,4 @@ URL it can use, and will adapt to whatever format is chosen.
 
 - Q: Header name and value format? — A: The `es-meta-` prefix is reserved (CONTEXT.md "`es-meta-` headers"), so a bare `es-meta` header is rejected. Use `es-meta-cluster: leader=<url>`, a `key=value` list that can grow. CONTEXT.md gets a note that the prefix also covers these response headers.
 - Q: No leader known? — A: Always send `es-meta-cluster`; omit the `leader=` pair (empty value) when no leader or no leader address is known. Presence of the header means "server supports it".
+- Q: Group-named routes, URL form, self-naming? — A: Group routes (`/events/v1/:group`, `/topics/v1/:group/...`, `/cluster/:group/...`, `/raft/{group}/...`) report that group's leader. Unknown (404) or refused (503) group: omit `leader`. URL is the member's stored advertised `base_url`, same source as the 307 `Location`. A leader names its own advertised `base_url`.
