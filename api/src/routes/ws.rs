@@ -44,7 +44,10 @@
 //!   `es-meta-delete-after` (absent when the event is never evicted) and `es-meta-sub`; then the
 //!   event's body.
 //! - `published`, with `es-meta-req` and `es-meta-group`, whose `Content-Type` and body are those
-//!   of the `POST /events/v1/{group}` response.
+//!   of the `POST /events/v1/{group}` response. It also carries `es-meta-leader` and
+//!   `es-meta-voters`, the advertised base URLs of the group's leader (absent while none is
+//!   known) and of its voting members, as the HTTP responses of a group's routes do (CONTEXT.md,
+//!   `es-meta-` headers).
 //! - `current-rows`, with `es-meta-sub`, on a projection subscription only: a pass of the current
 //!   rows starts, ending at the next `caught-up` (or cut short by another `current-rows`); see
 //!   below for how the client applies it.
@@ -53,7 +56,10 @@
 //!   Nothing more is sent for it.
 //! - `error`, with `es-meta-code`, the `es-meta-sub` or `es-meta-req` that it is about (if the
 //!   request carried one), and a `text/plain` message as its body. It ends that subscription or
-//!   request only; the connection stays open. The codes are listed on [`Code`].
+//!   request only; the connection stays open. The codes are listed on [`Code`]. An `error` that
+//!   answers a publish that reached its group's node also carries `es-meta-group`,
+//!   `es-meta-leader` and `es-meta-voters`. Delivered events do not carry them, and neither does
+//!   the 101 response that opens the connection.
 //!
 //! A message larger than `max_bundle_bytes` plus [`document::MAX_HEADER_BYTES`] closes the
 //! connection with close code 1009, because the WebSocket layer refuses it before any document is
@@ -1687,10 +1693,13 @@ async fn publish_in_order(
         }
         .await;
         let document = match parts {
-            Ok(parts) => published_document(&req, node.group_id, &parts),
-            Err((status, message)) => {
-                error_document(code_for(status), Some(About::Req(&req)), &message)
-            }
+            Ok(parts) => published_document(&req, &node, &parts),
+            Err((status, message)) => error_document_with(
+                code_for(status),
+                Some(About::Req(&req)),
+                &message,
+                super::node_meta(&node),
+            ),
         };
         if replies.send(document).is_err() {
             return;
@@ -1753,14 +1762,16 @@ fn event_document(sub: &str, group: GroupId, event: &StoredEvent) -> anyhow::Res
     Ok(out)
 }
 
-fn published_document(req: &str, group: GroupId, parts: &[Part]) -> Vec<u8> {
+fn published_document(req: &str, node: &EventSorcererNode, parts: &[Part]) -> Vec<u8> {
     let (content_type, body) = bundle::encode_mixed(parts);
     let mut headers = Headers::new();
     headers.push(bundle::CONTENT_TYPE, content_type);
     let mut meta = Headers::new();
     meta.push(OP, OP_PUBLISHED);
     meta.push(REQ, req.to_string());
-    meta.push(GROUP, group.to_string());
+    for (name, value) in super::node_meta(node) {
+        meta.push(name, value);
+    }
     let mut out = Vec::new();
     write_document(&mut out, &headers, &meta, &body);
     out
@@ -1771,6 +1782,16 @@ fn end_document(sub: &str) -> Vec<u8> {
 }
 
 fn error_document(code: Code, about: Option<About>, message: &str) -> Vec<u8> {
+    error_document_with(code, about, message, Vec::new())
+}
+
+/// An `error` document that also carries the `extra` `es-meta-` headers.
+fn error_document_with(
+    code: Code,
+    about: Option<About>,
+    message: &str,
+    extra: Vec<(&'static str, String)>,
+) -> Vec<u8> {
     let mut meta = Headers::new();
     meta.push(OP, OP_ERROR);
     meta.push(CODE, code.as_str());
@@ -1778,6 +1799,9 @@ fn error_document(code: Code, about: Option<About>, message: &str) -> Vec<u8> {
         Some(About::Sub(sub)) => meta.push(SUB, sub.to_string()),
         Some(About::Req(req)) => meta.push(REQ, req.to_string()),
         None => {}
+    }
+    for (name, value) in extra {
+        meta.push(name, value);
     }
     text_document(meta, message)
 }

@@ -256,6 +256,14 @@ async fn a_publish_on_the_socket_is_answered_with_published() {
     assert_eq!(op(&published), "published");
     assert_eq!(header(&published, "es-meta-req"), "r1");
     assert_eq!(header(&published, "es-meta-group"), GROUP);
+    let own_url = server.nodes[0]
+        .topology()
+        .leader
+        .expect("a leader")
+        .base_url()
+        .to_string();
+    assert_eq!(header(&published, "es-meta-leader"), own_url);
+    assert_eq!(header(&published, "es-meta-voters"), own_url);
     let parts = common::parts_of(header(&published, "content-type"), &published.body);
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].get(bundle::ES_ID), Some(id.as_str()));

@@ -11,6 +11,11 @@ pub const SUB: &str = "es-meta-sub";
 pub const REQ: &str = "es-meta-req";
 /// The group that a request is for.
 pub const GROUP: &str = "es-meta-group";
+/// The advertised base URL of the group's leader. A response omits it when no leader, or no
+/// address for the leader, is known.
+pub const LEADER: &str = "es-meta-leader";
+/// The advertised base URLs of the group's voting members, leader included, separated by `, `.
+pub const VOTERS: &str = "es-meta-voters";
 /// What a subscription is for: [`KIND_EVENTS`] or [`KIND_PROJECTIONS`]. Every subscribe carries
 /// it (ADR 0017).
 pub const KIND: &str = "es-meta-kind";

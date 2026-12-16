@@ -32,6 +32,9 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::socket::GROUP;
+use event_sorcerer_sdk::bundle::socket::LEADER;
+use event_sorcerer_sdk::bundle::socket::VOTERS;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::EventSorcererNode;
@@ -181,6 +184,11 @@ impl FromRequestParts<Groups> for GroupNode {
 /// layers go on that group's own `raft_router` before it is nested, which covers all of its
 /// routes and nothing else.
 ///
+/// The one router-wide layer is the exception that this needs the whole router for: it adds
+/// `es-meta-group`, `es-meta-leader` and `es-meta-voters` (CONTEXT.md, `es-meta-` headers) to
+/// every response of a route that names a group, including the ones that axum produces itself.
+/// It is added after the `.nest(...)` loop, so that it covers the nested RAFT routes too.
+///
 /// Only groups in `groups` when this is called get RAFT routes. A refused group keeps its mount,
 /// and its RAFT routes answer 503 with the reason.
 ///
@@ -236,7 +244,73 @@ pub fn router(
                 )),
         );
     }
-    app
+    let raft_prefix = raft_prefix.trim_end_matches('/').to_string();
+    app.layer(axum::middleware::from_fn(
+        move |request: Request, next: Next| {
+            let groups = groups.clone();
+            let raft_prefix = raft_prefix.clone();
+            async move {
+                let group = route_group(request.uri().path(), &raft_prefix);
+                let mut response = next.run(request).await;
+                if let Some(group) = group {
+                    for (name, value) in group_meta(&groups, group) {
+                        if let Ok(value) = HeaderValue::from_str(&value) {
+                            response.headers_mut().insert(name, value);
+                        }
+                    }
+                }
+                response
+            }
+        },
+    ))
+}
+
+/// The group that a request path names, if it is a route of a group: `/events/v1/{group}`,
+/// `/topics/v1/{group}/...`, `/cluster/{group}/...` or `{raft_prefix}/{group}/...`.
+fn route_group(path: &str, raft_prefix: &str) -> Option<GroupId> {
+    let mut segments = path.trim_start_matches('/').split('/');
+    let first = segments.next()?;
+    let raw = match first {
+        "events" | "topics" => {
+            segments.next().filter(|version| *version == "v1")?;
+            segments.next()?
+        }
+        "cluster" => segments.next()?,
+        _ => path
+            .strip_prefix(raft_prefix)?
+            .strip_prefix('/')?
+            .split('/')
+            .next()?,
+    };
+    raw.parse().ok()
+}
+
+/// The `es-meta-` headers that describe `group` on a response: `es-meta-group` always, and
+/// `es-meta-leader` and `es-meta-voters` only while this instance serves the group.
+pub(crate) fn group_meta(groups: &Groups, group: GroupId) -> Vec<(&'static str, String)> {
+    match groups.node(group) {
+        Ok(node) => node_meta(&node),
+        Err(_) => vec![(GROUP, group.to_string())],
+    }
+}
+
+/// `es-meta-group`, then `es-meta-leader` when `node` knows an address for its leader, then
+/// `es-meta-voters` when it knows an address for any voter.
+pub(crate) fn node_meta(node: &EventSorcererNode) -> Vec<(&'static str, String)> {
+    let topology = node.topology();
+    let mut meta = vec![(GROUP, node.group_id.to_string())];
+    if let Some(leader) = topology.leader {
+        meta.push((LEADER, leader.base_url().to_string()));
+    }
+    if !topology.voters.is_empty() {
+        let voters: Vec<&str> = topology
+            .voters
+            .iter()
+            .map(|v| v.base_url().as_str())
+            .collect();
+        meta.push((VOTERS, voters.join(", ")));
+    }
+    meta
 }
 
 /// Several parts as one `multipart/mixed` response. The publish response and the topic reads
