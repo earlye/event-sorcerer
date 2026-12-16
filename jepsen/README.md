@@ -134,7 +134,9 @@ Each check has been shown to report a verdict on a deliberate bug. The four
 read-path bugs each ran on a scratch branch with one small bug, dispatched with
 `time_limit=300` on GitHub-hosted `ubuntu-latest` runners, and the scratch
 branches were deleted afterwards. The lost-write bug came from the push-triggered
-run on PR #79's branch, with a 600 second limit and the same kind of runner.
+run on PR #79's branch, with a 600 second limit and the same kind of runner. That
+trigger is now removed, so repeating that run means dispatching a branch that
+carries the bug.
 
 | Class | Injected bug | Verdict | Run |
 | --- | --- | --- | --- |
@@ -200,8 +202,9 @@ Still unverified:
   starts. `just jepsen` only reports `FAIL` when a fresh `results.edn` exists.
   The FAIL and UNKNOWN paths have been seen only with the deliberate bugs listed
   in "Validation of the checks", not from a bug the project introduced itself.
-- Every deliberate bug above is in the topic read path, except the lost write
-  bug, so they test the checker. The duplicate id bug is injected at the read
+- Four of the five deliberate bugs are in the topic read path, and the
+  lost-write bug is in the publish path. All five test the checker, not the
+  cluster's handling of retries. The duplicate id bug is injected at the read
   path because the primary key on `es_events.id` makes a stored duplicate
   impossible. The runs prove that the checker reports a repeated id. They do
   not prove that the cluster ignores a retried es-id.
