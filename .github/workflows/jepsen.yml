@@ -1,8 +1,8 @@
 name: Jepsen
 
-# On-demand safety test: a three- or five-node Docker cluster, faults, and a checker.
-# See jepsen/README.md. Do not make this a required check, and do not add it
-# to ci.yml: a run takes the time limit plus a long first Docker build.
+# On-demand safety test: a three- or five-node Docker cluster, faults, and a
+# checker. See jepsen/README.md. Do not make this a required check, and do not
+# add it to ci.yml: a run takes the time limit plus a long first Docker build.
 #
 # Start it with:
 #   gh workflow run jepsen.yml -f time_limit=600
@@ -16,7 +16,7 @@ on:
         type: string
         default: "600"
       node_count:
-        description: Cluster size, 3 or 5. Five nodes need a bigger runner.
+        description: Cluster size, 3 or 5. Five nodes are untested on the standard runner; use runner_group if runs stall.
         type: string
         default: "3"
       runner_group:

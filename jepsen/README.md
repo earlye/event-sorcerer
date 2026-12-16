@@ -63,6 +63,11 @@ partitions healed but none could be assessed, so use a time limit longer than
 still killed, can delay progress and fail this check; read `history.txt` before
 treating a failure as a bug.
 
+The check detects a cluster that never recovers, not one that is slow to
+recover. The nemesis starts a new fault about every 8 seconds, and the check
+accepts any write acknowledged in the 60 seconds after a heal, including one
+acknowledged during a later partition.
+
 ## Claims it checks
 
 These come from `vision.md`:
@@ -88,7 +93,7 @@ Prerequisite: Docker with the Compose plugin. Podman is untested.
 
 ```sh
 just jepsen          # 120 seconds of load and faults
-just jepsen 30       # a shorter run
+just jepsen 90       # a shorter run; 60 seconds or less ends UNKNOWN
 just jepsen-down     # remove the containers when you are finished
 ```
 
@@ -112,8 +117,9 @@ Run `just jepsen-down` between runs of different sizes to stop all five nodes.
 
 Five nodes and the control container need more CPU and memory than three. The
 control JVM, five `api` processes and the shared Docker build cache run on one
-host. A GitHub-hosted `ubuntu-latest` runner has 4 vCPUs and 16 GB, which is
-probably enough but is untested; if runs time out or nodes stall for reasons
+host. A GitHub-hosted `ubuntu-latest` runner is probably enough but is untested.
+Its size depends on the repository: public repositories get 4 vCPUs and 16 GB,
+and private ones get less (2 vCPUs and 7 GB, unconfirmed). If runs time out or nodes stall for reasons
 that the nemesis does not explain, use a larger runner through the `runner_group`
 and `runner_labels` inputs of the workflow. This is the open question in the
 `jepsen-ci-workflow` issue.
@@ -142,10 +148,11 @@ The options that this project adds are `--node-count`, `--faults`,
 
 The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand. It
 is not part of `ci.yml` and is not a required check. Its inputs are
-`time_limit` (seconds, default 600), `node_count` (3 or 5, default 3), `runner_group` (empty means GitHub-hosted
-runners) and `runner_labels` (a JSON array, default `["ubuntu-latest"]`; the expression
-language cannot split a comma-separated string). It uploads `jepsen/store` as the `jepsen-store` artifact for
-14 days and writes the verdict to the job summary.
+`time_limit` (seconds, default 600), `node_count` (3 or 5, default 3),
+`runner_group` (empty means GitHub-hosted runners) and `runner_labels` (a JSON
+array, default `["ubuntu-latest"]`; the expression language cannot split a
+comma-separated string). It uploads `jepsen/store` as the `jepsen-store`
+artifact for 14 days and writes the verdict to the job summary.
 
 ```sh
 gh workflow run jepsen.yml -f time_limit=600

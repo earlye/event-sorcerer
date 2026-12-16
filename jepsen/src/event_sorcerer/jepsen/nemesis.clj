@@ -12,7 +12,8 @@
                            reaches both.
 
   A shape that needs the leader picks a random node when no node reports itself leader."
-  (:require [clojure.tools.logging :refer [info]]
+  (:require [clojure.set :as set]
+            [clojure.tools.logging :refer [info]]
             [jepsen.db :as db]
             [jepsen.generator :as gen]
             [jepsen.nemesis :as n]
@@ -61,9 +62,10 @@
 
 (defn package
   "A nemesis package like those in jepsen.nemesis.combined. `opts` has :db, :interval and
-  :shapes, the set of shapes to use. With no shapes the generator is nil."
-  [{:keys [db interval shapes]}]
-  (let [shapes (vec (sort shapes))]
+  :faults, a collection of fault keywords. The ones that are in `shapes` are used and the others
+  are ignored. With no shapes the generator is nil."
+  [{:keys [db interval faults]}]
+  (let [shapes (vec (sort (set/intersection (set faults) shapes)))]
     {:nemesis         (nemesis db)
      :generator       (when (seq shapes)
                         (gen/stagger interval

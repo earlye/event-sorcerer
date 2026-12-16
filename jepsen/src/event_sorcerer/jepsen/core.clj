@@ -2,8 +2,7 @@
   "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and
   event-sorcerer.jepsen.nemesis, and the checks in event-sorcerer.jepsen.checker. Run it with
   `just jepsen`."
-  (:require [clojure.set :as set]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
             [event-sorcerer.jepsen.config :as config]
@@ -41,7 +40,6 @@
         fault-opts {:db        db
                     :interval  (:nemesis-interval opts)
                     :faults    faults
-                    :shapes    (set/intersection faults es-nemesis/shapes)
                     ;; Partition the leader, one node or a majority. Aiming only at the leader
                     ;; does nothing while a kill or pause has left no reachable leader. Kill and
                     ;; pause either a random node or the leader.
