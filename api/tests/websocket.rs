@@ -1087,30 +1087,28 @@ async fn a_publish_error_carries_the_group_metadata_and_a_delivered_event_does_n
         .base_url()
         .to_string();
 
-    send(
-        &mut socket,
-        document(
-            &[
-                ("es-meta-op", "publish"),
-                ("es-meta-req", "no-id"),
-                ("es-meta-group", GROUP),
-            ],
-            &[
-                (bundle::ES_EVENT_KIND, "test.happened"),
-                (bundle::ES_TTL, "null"),
-                (bundle::ES_TOPIC, "orders"),
-            ],
-            b"x",
-        ),
-    )
-    .await;
-    let big = vec![b'x'; MAX_BUNDLE_BYTES + 1];
-    send(
-        &mut socket,
-        publish_document("big", &Uuid::now_v7().to_string(), &big),
-    )
-    .await;
-    for (req, code) in [("no-id", "rejected"), ("big", "too-large")] {
+    let no_id = document(
+        &[
+            ("es-meta-op", "publish"),
+            ("es-meta-req", "no-id"),
+            ("es-meta-group", GROUP),
+        ],
+        &[
+            (bundle::ES_EVENT_KIND, "test.happened"),
+            (bundle::ES_TTL, "null"),
+            (bundle::ES_TOPIC, "orders"),
+        ],
+        b"x",
+    );
+    let big = publish_document(
+        "big",
+        &Uuid::now_v7().to_string(),
+        &vec![b'x'; MAX_BUNDLE_BYTES + 1],
+    );
+    // Each error is awaited before the next publish is sent, because the read loop answers
+    // `too-large` itself while `rejected` comes back later through the ordered publish task.
+    for (request, req, code) in [(no_id, "no-id", "rejected"), (big, "big", "too-large")] {
+        send(&mut socket, request).await;
         let error = receive(&mut socket).await;
         assert_eq!(op(&error), "error");
         assert_eq!(header(&error, "es-meta-code"), code);
