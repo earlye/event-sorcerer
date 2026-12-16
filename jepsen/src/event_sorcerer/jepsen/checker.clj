@@ -9,7 +9,11 @@
 
   An id that a node returns but that no client ever tried to publish is also a failure.
 
-  The result is :unknown, not valid, when some node has no final read to check."
+  The result is :unknown, not valid, when some node has no final read to check, when no write was
+  acknowledged, or when the share of writes that were not acknowledged (failed or indeterminate)
+  exceeds `max-unacknowledged-share`. Checks 1 to 3 say nothing about a write that was not
+  acknowledged, so a run in which most writes crashed would otherwise pass without exercising the
+  system."
   (:require [clojure.set :as set]
             [jepsen.checker :as checker]))
 
@@ -31,9 +35,16 @@
 
 (defn- limited [xs] (vec (take 20 xs)))
 
+(def default-max-unacknowledged-share
+  "Faults make some writes fail or time out, and that is expected. A run where more than this share
+  of writes ended that way is reported as :unknown."
+  0.75)
+
 (defn check-history
-  "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history."
-  [nodes topics history]
+  "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history.
+  `max-unacknowledged-share` is the largest share of completed writes that may be failed or
+  indeterminate before the result is :unknown."
+  [nodes topics history max-unacknowledged-share]
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
         attempted-ids  (into #{} (comp (filter invoke?) (map (comp :id :value))) writes)
@@ -74,22 +85,36 @@
                          :unexpected      unexpected
                          :differs-from-first-node diverged}])))
         topic-valid?   (every? :valid? (vals per-topic))
-        retried-acked  (count (filter :retried acked))]
+        retried-acked  (count (filter :retried acked))
+        completed      (remove invoke? writes)
+        failed-count   (count (filter #(= :fail (:type %)) completed))
+        info-count     (count (filter #(= :info (:type %)) completed))
+        unacked-share  (if (seq completed)
+                         (double (/ (+ failed-count info-count) (count completed)))
+                         0.0)
+        too-many-unacked? (> unacked-share max-unacknowledged-share)]
     {:valid?                (cond (not topic-valid?) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
+                                  too-many-unacked? :unknown
                                   :else true)
+     :too-many-unacknowledged-writes? too-many-unacked?
+     :unacknowledged-share  unacked-share
+     :max-unacknowledged-share max-unacknowledged-share
+     :writes-failed         failed-count
      :nodes-without-final-read missing-nodes
      :writes-attempted      (count attempted-ids)
      :writes-acknowledged   (count acked)
-     :writes-indeterminate  (count (filter #(= :info (:type %)) writes))
+     :writes-indeterminate  info-count
      :writes-retried        (count retried-ids)
      :retried-then-acknowledged retried-acked
      :topics                per-topic}))
 
 (defn checker
-  "A jepsen.checker/Checker for the three checks above."
+  "A jepsen.checker/Checker for the three checks above. The threshold comes from the test's
+  :max-unacknowledged-share option."
   [topics]
   (reify checker/Checker
     (check [_ test history _opts]
-      (check-history (:nodes test) topics history))))
+      (check-history (:nodes test) topics history
+                     (get test :max-unacknowledged-share default-max-unacknowledged-share)))))
