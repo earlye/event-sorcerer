@@ -1230,6 +1230,12 @@ impl EventSorcererNode {
         self.raft.metrics().borrow().clone()
     }
 
+    /// The leader and the voting members that this member currently knows, for a client that
+    /// wants to find the leader, or to try another voter when the leader is gone.
+    pub fn topology(&self) -> GroupTopology {
+        GroupTopology::from_metrics(&self.metrics())
+    }
+
     /// This member's progress removing the copies of evicted events that survive the `DELETE`:
     /// what `GET /cluster/{group}/eviction-cleanup` reports.
     pub async fn eviction_cleanup(&self) -> anyhow::Result<EvictionCleanup> {
@@ -1514,18 +1520,46 @@ impl std::fmt::Display for LearnersBehind {
 
 impl std::error::Error for LearnersBehind {}
 
-/// openraft's own refusal for a membership change on a node that is not the leader, naming the
-/// leader that `metrics` knows, if any.
-fn forward_to_leader(
-    metrics: &RaftMetrics<NodeId, Node>,
-) -> RaftError<NodeId, ClientWriteError<NodeId, Node>> {
-    let leader_node = metrics.current_leader.and_then(|leader| {
+/// Who leads a group and who can vote in it, as one member sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupTopology {
+    /// The leader, or `None` while there is none (an election) or its address is not known.
+    pub leader: Option<Node>,
+    /// Every voting member, in id order. During a joint-consensus change this is the union of
+    /// the voters of both configs. Learners are left out, and so is a voter whose address is not
+    /// known. The leader is in the list when its address is known.
+    pub voters: Vec<Node>,
+}
+
+impl GroupTopology {
+    fn from_metrics(metrics: &RaftMetrics<NodeId, Node>) -> Self {
+        let membership = metrics.membership_config.membership();
+        Self {
+            leader: leader_node(metrics),
+            voters: membership
+                .voter_ids()
+                .filter_map(|id| membership.get_node(&id).cloned())
+                .collect(),
+        }
+    }
+}
+
+fn leader_node(metrics: &RaftMetrics<NodeId, Node>) -> Option<Node> {
+    metrics.current_leader.and_then(|leader| {
         metrics
             .membership_config
             .membership()
             .get_node(&leader)
             .cloned()
-    });
+    })
+}
+
+/// openraft's own refusal for a membership change on a node that is not the leader, naming the
+/// leader that `metrics` knows, if any.
+fn forward_to_leader(
+    metrics: &RaftMetrics<NodeId, Node>,
+) -> RaftError<NodeId, ClientWriteError<NodeId, Node>> {
+    let leader_node = leader_node(metrics);
     RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader {
         leader_id: metrics.current_leader,
         leader_node,
