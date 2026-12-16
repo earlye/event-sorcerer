@@ -165,9 +165,15 @@ impl<T: Clone> Window<T> {
         Ok(())
     }
 
-    /// Whether a received event could be stored now.
+    /// Whether a received event could be stored now. While the window is shrinking, each
+    /// eviction gives up a slot, so room can take several evictions.
     fn can_accept(&self) -> bool {
-        self.entries.len() < self.current_bound || self.entries.iter().any(|e| self.evictable(e))
+        let len = self.entries.len();
+        if len < self.current_bound {
+            return true;
+        }
+        let needed = len - self.target_bound + 1;
+        self.entries.iter().filter(|e| self.evictable(e)).count() >= needed
     }
 
     fn push(&mut self, feed: Feed, make: impl FnOnce(u64) -> T) -> Result<u64, Full> {
@@ -241,7 +247,9 @@ impl<T: Clone> Window<T> {
     }
 
     fn park(&mut self, waker: &Waker) {
-        self.wakers.push(waker.clone());
+        if !self.wakers.iter().any(|w| w.will_wake(waker)) {
+            self.wakers.push(waker.clone());
+        }
     }
 
     fn wake(&mut self) {
@@ -558,8 +566,9 @@ impl Stream for ApprenticeSubscription {
                     return Poll::Ready(Some(Ok(Windowed::Event(event))))
                 }
                 Poll::Ready(Some(Ok(event))) => {
-                    // `can_accept` held, so there is room.
-                    let _ = window.push_received(this.cursor, Stored::Received(event));
+                    window
+                        .push_received(this.cursor, Stored::Received(event))
+                        .expect("can_accept held, so there is room");
                 }
             }
         }
@@ -653,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answered_event_is_evicted_to_make_room_not_when_the_answer_arrives() {
+    fn an_answered_event_stays_in_the_window_until_room_is_needed() {
         let mut window = Window::new(3);
         let counter = publish_acked(&mut window);
         assert_eq!(counters(&window), [counter]);
@@ -686,6 +695,26 @@ mod tests {
         assert_eq!(window.current_bound, 2);
         assert_eq!(window.entries.len(), 2);
         assert_eq!(counters(&window), [3, 4]);
+    }
+
+    #[test]
+    fn a_shrinking_window_accepts_a_received_event_only_when_enough_entries_can_be_evicted() {
+        let mut window = Window::new(4);
+        let cursor = window.register(false);
+        for text in ["a", "b", "c", "d"] {
+            window.push_received(cursor, text).expect("room");
+        }
+        window.set_target_bound(2);
+        // Nothing has been read, so nothing can be evicted.
+        assert!(!window.can_accept());
+        // Room takes three evictions, so one read entry is not enough.
+        window.read(cursor);
+        assert!(!window.can_accept());
+        window.read(cursor);
+        window.read(cursor);
+        assert!(window.can_accept());
+        window.push_received(cursor, "e").expect("can_accept held");
+        assert_eq!(window.current_bound, 2);
     }
 
     #[test]
