@@ -97,3 +97,8 @@ further right now.
   `(where: {absDeflection: {_max: {_gt: 0.25}}})`. No `_abs` operator;
   producers store `absDeflection`. Deferred to
   `issue-01a27ab3-5c20-7a41-9d38-0e6b1f7c4a52-query-filter-field-references-and-arithmetic.md`.
+- Q: Does this issue wire the new `event-sorcerer-query` crate into the
+  `api` crate? — A: No. The crate stands alone, with no dependency on `api`,
+  the SDK, the wire crate, or the RAFT layer, so that anyone who dislikes
+  the language can fork `api` and use their own. Wiring is the separate
+  wiring issue, which now records the same constraint.

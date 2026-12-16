@@ -10,6 +10,17 @@ crate. This issue connects that crate to the two places that need it:
   filtering, and field selection on both single-entity and collection reads.
 - Event subscription: filtering on WebSocket subscribe.
 
+## Keep the query crate independent of the API
+
+The `event-sorcerer-query` crate (built under the grammar issue) must not
+depend on the `api` crate, the SDK, the wire crate, or the RAFT layer. This
+issue adds the dependency in one direction only, from `api` to the query
+crate. The goal is that someone who dislikes this query language can fork
+`api` and substitute their own, without touching the query crate or anything
+below the API layer. The wiring should therefore sit behind a narrow seam in
+`api` (parse a request's query text once, then match or select per entry),
+not be spread through the route handlers.
+
 ## Adhere to GraphQL parsing limitations
 
 GraphQL names must match `[_A-Za-z][_0-9A-Za-z]*`. `vision.md` (around line
