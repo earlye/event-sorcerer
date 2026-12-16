@@ -158,6 +158,22 @@ impl Shared {
     }
 }
 
+#[cfg(all(test, feature = "apprentice"))]
+impl Connection {
+    /// A connection with no socket: a test plays the server by reading the commands.
+    pub(crate) fn fake() -> (Connection, mpsc::UnboundedReceiver<Command>) {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let connection = Connection {
+            shared: Arc::new(Shared {
+                commands,
+                next_id: AtomicU64::new(1),
+                lost: Arc::new(OnceLock::new()),
+            }),
+        };
+        (connection, receiver)
+    }
+}
+
 impl Connection {
     /// Publishes `events` to `group`, and waits for the server's answer.
     ///
@@ -326,7 +342,7 @@ pub enum Until {
     Time(chrono::DateTime<chrono::Utc>),
 }
 
-type Delivery = Result<Event, ConnectionError>;
+pub(crate) type Delivery = Result<Event, ConnectionError>;
 
 /// One subscription on a [`Connection`].
 ///
@@ -644,8 +660,9 @@ impl fmt::Display for ConnectionError {
 
 impl std::error::Error for ConnectionError {}
 
-/// Why a publish failed.
+/// Why a publish failed. More variants can be added, so a `match` needs a catch-all arm.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PublishError {
     /// There were no events to publish.
     NoEvents,
@@ -678,6 +695,10 @@ pub enum PublishError {
     /// kept. Retry after the window has drained, or raise the bound.
     #[cfg(feature = "apprentice")]
     BufferFull,
+    /// An event's own `es-positions` header is not a JSON list of position entries, so an
+    /// apprentice cannot add its entry to it. Nothing was published or kept.
+    #[cfg(feature = "apprentice")]
+    MalformedPositions(String),
 }
 
 impl fmt::Display for PublishError {
@@ -706,6 +727,10 @@ impl fmt::Display for PublishError {
             PublishError::BufferFull => {
                 f.write_str("the local window is full of events that cannot be evicted yet")
             }
+            #[cfg(feature = "apprentice")]
+            PublishError::MalformedPositions(why) => {
+                write!(f, "an event's es-positions header is malformed: {why}")
+            }
         }
     }
 }
@@ -713,7 +738,7 @@ impl fmt::Display for PublishError {
 impl std::error::Error for PublishError {}
 
 /// What a [`Connection`] or [`Subscription`] asks of the task that drives the socket.
-enum Command {
+pub(crate) enum Command {
     Publish {
         req: String,
         document: Vec<u8>,

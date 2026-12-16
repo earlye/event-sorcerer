@@ -41,12 +41,36 @@ enum Feed {
     Received(u64),
 }
 
+/// The smallest bound. A window of 0 could hold no event, so no publish or receive could ever
+/// succeed; a bound of 0 is raised to this.
+const MIN_BOUND: usize = 1;
+
+/// How many unreadable answers to one published event are tolerated. An unreadable answer is
+/// probably a mismatch with the server that sending again does not fix, so after this many the
+/// event is given up: released from the window as if answered, and no longer sent by `drain`.
+const BAD_REPLY_LIMIT: u32 = 3;
+
 struct Entry<T> {
     counter: u64,
     feed: Feed,
     item: T,
-    /// For a published event: the server has answered it.
+    /// For a published event: the server has answered it, or it was given up.
     acked: bool,
+    /// For a published event: a send of it is waiting for its answer.
+    in_flight: bool,
+    /// For a published event: how many unreadable answers it got.
+    unreadable: u32,
+}
+
+/// What became of one send of published events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// The server answered, with a result or a refusal.
+    Answered,
+    /// The server answered, but the answer could not be read.
+    Unreadable,
+    /// No answer: the connection was lost, or the send was cancelled.
+    None,
 }
 
 struct Cursor {
@@ -83,6 +107,7 @@ struct Window<T> {
 
 impl<T: Clone> Window<T> {
     fn new(target_bound: usize) -> Window<T> {
+        let target_bound = target_bound.max(MIN_BOUND);
         Window {
             entries: VecDeque::new(),
             next_counter: 0,
@@ -98,6 +123,7 @@ impl<T: Clone> Window<T> {
     /// Sets the bound that the window moves toward. A higher one applies at once; a lower one
     /// applies as evictions happen, one slot each.
     fn set_target_bound(&mut self, target: usize) {
+        let target = target.max(MIN_BOUND);
         self.target_bound = target;
         if target > self.current_bound {
             self.current_bound = target;
@@ -185,6 +211,8 @@ impl<T: Clone> Window<T> {
             feed,
             item: make(counter),
             acked: false,
+            in_flight: false,
+            unreadable: 0,
         });
         Ok(counter)
     }
@@ -204,22 +232,52 @@ impl<T: Clone> Window<T> {
         self.entries.retain(|e| !counters.contains(&e.counter));
     }
 
-    /// Marks published events as answered, so that they can be evicted.
-    fn ack(&mut self, counters: &[u64]) {
+    /// Marks published events as having a send that waits for its answer.
+    fn mark_in_flight(&mut self, counters: &[u64]) {
         for entry in &mut self.entries {
             if counters.contains(&entry.counter) {
-                entry.acked = true;
+                entry.in_flight = true;
+            }
+        }
+    }
+
+    /// Ends a send of published events. An answered event can be evicted. An event whose answer
+    /// was unreadable [`BAD_REPLY_LIMIT`] times is given up, and can be evicted too. Any other
+    /// event can be sent again.
+    fn settle(&mut self, counters: &[u64], answer: Answer) {
+        for entry in &mut self.entries {
+            if !counters.contains(&entry.counter) {
+                continue;
+            }
+            entry.in_flight = false;
+            match answer {
+                Answer::Answered => entry.acked = true,
+                Answer::Unreadable => {
+                    entry.unreadable += 1;
+                    if entry.unreadable >= BAD_REPLY_LIMIT {
+                        tracing::warn!(
+                            counter = entry.counter,
+                            "giving up on a published event after {BAD_REPLY_LIMIT} unreadable answers"
+                        );
+                        entry.acked = true;
+                    }
+                }
+                Answer::None => {}
             }
         }
         self.wake();
     }
 
-    /// The published events that the server has not answered, oldest first.
-    fn unacked(&self) -> Vec<(u64, T)> {
+    /// The published events that the server has not answered and that no send waits on, oldest
+    /// first. They are marked in flight, so that no other send takes them.
+    fn claim_unsent(&mut self) -> Vec<(u64, T)> {
         self.entries
-            .iter()
-            .filter(|e| e.feed == Feed::Published && !e.acked)
-            .map(|e| (e.counter, e.item.clone()))
+            .iter_mut()
+            .filter(|e| e.feed == Feed::Published && !e.acked && !e.in_flight)
+            .map(|e| {
+                e.in_flight = true;
+                (e.counter, e.item.clone())
+            })
             .collect()
     }
 
@@ -280,6 +338,42 @@ struct Unsent {
 
 type Shared = Arc<Mutex<Window<Stored>>>;
 
+/// One send of published events that waits for its answer. The events are marked in flight until
+/// it is dropped, so that no other send takes them, even if the future that holds it is
+/// cancelled.
+struct Flight {
+    window: Shared,
+    counters: Vec<u64>,
+    answer: Answer,
+}
+
+impl Flight {
+    /// Guards `counters`, which are already marked in flight.
+    fn new(window: &Shared, counters: Vec<u64>) -> Flight {
+        Flight {
+            window: window.clone(),
+            counters,
+            answer: Answer::None,
+        }
+    }
+
+    /// Records what the send got. A lost connection is not an answer: the publish may or may
+    /// not have committed.
+    fn land(&mut self, answer: &Result<Published, PublishError>) {
+        self.answer = match answer {
+            Ok(_) | Err(PublishError::Refused(_)) => Answer::Answered,
+            Err(PublishError::BadReply(_)) => Answer::Unreadable,
+            Err(_) => Answer::None,
+        };
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        lock(&self.window).settle(&self.counters, self.answer);
+    }
+}
+
 fn lock(window: &Shared) -> MutexGuard<'_, Window<Stored>> {
     window.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -293,7 +387,8 @@ fn now_ms() -> i64 {
 
 impl Connection {
     /// Makes an ephemeral [`Apprentice`] on this connection, with `target_bound` as the size of
-    /// its window in events. There is no default.
+    /// its window in events. There is no default. The smallest bound is 1: a `target_bound` of 0
+    /// is raised to 1, because a window that holds no event could never publish or receive.
     pub fn apprentice(&self, target_bound: usize) -> Apprentice {
         Apprentice {
             connection: self.clone(),
@@ -331,7 +426,8 @@ impl Apprentice {
     }
 
     /// Changes the target bound. A higher one grows the window at once. A lower one shrinks it as
-    /// events are evicted, and never drops an event that is unacked or unread.
+    /// events are evicted, and never drops an event that is unacked or unread. As for
+    /// [`Connection::apprentice`], a `target_bound` of 0 is raised to 1.
     pub fn set_target_bound(&self, target_bound: usize) {
         lock(&self.window).set_target_bound(target_bound);
     }
@@ -340,9 +436,14 @@ impl Apprentice {
     /// the window with their `es-positions` entries.
     ///
     /// Fails with [`PublishError::BufferFull`], having kept and sent nothing, if the window
-    /// cannot make room for every event. Once the server answers, the events can be evicted. If
-    /// the connection is lost or the answer is unreadable, they stay in the window, and
-    /// [`Apprentice::drain`] sends them again.
+    /// cannot make room for every event, and with [`PublishError::MalformedPositions`], having
+    /// kept and sent nothing, if an event has an `es-positions` header that does not parse. Once
+    /// the server answers, the events can be evicted. If the connection is lost, they stay in
+    /// the window, and [`Apprentice::drain`] sends them again. If the answer is unreadable they
+    /// stay too, but only until it has been unreadable three times for them, counting the sends
+    /// of `drain`: then they are given up and released as if answered, because sending again
+    /// does not fix an answer that this crate cannot read. Each failed send returns its error,
+    /// so the caller sees it, and a give-up is also logged as a warning.
     pub async fn send_events(
         &self,
         group: GroupId,
@@ -352,17 +453,20 @@ impl Apprentice {
             return Err(PublishError::NoEvents);
         }
         let (counters, positioned) = self.append(group, events)?;
+        let mut flight = Flight::new(&self.window, counters);
         let answer = self.connection.send_events(group, positioned).await;
-        self.acknowledge(&answer, &counters);
+        flight.land(&answer);
         answer
     }
 
-    /// Sends again every published event that the server has not answered, one bundle at a
-    /// time, as it was first sent. It stops at the first failure. Sending an event twice is
-    /// safe, because the server reports a repeated `es-id` as a duplicate.
+    /// Sends again every published event that the server has not answered and that no other
+    /// send waits on, one bundle at a time, as it was first sent. It stops at the first failure,
+    /// and returns its error. Events that a [`Apprentice::send_events`] call is still sending are
+    /// left to that call. Sending an event twice is safe, because the server reports a repeated
+    /// `es-id` as a duplicate.
     pub async fn drain(&self) -> Result<(), PublishError> {
         let mut bundles: Vec<Unsent> = Vec::new();
-        for (counter, stored) in lock(&self.window).unacked() {
+        for (counter, stored) in lock(&self.window).claim_unsent() {
             let Stored::Published {
                 group,
                 bundle,
@@ -380,11 +484,22 @@ impl Apprentice {
                 }),
             }
         }
-        for unsent in bundles {
-            let (counters, events): (Vec<u64>, Vec<Publishable>) =
-                unsent.events.into_iter().unzip();
-            let answer = self.connection.send_events(unsent.group, events).await;
-            self.acknowledge(&answer, &counters);
+        // Every bundle is claimed above, so each needs its guard now: one that is not sent
+        // because an earlier bundle failed is released when its guard drops.
+        let mut flights: Vec<(Flight, GroupId, Vec<Publishable>)> = bundles
+            .into_iter()
+            .map(|unsent| {
+                let (counters, events): (Vec<u64>, Vec<Publishable>) =
+                    unsent.events.into_iter().unzip();
+                (Flight::new(&self.window, counters), unsent.group, events)
+            })
+            .collect();
+        for (flight, group, events) in &mut flights {
+            let answer = self
+                .connection
+                .send_events(*group, std::mem::take(events))
+                .await;
+            flight.land(&answer);
             answer?;
         }
         Ok(())
@@ -398,27 +513,27 @@ impl Apprentice {
         events: Vec<Publishable>,
     ) -> Result<(Vec<u64>, Vec<Publishable>), PublishError> {
         let mut window = lock(&self.window);
+        // The counters that the pushes below will give, in order, because the lock is held.
         let bundle = window.next_counter;
-        let mut counters = Vec::with_capacity(events.len());
         let mut positioned = Vec::with_capacity(events.len());
-        for event in events {
-            let pushed = window.push_published(|counter| {
-                let now = now_ms();
-                let entry = PositionEntry {
-                    group: self.group,
-                    index: counter,
-                    part: 0,
-                    topic: event.topic().to_string(),
-                    observed_at: now,
-                    group_observed_at: now,
-                };
-                let event = event.with_position(entry);
-                positioned.push(event.clone());
-                Stored::Published {
-                    group,
-                    bundle,
-                    event,
-                }
+        for (offset, event) in events.into_iter().enumerate() {
+            let now = now_ms();
+            let entry = PositionEntry {
+                group: self.group,
+                index: bundle + offset as u64,
+                part: 0,
+                topic: event.topic().to_string(),
+                observed_at: now,
+                group_observed_at: now,
+            };
+            positioned.push(event.with_position(entry)?);
+        }
+        let mut counters = Vec::with_capacity(positioned.len());
+        for event in &positioned {
+            let pushed = window.push_published(|_| Stored::Published {
+                group,
+                bundle,
+                event: event.clone(),
             });
             match pushed {
                 Ok(counter) => counters.push(counter),
@@ -428,15 +543,12 @@ impl Apprentice {
                 }
             }
         }
+        debug_assert!(counters
+            .iter()
+            .enumerate()
+            .all(|(offset, &c)| c == bundle + offset as u64));
+        window.mark_in_flight(&counters);
         Ok((counters, positioned))
-    }
-
-    /// Lets `counters` be evicted if the server answered. A lost connection or an unreadable
-    /// answer is not an answer: the publish may or may not have committed.
-    fn acknowledge(&self, answer: &Result<Published, PublishError>, counters: &[u64]) {
-        if matches!(answer, Ok(_) | Err(PublishError::Refused(_))) {
-            lock(&self.window).ack(counters);
-        }
     }
 
     /// Subscribes as [`Connection::subscribe`] does, through the window.
@@ -467,6 +579,7 @@ impl Apprentice {
             upstream,
             window: self.window.clone(),
             cursor,
+            held: None,
         }
     }
 
@@ -495,13 +608,17 @@ pub enum Windowed {
 /// [`Windowed`] items.
 ///
 /// Received events enter the window when the stream is polled, and are not evicted until the
-/// stream has yielded them. When the window has no room, the stream stops reading the upstream
-/// subscription until room frees, so no event is lost. Meta events are not in any log, so they
-/// pass through without entering the window.
+/// stream has yielded them. When the window has no room, the stream takes at most one more event
+/// off the upstream subscription, holds it outside the window, and reads no more until room
+/// frees, so no event is lost. Meta events are not in any log, so they pass through without
+/// entering the window. So do the end of the subscription and a lost connection, which a full
+/// window does not hide, except behind events that are queued ahead of them.
 pub struct ApprenticeSubscription {
     upstream: Subscription,
     window: Shared,
     cursor: u64,
+    /// An event taken off the upstream that the window had no room for.
+    held: Option<Event>,
 }
 
 impl ApprenticeSubscription {
@@ -554,23 +671,28 @@ impl Stream for ApprenticeSubscription {
                 }) => return Poll::Ready(Some(Ok(Windowed::Event(event)))),
                 Some(Read::Item { .. }) | None => {}
             }
+            // A meta event, the end, and a lost connection need no room, so the upstream is
+            // polled even while the window is full. An event that has no room waits in `held`.
+            let event = match this.held.take() {
+                Some(event) => event,
+                None => match Pin::new(&mut this.upstream).poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => return Poll::Ready(None),
+                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                    Poll::Ready(Some(Ok(event))) => event,
+                },
+            };
+            if matches!(event, Event::Meta(_)) {
+                return Poll::Ready(Some(Ok(Windowed::Event(event))));
+            }
             if !window.can_accept() {
+                this.held = Some(event);
                 window.park(cx.waker());
                 return Poll::Pending;
             }
-            match Pin::new(&mut this.upstream).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(Some(Ok(event @ Event::Meta(_)))) => {
-                    return Poll::Ready(Some(Ok(Windowed::Event(event))))
-                }
-                Poll::Ready(Some(Ok(event))) => {
-                    window
-                        .push_received(this.cursor, Stored::Received(event))
-                        .expect("can_accept held, so there is room");
-                }
-            }
+            window
+                .push_received(this.cursor, Stored::Received(event))
+                .expect("can_accept held, so there is room");
         }
     }
 }
@@ -637,7 +759,7 @@ mod tests {
     /// Publishes one event and answers it at once.
     fn publish_acked(window: &mut Window<&'static str>) -> u64 {
         let counter = window.push_published(|_| "p").expect("room");
-        window.ack(&[counter]);
+        window.settle(&[counter], Answer::Answered);
         counter
     }
 
@@ -656,7 +778,7 @@ mod tests {
         window.push_published(|_| "b").expect("room");
         assert_eq!(window.push_published(|_| "c"), Err(Full));
         assert_eq!(counters(&window), [0, 1]);
-        window.ack(&[0]);
+        window.settle(&[0], Answer::Answered);
         assert_eq!(window.push_published(|_| "c"), Ok(2));
         assert_eq!(counters(&window), [1, 2]);
     }
@@ -666,7 +788,41 @@ mod tests {
         let mut window = Window::new(3);
         let counter = publish_acked(&mut window);
         assert_eq!(counters(&window), [counter]);
-        assert_eq!(window.unacked(), []);
+        assert_eq!(window.claim_unsent(), []);
+    }
+
+    #[test]
+    fn a_bound_of_zero_is_raised_to_one() {
+        let mut window: Window<&'static str> = Window::new(0);
+        assert_eq!((window.target_bound, window.current_bound), (1, 1));
+        window.set_target_bound(0);
+        assert_eq!((window.target_bound, window.current_bound), (1, 1));
+        window.push_published(|_| "a").expect("room");
+    }
+
+    #[test]
+    fn a_claimed_event_is_not_claimed_again_until_its_send_settles_without_an_answer() {
+        let mut window = Window::new(2);
+        let a = window.push_published(|_| "a").expect("room");
+        assert_eq!(window.claim_unsent(), [(a, "a")]);
+        assert_eq!(window.claim_unsent(), []);
+        window.settle(&[a], Answer::None);
+        assert_eq!(window.claim_unsent(), [(a, "a")]);
+    }
+
+    #[test]
+    fn an_event_is_given_up_after_the_limit_of_unreadable_answers() {
+        let mut window = Window::new(2);
+        let a = window.push_published(|_| "a").expect("room");
+        for _ in 0..BAD_REPLY_LIMIT - 1 {
+            window.claim_unsent();
+            window.settle(&[a], Answer::Unreadable);
+            assert!(!window.evictable(&window.entries[0]));
+        }
+        window.claim_unsent();
+        window.settle(&[a], Answer::Unreadable);
+        assert!(window.evictable(&window.entries[0]));
+        assert_eq!(window.claim_unsent(), []);
     }
 
     #[test]
@@ -792,5 +948,301 @@ mod tests {
         window.remove(&[a]);
         assert!(window.entries.is_empty());
         assert_eq!(window.evicted.get(&Feed::Published), None);
+    }
+
+    /// The async paths, against a connection with no socket: the test reads the commands that
+    /// the connection would write, and answers them.
+    mod through_a_fake_connection {
+        use std::time::Duration;
+
+        use futures::FutureExt;
+        use futures::StreamExt;
+        use tokio::sync::mpsc;
+        use tokio::sync::oneshot;
+        use tokio::task::JoinHandle;
+
+        use super::*;
+        use crate::connection::Command;
+        use crate::connection::Delivery;
+        use crate::event::event;
+        use crate::event::MetaEvent;
+        use crate::kind::UserKind;
+
+        type Server = mpsc::UnboundedReceiver<Command>;
+        type Reply = oneshot::Sender<Result<Published, PublishError>>;
+
+        fn built(topic: &str) -> crate::event::UserEvent {
+            event(UserKind::new("k").expect("a user kind"), topic)
+                .ttl(None)
+                .build()
+                .expect("a built event")
+        }
+
+        fn publishable(topic: &str) -> Publishable {
+            built(topic).into()
+        }
+
+        fn answer() -> Result<Published, PublishError> {
+            Ok(Published {
+                group: Uuid::nil(),
+                parts: Vec::new(),
+            })
+        }
+
+        fn spawn_send(apprentice: &Apprentice) -> JoinHandle<Result<Published, PublishError>> {
+            let apprentice = apprentice.clone();
+            tokio::spawn(async move {
+                apprentice
+                    .send_events(Uuid::nil(), vec![publishable("t")])
+                    .await
+            })
+        }
+
+        fn spawn_drain(apprentice: &Apprentice) -> JoinHandle<Result<(), PublishError>> {
+            let apprentice = apprentice.clone();
+            tokio::spawn(async move { apprentice.drain().await })
+        }
+
+        /// The next publish that the apprentice sent, with the way to answer it.
+        async fn next_publish(server: &mut Server) -> Reply {
+            let command = tokio::time::timeout(Duration::from_secs(5), server.recv())
+                .await
+                .expect("a command in time")
+                .expect("the connection is open");
+            match command {
+                Command::Publish { reply, .. } => reply,
+                _ => panic!("expected a publish"),
+            }
+        }
+
+        /// Opens a subscription, and returns the way to deliver to it.
+        fn subscribe(
+            apprentice: &Apprentice,
+            server: &mut Server,
+        ) -> (ApprenticeSubscription, mpsc::UnboundedSender<Delivery>) {
+            let subscription = apprentice
+                .subscribe(
+                    Uuid::nil(),
+                    Uuid::now_v7(),
+                    "t",
+                    SubscribeOptions::default(),
+                )
+                .expect("subscribed");
+            match server.try_recv().expect("a subscribe command") {
+                Command::Subscribe { deliveries, .. } => (subscription, deliveries),
+                _ => panic!("expected a subscribe"),
+            }
+        }
+
+        fn nothing_to_claim(apprentice: &Apprentice) -> bool {
+            lock(&apprentice.window).claim_unsent().is_empty()
+        }
+
+        #[tokio::test]
+        async fn a_publish_carries_its_position_and_is_released_when_answered() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let mut cursor = apprentice.local_cursor();
+            let sent = spawn_send(&apprentice);
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            sent.await.expect("joined").expect("published");
+
+            let Some(LocalItem::Event {
+                counter: 0,
+                event: Publishable::User(event),
+            }) = cursor.pending()
+            else {
+                panic!("expected the published event");
+            };
+            let positions = event.positions().expect("positions");
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].group, apprentice.group_id());
+            assert_eq!(positions[0].index, 0);
+            assert!(nothing_to_claim(&apprentice));
+        }
+
+        #[tokio::test]
+        async fn an_event_with_malformed_positions_is_refused_and_not_kept() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let malformed = built("t").with_header(event_sorcerer_wire::ES_POSITIONS, "nope");
+            let refused = apprentice
+                .send_events(Uuid::nil(), vec![malformed.into()])
+                .await;
+            assert!(matches!(refused, Err(PublishError::MalformedPositions(_))));
+            assert!(lock(&apprentice.window).entries.is_empty());
+            assert!(server.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn a_lost_answer_leaves_the_event_for_drain_to_send_again() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let sent = spawn_send(&apprentice);
+            let lost = Err(PublishError::Connection(ConnectionError::Closed));
+            next_publish(&mut server).await.send(lost).expect("sent");
+            assert!(matches!(
+                sent.await.expect("joined"),
+                Err(PublishError::Connection(_))
+            ));
+
+            let drained = spawn_drain(&apprentice);
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            drained.await.expect("joined").expect("drained");
+            assert!(nothing_to_claim(&apprentice));
+            assert!(server.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn drain_does_not_send_a_bundle_that_is_still_in_flight() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let sent = spawn_send(&apprentice);
+            let reply = next_publish(&mut server).await;
+
+            apprentice.drain().await.expect("nothing to drain");
+            assert!(server.try_recv().is_err());
+
+            reply.send(answer()).expect("sent");
+            sent.await.expect("joined").expect("published");
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_send_can_be_sent_again_by_drain() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let sent = spawn_send(&apprentice);
+            let _reply = next_publish(&mut server).await;
+            sent.abort();
+            let _ = sent.await;
+
+            let drained = spawn_drain(&apprentice);
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            drained.await.expect("joined").expect("drained");
+        }
+
+        #[tokio::test]
+        async fn an_event_whose_answer_stays_unreadable_is_given_up() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let unreadable = || Err(PublishError::BadReply("garbled".to_string()));
+
+            let sent = spawn_send(&apprentice);
+            next_publish(&mut server)
+                .await
+                .send(unreadable())
+                .expect("sent");
+            assert!(matches!(
+                sent.await.expect("joined"),
+                Err(PublishError::BadReply(_))
+            ));
+            for _ in 1..BAD_REPLY_LIMIT {
+                assert!(!nothing_to_claim(&apprentice));
+                let drained = spawn_drain(&apprentice);
+                next_publish(&mut server)
+                    .await
+                    .send(unreadable())
+                    .expect("sent");
+                assert!(matches!(
+                    drained.await.expect("joined"),
+                    Err(PublishError::BadReply(_))
+                ));
+            }
+            assert!(nothing_to_claim(&apprentice));
+            apprentice.drain().await.expect("nothing to drain");
+            assert!(server.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn a_subscription_yields_received_events_and_meta_events() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let received = built("t");
+            deliveries
+                .send(Ok(Event::User(received.clone())))
+                .expect("delivered");
+            deliveries
+                .send(Ok(Event::Meta(MetaEvent::CaughtUp)))
+                .expect("delivered");
+
+            assert_eq!(
+                subscription.next().await.expect("an item").expect("ok"),
+                Windowed::Event(Event::User(received))
+            );
+            assert_eq!(
+                subscription.next().await.expect("an item").expect("ok"),
+                Windowed::Event(Event::Meta(MetaEvent::CaughtUp))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_full_window_holds_one_event_back_until_room_frees() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(1);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let sent = spawn_send(&apprentice);
+            let reply = next_publish(&mut server).await;
+
+            let received = built("t");
+            deliveries
+                .send(Ok(Event::User(received.clone())))
+                .expect("delivered");
+            assert!(subscription.next().now_or_never().is_none());
+
+            reply.send(answer()).expect("sent");
+            sent.await.expect("joined").expect("published");
+            assert_eq!(
+                subscription.next().await.expect("an item").expect("ok"),
+                Windowed::Event(Event::User(received))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_full_window_does_not_hide_a_lost_connection_or_the_end() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(1);
+            let (mut lost, lost_deliveries) = subscribe(&apprentice, &mut server);
+            let (mut ended, ended_deliveries) = subscribe(&apprentice, &mut server);
+            let sent = spawn_send(&apprentice);
+            let _reply = next_publish(&mut server).await;
+
+            lost_deliveries
+                .send(Err(ConnectionError::Closed))
+                .expect("delivered");
+            assert_eq!(
+                lost.next().now_or_never().expect("not pending"),
+                Some(Err(ConnectionError::Closed))
+            );
+
+            drop(ended_deliveries);
+            assert!(ended.next().now_or_never().expect("not pending").is_none());
+            sent.abort();
+        }
+
+        #[tokio::test]
+        async fn a_subscription_that_started_late_reads_lagged_first() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(1);
+            for _ in 0..2 {
+                let sent = spawn_send(&apprentice);
+                next_publish(&mut server)
+                    .await
+                    .send(answer())
+                    .expect("sent");
+                sent.await.expect("joined").expect("published");
+            }
+            let mut cursor = apprentice.local_cursor();
+            assert_eq!(cursor.pending(), Some(LocalItem::Lagged(1)));
+        }
     }
 }

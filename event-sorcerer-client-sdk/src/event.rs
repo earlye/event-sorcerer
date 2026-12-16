@@ -238,13 +238,28 @@ impl<K: LogKind> LogEvent<K> {
         }
     }
 
-    /// The event with `entry` appended to its `es-positions`.
+    /// The event with `entry` appended to its `es-positions`. Fails, rather than replace the
+    /// header, if the event already has one that does not parse.
     #[cfg(feature = "apprentice")]
-    pub(crate) fn with_position(mut self, entry: PositionEntry) -> LogEvent<K> {
-        let mut positions = self.positions().unwrap_or_default();
+    pub(crate) fn with_position(
+        mut self,
+        entry: PositionEntry,
+    ) -> Result<LogEvent<K>, crate::PublishError> {
+        let mut positions: Vec<PositionEntry> = match self.headers.get(wire::ES_POSITIONS) {
+            None => Vec::new(),
+            Some(json) => serde_json::from_str(json)
+                .map_err(|e| crate::PublishError::MalformedPositions(e.to_string()))?,
+        };
         positions.push(entry);
         let json = serde_json::to_string(&positions).expect("position entries serialize");
         self.headers.set(wire::ES_POSITIONS, json);
+        Ok(self)
+    }
+
+    /// The event with the header `name` set to `value`, for tests.
+    #[cfg(all(test, feature = "apprentice"))]
+    pub(crate) fn with_header(mut self, name: &str, value: &str) -> LogEvent<K> {
+        self.headers.set(name.to_string(), value.to_string());
         self
     }
 
@@ -350,11 +365,14 @@ impl Publishable {
 
     /// The event with `entry` appended to its `es-positions`.
     #[cfg(feature = "apprentice")]
-    pub(crate) fn with_position(self, entry: PositionEntry) -> Publishable {
-        match self {
-            Publishable::System(event) => Publishable::System(event.with_position(entry)),
-            Publishable::User(event) => Publishable::User(event.with_position(entry)),
-        }
+    pub(crate) fn with_position(
+        self,
+        entry: PositionEntry,
+    ) -> Result<Publishable, crate::PublishError> {
+        Ok(match self {
+            Publishable::System(event) => Publishable::System(event.with_position(entry)?),
+            Publishable::User(event) => Publishable::User(event.with_position(entry)?),
+        })
     }
 
     /// The event as one part of a bundle.
@@ -734,5 +752,56 @@ mod tests {
             Publishable::try_from(Event::Meta(MetaEvent::End)),
             Err(MetaEvent::End)
         );
+    }
+
+    #[cfg(feature = "apprentice")]
+    mod with_position {
+        use super::*;
+
+        fn entry(index: u64) -> PositionEntry {
+            PositionEntry {
+                group: Uuid::now_v7(),
+                index,
+                part: 0,
+                topic: "orders".to_string(),
+                observed_at: 1,
+                group_observed_at: 1,
+            }
+        }
+
+        fn built() -> LogEvent<UserKind> {
+            event(kind("order.placed"), "orders")
+                .ttl(None)
+                .build()
+                .expect("a built event")
+        }
+
+        #[test]
+        fn an_event_without_positions_gets_one_entry() {
+            let positioned = built().with_position(entry(0)).expect("positioned");
+            assert_eq!(positioned.positions().expect("positions").len(), 1);
+        }
+
+        #[test]
+        fn an_existing_entry_is_kept_and_the_new_one_follows_it() {
+            let first = built().with_position(entry(0)).expect("positioned");
+            let second = first.with_position(entry(1)).expect("positioned");
+            let indexes: Vec<u64> = second
+                .positions()
+                .expect("positions")
+                .iter()
+                .map(|p| p.index)
+                .collect();
+            assert_eq!(indexes, [0, 1]);
+        }
+
+        #[test]
+        fn a_malformed_header_is_an_error_and_is_not_replaced() {
+            let event = built().with_header(wire::ES_POSITIONS, "not json");
+            assert!(matches!(
+                event.with_position(entry(0)),
+                Err(crate::PublishError::MalformedPositions(_))
+            ));
+        }
     }
 }
