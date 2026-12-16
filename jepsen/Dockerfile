@@ -2,7 +2,7 @@
 #   builder  compiles the Linux `api` binary
 #   node     a Debian node with sshd and iptables, which Jepsen controls over ssh
 #   control  the Jepsen control container: OpenJDK, Leiningen, this project and the built binary
-# All three use Debian bookworm, so the binary that the builder links against glibc runs on the nodes.
+# The builder and the nodes use Debian bookworm, so the binary that the builder links against glibc runs on the nodes.
 
 FROM rust:1-bookworm AS builder
 RUN apt-get update \
@@ -31,10 +31,11 @@ RUN apt-get update \
 EXPOSE 22 9000
 CMD ["/usr/sbin/sshd", "-D", "-e"]
 
-FROM debian:bookworm-slim AS control
+# Trixie, not bookworm: the core.rrb-vector that jepsen pulls in needs java.util.SequencedCollection (Java 21).
+FROM debian:trixie-slim AS control
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        openjdk-17-jdk-headless leiningen libjna-java git gnuplot-nox graphviz \
+        openjdk-21-jdk-headless leiningen libjna-java git gnuplot-nox graphviz \
         openssh-client curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 ENV LEIN_ROOT=1
