@@ -65,9 +65,60 @@ URL it can use, and will adapt to whatever format is chosen.
 - hydra's use of the header. That is a follow-up in hydra once the header
   exists.
 
+## Decisions (from the grill, 2026-12-15; these supersede the Request and Open questions above)
+
+Responses gain group metadata headers. Each is a scalar, like every other
+`es-meta-*` header, so there is no `key=value` mini-grammar:
+
+- `es-meta-group: <group uuid>`: the group that the response concerns. Same
+  format and meaning as the existing `es-meta-group` that clients send on
+  `subscribe` and `publish`.
+- `es-meta-leader: <url>`: the advertised `base_url` of the group's leader
+  (the same source as the 307 `Location`). A node that is the leader names its
+  own advertised `base_url`. Omitted when no leader, or no address for the
+  leader, is known (an election).
+- `es-meta-voters: <url>, <url>, ...`: the advertised `base_url` of every
+  **voting member** of the group, the leader included, so that the list is
+  still present during an election. A client whose leader died tries the
+  others. Learners are left out, because they cannot become leader. During a
+  joint-consensus change, list the union of the voters of both configs
+  (openraft `voter_ids()`). Voters whose address is not known are skipped.
+
+`es-meta-` stays reserved (CONTEXT.md). Add a note there that the prefix also
+covers these response headers. The rejected name `es-meta` (no trailing
+hyphen) looks like the reserved prefix and invites confusion. The rejected
+`es-meta-cluster: leader=<url>` format would have introduced a `key=value`
+grammar inside a header, and `es-meta-group` is already a bare UUID.
+
+Where they go:
+
+- HTTP: every response of a route that names a group (`/events/v1/:group`,
+  `/topics/v1/:group/...`, `/cluster/:group/...`, `/raft/{group}/...`),
+  including successes, 4xx, 503s and 307s. Use one router-wide middleware
+  (added after the `.nest()` loop in `routes::router`) so that responses that
+  axum produces itself are covered. Unknown (404) or refused (503) group:
+  send `es-meta-group` but not leader or voters, since there is no node to ask.
+- `/ws/v1` is not group-specific: the 101 response carries none of these
+  headers. On the WebSocket, add `es-meta-group`, `es-meta-leader` and
+  `es-meta-voters` to the `published` message and to the `error` message that
+  answers a publish. Delivered events do not carry them (high volume; the
+  `es-meta-sub` already identifies them).
+- Followers-only lists were rejected: they would be empty during an election.
+
+Not in scope: the 503 body and 307 behavior stay as they are; hydra's use of
+the headers is a follow-up in hydra.
+
+Needs: a public helper in `event-sorcerer-sdk` that returns the leader's
+`Node` (from `forward_to_leader`, node.rs:1490, now private) and the voters'
+`Node`s from `metrics()`. Tests in `api/tests/` (an HTTP test on a follower
+and on a leader; a WebSocket `published` test). Update `CONTEXT.md`.
+
 ## Grill Log
 
 ### 2026-12-15
+
+- Q: `/ws/v1`, and does per-message metadata change the format? — A: Yes. `es-meta-group` is already a bare UUID on messages, and every `es-meta-*` header is a scalar, so the metadata is flat headers: `es-meta-group`, `es-meta-leader`, `es-meta-voters` (replacing `es-meta-cluster`). Not on the 101 or on delivered events; on `published` and publish `error` messages.
+- Q: Followers? — A: Wanted, so that a client can fail over when the leader dies. The list is every voting member (leader included, so it is non-empty during an election), as `es-meta-voters`; learners excluded.
 
 - Q: Header name and value format? — A: The `es-meta-` prefix is reserved (CONTEXT.md "`es-meta-` headers"), so a bare `es-meta` header is rejected. Use `es-meta-cluster: leader=<url>`, a `key=value` list that can grow. CONTEXT.md gets a note that the prefix also covers these response headers.
 - Q: No leader known? — A: Always send `es-meta-cluster`; omit the `leader=` pair (empty value) when no leader or no leader address is known. Presence of the header means "server supports it".
