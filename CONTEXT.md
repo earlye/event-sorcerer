@@ -279,15 +279,39 @@ bundle as an event (retired — it briefly had its own `es-id`
 publishing into the group-topic, which the address makes unnecessary)
 
 **Bundle store**:
-The `es_bundles` table: each bundle's bytes as the RAFT log holds
-them, the client's message with the leader's stamp headers in front,
-one row per log index. A stored event points into its bundle's row by
-byte range instead of holding its own copy of the body. The row lives
-until no event is stored in it and the retention for its unstored
+Each bundle's bytes as the RAFT log holds them, the client's message
+with the leader's stamp headers in front, one **Bundle file** per log
+index, with an `es_bundles` row beside it for the bundle's metadata. A
+stored event points into its bundle's bytes by byte range instead of
+holding its own copy of the body. The bundle lives until no event is
+stored in it and the retention for its unstored
 parts (the group config key `unstored-part-retention`, an ISO 8601 duration) has
 passed or is unset
-(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`). Its body can move to an **Archive** file, which leaves
-`bytes` null.
+(`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`,
+`docs/adr/0028-hot-bundle-bytes-live-in-files.md`). Its body can move to an **Archive** file, which
+unlinks the **Bundle file**.
+
+**Bundle file**:
+The file `<log_index>.bundle` that holds a **Bundle**'s stored bytes,
+in a flat directory that belongs to the group. `apply()` writes it,
+durably, before the transaction that inserts the bundle's `es_bundles`
+row commits, so a file can outlive a transaction that did not commit.
+Opening a db and **Sweep**s remove such files. It is member-local, like
+the group db's `io` and `name`: members may keep their files on
+different media, and nothing replicated records where one is.
+A checkpoint pins the bundle files it streams, in memory, until it
+ends; a pinned file is neither unlinked nor scrubbed
+(`docs/adr/0028-hot-bundle-bytes-live-in-files.md`).
+_Avoid_: "hot column" (retired — the bytes were a blob column of
+`es_bundles` until ADR 0028)
+
+**Sweep**:
+The step that overwrites, in **Bundle file**s and **Archive** files, the
+ranges that purges recorded in the member-local `es_pending_scrub`, and
+then removes the bundle files that nothing needs. It runs when a db is
+opened and when the host calls it. Eventual and best-effort: a purge is
+made after sensitive data has leaked, so the cleanup must be prompt but
+need not be atomic with the purge.
 
 **Archive**:
 A member's append-only files of **archived bodies**, one file per
@@ -306,11 +330,11 @@ operator may put the files)
 
 **Archived body**:
 The stored bytes of a whole **Bundle** that now live in an **Archive**
-file instead of `es_bundles.bytes`, which is then `NULL`. A read finds
-it through the member-local `es_archive_index`; a missing file is an
-error to the reader. `apply()` never reads one. A **Shred** of an
-archived body is recorded in `es_archive_shreds` and applied to reads
-at once, and the file is overwritten by the next sweep.
+file instead of a **Bundle file**, which the archive step unlinks. A
+read finds it through the member-local `es_archive_index`; a missing
+file is an error to the reader. `apply()` never reads one. A **Shred** of
+an archived body is recorded in `es_pending_scrub` and applied to reads
+at once, and the file is overwritten by the next **Sweep**.
 
 **Event identity**:
 An event's UUID — logical, permanent, and shared across every copy of
@@ -403,16 +427,19 @@ that index).
 _Avoid_: "secure delete", "erasure" — the purge guarantees neither.
 
 **Shred**:
-To overwrite an evicted event's byte range in its **Bundle store** row
-with a fixed byte (`0x55`), in the same transaction that deletes the
-event's row. TTL eviction and **Chain purge** both shred, whatever the
+To overwrite an evicted event's byte range in its **Bundle store**
+bytes with a fixed byte (`0x55`). The transaction that deletes the
+event's row records the range in `es_pending_scrub`, and reads apply it
+from the moment that transaction commits; the **Sweep** then writes it
+into the **Bundle file**. TTL eviction and **Chain purge** both shred, whatever the
 retention for unstored parts, even when the purge comes later in the
 same entry as the event. `apply()` also shreds the parts that never
 became events, when no retention is set for them. Every member shreds
 the same ranges at the same log index.
 Shredding gives the guarantee that `DELETE` gives, no more: old bytes
 can survive in the WAL, in free pages, in the RAFT log until
-compaction, and in checkpoint copies.
+compaction, in checkpoint copies, and in a **Bundle file** until the
+next **Sweep**.
 _Avoid_: "crypto-shred" — that is a separate, deferred design
 (`issue-01a24292-fef2-775c-b32b-385617b7de26-crypto-shred-event-data.md`);
 "secure delete", "erasure".

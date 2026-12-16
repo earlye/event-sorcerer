@@ -1,11 +1,16 @@
 # Archived bundle bodies are member-local
 
-A member can move the whole body of an old bundle out of
-`es_bundles.bytes` into an append-only archive file. It moves bytes and
+A member can move the whole body of an old bundle out of its hot file
+into an append-only archive file. It moves bytes and
 never rows: `es_events` is untouched, no replicated column says which
 file holds a body, and `apply()` never reads an archived body. Which
 bundles are archived, when, and where the files live are choices of the
 member.
+
+> **Amended by ADR 0028 (2026-12-15).** The hot tier is now a file per
+> bundle, not the `es_bundles.bytes` column, and `es_archive_shreds` is
+> now `es_pending_scrub`, which also records the purges of hot files.
+> Decisions 3, 4, 5 and 7 below say what changed.
 
 ## Context
 
@@ -45,21 +50,22 @@ nothing replicated depends on it.
    holds records of `log_index`, `length` and the stored bytes, then a
    footer that maps each `log_index` to its record's offset. The step
    writes the file under a temporary name, syncs it, renames it, and
-   syncs the directory. Then, in one transaction, it sets
-   `es_bundles.bytes` to `NULL` for each archived row, and inserts
-   `(log_index, file)` into `es_archive_index`. Before that transaction
-   it checks each bundle again, because a purge may have changed it since
-   it was read. One that changed stays hot, and its record in the file is
-   overwritten. A crash before the transaction leaves a file that
+   syncs the directory. Then, in one transaction, it inserts
+   `(log_index, file)` into `es_archive_index` for each archived bundle,
+   and after the commit it unlinks the bundle's hot file (a file that a
+   checkpoint is streaming stays until a later sweep). Before that
+   transaction it checks each bundle again, because a purge may have
+   changed it since it was read. One that changed stays hot, and its
+   record in the file is overwritten. A crash before the transaction leaves a file that
    nothing refers to, holding a copy of bodies that are still in the db.
-4. **`es_archive_index` and `es_archive_shreds` are member-local.** They
+4. **`es_archive_index` and `es_pending_scrub` are member-local.** They
    are not in a checkpoint. A checkpoint carries the resolved bytes of
-   every bundle, and a checkpoint install replaces `es_bundles` with hot
-   rows and empties `es_archive_index`.
+   every bundle, and a checkpoint install writes them as hot files and
+   empties `es_archive_index`.
 5. **Reads resolve a body in two steps.** `event_store::resolve_bundle_bytes`
-   reads the hot column, and if it is `NULL`, the archive file, and then
-   applies pending purges. Every read of `es_bundles.bytes` goes through
-   it: reads of events, `links_to`, the checkpoint export, and the
+   reads the archive file if the bundle has an `es_archive_index` row,
+   and the hot file otherwise, and then applies pending purges. Every
+   read of a bundle's bytes goes through it: reads of events, `links_to`, the checkpoint export, and the
    bundle listing. A missing or unreadable file is an error to the
    caller. The member does not substitute an empty or shredded body.
 6. **`apply()` reads bodies only from the entry that it is applying.** A
@@ -75,8 +81,8 @@ nothing replicated depends on it.
 7. **A purge of an archived body is recorded, then written to the file.**
    A chain purge or a TTL chunk can still delete an event whose body is
    archived: a TTL recalculation can give a never-TTL event a deadline.
-   The purge runs inside `apply()`, which must not touch a file. It
-   inserts the event's range into `es_archive_shreds`. A read applies
+   The purge runs inside `apply()`, which must not touch an archive file. It
+   inserts the event's range into `es_pending_scrub`. A read applies
    those ranges before it returns the bytes, so the range is unreadable
    through the store as soon as the transaction commits. The
    `archive::sweep_shreds` step then overwrites the ranges in the file
@@ -118,7 +124,6 @@ nothing replicated depends on it.
 - **Nothing schedules the step yet.** `StateMachineStore::archive` and
   `sweep_archive_shreds` are the entry points, and the host decides when
   to call them. The reference server does not set an archive directory.
-- **`es_bundles.bytes` is nullable** and the db has two more tables. A
-  db from before this change is refused as an older layout, with no
-  migration, because nothing is deployed (the same stance as ADR 0026,
-  decision 7).
+- **The db has two more tables.** A db from before this change is
+  refused as an older layout, with no migration, because nothing is
+  deployed (the same stance as ADR 0026, decision 7).
