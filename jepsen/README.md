@@ -108,21 +108,42 @@ each failure up as its own issue, with the store directory for that run.
 
 ## Known risks
 
-This test has never run against a real cluster, so expect to fix the test
-itself first. These details were written from memory of Jepsen 0.3.x and have
-not been checked against the library:
+The test has run end to end in Docker on Apple silicon (aarch64). A 30 second
+run and a 120 second run each reported PASS, with partitions, kills and pauses
+applied. Those runs verified the nemesis options (`:partition`, `:kill` and
+`:pause` with `:targets`, including `:primaries`), the `:plot` entry, the
+`start-daemon!` option keys, and Debian's `leiningen` and OpenSSH 9.2 sshd with
+Jepsen's SSH library. In the 120 second run, retried writes after a 503 or a
+connection failure were all accounted for, with none lost or duplicated.
 
-- The option names passed to `jepsen.nemesis.combined/nemesis-package`
-  (`:partition`, `:kill` and `:pause` with `:targets`, including `:primaries`)
-  and the `:plot {:nemeses (:perf pkg)}` entry that draws fault bands.
-- `jepsen.control.util/start-daemon!` option keys (`:logfile`, `:pidfile`,
-  `:chdir`).
+Things that the runs found and that you may meet again:
+
+- Jepsen 0.3.5 needs Java 21, because `core.rrb-vector` uses
+  `java.util.SequencedCollection`. The control image is Debian trixie with
+  OpenJDK 21.
+- Jepsen tries an ssh-agent before a password. That needs a JNA native library
+  that does not exist for aarch64, so `just jepsen` creates a key in the control
+  container, authorizes it on the nodes and passes `--ssh-private-key`.
+- `nemesis-package` always composes the file-corruption nemesis, which downloads
+  an x86_64 `bitflip` binary with `wget`. The test composes the partition and db
+  packages itself instead.
+- A `:primaries` target does nothing when no node reports itself leader, for
+  example right after a leader kill. Partitions also target `:one` and
+  `:majority` for that reason.
+- A PASS is only meaningful if writes were acknowledged. Check
+  `writes-acknowledged` in `results.edn` and the nemesis lines in `history.txt`.
+  An earlier run passed with 39 of 481 writes acknowledged because of a client
+  bug.
+
+Still unverified:
+
+- Only runs of 30 and 120 seconds have been done, so rare interleavings are
+  untested. Try a longer run, such as `just jepsen 600`, before relying on the
+  verdict.
 - An exit code of 1 from `lein run` can also mean a load error before the test
   starts. `just jepsen` only reports `FAIL` when a fresh `results.edn` exists.
-- Whether Debian's packaged `leiningen` and its OpenSSH 9.2 sshd work with
-  Jepsen's SSH library.
-- A 503 answer is treated as "nothing was proposed". That has not been checked
-  against openraft's behaviour after a leader change.
+  Neither the FAIL path nor the UNKNOWN path has been seen.
+- Runs on x86_64 hosts and in CI.
 
 The pinned Jepsen version is in `project.clj`.
 
