@@ -1938,6 +1938,43 @@ mod tests {
         assert_eq!(rows[1].topic, "beta");
     }
 
+    /// The bundle's file is written before the transaction commits (ADR 0028). A crash in between
+    /// leaves the file and no rows, and applying the same entry again writes the same bytes.
+    #[test]
+    fn replaying_an_entry_whose_transaction_was_lost_writes_the_same_file() {
+        let db = store();
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![
+                    event(&id(1), "alpha", "first"),
+                    event(&id(2), "alpha", "second"),
+                ],
+            ),
+            None,
+        );
+        {
+            let mut tx = db.blocking_begin().expect("begin");
+            apply_bundle(&mut tx, GroupId::nil(), 7, &message, &mut Vec::new()).expect("demux");
+            tx.rollback().expect("the transaction never commits");
+        }
+        let left_behind = db
+            .bundles()
+            .read(7)
+            .expect("the file outlives the rolled-back transaction");
+        assert!(stored(&db).is_empty());
+        assert!(bundle_row(&db, 7).is_none());
+
+        apply(&db, 7, &message);
+
+        assert_eq!(db.bundles().read(7).expect("file"), left_behind);
+        assert_eq!(db.bundles().names().expect("names"), ["7.bundle"]);
+        let rows = stored(&db);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].body, b"first");
+        assert_eq!(rows[1].body, b"second");
+    }
+
     #[test]
     fn a_duplicate_id_is_a_no_op_rather_than_a_failure() {
         let db = store();
@@ -3501,7 +3538,7 @@ mod tests {
             .collect();
         assert_eq!(completed, vec![evict::EvictTallyBody::new(&request, 5)]);
         assert_eq!(
-            event_store::count(&conn, event_store::ARCHIVE_SHREDS_TABLE).expect("count"),
+            event_store::count(&conn, event_store::PENDING_SCRUB_TABLE).expect("count"),
             5
         );
         // A read for a client does resolve the body, and with no file it is an error.

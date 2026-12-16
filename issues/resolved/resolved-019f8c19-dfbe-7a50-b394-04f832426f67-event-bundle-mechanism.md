@@ -26,7 +26,7 @@
 > unmeasured, since the benchmark that would settle it is the
 > applier-throughput benchmark that does not exist), and **where event
 > bodies physically live**
-> (`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
+> (`resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
 > which would change the demux's write target without changing its
 > semantics).
 
@@ -49,7 +49,7 @@ of both but files no implementation step, so there is nowhere else for
 them to land. The chunk's SQL shape needs no further design — it is
 pinned by `turso-conformance/tests/claim_bounded_eviction_chunk.rs`.
 Where event bodies physically live remains open — see
-`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
+`resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
 itself still exploratory — but it **does not gate this increment**:
 it would change the demux's write target without changing its
 semantics, so the demux can be written now and retargeted later.
@@ -254,7 +254,7 @@ decision exists to break.
 
 **The retention objection has an answer, so that rejection is no longer
 final** — see
-`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+`resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
 What made the pointer design fail was that evicting an event deleted
 only the pointer and left the body readable. Two shapes remove that.
 Where each part is its own file, eviction is a real `unlink` and the
@@ -1109,7 +1109,7 @@ Deferred, tracked separately:
   broken, it puts a member-local column beside deterministic ones,
   which is the same defect as an unsynchronised eviction sweep.
   Explored in
-  `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+  `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
 
 ---
 

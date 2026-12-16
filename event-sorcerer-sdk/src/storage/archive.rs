@@ -1,8 +1,10 @@
-//! The archive: a member-local copy of bundle bodies that have left `es_bundles.bytes`
-//! (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
+//! The archive: the cold tier of bundle storage, a member-local copy of bundle bodies that have
+//! left their hot files (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`,
+//! `docs/adr/0028-hot-bundle-bytes-live-in-files.md`).
 //!
-//! An archive step moves the whole body of an eligible bundle out of the hot column and into an
-//! append-only file. It moves bytes and never rows: `es_events` is untouched, and nothing
+//! An archive step packs the whole body of an eligible bundle out of its hot file and into an
+//! append-only file, then unlinks the hot file. It moves bytes and never rows: `es_events` is
+//! untouched, and nothing
 //! replicated records which file holds a body. Which bundles are archived, when, and where the
 //! files live differ from member to member. `apply()` therefore never
 //! reads an archived body, and nothing in this module is apply-visible state.
@@ -27,30 +29,33 @@
 //!
 //! Event rows of an archived bundle can still be purged: a chain purge deletes a never-TTL
 //! event, and a TTL recalculation can give one a deadline. The purge's transaction cannot touch
-//! a file, so it writes the ranges to `es_archive_shreds`, a member-local table. A read of the
-//! archived bytes applies those ranges before it returns them, so a purged range is unreadable
-//! through the store from the moment the purge commits. [`sweep_shreds`] then overwrites the
+//! a file, so it writes the ranges to `es_pending_scrub`, a member-local table that holds the
+//! purges of hot files too. A read of the bytes applies those ranges before it returns them, so a
+//! purged range is unreadable through the store from the moment the purge commits.
+//! [`sweep_shreds`] then overwrites the
 //! ranges in the file with [`SHRED_BYTE`] in place, syncs it, and removes the rows. The file
 //! holds the old bytes until that sweep runs. This is the same guarantee as a
 //! [`SHRED_BYTE`] overwrite in the db, which leaves old bytes in the WAL. The difference is that
 //! the old bytes stay in the file for as long as the interval between sweeps. [`run`] sweeps before it archives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eaux_sql_builder::turso;
-use eaux_sql_builder::{col, int_literal, not, not_exists, null, val, Detached};
+use eaux_sql_builder::{col, int_literal, not, not_exists, val, Detached};
 use turso_core::LimboError;
 
 use crate::bundle::duration;
+use crate::storage::bundle_files::{self, fs_error};
+use crate::storage::bundle_fs::TEMP_SUFFIX;
 use crate::storage::event_store::{
-    self, shred_bytes, Ranges, BUNDLE, BUNDLES_TABLE, BYTES, DELETED_BY, DELETE_AFTER,
-    ES_ARCHIVE_INDEX, ES_ARCHIVE_SHREDS, ES_BUNDLES, ES_EVENTS, ES_EVICT_PURGES, ES_LINK_EDGES,
-    EVENT, EVENT_KIND, FILE, ID, INGESTED_AT, LINK, LOG_INDEX, PURGE, RANGE_END, RANGE_START,
-    REQUEST_ID, SOURCE_ID, TARGET_ID, UNSTORED_DELETE_AFTER,
+    self, shred_bytes, Ranges, BUNDLE, DELETED_BY, DELETE_AFTER, ES_ARCHIVE_INDEX, ES_BUNDLES,
+    ES_EVENTS, ES_EVICT_PURGES, ES_LINK_EDGES, ES_PENDING_SCRUB, EVENT, EVENT_KIND, FILE, ID,
+    INGESTED_AT, LINK, LOG_INDEX, PURGE, RANGE_END, RANGE_START, REQUEST_ID, SOURCE_ID, TARGET_ID,
+    UNSTORED_DELETE_AFTER,
 };
 use crate::storage::turso_db::{Conn, Handle, SqlExt};
 
@@ -109,6 +114,15 @@ pub struct ArchiveReport {
     pub file: Option<String>,
     /// Pending purges of archived bodies that the sweep at the start of the run wrote to files.
     pub swept: u64,
+}
+
+/// What one sweep of the bundle files did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Pending purges (`es_pending_scrub` ranges) that the sweep overwrote in files.
+    pub scrubbed: u64,
+    /// Bundle files that nothing needed and the sweep removed ([`collect_orphans`]).
+    pub removed: u64,
 }
 
 fn archive_error(what: impl std::fmt::Display, e: io::Error) -> LimboError {
@@ -298,11 +312,28 @@ pub fn archived_file(conn: &Conn, log_index: u64) -> Result<Option<String>, Limb
     Ok(found)
 }
 
-/// The pending purges of the archived body at `log_index` in `file`.
-fn pending_ranges(conn: &Conn, log_index: u64, file: &str) -> Result<Ranges, LimboError> {
+/// The log index of every archived bundle.
+fn archived_log_indexes(conn: &Conn) -> Result<HashSet<u64>, LimboError> {
+    let mut out = HashSet::new();
+    conn.select([LOG_INDEX])
+        .from(ES_ARCHIVE_INDEX)
+        .query(|row| {
+            out.insert(row.get::<i64>(0)? as u64);
+            Ok(())
+        })?;
+    Ok(out)
+}
+
+/// The pending scrubs of the bundle at `log_index` in `file`: a hot file's name
+/// ([`bundle_files::file_name`]) or an archive file's.
+pub(crate) fn pending_ranges(
+    conn: &Conn,
+    log_index: u64,
+    file: &str,
+) -> Result<Ranges, LimboError> {
     let mut out = Vec::new();
     conn.select([RANGE_START, RANGE_END])
-        .from(ES_ARCHIVE_SHREDS)
+        .from(ES_PENDING_SCRUB)
         .where_(
             col(LOG_INDEX)
                 .eq(val(log_index as i64))
@@ -321,7 +352,7 @@ fn pending_ranges(conn: &Conn, log_index: u64, file: &str) -> Result<Ranges, Lim
 pub fn read_archived(conn: &Conn, log_index: u64) -> Result<Vec<u8>, LimboError> {
     let Some(file) = archived_file(conn, log_index)? else {
         return Err(LimboError::InternalError(format!(
-            "bundle {log_index} has no bytes in {BUNDLES_TABLE} and is not archived"
+            "bundle {log_index} is not archived"
         )));
     };
     let Some(settings) = conn.archive() else {
@@ -336,19 +367,20 @@ pub fn read_archived(conn: &Conn, log_index: u64) -> Result<Vec<u8>, LimboError>
     Ok(bytes)
 }
 
-/// Record the purge of `ranges` of the archived bundle at `log_index`, if it is archived. Returns
-/// whether it was. In the caller's transaction, with no file access, so it is safe inside
-/// `apply()`.
+/// Record the purge of `ranges` of the bundle at `log_index`, against the file that holds its
+/// bytes: the archive file, if it is archived, and otherwise its hot file. In the caller's
+/// transaction, with no file access, so it is safe inside `apply()`.
 pub fn record_shreds(
     conn: &Conn,
     log_index: u64,
     ranges: &[(usize, usize)],
-) -> Result<bool, LimboError> {
-    let Some(file) = archived_file(conn, log_index)? else {
-        return Ok(false);
+) -> Result<(), LimboError> {
+    let file = match archived_file(conn, log_index)? {
+        Some(file) => file,
+        None => bundle_files::file_name(log_index),
     };
     for &(start, end) in ranges {
-        conn.insert_into(ES_ARCHIVE_SHREDS)
+        conn.insert_into(ES_PENDING_SCRUB)
             .columns([LOG_INDEX, FILE, RANGE_START, RANGE_END])
             .values([
                 val(log_index as i64),
@@ -358,7 +390,34 @@ pub fn record_shreds(
             ])
             .execute()?;
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Forget the pending scrubs of hot files. A checkpoint install writes new hot files, and a
+/// scrub recorded against an old file of the same log index must not reach the new one.
+pub fn clear_hot_pending(conn: &Conn) -> Result<(), LimboError> {
+    let mut hot = Vec::new();
+    conn.select([LOG_INDEX, FILE])
+        .from(ES_PENDING_SCRUB)
+        .query(|row| {
+            let log_index = row.get::<i64>(0)? as u64;
+            let file = row.get::<String>(1)?;
+            if bundle_files::parse_file_name(&file) == Some(log_index) {
+                hot.push((log_index, file));
+            }
+            Ok(())
+        })?;
+    for (log_index, file) in hot {
+        conn.delete()
+            .from(ES_PENDING_SCRUB)
+            .where_(
+                col(LOG_INDEX)
+                    .eq(val(log_index as i64))
+                    .and(col(FILE).eq(val(file.as_str()))),
+            )
+            .execute()?;
+    }
+    Ok(())
 }
 
 /// Forget the archive entry of the bundle at `log_index` if its `es_bundles` row is gone. Pending
@@ -381,7 +440,7 @@ pub fn clear_index(conn: &Conn) -> Result<(), LimboError> {
     conn.delete().from(ES_ARCHIVE_INDEX).execute()
 }
 
-/// Is the bundle `BUNDLE` eligible for archiving: a hot body, no retained unstored parts, no
+/// Is the bundle `BUNDLE` eligible for archiving: a hot file, no retained unstored parts, no
 /// live TTL'd event, every event applied at or before `cutoff`, and no event that `apply()`
 /// still has to read?
 ///
@@ -390,56 +449,67 @@ pub fn clear_index(conn: &Conn) -> Result<(), LimboError> {
 /// applies, which is the one place that `apply()` reads a body outside its own entry. Such a
 /// bundle stays hot until the purge completes.
 fn eligible(cutoff: i64) -> eaux_sql_builder::Expr {
-    not(BUNDLE.col(BYTES).is_null())
-        .and(BUNDLE.col(UNSTORED_DELETE_AFTER).is_null())
-        .and(not_exists(
-            turso::select(Detached, [int_literal(1)])
-                .from(ES_EVENTS.alias(EVENT))
-                .where_(
-                    EVENT.col(LOG_INDEX).eq(BUNDLE.col(LOG_INDEX)).and(
-                        EVENT
-                            .col(DELETED_BY)
-                            .is_null()
-                            .and(not(EVENT.col(DELETE_AFTER).is_null()))
-                            .or(EVENT.col(INGESTED_AT).gt(val(cutoff))),
-                    ),
+    not_exists(
+        turso::select(Detached, [int_literal(1)])
+            .from(ES_ARCHIVE_INDEX)
+            .where_(col(LOG_INDEX).eq(BUNDLE.col(LOG_INDEX))),
+    )
+    .and(BUNDLE.col(UNSTORED_DELETE_AFTER).is_null())
+    .and(not_exists(
+        turso::select(Detached, [int_literal(1)])
+            .from(ES_EVENTS.alias(EVENT))
+            .where_(
+                EVENT.col(LOG_INDEX).eq(BUNDLE.col(LOG_INDEX)).and(
+                    EVENT
+                        .col(DELETED_BY)
+                        .is_null()
+                        .and(not(EVENT.col(DELETE_AFTER).is_null()))
+                        .or(EVENT.col(INGESTED_AT).gt(val(cutoff))),
                 ),
-        ))
-        .and(not_exists(
-            turso::select(Detached, [int_literal(1)])
-                .from(ES_EVENTS.alias(EVENT))
-                .join(
-                    ES_LINK_EDGES.alias(LINK),
-                    LINK.col(SOURCE_ID).eq(EVENT.col(ID)),
-                )
-                .join(
-                    ES_EVICT_PURGES.alias(PURGE),
-                    PURGE.col(REQUEST_ID).eq(LINK.col(TARGET_ID)),
-                )
-                .where_(
-                    EVENT.col(LOG_INDEX).eq(BUNDLE.col(LOG_INDEX)).and(
-                        EVENT
-                            .col(EVENT_KIND)
-                            .eq(val(crate::evict::EVENTS_EVICT_PROGRESS)),
-                    ),
+            ),
+    ))
+    .and(not_exists(
+        turso::select(Detached, [int_literal(1)])
+            .from(ES_EVENTS.alias(EVENT))
+            .join(
+                ES_LINK_EDGES.alias(LINK),
+                LINK.col(SOURCE_ID).eq(EVENT.col(ID)),
+            )
+            .join(
+                ES_EVICT_PURGES.alias(PURGE),
+                PURGE.col(REQUEST_ID).eq(LINK.col(TARGET_ID)),
+            )
+            .where_(
+                EVENT.col(LOG_INDEX).eq(BUNDLE.col(LOG_INDEX)).and(
+                    EVENT
+                        .col(EVENT_KIND)
+                        .eq(val(crate::evict::EVENTS_EVICT_PROGRESS)),
                 ),
-        ))
+            ),
+    ))
 }
 
-/// The eligible bundles at or below `cutoff`, at most `limit`, with their hot bytes, in log
-/// index order.
+/// The eligible bundles at or below `cutoff`, at most `limit`, with their hot bytes (from their
+/// files, with every pending scrub applied), in log index order.
 fn candidates(conn: &Conn, cutoff: i64, limit: u64) -> Result<Vec<(u64, Vec<u8>)>, LimboError> {
-    let mut out = Vec::new();
-    turso::select(Detached, [BUNDLE.col(LOG_INDEX), BUNDLE.col(BYTES)])
+    let mut log_indexes = Vec::new();
+    turso::select(Detached, [BUNDLE.col(LOG_INDEX)])
         .from(ES_BUNDLES.alias(BUNDLE))
         .where_(eligible(cutoff))
         .order_by([BUNDLE.col(LOG_INDEX)])
         .limit(val(i64::try_from(limit).unwrap_or(i64::MAX)))
         .prepare(conn)?
         .query(|row| {
-            out.push((row.get::<i64>(0)? as u64, event_store::blob_at(row, 1)?));
+            log_indexes.push(row.get::<i64>(0)? as u64);
             Ok(())
         })?;
+    let mut out = Vec::with_capacity(log_indexes.len());
+    for log_index in log_indexes {
+        let bytes = event_store::resolve_bundle_bytes(conn, log_index)?.ok_or_else(|| {
+            LimboError::InternalError(format!("bundle {log_index} vanished while being read"))
+        })?;
+        out.push((log_index, bytes));
+    }
     Ok(out)
 }
 
@@ -450,8 +520,8 @@ fn still_eligible(
     cutoff: i64,
     bytes: &[u8],
 ) -> Result<bool, LimboError> {
-    let mut same = false;
-    turso::select(Detached, [BUNDLE.col(BYTES)])
+    let mut eligible_now = false;
+    turso::select(Detached, [BUNDLE.col(LOG_INDEX)])
         .from(ES_BUNDLES.alias(BUNDLE))
         .where_(
             BUNDLE
@@ -460,11 +530,12 @@ fn still_eligible(
                 .and(eligible(cutoff)),
         )
         .prepare(conn)?
-        .query(|row| {
-            same = event_store::blob_at(row, 0)? == bytes;
+        .query(|_row| {
+            eligible_now = true;
             Ok(())
         })?;
-    Ok(same)
+    Ok(eligible_now
+        && event_store::resolve_bundle_bytes(conn, log_index)?.is_some_and(|now| now == bytes))
 }
 
 /// One archive step: move the bodies of eligible bundles into a new archive file.
@@ -476,8 +547,9 @@ fn still_eligible(
 /// `max_bundles` move per run, oldest first.
 ///
 /// The step reads the candidates, writes and syncs the file with no lock held, and then, in one
-/// transaction, checks each candidate again, sets its `es_bundles.bytes` to `NULL` and records it
-/// in `es_archive_index`. A candidate whose bytes or eligibility changed in between (a purge
+/// transaction, checks each candidate again and records it in `es_archive_index`. After the
+/// commit it unlinks the archived bundles' hot files. A candidate whose bytes or eligibility
+/// changed in between (a purge
 /// shredded part of it) stays hot, and its record in the file is overwritten. A crash before the
 /// transaction leaves a file that nothing refers to, which holds a copy of bodies that are still
 /// in the db.
@@ -518,6 +590,14 @@ pub async fn run(db: &Handle, now_ms: i64, max_bundles: u64) -> anyhow::Result<A
             return Err(e);
         }
     };
+    // The archive file holds these bodies now. A hot file that a checkpoint is streaming stays
+    // until a later sweep ([`collect_orphans`]) finds it released; so does one that a crash or an
+    // error leaves here.
+    for log_index in &archived {
+        if let Err(e) = db.bundles().unlink(*log_index) {
+            tracing::warn!(log_index, error = %e, "could not remove the hot file of an archived bundle");
+        }
+    }
     let skipped: Vec<u64> = found
         .iter()
         .map(|(log_index, _)| *log_index)
@@ -564,10 +644,6 @@ async fn move_into(
         if !still_eligible(&tx, *log_index, cutoff, bytes)? {
             continue;
         }
-        tx.update(ES_BUNDLES)
-            .set(BYTES, null())
-            .where_(col(LOG_INDEX).eq(val(*log_index as i64)))
-            .execute()?;
         tx.insert_into(ES_ARCHIVE_INDEX)
             .columns([LOG_INDEX, FILE])
             .values([val(*log_index as i64), val(file)])
@@ -578,43 +654,67 @@ async fn move_into(
     Ok(archived)
 }
 
-/// Overwrite, in the archive files, every range that a purge has recorded in
-/// `es_archive_shreds`, and remove the rows. Returns how many ranges it wrote.
+/// Overwrite, in the hot and archive files, every range that a purge has recorded in
+/// `es_pending_scrub`, and remove the rows. Returns how many ranges it wrote.
 ///
-/// A file that is missing counts as done unless a bundle is still indexed to it: then the rows
-/// stay, so that the purge still reaches the file if the directory is restored. Run it on a schedule, and whenever
-/// an operator needs a purge to have reached the files; [`run`] runs it first.
-pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
-    let Some(settings) = db.archive().cloned() else {
-        return Ok(0);
-    };
+/// This is the one sweep for both tiers, run in a transaction of its own
+/// ([`sweep_shreds`]) and when a db is opened, which replays whatever a crash left. It is
+/// eventual and best-effort (ADR 0028): a purge is made after sensitive data has already leaked,
+/// so it matters that the sweep runs promptly and not that it is atomic with the purge. Scrubbing
+/// a range again changes nothing.
+///
+/// - A hot file that a checkpoint is streaming is skipped, and its rows stay for the next sweep.
+/// - A hot file that is missing counts as done: its bytes are gone. One that cannot be written is
+///   logged and its rows stay.
+/// - An archive file that is missing counts as done unless a bundle is still indexed to it: then
+///   the rows stay, so that the purge still reaches the file if the directory is restored. A
+///   member with no archive directory leaves its archive rows alone.
+pub(crate) fn sweep_pending(conn: &Conn) -> Result<u64, LimboError> {
     let mut pending: BTreeMap<(u64, String), Ranges> = BTreeMap::new();
-    {
-        let conn = db.read().await?;
-        conn.select([LOG_INDEX, FILE, RANGE_START, RANGE_END])
-            .from(ES_ARCHIVE_SHREDS)
-            .query(|row| {
-                pending
-                    .entry((row.get::<i64>(0)? as u64, row.get::<String>(1)?))
-                    .or_default()
-                    .push((row.get::<i64>(2)? as usize, row.get::<i64>(3)? as usize));
-                Ok(())
-            })?;
-    }
+    conn.select([LOG_INDEX, FILE, RANGE_START, RANGE_END])
+        .from(ES_PENDING_SCRUB)
+        .query(|row| {
+            pending
+                .entry((row.get::<i64>(0)? as u64, row.get::<String>(1)?))
+                .or_default()
+                .push((row.get::<i64>(2)? as usize, row.get::<i64>(3)? as usize));
+            Ok(())
+        })?;
     let mut written = 0;
     let mut done = Vec::new();
     for ((log_index, file), ranges) in &pending {
+        if bundle_files::parse_file_name(file) == Some(*log_index) {
+            if conn.bundles().is_pinned(*log_index) {
+                continue;
+            }
+            match conn.bundles().scrub(*log_index, ranges) {
+                Ok(()) => {
+                    written += ranges.len() as u64;
+                    done.push((*log_index, file.clone()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    done.push((*log_index, file.clone()));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        log_index,
+                        error = %e,
+                        "could not overwrite purged ranges of a bundle file; keeping its pending purge"
+                    );
+                }
+            }
+            continue;
+        }
+        let Some(settings) = conn.archive() else {
+            continue;
+        };
         match shred_record(&settings.dir, file, *log_index, ranges) {
             Ok(()) => {
                 written += ranges.len() as u64;
                 done.push((*log_index, file.clone()));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let indexed = {
-                    let conn = db.read().await?;
-                    archived_file(&conn, *log_index)?.as_deref() == Some(file.as_str())
-                };
-                if indexed {
+                if archived_file(conn, *log_index)?.as_deref() == Some(file.as_str()) {
                     tracing::warn!(
                         file,
                         log_index,
@@ -625,21 +725,18 @@ pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
                 }
             }
             Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "overwriting purged ranges of bundle {log_index} in {file}: {e}"
+                return Err(archive_error(
+                    format!("overwriting purged ranges of bundle {log_index} in {file}"),
+                    e,
                 ))
             }
         }
     }
-    if done.is_empty() {
-        return Ok(written);
-    }
-    let tx = db.begin().await?;
     for (log_index, file) in &done {
         let ranges = &pending[&(*log_index, file.clone())];
         for &(start, end) in ranges {
-            tx.delete()
-                .from(ES_ARCHIVE_SHREDS)
+            conn.delete()
+                .from(ES_PENDING_SCRUB)
                 .where_(
                     col(LOG_INDEX)
                         .eq(val(*log_index as i64))
@@ -650,8 +747,63 @@ pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
                 .execute()?;
         }
     }
+    Ok(written)
+}
+
+/// [`sweep_pending`] in a transaction of its own. Run it on a schedule, and whenever an operator
+/// needs a purge to have reached the files; [`run`] runs it first.
+pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
+    let tx = db.begin().await?;
+    let written = sweep_pending(&tx)?;
     tx.commit()?;
     Ok(written)
+}
+
+/// Remove the bundle files that nothing needs, and return how many it removed:
+///
+/// - the incomplete write of a crash (a `.tmp` file);
+/// - a file whose log index is above `last_applied`, the last log index this member applied, or
+///   any file when it has applied none: its entry has not committed, and `apply()` writes the file
+///   again when it does;
+/// - a file of a bundle that has no `es_bundles` row, because a purge deleted the row and left the
+///   file for this sweep;
+/// - a file of a bundle that is archived, whose archive step committed before it could unlink.
+///
+/// A file that a checkpoint is streaming is skipped, and the next sweep finds it again. Files
+/// that are not bundle files are left alone. It must run in a transaction (or a read) that holds
+/// the db: an `apply()` writes a file and then commits its row, and a sweep that ran between the
+/// two would take the file for an orphan.
+pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, LimboError> {
+    let names = conn
+        .bundles()
+        .names()
+        .map_err(|e| fs_error("listing the bundle files", e))?;
+    // Two reads for the whole sweep, so that its cost under the db lock does not grow with a
+    // query per file.
+    let with_row: HashSet<u64> = event_store::bundle_log_indexes(conn)?.into_iter().collect();
+    let archived = archived_log_indexes(conn)?;
+    let mut removed = 0;
+    for name in names {
+        let orphan = match bundle_files::parse_file_name(&name) {
+            Some(log_index) => {
+                last_applied.is_none_or(|last| log_index > last)
+                    || !with_row.contains(&log_index)
+                    || archived.contains(&log_index)
+            }
+            None => name
+                .strip_suffix(TEMP_SUFFIX)
+                .is_some_and(|stem| bundle_files::parse_file_name(stem).is_some()),
+        };
+        if !orphan {
+            continue;
+        }
+        match conn.bundles().unlink_name(&name) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(name, error = %e, "could not remove an orphaned bundle file"),
+        }
+    }
+    Ok(removed)
 }
 
 /// Mark the bundle at `log_index` as archived in `file`, without writing the file. For tests of
@@ -662,10 +814,6 @@ pub(crate) fn mark_archived_for_test(
     log_index: u64,
     file: &str,
 ) -> Result<(), LimboError> {
-    conn.update(ES_BUNDLES)
-        .set(BYTES, null())
-        .where_(col(LOG_INDEX).eq(val(log_index as i64)))
-        .execute()?;
     conn.insert_into(ES_ARCHIVE_INDEX)
         .columns([LOG_INDEX, FILE])
         .values([val(log_index as i64), val(file)])
@@ -679,7 +827,7 @@ mod tests {
     use crate::storage::event_store::{
         chunk, insert, insert_bundle, insert_links, insert_purge, read_all, read_bundles,
         resolve_bundle_bytes, shred, BundleRow, EventRow, OngoingPurge, BUNDLES_TABLE,
-        EVENTS_TABLE, SHRED_BYTE,
+        EVENTS_TABLE, PENDING_SCRUB_TABLE, SHRED_BYTE, STAGING_BUNDLES_TABLE,
     };
     use crate::storage::turso_db::{self, scratch_storage};
 
@@ -967,11 +1115,9 @@ mod tests {
         ));
     }
 
-    /// `Some(bytes)` of the hot column, or `None` when it is `NULL`.
+    /// `Some(bytes)` of the hot file, or `None` when there is none.
     fn hot_row_bytes(conn: &Conn, log_index: u64) -> Option<Vec<u8>> {
-        event_store::hot_bytes(conn, log_index)
-            .expect("hot bytes")
-            .flatten()
+        conn.bundles().read(log_index).ok()
     }
 
     #[tokio::test]
@@ -1133,8 +1279,8 @@ mod tests {
 
     fn put_marker(conn: &Conn) {
         conn.insert_into(ES_BUNDLES)
-            .columns([LOG_INDEX, BYTES])
-            .values([val(1), null()])
+            .columns([LOG_INDEX])
+            .values([val(1)])
             .execute()
             .expect("bundle");
         mark_archived_for_test(conn, 1, "elsewhere.bundles").expect("mark");
@@ -1261,5 +1407,223 @@ mod tests {
         tx.commit().expect("commit");
 
         assert_eq!(archived(&db).await, Vec::<u64>::new());
+    }
+
+    /// A purge of a hot bundle is unreadable the moment it commits, and the file still holds the
+    /// bytes until a sweep overwrites them. A crash in between leaves the recorded range, and
+    /// the sweep that a restart runs (`sweep_pending`) finishes the job.
+    #[tokio::test]
+    async fn a_purge_of_a_hot_bundle_is_unreadable_at_once_and_scrubbed_by_the_sweep() {
+        let (db, _dir) = open(None);
+        put_old(&db, 1, "a").await;
+        put_old(&db, 2, "b").await;
+        purge_event_a(&db).await;
+
+        {
+            let conn = db.read().await.expect("read");
+            let a = resolve_bundle_bytes(&conn, 1)
+                .expect("resolve")
+                .expect("row");
+            assert!(a.iter().all(|&b| b == SHRED_BYTE), "{a:?}");
+            assert_eq!(
+                resolve_bundle_bytes(&conn, 2).expect("resolve"),
+                Some(body_of("b"))
+            );
+            assert!(contains(
+                &conn.bundles().read(1).expect("file"),
+                b"secret-a"
+            ));
+            assert_eq!(
+                event_store::count(&conn, PENDING_SCRUB_TABLE).expect("count"),
+                1
+            );
+        }
+
+        // The restart after the crash.
+        assert_eq!(sweep_now(&db).await, 1);
+
+        let conn = db.read().await.expect("read");
+        assert!(!contains(
+            &conn.bundles().read(1).expect("file"),
+            b"secret-a"
+        ));
+        assert_eq!(
+            conn.bundles().read(2).expect("file"),
+            body_of("b"),
+            "a bundle that was not purged is untouched"
+        );
+        assert_eq!(
+            event_store::count(&conn, PENDING_SCRUB_TABLE).expect("count"),
+            0
+        );
+        drop(conn);
+        assert_eq!(sweep_now(&db).await, 0, "scrubbing again changes nothing");
+    }
+
+    /// Gives event `a` a deadline and runs the chunk that tombstones it, which purges its range.
+    async fn purge_event_a(db: &Handle) {
+        let tx = db.begin().await.expect("begin");
+        tx.update(event_store::ES_EVENTS)
+            .set(event_store::DELETE_AFTER, val(5))
+            .where_(col(event_store::ID).eq(val("a")))
+            .execute()
+            .expect("recalculate");
+        chunk(&tx, 10, 10, 99, |_| Ok(Some(Duration::from_secs(3600)))).expect("chunk");
+        tx.commit().expect("commit");
+    }
+
+    async fn sweep_now(db: &Handle) -> u64 {
+        let tx = db.begin().await.expect("begin");
+        let written = sweep_pending(&tx).expect("sweep");
+        tx.commit().expect("commit");
+        written
+    }
+
+    async fn collect_now(db: &Handle, last_applied: Option<u64>) -> u64 {
+        let tx = db.begin().await.expect("begin");
+        let removed = collect_orphans(&tx, last_applied).expect("collect");
+        tx.commit().expect("commit");
+        removed
+    }
+
+    /// A checkpoint that is streaming a bundle pins it. Until the pin is released, the sweep
+    /// neither overwrites the bundle's file nor unlinks it, and it leaves the recorded range for
+    /// a later sweep.
+    #[tokio::test]
+    async fn a_pinned_bundle_keeps_its_file_and_its_pending_scrub_until_it_is_released() {
+        let (db, _dir) = open(None);
+        put_old(&db, 1, "a").await;
+        let pin = db.bundles().pin([1]);
+        purge_event_a(&db).await;
+
+        assert_eq!(sweep_now(&db).await, 0);
+        {
+            let conn = db.read().await.expect("read");
+            assert!(contains(
+                &conn.bundles().read(1).expect("file"),
+                b"secret-a"
+            ));
+            assert_eq!(
+                event_store::count(&conn, PENDING_SCRUB_TABLE).expect("count"),
+                1
+            );
+        }
+        drop(pin);
+        assert_eq!(sweep_now(&db).await, 1);
+        {
+            let conn = db.read().await.expect("read");
+            assert!(!contains(
+                &conn.bundles().read(1).expect("file"),
+                b"secret-a"
+            ));
+        }
+
+        // The same for the unlink of a bundle whose row is gone.
+        let tx = db.begin().await.expect("begin");
+        tx.delete()
+            .from(ES_BUNDLES)
+            .where_(col(LOG_INDEX).eq(val(1)))
+            .execute()
+            .expect("delete the row");
+        tx.commit().expect("commit");
+        let pin = db.bundles().pin([1]);
+        assert_eq!(collect_now(&db, Some(5)).await, 0);
+        assert_eq!(db.bundles().names().expect("names"), ["1.bundle"]);
+        drop(pin);
+        assert_eq!(collect_now(&db, Some(5)).await, 1);
+        assert!(db.bundles().names().expect("names").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sweep_removes_only_the_files_that_nothing_needs() {
+        let fs = std::sync::Arc::new(crate::storage::bundle_fs::MemoryFs::new());
+        let storage = scratch_storage().with_bundle_fs(fs.clone());
+        let (db, _) = turso_db::open(
+            &storage,
+            event_store::TABLES,
+            &event_store::init_statements(),
+            &[],
+            |_, _| Ok(()),
+        )
+        .expect("open");
+        let db = db.handle("test");
+        put_old(&db, 1, "kept").await;
+        put_old(&db, 2, "purged").await;
+        let tx = db.begin().await.expect("begin");
+        tx.delete()
+            .from(ES_BUNDLES)
+            .where_(col(LOG_INDEX).eq(val(2)))
+            .execute()
+            .expect("a purge deleted the row");
+        tx.commit().expect("commit");
+        use crate::storage::bundle_fs::BundleFs as _;
+        // A file with no row, a file above the last applied index, a write that a crash left
+        // incomplete, and a file that is not ours.
+        fs.write_atomic("3.bundle", b"no row").expect("write");
+        fs.write_atomic("9.bundle", b"not applied yet")
+            .expect("write");
+        fs.write_atomic("4.bundle.tmp", b"half").expect("write");
+        fs.write_atomic("notes.txt", b"not ours").expect("write");
+
+        assert_eq!(collect_now(&db, Some(5)).await, 4);
+
+        let mut names = fs.list().expect("list");
+        names.sort();
+        assert_eq!(names, ["1.bundle", "notes.txt"]);
+        assert_eq!(
+            collect_now(&db, None).await,
+            1,
+            "a member that has applied nothing needs no bundle file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hot_file_left_behind_by_an_archive_step_is_collected() {
+        let (db, _dir) = open(Some(AFTER));
+        put_old(&db, 1, "a").await;
+        run_now(&db).await;
+        // The crash after the commit and before the unlink, or a pin that deferred it.
+        db.bundles().write(1, b"left behind").expect("write");
+
+        assert_eq!(collect_now(&db, Some(5)).await, 1);
+
+        let conn = db.read().await.expect("read");
+        assert_eq!(hot_row_bytes(&conn, 1), None);
+        assert_eq!(
+            resolve_bundle_bytes(&conn, 1).expect("resolve"),
+            Some(body_of("a"))
+        );
+    }
+
+    /// A checkpoint install writes the staged bundles as hot files. A purge that an old file of the
+    /// same log index had recorded must not overwrite the new file.
+    #[tokio::test]
+    async fn a_checkpoint_install_writes_fresh_files_and_forgets_old_hot_scrubs() {
+        let (db, _dir) = open(None);
+        put_old(&db, 1, "a").await;
+        let tx = db.begin().await.expect("begin");
+        shred(&tx, 1, &[(0, 3)]).expect("purge the old file");
+        insert_bundle(
+            &tx,
+            STAGING_BUNDLES_TABLE,
+            BundleRow {
+                log_index: 1,
+                bytes: body_of("a"),
+                unstored: None,
+            },
+        )
+        .expect("stage");
+
+        event_store::replace_all_from_staging(&tx).expect("install");
+        tx.commit().expect("commit");
+
+        assert_eq!(sweep_now(&db).await, 0);
+        let conn = db.read().await.expect("read");
+        assert_eq!(conn.bundles().read(1).expect("file"), body_of("a"));
+        assert!(event_store::bundle_exists(&conn, 1).expect("row"));
+        assert_eq!(
+            event_store::count(&conn, PENDING_SCRUB_TABLE).expect("count"),
+            0
+        );
     }
 }

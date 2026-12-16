@@ -494,7 +494,7 @@ Q12):
   (see Open path, sidecar reach), tracked in `earlye/nqaf`
   `issues/issue-01a0e610-b72a-7142-be6a-e873dd930ace-turso-mvcc-log-through-io.md`.
 - **`fs` for file-backed bundle storage** (grill Q12 follow-up). If
-  `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+  `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   is accepted, `storage` expands to `{ io, fs, name }`: `fs` is a
   second trait (directories, atomic rename, hardlinks and link count,
   enumeration, fsync), in the same per-group struct because db and

@@ -132,6 +132,7 @@ use crate::bundle::document::Document;
 use crate::bundle::document::DocumentReader;
 use crate::bundle::Headers;
 use crate::bundle::PartSpan;
+use crate::storage::bundle_files::PinGuard;
 use crate::storage::event_store;
 use crate::storage::event_store::BundleRow;
 use crate::storage::event_store::EventRow;
@@ -216,14 +217,20 @@ pub struct Source {
     /// The projection types the registry lists, and their total row count, read on first use
     /// like `counts`.
     projections: Option<(Vec<ProjectionType>, u64)>,
+    /// The bundles of `view`'s snapshot, pinned until the checkpoint ends: while a pin is held,
+    /// a sweep neither unlinks nor scrubs the bundle's file, so the stream reads the bytes that
+    /// the snapshot's rows describe (`crate::storage::bundle_files`).
+    _pins: PinGuard,
 }
 
 impl Source {
-    /// `last_log_id` and `last_membership` must have been read inside `view`.
+    /// `last_log_id` and `last_membership` must have been read inside `view`, and `pins` taken
+    /// for the bundles that `view` lists before anything could remove their files.
     pub(crate) fn new(
         view: View,
         last_log_id: Option<LogId<NodeId>>,
         last_membership: StoredMembership<NodeId, Node>,
+        pins: PinGuard,
     ) -> Self {
         let id = Uuid::now_v7();
         Self {
@@ -236,6 +243,7 @@ impl Source {
             view,
             counts: None,
             projections: None,
+            _pins: pins,
         }
     }
 
