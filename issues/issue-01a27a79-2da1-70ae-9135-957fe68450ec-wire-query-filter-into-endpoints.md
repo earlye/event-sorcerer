@@ -21,6 +21,24 @@ below the API layer. The wiring should therefore sit behind a narrow seam in
 `api` (parse a request's query text once, then match or select per entry),
 not be spread through the route handlers.
 
+Proposed shape for that seam:
+
+- A trait defined in `api`, not in the query crate, so that a replacement
+  language never depends on the query crate. It takes the raw `q` and `gql`
+  strings and returns a compiled query with two methods: `matches(&Value)`,
+  which returns match or no-match plus any `es-query-warning` values, and
+  `select(&Value)`, which returns the reduced entry. Nothing in it mentions
+  GraphQL.
+- The default implementation is a thin adapter to `event-sorcerer-query`,
+  behind a cargo feature (for example `query-graphql`) that is on by default.
+  A fork turns the feature off, and the GraphQL parser is then not compiled.
+- Cargo features are additive, so the feature only decides whether the default
+  implementation exists. `api` picks the implementation in code when it is
+  built up at startup.
+- The parameter names `?q=` and `?gql=`, the `es-query-warning` header, and
+  the `400` for a bad query stay part of the API contract; an implementation
+  can change the language but not those.
+
 ## Adhere to GraphQL parsing limitations
 
 GraphQL names must match `[_A-Za-z][_0-9A-Za-z]*`. `vision.md` (around line

@@ -102,3 +102,8 @@ further right now.
   the SDK, the wire crate, or the RAFT layer, so that anyone who dislikes
   the language can fork `api` and use their own. Wiring is the separate
   wiring issue, which now records the same constraint.
+- Q: Should the `api` seam be a trait, with the default implementation behind
+  a feature? — A: Yes, as a wiring concern. The trait lives in `api`, the
+  default adapter is behind a default-on feature, and the implementation is
+  chosen in code at startup. Recorded in the wiring issue; it does not
+  change the scope of this issue.
