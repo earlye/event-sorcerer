@@ -23,8 +23,7 @@ in the "Two tiers: thin client and apprentice" section of the
 - The bound is the retention knob. Evict-on-ack gives drain-and-forget
   for high-rate publishers. A larger bound gives local projections, as
   the admin UI's live views want.
-- Overflow needs a stated policy (drop-oldest, drop-newest, or fail the
-  write), and the application must be able to observe it.
+- Overflow policy: see "Decisions" below.
 - It supplies real `es-positions` entries, valid for the session only.
   Nobody can ever resolve one, because the upstream never dials a
   client.
@@ -32,11 +31,30 @@ in the "Two tiers: thin client and apprentice" section of the
 It must expose the same API as the thin client. The caller picks the
 tier when it constructs the client.
 
-## Open questions
+## Decisions
 
-- The default overflow policy, and how overflow is reported.
-- Whether this lives in `client-sdk` itself or in a separate crate that
-  wraps it.
+Settled in the 2026-12-15 grill. No open questions remain.
+
+- **Location:** inside `event-sorcerer-client-sdk`, behind a new cargo
+  feature `apprentice` (on by default). No new dependencies.
+- **Publish-side overflow:** unacked published events are never dropped.
+  When the window is full of them, the write fails with
+  `PublishError::BufferFull`.
+- **Receive-side overflow:** events that a registered cursor has not read
+  are never evicted. The client stops pulling from the upstream until
+  space frees up (backpressure, no loss). Events already read are evicted
+  oldest-first. A cursor whose events were evicted gets `Lagged(n)` in its
+  stream, `n` being the number of skipped events. (Assumes the
+  subscription protocol lets the client pause pulling; verify while
+  implementing.)
+- **Bound:** two values, `target_bound` and `current_bound`, with no
+  default; the constructor takes the initial `target_bound`.
+  - If `target_bound > current_bound`, the buffer grows immediately
+    (`current_bound = target_bound`).
+  - If `target_bound < current_bound`, each eviction reduces
+    `current_bound` by 1 instead of freeing a slot, until the two are
+    equal. Shrinking is lazy and never drops an unacked or unread event.
+  - `target_bound` can be changed at runtime.
 
 ## Blocked by
 
@@ -50,3 +68,11 @@ tier when it constructs the client.
 - `docs/adr/0001-event-positions-are-not-links.md`
 - `issues/resolved/resolved-019f6761-2ba3-...-causal-tracing-links.md` — where the
   apprentice tier was discovered (2026-09-02/03 Grill Log).
+
+## Grill Log
+
+### 2026-12-15
+
+- Q: Does the ephemeral tier live in `event-sorcerer-client-sdk` or a wrapper crate? — A: Inside `event-sorcerer-client-sdk`, behind a new cargo feature `apprentice` (on by default). Rust's linker drops unreferenced code and no new dependencies are needed, so wire-only users pay no binary-size cost. The feature gives a hard guarantee anyway. No measurement needed.
+- Q: Publish-side and receive-side overflow (the two directions)? — A: Publish side fails the write with `BufferFull`. Receive side protects unread events, stops pulling for backpressure, evicts read events oldest-first, and reports `Lagged(n)` to cursors that lost events.
+- Q: Should the bound be constant? — A: No. Use `target_bound` and `current_bound`. Raising the target grows the buffer immediately. Lowering it shrinks lazily: each eviction decrements `current_bound` by 1 until it equals the target.
