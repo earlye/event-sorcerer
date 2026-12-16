@@ -67,7 +67,7 @@ it. See the Grill Log for the reasoning behind each decision below.
 9. **HTTP and WebSocket reads** keep rendering filtered headers; only
    the body source changes.
 10. **Docs:** a new ADR for `es_bundles` plus shredding; update
-    `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
+    `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`,
     whose rule that offsets never go in `es_events` no longer holds;
     update the `state_machine.rs` module doc. Crypto-shredding is
     tracked separately in

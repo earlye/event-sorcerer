@@ -3,7 +3,7 @@
 ## Context
 
 Spun out of the 2026-12-15 grill of
-`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+`resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
 That issue makes purge scrubbing eventually consistent: a purge records
 the byte ranges to overwrite in a member-local `es_pending_scrub` table
 in the same transaction that deletes the event rows, and a sweep later
@@ -27,7 +27,7 @@ event). The admin UI is the consumer.
 
 ## Relevant files
 
-- `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+- `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — defines the table and the sweep.
 - `issues/resolved/resolved-019f3da9-46a3-74e3-a810-3791e098a502-implement-admin-ui.md`
   — the admin UI that would show it.

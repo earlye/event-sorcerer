@@ -514,7 +514,7 @@ is deferred rather than answered:**
 - `issues/resolved-019f80ae-7e8e-7523-a46e-54a55fb6f56b-generational-archival.md`
   — a second wall-clock trigger, resolved here as safe once re-scoped
   to bytes-only (`resolved-019f80ae-...-generational-archival.md#the-proposal`, `resolved-019f80ae-...-generational-archival.md#grace-period`).
-- `issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+- `issues/resolved/resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — hardlinked lifetimes, the two storage shapes, and the
   no-replicated-state-depends-on-shape invariant this issue's
   apply-visible rule generalises.

@@ -3,7 +3,7 @@
 ## Context
 
 Spun out of the 2026-12-15 grill of
-`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+`resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
 That issue moves `es_bundles` bytes into one file per bundle but leaves
 `es_raft_log.payload` as a BLOB in turso. A member then holds each
 bundle twice, once in the log and once in a file, with different
@@ -46,7 +46,7 @@ large BLOB rows.
 
 ## Relevant files
 
-- `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+- `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — the parent issue, including the lifetime problem and why hardlinks
   resolve it.
 - `event-sorcerer-sdk/src/storage/log.rs` — the log's entry storage.

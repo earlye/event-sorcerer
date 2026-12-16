@@ -10,7 +10,7 @@ archive of ADR 0027 is the cold tier of the same store: it packs hot
 files into archive files and unlinks them.
 
 Settled while grilling
-`issues/issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+`issues/resolved/resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
 (2026-12-15).
 
 ## Context

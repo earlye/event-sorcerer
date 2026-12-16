@@ -3,7 +3,7 @@
 ## Context
 
 Spun out of the 2026-12-15 grill of
-`issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
+`resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`.
 That issue stores each bundle as one file named by log index and leaves
 the byte offsets in `es_events`. Two operations were raised there and
 deliberately not built:
@@ -50,7 +50,7 @@ one transaction, unlink the old files.
 
 ## Relevant files
 
-- `issue-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
+- `resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
   — the parent issue and its Decided scope.
 - `docs/adr/0027-archived-bundle-bodies-are-member-local.md` and
   `event-sorcerer-sdk/src/storage/archive.rs` — the archive, which
