@@ -220,8 +220,9 @@ fn locate(file: &mut File, log_index: u64) -> io::Result<Option<(u64, u64)>> {
     }
     let length = u64_at(&header, 8);
     let file_len = file.metadata()?.len();
-    if offset
-        .checked_add(RECORD_HEADER + length)
+    if RECORD_HEADER
+        .checked_add(length)
+        .and_then(|record| offset.checked_add(record))
         .is_none_or(|end| end > file_len)
     {
         return Err(io::Error::new(

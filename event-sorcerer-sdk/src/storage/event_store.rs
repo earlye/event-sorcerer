@@ -1462,6 +1462,17 @@ pub fn links_to(
     target_id: &str,
     link_key: Option<&str>,
 ) -> Result<Vec<(String, StoredEvent)>, LimboError> {
+    links_to_of_kind(conn, target_id, link_key, None)
+}
+
+/// [`links_to`] narrowed to sources of `event_kind`. Bodies are resolved only for the sources
+/// that match, so a caller inside `apply()` never reads the body of an event it did not ask for.
+pub fn links_to_of_kind(
+    conn: &Conn,
+    target_id: &str,
+    link_key: Option<&str>,
+    event_kind: Option<&str>,
+) -> Result<Vec<(String, StoredEvent)>, LimboError> {
     let mut columns = vec![LINK.col(LINK_KEY)];
     columns.extend(EVENT_COLUMNS.iter().map(|column| EVENT.col(column)));
     columns.push(substr(
@@ -1486,7 +1497,8 @@ pub fn links_to(
         .where_(
             LINK.col(TARGET_ID)
                 .eq(val(target_id))
-                .and_opt(link_key.map(|key| LINK.col(LINK_KEY).eq(val(key)))),
+                .and_opt(link_key.map(|key| LINK.col(LINK_KEY).eq(val(key))))
+                .and_opt(event_kind.map(|kind| EVENT.col(EVENT_KIND).eq(val(kind)))),
         )
         .order_by([EVENT.col(LOG_INDEX), EVENT.col(PART), LINK.col(LINK_KEY)])
         .prepare(conn)?

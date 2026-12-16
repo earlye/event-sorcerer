@@ -1677,10 +1677,12 @@ fn store_report(
 /// the total counts none of them.
 fn recorded_total(conn: &Conn, request: &str) -> Result<u64, LimboError> {
     let mut total = 0u64;
-    for (_, event) in event_store::links_to(conn, request, Some(evict::TALLY_LINK))? {
-        if event.event_kind != evict::EVENTS_EVICT_PROGRESS {
-            continue;
-        }
+    for (_, event) in event_store::links_to_of_kind(
+        conn,
+        request,
+        Some(evict::TALLY_LINK),
+        Some(evict::EVENTS_EVICT_PROGRESS),
+    )? {
         match evict::EvictTallyBody::decode(&event.body) {
             Ok(tally) if tally.request == request => {
                 total = total.saturating_add(tally.deleted);
@@ -3466,7 +3468,24 @@ mod tests {
         let request = id(50);
         let root = id(2);
         apply(&db, 9, &evict_request(&request, &root, "physical"));
-        for log_index in 10..=12 {
+        // A client event that links to the request under the tally key is not a progress event,
+        // and its archived body must stay unread when the purge completes.
+        apply(
+            &db,
+            10,
+            &stamped(
+                Bundle::single(with_link(
+                    event(&id(21), "alpha", "tally lookalike"),
+                    evict::TALLY_LINK,
+                    &request,
+                )),
+                None,
+            ),
+        );
+        let tx = db.blocking_begin().expect("begin");
+        archive::mark_archived_for_test(&tx, 10, "missing.bundles").expect("mark");
+        tx.commit().expect("commit");
+        for log_index in 11..=13 {
             evict_chunk(&db, log_index, &request, &root, "physical", 2);
         }
 
