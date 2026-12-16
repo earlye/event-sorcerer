@@ -1,7 +1,8 @@
 //! `RaftStateMachine`/`RaftSnapshotBuilder`, backed by the `es_raft_state_machine_meta`,
 //! `es_bundles`, `es_events`, `es_link_edges`, `es_evict_purges`, `es_ttl_recalcs`,
-//! `es_group_config`, `es_checkpoint_staging` and `es_checkpoint_staging_bundles` tables of the
-//! group db (`turso_db`).
+//! `es_group_config`, `es_checkpoint_staging`, `es_checkpoint_staging_bundles`, `es_archive_index` and
+//! `es_archive_shreds` tables of the group db (`turso_db`). The last two are member-local and hold
+//! no replicated state; see `docs/adr/0027-archived-bundle-bodies-are-member-local.md`.
 //!
 //! The state machine's state *is* the event store (`event_store`): `apply()` demuxes each
 //! entry's bundle into it through Gate 2 (`demux`). The store keeps the bundle's bytes as
@@ -82,6 +83,8 @@ pub const TABLES: &[&str] = &[
     event_store::GROUP_CONFIG_TABLE,
     event_store::STAGING_TABLE,
     event_store::STAGING_BUNDLES_TABLE,
+    event_store::ARCHIVE_INDEX_TABLE,
+    event_store::ARCHIVE_SHREDS_TABLE,
 ];
 
 const SM_META: Ident = Ident::from_static("es_raft_state_machine_meta");
@@ -328,6 +331,23 @@ impl StateMachineStore {
     pub async fn probe(&self, table: &str, cutoff: i64) -> anyhow::Result<Probe> {
         let conn = self.db.read().await?;
         event_store::probe(&conn, table, cutoff).map_err(anyhow::Error::from)
+    }
+
+    /// One archive step: move the bodies of eligible bundles into an archive file
+    /// ([`crate::storage::archive::run`]). Does nothing when this member has no archive or its
+    /// `archive_after` is unset. `now_ms` is this member's own clock.
+    pub async fn archive(
+        &self,
+        now_ms: i64,
+        max_bundles: u64,
+    ) -> anyhow::Result<crate::storage::ArchiveReport> {
+        crate::storage::archive::run(&self.db, now_ms, max_bundles).await
+    }
+
+    /// Overwrite, in the archive files, the ranges that purges of archived bodies have recorded
+    /// ([`crate::storage::archive::sweep_shreds`]). Returns how many ranges it wrote.
+    pub async fn sweep_archive_shreds(&self) -> anyhow::Result<u64> {
+        crate::storage::archive::sweep_shreds(&self.db).await
     }
 
     /// Every ongoing chain purge, in request order.
