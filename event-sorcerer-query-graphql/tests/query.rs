@@ -621,6 +621,7 @@ fn a_malformed_where_is_rejected() {
         "(where: {_not: [{a: 1}]})",
         "(where: {a: {_size: 1}})",
         "(where: {a: {_max: 1}})",
+        "(where: {a: 1e999})",
     ] {
         assert!(matches!(error(text), QueryError::Invalid(_)), "{text}");
     }
@@ -634,6 +635,7 @@ fn a_repeated_key_in_an_object_literal_is_rejected() {
         "(where: {a: {_gt: 1, _gt: 2}})",
         "(where: {a: 1, b: {c: 1, # note\n c: 2}})",
         "(where: {_and: [{a: 1}], _and: [{b: 2}]})",
+        r#"(where: {s: """\\""" """, a: 1, a: 2})"#,
     ] {
         assert!(matches!(error(text), QueryError::Invalid(_)), "{text}");
     }
@@ -650,6 +652,7 @@ fn the_same_key_in_different_objects_or_strings_is_accepted() {
         "(where: {a: {a: 1}, b: {a: 1}})",
         r#"(where: {a: "b: 1, a: 2", b: 1})"#,
         "(where: {a: 1, # a: 2\n b: 2})",
+        r#"(where: {s: """\""" """, a: 1})"#,
     ] {
         assert!(Query::parse(text).is_ok(), "{text}");
     }
@@ -657,7 +660,10 @@ fn the_same_key_in_different_objects_or_strings_is_accepted() {
 
 #[test]
 fn an_integer_beyond_64_bits_is_rejected() {
-    assert!(Query::parse("(where: {a: 99999999999999999999})").is_err());
+    assert!(matches!(
+        error("(where: {a: 99999999999999999999})"),
+        QueryError::Syntax(_)
+    ));
 }
 
 #[test]

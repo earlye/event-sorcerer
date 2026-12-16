@@ -6,16 +6,16 @@ pub(crate) fn check_text(text: &str) -> Result<(), QueryError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(QueryError::TextTooLong);
     }
-    // The parser recurses once per level, so bound the depth before it runs.
-    // The exact limits are checked on the parsed query. The bound here is
-    // deliberately looser than `MAX_DEPTH`: `(`, `{` and `[` each count as a
-    // level, and the short form starts inside `(`. It only guards the stack.
+    // Bound the nesting before the parser runs. The exact limits are checked
+    // on the parsed query. The bound here is deliberately looser than
+    // `MAX_DEPTH`: `(`, `{` and `[` each count as a level, and the short form
+    // starts inside `(`.
     if bracket_depth(text) > 2 * MAX_DEPTH {
         return Err(QueryError::TooDeep);
     }
     // The parser keeps one value per key of an object literal, so it would
-    // silently drop a condition. This needs the depth bound above, which
-    // limits the size of its stack.
+    // silently drop a condition. The scan runs only on text that passed the
+    // depth bound above.
     check_duplicate_keys(text)
 }
 
@@ -45,11 +45,22 @@ impl<'a> Iterator for Tokens<'a> {
             self.at += 1;
             match byte {
                 b'"' if bytes[start..].starts_with(b"\"\"\"") => {
-                    self.at = start + 3;
-                    while self.at < bytes.len() && !bytes[self.at..].starts_with(b"\"\"\"") {
-                        self.at += if bytes[self.at] == b'\\' { 2 } else { 1 };
+                    // Follow the parser's lexer exactly: the string ends at the
+                    // first `"""` that does not follow a `\`. There is no `\\`
+                    // pair, and the search resumes after a skipped match.
+                    let body = start + 3;
+                    self.at = body;
+                    loop {
+                        let Some(found) = self.text[self.at..].find("\"\"\"") else {
+                            self.at = bytes.len();
+                            break;
+                        };
+                        let quotes = self.at + found;
+                        self.at = quotes + 3;
+                        if quotes == body || bytes[quotes - 1] != b'\\' {
+                            break;
+                        }
                     }
-                    self.at += 3;
                 }
                 b'"' => {
                     while self.at < bytes.len() && bytes[self.at] != b'"' {

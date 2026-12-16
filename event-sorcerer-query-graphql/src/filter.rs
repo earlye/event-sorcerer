@@ -158,10 +158,10 @@ fn constant(value: &Gql<String>) -> Result<Value, QueryError> {
     match value {
         Gql::String(s) => Ok(Value::String(s.clone())),
         Gql::Boolean(b) => Ok(Value::Bool(*b)),
-        Gql::Int(n) => n
-            .as_i64()
-            .map(Value::from)
-            .ok_or_else(|| QueryError::Invalid("integer is out of range".into())),
+        // The parser rejects an integer that does not fit in an `i64`.
+        Gql::Int(n) => Ok(Value::from(
+            n.as_i64().expect("`graphql_parser::Number` holds an `i64`"),
+        )),
         Gql::Float(f) => serde_json::Number::from_f64(*f)
             .map(Value::Number)
             .ok_or_else(|| QueryError::Invalid("number is not finite".into())),
@@ -377,8 +377,7 @@ fn compare_numbers(a: &Number, b: &Number) -> Option<Ordering> {
     match (a.as_i64(), b.as_i64(), a.as_u64(), b.as_u64()) {
         (Some(a), Some(b), _, _) => Some(a.cmp(&b)),
         (_, _, Some(a), Some(b)) => Some(a.cmp(&b)),
-        // An `i64` is always below a `u64` that does not fit in an `i64`.
-        (Some(_), None, _, Some(_)) => Some(Ordering::Less),
+        // A `u64` that does not fit in an `i64` is above every `i64`.
         (None, Some(_), Some(_), _) => Some(Ordering::Greater),
         _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }

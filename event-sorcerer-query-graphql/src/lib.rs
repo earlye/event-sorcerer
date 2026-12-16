@@ -50,7 +50,7 @@ pub struct Warning {
 
 /// The result of evaluating a query, with the warnings that it produced.
 ///
-/// Warnings are best-effort. `_and`, `_or`, `_some` and `_every` stop at the
+/// Warnings are best-effort. `_and`, `_or`, `_some`, `_every` and `_none` stop at the
 /// first decisive result, so a mismatch that evaluation never reached is not
 /// reported.
 #[derive(Debug, Clone, PartialEq)]
