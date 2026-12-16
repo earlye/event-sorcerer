@@ -29,7 +29,7 @@ Proposed shape for that seam:
   `QueryError`, which becomes a `400`). The implementation finds and decodes
   its own parameters: `q` and `gql` belong to the default implementation, not
   to the API. The compiled query has two methods: `matches(&Value)`,
-  which returns match or no-match plus any `es-query-warning` values, and
+  which returns match or no-match plus a list of warnings (the `api` layer writes them as `es-query-warning` headers), and
   `select(&Value)`, which returns the reduced entry. Nothing in it mentions
   GraphQL.
 - The default implementation is a thin adapter to `event-sorcerer-query-graphql`,
