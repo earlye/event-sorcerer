@@ -11,3 +11,31 @@
 (def topics "The topics that the workload appends to." ["jepsen-a" "jepsen-b" "jepsen-c"])
 
 (def bootstrap-node "The node that creates the group, as dev-cluster does with node-a." "n1")
+
+(def max-bundle-bytes
+  "The `--max-bundle-bytes` that db.clj passes to every node. The server's default is 64 MiB, which
+  is too large to send on a Jepsen timescale, so the test pins a smaller limit that it knows."
+  (* 2 1024 1024))
+
+(def large-sizes
+  "Body lengths, in bytes, of the large writes under --large-payloads. A body over the limit is
+  refused with a 413. The bundle that the server decodes is the body plus the envelope headers, so
+  a body at the limit is refused with a 400 instead. The largest accepted body therefore keeps
+  4 KiB of headroom."
+  [(- max-bundle-bytes 4096)          ; just within the limit
+   (* 600 1024)                       ; above 512 KiB
+   (+ max-bundle-bytes 1)             ; one byte over
+   (+ max-bundle-bytes (* 64 1024))]) ; well over
+
+(defn over-limit? [size] (> size max-bundle-bytes))
+
+(def id-length "The length of an id, which is the whole body of a small write." 36)
+
+(defn payload
+  "The body of a write. With no `size`, the id. Otherwise the id, a colon, and `x` up to `size`
+  bytes, so that a read can check the length and the content from the id alone."
+  [id size]
+  (if size
+    (let [head (str id ":")]
+      (str head (String. (char-array (- size (count head)) \x))))
+    id))

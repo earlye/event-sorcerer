@@ -1,14 +1,22 @@
 (ns event-sorcerer.jepsen.client
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
-  :read returns every topic's ids, in the order that this node stores them."
+  :read returns every topic's ids, in the order that this node stores them, and the body length
+  of each."
   (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.http :as http]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
 
-(def attempt-timeout-ms "How long one HTTP attempt may take." 3000)
-(def write-deadline-ms "How long one write keeps trying before it gives up." 15000)
+(def attempt-timeout-ms "How long one HTTP attempt may take, for a small body." 3000)
+(def write-deadline-ms "How long one write keeps trying before it gives up, for a small body." 15000)
+
+(defn- extra-ms
+  "Extra time that a body of `size` bytes needs: 5 ms per KiB, about 5 s for a MiB. Sending and
+  replicating a large entry takes longer than the base timeout, and a timeout that is too short
+  would turn every large write into a retry. A small body gets none."
+  [size]
+  (quot (or size 0) 200))
 
 (defn now-ms [] (System/currentTimeMillis))
 
@@ -22,9 +30,19 @@
   [body]
   (mapv second (re-seq #"(?mi)^es-id:\s*([0-9a-fA-F-]{36})" body)))
 
+(defn parse-body-lengths
+  "A map of id to body length for a topic read, for the writes that `config/payload` made: a body
+  is a line holding an id, or an id, a colon and `x`s. A part's header lines cannot match,
+  because no header name is 36 hex digits."
+  [body]
+  (into {}
+        (map (fn [[_ id colon xs]] [id (+ config/id-length (count colon) (count xs))]))
+        (re-seq #"(?m)^([0-9a-fA-F-]{36})(:?)(x*)\r?$" body)))
+
 (defn publish
-  "One attempt to publish `id` to `topic` through `node`."
-  [node topic id]
+  "One attempt to publish `id`, with a body of `size` bytes (nil for a small one), to `topic`
+  through `node`."
+  [node topic id size]
   (http/request :post
                 (str (http/base-url node config/port) "/events/v1/" config/group)
                 {"es-event-kind" "jepsen.appended"
@@ -32,8 +50,8 @@
                  "es-topic"      topic
                  "es-ttl"        "null"
                  "content-type"  "text/plain"}
-                id
-                attempt-timeout-ms))
+                (config/payload id size)
+                (+ attempt-timeout-ms (extra-ms size))))
 
 (defn other-node [test node]
   (rand-nth (or (seq (remove #{node} (:nodes test))) [node])))
@@ -44,17 +62,20 @@
   A 503 means that the node is not the leader and proposed nothing, so it is safe to try elsewhere
   without counting as a retry. A timeout, a reset connection or a 5xx other than 503 leaves it
   unknown whether the entry committed. The write then goes on with the same es-id, and the op is
-  marked :retried. If time runs out with the outcome still unknown, the op is :info."
+  marked :retried. If time runs out with the outcome still unknown, the op is :info.
+
+  A 413 means that the body was over --max-bundle-bytes. The node refuses it before proposing
+  anything, so the op is a :fail with :error :too-large, whatever the earlier attempts did."
   [test op start-node]
-  (let [{:keys [topic id]} (:value op)
-        deadline (+ (now-ms) write-deadline-ms)]
+  (let [{:keys [topic id size]} (:value op)
+        deadline (+ (now-ms) write-deadline-ms (* 3 (extra-ms size)))]
     (loop [node start-node
            uncertain? false]
       (if (> (now-ms) deadline)
         (if uncertain?
           (assoc op :type :info :error :timeout :retried true)
           (assoc op :type :fail :error :no-leader))
-        (let [result (try (publish node topic id)
+        (let [result (try (publish node topic id size)
                           (catch ConnectException e {:definitely-not-sent (str e)})
                           (catch InterruptedException e (throw e))
                           (catch Exception e {:unknown (str e)}))
@@ -80,6 +101,9 @@
             (= 503 status)
             (do (Thread/sleep 200) (recur (other-node test node) uncertain?))
 
+            (= 413 status)
+            (assoc op :type :fail :error :too-large :status status :retried uncertain?)
+
             (<= 400 status 499)
             (assoc op :type (if uncertain? :info :fail) :error :client-error :status status
                    :body body :retried uncertain?)
@@ -88,25 +112,32 @@
             (do (Thread/sleep 200) (recur (other-node test node) true))))))))
 
 (defn read-topic
-  "Every id in `topic` as `node` stores it. Throws unless the node answers 200."
+  "The ids in `topic` as `node` stores them, in order, and the body length of each, as
+  {:ids [...] :lengths {id n}}. Throws unless the node answers 200."
   [node topic]
   (let [{:keys [status body]}
         (http/request :get
                       (str (http/base-url node config/port) "/topics/v1/" config/group "/" topic)
-                      {} nil 10000)]
+                      {} nil 30000)]
     (if (= 200 status)
-      (parse-ids body)
+      {:ids (parse-ids body) :lengths (parse-body-lengths body)}
       (throw (ex-info "topic read failed" {:node node :topic topic :status status})))))
 
 (defn read!
   "Reads every topic from this node, trying again for up to a minute, because right after a heal
-  the node may still be catching up."
+  the node may still be catching up. The read timeout is longer than a small topic needs, because
+  a topic that holds large entries is several MiB."
   [op node]
   (loop [tries 0]
-    (let [result (try {:topics (into {} (map (fn [t] [t (read-topic node t)])) config/topics)}
+    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t)])) config/topics)}
                       (catch Exception e {:error (str e)}))]
       (cond
-        (:topics result) (assoc op :type :ok :value {:node node :topics (:topics result)})
+        (:reads result)
+        (let [reads (:reads result)]
+          (assoc op :type :ok
+                 :value {:node    node
+                         :topics  (update-vals reads :ids)
+                         :lengths (update-vals reads :lengths)}))
         (< tries 30) (do (Thread/sleep 2000) (recur (inc tries)))
         :else (assoc op :type :fail :error (:error result))))))
 

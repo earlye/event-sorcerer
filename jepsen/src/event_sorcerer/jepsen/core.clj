@@ -12,12 +12,19 @@
             [jepsen.os :as os]
             [jepsen.tests :as tests]))
 
+(def large-fraction "The share of writes that are large, when --large-payloads is on." 0.05)
+
 (defn write-op
-  "A fresh write of a unique id to a random topic."
-  []
-  {:f     :write
-   :value {:topic (rand-nth config/topics)
-           :id    (str (java.util.UUID/randomUUID))}})
+  "A generator function. Each call makes a fresh write of a unique id to a random topic. With
+  `large-payloads?`, some writes carry one of config/large-sizes as their :size."
+  [large-payloads?]
+  (fn []
+    (let [size (when (and large-payloads? (< (rand) large-fraction))
+                 (rand-nth config/large-sizes))]
+      {:f     :write
+       :value (cond-> {:topic (rand-nth config/topics)
+                       :id    (str (java.util.UUID/randomUUID))}
+                size (assoc :size size))})))
 
 (defn es-test
   "Builds the test map from the command-line options."
@@ -49,7 +56,7 @@
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
             :generator (gen/phases
-                        (->> (gen/stagger (/ 1 (:rate opts)) write-op)
+                        (->> (gen/stagger (/ 1 (:rate opts)) (write-op (:large-payloads opts)))
                              (gen/nemesis (:generator pkg))
                              (gen/time-limit (:time-limit opts)))
                         (gen/log "Healing every fault")
@@ -60,7 +67,11 @@
                         (gen/clients (gen/each-thread (gen/once {:f :read}))))})))
 
 (def cli-opts
-  [[nil "--nemesis-interval SECONDS" "Mean seconds between fault operations."
+  [[nil "--large-payloads"
+    (str "Mix in writes near, above and just over the " config/max-bundle-bytes
+         "-byte --max-bundle-bytes limit. May fail until the append-entries timeout scales with"
+         " payload size.")]
+   [nil "--nemesis-interval SECONDS" "Mean seconds between fault operations."
     :default 8
     :parse-fn #(Double/parseDouble %)
     :validate [pos? "must be positive"]]

@@ -1,16 +1,21 @@
 (ns event-sorcerer.jepsen.checker
-  "The three safety checks, applied to the final reads that every node answers after the last heal.
+  "The safety checks, applied to the final reads that every node answers after the last heal.
 
   1. Every acknowledged publish appears in its topic on every node.
   2. Each topic reads as the same sequence of ids on every node, with no id missing from one node
      that another node holds. Together with check 1 this is what \"gap-free and identical\" means
      here, because a client cannot see log indexes through the read API.
   3. No id appears twice in a topic, so an es-id that a client retried left exactly one entry.
+  4. An entry whose body is over --max-bundle-bytes never appears on any node, and is never
+     acknowledged. The client sees a 413 for it and records :too-large.
+  5. Every entry that a node returns has the body length that the client sent, and the body is
+     the id followed by filler (see config/payload), so a large entry reads back intact.
 
   An id that a node returns but that no client ever tried to publish is also a failure.
 
   The result is :unknown, not valid, when some node has no final read to check."
   (:require [clojure.set :as set]
+            [event-sorcerer.jepsen.config :as config]
             [jepsen.checker :as checker]))
 
 (defn- ok? [op] (= :ok (:type op)))
@@ -39,10 +44,22 @@
         attempted-ids  (into #{} (comp (filter invoke?) (map (comp :id :value))) writes)
         acked-by-topic (reduce (fn [m op] (update m (:topic (:value op)) (fnil conj #{}) (:id (:value op))))
                                {} acked)
+        sizes          (into {} (comp (filter invoke?) (map :value)
+                                      (map (fn [v] [(:id v) (or (:size v) config/id-length)])))
+                             writes)
+        over-limit-ids (into #{} (comp (filter invoke?) (map :value)
+                                       (filter #(and (:size %) (config/over-limit? (:size %))))
+                                       (map :id))
+                             writes)
+        over-limit-acked (->> acked (map :value) (filter #(contains? over-limit-ids (:id %)))
+                              (map :id) sort limited)
         retried-ids    (into #{} (comp (filter :retried) (map (comp :id :value))) writes)
         final-reads    (->> history
                             (filter #(and (= :read (:f %)) (ok? %)))
                             (reduce (fn [m op] (assoc m (:node (:value op)) (:topics (:value op)))) {}))
+        final-lengths  (->> history
+                            (filter #(and (= :read (:f %)) (ok? %)))
+                            (reduce (fn [m op] (assoc m (:node (:value op)) (:lengths (:value op)))) {}))
         missing-nodes  (vec (remove final-reads nodes))
         per-topic
         (into {}
@@ -61,34 +78,56 @@
                                                :let [u (remove attempted-ids ids)]
                                                :when (seq u)]
                                            [n (limited u)]))
+                     over-applied (into {} (for [[n ids] seqs
+                                                 :let [o (filter over-limit-ids ids)]
+                                                 :when (seq o)]
+                                             [n (limited o)]))
+                     corrupted (into {} (for [[n ids] seqs
+                                              :let [lens (get-in final-lengths [n topic])
+                                                    bad  (for [id (distinct ids)
+                                                               :let [want (get sizes id)
+                                                                     got  (get lens id)]
+                                                               :when (and want (not= want got))]
+                                                           {:id id :expected want :read got})]
+                                              :when (seq bad)]
+                                          [n (limited bad)]))
                      diverged  (into {} (for [[n ids] seqs
                                               :let [d (first-difference reference ids)]
                                               :when d]
                                           [n d]))]
                  [topic {:valid?          (and (empty? lost) (empty? dups)
-                                               (empty? unexpected) (empty? diverged))
+                                               (empty? unexpected) (empty? diverged)
+                                               (empty? over-applied) (empty? corrupted))
                          :entries         (into {} (for [[n ids] seqs] [n (count ids)]))
                          :acked           (count acked-ids)
                          :lost            lost
                          :duplicated      dups
                          :unexpected      unexpected
+                         :over-limit-applied over-applied
+                         :corrupted       corrupted
                          :differs-from-first-node diverged}])))
-        topic-valid?   (every? :valid? (vals per-topic))
+        topic-valid?   (and (every? :valid? (vals per-topic)) (empty? over-limit-acked))
         retried-acked  (count (filter :retried acked))]
     {:valid?                (cond (not topic-valid?) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
                                   :else true)
+     :over-limit-acknowledged over-limit-acked
      :nodes-without-final-read missing-nodes
      :writes-attempted      (count attempted-ids)
      :writes-acknowledged   (count acked)
      :writes-indeterminate  (count (filter #(= :info (:type %)) writes))
+     :writes-over-limit     (count over-limit-ids)
+     :writes-too-large      (count (filter #(= :too-large (:error %)) writes))
+     :large-writes-acknowledged (count (filter #(and (:size (:value %))
+                                                     (not (config/over-limit? (:size (:value %)))))
+                                               acked))
      :writes-retried        (count retried-ids)
      :retried-then-acknowledged retried-acked
      :topics                per-topic}))
 
 (defn checker
-  "A jepsen.checker/Checker for the three checks above."
+  "A jepsen.checker/Checker for the checks above."
   [topics]
   (reify checker/Checker
     (check [_ test history _opts]

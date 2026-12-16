@@ -81,8 +81,49 @@ The test accepts more options. To change them, run the test directly:
 docker compose -f jepsen/docker-compose.yml exec control lein run test --help
 ```
 
-The options that this project adds are `--nemesis-interval`, `--rate` and
-`--settle-time`.
+The options that this project adds are `--nemesis-interval`, `--rate`,
+`--settle-time` and `--large-payloads`.
+
+### Large payloads
+
+`--large-payloads` is off by default. With it, about 5% of the writes carry a
+large body, mixed in with the normal small writes and running under the same
+faults. Every node is started with `--max-bundle-bytes 2097152` (2 MiB), with or
+without the flag, so that the test knows the limit. The server's own default is
+64 MiB, which is too large to send within a Jepsen timeout. A large write picks
+one of these body sizes:
+
+- 2 MiB minus 4 KiB: within the limit. The limit applies to the bundle, which is
+  the body plus the envelope headers, and a body at the limit is refused with a
+  400, so the test keeps 4 KiB of headroom.
+- 600 KiB: above 512 KiB.
+- 2 MiB plus 1 byte, and 2 MiB plus 64 KiB: over the limit. The server answers
+  413 before it proposes anything, and the client records the write as a `:fail`
+  with the error `:too-large`.
+
+A body is the id, a colon, and `x` repeated up to the chosen length, so the
+checker can verify a read-back body from the id alone. For large writes the
+client allows 5 ms per KiB of body on top of the usual attempt timeout and
+write deadline.
+
+With the flag, the checker also requires that:
+
+- an over-limit write is never acknowledged and never appears on any node;
+- every entry that a node returns has the body length that the client sent,
+  with only filler after the id, so an acknowledged large write reads back
+  byte for byte.
+
+The checks on order, loss and duplicates are the same as without the flag.
+
+This test may fail until
+`issues/issue-01a2537f-c071-7154-a52b-0fc70f533da0-append-entries-timeout-ignores-payload-size.md`
+is fixed. openraft times each append-entries call out after one heartbeat
+(100 ms), and a large entry can take longer than that to send and decode, so a
+follower can stay behind and acknowledged writes may stall or time out. A
+failure with large payloads and a healthy run without them points at that
+issue. That is a known risk, and it is the reason that the flag is off by
+default: the existing run and `.github/workflows/jepsen.yml` are unchanged. The
+flag has not been run yet, because Jepsen needs Docker.
 
 ## Running it from CI
 
