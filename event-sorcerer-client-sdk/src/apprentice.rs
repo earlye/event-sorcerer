@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::ops::Deref;
+use std::ops::DerefMut;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,14 +20,18 @@ use std::time::UNIX_EPOCH;
 use event_sorcerer_wire::GroupId;
 use event_sorcerer_wire::PositionEntry;
 use futures::Stream;
+use futures::StreamExt;
 use uuid::Uuid;
 
+use crate::connection::notify_loop;
 use crate::connection::Connection;
 use crate::connection::ConnectionError;
+use crate::connection::Notifier;
 use crate::connection::PublishError;
 use crate::connection::Scope;
 use crate::connection::SubscribeOptions;
 use crate::connection::Subscription;
+use crate::event::AckOrNack;
 use crate::event::ErrorCode;
 use crate::event::Event;
 use crate::event::LogEvent;
@@ -51,16 +57,49 @@ const MIN_BOUND: usize = 1;
 /// event is given up: released from the window as if answered, and no longer sent by `drain`.
 const BAD_REPLY_LIMIT: u32 = 3;
 
+/// Where a published event stands with the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publication {
+    /// The server has not answered it.
+    Unanswered {
+        /// A send of it is waiting for its answer.
+        in_flight: bool,
+        /// How many unreadable answers it got.
+        unreadable: u32,
+    },
+    /// The server has answered it, or it was given up.
+    Answered,
+}
+
+/// Where an entry came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Published(Publication),
+    /// Received by the subscription with this cursor.
+    Received(u64),
+}
+
 struct Entry<T> {
     counter: u64,
-    feed: Feed,
+    source: Source,
     item: T,
-    /// For a published event: the server has answered it, or it was given up.
-    acked: bool,
-    /// For a published event: a send of it is waiting for its answer.
-    in_flight: bool,
-    /// For a published event: how many unreadable answers it got.
-    unreadable: u32,
+}
+
+impl<T> Entry<T> {
+    fn feed(&self) -> Feed {
+        match self.source {
+            Source::Published(_) => Feed::Published,
+            Source::Received(cursor) => Feed::Received(cursor),
+        }
+    }
+
+    /// Whether this is a published event that the server has not answered.
+    fn is_unanswered(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Published(Publication::Unanswered { .. })
+        )
+    }
 }
 
 /// What became of one send of published events.
@@ -103,7 +142,10 @@ struct Window<T> {
     next_cursor: u64,
     /// How many entries of each feed have been evicted, ever.
     evicted: HashMap<Feed, u64>,
+    /// Subscriptions that wait for the window to change.
     wakers: Vec<Waker>,
+    /// Wakers that a change has released. [`Locked`] wakes them after the lock is let go.
+    released: Vec<Waker>,
 }
 
 impl<T: Clone> Window<T> {
@@ -118,6 +160,7 @@ impl<T: Clone> Window<T> {
             next_cursor: 0,
             evicted: HashMap::new(),
             wakers: Vec::new(),
+            released: Vec::new(),
         }
     }
 
@@ -164,13 +207,14 @@ impl<T: Clone> Window<T> {
     }
 
     fn evictable(&self, entry: &Entry<T>) -> bool {
-        if entry.feed == Feed::Published && !entry.acked {
+        if entry.is_unanswered() {
             return false;
         }
+        let feed = entry.feed();
         !self
             .cursors
             .values()
-            .any(|c| c.feed == entry.feed && c.next <= entry.counter)
+            .any(|c| c.feed == feed && c.next <= entry.counter)
     }
 
     /// Evicts the oldest evictable entry. While the current bound is above the target, the slot
@@ -180,7 +224,7 @@ impl<T: Clone> Window<T> {
             return false;
         };
         let entry = self.entries.remove(index).expect("the index is in range");
-        *self.evicted.entry(entry.feed).or_default() += 1;
+        *self.evicted.entry(entry.feed()).or_default() += 1;
         if self.current_bound > self.target_bound {
             self.current_bound -= 1;
         }
@@ -196,52 +240,70 @@ impl<T: Clone> Window<T> {
         Ok(())
     }
 
-    /// Whether a received event could be stored now. While the window is shrinking, each
-    /// eviction gives up a slot, so room can take several evictions.
-    fn can_accept(&self) -> bool {
-        let len = self.entries.len();
-        if len < self.current_bound {
-            return true;
+    /// Whether `count` events could be appended one after another, without changing the window.
+    /// Appending adds entries that cannot be evicted, or that the appender's own cursor reads
+    /// later, so which existing entries can be evicted does not change while it appends. The
+    /// evictions that the appends take, oldest first, are counted instead of made. While the
+    /// window is shrinking, each eviction gives up a slot, so room can take several evictions.
+    fn can_push(&self, count: usize) -> bool {
+        let mut evictable = self.entries.iter().filter(|e| self.evictable(e)).count();
+        let mut len = self.entries.len();
+        let mut bound = self.current_bound;
+        for _ in 0..count {
+            while len >= bound {
+                if evictable == 0 {
+                    return false;
+                }
+                evictable -= 1;
+                len -= 1;
+                if bound > self.target_bound {
+                    bound -= 1;
+                }
+            }
+            len += 1;
         }
-        let needed = len - self.target_bound + 1;
-        self.entries.iter().filter(|e| self.evictable(e)).count() >= needed
+        true
     }
 
-    fn push(&mut self, feed: Feed, make: impl FnOnce(u64) -> T) -> Result<u64, Full> {
+    /// Whether a received event could be stored now.
+    fn can_accept(&self) -> bool {
+        self.can_push(1)
+    }
+
+    fn push(&mut self, source: Source, make: impl FnOnce(u64) -> T) -> Result<u64, Full> {
         self.make_room()?;
         let counter = self.next_counter;
         self.next_counter += 1;
         self.entries.push_back(Entry {
             counter,
-            feed,
+            source,
             item: make(counter),
-            acked: false,
-            in_flight: false,
-            unreadable: 0,
         });
         Ok(counter)
     }
 
     /// Appends a published event, whose item is made from its counter.
     fn push_published(&mut self, make: impl FnOnce(u64) -> T) -> Result<u64, Full> {
-        self.push(Feed::Published, make)
+        let unanswered = Publication::Unanswered {
+            in_flight: false,
+            unreadable: 0,
+        };
+        self.push(Source::Published(unanswered), make)
     }
 
     /// Appends an event that `cursor`'s subscription received.
     fn push_received(&mut self, cursor: u64, item: T) -> Result<u64, Full> {
-        self.push(Feed::Received(cursor), |_| item)
-    }
-
-    /// Removes published entries without counting them as evicted, to undo a partial append.
-    fn remove(&mut self, counters: &[u64]) {
-        self.entries.retain(|e| !counters.contains(&e.counter));
+        self.push(Source::Received(cursor), |_| item)
     }
 
     /// Marks published events as having a send that waits for its answer.
     fn mark_in_flight(&mut self, counters: &[u64]) {
         for entry in &mut self.entries {
-            if counters.contains(&entry.counter) {
-                entry.in_flight = true;
+            if let Source::Published(Publication::Unanswered { in_flight, .. }) = &mut entry.source
+            {
+                if counters.contains(&entry.counter) {
+                    *in_flight = true;
+                }
             }
         }
     }
@@ -251,23 +313,38 @@ impl<T: Clone> Window<T> {
     /// event can be sent again.
     fn settle(&mut self, counters: &[u64], answer: Answer) {
         for entry in &mut self.entries {
-            if !counters.contains(&entry.counter) {
+            let counter = entry.counter;
+            if !counters.contains(&counter) {
                 continue;
             }
-            entry.in_flight = false;
-            match answer {
-                Answer::Answered => entry.acked = true,
+            let Source::Published(publication) = &mut entry.source else {
+                continue;
+            };
+            let Publication::Unanswered {
+                in_flight,
+                unreadable,
+            } = publication
+            else {
+                continue;
+            };
+            *in_flight = false;
+            let answered = match answer {
+                Answer::Answered => true,
                 Answer::Unreadable => {
-                    entry.unreadable += 1;
-                    if entry.unreadable >= BAD_REPLY_LIMIT {
+                    *unreadable += 1;
+                    let given_up = *unreadable >= BAD_REPLY_LIMIT;
+                    if given_up {
                         tracing::warn!(
-                            counter = entry.counter,
+                            counter,
                             "giving up on a published event after {BAD_REPLY_LIMIT} unreadable answers"
                         );
-                        entry.acked = true;
                     }
+                    given_up
                 }
-                Answer::None => {}
+                Answer::None => false,
+            };
+            if answered {
+                *publication = Publication::Answered;
             }
         }
         self.wake();
@@ -276,14 +353,17 @@ impl<T: Clone> Window<T> {
     /// The published events that the server has not answered and that no send waits on, oldest
     /// first. They are marked in flight, so that no other send takes them.
     fn claim_unsent(&mut self) -> Vec<(u64, T)> {
-        self.entries
-            .iter_mut()
-            .filter(|e| e.feed == Feed::Published && !e.acked && !e.in_flight)
-            .map(|e| {
-                e.in_flight = true;
-                (e.counter, e.item.clone())
-            })
-            .collect()
+        let mut claimed = Vec::new();
+        for entry in &mut self.entries {
+            if let Source::Published(Publication::Unanswered { in_flight, .. }) = &mut entry.source
+            {
+                if !*in_flight {
+                    *in_flight = true;
+                    claimed.push((entry.counter, entry.item.clone()));
+                }
+            }
+        }
+        claimed
     }
 
     /// The next thing that `cursor` has not read, if there is one.
@@ -296,7 +376,7 @@ impl<T: Clone> Window<T> {
         let entry = self
             .entries
             .iter()
-            .find(|e| e.feed == feed && e.counter >= next)?;
+            .find(|e| e.feed() == feed && e.counter >= next)?;
         let read = Read::Item {
             counter: entry.counter,
             item: entry.item.clone(),
@@ -315,10 +395,9 @@ impl<T: Clone> Window<T> {
         }
     }
 
+    /// Releases the parked wakers. They are woken once the lock is let go, not here.
     fn wake(&mut self) {
-        for waker in self.wakers.drain(..) {
-            waker.wake();
-        }
+        self.released.append(&mut self.wakers);
     }
 }
 
@@ -382,8 +461,43 @@ impl Drop for Flight {
     }
 }
 
-fn lock(window: &Shared) -> MutexGuard<'_, Window<Stored>> {
-    window.lock().unwrap_or_else(PoisonError::into_inner)
+/// The window, locked. Dropping it lets go of the lock first, and then wakes the wakers that
+/// the changes made under it released, so that a woken task never waits on this lock.
+struct Locked<'a> {
+    guard: Option<MutexGuard<'a, Window<Stored>>>,
+}
+
+impl Deref for Locked<'_> {
+    type Target = Window<Stored>;
+
+    fn deref(&self) -> &Window<Stored> {
+        self.guard.as_ref().expect("the guard lives until drop")
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Window<Stored> {
+        self.guard.as_mut().expect("the guard lives until drop")
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        let Some(mut guard) = self.guard.take() else {
+            return;
+        };
+        let released = std::mem::take(&mut guard.released);
+        drop(guard);
+        for waker in released {
+            waker.wake();
+        }
+    }
+}
+
+fn lock(window: &Shared) -> Locked<'_> {
+    Locked {
+        guard: Some(window.lock().unwrap_or_else(PoisonError::into_inner)),
+    }
 }
 
 fn now_ms() -> i64 {
@@ -536,20 +650,20 @@ impl Apprentice {
             };
             positioned.push(event.with_position(entry)?);
         }
+        // Checked first, so that a bundle that does not fit changes nothing: no event is evicted.
+        if !window.can_push(positioned.len()) {
+            return Err(PublishError::BufferFull);
+        }
         let mut counters = Vec::with_capacity(positioned.len());
         for event in &positioned {
-            let pushed = window.push_published(|_| Stored::Published {
-                group,
-                bundle,
-                event: event.clone(),
-            });
-            match pushed {
-                Ok(counter) => counters.push(counter),
-                Err(Full) => {
-                    window.remove(&counters);
-                    return Err(PublishError::BufferFull);
-                }
-            }
+            let counter = window
+                .push_published(|_| Stored::Published {
+                    group,
+                    bundle,
+                    event: event.clone(),
+                })
+                .expect("can_push held, so there is room");
+            counters.push(counter);
         }
         debug_assert!(counters
             .iter()
@@ -614,8 +728,9 @@ pub enum Windowed {
 }
 
 /// A [`Subscription`] read through an [`Apprentice`]'s window. It has the subscription's
-/// [`Stream`], `ack`, `nack`, `id`, `group` and `consumer`, except that the stream yields
-/// [`Windowed`] items.
+/// [`Stream`], `ack`, `nack`, `id`, `group`, `consumer`, `pending_event` and `notify_to`. The
+/// stream and `pending_event` yield [`Windowed`] items, and `notify_to` calls its callback with
+/// the events of those items.
 ///
 /// Received events enter the window when the stream is polled, and are not evicted until the
 /// stream has yielded them. When the window has no room, the stream takes at most one more event
@@ -664,16 +779,47 @@ impl ApprenticeSubscription {
     ) -> Result<Published, PublishError> {
         self.upstream.nack(acked, follow_ons).await
     }
-}
 
-impl Stream for ApprenticeSubscription {
-    type Item = Result<Windowed, ConnectionError>;
+    /// The next item, if one is ready. Returns at once either way; `None` means that nothing is
+    /// ready, that the window has no room for the next received event yet, or that the
+    /// subscription has ended and every event has been taken. As [`Subscription::pending_event`],
+    /// except that it yields [`Windowed`] items.
+    pub fn pending_event(&mut self) -> Option<Result<Windowed, ConnectionError>> {
+        match self.advance(None) {
+            Poll::Ready(item) => item,
+            Poll::Pending => None,
+        }
+    }
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let mut window = lock(&this.window);
+    /// Calls `callback` with each event, from a task of its own, until the subscription ends. As
+    /// [`Subscription::notify_to`], with the events read through the window. The callback sees
+    /// the [`Event`] of each [`Windowed::Event`]; a subscription does not yield
+    /// [`Windowed::Lagged`], so nothing is skipped.
+    pub fn notify_to<F>(self, callback: F) -> Notifier
+    where
+        F: FnMut(Event) -> Option<(AckOrNack, Vec<Publishable>)> + Send + 'static,
+    {
+        let replier = self.upstream.replier();
+        let events = self.filter_map(|item| {
+            std::future::ready(match item {
+                Ok(Windowed::Event(event)) => Some(Ok(event)),
+                Ok(Windowed::Lagged(_)) => None,
+                Err(error) => Some(Err(error)),
+            })
+        });
+        notify_loop(events, replier, callback)
+    }
+
+    /// Reads the next item from the window, filling it from the upstream queue as room allows.
+    /// With a context, waits on the upstream and, when the window has no room, on the window.
+    /// Without one, returns `Pending` instead of waiting.
+    fn advance(
+        &mut self,
+        mut cx: Option<&mut Context<'_>>,
+    ) -> Poll<Option<Result<Windowed, ConnectionError>>> {
+        let mut window = lock(&self.window);
         loop {
-            match window.read(this.cursor) {
+            match window.read(self.cursor) {
                 Some(Read::Lagged(n)) => return Poll::Ready(Some(Ok(Windowed::Lagged(n)))),
                 Some(Read::Item {
                     item: Stored::Received(event),
@@ -682,28 +828,47 @@ impl Stream for ApprenticeSubscription {
                 Some(Read::Item { .. }) | None => {}
             }
             // A meta event, the end, and a lost connection need no room, so the upstream is
-            // polled even while the window is full. An event that has no room waits in `held`.
-            let event = match this.held.take() {
+            // read even while the window is full. An event that has no room waits in `held`.
+            let event = match self.held.take() {
                 Some(event) => event,
-                None => match Pin::new(&mut this.upstream).poll_next(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(None) => return Poll::Ready(None),
-                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                    Poll::Ready(Some(Ok(event))) => event,
-                },
+                None => {
+                    let next = match cx.as_deref_mut() {
+                        Some(cx) => Pin::new(&mut self.upstream).poll_next(cx),
+                        None => match self.upstream.pending_event() {
+                            Some(delivery) => Poll::Ready(Some(delivery)),
+                            None => Poll::Pending,
+                        },
+                    };
+                    match next {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(None) => return Poll::Ready(None),
+                        Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                        Poll::Ready(Some(Ok(event))) => event,
+                    }
+                }
             };
             if matches!(event, Event::Meta(_)) {
                 return Poll::Ready(Some(Ok(Windowed::Event(event))));
             }
             if !window.can_accept() {
-                this.held = Some(event);
-                window.park(cx.waker());
+                self.held = Some(event);
+                if let Some(cx) = cx.as_deref() {
+                    window.park(cx.waker());
+                }
                 return Poll::Pending;
             }
             window
-                .push_received(this.cursor, Stored::Received(event))
+                .push_received(self.cursor, Stored::Received(event))
                 .expect("can_accept held, so there is room");
         }
+    }
+}
+
+impl Stream for ApprenticeSubscription {
+    type Item = Result<Windowed, ConnectionError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().advance(Some(cx))
     }
 }
 
@@ -952,12 +1117,33 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_append_can_be_undone_without_counting_evictions() {
-        let mut window = Window::new(2);
-        let a = window.push_published(|_| "a").expect("room");
-        window.remove(&[a]);
-        assert!(window.entries.is_empty());
+    fn can_push_counts_the_evictions_that_a_run_of_pushes_would_take() {
+        let mut window = Window::new(3);
+        publish_acked(&mut window);
+        publish_acked(&mut window);
+        window.push_published(|_| "c").expect("room");
+        // Two answered entries can go, so two more fit, and a third does not.
+        assert!(window.can_push(2));
+        assert!(!window.can_push(3));
+        assert_eq!(counters(&window), [0, 1, 2]);
+        assert_eq!(window.next_counter, 3);
         assert_eq!(window.evicted.get(&Feed::Published), None);
+    }
+
+    #[test]
+    fn can_push_follows_a_shrinking_bound() {
+        let mut window = Window::new(4);
+        for _ in 0..4 {
+            publish_acked(&mut window);
+        }
+        window.set_target_bound(2);
+        // The first two evictions give up their slots and the third frees one, so the four answered
+        // entries allow two pushes: the first takes three evictions, the second takes one.
+        assert!(window.can_push(1));
+        assert!(window.can_push(2));
+        assert!(!window.can_push(3));
+        window.push_published(|_| "x").expect("room");
+        assert_eq!(window.current_bound, 2);
     }
 
     /// The async paths, against a connection with no socket: the test reads the commands that
@@ -1049,7 +1235,7 @@ mod tests {
             lock(&apprentice.window)
                 .entries
                 .iter()
-                .any(|e| e.feed == Feed::Published && !e.acked)
+                .any(|e| e.is_unanswered())
         }
 
         #[tokio::test]
@@ -1312,6 +1498,83 @@ mod tests {
             assert_eq!(
                 item.expect("an item").expect("ok"),
                 Windowed::Event(Event::User(received))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_bundle_that_does_not_fit_evicts_nothing() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(3);
+            let sent = spawn_send(&apprentice);
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            sent.await.expect("joined").expect("published");
+            let sent = spawn_send(&apprentice);
+            let _reply = next_publish(&mut server).await;
+
+            // Only the answered event can go, which leaves room for two, not three.
+            let refused = apprentice
+                .send_events(Uuid::nil(), (0..3).map(|_| publishable("t")).collect())
+                .await;
+            assert_eq!(refused, Err(PublishError::BufferFull));
+            let window = lock(&apprentice.window);
+            let held: Vec<u64> = window.entries.iter().map(|e| e.counter).collect();
+            assert_eq!(held, [0, 1]);
+            assert_eq!(window.next_counter, 2);
+            assert_eq!(window.current_bound, 3);
+            assert_eq!(window.evicted.get(&Feed::Published), None);
+            drop(window);
+            sent.abort();
+        }
+
+        #[tokio::test]
+        async fn pending_event_takes_an_event_without_waiting() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            assert!(subscription.pending_event().is_none());
+
+            let received = built("t");
+            deliveries
+                .send(Ok(Event::User(received.clone())))
+                .expect("delivered");
+            assert_eq!(
+                subscription.pending_event().expect("an item").expect("ok"),
+                Windowed::Event(Event::User(received))
+            );
+            assert!(subscription.pending_event().is_none());
+        }
+
+        #[tokio::test]
+        async fn notify_to_calls_back_through_the_window_until_the_end() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let (subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let notifier = subscription.notify_to({
+                let seen = seen.clone();
+                move |event| {
+                    seen.lock().expect("not poisoned").push(event);
+                    None
+                }
+            });
+            let received = built("t");
+            deliveries
+                .send(Ok(Event::User(received.clone())))
+                .expect("delivered");
+            deliveries
+                .send(Ok(Event::Meta(MetaEvent::End)))
+                .expect("delivered");
+
+            tokio::time::timeout(Duration::from_secs(5), notifier)
+                .await
+                .expect("ended in time")
+                .expect("ended with End");
+            assert_eq!(
+                *seen.lock().expect("not poisoned"),
+                [Event::User(received), Event::Meta(MetaEvent::End)]
             );
         }
 

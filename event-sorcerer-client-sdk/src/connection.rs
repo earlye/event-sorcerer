@@ -469,49 +469,81 @@ impl Subscription {
     /// [`NotifyError::Publish`] instead of `Ok(())` or [`NotifyError::Subscription`].
     /// Dropping the `Notifier` stops the task and unsubscribes. Must be called inside a tokio
     /// runtime.
-    pub fn notify_to<F>(mut self, mut callback: F) -> Notifier
+    pub fn notify_to<F>(self, callback: F) -> Notifier
     where
         F: FnMut(Event) -> Option<(AckOrNack, Vec<Publishable>)> + Send + 'static,
     {
-        let task = tokio::spawn(async move {
-            while let Some(delivery) = self.next().await {
-                let event = delivery.map_err(NotifyError::Connection)?;
-                // How the subscription ends, if this event ends it, and what can be acked.
-                let (ending, acked) = match &event {
-                    Event::Meta(MetaEvent::End) => (Some(Ok(())), None),
-                    Event::Meta(MetaEvent::Error(error)) => {
-                        (Some(Err(NotifyError::Subscription(error.clone()))), None)
-                    }
-                    Event::Meta(_) => (None, None),
-                    Event::System(e) if is_ack_kind(e.kind().as_str()) => (None, None),
-                    Event::System(e) => (None, in_log(e)),
-                    Event::User(e) => (None, in_log(e)),
-                };
-                match (callback(event), acked.zip(self.consumer)) {
-                    (Some((ack_or_nack, follow_ons)), Some((id, consumer))) => {
-                        self.shared
-                            .reply(self.group, consumer, ack_or_nack, id, follow_ons)
-                            .await?
-                            .into_result()?;
-                    }
-                    (Some((_, follow_ons)), None) if !follow_ons.is_empty() => {
-                        self.shared
-                            .send_events(self.group, follow_ons)
-                            .await?
-                            .into_result()?;
-                    }
-                    _ => {}
-                }
-                if let Some(ending) = ending {
-                    return ending;
-                }
-            }
-            // The queue ended without `End`, `Error` or a connection error, so the task that
-            // drives the socket stopped without saying why.
-            Err(NotifyError::Connection(ConnectionError::Closed))
-        });
-        Notifier { task }
+        let replier = self.replier();
+        notify_loop(self, replier, callback)
     }
+
+    /// What a notifier task needs to publish acks, nacks and follow-on events, apart from the
+    /// subscription's queue.
+    pub(crate) fn replier(&self) -> Replier {
+        Replier {
+            shared: self.shared.clone(),
+            group: self.group,
+            consumer: self.consumer,
+        }
+    }
+}
+
+/// The part of a [`Subscription`] that publishes what a [`Subscription::notify_to`] callback
+/// returns.
+pub(crate) struct Replier {
+    shared: Arc<Shared>,
+    group: GroupId,
+    consumer: Option<Uuid>,
+}
+
+/// Starts the task of [`Subscription::notify_to`], which reads `events` and publishes through
+/// `replier`. An apprentice's subscription runs the same task over its own stream.
+pub(crate) fn notify_loop<S, F>(events: S, replier: Replier, mut callback: F) -> Notifier
+where
+    S: Stream<Item = Delivery> + Send + 'static,
+    F: FnMut(Event) -> Option<(AckOrNack, Vec<Publishable>)> + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        let mut events = Box::pin(events);
+        while let Some(delivery) = events.next().await {
+            let event = delivery.map_err(NotifyError::Connection)?;
+            // How the subscription ends, if this event ends it, and what can be acked.
+            let (ending, acked) = match &event {
+                Event::Meta(MetaEvent::End) => (Some(Ok(())), None),
+                Event::Meta(MetaEvent::Error(error)) => {
+                    (Some(Err(NotifyError::Subscription(error.clone()))), None)
+                }
+                Event::Meta(_) => (None, None),
+                Event::System(e) if is_ack_kind(e.kind().as_str()) => (None, None),
+                Event::System(e) => (None, in_log(e)),
+                Event::User(e) => (None, in_log(e)),
+            };
+            match (callback(event), acked.zip(replier.consumer)) {
+                (Some((ack_or_nack, follow_ons)), Some((id, consumer))) => {
+                    replier
+                        .shared
+                        .reply(replier.group, consumer, ack_or_nack, id, follow_ons)
+                        .await?
+                        .into_result()?;
+                }
+                (Some((_, follow_ons)), None) if !follow_ons.is_empty() => {
+                    replier
+                        .shared
+                        .send_events(replier.group, follow_ons)
+                        .await?
+                        .into_result()?;
+                }
+                _ => {}
+            }
+            if let Some(ending) = ending {
+                return ending;
+            }
+        }
+        // The queue ended without `End`, `Error` or a connection error, so the task that
+        // drives the socket stopped without saying why.
+        Err(NotifyError::Connection(ConnectionError::Closed))
+    });
+    Notifier { task }
 }
 
 /// The id of `event`, if it is in a log.

@@ -74,8 +74,8 @@
 //!
 //! An `Apprentice` (feature `apprentice`) has the same `send_events`, `subscribe` and
 //! `subscribe_rows` as [`Connection`], and the caller picks the tier by which one it builds. Its
-//! subscriptions read as a [`futures::Stream`] and have `ack` and `nack`, but not
-//! `pending_event` or `notify_to`. An ack or nack, with its follow-on events, goes straight to
+//! subscriptions read as a [`futures::Stream`], by `pending_event`, or by `notify_to`, all through
+//! the window, and have `ack` and `nack`. An ack or nack, with its follow-on events, goes straight to
 //! the connection: it has no `es-positions` entry of the apprentice's and is not kept in the
 //! window. It keeps an in-memory, bounded **window** of the events that it published and
 //! received, and acts as a session-scoped single-voter group of its own, under a UUIDv7 group id
