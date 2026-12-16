@@ -26,6 +26,7 @@ use crate::connection::PublishError;
 use crate::connection::Scope;
 use crate::connection::SubscribeOptions;
 use crate::connection::Subscription;
+use crate::event::ErrorCode;
 use crate::event::Event;
 use crate::event::LogEvent;
 use crate::event::Publishable;
@@ -154,7 +155,11 @@ impl<T: Clone> Window<T> {
     }
 
     fn unregister(&mut self, cursor: u64) {
-        self.cursors.remove(&cursor);
+        if let Some(removed) = self.cursors.remove(&cursor) {
+            if matches!(removed.feed, Feed::Received(_)) {
+                self.evicted.remove(&removed.feed);
+            }
+        }
         self.wake();
     }
 
@@ -361,6 +366,9 @@ impl Flight {
     /// not have committed.
     fn land(&mut self, answer: &Result<Published, PublishError>) {
         self.answer = match answer {
+            // The server can send an internal error after it committed, and a repeated publish
+            // is safe, so that refusal leaves the events to be sent again.
+            Err(PublishError::Refused(error)) if error.code == ErrorCode::Internal => Answer::None,
             Ok(_) | Err(PublishError::Refused(_)) => Answer::Answered,
             Err(PublishError::BadReply(_)) => Answer::Unreadable,
             Err(_) => Answer::None,
@@ -599,7 +607,9 @@ impl Apprentice {
 pub enum Windowed {
     /// An event, or a meta event, from the subscription.
     Event(Event),
-    /// The subscription's cursor missed this many events, because they were evicted first.
+    /// The cursor missed this many events, because they were evicted first. A subscription's
+    /// cursor never reads an event that it has not read, so a subscription does not yield this
+    /// today; it is here so that every cursor reports a miss the same way.
     Lagged(u64),
 }
 
@@ -1034,8 +1044,12 @@ mod tests {
             }
         }
 
-        fn nothing_to_claim(apprentice: &Apprentice) -> bool {
-            lock(&apprentice.window).claim_unsent().is_empty()
+        /// Whether a published event is still unanswered. It claims nothing.
+        fn has_unanswered(apprentice: &Apprentice) -> bool {
+            lock(&apprentice.window)
+                .entries
+                .iter()
+                .any(|e| e.feed == Feed::Published && !e.acked)
         }
 
         #[tokio::test]
@@ -1061,7 +1075,7 @@ mod tests {
             assert_eq!(positions.len(), 1);
             assert_eq!(positions[0].group, apprentice.group_id());
             assert_eq!(positions[0].index, 0);
-            assert!(nothing_to_claim(&apprentice));
+            assert!(!has_unanswered(&apprentice));
         }
 
         #[tokio::test]
@@ -1095,7 +1109,7 @@ mod tests {
                 .send(answer())
                 .expect("sent");
             drained.await.expect("joined").expect("drained");
-            assert!(nothing_to_claim(&apprentice));
+            assert!(!has_unanswered(&apprentice));
             assert!(server.try_recv().is_err());
         }
 
@@ -1146,7 +1160,7 @@ mod tests {
                 Err(PublishError::BadReply(_))
             ));
             for _ in 1..BAD_REPLY_LIMIT {
-                assert!(!nothing_to_claim(&apprentice));
+                assert!(has_unanswered(&apprentice));
                 let drained = spawn_drain(&apprentice);
                 next_publish(&mut server)
                     .await
@@ -1157,7 +1171,7 @@ mod tests {
                     Err(PublishError::BadReply(_))
                 ));
             }
-            assert!(nothing_to_claim(&apprentice));
+            assert!(!has_unanswered(&apprentice));
             apprentice.drain().await.expect("nothing to drain");
             assert!(server.try_recv().is_err());
         }
@@ -1227,6 +1241,78 @@ mod tests {
             drop(ended_deliveries);
             assert!(ended.next().now_or_never().expect("not pending").is_none());
             sent.abort();
+        }
+
+        #[tokio::test]
+        async fn a_bundle_that_does_not_fit_is_refused_and_leaves_nothing_behind() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(2);
+            let sent = spawn_send(&apprentice);
+            let _reply = next_publish(&mut server).await;
+
+            let refused = apprentice
+                .send_events(Uuid::nil(), vec![publishable("t"), publishable("t")])
+                .await;
+            assert_eq!(refused, Err(PublishError::BufferFull));
+            assert_eq!(lock(&apprentice.window).entries.len(), 1);
+            assert!(server.try_recv().is_err());
+            sent.abort();
+        }
+
+        #[tokio::test]
+        async fn drain_sends_each_bundle_whole_and_in_order() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(4);
+            let lost = || Err(PublishError::Connection(ConnectionError::Closed));
+            for events in [2, 1] {
+                let apprentice = apprentice.clone();
+                let sent = tokio::spawn(async move {
+                    let events = (0..events).map(|_| publishable("t")).collect();
+                    apprentice.send_events(Uuid::nil(), events).await
+                });
+                next_publish(&mut server).await.send(lost()).expect("sent");
+                let _ = sent.await;
+            }
+
+            let drained = spawn_drain(&apprentice);
+            // Three events went out as two bundles, so drain sends two publishes, not three.
+            for _ in 0..2 {
+                next_publish(&mut server)
+                    .await
+                    .send(answer())
+                    .expect("sent");
+            }
+            drained.await.expect("joined").expect("drained");
+            assert!(server.try_recv().is_err());
+            assert!(!has_unanswered(&apprentice));
+        }
+
+        #[tokio::test]
+        async fn a_subscription_that_waits_for_room_is_woken_when_an_answer_arrives() {
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection.apprentice(1);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let sent = spawn_send(&apprentice);
+            let reply = next_publish(&mut server).await;
+            let received = built("t");
+            deliveries
+                .send(Ok(Event::User(received.clone())))
+                .expect("delivered");
+
+            let reader = tokio::spawn(async move { subscription.next().await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!reader.is_finished());
+
+            reply.send(answer()).expect("sent");
+            sent.await.expect("joined").expect("published");
+            let item = tokio::time::timeout(Duration::from_secs(5), reader)
+                .await
+                .expect("woken in time")
+                .expect("joined");
+            assert_eq!(
+                item.expect("an item").expect("ok"),
+                Windowed::Event(Event::User(received))
+            );
         }
 
         #[tokio::test]

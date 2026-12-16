@@ -691,7 +691,7 @@ pub enum PublishError {
     /// [`Published::into_result`] returns it, and [`Subscription::notify_to`] through it.
     Rejected(Published),
     /// An apprentice's window is full of events that cannot be evicted yet: unacked published
-    /// events, and received events that a subscription has not read. Nothing was published or
+    /// events, and events that a subscription or a `LocalCursor` has not read. Nothing was published or
     /// kept. Retry after the window has drained, or raise the bound.
     #[cfg(feature = "apprentice")]
     BufferFull,

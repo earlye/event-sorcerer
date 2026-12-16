@@ -72,9 +72,12 @@
 //!
 //! # Apprentice
 //!
-//! An `Apprentice` (feature `apprentice`) has the same `send_events`, `subscribe`,
-//! `subscribe_rows`, `ack` and `nack` as [`Connection`], and the caller picks the tier by which
-//! one it builds. It keeps an in-memory, bounded **window** of the events that it published and
+//! An `Apprentice` (feature `apprentice`) has the same `send_events`, `subscribe` and
+//! `subscribe_rows` as [`Connection`], and the caller picks the tier by which one it builds. Its
+//! subscriptions read as a [`futures::Stream`] and have `ack` and `nack`, but not
+//! `pending_event` or `notify_to`. An ack or nack, with its follow-on events, goes straight to
+//! the connection: it has no `es-positions` entry of the apprentice's and is not kept in the
+//! window. It keeps an in-memory, bounded **window** of the events that it published and
 //! received, and acts as a session-scoped single-voter group of its own, under a UUIDv7 group id
 //! that it mints when it is made. Nothing survives the process.
 //!
@@ -90,27 +93,27 @@
 //!   up and released as if answered, because sending again does not fix an answer that this
 //!   crate cannot read; each of those sends returns [`PublishError::BadReply`], and the give-up
 //!   is logged as a warning. An event whose own `es-positions` does not parse is refused with
-//!   [`PublishError::MalformedPositions`], instead of having its header replaced.
+//!   `PublishError::MalformedPositions`, instead of having its header replaced.
 //! - The bound has no default. `Connection::apprentice` takes the initial target bound, and
 //!   `Apprentice::set_target_bound` changes it. The smallest bound is 1: 0 is raised to 1.
 //!   Raising the target grows the window at once. Lowering it shrinks the window lazily: each
 //!   eviction lowers the current bound by one, instead of freeing a slot, until the current
 //!   bound equals the target.
 //! - Unacked published events are never evicted: a publish into a window full of them fails with
-//!   [`PublishError::BufferFull`]. Received events that a subscription has not yet read are never
+//!   `PublishError::BufferFull`. Received events that a subscription has not yet read are never
 //!   evicted either: the apprentice stops reading that subscription's upstream queue until space
 //!   frees. Events that have been read, and published ones that the server answered, are evicted
 //!   oldest first.
 //! - Two consequences of those rules are deliberate. A `LocalCursor` that is alive but not read
 //!   holds every published event that it has not read, so a program that makes one and never
-//!   reads it fills the window, and publishes then fail with [`PublishError::BufferFull`]: drop
+//!   reads it fills the window, and publishes then fail with `PublishError::BufferFull`: drop
 //!   a cursor that is not in use. And the window is shared by every subscription of the
 //!   apprentice, so one subscription that is not polled keeps its received events in the
 //!   window, which can stall the other subscriptions and publishes, until it is polled or
 //!   dropped.
 //! - A cursor that missed events that were already evicted when it started, such as a
 //!   `LocalCursor` made after published events were answered and evicted, gets
-//!   `Windowed::Lagged` with the number of events that it missed.
+//!   `LocalItem::Lagged` with the number of events that it missed.
 //!
 //! The wire protocol has no way to ask the server to pause a subscription, so "stops reading"
 //! means that the apprentice stops taking events off the connection's queue for that
