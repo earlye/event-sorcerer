@@ -64,8 +64,11 @@
   (testing "unknown when no in-limit large write was acknowledged"
     (is (= :unknown (:valid? (check (concat ok-small refused-over (reads [1] {})) true)))))
   (testing "invalid when an over-limit write fails some other way"
-    (let [other (completed 3 over-limit :fail {:error :no-leader})]
+    (let [other (completed 3 over-limit :fail {:error :client-error})]
       (is (false? (:valid? (check (concat ok-small ok-large other (reads [1 2] sizes)) true))))))
+  (testing "valid when an over-limit write fails with no leader"
+    (let [no-leader (completed 3 over-limit :fail {:error :no-leader})]
+      (is (true? (:valid? (check (concat ok-small ok-large no-leader (reads [1 2] sizes)) true))))))
   (testing "unknown when an over-limit write is indeterminate"
     (let [info (completed 3 over-limit :info {:error :timeout})]
       (is (= :unknown (:valid? (check (concat ok-small ok-large info (reads [1 2] sizes)) true))))))

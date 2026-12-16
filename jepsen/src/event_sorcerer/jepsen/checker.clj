@@ -64,7 +64,8 @@
         over-limit-bad (->> completed-large
                             (filter #(config/over-limit? (:size (:value %))))
                             (remove #(or (= :info (:type %))
-                                         (and (= :fail (:type %)) (= :too-large (:error %)))))
+                                         (and (= :fail (:type %))
+                                              (contains? #{:too-large :no-leader} (:error %)))))
                             (map (comp :id :value)) sort limited)
         over-limit-indeterminate (->> completed-large
                                       (filter #(and (config/over-limit? (:size (:value %)))

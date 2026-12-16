@@ -106,15 +106,18 @@ checker can verify a read-back body from the id alone. For large writes the
 client adds 5 ms per KiB of body to the usual attempt timeout, and 15 ms per
 KiB to the write deadline.
 
-With the flag, the checker also requires that:
+On every run, with or without the flag, the checker requires that:
 
-- an over-limit write is never acknowledged and never appears on any node;
+- an over-limit write is never acknowledged and never appears on any node
+  (without large writes there is nothing to check);
 - every entry that a node returns has the body length that the client sent,
   with only filler after the id, so an acknowledged large write reads back
-  byte for byte.
+  byte for byte. This also covers small bodies.
 
-The checker also requires that an over-limit write ends as a `:fail` with
-`:too-large` (an indeterminate one makes the result `:unknown`), that an
+Only with the flag, the checker also requires that an over-limit write ends as
+a `:fail` with `:too-large` or `:no-leader` (the server proposes nothing in
+either case; `:no-leader` means the deadline expired with no leader), and that
+an indeterminate one makes the result `:unknown`. It also requires that an
 in-limit large write is never refused with `:too-large` or `:client-error`, and
 that at least one in-limit large write is acknowledged (otherwise the result is
 `:unknown`).
