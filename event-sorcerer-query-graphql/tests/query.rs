@@ -621,10 +621,18 @@ fn a_malformed_where_is_rejected() {
         "(where: {_not: [{a: 1}]})",
         "(where: {a: {_size: 1}})",
         "(where: {a: {_max: 1}})",
-        "(where: {a: 1e999})",
     ] {
         assert!(matches!(error(text), QueryError::Invalid(_)), "{text}");
     }
+}
+
+#[test]
+fn a_number_too_large_for_a_float_is_rejected_by_the_parser() {
+    // graphql-parser's tokenizer refuses this float, so it is a syntax error.
+    assert!(matches!(
+        error("(where: {a: 1e999})"),
+        QueryError::Syntax(_)
+    ));
 }
 
 #[test]
