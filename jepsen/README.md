@@ -184,5 +184,3 @@ These are tracked as issues under `issues/`:
 - `jepsen-five-node-cluster`
 - `jepsen-ci-workflow`
 - `rust-jepsen-replacement`
-
-<!-- JEPSEN-VALIDATION: trigger comment, reverted in the next commit -->
