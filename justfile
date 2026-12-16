@@ -85,8 +85,19 @@ jepsen time_limit="120":
     compose="docker compose -f jepsen/docker-compose.yml"
     mkdir -p jepsen/store
     $compose up -d --build --wait || { echo "jepsen: could not start the cluster" >&2; exit 3; }
+    # Jepsen's SSH library tries an ssh-agent before a password, and that needs a JNA native
+    # library that does not exist for aarch64. A private key skips the agent, so give the control
+    # container a key and authorize it on the nodes.
+    pub=$($compose exec -T control sh -c \
+        'test -f /root/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519; cat /root/.ssh/id_ed25519.pub') \
+        || { echo "jepsen: could not create the ssh key" >&2; exit 3; }
+    for n in n1 n2 n3; do
+        $compose exec -T "$n" sh -c "mkdir -p /root/.ssh && touch /root/.ssh/authorized_keys && (grep -qF '$pub' /root/.ssh/authorized_keys || echo '$pub' >> /root/.ssh/authorized_keys)" \
+            || { echo "jepsen: could not authorize the ssh key on $n" >&2; exit 3; }
+    done
     marker=$(mktemp)
     $compose exec -T control lein run test \
+        --ssh-private-key /root/.ssh/id_ed25519 \
         --node n1 --node n2 --node n3 \
         --username root --password root \
         --concurrency 6 \
