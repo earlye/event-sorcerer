@@ -4,7 +4,6 @@ dev-cluster/data
 dev-single/data
 dev-cluster/logs
 dev-single/logs
-review-*.md
 # The conformance crate is its own workspace root, so it builds into its own target dir.
 turso-conformance/target
 
@@ -13,3 +12,4 @@ turso-conformance/target
 
 jepsen/store
 review-*.md
+/review-*.md

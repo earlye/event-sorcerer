@@ -36,3 +36,11 @@ Related to the issue `jepsen-ci-workflow`.
 ## Blocked by
 
 The merge of PR #79 (Jepsen safety validation, 54b3bf0f98a7).
+
+## Status
+
+Partly done on branch `earlye/bbf32da1eb16/jepsen-validate-other-bug-classes`.
+The temporary push trigger is removed from `jepsen.yml`, and `workflow_dispatch`
+runs of `jepsen.yml` have succeeded from main and from other branches. Still
+open: the `runner_group` input with a real group, self-hosted runners, and the
+Node 20 warning on the pinned actions.
