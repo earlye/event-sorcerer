@@ -284,7 +284,6 @@ These are tracked as issues under `issues/`:
 
 - `jepsen-clock-skew-nemesis`
 - `jepsen-membership-changes`
-- `jepsen-large-payloads`
 - `jepsen-checkpoint-catch-up`
 - `jepsen-bypass-optional-consensus-writes`
 - `jepsen-read-linearizability-during-faults`
