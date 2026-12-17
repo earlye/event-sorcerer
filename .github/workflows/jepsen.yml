@@ -1,12 +1,13 @@
 name: Jepsen
 
-# Safety test: a three-node Docker cluster, faults, and a checker. It runs on
-# every push to a pull request, and on demand. See jepsen/README.md. Do not
-# make this a required check, and do not add it to ci.yml: a run takes the
-# time limit plus a long first Docker build.
+# Safety test: a three- or five-node Docker cluster, faults, and a checker. It
+# runs on every push to a pull request (three nodes), and on demand. See
+# jepsen/README.md. Do not make this a required check, and do not add it to
+# ci.yml: a run takes the time limit plus a long first Docker build.
 #
 # Start it with:
 #   gh workflow run jepsen.yml -f time_limit=600
+#   gh workflow run jepsen.yml -f node_count=5
 #   gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 on:
   workflow_dispatch:
@@ -15,6 +16,10 @@ on:
         description: Seconds of load and faults
         type: string
         default: "600"
+      node_count:
+        description: Cluster size, 3 or 5. Five nodes are untested on the standard runner; use runner_group if runs stall.
+        type: string
+        default: "3"
       runner_group:
         description: Runner group to use. Empty means GitHub-hosted runners.
         type: string
@@ -49,6 +54,7 @@ jobs:
     timeout-minutes: 120
     env:
       TIME_LIMIT: ${{ inputs.time_limit || '600' }}
+      NODE_COUNT: ${{ inputs.node_count || '3' }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v6
@@ -70,6 +76,12 @@ jobs:
           case "$TIME_LIMIT" in
             ''|*[!0-9]*) echo "time_limit must be a whole number of seconds" >&2; exit 1 ;;
           esac
+      - name: Check the node count
+        run: |
+          case "$NODE_COUNT" in
+            3|5) ;;
+            *) echo "node_count must be 3 or 5" >&2; exit 1 ;;
+          esac
       # The nodes' iptables is the legacy one, and it needs the host kernel's
       # filter table. A fresh GitHub-hosted runner has not loaded the module,
       # which made the nemesis fail with "Table does not exist".
@@ -84,7 +96,7 @@ jobs:
       #   3    the cluster did not start, or the ssh key setup failed.
       #   255  the test crashed (the recipe also maps a lein load error to this).
       - name: Run Jepsen
-        run: just jepsen "$TIME_LIMIT"
+        run: just jepsen "$TIME_LIMIT" "$NODE_COUNT"
       - name: Stop the cluster
         if: always()
         run: just jepsen-down
@@ -94,7 +106,7 @@ jobs:
           {
             echo "## Jepsen"
             echo
-            echo "Time limit: ${TIME_LIMIT} s"
+            echo "Time limit: ${TIME_LIMIT} s, nodes: ${NODE_COUNT}"
             echo
             if [ -f jepsen/store/latest/results.edn ]; then
               echo '```'

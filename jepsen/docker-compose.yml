@@ -1,5 +1,9 @@
 # The Jepsen test cluster: one control container and three privileged nodes, n1 to n3, on a shared
-# network. Modelled on the upstream Jepsen docker setup. Run it with `just jepsen`.
+# network. The profile "five" adds n4 and n5 for the five-node test: `just jepsen 120 5`, or
+# `docker compose -f jepsen/docker-compose.yml --profile five up -d --build --wait`. The control
+# container does not depend on n4 and n5, because a profile's services may be absent; `up --wait`
+# returns once every started node is healthy. Modelled on the upstream Jepsen docker setup. Run it
+# with `just jepsen`.
 #
 # The nodes are privileged because the nemesis changes their iptables rules. The
 # root password is "root", which is acceptable only because the nodes are reachable on the compose
@@ -28,6 +32,14 @@ services:
   n3:
     <<: *node
     hostname: n3
+  n4:
+    <<: *node
+    hostname: n4
+    profiles: [five]
+  n5:
+    <<: *node
+    hostname: n5
+    profiles: [five]
   control:
     build:
       context: ..
