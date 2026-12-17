@@ -86,7 +86,7 @@ The options that this project adds are `--nemesis-interval`, `--rate` and
 
 ## Running it from CI
 
-The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand. It
+The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand and on pull requests. It
 is not part of `ci.yml` and is not a required check. Its inputs are
 `time_limit` (seconds, default 600), `runner_group` (empty means GitHub-hosted
 runners) and `runner_labels` (a JSON array, default `["ubuntu-latest"]`; the expression
@@ -98,8 +98,14 @@ gh workflow run jepsen.yml -f time_limit=600
 gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 ```
 
-The workflow runs only on dispatch. To run it against a branch, pass
-`--ref <branch>`.
+The workflow also runs on every push to a pull request, with the default
+600 second limit. A newer push to the same PR cancels the run in progress.
+It is still not a required check.
+
+Anonymous Docker Hub pulls from a shared GitHub runner can fail with HTTP 429.
+When the repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` are set, the
+workflow logs in before it builds. Use a token with read-only access to public
+repositories. Without the secrets, such as on a fork PR, it pulls anonymously.
 
 Any nonzero exit code of `just jepsen` fails the job, including `UNKNOWN`.
 
@@ -135,8 +141,8 @@ read-path bugs each ran on a scratch branch with one small bug, dispatched with
 `time_limit=300` on GitHub-hosted `ubuntu-latest` runners, and the scratch
 branches were deleted afterwards. The lost-write bug came from the push-triggered
 run on PR #79's branch, with a 600 second limit and the same kind of runner. That
-trigger is now removed, so repeating that run means dispatching a branch that
-carries the bug.
+push trigger is gone, so repeating that run means dispatching a branch that
+carries the bug, or opening a pull request that carries it.
 
 | Class | Injected bug | Verdict | Run |
 | --- | --- | --- | --- |
