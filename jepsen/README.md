@@ -46,6 +46,20 @@ clock real: election timeouts keep working, and the fault is that nodes
 disagree about the time of day. The final heal resets every clock before the
 settle period and the final reads.
 
+Five more partition shapes are available. They are meant for the five-node
+cluster, where they separate quorums in ways that three nodes cannot. They are
+off by default; turn them on with `--faults` (see "Five nodes" below):
+
+- `two-three`: a random split into two nodes and three;
+- `ring`: a majority ring, in which every node sees a different majority;
+- `isolate-leader`: the current leader alone against the other nodes;
+- `isolate-leader-follower`: the leader and one follower against the rest;
+- `bridge`: two halves that cannot reach each other, joined by one node that
+  reaches both.
+
+The leader shapes use the leader that `/cluster/:group/metrics` reports, and
+pick a random node when none reports itself leader.
+
 **Checks.** After the last fault is healed and the cluster has had time to
 settle, every client reads every topic from its own node. The checker then
 requires, for each topic:
@@ -58,6 +72,19 @@ requires, for each topic:
 An id that a node returns but that no client tried to publish is also a
 failure. The read API shows no log indexes, so "gap-free" means that no node
 lacks an entry that the others hold or that a client was told was committed.
+
+A separate `:progress` check requires that after every partition heal, some
+write is acknowledged within 60 seconds. A heal that comes less than 60 seconds
+before the last write attempt is not assessed. The check is `:unknown` when
+partitions healed but none could be assessed, so use a time limit longer than
+60 seconds with partitions. Faults that overlap a heal, such as a node that is
+still killed, can delay progress and fail this check; read `history.txt` before
+treating a failure as a bug.
+
+The check detects a cluster that never recovers, not one that is slow to
+recover. The nemesis starts a new fault about every 8 seconds, and the check
+accepts any write acknowledged in the 60 seconds after a heal, including one
+acknowledged during a later partition.
 
 ## Claims it checks
 
@@ -74,6 +101,12 @@ not lose an acknowledged write or change the order on any node. The cluster must
 also elect a leader and answer every final read after the skew stops. A node
 that cannot answer makes the verdict `UNKNOWN`.
 
+"At most one leader commits per term" is not checked. The harness records no
+term and no leader history: it samples the metrics only to find a leader or to
+wait for one, and the read API shows no log indexes. Checking it needs the term
+of each committed entry, or a periodic sample of every node's metrics saved in
+the history.
+
 It makes no claim about reads during faults, writes that bypass consensus or
 membership changes. The workload sets no TTLs and no ISO-8601 durations, so the
 claims that TTL expiry is identical on every node under skew, and that durations
@@ -86,9 +119,36 @@ Prerequisite: Docker with the Compose plugin. Podman is untested.
 
 ```sh
 just jepsen          # 120 seconds of load and faults
-just jepsen 30       # a shorter run
+just jepsen 90       # a shorter run; 60 seconds or less ends UNKNOWN
 just jepsen-down     # remove the containers when you are finished
 ```
+
+### Five nodes
+
+The second argument of `just jepsen` is the node count, 3 (the default) or 5.
+The third is a comma-separated list of faults; the default is
+`partition,kill,pause,clock`. The fault names are `partition`, `kill`, `pause`,
+`clock`, `two-three`, `ring`, `isolate-leader`, `isolate-leader-follower` and `bridge`.
+
+```sh
+just jepsen 300 5                                  # five nodes, the default faults
+just jepsen 300 5 two-three,ring,isolate-leader,isolate-leader-follower,bridge
+just jepsen 300 5 bridge,kill,pause                # a shape composed with kills and pauses
+```
+
+With a count of 5, Compose starts `n4` and `n5` through the profile `five`,
+and `--node-count 5` makes every node list the other four as peers. The
+`--node` options of the test are ignored: the nodes are always `n1` to `nN`.
+Run `just jepsen-down` between runs of different sizes to stop all five nodes.
+
+Five nodes and the control container need more CPU and memory than three. The
+control JVM, five `api` processes and the shared Docker build cache run on one
+host. A GitHub-hosted `ubuntu-latest` runner is probably enough but is untested.
+Its size depends on the repository: public repositories get 4 vCPUs and 16 GB,
+and private ones get less (2 vCPUs and 7 GB, unconfirmed). If runs time out or nodes stall for reasons
+that the nemesis does not explain, use a larger runner through the `runner_group`
+and `runner_labels` inputs of the workflow. This is the open question in the
+`jepsen-ci-workflow` issue.
 
 `just jepsen` builds three images from `Dockerfile`: a builder that compiles
 the Linux `api` binary, a node image, and a control image that holds
@@ -107,17 +167,18 @@ The test accepts more options. To change them, run the test directly:
 docker compose -f jepsen/docker-compose.yml exec control lein run test --help
 ```
 
-The options that this project adds are `--nemesis-interval`, `--rate` and
-`--settle-time`.
+The options that this project adds are `--node-count`, `--faults`,
+`--nemesis-interval`, `--rate` and `--settle-time`.
 
 ## Running it from CI
 
 The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand and on pull requests. It
 is not part of `ci.yml` and is not a required check. Its inputs are
-`time_limit` (seconds, default 600), `runner_group` (empty means GitHub-hosted
-runners) and `runner_labels` (a JSON array, default `["ubuntu-latest"]`; the expression
-language cannot split a comma-separated string). It uploads `jepsen/store` as the `jepsen-store` artifact for
-14 days and writes the verdict to the job summary.
+`time_limit` (seconds, default 600), `node_count` (3 or 5, default 3),
+`runner_group` (empty means GitHub-hosted runners) and `runner_labels` (a JSON
+array, default `["ubuntu-latest"]`; the expression language cannot split a
+comma-separated string). It uploads `jepsen/store` as the `jepsen-store`
+artifact for 14 days and writes the verdict to the job summary.
 
 ```sh
 gh workflow run jepsen.yml -f time_limit=600
@@ -236,6 +297,10 @@ Things that the runs found and that you may meet again:
   bug.
 
 Still unverified:
+
+- The five-node cluster, the new partition shapes and the `:progress` check
+  have not been run. They were written against the Jepsen 0.3.5 API without a
+  Clojure toolchain, so expect to fix a load error or two on the first run.
 
 - Local runs lasted 30 and 120 seconds (aarch64), and the CI validation runs
   lasted 300 seconds. Rare interleavings in longer runs are untested. Try a

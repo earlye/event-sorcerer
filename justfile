@@ -74,15 +74,21 @@ check-citations-selftest:
     .github/scripts/check-citations-selftest.sh
 
 # Jepsen safety test: builds the images (including the Linux `api` binary), brings up
-# the three-node Docker Compose cluster, runs the test, and prints PASS or FAIL. `time_limit` is
-# the number of seconds of load and faults. The first run compiles the whole Rust workspace
+# a three- or five-node Docker Compose cluster (`node_count`), runs the test, and prints PASS or
+# FAIL. `time_limit` is the number of seconds of load and faults; `faults` is a comma-separated
+# list (see jepsen/README.md). The first run compiles the whole Rust workspace
 # inside Docker and takes a while. Results land in jepsen/store/latest. The cluster is left
 # running for inspection and for a quicker next run; `just jepsen-down` removes it. Needs Docker
 # with Compose. See jepsen/README.md.
-jepsen time_limit="120":
+jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock":
     #!/usr/bin/env bash
     set -uo pipefail
     compose="docker compose -f jepsen/docker-compose.yml"
+    case {{node_count}} in
+        3) nodes="n1 n2 n3" ;;
+        5) nodes="n1 n2 n3 n4 n5"; compose="$compose --profile five" ;;
+        *) echo "jepsen: node_count must be 3 or 5" >&2; exit 3 ;;
+    esac
     mkdir -p jepsen/store
     $compose up -d --build --wait || { echo "jepsen: could not start the cluster" >&2; exit 3; }
     # Jepsen's SSH library tries an ssh-agent before a password, and that needs a JNA native
@@ -91,16 +97,17 @@ jepsen time_limit="120":
     pub=$($compose exec -T control sh -c \
         'test -f /root/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519; cat /root/.ssh/id_ed25519.pub') \
         || { echo "jepsen: could not create the ssh key" >&2; exit 3; }
-    for n in n1 n2 n3; do
+    for n in $nodes; do
         $compose exec -T "$n" sh -c "mkdir -p /root/.ssh && touch /root/.ssh/authorized_keys && (grep -qF '$pub' /root/.ssh/authorized_keys || echo '$pub' >> /root/.ssh/authorized_keys)" \
             || { echo "jepsen: could not authorize the ssh key on $n" >&2; exit 3; }
     done
     marker=$(mktemp)
     $compose exec -T control lein run test \
         --ssh-private-key /root/.ssh/id_ed25519 \
-        --node n1 --node n2 --node n3 \
+        --node-count {{node_count}} \
+        --faults {{faults}} \
         --username root --password root \
-        --concurrency 6 \
+        --concurrency $(({{node_count}} * 2)) \
         --time-limit {{time_limit}}
     status=$?
     # lein also exits 1 for a load error before the test starts, so look for fresh results.
@@ -111,11 +118,11 @@ jepsen time_limit="120":
     case $status in
         0) echo "jepsen: PASS. Results: jepsen/store/latest" ;;
         1) echo "jepsen: FAIL. A check found a violation. Results: jepsen/store/latest" ;;
-        2) echo "jepsen: UNKNOWN. A check could not decide: a node had no final read, no write was acknowledged, or too many writes failed or were indeterminate (see --max-unacknowledged-share). Results: jepsen/store/latest" ;;
+        2) echo "jepsen: UNKNOWN. A check could not decide: a node had no final read, no write was acknowledged, too many writes failed or were indeterminate (see --max-unacknowledged-share), or no partition heal could be assessed for progress. Results: jepsen/store/latest" ;;
         *) echo "jepsen: the test crashed (exit $status). Look at its output above and at jepsen/store/latest" ;;
     esac
     exit $status
 
 # Stops and removes the Jepsen cluster that `just jepsen` leaves running. Keeps jepsen/store.
 jepsen-down:
-    docker compose -f jepsen/docker-compose.yml down --volumes
+    docker compose -f jepsen/docker-compose.yml --profile five down --volumes
