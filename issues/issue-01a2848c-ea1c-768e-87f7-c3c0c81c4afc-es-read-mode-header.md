@@ -37,11 +37,11 @@ A Jepsen read-linearizability check would later target the `linear-*` modes
 
 ## Relevant files
 
-- `api/src/routes/topics.rs:63` — module doc says all reads are local and a follower can be behind.
-- `api/src/routes/topics.rs:101` — the HTTP read routes that would honor the header.
-- `event-sorcerer-sdk/src/node.rs:864` — SDK local read methods (`read_event`, `read_range`, `read_after`, `links_to`, and so on), each documented as "A local read".
-- `event-sorcerer-sdk/src/node.rs:1029` — `require_leader()`, the only leader check today (guards membership changes, not reads).
-- `api/src/routes/events.rs:339` — existing write redirect/unavailable behavior that the redirect modes could follow.
+- `api/src/routes/topics.rs:63@4383016` — module doc says all reads are local and a follower can be behind.
+- `api/src/routes/topics.rs:101@4383016` — the HTTP read routes that would honor the header.
+- `event-sorcerer-sdk/src/node.rs:864@4383016` — SDK local read methods (`read_event`, `read_range`, `read_after`, `links_to`, and so on), each documented as "A local read".
+- `event-sorcerer-sdk/src/node.rs:1029@4383016` — `require_leader()`, the only leader check today (guards membership changes, not reads).
+- `api/src/routes/events.rs:339@4383016` — existing write redirect/unavailable behavior that the redirect modes could follow.
 
 ## Blocked by
 

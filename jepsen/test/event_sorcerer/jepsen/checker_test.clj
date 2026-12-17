@@ -38,7 +38,7 @@
                  (read-ok 1 "n2" [])
                  (final-reads ["a" "b"]))]
     (is (true? (:valid? r)))
-    (is (= 2 (get-in r [:reads-during-run :ok])))
+    (is (= 3 (get-in r [:reads-during-run :ok])))
     (is (true? (get-in r [:reads-not-lost :valid?])))
     (is (true? (get-in r [:monotonic-reads :valid?])))))
 

@@ -210,7 +210,6 @@ These are tracked as issues under `issues/`:
 - `jepsen-large-payloads`
 - `jepsen-checkpoint-catch-up`
 - `jepsen-bypass-optional-consensus-writes`
-- `jepsen-read-linearizability-during-faults`
 - `jepsen-five-node-cluster`
 - `jepsen-ci-workflow`
 - `rust-jepsen-replacement`
