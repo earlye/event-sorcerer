@@ -130,9 +130,19 @@ points to the newest one. In it:
 - `latency-raw.png`, `rate.png` and the other plots show the faults as shaded
   bands.
 
-A verdict of `UNKNOWN` means that some node never answered its final read, or
-that no write was acknowledged, so the checker had nothing to compare. Write
-each failure up as its own issue, with the store directory for that run.
+A verdict of `UNKNOWN` means one of three things: some node never answered its
+final read, no write was acknowledged, or too many writes failed or were
+indeterminate. In the last case the checks covered only a small share of the
+writes.
+
+The limit is `--max-unacknowledged-share` (default 0.75). It is compared with
+the share of completed writes that ended as `:fail` or `:info`, and a value of 1
+turns the check off. `results.edn` reports `:writes-acknowledged`,
+`:writes-failed`, `:writes-indeterminate`, `:unacknowledged-share` and
+`:too-many-unacknowledged-writes?`. The 0.75 default has not been compared with
+real runs, so it may need adjusting.
+
+Write each failure up as its own issue, with the store directory for that run.
 
 ## Known risks
 
