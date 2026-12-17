@@ -28,6 +28,9 @@ the client sends the event again with the same `es-id`.
 - partition the leader from the other two nodes, then heal the partition;
 - pause a random node or the leader with SIGSTOP, then resume it.
 
+**Reads during faults.** About a quarter as often as writes, a client reads
+every topic from its own node, with one attempt and a short timeout.
+
 **Checks.** After the last fault is healed and the cluster has had time to
 settle, every client reads every topic from its own node. The checker then
 requires, for each topic:
@@ -51,8 +54,35 @@ These come from `vision.md`:
   nodes.
 - Publishing with the same `es-id` again is idempotent.
 
-It makes no claim about reads during faults, writes that bypass consensus,
-membership changes or clock behaviour. See the follow-up issues below.
+It makes no claim about writes that bypass consensus, membership changes or
+clock behaviour. See the follow-up issues below.
+
+## What it claims about reads during faults
+
+The test reads every topic during the run, including while a node is killed,
+paused or partitioned, and records which node served each read. These are
+*local reads* (ADR 0030): a node answers from its own applied state, so a read
+may be stale. The test checks only these two promises, for writes through
+consensus:
+
+1. **No read shows data that is later lost.** Every id that a read returned
+   was attempted by some write, and appears in the converged state of the final
+   reads. A write that no client saw acknowledged may be observed, provided it
+   survives.
+2. **No client sees data go backward.** For one client process reading one
+   topic from one node, a later read contains every id that an earlier read
+   showed. The check is per (process, node, topic). It does not compare reads
+   that different nodes served, because a lagging node may legitimately show
+   an older state than the node that a client used before.
+
+A read that fails because its node is down, paused or partitioned is ignored.
+
+It does **not** check linearizability, and uses neither Elle nor Knossos. No
+read path promises it (a local read can miss an acknowledged write), so a check
+for it would assert a claim that the product does not make. A check that
+asserts more than the two promises and fails is a test bug. A failure of
+either promise is a product bug. Stronger reads are planned as the
+`es-read-mode` header, and a later issue will check the `linear-*` modes.
 
 ## How to run it
 

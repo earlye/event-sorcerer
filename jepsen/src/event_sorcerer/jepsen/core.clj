@@ -1,6 +1,7 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined, and the
-  checks in event-sorcerer.jepsen.checker. Run it with `just jepsen`."
+  "The test: concurrent appends to a few topics, reads of them during the faults, faults from
+  jepsen.nemesis.combined, and the checks in event-sorcerer.jepsen.checker. Run it with
+  `just jepsen`."
   (:require [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
             [event-sorcerer.jepsen.config :as config]
@@ -18,6 +19,11 @@
   {:f     :write
    :value {:topic (rand-nth config/topics)
            :id    (str (java.util.UUID/randomUUID))}})
+
+(defn read-op
+  "A read of every topic from the client's own node, during the run. It is not :final."
+  []
+  {:f :read})
 
 (defn es-test
   "Builds the test map from the command-line options."
@@ -49,7 +55,8 @@
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
             :generator (gen/phases
-                        (->> (gen/stagger (/ 1 (:rate opts)) write-op)
+                        (->> (gen/any (gen/stagger (/ 1 (:rate opts)) write-op)
+                                      (gen/stagger (/ 4 (:rate opts)) read-op))
                              (gen/nemesis (:generator pkg))
                              (gen/time-limit (:time-limit opts)))
                         (gen/log "Healing every fault")
@@ -57,14 +64,14 @@
                         (gen/log "Waiting for the cluster to settle")
                         (gen/sleep (:settle-time opts))
                         (gen/log "Reading every topic from every node")
-                        (gen/clients (gen/each-thread (gen/once {:f :read}))))})))
+                        (gen/clients (gen/each-thread (gen/once {:f :read :final true}))))})))
 
 (def cli-opts
   [[nil "--nemesis-interval SECONDS" "Mean seconds between fault operations."
     :default 8
     :parse-fn #(Double/parseDouble %)
     :validate [pos? "must be positive"]]
-   [nil "--rate HZ" "Approximate total writes per second."
+   [nil "--rate HZ" "Approximate total writes per second. Reads run at a quarter of this rate."
     :default 20
     :parse-fn #(Double/parseDouble %)
     :validate [pos? "must be positive"]]

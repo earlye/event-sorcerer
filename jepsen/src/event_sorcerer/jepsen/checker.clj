@@ -1,5 +1,6 @@
 (ns event-sorcerer.jepsen.checker
-  "The three safety checks, applied to the final reads that every node answers after the last heal.
+  "The safety checks. The first three apply to the final reads that every node answers after the
+  last heal.
 
   1. Every acknowledged publish appears in its topic on every node.
   2. Each topic reads as the same sequence of ids on every node, with no id missing from one node
@@ -8,6 +9,19 @@
   3. No id appears twice in a topic, so an es-id that a client retried left exactly one entry.
 
   An id that a node returns but that no client ever tried to publish is also a failure.
+
+  Two more checks apply to the reads that clients make during the run, while faults are active.
+  They assert only what ADR 0030 promises for a local read, and not linearizability:
+
+  4. No read shows data that is later lost: every id that any read returned was attempted by some
+     write, and appears in the converged state of the final reads. A write that was never
+     acknowledged may be observed, so an :info or :fail write is fine, provided that it survives.
+  5. One client never sees data go backward. For one client process reading one topic from one
+     node, a later read contains every id that an earlier read showed. The check is per
+     (process, node, topic) and never compares reads that different nodes served, because a local
+     read may be stale, and a client that moves to a lagging node legitimately sees an older state.
+
+  A read that failed, because its node was down, paused or partitioned, is ignored.
 
   The result is :unknown, not valid, when some node has no final read to check."
   (:require [clojure.set :as set]
@@ -31,6 +45,62 @@
 
 (defn- limited [xs] (vec (take 20 xs)))
 
+(defn- final? [op] (boolean (:final op)))
+
+(defn check-reads-not-lost
+  "Check 4. `attempted-ids` is the set of ids that some write tried. `final-reads` maps each node
+  to its final topics map. `reads` are the ok reads, final and not. Returns {:valid? :unexpected
+  :lost}, the last two each a map of topic to at most 20 ids. :valid? is :unknown when there is no
+  final read to say what survived."
+  [attempted-ids final-reads reads]
+  (let [survivors  (fn [topic] (into #{} (mapcat #(get % topic)) (vals final-reads)))
+        seen       (reduce (fn [m op]
+                             (reduce (fn [m [topic ids]] (update m topic (fnil into #{}) ids))
+                                     m (:topics (:value op))))
+                           {} reads)
+        unexpected (into {} (for [[topic ids] seen
+                                  :let [u (remove attempted-ids ids)]
+                                  :when (seq u)]
+                              [topic (limited (sort u))]))
+        lost       (when (seq final-reads)
+                     (into {} (for [[topic ids] seen
+                                    :let [gone (set/difference ids (survivors topic))]
+                                    :when (seq gone)]
+                                [topic (limited (sort gone))])))]
+    {:valid?     (cond (or (seq unexpected) (seq lost)) false
+                       (empty? final-reads) :unknown
+                       :else true)
+     :unexpected unexpected
+     :lost       (or lost {})}))
+
+(defn- topic-violations
+  "The reads in `ops` (one process, one node, in history order) that lack an id which an earlier
+  read of `topic` showed."
+  [process node topic ops]
+  (loop [reads (keep #(get-in % [:value :topics topic]) ops)
+         n     0
+         seen  #{}
+         out   []]
+    (if-let [[ids & more] (seq reads)]
+      (let [gone (set/difference seen (set ids))]
+        (recur more (inc n) (into seen ids)
+               (cond-> out
+                 (seq gone) (conj {:process process :node node :topic topic
+                                   :read-number n :lost (limited (sort gone))}))))
+      out)))
+
+(defn check-monotonic-reads
+  "Check 5. `reads` are the ok reads in history order. Returns {:valid? :violations}. Each
+  violation names the process, node and topic, the position of the offending read among that
+  key's reads, and the ids that an earlier read showed and this one lacks."
+  [reads]
+  (let [violations (for [[[process node] ops] (group-by (juxt :process (comp :node :value)) reads)
+                         topic (distinct (mapcat (comp keys :topics :value) ops))
+                         v     (topic-violations process node topic ops)]
+                     v)]
+    {:valid?     (empty? violations)
+     :violations (limited violations)}))
+
 (defn check-history
   "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history."
   [nodes topics history]
@@ -40,8 +110,9 @@
         acked-by-topic (reduce (fn [m op] (update m (:topic (:value op)) (fnil conj #{}) (:id (:value op))))
                                {} acked)
         retried-ids    (into #{} (comp (filter :retried) (map (comp :id :value))) writes)
-        final-reads    (->> history
-                            (filter #(and (= :read (:f %)) (ok? %)))
+        reads          (filter #(and (= :read (:f %)) (ok? %)) history)
+        final-reads    (->> reads
+                            (filter final?)
                             (reduce (fn [m op] (assoc m (:node (:value op)) (:topics (:value op)))) {}))
         missing-nodes  (vec (remove final-reads nodes))
         per-topic
@@ -74,8 +145,13 @@
                          :unexpected      unexpected
                          :differs-from-first-node diverged}])))
         topic-valid?   (every? :valid? (vals per-topic))
-        retried-acked  (count (filter :retried acked))]
+        retried-acked  (count (filter :retried acked))
+        not-lost       (check-reads-not-lost attempted-ids final-reads reads)
+        monotonic      (check-monotonic-reads reads)
+        run-reads      (filter #(and (= :read (:f %)) (not (final? %)) (not (invoke? %))) history)]
     {:valid?                (cond (not topic-valid?) false
+                                  (false? (:valid? not-lost)) false
+                                  (false? (:valid? monotonic)) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
                                   :else true)
@@ -85,10 +161,14 @@
      :writes-indeterminate  (count (filter #(= :info (:type %)) writes))
      :writes-retried        (count retried-ids)
      :retried-then-acknowledged retried-acked
+     :reads-during-run      {:ok     (count (filter ok? run-reads))
+                             :failed (count (remove ok? run-reads))}
+     :reads-not-lost        not-lost
+     :monotonic-reads       monotonic
      :topics                per-topic}))
 
 (defn checker
-  "A jepsen.checker/Checker for the three checks above."
+  "A jepsen.checker/Checker for the five checks above."
   [topics]
   (reify checker/Checker
     (check [_ test history _opts]
