@@ -7,7 +7,7 @@ written through consensus. It never shows data that is later lost, and
 one client never sees data go backward.
 
 Settled while grilling
-`issues/issue-01a27b06-cf61-7207-c278-7a0f4c5e9f66-jepsen-read-linearizability-during-faults.md`
+`issues/resolved/resolved-01a27b06-cf61-7207-c278-7a0f4c5e9f66-jepsen-read-linearizability-during-faults.md`
 (2026-12-17).
 
 ## Context
