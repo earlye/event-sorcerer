@@ -39,3 +39,12 @@
     (let [head (str id ":")]
       (str head (String. (char-array (- size (count head)) \x))))
     id))
+
+(def node-counts "The cluster sizes that the test supports." #{3 5})
+
+(def default-node-count 3)
+
+(defn node-names
+  "The hostnames n1 to n`count`, which are the services in docker-compose.yml."
+  [count]
+  (mapv #(str "n" %) (range 1 (inc count))))

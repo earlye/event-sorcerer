@@ -1,16 +1,28 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined, and the
-  checks in event-sorcerer.jepsen.checker. Run it with `just jepsen`."
-  (:require [event-sorcerer.jepsen.checker :as es-checker]
+  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and
+  event-sorcerer.jepsen.nemesis, and the checks in event-sorcerer.jepsen.checker. Run it with
+  `just jepsen`."
+  (:require [clojure.string :as str]
+            [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
+            [event-sorcerer.jepsen.nemesis :as es-nemesis]
             [jepsen.checker :as checker]
             [jepsen.cli :as cli]
             [jepsen.generator :as gen]
             [jepsen.nemesis.combined :as nc]
             [jepsen.os :as os]
             [jepsen.tests :as tests]))
+
+(def default-faults #{:partition :kill :pause})
+
+(def known-faults (into default-faults es-nemesis/shapes))
+
+(defn parse-faults
+  "A set of faults from a comma-separated string such as \"partition,kill,bridge\"."
+  [s]
+  (into #{} (comp (map str/trim) (remove str/blank?) (map keyword)) (str/split s #",")))
 
 (def large-fraction "The share of writes that are large, when --large-payloads is on." 0.05)
 
@@ -27,12 +39,14 @@
                 size (assoc :size size))})))
 
 (defn es-test
-  "Builds the test map from the command-line options."
+  "Builds the test map from the command-line options. The nodes are n1 to n`node-count`; any
+  --node options are ignored."
   [opts]
   (let [db  (es-db/db)
+        faults (:faults opts)
         fault-opts {:db        db
                     :interval  (:nemesis-interval opts)
-                    :faults    #{:partition :kill :pause}
+                    :faults    faults
                     ;; Partition the leader, one node or a majority. Aiming only at the leader
                     ;; does nothing while a kill or pause has left no reachable leader. Kill and
                     ;; pause either a random node or the leader.
@@ -42,10 +56,12 @@
         ;; Not nc/nemesis-package: it always composes the file-corruption nemesis, whose setup
         ;; downloads an x86_64 bitflip binary onto every node even when that fault is disabled.
         pkg (nc/compose-packages [(nc/partition-package fault-opts)
-                                  (nc/db-package fault-opts)])]
+                                  (nc/db-package fault-opts)
+                                  (es-nemesis/package fault-opts)])]
     (merge tests/noop-test
            opts
            {:name      "event-sorcerer"
+            :nodes     (config/node-names (:node-count opts))
             :os        os/noop
             :db        db
             :client    (es-client/client)
@@ -53,6 +69,7 @@
             :plot      {:nemeses (:perf pkg)}
             :checker   (checker/compose
                         {:event-sorcerer (es-checker/checker config/topics (:large-payloads opts))
+                         :progress       (es-checker/progress-checker)
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
             :generator (gen/phases
@@ -66,8 +83,18 @@
                         (gen/log "Reading every topic from every node")
                         (gen/clients (gen/each-thread (gen/once {:f :read}))))})))
 
+(def fault-names (str/join ", " (map name (sort known-faults))))
+
 (def cli-opts
-  [[nil "--large-payloads"
+  [[nil "--node-count N" "Number of nodes, 3 or 5. The nodes are n1 to nN."
+    :default config/default-node-count
+    :parse-fn #(Long/parseLong %)
+    :validate [config/node-counts "must be 3 or 5"]]
+   [nil "--faults FAULTS" (str "Comma-separated faults. Any of: " fault-names ".")
+    :default default-faults
+    :parse-fn parse-faults
+    :validate [#(and (seq %) (every? known-faults %)) (str "must be a list from: " fault-names)]]
+   [nil "--large-payloads"
     (str "Mix in writes just under the " config/max-bundle-bytes
          "-byte --max-bundle-bytes limit, at 600 KiB, and over the limit.")]
    [nil "--nemesis-interval SECONDS" "Mean seconds between fault operations."
