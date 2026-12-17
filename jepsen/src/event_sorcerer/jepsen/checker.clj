@@ -16,9 +16,12 @@
 
   An id that a node returns but that no client ever tried to publish is also a failure.
 
-  The result is :unknown, not valid, when some node has no final read to check. With large payloads
-  on, it is also :unknown when an over-limit write is indeterminate or no in-limit large write was
-  acknowledged."
+  The result is :unknown, not valid, when some node has no final read to check, when no write was
+  acknowledged, or when the share of writes that were not acknowledged (failed or indeterminate)
+  exceeds `max-unacknowledged-share`. Checks 1 to 3 require nothing of a write that was not
+  acknowledged, so a run in which most writes crashed would otherwise pass without exercising the
+  system. With large payloads on, it is also :unknown when an over-limit write is indeterminate or
+  no in-limit large write was acknowledged."
   (:require [clojure.set :as set]
             [event-sorcerer.jepsen.config :as config]
             [jepsen.checker :as checker]))
@@ -41,11 +44,18 @@
 
 (defn- limited [xs] (vec (take 20 xs)))
 
+(def default-max-unacknowledged-share
+  "Faults make some writes fail or time out, and that is expected. A run where more than this share
+  of writes ended that way is reported as :unknown."
+  0.75)
+
 (defn check-history
   "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history.
-  `large-payloads?` turns on check 6."
-  ([nodes topics history] (check-history nodes topics history false))
+  `large-payloads?` turns on check 6. `max-unacknowledged-share` is the largest share of completed
+  writes that may be failed or indeterminate before the result is :unknown."
   ([nodes topics history large-payloads?]
+   (check-history nodes topics history large-payloads? default-max-unacknowledged-share))
+  ([nodes topics history large-payloads? max-unacknowledged-share]
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
         attempted-ids  (into #{} (comp (filter invoke?) (map (comp :id :value))) writes)
@@ -135,19 +145,31 @@
         topic-valid?   (and (every? :valid? (vals per-topic)) (empty? over-limit-acked)
                             (or (not large-payloads?)
                                 (and (empty? over-limit-bad) (empty? in-limit-refused))))
-        retried-acked  (count (filter :retried acked))]
+        retried-acked  (count (filter :retried acked))
+        completed      (remove invoke? writes)
+        failed-count   (count (filter #(= :fail (:type %)) completed))
+        info-count     (count (filter #(= :info (:type %)) completed))
+        unacked-share  (if (seq completed)
+                         (double (/ (+ failed-count info-count) (count completed)))
+                         0.0)
+        too-many-unacked? (> unacked-share max-unacknowledged-share)]
     {:valid?                (cond (not topic-valid?) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
+                                  too-many-unacked? :unknown
                                   (and large-payloads?
                                        (or (seq over-limit-indeterminate) (zero? large-acked)))
                                   :unknown
                                   :else true)
+     :too-many-unacknowledged-writes? too-many-unacked?
+     :unacknowledged-share  unacked-share
+     :max-unacknowledged-share max-unacknowledged-share
+     :writes-failed         failed-count
      :over-limit-acknowledged over-limit-acked
      :nodes-without-final-read missing-nodes
      :writes-attempted      (count attempted-ids)
      :writes-acknowledged   (count acked)
-     :writes-indeterminate  (count (filter #(= :info (:type %)) writes))
+     :writes-indeterminate  info-count
      :writes-over-limit     (count over-limit-ids)
      :writes-too-large      (count (filter #(= :too-large (:error %)) writes))
      :large-writes-acknowledged large-acked
@@ -160,8 +182,9 @@
 
 (defn checker
   "A jepsen.checker/Checker for the checks above. `large-payloads?` is the test's --large-payloads
-  flag."
+  flag. The unacknowledged-write threshold comes from the test's :max-unacknowledged-share option."
   [topics large-payloads?]
   (reify checker/Checker
     (check [_ test history _opts]
-      (check-history (:nodes test) topics history large-payloads?))))
+      (check-history (:nodes test) topics history large-payloads?
+                     (get test :max-unacknowledged-share default-max-unacknowledged-share)))))

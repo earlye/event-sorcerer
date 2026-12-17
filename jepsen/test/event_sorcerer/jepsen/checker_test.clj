@@ -34,7 +34,8 @@
   (mapv #(final-read % ns sizes) nodes))
 
 (defn check [history large?]
-  (checker/check-history nodes topics (vec history) large?))
+  (checker/check-history nodes topics (vec history) large?
+                         checker/default-max-unacknowledged-share))
 
 (def ok-small (completed 1 nil :ok {}))
 (def ok-large (completed 2 in-limit :ok {}))
