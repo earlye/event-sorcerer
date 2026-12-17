@@ -51,3 +51,10 @@ Open questions to settle when this is picked up:
 
 - `issues/resolved/resolved-01a19a28-8f31-752a-b834-54b3bf0f98a7-jepsen-safety-validation.md`
   — the Jepsen issue whose local run this one depends on.
+
+## Status update
+
+The temporary `push` trigger is removed from `jepsen.yml` on branch
+`earlye/bbf32da1eb16/jepsen-validate-other-bug-classes`, and dispatch has run on
+GitHub-hosted runners. The runner-group check and the other "Still open" items
+above are unchanged.
