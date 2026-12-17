@@ -28,7 +28,7 @@
   (mapcat (fn [p n] (read-ok p n ids true)) [0 1 2] nodes))
 
 (defn check [& ops]
-  (c/check-history nodes topics (vec (apply concat ops))))
+  (c/check-history nodes topics (vec (apply concat ops)) 1.0))
 
 (deftest passing-history
   (let [r (check (write 0 "a" :ok)

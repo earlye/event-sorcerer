@@ -24,7 +24,10 @@
   A read that failed, because its node was down, paused or partitioned, is ignored.
 
   The result is :unknown, not valid, when a check has nothing to examine: a node has no final
-  read, no write was acknowledged, or no read during the run succeeded."
+  read, no write was acknowledged, or no read during the run succeeded. It is also :unknown when
+  the share of writes that were not acknowledged (failed or indeterminate) exceeds
+  `max-unacknowledged-share`. Checks 1 to 3 require nothing of a write that was not acknowledged,
+  so a run in which most writes crashed would otherwise pass without exercising the system."
   (:require [clojure.set :as set]
             [jepsen.checker :as checker]))
 
@@ -102,9 +105,16 @@
     {:valid?     (empty? violations)
      :violations (limited violations)}))
 
+(def default-max-unacknowledged-share
+  "Faults make some writes fail or time out, and that is expected. A run where more than this share
+  of writes ended that way is reported as :unknown."
+  0.75)
+
 (defn check-history
-  "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history."
-  [nodes topics history]
+  "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history.
+  `max-unacknowledged-share` is the largest share of completed writes that may be failed or
+  indeterminate before the result is :unknown."
+  [nodes topics history max-unacknowledged-share]
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
         attempted-ids  (into #{} (comp (filter invoke?) (map (comp :id :value))) writes)
@@ -149,18 +159,30 @@
         retried-acked  (count (filter :retried acked))
         not-lost       (check-reads-not-lost attempted-ids final-reads reads)
         monotonic      (check-monotonic-reads reads)
-        run-reads      (filter #(and (= :read (:f %)) (not (final? %)) (not (invoke? %))) history)]
+        run-reads      (filter #(and (= :read (:f %)) (not (final? %)) (not (invoke? %))) history)
+        completed      (remove invoke? writes)
+        failed-count   (count (filter #(= :fail (:type %)) completed))
+        info-count     (count (filter #(= :info (:type %)) completed))
+        unacked-share  (if (seq completed)
+                         (double (/ (+ failed-count info-count) (count completed)))
+                         0.0)
+        too-many-unacked? (> unacked-share max-unacknowledged-share)]
     {:valid?                (cond (not topic-valid?) false
                                   (false? (:valid? not-lost)) false
                                   (false? (:valid? monotonic)) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
                                   (zero? (count (filter ok? run-reads))) :unknown
+                                  too-many-unacked? :unknown
                                   :else true)
+     :too-many-unacknowledged-writes? too-many-unacked?
+     :unacknowledged-share  unacked-share
+     :max-unacknowledged-share max-unacknowledged-share
+     :writes-failed         failed-count
      :nodes-without-final-read missing-nodes
      :writes-attempted      (count attempted-ids)
      :writes-acknowledged   (count acked)
-     :writes-indeterminate  (count (filter #(= :info (:type %)) writes))
+     :writes-indeterminate  info-count
      :writes-retried        (count retried-ids)
      :retried-then-acknowledged retried-acked
      :reads-during-run      {:ok     (count (filter ok? run-reads))
@@ -170,8 +192,10 @@
      :topics                per-topic}))
 
 (defn checker
-  "A jepsen.checker/Checker for the five checks above."
+  "A jepsen.checker/Checker for the five checks above. The threshold for the unacknowledged
+  share comes from the test's :max-unacknowledged-share option."
   [topics]
   (reify checker/Checker
     (check [_ test history _opts]
-      (check-history (:nodes test) topics history))))
+      (check-history (:nodes test) topics history
+                     (get test :max-unacknowledged-share default-max-unacknowledged-share)))))
