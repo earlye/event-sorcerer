@@ -293,6 +293,23 @@ it, since learners don't affect quorum).
 _Avoid_: read replica (acceptable as a plain-English gloss, not as the
 canonical term)
 
+<a name="local-read"></a>
+**Local read**:
+A read that the serving member answers from its own applied state,
+without asking the leader or the other members. It may be stale: a
+follower can lag the leader, and a deposed leader that does not know
+it yet can lag the group. Every read is a local read for now. Two
+promises hold for data written through consensus: a local read never
+shows data that is later lost (a member applies an entry only after it
+commits), and successive local reads of a topic from the same member
+never lose an entry that an earlier one showed. A bypassed write is
+outside both promises. No read promises linearizability
+(`docs/adr/0030-reads-are-local-reads-and-promise-no-linearizability.md`).
+Stronger modes are planned as the `es-read-mode` request header
+(`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
+_Avoid_: "eventually consistent read" (it names no promise), "dirty
+read" (a local read never shows uncommitted consensus data)
+
 <a name="bundle-has-address-not-identity"></a>
 **Bundle**:
 A RAFT message: one multipart MIME message carrying **1 or more
