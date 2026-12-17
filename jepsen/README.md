@@ -149,7 +149,11 @@ points to the newest one. In it:
   reports, for each topic, the number of entries each node stores, the number
   of acknowledged writes, and the ids that were lost, duplicated, unexpected,
   or in a different place on a node. A topic's `:valid?` is false if any of
-  those lists is not empty.
+  those lists is not empty. `:reads-during-run` counts the ok and failed reads
+  during the run. `:reads-not-lost` lists the ids that a read showed and the
+  final state lacks (`:lost`) or that no write attempted (`:unexpected`).
+  `:monotonic-reads` lists each `:violations` entry with its process, node,
+  topic and read number.
 - `history.edn` is every operation, including the nemesis operations, in
   order. Writes that ended with `:type :info` timed out with their outcome
   unknown; the test allows such an event to be present or absent.
@@ -158,7 +162,8 @@ points to the newest one. In it:
   bands.
 
 A verdict of `UNKNOWN` means that some node never answered its final read, or
-that no write was acknowledged, so the checker had nothing to compare. Write
+that no write was acknowledged, or that no read during the run succeeded, so
+the checker had nothing to compare. Write
 each failure up as its own issue, with the store directory for that run.
 
 ## Known risks

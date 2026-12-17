@@ -23,7 +23,8 @@
 
   A read that failed, because its node was down, paused or partitioned, is ignored.
 
-  The result is :unknown, not valid, when some node has no final read to check."
+  The result is :unknown, not valid, when a check has nothing to examine: a node has no final
+  read, no write was acknowledged, or no read during the run succeeded."
   (:require [clojure.set :as set]
             [jepsen.checker :as checker]))
 
