@@ -12,6 +12,7 @@
 (def attempt-timeout-ms "How long one HTTP attempt may take." 3000)
 (def write-deadline-ms "How long one write keeps trying before it gives up." 15000)
 (def read-timeout-ms "How long one read of one topic may take during the run." 3000)
+(def final-read-timeout-ms "How long one read of one topic may take after the last heal." 10000)
 
 (defn now-ms [] (System/currentTimeMillis))
 
@@ -118,7 +119,7 @@
   the node may still be catching up."
   [op node]
   (loop [tries 0]
-    (let [result (try {:topics (into {} (map (fn [t] [t (read-topic node t 10000)])) config/topics)}
+    (let [result (try {:topics (into {} (map (fn [t] [t (read-topic node t final-read-timeout-ms)])) config/topics)}
                       (catch Exception e {:error (str e)}))]
       (cond
         (:topics result) (assoc op :type :ok :value {:node node :topics (:topics result)})

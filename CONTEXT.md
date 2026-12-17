@@ -308,7 +308,8 @@ outside both promises. No read promises linearizability
 Stronger modes are planned as the `es-read-mode` request header
 (`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
 _Avoid_: "eventually consistent read" (it names no promise), "dirty
-read" (by the apply rule, a local read does not show uncommitted consensus data; ADR 0030 lists the audit still open)
+read" (by the apply rule, a local read does not show uncommitted consensus
+data; ADR 0030 lists the audit that is still open)
 
 <a name="bundle-has-address-not-identity"></a>
 **Bundle**:

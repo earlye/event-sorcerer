@@ -90,3 +90,9 @@
                  (final-reads ["a"]))]
     (is (true? (:valid? r)))
     (is (= 2 (get-in r [:reads-during-run :failed])))))
+
+(deftest no-successful-read-during-the-run-is-unknown
+  (let [r (check (write 0 "a" :ok)
+                 (read-failed 0 "n1")
+                 (final-reads ["a"]))]
+    (is (= :unknown (:valid? r)))))

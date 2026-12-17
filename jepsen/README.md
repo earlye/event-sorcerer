@@ -75,7 +75,8 @@ consensus:
    that different nodes served, because a lagging node may legitimately show
    an older state than the node that a client used before.
 
-A read that fails because its node is down, paused or partitioned is ignored.
+A read that fails is ignored. If no read during the run succeeds, the result is
+unknown, not a pass, because the two checks above then examined nothing.
 
 It does **not** check linearizability, and uses neither Elle nor Knossos. No
 read path promises it (a local read can miss an acknowledged write), so a check

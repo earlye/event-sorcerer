@@ -26,8 +26,8 @@ weaker claim, assert only what is promised (for example monotonic reads
 per client, or no reads of uncommitted data that later vanishes) and make
 the weaker claim explicit in the report.
 
-Open question: whether a failing check on an optimistic read is a test
-bug (the claim was too strong) or a product bug.
+Answered in the Decision section below: a failing check that asserts more than
+the weaker promise is a test bug.
 
 ## Decision (from grill, 2026-12-17)
 

@@ -783,8 +783,8 @@ that a newer leader has deposed without knowing yet, can return a
 state older than the latest acknowledged write. For data written
 through consensus, a read does promise two things:
 
-- It does not show data that is later lost (ADR 0030 notes an open audit). A member applies an entry
-  only after it commits.
+- It does not show data that is later lost (ADR 0030 notes an open audit).
+  A member applies an entry only after it commits.
 - One client never sees data go backward: successive reads of a topic
   from the same member do not lose an entry that an earlier read
   showed.

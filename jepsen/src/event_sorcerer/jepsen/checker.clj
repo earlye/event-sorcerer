@@ -154,6 +154,7 @@
                                   (false? (:valid? monotonic)) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
+                                  (zero? (count (filter ok? run-reads))) :unknown
                                   :else true)
      :nodes-without-final-read missing-nodes
      :writes-attempted      (count attempted-ids)
