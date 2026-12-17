@@ -199,3 +199,45 @@
     (check [_ test history _opts]
       (check-history (:nodes test) topics history
                      (get test :max-unacknowledged-share default-max-unacknowledged-share)))))
+
+(def heal-fs "The nemesis operations that heal a partition." #{:stop-partition :stop-shape})
+
+(def progress-window-ns "How long after a heal that a write must be acknowledged." (* 60 1000 1000 1000))
+
+(defn heal-times
+  "The completion time of every heal. The nemesis logs each operation twice, as an invocation and
+  as a completion, both of type :info, so the operations of one kind are taken in pairs."
+  [history]
+  (->> history
+       (filter #(and (= :nemesis (:process %)) (heal-fs (:f %))))
+       (group-by :f)
+       vals
+       (mapcat #(map (comp :time last) (partition-all 2 %)))
+       sort
+       vec))
+
+(defn check-progress
+  "After every heal, some write must be acknowledged within `progress-window-ns`. A heal that is
+  too close to the end of the load to give the window its full length is not assessed. The result
+  is :unknown when heals happened but none could be assessed."
+  [history]
+  (let [writes      (filter #(= :write (:f %)) history)
+        last-invoke (reduce max 0 (map :time (filter invoke? writes)))
+        ok-times    (mapv :time (filter ok? writes))
+        heals       (heal-times history)
+        assessable  (filter #(<= (+ % progress-window-ns) last-invoke) heals)
+        stalled     (remove (fn [h] (some #(and (> % h) (<= % (+ h progress-window-ns))) ok-times))
+                            assessable)]
+    {:valid?              (cond (seq stalled) false
+                                (and (seq heals) (empty? assessable)) :unknown
+                                :else true)
+     :heals               (count heals)
+     :heals-assessed      (count assessable)
+     :stalled-heals-at-ns (vec stalled)}))
+
+(defn progress-checker
+  "A jepsen.checker/Checker for check-progress."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (check-progress history))))
