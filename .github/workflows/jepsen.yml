@@ -1,8 +1,9 @@
 name: Jepsen
 
-# On-demand safety test: a three- or five-node Docker cluster, faults, and a
-# checker. See jepsen/README.md. Do not make this a required check, and do not
-# add it to ci.yml: a run takes the time limit plus a long first Docker build.
+# Safety test: a three- or five-node Docker cluster, faults, and a checker. It
+# runs on every push to a pull request (three nodes), and on demand. See
+# jepsen/README.md. Do not make this a required check, and do not add it to
+# ci.yml: a run takes the time limit plus a long first Docker build.
 #
 # Start it with:
 #   gh workflow run jepsen.yml -f time_limit=600
@@ -27,14 +28,15 @@ on:
         description: 'Runner labels as a JSON array, for example ["self-hosted","x64"]'
         type: string
         default: '["ubuntu-latest"]'
-  # TEMPORARY. This trigger exists only because a workflow_dispatch workflow
-  # cannot be dispatched until its file is on the default branch. Remove the
-  # whole `push` block after the PR that adds this file has merged.
-  push:
-    branches: [earlye/54b3bf0f98a7/jepsen-safety-validation]
-    paths:
-      - "jepsen/**"
-      - ".github/workflows/jepsen.yml"
+  # Every push to a pull request runs it with the default 600 second limit
+  # (the inputs are empty then).
+  pull_request:
+
+# A newer push to the same PR cancels the run in progress, because the older
+# run tests a commit that is no longer the head. Manual runs are never cancelled.
+concurrency:
+  group: jepsen-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -42,7 +44,7 @@ permissions:
 jobs:
   jepsen:
     # With a runner group: the group plus the labels. Without: the labels
-    # alone. On a push the inputs are empty, so this falls back to
+    # alone. On a pull request the inputs are empty, so this falls back to
     # ubuntu-latest. The labels input is a JSON array, because the expression
     # language has no function that splits a comma-separated string.
     runs-on: ${{ inputs.runner_group != '' && fromJSON(format('{0}"group":{1},"labels":{2}{3}', '{', toJSON(inputs.runner_group), inputs.runner_labels || '["ubuntu-latest"]', '}')) || fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
@@ -53,8 +55,20 @@ jobs:
     env:
       TIME_LIMIT: ${{ inputs.time_limit || '600' }}
       NODE_COUNT: ${{ inputs.node_count || '3' }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+      # Anonymous Docker Hub pulls from a shared GitHub runner IP hit the rate
+      # limit (HTTP 429) and fail the buildx setup. Logging in counts the pulls
+      # against this account instead. A secret is empty on a fork PR, so the
+      # step is skipped there and the pulls stay anonymous. The job-level env
+      # holds the secret because a step's `if` cannot read `secrets`.
+      - name: Log in to Docker Hub
+        if: ${{ env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
       - uses: extractions/setup-just@v2
       - name: Check the time limit

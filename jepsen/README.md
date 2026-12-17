@@ -146,7 +146,7 @@ The options that this project adds are `--node-count`, `--faults`,
 
 ## Running it from CI
 
-The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand. It
+The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand and on pull requests. It
 is not part of `ci.yml` and is not a required check. Its inputs are
 `time_limit` (seconds, default 600), `node_count` (3 or 5, default 3),
 `runner_group` (empty means GitHub-hosted runners) and `runner_labels` (a JSON
@@ -159,10 +159,14 @@ gh workflow run jepsen.yml -f time_limit=600
 gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 ```
 
-GitHub only lets you dispatch a workflow once its file is on the default
-branch. Until the PR that adds it has merged, the workflow also runs on every
-push to the PR branch that changes `jepsen/**` or the workflow file, with a
-600 second limit. Remove that temporary `push` trigger after the merge.
+The workflow also runs on every push to a pull request, with the default
+600 second limit. A newer push to the same PR cancels the run in progress.
+It is still not a required check.
+
+Anonymous Docker Hub pulls from a shared GitHub runner can fail with HTTP 429.
+When the repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` are set, the
+workflow logs in before it builds. Use a token with read-only access to public
+repositories. Without the secrets, such as on a fork PR, it pulls anonymously.
 
 Any nonzero exit code of `just jepsen` fails the job, including `UNKNOWN`.
 
