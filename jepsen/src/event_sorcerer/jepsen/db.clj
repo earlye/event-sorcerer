@@ -1,5 +1,6 @@
 (ns event-sorcerer.jepsen.db
-  "Installs, starts, kills and pauses the `api` binary on a node.
+  "Installs, starts, kills and pauses the `api` binary on a node. The binary runs under libfaketime,
+  so that event-sorcerer.jepsen.clock can skew its wall clock.
 
   The flags follow dev-cluster/tmprocs.yml. Every node lists the other nodes as peers by container
   hostname. One node, n1, also has --bootstrap-group: once its peers answer, it creates the group
@@ -22,6 +23,16 @@
 (def data-dir (str dir "/data"))
 (def bundle-path (str dir "/bootstrap.bundle"))
 
+(def faketime-lib
+  "libfaketime, linked by the node image to a path that does not depend on the CPU architecture."
+  "/usr/local/lib/libfaketime.so.1")
+
+(def faketime-file
+  "The file from which libfaketime reads the api process's clock setting at every call."
+  (str dir "/faketime.rc"))
+
+(def faketime-neutral "A faketime setting that leaves the clock alone." "+0 x1")
+
 ;; Paths inside the control container, where the Dockerfile puts the built binary and where this
 ;; project's resources live.
 (def local-binary "/opt/es-build/api")
@@ -37,6 +48,7 @@
     (concat
      ["--storage-root" data-dir
       "--http-addr" (str node ":" config/port)
+      "--max-bundle-bytes" (str config/max-bundle-bytes)
       "--group" (str config/group ":" (str/join "," (map peer-url peers)))]
      (when (= node config/bootstrap-node)
        ["--bootstrap-group" (str config/group "=" bundle-path)]))))
@@ -58,9 +70,23 @@
           (throw (ex-info "no leader before the deadline" {:node node :metrics m}))
           :else (do (Thread/sleep 500) (recur)))))))
 
+(defn write-faketime!
+  "Sets the wall clock of the api process on the current node to `setting`, a libfaketime string
+  such as \"+3600\" or \"+0 x2\". The file is replaced by rename, so the process never reads a
+  partial setting."
+  [setting]
+  (let [tmp (str faketime-file ".tmp")]
+    (cu/write-file! (str setting "\n") tmp)
+    (c/exec :mv :-f tmp faketime-file)))
+
 (defn start-node! [test node]
   (apply cu/start-daemon!
-         {:logfile logfile :pidfile pidfile :chdir dir}
+         {:logfile logfile :pidfile pidfile :chdir dir
+          ;; Only the wall clock is faked: Tokio's timers need the monotonic clock to stay real.
+          :env     {:LD_PRELOAD                   faketime-lib
+                    :FAKETIME_TIMESTAMP_FILE      faketime-file
+                    :FAKETIME_NO_CACHE            "1"
+                    :FAKETIME_DONT_FAKE_MONOTONIC "1"}}
          binary
          (flags test node)))
 
@@ -87,6 +113,7 @@
       (c/upload local-binary binary)
       (c/exec :chmod "+x" binary)
       (c/upload local-bundle bundle-path)
+      (write-faketime! faketime-neutral)
       (start-node! test node)
       (await-leader! node 180000))
 

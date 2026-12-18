@@ -80,7 +80,7 @@ check-citations-selftest:
 # inside Docker and takes a while. Results land in jepsen/store/latest. The cluster is left
 # running for inspection and for a quicker next run; `just jepsen-down` removes it. Needs Docker
 # with Compose. See jepsen/README.md.
-jepsen time_limit="120" node_count="3" faults="partition,kill,pause":
+jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock":
     #!/usr/bin/env bash
     set -uo pipefail
     compose="docker compose -f jepsen/docker-compose.yml"

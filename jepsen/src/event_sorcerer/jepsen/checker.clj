@@ -1,22 +1,29 @@
 (ns event-sorcerer.jepsen.checker
-  "The safety checks. The first three apply to the final reads that every node answers after the
-  last heal.
+  "The safety checks. Checks 1 to 6 apply to the writes and to the final reads that every node
+  answers after the last heal.
 
   1. Every acknowledged publish appears in its topic on every node.
   2. Each topic reads as the same sequence of ids on every node, with no id missing from one node
      that another node holds. Together with check 1 this is what \"gap-free and identical\" means
      here, because a client cannot see log indexes through the read API.
   3. No id appears twice in a topic, so an es-id that a client retried left exactly one entry.
+  4. An entry whose body is over --max-bundle-bytes never appears on any node, and is never
+     acknowledged. The client sees a 413 for it and records :too-large.
+  5. Every entry that a node returns has the body length that the client sent, and the body is
+     the id followed by filler (see config/payload), so a large entry reads back intact.
+
+  6. With large payloads on (see `checker`), an over-limit write ends as :fail :too-large, and an
+     in-limit large write is never refused with :too-large or :client-error.
 
   An id that a node returns but that no client ever tried to publish is also a failure.
 
   Two more checks apply to the reads that clients make during the run, while faults are active.
   They assert only what ADR 0030 promises for a local read, and not linearizability:
 
-  4. No read shows data that is later lost: every id that any read returned was attempted by some
+  7. No read shows data that is later lost: every id that any read returned was attempted by some
      write, and appears in the converged state of the final reads. A write that was never
      acknowledged may be observed, so an :info or :fail write is fine, provided that it survives.
-  5. One client never sees data go backward. For one client process reading one topic from one
+  8. One client never sees data go backward. For one client process reading one topic from one
      node, a later read contains every id that an earlier read showed. The check is per
      (process, node, topic) and never compares reads that different nodes served, because a local
      read may be stale, and a client that moves to a lagging node legitimately sees an older state.
@@ -27,8 +34,11 @@
   read, no write was acknowledged, or no read during the run succeeded. It is also :unknown when
   the share of writes that were not acknowledged (failed or indeterminate) exceeds
   `max-unacknowledged-share`. Checks 1 to 3 require nothing of a write that was not acknowledged,
-  so a run in which most writes crashed would otherwise pass without exercising the system."
+  so a run in which most writes crashed would otherwise pass without exercising the system. With
+  large payloads on, it is also :unknown when an over-limit write is indeterminate or no in-limit
+  large write was acknowledged."
   (:require [clojure.set :as set]
+            [event-sorcerer.jepsen.config :as config]
             [jepsen.checker :as checker]))
 
 (defn- ok? [op] (= :ok (:type op)))
@@ -52,7 +62,7 @@
 (defn- final? [op] (boolean (:final op)))
 
 (defn check-reads-not-lost
-  "Check 4. `attempted-ids` is the set of ids that some write tried. `final-reads` maps each node
+  "Check 7. `attempted-ids` is the set of ids that some write tried. `final-reads` maps each node
   to its final topics map. `reads` are the ok reads, final and not. Returns {:valid? :unexpected
   :lost}, the last two each a map of topic to at most 20 ids. :valid? is :unknown when there is no
   final read to say what survived."
@@ -94,7 +104,7 @@
       out)))
 
 (defn check-monotonic-reads
-  "Check 5. `reads` are the ok reads in history order. Returns {:valid? :violations}. Each
+  "Check 8. `reads` are the ok reads in history order. Returns {:valid? :violations}. Each
   violation names the process, node and topic, the position of the offending read among that
   key's reads, and the ids that an earlier read showed and this one lacks."
   [reads]
@@ -112,19 +122,52 @@
 
 (defn check-history
   "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history.
-  `max-unacknowledged-share` is the largest share of completed writes that may be failed or
-  indeterminate before the result is :unknown."
-  [nodes topics history max-unacknowledged-share]
+  `large-payloads?` turns on check 6. `max-unacknowledged-share` is the largest share of completed
+  writes that may be failed or indeterminate before the result is :unknown."
+  ([nodes topics history large-payloads?]
+   (check-history nodes topics history large-payloads? default-max-unacknowledged-share))
+  ([nodes topics history large-payloads? max-unacknowledged-share]
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
         attempted-ids  (into #{} (comp (filter invoke?) (map (comp :id :value))) writes)
         acked-by-topic (reduce (fn [m op] (update m (:topic (:value op)) (fnil conj #{}) (:id (:value op))))
                                {} acked)
+        sizes          (into {} (comp (filter invoke?) (map :value)
+                                      (map (fn [v] [(:id v) (or (:size v) config/id-length)])))
+                             writes)
+        over-limit-ids (into #{} (comp (filter invoke?) (map :value)
+                                       (filter #(and (:size %) (config/over-limit? (:size %))))
+                                       (map :id))
+                             writes)
+        over-limit-acked (->> acked (map :value) (filter #(contains? over-limit-ids (:id %)))
+                              (map :id) sort limited)
+        completed-large (->> writes (remove invoke?) (filter #(:size (:value %))))
+        over-limit-bad (->> completed-large
+                            (filter #(config/over-limit? (:size (:value %))))
+                            (remove #(or (= :info (:type %))
+                                         (and (= :fail (:type %))
+                                              (contains? #{:too-large :no-leader} (:error %)))))
+                            (map (comp :id :value)) sort limited)
+        over-limit-indeterminate (->> completed-large
+                                      (filter #(and (config/over-limit? (:size (:value %)))
+                                                    (= :info (:type %))))
+                                      (map (comp :id :value)) sort limited)
+        in-limit-refused (->> completed-large
+                              (remove #(config/over-limit? (:size (:value %))))
+                              (filter #(and (= :fail (:type %))
+                                            (#{:too-large :client-error} (:error %))))
+                              (map (comp :id :value)) sort limited)
+        large-acked    (count (filter #(and (:size (:value %))
+                                            (not (config/over-limit? (:size (:value %)))))
+                                      acked))
         retried-ids    (into #{} (comp (filter :retried) (map (comp :id :value))) writes)
         reads          (filter #(and (= :read (:f %)) (ok? %)) history)
         final-reads    (->> reads
                             (filter final?)
                             (reduce (fn [m op] (assoc m (:node (:value op)) (:topics (:value op)))) {}))
+        final-lengths  (->> reads
+                            (filter final?)
+                            (reduce (fn [m op] (assoc m (:node (:value op)) (:lengths (:value op)))) {}))
         missing-nodes  (vec (remove final-reads nodes))
         per-topic
         (into {}
@@ -143,19 +186,37 @@
                                                :let [u (remove attempted-ids ids)]
                                                :when (seq u)]
                                            [n (limited u)]))
+                     over-applied (into {} (for [[n ids] seqs
+                                                 :let [o (filter over-limit-ids ids)]
+                                                 :when (seq o)]
+                                             [n (limited o)]))
+                     corrupted (into {} (for [[n ids] seqs
+                                              :let [lens (get-in final-lengths [n topic])
+                                                    bad  (for [id (distinct ids)
+                                                               :let [want (get sizes id)
+                                                                     got  (get lens id)]
+                                                               :when (and want (not= want got))]
+                                                           {:id id :expected want :read got})]
+                                              :when (seq bad)]
+                                          [n (limited bad)]))
                      diverged  (into {} (for [[n ids] seqs
                                               :let [d (first-difference reference ids)]
                                               :when d]
                                           [n d]))]
                  [topic {:valid?          (and (empty? lost) (empty? dups)
-                                               (empty? unexpected) (empty? diverged))
+                                               (empty? unexpected) (empty? diverged)
+                                               (empty? over-applied) (empty? corrupted))
                          :entries         (into {} (for [[n ids] seqs] [n (count ids)]))
                          :acked           (count acked-ids)
                          :lost            lost
                          :duplicated      dups
                          :unexpected      unexpected
+                         :over-limit-applied over-applied
+                         :corrupted       corrupted
                          :differs-from-first-node diverged}])))
-        topic-valid?   (every? :valid? (vals per-topic))
+        topic-valid?   (and (every? :valid? (vals per-topic)) (empty? over-limit-acked)
+                            (or (not large-payloads?)
+                                (and (empty? over-limit-bad) (empty? in-limit-refused))))
         retried-acked  (count (filter :retried acked))
         not-lost       (check-reads-not-lost attempted-ids final-reads reads)
         monotonic      (check-monotonic-reads reads)
@@ -174,30 +235,40 @@
                                   (empty? acked) :unknown
                                   (zero? (count (filter ok? run-reads))) :unknown
                                   too-many-unacked? :unknown
+                                  (and large-payloads?
+                                       (or (seq over-limit-indeterminate) (zero? large-acked)))
+                                  :unknown
                                   :else true)
      :too-many-unacknowledged-writes? too-many-unacked?
      :unacknowledged-share  unacked-share
      :max-unacknowledged-share max-unacknowledged-share
      :writes-failed         failed-count
+     :over-limit-acknowledged over-limit-acked
      :nodes-without-final-read missing-nodes
      :writes-attempted      (count attempted-ids)
      :writes-acknowledged   (count acked)
      :writes-indeterminate  info-count
+     :writes-over-limit     (count over-limit-ids)
+     :writes-too-large      (count (filter #(= :too-large (:error %)) writes))
+     :large-writes-acknowledged large-acked
+     :over-limit-not-too-large over-limit-bad
+     :over-limit-indeterminate over-limit-indeterminate
+     :in-limit-refused      in-limit-refused
      :writes-retried        (count retried-ids)
      :retried-then-acknowledged retried-acked
      :reads-during-run      {:ok     (count (filter ok? run-reads))
                              :failed (count (remove ok? run-reads))}
      :reads-not-lost        not-lost
      :monotonic-reads       monotonic
-     :topics                per-topic}))
+     :topics                per-topic})))
 
 (defn checker
-  "A jepsen.checker/Checker for the five checks above. The threshold for the unacknowledged
-  share comes from the test's :max-unacknowledged-share option."
-  [topics]
+  "A jepsen.checker/Checker for the checks above. `large-payloads?` is the test's --large-payloads
+  flag. The unacknowledged-write threshold comes from the test's :max-unacknowledged-share option."
+  [topics large-payloads?]
   (reify checker/Checker
     (check [_ test history _opts]
-      (check-history (:nodes test) topics history
+      (check-history (:nodes test) topics history large-payloads?
                      (get test :max-unacknowledged-share default-max-unacknowledged-share)))))
 
 (def heal-fs "The nemesis operations that heal a partition." #{:stop-partition :stop-shape})

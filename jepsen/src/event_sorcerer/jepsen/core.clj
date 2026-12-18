@@ -1,10 +1,12 @@
 (ns event-sorcerer.jepsen.core
   "The test: concurrent appends to a few topics, reads of them during the faults, faults from
-  jepsen.nemesis.combined and event-sorcerer.jepsen.nemesis, and the checks in
+  jepsen.nemesis.combined and event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis, and
+  the checks in
   event-sorcerer.jepsen.checker. Run it with `just jepsen`."
   (:require [clojure.string :as str]
             [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
+            [event-sorcerer.jepsen.clock :as es-clock]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
             [event-sorcerer.jepsen.nemesis :as es-nemesis]
@@ -15,7 +17,7 @@
             [jepsen.os :as os]
             [jepsen.tests :as tests]))
 
-(def default-faults #{:partition :kill :pause})
+(def default-faults #{:partition :kill :pause :clock})
 
 (def known-faults (into default-faults es-nemesis/shapes))
 
@@ -24,12 +26,19 @@
   [s]
   (into #{} (comp (map str/trim) (remove str/blank?) (map keyword)) (str/split s #",")))
 
+(def large-fraction "The share of writes that are large, when --large-payloads is on." 0.05)
+
 (defn write-op
-  "A fresh write of a unique id to a random topic."
-  []
-  {:f     :write
-   :value {:topic (rand-nth config/topics)
-           :id    (str (java.util.UUID/randomUUID))}})
+  "A generator function. Each call makes a fresh write of a unique id to a random topic. With
+  `large-payloads?`, some writes carry one of config/large-sizes as their :size."
+  [large-payloads?]
+  (fn []
+    (let [size (when (and large-payloads? (< (rand) large-fraction))
+                 (rand-nth config/large-sizes))]
+      {:f     :write
+       :value (cond-> {:topic (rand-nth config/topics)
+                       :id    (str (java.util.UUID/randomUUID))}
+                size (assoc :size size))})))
 
 (defn read-op
   "A read of every topic from the client's own node, during the run. It is not :final."
@@ -55,6 +64,7 @@
         ;; downloads an x86_64 bitflip binary onto every node even when that fault is disabled.
         pkg (nc/compose-packages [(nc/partition-package fault-opts)
                                   (nc/db-package fault-opts)
+                                  (es-clock/clock-package fault-opts)
                                   (es-nemesis/package fault-opts)])]
     (merge tests/noop-test
            opts
@@ -66,12 +76,12 @@
             :nemesis   (:nemesis pkg)
             :plot      {:nemeses (:perf pkg)}
             :checker   (checker/compose
-                        {:event-sorcerer (es-checker/checker config/topics)
+                        {:event-sorcerer (es-checker/checker config/topics (:large-payloads opts))
                          :progress       (es-checker/progress-checker)
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
             :generator (gen/phases
-                        (->> (gen/any (gen/stagger (/ 1 (:rate opts)) write-op)
+                        (->> (gen/any (gen/stagger (/ 1 (:rate opts)) (write-op (:large-payloads opts)))
                                       (gen/stagger (/ 4 (:rate opts)) read-op))
                              (gen/nemesis (:generator pkg))
                              (gen/time-limit (:time-limit opts)))
@@ -93,6 +103,9 @@
     :default default-faults
     :parse-fn parse-faults
     :validate [#(and (seq %) (every? known-faults %)) (str "must be a list from: " fault-names)]]
+   [nil "--large-payloads"
+    (str "Mix in writes just under the " config/max-bundle-bytes
+         "-byte --max-bundle-bytes limit, at 600 KiB, and over the limit.")]
    [nil "--nemesis-interval SECONDS" "Mean seconds between fault operations."
     :default 8
     :parse-fn #(Double/parseDouble %)
