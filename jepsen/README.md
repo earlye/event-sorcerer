@@ -26,7 +26,25 @@ the client sends the event again with the same `es-id`.
 - kill a random node, then restart it;
 - kill the leader, then restart it;
 - partition the leader from the other two nodes, then heal the partition;
-- pause a random node or the leader with SIGSTOP, then resume it.
+- pause a random node or the leader with SIGSTOP, then resume it;
+- skew the wall clock of one node, a majority or all nodes, then reset it.
+  Each operation picks one kind of skew for all of its target nodes: a jump
+  forward or backward (5 seconds to 1 day) or a drift (a clock running at 0.5,
+  2 or 10 times real speed). Each target node draws its own size or rate.
+
+**Clock fault.** `jepsen.nemesis.time` sets a node's clock with
+`clock_settime`. That does not work here, because the node containers share the
+host kernel's wall clock: setting it in one container would skew every node and
+the control container at once. Linux time namespaces only offset the monotonic
+and boot clocks. So the node image installs Debian's `faketime`, and the `api`
+process starts with `LD_PRELOAD` set to libfaketime. The environment also has
+`FAKETIME_TIMESTAMP_FILE=/opt/es/faketime.rc`, which libfaketime re-reads on
+every call because of `FAKETIME_NO_CACHE=1`. The nemesis changes the clock by
+rewriting that file (`+3600`, `-60`, `+0 x2`, and `+0 x1` to reset), so the
+process does not restart. `FAKETIME_DONT_FAKE_MONOTONIC=1` leaves the monotonic
+clock real: election timeouts keep working, and the fault is that nodes
+disagree about the time of day. The final heal resets every clock before the
+settle period and the final reads.
 
 Five more partition shapes are available. They are meant for the five-node
 cluster, where they separate quorums in ways that three nodes cannot. They are
@@ -78,14 +96,22 @@ These come from `vision.md`:
   nodes.
 - Publishing with the same `es-id` again is idempotent.
 
+These claims are checked while clocks jump and drift too: wall-clock skew must
+not lose an acknowledged write or change the order on any node. The cluster must
+also elect a leader and answer every final read after the skew stops. A node
+that cannot answer makes the verdict `UNKNOWN`.
+
 "At most one leader commits per term" is not checked. The harness records no
 term and no leader history: it samples the metrics only to find a leader or to
 wait for one, and the read API shows no log indexes. Checking it needs the term
 of each committed entry, or a periodic sample of every node's metrics saved in
 the history.
 
-It makes no claim about reads during faults, writes that bypass consensus,
-membership changes or clock behaviour. See the follow-up issues below.
+It makes no claim about reads during faults, writes that bypass consensus or
+membership changes. The workload sets no TTLs and no ISO-8601 durations, so the
+claims that TTL expiry is identical on every node under skew, and that durations
+are parsed the same way on every node, are not checked. They remain open.
+See the follow-up issues below.
 
 ## How to run it
 
@@ -101,8 +127,8 @@ just jepsen-down     # remove the containers when you are finished
 
 The second argument of `just jepsen` is the node count, 3 (the default) or 5.
 The third is a comma-separated list of faults; the default is
-`partition,kill,pause`. The fault names are `partition`, `kill`, `pause`,
-`two-three`, `ring`, `isolate-leader`, `isolate-leader-follower` and `bridge`.
+`partition,kill,pause,clock`. The fault names are `partition`, `kill`, `pause`,
+`clock`, `two-three`, `ring`, `isolate-leader`, `isolate-leader-follower` and `bridge`.
 
 ```sh
 just jepsen 300 5                                  # five nodes, the default faults
@@ -289,6 +315,11 @@ Still unverified:
   path because the primary key on `es_events.id` makes a stored duplicate
   impossible. The runs prove that the checker reports a repeated id. They do
   not prove that the cluster ignores a retried es-id.
+- The clock fault has not been run. Unchecked: that the libfaketime path link
+  resolves on both architectures, and that the `api` binary's clock reads reach
+  libfaketime. Look for `clock` bands in the plots and for skewed timestamps in
+  `n*/api.log`.
+- TTL expiry and ISO-8601 durations under skew (see above).
 
 The pinned Jepsen version is in `project.clj`.
 
@@ -296,7 +327,6 @@ The pinned Jepsen version is in `project.clj`.
 
 These are tracked as issues under `issues/`:
 
-- `jepsen-clock-skew-nemesis`
 - `jepsen-membership-changes`
 - `jepsen-large-payloads`
 - `jepsen-checkpoint-catch-up`

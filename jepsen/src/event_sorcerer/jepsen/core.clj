@@ -1,10 +1,11 @@
 (ns event-sorcerer.jepsen.core
   "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and
-  event-sorcerer.jepsen.nemesis, and the checks in event-sorcerer.jepsen.checker. Run it with
-  `just jepsen`."
+  event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis, and the checks in
+  event-sorcerer.jepsen.checker. Run it with `just jepsen`."
   (:require [clojure.string :as str]
             [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
+            [event-sorcerer.jepsen.clock :as es-clock]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
             [event-sorcerer.jepsen.nemesis :as es-nemesis]
@@ -15,7 +16,7 @@
             [jepsen.os :as os]
             [jepsen.tests :as tests]))
 
-(def default-faults #{:partition :kill :pause})
+(def default-faults #{:partition :kill :pause :clock})
 
 (def known-faults (into default-faults es-nemesis/shapes))
 
@@ -50,6 +51,7 @@
         ;; downloads an x86_64 bitflip binary onto every node even when that fault is disabled.
         pkg (nc/compose-packages [(nc/partition-package fault-opts)
                                   (nc/db-package fault-opts)
+                                  (es-clock/clock-package fault-opts)
                                   (es-nemesis/package fault-opts)])]
     (merge tests/noop-test
            opts
