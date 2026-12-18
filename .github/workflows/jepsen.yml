@@ -57,7 +57,7 @@ jobs:
       NODE_COUNT: ${{ inputs.node_count || '3' }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       # Anonymous Docker Hub pulls from a shared GitHub runner IP hit the rate
       # limit (HTTP 429) and fail the buildx setup. Logging in counts the pulls
       # against this account instead. A secret is empty on a fork PR, so the
@@ -65,12 +65,12 @@ jobs:
       # holds the secret because a step's `if` cannot read `secrets`.
       - name: Log in to Docker Hub
         if: ${{ env.DOCKERHUB_TOKEN != '' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@v3
-      - uses: extractions/setup-just@v2
+      - uses: docker/setup-buildx-action@v4
+      - uses: extractions/setup-just@v4
       - name: Check the time limit
         run: |
           case "$TIME_LIMIT" in
@@ -120,7 +120,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: jepsen-store
           path: jepsen/store
