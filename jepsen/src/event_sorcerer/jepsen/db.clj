@@ -48,6 +48,7 @@
     (concat
      ["--storage-root" data-dir
       "--http-addr" (str node ":" config/port)
+      "--max-bundle-bytes" (str config/max-bundle-bytes)
       "--group" (str config/group ":" (str/join "," (map peer-url peers)))]
      (when (= node config/bootstrap-node)
        ["--bootstrap-group" (str config/group "=" bundle-path)]))))

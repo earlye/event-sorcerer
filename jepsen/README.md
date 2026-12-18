@@ -168,7 +168,57 @@ docker compose -f jepsen/docker-compose.yml exec control lein run test --help
 ```
 
 The options that this project adds are `--node-count`, `--faults`,
-`--nemesis-interval`, `--rate` and `--settle-time`.
+`--nemesis-interval`, `--rate`, `--settle-time` and `--large-payloads`.
+
+### Large payloads
+
+`--large-payloads` is off by default. With it, about 5% of the writes carry a
+large body, mixed in with the normal small writes and running under the same
+faults. Every node is started with `--max-bundle-bytes 2097152` (2 MiB), with or
+without the flag, so that the test knows the limit. The server's own default is
+64 MiB, which is too large to send within a Jepsen timeout. A large write picks
+one of these body sizes:
+
+- 2 MiB minus 4 KiB: within the limit. The limit applies to the bundle, which is
+  the body plus the envelope headers, and a body at the limit is refused with a
+  400, so the test keeps 4 KiB of headroom.
+- 600 KiB: above 512 KiB.
+- 2 MiB plus 1 byte, and 2 MiB plus 64 KiB: over the limit. The server answers
+  413 before it proposes anything, and the client records the write as a `:fail`
+  with the error `:too-large`.
+
+A body is the id, a colon, and `x` repeated up to the chosen length, so the
+checker can verify a read-back body from the id alone. For large writes the
+client adds 5 ms per KiB of body to the usual attempt timeout, and 15 ms per
+KiB to the write deadline.
+
+On every run, with or without the flag, the checker requires that:
+
+- an over-limit write is never acknowledged and never appears on any node
+  (without large writes there is nothing to check);
+- every entry that a node returns has the body length that the client sent,
+  with only filler after the id, so an acknowledged large write reads back
+  byte for byte. This also covers small bodies.
+
+Only with the flag, the checker also requires that an over-limit write ends as
+a `:fail` with `:too-large` or `:no-leader` (the server proposes nothing in
+either case; `:no-leader` means the deadline expired with no leader), and that
+an indeterminate one makes the result `:unknown`. It also requires that an
+in-limit large write is never refused with `:too-large` or `:client-error`, and
+that at least one in-limit large write is acknowledged (otherwise the result is
+`:unknown`).
+
+The checks on order, loss and duplicates are the same as without the flag.
+
+With the flag, the test may fail until the issue
+`append-entries-timeout-ignores-payload-size` is fixed. openraft times each
+append-entries call out after one heartbeat (100 ms), and a large entry can take
+longer than that to send and decode, so a follower can stay behind and
+acknowledged writes may stall or time out. A failure with large payloads and a
+healthy run without them points at that issue.
+
+Without the flag, the default run sends the same writes as before. Only the node
+limit (`--max-bundle-bytes`) and the final-read timeout changed.
 
 ## Running it from CI
 
@@ -220,7 +270,8 @@ points to the newest one. In it:
 A verdict of `UNKNOWN` means one of three things: some node never answered its
 final read, no write was acknowledged, or too many writes failed or were
 indeterminate. In the last case the checks covered only a small share of the
-writes.
+writes. With `--large-payloads`, `UNKNOWN` also results when an over-limit write
+was indeterminate or no in-limit large write was acknowledged.
 
 The limit is `--max-unacknowledged-share` (default 0.75). It is compared with
 the share of completed writes that ended as `:fail` or `:info`, and a value of 1
@@ -328,7 +379,6 @@ The pinned Jepsen version is in `project.clj`.
 These are tracked as issues under `issues/`:
 
 - `jepsen-membership-changes`
-- `jepsen-large-payloads`
 - `jepsen-checkpoint-catch-up`
 - `jepsen-bypass-optional-consensus-writes`
 - `jepsen-read-linearizability-during-faults`
