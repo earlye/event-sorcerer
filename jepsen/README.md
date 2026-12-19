@@ -80,9 +80,11 @@ A separate `:progress` check requires that after every partition heal, some
 write is acknowledged within 60 seconds. A heal that comes less than 60 seconds
 before the last write attempt is not assessed. The check is `:unknown` when
 partitions healed but none could be assessed, so use a time limit longer than
-60 seconds with partitions. Faults that overlap a heal, such as a node that is
-still killed, can delay progress and fail this check; read `history.txt` before
-treating a failure as a bug.
+60 seconds with partitions. A heal at which a majority of the nodes are still
+paused or killed is not assessed either, because no write can be acknowledged
+until enough of them come back. A minority of paused or killed nodes can still
+delay progress and fail this check; read `history.txt` before treating a
+failure as a bug.
 
 The check detects a cluster that never recovers, not one that is slow to
 recover. The nemesis starts a new fault about every 8 seconds, and the check

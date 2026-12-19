@@ -194,6 +194,12 @@
   [{:process :nemesis :type :info :f f :time t}
    {:process :nemesis :type :info :f f :time (inc t)}])
 
+(defn node-fault
+  "The completion that the nemesis logs for an operation `f` that paused, resumed, killed or
+  started the nodes in `outcomes`, a map of node to outcome."
+  [f t outcomes]
+  [{:process :nemesis :type :info :f f :time t :value outcomes}])
+
 (defn timed-write
   "A write that is invoked at `invoke-t` and, when `ok-t` is not nil, acknowledged at `ok-t`."
   [invoke-t ok-t]
@@ -218,22 +224,47 @@
     (let [h (concat (nemesis-heal :stop-partition (* 10 sec))
                     (timed-write (* 15 sec) (* 16 sec))
                     (timed-write (* 100 sec) nil))
-          r (checker/check-progress h)]
+          r (checker/check-progress h 3)]
       (is (true? (:valid? r)))
       (is (= 1 (:heals-assessed r)))))
   (testing "a heal with no acknowledged write in the window is stalled"
     (let [h (concat (nemesis-heal :stop-partition (* 10 sec))
                     (timed-write (* 15 sec) nil)
                     (timed-write (* 100 sec) (* 101 sec)))
-          r (checker/check-progress h)]
+          r (checker/check-progress h 3)]
       (is (false? (:valid? r)))
       (is (= 1 (count (:stalled-heals-at-ns r))))))
   (testing "a heal too close to the end is not assessed, so the result is unknown"
     (let [h (concat (nemesis-heal :stop-partition (* 50 sec))
                     (timed-write (* 60 sec) (* 61 sec)))
-          r (checker/check-progress h)]
+          r (checker/check-progress h 3)]
       (is (= :unknown (:valid? r)))
       (is (= 1 (:heals r)))
       (is (= 0 (:heals-assessed r)))))
   (testing "a history with no heals is valid"
-    (is (true? (:valid? (checker/check-progress (timed-write (* 1 sec) (* 2 sec))))))))
+    (is (true? (:valid? (checker/check-progress (timed-write (* 1 sec) (* 2 sec)) 3)))))
+  (testing "a heal while a majority of the nodes are paused is not assessed"
+    (let [h (concat (node-fault :pause (* 5 sec) {"n1" :paused "n2" :paused})
+                    (nemesis-heal :stop-partition (* 10 sec))
+                    (timed-write (* 15 sec) nil)
+                    (timed-write (* 100 sec) (* 101 sec)))
+          r (checker/check-progress h 3)]
+      (is (= :unknown (:valid? r)))
+      (is (= 0 (:heals-assessed r)))))
+  (testing "a heal while a minority of the nodes are killed is assessed"
+    (let [h (concat (node-fault :kill (* 5 sec) {"n1" :killed})
+                    (nemesis-heal :stop-partition (* 10 sec))
+                    (timed-write (* 15 sec) nil)
+                    (timed-write (* 100 sec) (* 101 sec)))
+          r (checker/check-progress h 3)]
+      (is (false? (:valid? r)))
+      (is (= 1 (:heals-assessed r)))))
+  (testing "a heal after the paused nodes resumed is assessed"
+    (let [h (concat (node-fault :pause (* 5 sec) {"n1" :paused "n2" :paused})
+                    (node-fault :resume (* 8 sec) {"n1" :resumed "n2" :resumed})
+                    (nemesis-heal :stop-partition (* 10 sec))
+                    (timed-write (* 15 sec) nil)
+                    (timed-write (* 100 sec) (* 101 sec)))
+          r (checker/check-progress h 3)]
+      (is (false? (:valid? r)))
+      (is (= 1 (:heals-assessed r))))))

@@ -287,16 +287,48 @@
        sort
        vec))
 
-(defn check-progress
-  "After every heal, some write must be acknowledged within `progress-window-ns`. A heal that is
-  too close to the end of the load to give the window its full length is not assessed. The result
-  is :unknown when heals happened but none could be assessed."
+(defn node-fault-events
+  "The completions of the nemesis operations that pause, resume, kill or start nodes, in time
+  order. A completion carries a map of node to outcome, such as {\"n1\" :paused}; an invocation
+  carries the target, such as :primaries, and is left out."
   [history]
-  (let [writes      (filter #(= :write (:f %)) history)
-        last-invoke (reduce max 0 (map :time (filter invoke? writes)))
-        ok-times    (mapv :time (filter ok? writes))
-        heals       (heal-times history)
-        assessable  (filter #(<= (+ % progress-window-ns) last-invoke) heals)
+  (->> history
+       (filter #(and (= :nemesis (:process %))
+                     (#{:pause :resume :kill :start} (:f %))
+                     (map? (:value %))))
+       (sort-by :time)))
+
+(defn nodes-down-at
+  "The nodes that are paused or killed at time `t`, according to the completions in `events`."
+  [events t]
+  (let [nodes-with (fn [outcome value] (keep (fn [[n o]] (when (= outcome o) n)) value))]
+    (->> events
+         (take-while #(<= (:time %) t))
+         (reduce (fn [down {:keys [f value]}]
+                   (case f
+                     :pause  (into down (map (fn [n] [:paused n])) (nodes-with :paused value))
+                     :resume (apply disj down (map (fn [n] [:paused n]) (nodes-with :resumed value)))
+                     :kill   (into down (map (fn [n] [:killed n])) (nodes-with :killed value))
+                     :start  (apply disj down (map (fn [n] [:killed n]) (nodes-with :started value)))))
+                 #{})
+         (map second)
+         set)))
+
+(defn check-progress
+  "After every heal, some write must be acknowledged within `progress-window-ns`. A heal is not
+  assessed when it is too close to the end of the load to give the window its full length, or when
+  more than a minority of the `node-count` nodes are still paused or killed at the heal, because
+  no write can be acknowledged until enough of them come back. The result is :unknown when heals
+  happened but none could be assessed."
+  [history node-count]
+  (let [writes       (filter #(= :write (:f %)) history)
+        last-invoke  (reduce max 0 (map :time (filter invoke? writes)))
+        ok-times     (mapv :time (filter ok? writes))
+        heals        (heal-times history)
+        fault-events (node-fault-events history)
+        quorum-down? (fn [h] (> (count (nodes-down-at fault-events h)) (quot (dec node-count) 2)))
+        assessable   (filter #(and (<= (+ % progress-window-ns) last-invoke) (not (quorum-down? %)))
+                             heals)
         stalled     (remove (fn [h] (some #(and (> % h) (<= % (+ h progress-window-ns))) ok-times))
                             assessable)]
     {:valid?              (cond (seq stalled) false
@@ -310,5 +342,5 @@
   "A jepsen.checker/Checker for check-progress."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (check-progress history))))
+    (check [_ test history _opts]
+      (check-progress history (count (:nodes test))))))
