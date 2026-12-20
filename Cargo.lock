@@ -801,7 +801,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "eaux-sql-builder"
 version = "0.0.1-alpha.1"
-source = "git+https://github.com/earlye/eaux.git?rev=67417bbe2d1844e3f9a2065520bf73ba2210f1c8#67417bbe2d1844e3f9a2065520bf73ba2210f1c8"
+source = "git+https://github.com/earlye/eaux.git?branch=main#67651c688276ee5da8fa88146c1dfdf9ad1b1847"
 
 [[package]]
 name = "either"
