@@ -1,0 +1,33 @@
+[package]
+name = "api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP and WebSocket server binary that hosts an event-sorcerer instance."
+publish = false
+
+[dependencies]
+event-sorcerer-sdk = { path = "../event-sorcerer-sdk" }
+event-sorcerer-sdk-metrics = { path = "../event-sorcerer-sdk-metrics" }
+openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
+axum = { version = "0.7", features = ["ws"] }
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+reqwest = { version = "0.12", features = ["json"] }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2", features = ["serde"] }
+wildmatch = "2.7.0"
+futures = "0.3"
+tungstenite = "0.24"
+
+[dev-dependencies]
+tempfile = "3"
+tokio-tungstenite = "0.24"

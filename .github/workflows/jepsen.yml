@@ -1,0 +1,128 @@
+name: Jepsen
+
+# Safety test: a three- or five-node Docker cluster, faults, and a checker. It
+# runs on every push to a pull request (three nodes), and on demand. See
+# jepsen/README.md. Do not make this a required check, and do not add it to
+# ci.yml: a run takes the time limit plus a long first Docker build.
+#
+# Start it with:
+#   gh workflow run jepsen.yml -f time_limit=600
+#   gh workflow run jepsen.yml -f node_count=5
+#   gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
+on:
+  workflow_dispatch:
+    inputs:
+      time_limit:
+        description: Seconds of load and faults
+        type: string
+        default: "600"
+      node_count:
+        description: Cluster size, 3 or 5. Five nodes are untested on the standard runner; use runner_group if runs stall.
+        type: string
+        default: "3"
+      runner_group:
+        description: Runner group to use. Empty means GitHub-hosted runners.
+        type: string
+        default: ""
+      runner_labels:
+        description: 'Runner labels as a JSON array, for example ["self-hosted","x64"]'
+        type: string
+        default: '["ubuntu-latest"]'
+  # Every push to a pull request runs it with the default 600 second limit
+  # (the inputs are empty then).
+  pull_request:
+
+# A newer push to the same PR cancels the run in progress, because the older
+# run tests a commit that is no longer the head. Manual runs are never cancelled.
+concurrency:
+  group: jepsen-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  jepsen:
+    # With a runner group: the group plus the labels. Without: the labels
+    # alone. On a pull request the inputs are empty, so this falls back to
+    # ubuntu-latest. The labels input is a JSON array, because the expression
+    # language has no function that splits a comma-separated string.
+    runs-on: ${{ inputs.runner_group != '' && fromJSON(format('{0}"group":{1},"labels":{2}{3}', '{', toJSON(inputs.runner_group), inputs.runner_labels || '["ubuntu-latest"]', '}')) || fromJSON(inputs.runner_labels || '["ubuntu-latest"]') }}
+    # Actions expressions have no arithmetic, so the timeout cannot be computed
+    # from time_limit. 120 minutes is the cap: it covers the first Docker build,
+    # the cluster start, the settle time and a time_limit of up to about an hour.
+    timeout-minutes: 120
+    env:
+      TIME_LIMIT: ${{ inputs.time_limit || '600' }}
+      NODE_COUNT: ${{ inputs.node_count || '3' }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      # Anonymous Docker Hub pulls from a shared GitHub runner IP hit the rate
+      # limit (HTTP 429) and fail the buildx setup. Logging in counts the pulls
+      # against this account instead. A secret is empty on a fork PR, so the
+      # step is skipped there and the pulls stay anonymous. The job-level env
+      # holds the secret because a step's `if` cannot read `secrets`.
+      - name: Log in to Docker Hub
+        if: ${{ env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - uses: extractions/setup-just@v4
+      - name: Check the time limit
+        run: |
+          case "$TIME_LIMIT" in
+            ''|*[!0-9]*) echo "time_limit must be a whole number of seconds" >&2; exit 1 ;;
+          esac
+      - name: Check the node count
+        run: |
+          case "$NODE_COUNT" in
+            3|5) ;;
+            *) echo "node_count must be 3 or 5" >&2; exit 1 ;;
+          esac
+      # The nodes' iptables is the legacy one, and it needs the host kernel's
+      # filter table. A fresh GitHub-hosted runner has not loaded the module,
+      # which made the nemesis fail with "Table does not exist".
+      - name: Load the iptables kernel modules
+        run: sudo -n modprobe -a ip_tables iptable_filter || echo "could not load the iptables modules; continuing"
+      # Exit codes of `just jepsen`. Every nonzero code fails this step and
+      # so the job:
+      #   0    PASS.
+      #   1    FAIL: a check found a violation.
+      #   2    UNKNOWN: a check could not decide, such as a node with no
+      #        final read. Nothing was verified, so this is not a pass.
+      #   3    the cluster did not start, or the ssh key setup failed.
+      #   255  the test crashed (the recipe also maps a lein load error to this).
+      - name: Run Jepsen
+        run: just jepsen "$TIME_LIMIT" "$NODE_COUNT"
+      - name: Stop the cluster
+        if: always()
+        run: just jepsen-down
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Jepsen"
+            echo
+            echo "Time limit: ${TIME_LIMIT} s, nodes: ${NODE_COUNT}"
+            echo
+            if [ -f jepsen/store/latest/results.edn ]; then
+              echo '```'
+              # The top-level verdict is the only :valid? at one-space indent.
+              grep -E '^ :valid\?' jepsen/store/latest/results.edn
+              grep -E ':writes-acknowledged' jepsen/store/latest/results.edn
+              echo '```'
+            else
+              echo "No results.edn was written. The test did not finish."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: jepsen-store
+          path: jepsen/store
+          retention-days: 14
+          if-no-files-found: warn

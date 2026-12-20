@@ -1,0 +1,17 @@
+[package]
+name = "event-sorcerer-query-graphql"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GraphQL-subset query language that filters and selects fields from JSON entries."
+publish = false
+
+# The reference query language: a GraphQL subset that filters and selects
+# fields from one JSON entry. It must not depend on `api`, the SDK, the wire
+# crate or the RAFT layer, so that someone who dislikes this language can fork
+# `api` and plug in another. See docs/adr/0028-query-filter-grammar-is-a-graphql-subset.md.
+[dependencies]
+graphql-parser = "0.4"
+serde_json = "1"

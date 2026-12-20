@@ -1,0 +1,31 @@
+[package]
+name = "event-sorcerer-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embeddable event-sorcerer engine: RAFT-replicated windowed event store, projections and routes."
+publish = false
+
+[dependencies]
+event-sorcerer-wire = { path = "../event-sorcerer-wire" }
+openraft = { version = "0.9.24", features = ["serde", "storage-v2", "generic-snapshot-data"] }
+turso_core = { git = "https://github.com/earlye-forks/turso.git" }
+eaux-sql-builder = { git = "https://github.com/earlye/eaux.git", rev = "67417bbe2d1844e3f9a2065520bf73ba2210f1c8" }
+uuid = { version = "1", features = ["v7", "serde"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+url = { version = "2", features = ["serde"] }
+axum = "0.7"
+bincode = "=1.3.3"
+bytes = { version = "1", features = ["serde"] }
+futures = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

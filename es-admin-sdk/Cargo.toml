@@ -1,0 +1,32 @@
+[package]
+name = "es-admin-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Admin UI for event-sorcerer as a mountable axum router, built on the client SDK."
+publish = false
+
+# The admin UI as a mountable router. It reaches an event-sorcerer instance through
+# `event-sorcerer-client-sdk` (the WebSocket) plus plain HTTP reads, as any other client does,
+# and never depends on the engine.
+[dependencies]
+event-sorcerer-client-sdk = { path = "../event-sorcerer-client-sdk" }
+event-sorcerer-wire = { path = "../event-sorcerer-wire" }
+reqwest = "0.12"
+serde_json = "1"
+uuid = { version = "1", features = ["v7"] }
+futures = "0.3"
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1.37", features = ["rt", "sync", "time", "macros"] }
+handlebars = "6"
+serde = { version = "1", features = ["derive"] }
+form_urlencoded = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio-tungstenite = "0.24"

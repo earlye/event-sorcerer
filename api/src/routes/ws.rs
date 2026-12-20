@@ -1,0 +1,2107 @@
+//! `GET /ws/v1`: one WebSocket per client, carrying publishes and subscriptions for every group
+//! that this instance holds. See `docs/adr/0012-one-multiplexed-websocket-per-client.md`.
+//!
+//! # Wire format
+//!
+//! Each binary message is exactly one MIME document of
+//! `docs/adr/0011-checkpoints-stream-as-mime-documents.md` (`event_sorcerer_wire::document`),
+//! `Content-Length` included. A text message is answered with an `error` and otherwise ignored,
+//! because event bodies can be arbitrary bytes. Control travels in `es-meta-` headers:
+//!
+//! - `es-meta-op` names the operation.
+//! - `es-meta-sub` is a subscription id, and `es-meta-req` a publish request id. The client
+//!   chooses both.
+//! - `es-meta-group` is the group that a request is for.
+//! - `es-meta-kind` says what a subscription is for: `events` or `projections` (ADR 0017).
+//! - `es-meta-topic` is the topic that a subscription is for. Without it, the subscription covers
+//!   the events of every topic in the group. A projection type's rows come only from a
+//!   `projections` subscription that names the type.
+//! - `es-meta-consumer` is the **consumer**, a UUID that the client chooses, that an `events`
+//!   subscription reads as (CONTEXT.md, Consumer). A `projections` subscription does not use it.
+//! - `es-meta-since`, `es-meta-until` and `es-meta-length` bound a subscription, with the values
+//!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
+//! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
+//!   entry `since`, rather than after the whole entry.
+//!
+//! The client sends:
+//!
+//! - `subscribe`, with `es-meta-sub`, `es-meta-group`, `es-meta-kind`, `es-meta-consumer` when
+//!   the kind is `events`, and optionally `es-meta-topic` and the bounds. A subscribe without
+//!   `es-meta-kind`, with a value other than `events` or `projections` in it, with `events` and
+//!   no `es-meta-consumer` or one that is not a UUID, with `projections` and no `es-meta-topic`,
+//!   or with `projections` and a topic that the registry does not list and that cannot name a
+//!   projection type, is `malformed`.
+//! - `unsubscribe`, with `es-meta-sub`. The server answers with `end`.
+//! - `publish`, with `es-meta-req` and `es-meta-group`. Its other headers and its body are what a
+//!   `POST /events/v1/{group}` request carries: one event's `es-*` headers, or a `Content-Type`
+//!   that names the bundle envelope and its boundary. The body may be at most `max_bundle_bytes`.
+//!
+//! The server sends:
+//!
+//! - One document per delivered event: the envelope headers that the topic reads return, with
+//!   the event's own position appended to `es-positions` and `es-hop-count` set (to `0` when the
+//!   publisher set none); then `es-meta-log-index`, `es-meta-part`, `es-meta-ingested-at`,
+//!   `es-meta-delete-after` (absent when the event is never evicted) and `es-meta-sub`; then the
+//!   event's body.
+//! - `published`, with `es-meta-req` and `es-meta-group`, whose `Content-Type` and body are those
+//!   of the `POST /events/v1/{group}` response. It also carries `es-meta-leader` and
+//!   `es-meta-voters`, the origins of the advertised base URLs of the group's leader (absent while none is
+//!   known) and of its voting members, as the HTTP responses of a group's routes do (CONTEXT.md,
+//!   `es-meta-` headers).
+//! - `current-rows`, with `es-meta-sub`, on a projection subscription only: a pass of the current
+//!   rows starts, ending at the next `caught-up` (or cut short by another `current-rows`); see
+//!   below for how the client applies it.
+//! - `caught-up`, with `es-meta-sub`: the history is done, and live events follow.
+//! - `end`, with `es-meta-sub`: the subscription reached a bound, or the client unsubscribed.
+//!   Nothing more is sent for it.
+//! - `error`, with `es-meta-code`, the `es-meta-sub` or `es-meta-req` that it is about (if the
+//!   request carried one), and a `text/plain` message as its body. It ends that subscription or
+//!   request only; the connection stays open. The codes are listed on [`Code`]. An `error` that
+//!   answers a publish for a group that this instance runs also carries `es-meta-group`,
+//!   `es-meta-leader` and `es-meta-voters`. Delivered events do not carry them, and neither does
+//!   the 101 response that opens the connection.
+//!
+//! A message larger than `max_bundle_bytes` plus [`document::MAX_HEADER_BYTES`] closes the
+//! connection with close code 1009, because the WebSocket layer refuses it before any document is
+//! read. If the connection's publish task fails, the connection is closed with close code 1011.
+//!
+//! # Subscriptions
+//!
+//! Connecting delivers nothing; only the events of the subscriptions that a client opens are
+//! sent. A subscription's cursor is a position in the group log, so it moves past events of other
+//! topics too. History is read from the store a page at a time, only as fast as the socket takes
+//! it. When a read finds nothing more, the server sends `caught-up`, and from then on reads again
+//! whenever `last_applied` moves in the group's openraft metrics. Which events are delivered is
+//! decided by the subscription's delivery stage ([`stage`]).
+//!
+//! A subscription to events starts after its consumer's position: the row for `es-meta-consumer`
+//! in the reserved projection type `es.consumers`, as this member has applied it, read as if it
+//! had been sent as `es-meta-since` and `es-meta-since-part`. A consumer with no row starts at
+//! the start of the log. `apply()` raises the row to the position of each event that the
+//! consumer acks, and only ever raises it
+//! (`docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md`). An `es-meta-since`
+//! overrides where this one subscription starts, and does not move the stored position. `until`
+//! and `length` bound the subscription as usual. Several subscriptions may share a consumer, and
+//! the server does not lock it. Delivery is at least once: when the serving member has not yet
+//! applied the consumer's latest acks, the subscription starts before events that the consumer
+//! has already acked.
+//!
+//! The first bound reached ends the subscription with `end`: `until` (a log index, inclusive, or
+//! an RFC 3339 time), or `length` events delivered. A time `until` is compared with each event's
+//! `es-ingested-at`, which the leader stamps before the entry commits. It ends the subscription
+//! at the first event stamped after it, or at its deadline, whichever comes first. The deadline
+//! is when this instance's clock passes `until` plus `until_grace` (`--ws-until-grace`).
+//! At the deadline, the server reads once more, at least up to the `last_applied` of that moment,
+//! sends the events stamped at or before `until`, and then sends `end`. Without the deadline, a
+//! subscription on a quiet topic would wait for an event that never comes. The grace period gives
+//! an event that was stamped just before `until` time to commit, and covers a leader clock that
+//! runs behind this one; an event that takes longer, or a larger clock difference, can still be
+//! missed. A grace of zero ends the subscription as soon as the clock passes `until`. A
+//! subscription whose deadline has already passed when it starts ends right after its history,
+//! with no `caught-up`. The server turns the deadline into a timer once, when the subscription
+//! starts, so a change to the wall clock after that does not move it.
+//!
+//! A subscription that falls more than `subscription_lag_limit` events behind after `caught-up`
+//! is sent `error` with code `lagged`, and is dropped. The error carries an `es-meta-log-index`
+//! and `es-meta-part`: those of the last event delivered or, if none was, where the subscription
+//! started (a `since` without `es-meta-since-part` gives part 4294967295, which means after the
+//! whole entry). Both are absent only when the subscription started at the start of the log and
+//! delivered nothing. The client resumes by subscribing with those values as `es-meta-since` and
+//! `es-meta-since-part`, because the last event delivered can be partway through an entry. Lag is
+//! measured only when a live read returns a full page of [`PAGE`] events, so a subscription fewer
+//! than [`PAGE`] events behind is never dropped, whatever the limit.
+//!
+//! # Projection types
+//!
+//! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
+//! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
+//! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`. The
+//! server attaches the subscription to the group's live feed of applied projection writes first,
+//! then sends `current-rows`, then the current rows in `es-id` order, a page at a time. After
+//! each page it sends the writes that the feed holds for rows already sent, and drops those for
+//! rows still to come, which a later page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
+//! sent as a document shaped like the `projection-entry.upserted` that wrote it
+//! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
+//! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;
+//! each carries `es-meta-sub`. Documents for a bypassed write also carry `es-consensus: bypass`
+//! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). For a row or an upsert
+//! it is one of the stored headers; for a delete it is added as its own header. The leader
+//! announces a bypassed write after it stores it, and each follower announces it after storing
+//! the leader's push. A row can arrive more than once, from the current rows and from the
+//! feed. The client applies each document in the order it arrives, and skips an upsert whose
+//! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
+//! The registry type, `es.topics`, works the same way: each `topic.created`, `topic.changed` and
+//! topic auto-create is sent as an upsert of the topic's row, at the index of the entry that made
+//! it, so two such writes in one entry share an index.
+//!
+//! The documents from a `current-rows` to the next `caught-up` replace the client's copy, by mark
+//! and sweep. On `current-rows`, the client marks every row it holds as unconfirmed, but keeps
+//! them. Every upsert confirms its row, including one that the client skips because its
+//! `es-source-index` is lower; a delete removes its row. On `caught-up`, the client drops every row
+//! that is still unconfirmed. A second `current-rows` before `caught-up` marks every row again,
+//! because the server has started the current rows over. A row that the server never sends again,
+//! such as one deleted while the subscriber was behind, or one whose delete the server dropped
+//! because it came before that row's page, stays unconfirmed and is dropped. If an `error` or `end`
+//! arrives before `caught-up`, the pass is abandoned: the client must not sweep, and a new
+//! subscription's `current-rows` marks every row again.
+//!
+//! A delete leaves a tombstone in the type's table, which keeps the delete's `es-source-index`,
+//! so the server refuses a stale upsert that arrives after it. The current rows leave tombstones
+//! out, so a subscriber hears of a delete from the feed, or else from the row's absence from the
+//! next current rows. A delete is sent even for an entity that the subscriber never received,
+//! because a delete of an id with no row leaves a tombstone too. A type whose tombstone TTL is
+//! `PT0S` keeps no tombstones: a delete that wins the guard removes the row, and is sent all the
+//! same.
+//!
+//! A row that passes its type's TTL becomes a tombstone when a projection TTL chunk runs, or is
+//! deleted when the type keeps no tombstones. Either way it is sent as an ordinary delete, with
+//! the row's own `es-source-index` and `es-deleted-by` set to `bundle::ES_TTL_TIME_CHECK`
+//! (ADR 0018, ADR 0023). A tombstone that passes the type's tombstone TTL is deleted and not
+//! sent, because a subscriber never holds tombstones.
+//!
+//! A subscriber that misses a delete because the feed overflowed, whether the delete came from a
+//! projector or from expiry, is sent the current rows again, and drops the deleted row then,
+//! because that row is not among the current rows.
+//!
+//! A `projections` subscribe sets up a row subscription even when the member does not know the
+//! type yet (it has not applied the type's `topic.created`, or no one has created the type). It
+//! sends `current-rows`, no rows, then `caught-up`, then the type's writes once they apply (ADR
+//! 0017). In a group whose first application entry did not declare the topic registry, no
+//! projection type can ever be created, so such a subscription sends `current-rows`,
+//! `caught-up`, and then nothing, and never ends by itself.
+//!
+//! The feed carries the group's projection writes of every type. The server reads it after each
+//! page of current rows, and then as writes arrive. A subscription that falls more than
+//! `PROJECTION_FEED_CAPACITY` of them behind between two of those reads, or whose member
+//! installs a checkpoint, is sent `current-rows`, the current rows again, then `caught-up` again.
+//! If that happens while the current rows are being sent, the `caught-up` of the pass that was
+//! cut short is never sent. There is no upsert history to replay instead (ADR 0010 decision 2).
+//!
+//! A `subscribe` that reuses the id of a subscription still open ends both, with one `error` of
+//! code `sub-in-use`, so that an `error` always ends what it names.
+//!
+//! Each connection submits its publishes one at a time, in the order that they arrive, on a task
+//! of its own, so a slow commit does not hold up deliveries. Publishes on one connection therefore
+//! commit in the order sent. A client that needs more throughput can bundle events into one
+//! publish, open another connection, or use `POST /events/v1/{group}`, which runs requests in
+//! parallel. There is no ordering between connections, nor between `POST` requests.
+//!
+//! # Wrong kind
+//!
+//! A subscription whose stated kind contradicts its topic ends with an `error` of code
+//! `wrong-kind`: an `events` subscription to a projection type, or a `projections` subscription
+//! to an event topic. A `subscribe` is refused that way when the member's registry already lists
+//! the topic as the other kind; a topic that the registry does not list contradicts neither kind.
+//! An open subscription ends that way when the member applies a registry write that makes its
+//! topic the other kind, such as a `topic.created`, or a topic auto-create when an event is
+//! published to a topic that the registry does not list.
+//!
+//! Each connection attaches to the live feed of each group that it has topic subscriptions in,
+//! and passes each registry write on it to those subscriptions; each checks the write against
+//! its own topic and kind. A checkpoint install, a connection that falls more than
+//! `PROJECTION_FEED_CAPACITY` writes behind the feed, or a registry write that cannot be read,
+//! can hide registry writes, so after any of them every topic subscription of the group looks
+//! its topic up in the registry again.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::close_code;
+use axum::extract::ws::CloseFrame;
+use axum::extract::ws::Message;
+use axum::extract::ws::WebSocket;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::Router;
+use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::document;
+use event_sorcerer_sdk::bundle::document::write_document;
+use event_sorcerer_sdk::bundle::document::Document;
+use event_sorcerer_sdk::bundle::socket::CODE;
+use event_sorcerer_sdk::bundle::socket::CONSUMER;
+use event_sorcerer_sdk::bundle::socket::DELETE_AFTER;
+use event_sorcerer_sdk::bundle::socket::GROUP;
+use event_sorcerer_sdk::bundle::socket::INGESTED_AT;
+use event_sorcerer_sdk::bundle::socket::KIND;
+use event_sorcerer_sdk::bundle::socket::KIND_EVENTS;
+use event_sorcerer_sdk::bundle::socket::KIND_PROJECTIONS;
+use event_sorcerer_sdk::bundle::socket::LENGTH;
+use event_sorcerer_sdk::bundle::socket::LOG_INDEX;
+use event_sorcerer_sdk::bundle::socket::OP;
+use event_sorcerer_sdk::bundle::socket::OP_CAUGHT_UP;
+use event_sorcerer_sdk::bundle::socket::OP_CURRENT_ROWS;
+use event_sorcerer_sdk::bundle::socket::OP_END;
+use event_sorcerer_sdk::bundle::socket::OP_ERROR;
+use event_sorcerer_sdk::bundle::socket::OP_PUBLISH;
+use event_sorcerer_sdk::bundle::socket::OP_PUBLISHED;
+use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBE;
+use event_sorcerer_sdk::bundle::socket::OP_UNSUBSCRIBE;
+use event_sorcerer_sdk::bundle::socket::PART;
+use event_sorcerer_sdk::bundle::socket::REQ;
+use event_sorcerer_sdk::bundle::socket::SINCE;
+use event_sorcerer_sdk::bundle::socket::SINCE_PART;
+use event_sorcerer_sdk::bundle::socket::SUB;
+use event_sorcerer_sdk::bundle::socket::TOPIC;
+use event_sorcerer_sdk::bundle::socket::UNTIL;
+use event_sorcerer_sdk::bundle::Headers;
+use event_sorcerer_sdk::bundle::Part;
+use event_sorcerer_sdk::storage::event_store::end_of;
+use event_sorcerer_sdk::storage::event_store::Position;
+use event_sorcerer_sdk::storage::event_store::Until;
+use event_sorcerer_sdk::storage::projection::mark_bypassed;
+use event_sorcerer_sdk::storage::projection::ProjectionRow;
+use event_sorcerer_sdk::storage::projection::ProjectionWrite;
+use event_sorcerer_sdk::storage::registry;
+use event_sorcerer_sdk::storage::registry::TopicEntry;
+use event_sorcerer_sdk::storage::StoredEvent;
+use event_sorcerer_sdk::topic::ConsumerPosition;
+use event_sorcerer_sdk::topic::ProjectionType;
+use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
+use event_sorcerer_sdk::types::GroupId;
+use event_sorcerer_sdk::EventSorcererNode;
+use futures::stream::SplitSink;
+use futures::stream::SplitStream;
+use futures::SinkExt;
+use futures::StreamExt;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::mpsc;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::events;
+use super::topics;
+use super::EventKindAllowList;
+use super::Groups;
+
+mod stage;
+
+use stage::DeliveryStage;
+
+/// The default for `subscription_lag_limit`: how many events a live subscription may fall behind
+/// before it is dropped with `lagged`.
+pub const DEFAULT_SUBSCRIPTION_LAG_LIMIT: u64 = 10_000;
+
+/// The default for `--ws-until-grace` (`PT5S`): how long past a time `until` a subscription waits
+/// for an event stamped after it before it ends anyway.
+pub const DEFAULT_WS_UNTIL_GRACE: Duration = Duration::from_secs(5);
+
+/// Events, or rows, per store read for one subscription.
+const PAGE: u64 = 64;
+
+/// Publishes that may wait for the connection's publish task before the connection stops reading.
+const PUBLISH_QUEUE: usize = 16;
+
+/// How long a connection that the server closes waits for the client's close frame.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// The `es-meta-code` values of an `error` document.
+#[derive(Clone, Copy)]
+enum Code {
+    /// The message is not a document, is a text message, lacks a required header, or has a bad
+    /// value in one.
+    Malformed,
+    /// This instance does not hold the group.
+    UnknownGroup,
+    /// The group is refused on this instance, this member is not its leader, or the group's raft
+    /// has stopped.
+    Unavailable,
+    /// The bundle was refused before it was proposed, as `POST /events/v1/{group}` answers 400.
+    Rejected,
+    /// The publish body is over `max_bundle_bytes`.
+    TooLarge,
+    /// A `subscribe` reused an open subscription's id; both have ended.
+    SubInUse,
+    /// An `unsubscribe` named no open subscription.
+    UnknownSub,
+    /// The subscription fell more than `subscription_lag_limit` events behind.
+    Lagged,
+    /// The subscription's `es-meta-kind` contradicts its topic: `events` for a projection type,
+    /// or `projections` for an event topic.
+    WrongKind,
+    /// The server failed.
+    Internal,
+}
+
+impl Code {
+    fn as_str(self) -> &'static str {
+        match self {
+            Code::Malformed => "malformed",
+            Code::UnknownGroup => "unknown-group",
+            Code::Unavailable => "unavailable",
+            Code::Rejected => "rejected",
+            Code::TooLarge => "too-large",
+            Code::SubInUse => "sub-in-use",
+            Code::UnknownSub => "unknown-sub",
+            Code::Lagged => "lagged",
+            Code::WrongKind => "wrong-kind",
+            Code::Internal => "internal",
+        }
+    }
+}
+
+/// The subscription or publish request that an `error` is about.
+#[derive(Clone, Copy)]
+enum About<'a> {
+    Sub(&'a str),
+    Req(&'a str),
+}
+
+/// The code for an error status from a route's shared function or from [`Groups::node`].
+fn code_for(status: StatusCode) -> Code {
+    match status {
+        StatusCode::NOT_FOUND => Code::UnknownGroup,
+        StatusCode::BAD_REQUEST => Code::Rejected,
+        StatusCode::SERVICE_UNAVAILABLE => Code::Unavailable,
+        _ => Code::Internal,
+    }
+}
+
+#[derive(Clone)]
+struct Settings {
+    max_bundle_bytes: Option<usize>,
+    event_kinds: Option<Arc<EventKindAllowList>>,
+    lag_limit: u64,
+    until_grace: Duration,
+}
+
+pub fn router(
+    max_bundle_bytes: Option<usize>,
+    event_kinds: Option<Arc<EventKindAllowList>>,
+    subscription_lag_limit: u64,
+    until_grace: Duration,
+) -> Router<Groups> {
+    let settings = Settings {
+        max_bundle_bytes,
+        event_kinds,
+        lag_limit: subscription_lag_limit,
+        until_grace,
+    };
+    Router::new().route(
+        "/ws/v1",
+        get(
+            move |State(groups): State<Groups>, upgrade: WebSocketUpgrade| {
+                let settings = settings.clone();
+                async move {
+                    let max = settings.max_bundle_bytes.map_or(usize::MAX, |max| {
+                        max.saturating_add(document::MAX_HEADER_BYTES)
+                    });
+                    upgrade
+                        .max_message_size(max)
+                        .max_frame_size(max)
+                        .on_upgrade(move |socket| serve(socket, groups, settings))
+                }
+            },
+        ),
+    )
+}
+
+async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
+    let (mut sink, mut incoming) = socket.split();
+    let (publish_tx, publish_rx) = mpsc::channel(PUBLISH_QUEUE);
+    // Unbounded, so that the publish task never waits for the loop while the loop waits to queue a
+    // publish. The loop sends every waiting reply before it reads more input, so no more replies
+    // wait here than the publishes that were queued, in flight, or being queued when the loop last
+    // read input.
+    let (reply_tx, mut replies) = mpsc::unbounded_channel();
+    let mut connection = Connection {
+        publisher: tokio::spawn(publish_in_order(
+            publish_rx,
+            reply_tx,
+            settings.event_kinds.clone(),
+        )),
+        groups,
+        settings,
+        subs: Vec::new(),
+        row_subs: Vec::new(),
+        turn: 0,
+        applied: Arc::new(Notify::new()),
+        watchers: BTreeMap::new(),
+        feeds: BTreeMap::new(),
+    };
+    loop {
+        let wake_at = connection.wake_at();
+        let has_work = connection.has_work();
+        let applied = connection.applied.clone();
+        let out = tokio::select! {
+            biased;
+            reply = replies.recv() => match reply {
+                Some(reply) => vec![reply],
+                None => {
+                    tracing::error!("the connection's publish task has stopped");
+                    close(&mut sink, &mut incoming, close_code::ERROR, "the server failed").await;
+                    break;
+                }
+            },
+            message = incoming.next() => match message {
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, "WebSocket read failed");
+                    if is_too_large(e) {
+                        close(
+                            &mut sink,
+                            &mut incoming,
+                            close_code::SIZE,
+                            "the message is over the size limit",
+                        )
+                        .await;
+                    }
+                    break;
+                }
+                Some(Ok(message)) => connection.receive(message, &publish_tx).await,
+            },
+            () = applied.notified() => Vec::new(),
+            () = tokio::time::sleep_until(wake_at.unwrap_or_else(Instant::now)),
+                if wake_at.is_some() => connection.wake(Instant::now()),
+            out = connection.step(), if has_work => out,
+        };
+        for document in out {
+            if sink.send(Message::Binary(document)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Sends a close frame, then discards input until the client's close frame arrives or
+/// [`CLOSE_GRACE`] passes. Dropping the socket with input unread can make the OS reset the
+/// connection, and the reset can lose the close frame. After a read error the stream yields
+/// nothing more, so the wait then lasts the whole grace period.
+async fn close(
+    sink: &mut SplitSink<WebSocket, Message>,
+    incoming: &mut SplitStream<WebSocket>,
+    code: u16,
+    reason: &'static str,
+) {
+    let frame = CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    if sink.send(Message::Close(Some(frame))).await.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(CLOSE_GRACE, async {
+        while let Some(message) = incoming.next().await {
+            if matches!(message, Ok(Message::Close(_))) {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    })
+    .await;
+}
+
+/// Whether a read failed because the message was over the size limit.
+fn is_too_large(e: axum::Error) -> bool {
+    matches!(
+        e.into_inner().downcast_ref::<tungstenite::Error>(),
+        Some(tungstenite::Error::Capacity(_))
+    )
+}
+
+/// One connection's subscriptions, and the tasks that serve it.
+struct Connection {
+    groups: Groups,
+    settings: Settings,
+    subs: Vec<Subscription>,
+    row_subs: Vec<RowSubscription>,
+    /// Where [`Self::step`] starts looking for a subscription with work, so that each gets a turn.
+    /// It counts [`Self::subs`] first, then [`Self::row_subs`].
+    turn: usize,
+    /// Notified when `last_applied` moves in any watched group, or when a watched group's live
+    /// feed of projection writes receives a write.
+    applied: Arc<Notify>,
+    /// One task per group that a subscription has named, forwarding `last_applied` changes and
+    /// projection writes to [`Self::applied`].
+    watchers: BTreeMap<GroupId, JoinHandle<()>>,
+    /// The live feed of each group that a topic subscription is in, from which
+    /// [`Self::pass_registry_writes`] passes registry writes to the group's topic subscriptions.
+    feeds: BTreeMap<GroupId, broadcast::Receiver<Arc<ProjectionWrite>>>,
+    publisher: JoinHandle<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.publisher.abort();
+        for watcher in self.watchers.values() {
+            watcher.abort();
+        }
+    }
+}
+
+/// A publish waiting for the connection's publish task.
+struct Publish {
+    req: String,
+    node: Arc<EventSorcererNode>,
+    message: Vec<u8>,
+}
+
+impl Connection {
+    /// The documents to send in answer to one client message.
+    async fn receive(
+        &mut self,
+        message: Message,
+        publish_tx: &mpsc::Sender<Publish>,
+    ) -> Vec<Vec<u8>> {
+        match message {
+            Message::Binary(bytes) => self.handle(&bytes, publish_tx).await,
+            Message::Text(_) => vec![error_document(
+                Code::Malformed,
+                None,
+                "text messages are not accepted; send each document as a binary message",
+            )],
+            Message::Ping(_) | Message::Pong(_) | Message::Close(_) => Vec::new(),
+        }
+    }
+
+    async fn handle(&mut self, bytes: &[u8], publish_tx: &mpsc::Sender<Publish>) -> Vec<Vec<u8>> {
+        let doc = match Document::parse(bytes) {
+            Ok(doc) => doc,
+            Err(e) => {
+                return vec![error_document(
+                    Code::Malformed,
+                    None,
+                    &format!("the message is not one MIME document: {e}"),
+                )]
+            }
+        };
+        let result = match doc.headers.get(OP) {
+            Some(OP_SUBSCRIBE) => self.subscribe(&doc).await,
+            Some(OP_UNSUBSCRIBE) => self.unsubscribe(&doc),
+            Some(OP_PUBLISH) => self.publish(&doc, publish_tx).await,
+            Some(other) => Err(error_document(
+                Code::Malformed,
+                None,
+                &format!("unknown {OP} {other:?}"),
+            )),
+            None => Err(error_document(
+                Code::Malformed,
+                None,
+                &format!("the document has no {OP}"),
+            )),
+        };
+        result.unwrap_or_else(|error| vec![error])
+    }
+
+    async fn subscribe(&mut self, doc: &Document) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        let id = required(doc, SUB, None)?;
+        let about = Some(About::Sub(id));
+        if self.remove_sub(id) {
+            return Err(error_document(
+                Code::SubInUse,
+                about,
+                &format!("subscription {id:?} was already open; both have ended"),
+            ));
+        }
+        let value = required(doc, KIND, about)?;
+        let kind = Kind::parse(value).ok_or_else(|| {
+            error_document(
+                Code::Malformed,
+                about,
+                &format!(
+                    "{KIND} {value:?} is neither {:?} nor {:?}",
+                    Kind::Events.as_str(),
+                    Kind::Projections.as_str(),
+                ),
+            )
+        })?;
+        let node = self.node(doc, about)?;
+        let Some(topic) = doc.headers.get(TOPIC) else {
+            if kind == Kind::Projections {
+                return Err(error_document(
+                    Code::Malformed,
+                    about,
+                    &format!("{KIND} projections needs {TOPIC}"),
+                ));
+            }
+            return self.subscribe_to_events(doc, id, node, None).await;
+        };
+        // Attached before the lookup, so that a registry write that the lookup misses is still
+        // passed to the subscription.
+        self.attach_feed(&node);
+        let entry = node.lookup_topic(topic).await.map_err(|e| {
+            tracing::warn!(
+                subscription = id,
+                group = %node.group_id,
+                topic,
+                error = %e,
+                "subscribe could not look up its topic"
+            );
+            error_document(Code::Internal, about, &format!("looking up {topic:?}: {e}"))
+        })?;
+        if kind.contradicted_by_entry(entry.as_ref()) {
+            return Err(wrong_kind_error(id, &node, topic, kind));
+        }
+        match kind {
+            Kind::Events => self.subscribe_to_events(doc, id, node, Some(topic)).await,
+            Kind::Projections => {
+                let projection_type = match entry.and_then(|entry| entry.projection_type) {
+                    Some(projection_type) => projection_type,
+                    None => ProjectionType::new_or_reserved(topic).map_err(|e| {
+                        error_document(
+                            Code::Malformed,
+                            about,
+                            &format!("{topic:?} cannot be a projection type: {e}"),
+                        )
+                    })?,
+                };
+                self.subscribe_to_rows(doc, id, node, projection_type)
+            }
+        }
+    }
+
+    /// Subscribes to the events of `topic`, or of every topic in the group when it is `None`, as
+    /// the consumer that `es-meta-consumer` names; see the module doc.
+    async fn subscribe_to_events(
+        &mut self,
+        doc: &Document,
+        id: &str,
+        node: Arc<EventSorcererNode>,
+        topic: Option<&str>,
+    ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        let about = Some(About::Sub(id));
+        let consumer = required(doc, CONSUMER, about)?;
+        let consumer = bundle::parse_consumer(consumer).ok_or_else(|| {
+            error_document(
+                Code::Malformed,
+                about,
+                &format!("{CONSUMER} {consumer:?} is not a UUID"),
+            )
+        })?;
+        let range = topics::parse_range(&topics::RangeQuery {
+            since: doc.headers.get(SINCE).map(str::to_string),
+            until: doc.headers.get(UNTIL).map(str::to_string),
+            length: doc.headers.get(LENGTH).map(str::to_string),
+        })
+        .map_err(|e| error_document(Code::Malformed, about, &format!("es-meta-{e}")))?;
+        let since_part = doc
+            .headers
+            .get(SINCE_PART)
+            .map(|raw| {
+                raw.parse::<u32>().map_err(|_| {
+                    error_document(
+                        Code::Malformed,
+                        about,
+                        &format!("{SINCE_PART} {raw:?} is not a part number"),
+                    )
+                })
+            })
+            .transpose()?;
+        let cursor = match (range.since, since_part) {
+            (Some(since), Some(part)) => Some((since, part)),
+            (Some(since), None) => Some(end_of(since)),
+            (None, Some(_)) => {
+                return Err(error_document(
+                    Code::Malformed,
+                    about,
+                    &format!("{SINCE_PART} needs {SINCE}"),
+                ))
+            }
+            (None, None) => consumer_position(&node, consumer).await.map_err(|e| {
+                tracing::warn!(
+                    subscription = id,
+                    group = %node.group_id,
+                    %consumer,
+                    error = %e,
+                    "subscribe could not read its consumer's position"
+                );
+                error_document(
+                    Code::Internal,
+                    about,
+                    &format!("reading the position of consumer {consumer}: {e}"),
+                )
+            })?,
+        };
+        if range.length == Some(0) {
+            return Ok(vec![end_document(id)]);
+        }
+        let stage: Box<dyn DeliveryStage> = match topic {
+            Some(topic) => Box::new(stage::Topic(topic.to_string())),
+            None => Box::new(stage::WholeGroup),
+        };
+        let deadline = match range.until {
+            Some(Until::IngestedAt(until)) => {
+                let wait = time_to_deadline(until, self.settings.until_grace, now_millis());
+                if wait.is_zero() {
+                    Some(Deadline::Reached(applied_index(&node)))
+                } else {
+                    // Guards against overflow; the wait is capped at `i64::MAX` milliseconds, so
+                    // on common platforms this is always `Some`.
+                    Instant::now().checked_add(wait).map(Deadline::At)
+                }
+            }
+            Some(Until::Index(_)) | None => None,
+        };
+        self.watch(&node);
+        self.subs.push(Subscription {
+            id: id.to_string(),
+            node,
+            stage,
+            until: range.until,
+            deadline,
+            remaining: range.length,
+            cursor,
+            resume_after: cursor,
+            caught_up: false,
+            kind_guard: topic.map(|topic| KindGuard::new(Kind::Events, topic)),
+        });
+        Ok(Vec::new())
+    }
+
+    /// Subscribes to `projection_type`'s rows; see the module doc. The subscription attaches to
+    /// the live feed here, before any row is read.
+    fn subscribe_to_rows(
+        &mut self,
+        doc: &Document,
+        id: &str,
+        node: Arc<EventSorcererNode>,
+        projection_type: ProjectionType,
+    ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        if let Some(bound) = [SINCE, SINCE_PART, UNTIL, LENGTH]
+            .into_iter()
+            .find(|name| doc.headers.contains(name))
+        {
+            return Err(error_document(
+                Code::Malformed,
+                Some(About::Sub(id)),
+                &format!(
+                    "{bound} does not apply to projection type {projection_type}, whose \
+                     subscription sends its current rows and then its live writes"
+                ),
+            ));
+        }
+        self.watch(&node);
+        self.row_subs.push(RowSubscription {
+            kind_guard: KindGuard::new(Kind::Projections, projection_type.name()),
+            rows: RowStream::new(
+                id.to_string(),
+                node.group_id,
+                projection_type,
+                node.projection_writes(),
+            ),
+            node,
+        });
+        Ok(Vec::new())
+    }
+
+    fn unsubscribe(&mut self, doc: &Document) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        let id = required(doc, SUB, None)?;
+        if !self.remove_sub(id) {
+            return Err(error_document(
+                Code::UnknownSub,
+                Some(About::Sub(id)),
+                &format!("no subscription {id:?} is open"),
+            ));
+        }
+        Ok(vec![end_document(id)])
+    }
+
+    /// Removes the open subscription `id`, of either kind. Returns whether there was one.
+    fn remove_sub(&mut self, id: &str) -> bool {
+        if let Some(open) = self.subs.iter().position(|sub| sub.id == id) {
+            self.subs.remove(open);
+            return true;
+        }
+        if let Some(open) = self.row_subs.iter().position(|sub| sub.rows.id == id) {
+            self.row_subs.remove(open);
+            return true;
+        }
+        false
+    }
+
+    async fn publish(
+        &mut self,
+        doc: &Document,
+        publish_tx: &mpsc::Sender<Publish>,
+    ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        let req = required(doc, REQ, None)?;
+        let about = Some(About::Req(req));
+        let node = self.node(doc, about)?;
+        if let Some(max) = self.settings.max_bundle_bytes {
+            if doc.body.len() > max {
+                return Err(error_document_with(
+                    Code::TooLarge,
+                    about,
+                    &format!(
+                        "the publish body is {} bytes, over the {max}-byte limit",
+                        doc.body.len()
+                    ),
+                    super::node_meta(&node),
+                ));
+            }
+        }
+        let mut headers = Headers::new();
+        for (name, value) in doc.content() {
+            if events::kept_in_message(name) && !name.starts_with(bundle::ES_META_PREFIX) {
+                headers.push(name.to_string(), value.to_string());
+            }
+        }
+        let publish = Publish {
+            req: req.to_string(),
+            node: node.clone(),
+            message: bundle::compose_message(&headers, &doc.body),
+        };
+        if publish_tx.send(publish).await.is_err() {
+            tracing::error!(request = req, "the connection's publish task has stopped");
+            return Err(error_document_with(
+                Code::Internal,
+                about,
+                "the connection's publish task has stopped",
+                super::node_meta(&node),
+            ));
+        }
+        Ok(Vec::new())
+    }
+
+    /// The node for the document's `es-meta-group`.
+    fn node(
+        &self,
+        doc: &Document,
+        about: Option<About>,
+    ) -> Result<Arc<EventSorcererNode>, Vec<u8>> {
+        let raw = required(doc, GROUP, about)?;
+        let group: GroupId = raw.parse().map_err(|_| {
+            error_document(
+                Code::UnknownGroup,
+                about,
+                &format!("this instance does not hold group {raw:?}, which is not a uuid"),
+            )
+        })?;
+        self.groups
+            .node(group)
+            .map_err(|(status, message)| error_document(code_for(status), about, &message))
+    }
+
+    /// Starts forwarding `last_applied` changes in `node`'s group, unless that is already done.
+    /// It also notifies when the group's raft stops, and once more when its metrics channel
+    /// closes, so that the group's subscriptions see that it has stopped. It also notifies on
+    /// each write to the group's live feed of projection writes: a bypassed write
+    /// (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`) is stored without
+    /// moving `last_applied`, and a row subscription must still wake to send it.
+    fn watch(&mut self, node: &EventSorcererNode) {
+        self.watchers.entry(node.group_id).or_insert_with(|| {
+            let notify = self.applied.clone();
+            let mut metrics = node.raft.metrics();
+            let mut writes = node.projection_writes();
+            tokio::spawn(async move {
+                let mut last = metrics.borrow_and_update().last_applied;
+                let mut writes_open = true;
+                loop {
+                    tokio::select! {
+                        changed = metrics.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let current = metrics.borrow_and_update();
+                            if current.last_applied != last || current.running_state.is_err() {
+                                last = current.last_applied;
+                                notify.notify_one();
+                            }
+                        }
+                        write = writes.recv(), if writes_open => match write {
+                            Ok(_) | Err(RecvError::Lagged(_)) => notify.notify_one(),
+                            Err(RecvError::Closed) => writes_open = false,
+                        },
+                    }
+                }
+                notify.notify_one();
+            })
+        });
+    }
+
+    /// Attaches to `node`'s live feed for [`Self::pass_registry_writes`], unless that is already
+    /// done.
+    fn attach_feed(&mut self, node: &EventSorcererNode) {
+        self.feeds
+            .entry(node.group_id)
+            .or_insert_with(|| node.projection_writes());
+    }
+
+    /// For each group: drops its feed if the group has no topic subscription left, and otherwise
+    /// hands what the feed holds to [`pass_feed`] with the kind guards of the group's topic
+    /// subscriptions.
+    fn pass_registry_writes(&mut self) {
+        let Self {
+            feeds,
+            subs,
+            row_subs,
+            ..
+        } = self;
+        feeds.retain(|group, feed| {
+            let mut guards = subs
+                .iter_mut()
+                .filter(|sub| sub.node.group_id == *group)
+                .filter_map(|sub| sub.kind_guard.as_mut())
+                .chain(
+                    row_subs
+                        .iter_mut()
+                        .filter(|sub| sub.node.group_id == *group)
+                        .map(|sub| &mut sub.kind_guard),
+                )
+                .peekable();
+            if guards.peek().is_none() {
+                return false;
+            }
+            if !feed.is_empty() {
+                pass_feed(*group, feed, &mut guards.collect::<Vec<_>>());
+            }
+            true
+        });
+    }
+
+    fn has_work(&self) -> bool {
+        self.subs.iter().any(Subscription::has_work)
+            || self.row_subs.iter().any(RowSubscription::has_work)
+            || self.feeds.values().any(|feed| !feed.is_empty())
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        self.subs.iter().filter_map(Subscription::wake_at).min()
+    }
+
+    /// One step of one subscription that has work, taking turns. Cancel-safe: until the store
+    /// reads finish, it only drains the connection's feeds into the kind guards, both of which
+    /// live in `self`, so a cancel loses nothing.
+    async fn step(&mut self) -> Vec<Vec<u8>> {
+        self.pass_registry_writes();
+        let events = self.subs.len();
+        let count = events + self.row_subs.len();
+        let Some(index) = (0..count)
+            .map(|offset| (self.turn + offset) % count)
+            .find(|&index| match index.checked_sub(events) {
+                None => self.subs[index].has_work(),
+                Some(rows) => self.row_subs[rows].has_work(),
+            })
+        else {
+            return Vec::new();
+        };
+        // `Some` for a row subscription, with its index in `row_subs`.
+        let row_index = index.checked_sub(events);
+        let (out, ended) = match row_index {
+            None => {
+                let lag_limit = self.settings.lag_limit;
+                self.subs[index].step(lag_limit, Instant::now()).await
+            }
+            Some(rows) => self.row_subs[rows].step().await,
+        };
+        self.turn = index + 1;
+        if ended {
+            match row_index {
+                None => drop(self.subs.remove(index)),
+                Some(rows) => drop(self.row_subs.remove(rows)),
+            }
+        }
+        out
+    }
+
+    /// Marks each deadline that has come as reached, and runs every stage whose wake-up time has
+    /// come.
+    fn wake(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.subs.retain_mut(|sub| {
+            if matches!(sub.deadline, Some(Deadline::At(at)) if at <= now) {
+                let applied = sub.applied();
+                tracing::debug!(
+                    subscription = %sub.id,
+                    group = %sub.node.group_id,
+                    ?applied,
+                    "time `until` deadline reached; the subscription ends after this index"
+                );
+                sub.deadline = Some(Deadline::Reached(applied));
+            }
+            if sub.stage.wake_at().is_none_or(|at| at > now) {
+                return true;
+            }
+            let released = sub.stage.wake(now);
+            !sub.deliver_all(released, &mut out)
+        });
+        out
+    }
+}
+
+struct Subscription {
+    id: String,
+    node: Arc<EventSorcererNode>,
+    stage: Box<dyn DeliveryStage>,
+    until: Option<Until>,
+    /// When a time `until` ends the subscription if no event stamped after it has arrived first.
+    deadline: Option<Deadline>,
+    /// How many more events `length` allows, if it was given. Never zero: a `length` of zero is
+    /// answered with `end` at once, and the subscription ends when the count reaches zero.
+    remaining: Option<u64>,
+    /// Where reads continue from: the start that `since` gave, the last position offered to the
+    /// stage, or the position a read reached when it found nothing more.
+    cursor: Option<Position>,
+    /// Where a resubscribe continues from: the last position delivered or, before any event is,
+    /// the start that `since` gave.
+    resume_after: Option<Position>,
+    caught_up: bool,
+    /// `Some` exactly for a topic subscription; `None` for a subscription to the whole group,
+    /// which has no topic to check.
+    kind_guard: Option<KindGuard>,
+}
+
+/// The deadline of a subscription with a time `until`: the local clock passing `until` plus the
+/// grace period. See the module doc.
+#[derive(Clone, Copy)]
+enum Deadline {
+    /// Not reached yet. The connection wakes at this instant.
+    At(Instant),
+    /// Reached when `last_applied` was this index (`None` if nothing was applied yet). The
+    /// subscription reads at least up to this index, then ends.
+    Reached(Option<u64>),
+}
+
+/// How long from `now` until the deadline of a time `until`, or zero if the deadline has passed.
+/// `until` and `now` are milliseconds since the epoch.
+fn time_to_deadline(until: i64, grace: Duration, now: i64) -> Duration {
+    let grace = i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
+    let wait = until.saturating_add(grace).saturating_sub(now);
+    Duration::from_millis(u64::try_from(wait).unwrap_or(0))
+}
+
+/// The local wall clock, in milliseconds since the epoch, as `es-ingested-at` is stamped.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The index of the last entry that `node` has applied.
+fn applied_index(node: &EventSorcererNode) -> Option<u64> {
+    node.raft
+        .metrics()
+        .borrow()
+        .last_applied
+        .map(|log_id| log_id.index)
+}
+
+impl Subscription {
+    fn applied(&self) -> Option<u64> {
+        applied_index(&self.node)
+    }
+
+    /// When the connection must next call [`Connection::wake`] for this subscription: the
+    /// earlier of its stage's wake-up time and its deadline.
+    fn wake_at(&self) -> Option<Instant> {
+        let deadline = match self.deadline {
+            Some(Deadline::At(at)) => Some(at),
+            Some(Deadline::Reached(_)) | None => None,
+        };
+        self.stage.wake_at().into_iter().chain(deadline).min()
+    }
+
+    /// Has the group's raft stopped?
+    fn stopped(&self) -> bool {
+        group_stopped(&self.node)
+    }
+
+    /// Is there an applied log entry past the cursor?
+    fn behind(&self, applied: Option<u64>) -> bool {
+        applied.is_some_and(|applied| self.cursor < Some(end_of(applied)))
+    }
+
+    /// Has the cursor passed an index `until` without an event to show it, or the index that
+    /// `last_applied` had when the deadline was reached?
+    fn bounded(&self) -> bool {
+        matches!(self.until, Some(Until::Index(until)) if self.cursor >= Some(end_of(until)))
+            || matches!(
+                self.deadline,
+                Some(Deadline::Reached(applied)) if self.cursor >= applied.map(end_of)
+            )
+    }
+
+    fn has_work(&self) -> bool {
+        !self.caught_up
+            || self.bounded()
+            || self.stopped()
+            || self.kind_guard.as_ref().is_some_and(KindGuard::has_work)
+            || self.behind(self.applied())
+    }
+
+    /// Reads the next page past the cursor and offers it to the stage. Returns the documents to
+    /// send, and whether the subscription has ended. Cancel-safe: the awaits come first.
+    async fn step(&mut self, lag_limit: u64, now: Instant) -> (Vec<Vec<u8>>, bool) {
+        let mut out = Vec::new();
+        if self.bounded() {
+            self.finish(&mut out);
+            return (out, true);
+        }
+        if self.stopped() {
+            return (vec![stopped_error(&self.id, &self.node)], true);
+        }
+        if let Some(guard) = self.kind_guard.as_mut() {
+            if let Some(error) = guard.settle(&self.id, &self.node).await {
+                return (vec![error], true);
+            }
+        }
+        let applied = self.applied();
+        if !self.behind(applied) {
+            if !self.caught_up {
+                self.caught_up = true;
+                out.push(sub_document(OP_CAUGHT_UP, &self.id));
+            }
+            return (out, false);
+        }
+        let topic = self.stage.topic();
+        let page = match self.node.read_after(topic, self.cursor, PAGE).await {
+            Ok(page) => page,
+            Err(e) => return (vec![self.internal(e)], true),
+        };
+        let full = page.len() as u64 == PAGE;
+        if self.caught_up && full {
+            match self
+                .node
+                .count_after(topic, self.cursor, lag_limit.saturating_add(1))
+                .await
+            {
+                Ok(behind) if behind > lag_limit => return (vec![self.lagged(lag_limit)], true),
+                Ok(_) => {}
+                Err(e) => return (vec![self.internal(e)], true),
+            }
+        }
+        for event in page {
+            let past_until = match self.until {
+                Some(Until::Index(until)) => event.log_index > until,
+                Some(Until::IngestedAt(until)) => event.ingested_at > until,
+                None => false,
+            };
+            if past_until {
+                self.finish(&mut out);
+                return (out, true);
+            }
+            self.cursor = Some((event.log_index, event.part));
+            let released = self.stage.offer(event, now);
+            if self.deliver_all(released, &mut out) {
+                return (out, true);
+            }
+        }
+        if !full {
+            self.cursor = self.cursor.max(applied.map(end_of));
+        }
+        (out, false)
+    }
+
+    /// Delivers what the stage still holds, then ends the subscription.
+    fn finish(&mut self, out: &mut Vec<Vec<u8>>) {
+        let released = self.stage.finish();
+        if !self.deliver_all(released, out) {
+            out.push(end_document(&self.id));
+        }
+    }
+
+    /// Appends a document for each event, in order, until `length` is reached. Returns whether
+    /// the subscription has ended, in which case its last document is already in `out`.
+    fn deliver_all(&mut self, events: Vec<StoredEvent>, out: &mut Vec<Vec<u8>>) -> bool {
+        for event in events {
+            let position = (event.log_index, event.part);
+            match event_document(&self.id, self.node.group_id, &event) {
+                Ok(document) => out.push(document),
+                Err(e) => {
+                    out.push(self.internal(e));
+                    return true;
+                }
+            }
+            self.resume_after = Some(position);
+            if let Some(remaining) = self.remaining.as_mut() {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    out.push(end_document(&self.id));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn lagged(&self, lag_limit: u64) -> Vec<u8> {
+        let mut meta = Headers::new();
+        meta.push(OP, OP_ERROR);
+        meta.push(CODE, Code::Lagged.as_str());
+        meta.push(SUB, self.id.clone());
+        if let Some((index, part)) = self.resume_after {
+            meta.push(LOG_INDEX, index.to_string());
+            meta.push(PART, part.to_string());
+        }
+        let message = format!(
+            "subscription {:?} fell more than {lag_limit} events behind; resubscribe with {SINCE} \
+             and {SINCE_PART} set to this error's {} and {}, or without them if it has none",
+            self.id, LOG_INDEX, PART,
+        );
+        text_document(meta, &message)
+    }
+
+    fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
+        internal_error(&self.id, &self.node, e)
+    }
+}
+
+/// A subscription to a projection type's rows; see the module doc.
+struct RowSubscription {
+    node: Arc<EventSorcererNode>,
+    rows: RowStream,
+    kind_guard: KindGuard,
+}
+
+/// The part of a [`RowSubscription`] that needs no node: its feed and its place in the current
+/// rows. Tests drive it directly.
+struct RowStream {
+    id: String,
+    /// The group, for logs.
+    group: GroupId,
+    projection_type: ProjectionType,
+    /// The live feed, attached before the current rows are read, so that no write that commits
+    /// while they are being sent is missed.
+    writes: broadcast::Receiver<Arc<ProjectionWrite>>,
+    phase: RowPhase,
+}
+
+/// Where a [`RowSubscription`] is.
+enum RowPhase {
+    /// Sending the current rows. `after` is the id of the last row sent, or `None` before the
+    /// first. `None` also means that this pass's `current-rows` is not sent yet.
+    Rows { after: Option<String> },
+    /// The current rows are sent; sending each write as it is applied.
+    Live,
+}
+
+impl RowSubscription {
+    fn stopped(&self) -> bool {
+        group_stopped(&self.node)
+    }
+
+    fn has_work(&self) -> bool {
+        self.rows.has_work() || self.stopped() || self.kind_guard.has_work()
+    }
+
+    /// Reads the next page of current rows, if they are not all sent yet, and passes it to
+    /// [`RowStream::advance`]. Returns the documents to send, and whether the subscription has
+    /// ended. Cancel-safe: the await comes first.
+    async fn step(&mut self) -> (Vec<Vec<u8>>, bool) {
+        if self.stopped() {
+            return (vec![stopped_error(&self.rows.id, &self.node)], true);
+        }
+        if let Some(error) = self.kind_guard.settle(&self.rows.id, &self.node).await {
+            return (vec![error], true);
+        }
+        let page = match self.rows.next_page() {
+            Some(after) => match self
+                .node
+                .read_projection_page(&self.rows.projection_type, after, PAGE)
+                .await
+            {
+                Ok(page) => Some(page),
+                Err(e) => return (vec![self.internal(e)], true),
+            },
+            None => None,
+        };
+        let mut out = Vec::new();
+        match self.rows.advance(page.as_deref(), &mut out) {
+            Ok(()) => (out, false),
+            Err(e) => {
+                out.push(self.internal(e));
+                (out, true)
+            }
+        }
+    }
+
+    fn internal(&self, e: impl std::fmt::Display) -> Vec<u8> {
+        internal_error(&self.rows.id, &self.node, e)
+    }
+}
+
+impl RowStream {
+    /// A stream that has not started its first pass of current rows.
+    fn new(
+        id: String,
+        group: GroupId,
+        projection_type: ProjectionType,
+        writes: broadcast::Receiver<Arc<ProjectionWrite>>,
+    ) -> Self {
+        RowStream {
+            id,
+            group,
+            projection_type,
+            writes,
+            phase: RowPhase::Rows { after: None },
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        matches!(self.phase, RowPhase::Rows { .. }) || !self.writes.is_empty()
+    }
+
+    /// Where the next page of current rows starts: `Some(after)` while they are being sent, where
+    /// `after` is the id of the last row sent (`None` before the first), or `None` once they are
+    /// all sent.
+    fn next_page(&self) -> Option<Option<&str>> {
+        match &self.phase {
+            RowPhase::Rows { after } => Some(after.as_deref()),
+            RowPhase::Live => None,
+        }
+    }
+
+    /// Appends the documents for `page`, the next page of current rows (`None` once they are all
+    /// sent), then what the feed holds ([`Self::drain`]). The first page of each pass of current
+    /// rows is preceded by `current-rows`, and the last is followed by `caught-up`, unless the
+    /// feed has started the current rows again.
+    fn advance(
+        &mut self,
+        page: Option<&[ProjectionRow]>,
+        out: &mut Vec<Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        debug_assert_eq!(page.is_some(), matches!(self.phase, RowPhase::Rows { .. }));
+        let mut finished_rows = false;
+        if let Some(page) = page {
+            if matches!(self.phase, RowPhase::Rows { after: None }) {
+                out.push(sub_document(OP_CURRENT_ROWS, &self.id));
+            }
+            for row in page {
+                out.push(upserted_document(&self.id, &self.projection_type, row)?);
+            }
+            if page.len() as u64 == PAGE {
+                self.phase = RowPhase::Rows {
+                    after: page.last().map(|row| row.id.clone()),
+                };
+            } else {
+                self.phase = RowPhase::Live;
+                finished_rows = true;
+            }
+        }
+        self.drain(out)?;
+        // When `drain` has started the rows again, that pass sends its own `current-rows` and
+        // `caught-up`.
+        if finished_rows && matches!(self.phase, RowPhase::Live) {
+            out.push(sub_document(OP_CAUGHT_UP, &self.id));
+        }
+        Ok(())
+    }
+
+    /// Appends a document for each write to this type that the feed holds. If the feed
+    /// overflowed, or a checkpoint replaced the tables, it starts sending the current rows again
+    /// instead.
+    ///
+    /// While the current rows are being sent, a write to a row after the last one sent is
+    /// dropped ([`row_sent`]), because a later page reads that row. That page shows the write: the
+    /// write was announced only after it committed, and the page is read after this step
+    /// received the write. So a page must be a fresh read of the table, not a snapshot taken
+    /// earlier. The feed then has to hold only the writes made between two reads of it.
+    fn drain(&mut self, out: &mut Vec<Vec<u8>>) -> anyhow::Result<()> {
+        loop {
+            let write = match self.writes.try_recv() {
+                Ok(write) => write,
+                Err(TryRecvError::Lagged(missed)) => {
+                    tracing::info!(
+                        subscription = %self.id,
+                        group = %self.group,
+                        missed,
+                        "projection subscription fell behind the feed; sending the current rows again"
+                    );
+                    self.send_rows_again();
+                    return Ok(());
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return Ok(()),
+            };
+            match &*write {
+                ProjectionWrite::Upserted {
+                    projection_type,
+                    row,
+                } if *projection_type == self.projection_type && row_sent(&self.phase, &row.id) => {
+                    out.push(upserted_document(&self.id, projection_type, row)?);
+                }
+                ProjectionWrite::Deleted {
+                    projection_type,
+                    id,
+                    source_index,
+                    deleted_by,
+                    bypassed,
+                } if *projection_type == self.projection_type && row_sent(&self.phase, id) => {
+                    let mut headers = topics::projection_entry_headers(
+                        projection_type,
+                        PROJECTION_ENTRY_DELETED,
+                        id,
+                        *source_index,
+                    );
+                    headers.push(bundle::ES_DELETED_BY, deleted_by.clone());
+                    if *bypassed {
+                        mark_bypassed(&mut headers);
+                    }
+                    out.push(entry_document(&self.id, &headers, &[]));
+                }
+                ProjectionWrite::Replaced => {
+                    tracing::info!(
+                        subscription = %self.id,
+                        group = %self.group,
+                        "checkpoint installed; sending the current rows again"
+                    );
+                    self.send_rows_again();
+                    return Ok(());
+                }
+                ProjectionWrite::Upserted { .. } | ProjectionWrite::Deleted { .. } => {}
+            }
+        }
+    }
+
+    /// Attaches to the feed afresh, discarding what it held, and starts the current rows again,
+    /// which [`Self::advance`] begins with `current-rows`. The fresh attachment comes first, so
+    /// that it holds every write the rows might miss.
+    fn send_rows_again(&mut self) {
+        self.writes = self.writes.resubscribe();
+        self.phase = RowPhase::Rows { after: None };
+    }
+}
+
+/// Has row `id` been sent, or does it sort before the last current row sent? Every row has, once
+/// the current rows are all sent.
+///
+/// `<=` on `str` compares bytes, the order of `read_rows`' `ORDER BY id` under the column's
+/// default BINARY collation. The two must agree, or a write that `drain` drops is never sent.
+fn row_sent(phase: &RowPhase, id: &str) -> bool {
+    match phase {
+        RowPhase::Live => true,
+        RowPhase::Rows { after } => after.as_deref().is_some_and(|after| id <= after),
+    }
+}
+
+/// What a `subscribe` says it is for, in `es-meta-kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Events,
+    Projections,
+}
+
+impl Kind {
+    fn parse(value: &str) -> Option<Kind> {
+        [Kind::Events, Kind::Projections]
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Events => KIND_EVENTS,
+            Kind::Projections => KIND_PROJECTIONS,
+        }
+    }
+
+    /// Whether a topic contradicts this kind. `is_projection` says whether the topic is a
+    /// projection type.
+    fn contradicted_by(self, is_projection: bool) -> bool {
+        is_projection != (self == Kind::Projections)
+    }
+
+    /// Whether a topic with registry entry `entry` contradicts this kind. A topic that the
+    /// registry does not list contradicts neither kind.
+    fn contradicted_by_entry(self, entry: Option<&TopicEntry>) -> bool {
+        entry.is_some_and(|entry| self.contradicted_by(entry.projection_type.is_some()))
+    }
+}
+
+/// Whether a topic subscription's stated kind still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindCheck {
+    Holds,
+    /// The registry writes since the last check may have been missed: look the topic up again.
+    Recheck,
+    /// A registry write made the topic the other kind.
+    Contradicted,
+}
+
+/// A topic subscription's topic and stated kind, which it checks against each registry write
+/// that the connection passes it; see the module doc.
+struct KindGuard {
+    kind: Kind,
+    topic: String,
+    check: KindCheck,
+}
+
+impl KindGuard {
+    fn new(kind: Kind, topic: &str) -> Self {
+        Self {
+            kind,
+            topic: topic.to_string(),
+            check: KindCheck::Holds,
+        }
+    }
+
+    /// Records a registry write to `topic`. `is_projection` says whether the write made it a
+    /// projection type.
+    fn registry_write(&mut self, topic: &str, is_projection: bool) {
+        if topic == self.topic && self.kind.contradicted_by(is_projection) {
+            self.check = KindCheck::Contradicted;
+        }
+    }
+
+    /// Registry writes may have been missed.
+    fn recheck(&mut self) {
+        if self.check == KindCheck::Holds {
+            self.check = KindCheck::Recheck;
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.check != KindCheck::Holds
+    }
+
+    /// Looks the topic up again if a check is due. Returns the error that ends subscription
+    /// `sub`: `wrong-kind` if the kind is contradicted, or `internal` if the lookup failed.
+    /// Cancel-safe: the await comes first.
+    async fn settle(&mut self, sub: &str, node: &EventSorcererNode) -> Option<Vec<u8>> {
+        if self.check == KindCheck::Recheck {
+            let entry = match node.lookup_topic(&self.topic).await {
+                Ok(entry) => entry,
+                Err(e) => return Some(internal_error(sub, node, e)),
+            };
+            self.check = if self.kind.contradicted_by_entry(entry.as_ref()) {
+                KindCheck::Contradicted
+            } else {
+                KindCheck::Holds
+            };
+        }
+        if self.check != KindCheck::Contradicted {
+            return None;
+        }
+        tracing::info!(
+            subscription = %sub,
+            group = %node.group_id,
+            topic = %self.topic,
+            kind = self.kind.as_str(),
+            "ending a subscription because its topic became the other kind"
+        );
+        Some(wrong_kind_error(sub, node, &self.topic, self.kind))
+    }
+}
+
+/// Drains `feed` into `guards`, the kind guards of `group`'s topic subscriptions. Each guard
+/// checks each registry write against its own topic and kind. After a checkpoint install, a lag,
+/// or a registry write that cannot be read, every guard is told to look its topic up again.
+fn pass_feed(
+    group: GroupId,
+    feed: &mut broadcast::Receiver<Arc<ProjectionWrite>>,
+    guards: &mut [&mut KindGuard],
+) {
+    loop {
+        let write = match feed.try_recv() {
+            Ok(write) => write,
+            Err(TryRecvError::Lagged(missed)) => {
+                tracing::info!(
+                    %group,
+                    missed,
+                    "connection fell behind the projection feed; checking each topic \
+                     subscription's kind again"
+                );
+                guards.iter_mut().for_each(|guard| guard.recheck());
+                continue;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        };
+        match &*write {
+            ProjectionWrite::Upserted {
+                projection_type,
+                row,
+            } if projection_type.is_registry() => match registry::row_is_projection(row) {
+                Ok(is_projection) => guards
+                    .iter_mut()
+                    .for_each(|guard| guard.registry_write(&row.id, is_projection)),
+                Err(e) => {
+                    tracing::warn!(
+                        %group,
+                        error = %e,
+                        "could not read a registry write; checking each topic subscription's \
+                         kind again"
+                    );
+                    guards.iter_mut().for_each(|guard| guard.recheck());
+                }
+            },
+            ProjectionWrite::Replaced => {
+                guards.iter_mut().for_each(|guard| guard.recheck());
+            }
+            ProjectionWrite::Upserted { .. } | ProjectionWrite::Deleted { .. } => {}
+        }
+    }
+}
+
+/// The `wrong-kind` error that ends subscription `sub`, whose stated `kind` contradicts `topic`.
+fn wrong_kind_error(sub: &str, node: &EventSorcererNode, topic: &str, kind: Kind) -> Vec<u8> {
+    let group = node.group_id;
+    let (is, other) = match kind {
+        Kind::Events => ("a projection type", Kind::Projections),
+        Kind::Projections => ("an event topic", Kind::Events),
+    };
+    let message = format!(
+        "{topic:?} is {is} in group {group}, but subscription {sub:?} has {KIND} {}; subscribe \
+         with {KIND} {} instead",
+        kind.as_str(),
+        other.as_str(),
+    );
+    error_document(Code::WrongKind, Some(About::Sub(sub)), &message)
+}
+
+/// Has `node`'s group stopped on this instance?
+fn group_stopped(node: &EventSorcererNode) -> bool {
+    node.raft.metrics().borrow().running_state.is_err()
+}
+
+/// The `unavailable` error that ends subscription `sub` when its group has stopped.
+fn stopped_error(sub: &str, node: &EventSorcererNode) -> Vec<u8> {
+    let message = format!("group {} has stopped on this instance", node.group_id);
+    error_document(Code::Unavailable, Some(About::Sub(sub)), &message)
+}
+
+/// The `internal` error that ends subscription `sub`, logged.
+fn internal_error(sub: &str, node: &EventSorcererNode, e: impl std::fmt::Display) -> Vec<u8> {
+    tracing::warn!(subscription = %sub, group = %node.group_id, error = %e, "subscription failed");
+    error_document(Code::Internal, Some(About::Sub(sub)), &e.to_string())
+}
+
+/// One row, or one applied upsert, sent to a row subscription; see the module doc.
+fn upserted_document(
+    sub: &str,
+    projection_type: &ProjectionType,
+    row: &ProjectionRow,
+) -> anyhow::Result<Vec<u8>> {
+    let part = topics::upserted_part(projection_type, row)?;
+    Ok(entry_document(sub, &part.headers, &part.body))
+}
+
+/// A projection entry sent to the row subscription `sub`.
+fn entry_document(sub: &str, headers: &Headers, body: &[u8]) -> Vec<u8> {
+    let mut meta = Headers::new();
+    meta.push(SUB, sub.to_string());
+    let mut out = Vec::new();
+    write_document(&mut out, headers, &meta, body);
+    out
+}
+
+/// Submits each publish in turn, and sends its `published` or `error` document to `replies`.
+async fn publish_in_order(
+    mut requests: mpsc::Receiver<Publish>,
+    replies: mpsc::UnboundedSender<Vec<u8>>,
+    event_kinds: Option<Arc<EventKindAllowList>>,
+) {
+    const OP_NAME: &str = "ws/publish";
+    while let Some(Publish { req, node, message }) = requests.recv().await {
+        let parts = async {
+            let published =
+                events::publish(&node, event_kinds.as_deref(), &message, OP_NAME).await?;
+            events::published_parts(&node, published, OP_NAME).await
+        }
+        .await;
+        let document = match parts {
+            Ok(parts) => published_document(&req, &node, &parts),
+            Err((status, message)) => error_document_with(
+                code_for(status),
+                Some(About::Req(&req)),
+                &message,
+                super::node_meta(&node),
+            ),
+        };
+        if replies.send(document).is_err() {
+            return;
+        }
+    }
+}
+
+/// The value of the document's `name` header, or an `error` about `about`.
+fn required<'d>(doc: &'d Document, name: &str, about: Option<About>) -> Result<&'d str, Vec<u8>> {
+    doc.headers.get(name).ok_or_else(|| {
+        let op = doc.headers.get(OP).unwrap_or_default();
+        error_document(Code::Malformed, about, &format!("{op} needs {name}"))
+    })
+}
+
+/// Where `consumer`'s subscriptions start: after its row in `es.consumers`, as this member
+/// has applied it, or at the start of the log when it has none.
+async fn consumer_position(
+    node: &EventSorcererNode,
+    consumer: uuid::Uuid,
+) -> anyhow::Result<Option<Position>> {
+    let Some(row) = node
+        .read_projection_row(&ProjectionType::consumers(), &consumer.to_string())
+        .await?
+    else {
+        return Ok(None);
+    };
+    let position: ConsumerPosition = serde_json::from_slice(&row.body)?;
+    Ok(Some(position.into()))
+}
+
+/// One delivered event; see the module doc.
+fn event_document(sub: &str, group: GroupId, event: &StoredEvent) -> anyhow::Result<Vec<u8>> {
+    let mut headers = topics::envelope_headers(event)?;
+    let mut positions: Vec<serde_json::Value> = match headers.get(bundle::ES_POSITIONS) {
+        Some(stored) => serde_json::from_str(stored)?,
+        None => Vec::new(),
+    };
+    positions.push(serde_json::to_value(events::own_position(
+        group,
+        event.log_index,
+        event.part,
+        event.topic.clone(),
+        event.ingested_at,
+    ))?);
+    headers.set(bundle::ES_POSITIONS, serde_json::to_string(&positions)?);
+    if !headers.contains(bundle::ES_HOP_COUNT) {
+        headers.push(bundle::ES_HOP_COUNT, "0");
+    }
+    let mut meta = Headers::new();
+    meta.push(LOG_INDEX, event.log_index.to_string());
+    meta.push(PART, event.part.to_string());
+    meta.push(INGESTED_AT, event.ingested_at.to_string());
+    if let Some(delete_after) = event.delete_after {
+        meta.push(DELETE_AFTER, delete_after.to_string());
+    }
+    meta.push(SUB, sub.to_string());
+    let mut out = Vec::new();
+    write_document(&mut out, &headers, &meta, &event.body);
+    Ok(out)
+}
+
+fn published_document(req: &str, node: &EventSorcererNode, parts: &[Part]) -> Vec<u8> {
+    let (content_type, body) = bundle::encode_mixed(parts);
+    let mut headers = Headers::new();
+    headers.push(bundle::CONTENT_TYPE, content_type);
+    let mut meta = Headers::new();
+    meta.push(OP, OP_PUBLISHED);
+    meta.push(REQ, req.to_string());
+    for (name, value) in super::node_meta(node) {
+        meta.push(name, value);
+    }
+    let mut out = Vec::new();
+    write_document(&mut out, &headers, &meta, &body);
+    out
+}
+
+fn end_document(sub: &str) -> Vec<u8> {
+    sub_document(OP_END, sub)
+}
+
+fn error_document(code: Code, about: Option<About>, message: &str) -> Vec<u8> {
+    error_document_with(code, about, message, Vec::new())
+}
+
+/// An `error` document that also carries the `extra` `es-meta-` headers.
+fn error_document_with(
+    code: Code,
+    about: Option<About>,
+    message: &str,
+    extra: Vec<(&'static str, String)>,
+) -> Vec<u8> {
+    let mut meta = Headers::new();
+    meta.push(OP, OP_ERROR);
+    meta.push(CODE, code.as_str());
+    match about {
+        Some(About::Sub(sub)) => meta.push(SUB, sub.to_string()),
+        Some(About::Req(req)) => meta.push(REQ, req.to_string()),
+        None => {}
+    }
+    for (name, value) in extra {
+        meta.push(name, value);
+    }
+    text_document(meta, message)
+}
+
+/// A document with no body about one subscription: `current-rows`, `caught-up` or `end`.
+fn sub_document(op: &str, sub: &str) -> Vec<u8> {
+    let mut meta = Headers::new();
+    meta.push(OP, op.to_string());
+    meta.push(SUB, sub.to_string());
+    let mut out = Vec::new();
+    write_document(&mut out, &Headers::new(), &meta, &[]);
+    out
+}
+
+fn text_document(meta: Headers, message: &str) -> Vec<u8> {
+    let mut headers = Headers::new();
+    headers.push(bundle::CONTENT_TYPE, "text/plain; charset=utf-8");
+    let mut out = Vec::new();
+    write_document(&mut out, &headers, &meta, message.as_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows_after(after: Option<&str>) -> RowPhase {
+        RowPhase::Rows {
+            after: after.map(str::to_string),
+        }
+    }
+
+    /// Before the first page, no row has been sent; after a page, every row up to and including
+    /// its last has been, and none after it; once live, every row has.
+    #[test]
+    fn row_sent_follows_the_last_row_sent() {
+        assert!(!row_sent(&rows_after(None), "a"));
+        let after_m = rows_after(Some("m"));
+        assert!(row_sent(&after_m, "a"));
+        assert!(row_sent(&after_m, "m"));
+        assert!(!row_sent(&after_m, "m0"));
+        assert!(!row_sent(&after_m, "z"));
+        assert!(row_sent(&RowPhase::Live, "z"));
+    }
+
+    /// The deadline is `until` plus the grace period; once it has passed, the wait is zero, and
+    /// values at the ends of the range do not overflow.
+    #[test]
+    fn time_to_deadline_is_until_plus_grace_from_now() {
+        let grace = Duration::from_millis(500);
+        assert_eq!(
+            time_to_deadline(10_000, grace, 9_000),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            time_to_deadline(10_000, grace, 10_400),
+            Duration::from_millis(100)
+        );
+        assert_eq!(time_to_deadline(10_000, grace, 10_500), Duration::ZERO);
+        assert_eq!(time_to_deadline(10_000, grace, 20_000), Duration::ZERO);
+        assert_eq!(
+            time_to_deadline(10_000, Duration::ZERO, 10_000),
+            Duration::ZERO
+        );
+        assert_eq!(
+            time_to_deadline(i64::MAX, Duration::MAX, 0),
+            Duration::from_millis(i64::MAX as u64)
+        );
+        assert_eq!(time_to_deadline(i64::MIN, grace, i64::MAX), Duration::ZERO);
+    }
+
+    /// `es-meta-kind` takes exactly `events` and `projections`.
+    #[test]
+    fn kind_parses_its_two_values() {
+        assert_eq!(Kind::parse("events"), Some(Kind::Events));
+        assert_eq!(Kind::parse("projections"), Some(Kind::Projections));
+        assert!(Kind::parse("Events").is_none());
+        assert!(Kind::parse("").is_none());
+    }
+
+    /// A projection type contradicts `events`, and an event topic contradicts `projections`.
+    #[test]
+    fn each_kind_is_contradicted_by_the_other_kind_of_topic() {
+        assert!(Kind::Events.contradicted_by(true));
+        assert!(!Kind::Events.contradicted_by(false));
+        assert!(Kind::Projections.contradicted_by(false));
+        assert!(!Kind::Projections.contradicted_by(true));
+        assert!(!Kind::Events.contradicted_by_entry(None));
+        assert!(!Kind::Projections.contradicted_by_entry(None));
+    }
+
+    /// Only a registry write to the guard's own topic that makes it the other kind contradicts
+    /// the guard.
+    #[test]
+    fn a_kind_guard_is_contradicted_only_by_its_own_topic_becoming_the_other_kind() {
+        let mut guard = KindGuard::new(Kind::Events, "orders");
+        guard.registry_write("orders", false);
+        guard.registry_write("widgets", true);
+        assert_eq!(guard.check, KindCheck::Holds);
+        assert!(!guard.has_work());
+        guard.registry_write("orders", true);
+        assert_eq!(guard.check, KindCheck::Contradicted);
+        assert!(guard.has_work());
+    }
+
+    fn registry_upserted(
+        projection_type: ProjectionType,
+        id: &str,
+        body: &[u8],
+    ) -> ProjectionWrite {
+        ProjectionWrite::Upserted {
+            projection_type,
+            row: ProjectionRow {
+                id: id.to_string(),
+                source_index: 1,
+                headers: Vec::new(),
+                body: body.to_vec(),
+                delete_after: None,
+                deleted_by: None,
+                upserted_at: 0,
+                upserted_log_index: 1,
+                upserted_part: 0,
+            },
+        }
+    }
+
+    /// Drains `writes` through `pass_feed` into one guard of kind `events` on topic `orders`,
+    /// and returns its check.
+    fn check_after(writes: Vec<ProjectionWrite>, capacity: usize) -> KindCheck {
+        let (sender, mut feed) = broadcast::channel(capacity);
+        for write in writes {
+            sender.send(Arc::new(write)).expect("send");
+        }
+        let mut guard = KindGuard::new(Kind::Events, "orders");
+        pass_feed(GroupId::nil(), &mut feed, &mut [&mut guard]);
+        guard.check
+    }
+
+    /// `pass_feed` contradicts a guard only with a registry write to its own topic that makes it
+    /// the other kind; it ignores a row of another type with the same id, a delete, and a
+    /// registry write to another topic. A registry write that cannot be read, a checkpoint
+    /// install, and a lag each ask the guard to look its topic up again.
+    #[test]
+    fn pass_feed_passes_registry_writes_and_asks_for_rechecks() {
+        let registry = ProjectionType::registry;
+        let widgets = || ProjectionType::new("widgets").expect("name");
+        let projection =
+            br#"{"name":"orders","asProjection":true,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#;
+        let events =
+            br#"{"name":"orders","asProjection":false,"ttl":"PT0.001S","tombstoneTtl":"PT0.001S"}"#;
+        assert_eq!(
+            check_after(
+                vec![
+                    registry_upserted(widgets(), "orders", projection),
+                    ProjectionWrite::Deleted {
+                        projection_type: registry(),
+                        id: "orders".to_string(),
+                        source_index: 1,
+                        deleted_by: "x".to_string(),
+                        bypassed: false,
+                    },
+                    registry_upserted(registry(), "other", projection),
+                    registry_upserted(registry(), "orders", events),
+                ],
+                16
+            ),
+            KindCheck::Holds
+        );
+        assert_eq!(
+            check_after(
+                vec![registry_upserted(registry(), "orders", projection)],
+                16
+            ),
+            KindCheck::Contradicted
+        );
+        assert_eq!(
+            check_after(
+                vec![registry_upserted(registry(), "orders", b"not json")],
+                16
+            ),
+            KindCheck::Recheck
+        );
+        assert_eq!(
+            check_after(vec![ProjectionWrite::Replaced], 16),
+            KindCheck::Recheck
+        );
+        let overflow = (0..4)
+            .map(|n| registry_upserted(widgets(), &n.to_string(), b"x"))
+            .collect();
+        assert_eq!(check_after(overflow, 2), KindCheck::Recheck);
+    }
+
+    /// A recheck asks a guard that holds to look its topic up again, and does not undo a
+    /// contradiction.
+    #[test]
+    fn a_recheck_does_not_undo_a_contradiction() {
+        let mut guard = KindGuard::new(Kind::Projections, "widgets");
+        guard.recheck();
+        assert_eq!(guard.check, KindCheck::Recheck);
+        assert!(guard.has_work());
+        guard.registry_write("widgets", false);
+        assert_eq!(guard.check, KindCheck::Contradicted);
+        guard.recheck();
+        assert_eq!(guard.check, KindCheck::Contradicted);
+    }
+
+    fn stream(writes: broadcast::Receiver<Arc<ProjectionWrite>>) -> RowStream {
+        RowStream::new(
+            "s".to_string(),
+            GroupId::nil(),
+            ProjectionType::new("orders").unwrap(),
+            writes,
+        )
+    }
+
+    fn row(id: &str) -> ProjectionRow {
+        ProjectionRow {
+            id: id.to_string(),
+            source_index: 1,
+            headers: serde_json::to_vec(&Headers::new()).unwrap(),
+            body: Vec::new(),
+            delete_after: None,
+            deleted_by: None,
+            upserted_at: 0,
+            upserted_log_index: 1,
+            upserted_part: 0,
+        }
+    }
+
+    fn upserted(id: &str) -> Arc<ProjectionWrite> {
+        Arc::new(ProjectionWrite::Upserted {
+            projection_type: ProjectionType::new("orders").unwrap(),
+            row: row(id),
+        })
+    }
+
+    /// Each document's `es-meta-op`, or its `es-id` if it is a row.
+    fn sent(out: &[Vec<u8>]) -> Vec<String> {
+        out.iter()
+            .map(|bytes| {
+                let doc = Document::parse(bytes).unwrap();
+                let headers = &doc.headers;
+                headers
+                    .get(OP)
+                    .or_else(|| headers.get(bundle::ES_ID))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// A subscription that falls behind the feed after `caught-up` is sent `current-rows`,
+    /// the current rows, and `caught-up` again.
+    #[test]
+    fn a_lag_after_caught_up_sends_the_current_rows_again() {
+        let (feed, writes) = broadcast::channel(2);
+        let mut rows = stream(writes);
+        let mut out = Vec::new();
+        rows.advance(Some(&[row("a")]), &mut out).unwrap();
+        assert_eq!(sent(&out), ["current-rows", "a", "caught-up"]);
+
+        // Three writes overflow a feed that holds two.
+        for id in ["b", "c", "d"] {
+            feed.send(upserted(id)).unwrap();
+        }
+        let mut out = Vec::new();
+        rows.advance(None, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(rows.has_work());
+
+        let mut out = Vec::new();
+        let current = [row("a"), row("b"), row("c"), row("d")];
+        rows.advance(Some(&current), &mut out).unwrap();
+        assert_eq!(
+            sent(&out),
+            ["current-rows", "a", "b", "c", "d", "caught-up"]
+        );
+    }
+
+    /// A lag during the first pass of current rows means that pass gets no `caught-up`; the
+    /// second pass starts with `current-rows` and ends with `caught-up`.
+    #[test]
+    fn a_lag_during_the_current_rows_starts_them_again() {
+        let (feed, writes) = broadcast::channel(2);
+        let mut rows = stream(writes);
+        for id in ["b", "c", "d"] {
+            feed.send(upserted(id)).unwrap();
+        }
+        let mut out = Vec::new();
+        rows.advance(Some(&[row("a")]), &mut out).unwrap();
+        assert_eq!(sent(&out), ["current-rows", "a"]);
+
+        let mut out = Vec::new();
+        let current = [row("a"), row("b"), row("c"), row("d")];
+        rows.advance(Some(&current), &mut out).unwrap();
+        assert_eq!(
+            sent(&out),
+            ["current-rows", "a", "b", "c", "d", "caught-up"]
+        );
+    }
+}

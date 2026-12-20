@@ -1,0 +1,70 @@
+# 3-member dev RAFT group, id 2ed425bb-1165-4059-8188-37560e9bc427. Peers are listed by URL alone:
+# each node reads its member id from its own storage, or mints one when that storage is fresh, and
+# node A discovers B's and C's ids from their `/cluster/{group}/metrics`. Node A has
+# `--bootstrap-group`: once B and C are reachable and none of them reports the group already
+# initialized, it submits ./bootstrap.bundle, so `just run` needs no manual bootstrap step. That
+# bundle creates the group and declares the topic registry, es.topics, which only a bootstrap
+# bundle can declare. Each peer URL is that node's RAFT base mount; the server appends `/{group}`.
+#
+# `rm -rf data` is the normal reset: every node comes back fresh with a new id, and A bootstraps a
+# new group.
+#
+# Wiping a single node's data needs more care. The node comes back with a new id. Its peers still
+# send requests for its old id to its URL, and it refuses them (HTTP 421) until the membership is
+# changed. The recommended recovery order
+# (docs/adr/0007-group-creation-requires-peer-agreement.md#no-in-place-recovery):
+#   1. Keep the wiped node stopped.
+#   2. POST `["<old id>"]` to the leader's `/cluster/{group}/remove-voters`. The response lists
+#      the voters after the change; check that the old id is gone from it.
+#   3. Start the node. For node A, drop `--bootstrap-group` first: with it, a fresh A finds B and
+#      C running the group and refuses to serve it, which would also block step 4.
+#   4. Read the node's new id from its own `/cluster/{group}/metrics`, and POST
+#      `{"id": "<new id>", "base_url": "<its RAFT URL, e.g. http://127.0.0.1:9002/raft/{group}>"}`
+#      to the leader's `/cluster/{group}/add-learner`. Before recording anything, the leader asks
+#      `/cluster/{group}/metrics` at base_url's host and port for the node's id: no usable answer
+#      within 3 s gets a 502 and a different id gets a 409; neither records the learner.
+#      Otherwise the learner is recorded, and the route answers 200 once the leader has
+#      replicated to it. If that has not happened after 10 s (most likely a wrong RAFT path in
+#      base_url), it answers 504 and the learner stays recorded. A repeat of the request resumes
+#      the wait but keeps the base_url recorded first. No route removes a learner: remove-voters
+#      skips an id that is not a voter.
+#   5. POST `["<new id>"]` to the leader's `/cluster/{group}/promote-learners`, to make it a voter.
+#      The response lists the voters after the change. The leader first waits up to 10 s for each
+#      learner named to reach its last log index as of the request; if any does not, it promotes
+#      none and answers 504, naming each lagging learner and its matched index.
+#
+# Both voter routes are safe to retry: an id that is already removed, or already a voter, is
+# skipped. A request (including a retry) that arrives while an earlier membership change is still
+# being committed gets a 500; retry until it returns 200. If an earlier change was interrupted,
+# `/cluster/{group}/metrics` shows two configs, and a retry completes the change. Promoting an id
+# that is not a learner, removing every voter, or sending an empty array gets a 400 and changes
+# nothing. A follower that knows the leader answers 307, with the same route on the leader in
+# `Location` (`curl -L` follows it); a node that knows no leader answers 503. From a follower,
+# add-learner answers 307 or 503 to any request whose base_url is valid. The two voter routes can
+# still answer 400 or 500 there, because openraft checks the change against that node's view of
+# the membership first. `current_leader` in any member's `/cluster/{group}/metrics` names the
+# leader. A former leader that removed its own id is no longer the leader and may not know the
+# new one, so ask a remaining member.
+#
+# tmprocs only auto-discovers its config from the current directory (no -c/--config flag), which
+# is why this lives in its own subdirectory rather than the repo root alongside dev-single/.
+procs:
+  node-a:
+    shell: >-
+      cargo run --manifest-path ../Cargo.toml -p api --
+      --storage-root ./data/a
+      --http-addr 127.0.0.1:9001
+      --group 2ed425bb-1165-4059-8188-37560e9bc427:http://127.0.0.1:9002/raft,http://127.0.0.1:9003/raft
+      --bootstrap-group 2ed425bb-1165-4059-8188-37560e9bc427=./bootstrap.bundle
+  node-b:
+    shell: >-
+      cargo run --manifest-path ../Cargo.toml -p api --
+      --storage-root ./data/b
+      --http-addr 127.0.0.1:9002
+      --group 2ed425bb-1165-4059-8188-37560e9bc427:http://127.0.0.1:9001/raft,http://127.0.0.1:9003/raft
+  node-c:
+    shell: >-
+      cargo run --manifest-path ../Cargo.toml -p api --
+      --storage-root ./data/c
+      --http-addr 127.0.0.1:9003
+      --group 2ed425bb-1165-4059-8188-37560e9bc427:http://127.0.0.1:9001/raft,http://127.0.0.1:9002/raft

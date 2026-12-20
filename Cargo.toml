@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "event-sorcerer-wire",
+    "event-sorcerer-sdk",
+    "event-sorcerer-sdk-metrics",
+    "api",
+    "event-sorcerer-client-sdk",
+    "es-admin-sdk",
+    "es-admin-service",
+    "event-sorcerer-query-graphql",
+]
+# Deliberately excluded, not a member: its claim tests are expected to be red
+# until each pinned turso behaviour holds. See
+# docs/adr/0003-turso-conformance-crate.md.
+exclude = ["turso-conformance"]
+
+[workspace.package]
+edition = "2021"
+# turso_core depends on roaring, and the locked versions (0.11.4 and 0.11.5)
+# declare rust-version 1.90.
+# turso-conformance/Cargo.toml repeats this value because it cannot inherit it.
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/earlye/event-sorcerer"
