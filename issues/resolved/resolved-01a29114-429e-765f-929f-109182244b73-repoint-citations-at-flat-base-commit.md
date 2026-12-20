@@ -76,3 +76,13 @@ Rejected alternatives:
 - `standards.md`: the "Cross-document citations" rules
 - `.github/workflows/ci.yml`: the `citations` job, with `fetch-depth: 0`
   that is no longer needed once history is flat
+
+## Outcome
+
+Done. The first commit of this repository holds the squashed tree with the
+placeholder, and the second commit replaced it with the sha of the first. Of
+the 837 citations, 127 were unchanged, 210 were remapped, and 500 could not
+be remapped: for historical files the line number and sha were dropped (with a
+note at the end of each edited file), and the 7 in live docs were repointed by
+hand. `just check-citations` and its selftest pass on the pushed head, and the
+`citations` job is green in CI.
