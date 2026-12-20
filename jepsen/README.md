@@ -222,7 +222,7 @@ limit (`--max-bundle-bytes`) and the final-read timeout changed.
 
 ## Running it from CI
 
-The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand and on pull requests. It
+The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand, on pull requests and on a schedule. It
 is not part of `ci.yml` and is not a required check. Its inputs are
 `time_limit` (seconds, default 600), `node_count` (3 or 5, default 3),
 `runner_group` (empty means GitHub-hosted runners) and `runner_labels` (a JSON
@@ -235,9 +235,28 @@ gh workflow run jepsen.yml -f time_limit=600
 gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 ```
 
-The workflow also runs on every push to a pull request, with the default
-600 second limit. A newer push to the same PR cancels the run in progress.
-It is still not a required check.
+The workflow also runs on every push to a pull request, with a 180 second
+limit. A newer push to the same PR cancels the run in progress. It is still not
+a required check.
+
+The time limit resolves to the `time_limit` input if given, else 1800 for a
+scheduled run, else 180 for a pull request. The progress check requires a write
+acknowledgement within `progress-window-ns` (60 s) after each heal, and assesses
+a heal only if the whole window fits before the last write. A limit of 60 s
+therefore assesses no heal: the progress verdict is `:unknown` and the job exits
+2. A limit below 90 s makes the workflow emit a warning annotation and a summary
+line, and the run continues.
+
+A scheduled run starts at 05:17 UTC on every second day of the month, with a
+1800 second limit, and checks out the default branch. GitHub cron cannot express
+an exact 48 hour period, so the gap at a month end is shorter, and one commit
+can be covered by two runs. The first job, `changes`, asks the GitHub API whether
+the default branch has a commit newer than 48 hours plus 60 minutes of tolerance
+(the tolerance absorbs clock skew, runner start delay and cron jitter). If it has
+none, the Jepsen job is skipped, and the `changes` job summary says so. The two
+numbers are `SCHEDULE_WINDOW_HOURS` and `SCHEDULE_TOLERANCE_MINUTES` at the top
+of the workflow. `just commits-in-window-selftest` tests the date arithmetic in
+`.github/scripts/commits-in-window.sh`.
 
 Anonymous Docker Hub pulls from a shared GitHub runner can fail with HTTP 429.
 When the repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` are set, the

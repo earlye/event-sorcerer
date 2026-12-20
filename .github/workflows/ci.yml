@@ -39,6 +39,7 @@ jobs:
       - uses: extractions/setup-just@v2
       - run: just check-citations-selftest
       - run: just check-citations
+      - run: just commits-in-window-selftest
 
   # Non-blocking. Do not make this a required check. See
   # docs/adr/0003-turso-conformance-crate.md.
