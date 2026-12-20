@@ -16,7 +16,7 @@ citation such as "ADR 0008" is not: the reader has to work out from
 context which ADR it means. For example,
 `issues/issue-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md`
 says "ADR 0008's pattern fits", and only the link at
-`issues/resolved/resolved-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md:136@BASE`
+`issues/resolved/resolved-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md:136@840631dfed67`
 shows that it means the chain-purge ADR.
 
 This was found while working on metrics-as-events-convention (PR 46). It
@@ -32,24 +32,24 @@ Counted with `git grep` over the whole repository (code comments,
 
 By file name:
 
-- `CONTEXT.md:454@BASE`
-- `vision.md:608@BASE`
-- `api/src/routes/admin.rs:498@BASE`
-- `event-sorcerer-sdk/src/evict.rs:10@BASE`
-- `event-sorcerer-sdk/src/node.rs:256@BASE`
-- `event-sorcerer-sdk/src/node.rs:1264@BASE`
-- `event-sorcerer-sdk/src/storage/demux.rs:1569@BASE`
-- `event-sorcerer-sdk/src/storage/demux.rs:3578@BASE`
-- `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:3@BASE`
-- `issues/resolved/resolved-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md:136@BASE`
-- `issues/resolved/resolved-01a21b94-1d86-72f3-a9f8-536c90d07587-evicted-copies-cleanup.md:95@BASE`
-- `issues/resolved/resolved-01a23a50-8ef4-76fa-ab0a-21a7f6b76b17-retire-client-routes.md:33@BASE`
+- `CONTEXT.md:454@840631dfed67`
+- `vision.md:608@840631dfed67`
+- `api/src/routes/admin.rs:498@840631dfed67`
+- `event-sorcerer-sdk/src/evict.rs:10@840631dfed67`
+- `event-sorcerer-sdk/src/node.rs:256@840631dfed67`
+- `event-sorcerer-sdk/src/node.rs:1264@840631dfed67`
+- `event-sorcerer-sdk/src/storage/demux.rs:1569@840631dfed67`
+- `event-sorcerer-sdk/src/storage/demux.rs:3578@840631dfed67`
+- `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:3@840631dfed67`
+- `issues/resolved/resolved-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md:136@840631dfed67`
+- `issues/resolved/resolved-01a21b94-1d86-72f3-a9f8-536c90d07587-evicted-copies-cleanup.md:95@840631dfed67`
+- `issues/resolved/resolved-01a23a50-8ef4-76fa-ab0a-21a7f6b76b17-retire-client-routes.md:33@840631dfed67`
 
 Plain "ADR 0008":
 
 - `issues/issue-01a23f93-f437-7217-bb3c-642501e989a9-ttl-recalculate-existing.md`
   ("ADR 0008's pattern fits")
-- `issues/resolved/resolved-01a21b94-1d86-72f3-a9f8-536c90d07587-evicted-copies-cleanup.md:82@BASE`
+- `issues/resolved/resolved-01a21b94-1d86-72f3-a9f8-536c90d07587-evicted-copies-cleanup.md:82@840631dfed67`
   ("ADR 0008 (chain purge)")
 - `issues/resolved/resolved-01a21b94-1d86-72f3-a9f8-536c90d07587-evicted-copies-cleanup.md`
   (residual-copies section)

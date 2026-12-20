@@ -25,9 +25,9 @@ A side agent raised this during PR #63, and the user asked to track it.
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/storage/turso_db.rs:4@BASE` — module doc:
+- `event-sorcerer-sdk/src/storage/turso_db.rs:4@840631dfed67` — module doc:
   every `Handle` points at one connection behind one mutex.
-- `event-sorcerer-sdk/src/storage/turso_db.rs:54@BASE` — "under MVCC
+- `event-sorcerer-sdk/src/storage/turso_db.rs:54@840631dfed67` — "under MVCC
   (not enabled today)".
 - `docs/adr/0010-topics-and-projection-types-are-one-concept.md` —
   decision 1, the MVCC claim, and the note that PR #63 added about it.

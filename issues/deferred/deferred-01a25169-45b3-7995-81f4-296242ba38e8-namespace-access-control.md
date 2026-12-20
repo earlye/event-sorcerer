@@ -37,7 +37,7 @@ for the related authz work.
   namespace is part of the topic's name.
 - `docs/adr/0022-namespace-ownership-is-a-convention.md` — ownership is
   a convention, and the rejected alternatives.
-- `event-sorcerer-wire/src/topic.rs:214@BASE` — `check_topic_name`,
+- `event-sorcerer-wire/src/topic.rs:214@840631dfed67` — `check_topic_name`,
   which enforces only the `es` namespace.
 - `event-sorcerer-sdk/src/storage/demux.rs` — the publish path, where
   Gate 1 runs on the leader and Gate 2 runs in `apply()`. An access

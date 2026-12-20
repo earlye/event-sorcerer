@@ -15,7 +15,7 @@ That makes it **authz, not filtering**. vision.md df4b says that
 filtering runs after the security layer, over the redacted view, so a
 `?query=` filter only narrows what the client asks for. It is never a
 boundary. vision.md designs **field**-level read masks, which are
-carried in the JWT (vision.md:2536-2548@BASE). Nothing yet designs
+carried in the JWT (vision.md:2536-2548@840631dfed67). Nothing yet designs
 **row**-level (per-entity) read authz for projection reads or
 projection subscriptions.
 

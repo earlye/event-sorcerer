@@ -11,7 +11,7 @@ another node partway through the test. A re-run passed with no code change.
 - On PR #62, CI run 47871344431 (job 146811342752, head `270f4f1`) failed
   this test.
 - The panic is in `post_voter_change`, at
-  `api/tests/cluster.rs:2897@BASE`, which asserts that the response is
+  `api/tests/cluster.rs:2897@840631dfed67`, which asserts that the response is
   a 200. The message was:
   `assertion left == right failed: remove-voters: has to forward request
   to: Some(<node id>), Some(Node { ... port: Some(19187) ... })`, with
@@ -98,9 +98,9 @@ Things to check before choosing this:
 
 ## Relevant files
 
-- `api/tests/cluster.rs:2895-2899@BASE` — `post_voter_change`, which
+- `api/tests/cluster.rs:2895-2899@840631dfed67` — `post_voter_change`, which
   asserts the 200 that failed.
-- `api/tests/cluster.rs:3138@BASE` — the test.
-- `api/tests/cluster.rs:2829-2847@BASE` — `post_admin_on_leader`, the
+- `api/tests/cluster.rs:3138@840631dfed67` — the test.
+- `api/tests/cluster.rs:2829-2847@840631dfed67` — `post_admin_on_leader`, the
   helper that PR #60 added.
-- `api/tests/cluster.rs:2732@BASE` — `agreed_leader`.
+- `api/tests/cluster.rs:2732@840631dfed67` — `agreed_leader`.

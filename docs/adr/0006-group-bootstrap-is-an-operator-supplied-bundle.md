@@ -26,7 +26,7 @@ replication and must never re-announce `group.created`.
 
   First, it forces `api` to *encode* bodies, which makes body encoding
   — JSON, protobuf, XML — this issue's problem. It is not: a part
-  carries its own `Content-Type` untouched (`bundle/mod.rs encode() :477@BASE`), so
+  carries its own `Content-Type` untouched (`bundle/mod.rs encode() :477@840631dfed67`), so
   the encoding is self-describing on the wire, and the only open
   question is who parses a body. Decoding an already-encoded document
   and submitting it needs no answer to that question at all.
@@ -38,7 +38,7 @@ replication and must never re-announce `group.created`.
   belongs to the authorization issue; and there is no list of topics a
   group must always have, because topics are effectively auto-created
   — Gate 2 reads `es-topic` and writes it as a column with no registry
-  existence check (`storage/demux.rs store_event() :487@BASE`).
+  existence check (`storage/demux.rs store_event() :487@840631dfed67`).
 
   Third, a server-built bundle couples group creation to whatever set
   of event kinds happens to exist when it is written. An opaque bundle

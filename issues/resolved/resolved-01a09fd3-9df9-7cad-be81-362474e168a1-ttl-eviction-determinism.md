@@ -348,7 +348,7 @@ now a shared queue and it arbitrates: everything funnels through one
 serial applier (`state_machine.rs apply()`), a FIFO, so a publish
 submitted while chunk N applies lands between N and N+1
 automatically. The loop is closed on the `AppResponse`
-(`node.rs submit() :407@BASE`), so at most one eviction entry is ever in flight —
+(`node.rs submit() :407@840631dfed67`), so at most one eviction entry is ever in flight —
 sequential submission is its own backpressure, so eviction never
 queues ahead of itself. That bounds concurrency rather than share —
 with no competing publishers eviction gets the whole applier, with N
@@ -536,7 +536,7 @@ is deferred rather than answered:**
   single serial applier whose FIFO ordering
   retires the nicety duration.
 - `event-sorcerer-sdk/src/node.rs` — `submit()` returning
-  `AppResponse` (`:407@BASE`), which closes ttl-manager's loop and
+  `AppResponse` (`:407@840631dfed67`), which closes ttl-manager's loop and
   makes sequential submission its own backpressure.
 
 ## Blocking
@@ -589,7 +589,7 @@ is deferred rather than answered:**
 - Q: One event per chunk, or one event per sweep? — A: **One event per
   chunk.** The deciding argument is where a pause can physically live.
   Eviction now occupies the single serial applier (`apply` is
-  `&mut self`, `state_machine.rs apply() :722@BASE`), so sleeping inside `apply()`
+  `&mut self`, `state_machine.rs apply() :722@840631dfed67`), so sleeping inside `apply()`
   stalls the whole log — strictly worse than what the pacing was
   protecting against. A pause can only live *between* entries, which
   makes one-event-per-chunk the only shape that can pace at all.
@@ -607,7 +607,7 @@ is deferred rather than answered:**
   queue to arbitrate. There is now a shared queue and it arbitrates: a
   publish submitted while chunk N applies lands between N and N+1
   automatically. The driving loop is closed on the `AppResponse`
-  (`node.rs submit() :407@BASE`), so at most one eviction entry is ever in flight —
+  (`node.rs submit() :407@840631dfed67`), so at most one eviction entry is ever in flight —
   sequential submission is its own backpressure, so eviction
   never queues ahead of itself. That bounds concurrency, not share:
   with no competing publishers eviction gets the whole applier, and

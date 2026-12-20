@@ -4,9 +4,9 @@
 
 Every storage consumer runs SQL through the transaction guard in
 `event-sorcerer-sdk/src/storage/turso_db.rs`, as a `Sql` value: a
-string that `Sql::new` has checked (`turso_db.rs:421@BASE`). The
+string that `Sql::new` has checked (`turso_db.rs:421@840631dfed67`). The
 check looks only at the first keyword, so `"SELECT 1; COMMIT"` gets
-past it. The doc comment at `turso_db.rs:406@BASE` says that the
+past it. The doc comment at `turso_db.rs:406@840631dfed67` says that the
 typed SQL builder closes that gap.
 
 The typed builder is being built in `github.com/earlye/eaux` as the
@@ -31,14 +31,14 @@ This issue is the later phase: use that crate here.
   them, not counting transaction control and the one `PRAGMA`.
 - Change `turso_db::open` so that it takes the init script and the
   layout probes as builder statements instead of strings
-  (`turso_db.rs:171@BASE`).
+  (`turso_db.rs:171@840631dfed67`).
 
 ## Open questions
 
 - Does `Sql` survive? The gap closes only when no production code can
   reach a connection with a string. Tests issue 41 statements of their
   own, some with literals that the production writers cannot produce
-  (`event-sorcerer-sdk/src/storage/log.rs:518@BASE`), so a raw
+  (`event-sorcerer-sdk/src/storage/log.rs:518@840631dfed67`), so a raw
   string that exists only under `#[cfg(test)]` may be worth keeping.
 - The pick of rows to evict is written to be "textually the one the
   conformance test measures" (`event-sorcerer-sdk/src/storage/event_store.rs`).

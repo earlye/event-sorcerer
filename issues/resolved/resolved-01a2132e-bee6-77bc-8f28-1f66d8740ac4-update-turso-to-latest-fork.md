@@ -39,9 +39,9 @@ That reconstruction is agent-mediated and lossy, which is the reason
 
 ## Relevant files
 
-- `event-sorcerer-sdk/Cargo.toml:14@BASE`: the unpinned `turso_core` git
+- `event-sorcerer-sdk/Cargo.toml:14@840631dfed67`: the unpinned `turso_core` git
   dependency.
-- `turso-conformance/Cargo.toml:32@BASE`: the same dependency for the
+- `turso-conformance/Cargo.toml:32@840631dfed67`: the same dependency for the
   conformance crate.
 - `Cargo.lock`, `turso-conformance/Cargo.lock`: where `4b59a37` is
   actually pinned.

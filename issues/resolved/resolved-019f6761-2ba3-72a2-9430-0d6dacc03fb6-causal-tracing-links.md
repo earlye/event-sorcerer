@@ -425,7 +425,7 @@ moved to the two spun-out issues above. Reopened 2026-09-02, below.
   `{group, topic, index, observed-at, group-observed-at}`. Rejected
   `stream-position`: `stream` already carries two loads in `vision.md`
   (37 uses — "the event stream" as the subscribe feed at
-  `vision.md:238,851,938@BASE`, and "upstream/downstream" as replication
+  `vision.md:238,851,938@840631dfed67`, and "upstream/downstream" as replication
   direction at `vision.md`), so `stream-position` most naturally reads as "position
   within the subscribe feed," i.e. bare `log_index` — narrower than the
   `(group, topic, log-index)` triple this holds. `CONTEXT.md` also has

@@ -56,9 +56,9 @@ changed, that sentence needs to be updated or removed too.
 
 ## Relevant files
 
-- `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md:13-17@BASE`
+- `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md:13-17@840631dfed67`
   — the amendment note.
-- `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md:83@BASE`
+- `docs/adr/0014-metrics-emission-and-health-projector-live-in-event-sorcerer-sdk-metrics.md:83@840631dfed67`
   — the `es_topics` line.
 - `docs/adr/0021-topics-are-namespaced-by-a-dotted-prefix.md` — the ADR
   that renamed the topics.

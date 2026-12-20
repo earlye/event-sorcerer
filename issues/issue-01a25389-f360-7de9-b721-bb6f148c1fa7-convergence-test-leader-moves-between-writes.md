@@ -15,7 +15,7 @@ where a follower never received a 3 MiB entry. It does not address this one.
   `three_node_convergence_and_leader_failover`. The 1 MiB publish succeeded
   and replicated to every node. Then the 3 MiB publish to the same node was
   refused, because that node was no longer the leader.
-- The panic is at `api/tests/cluster.rs:391@BASE`. The log shows:
+- The panic is at `api/tests/cluster.rs:391@840631dfed67`. The log shows:
   `3145728-byte publish -> WsError { code: "unavailable", message: "not the
   leader; forward to: Some(Node { ... port: Some(19103), ... })" }`.
 - The test passed on the next head, `627c060`, with no change to the test.

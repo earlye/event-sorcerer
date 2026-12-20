@@ -79,8 +79,8 @@ ordered correctly. That has not been checked.
 - Decided: a per-node `api` flag, `--health-projector`
   (`EVENT_SORCERER_HEALTH_PROJECTOR`), with `on` (`always()`), `off` (no
   projector on this node) and `when-leader` (`while_leader()`), default
-  `when-leader` (`api/src/cli.rs:368@BASE`,
-  `api/src/metrics.rs:278@BASE`). All writes go through the shared
+  `when-leader` (`api/src/cli.rs:368@840631dfed67`,
+  `api/src/metrics.rs:278@840631dfed67`). All writes go through the shared
   `HttpForwarder`. The work done for "every member" stays, because it is
   what makes a follower, or several nodes, safe to run the projector:
   the fold bounded by `up_to`, TTL eviction in the fold, per-kind refusal

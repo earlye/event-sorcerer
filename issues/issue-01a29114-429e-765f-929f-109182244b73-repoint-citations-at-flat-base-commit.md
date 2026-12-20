@@ -34,7 +34,7 @@ A commit cannot contain its own sha, so this takes two commits in the new
 repository:
 
 1. A script in this repository rewrites each `file:N@oldsha` to
-   `file:M@BASE`. `BASE` is a placeholder. `M` is `N` remapped through
+   `file:M@840631dfed67`. The sha is that of the squashed base commit (written as the placeholder `BASE` until that commit existed). `M` is `N` remapped through
    `git diff oldsha HEAD -- file`, so that the line still points at the
    same text in the current file.
 2. Commit A in the new repository is the squashed tree, containing the

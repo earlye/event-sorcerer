@@ -16,15 +16,15 @@ revision of the code, not to eaux.
 event-sorcerer keeps each group's state in a turso db. Every storage
 consumer reaches it through a transaction guard in
 `event-sorcerer-sdk/src/storage/turso_db.rs`. The guard runs only values
-that implement its `Statement` trait (`turso_db.rs:396@BASE`), and
+that implement its `Statement` trait (`turso_db.rs:396@840631dfed67`), and
 the one implementor today is `Sql`, a checked string
-(`turso_db.rs:411@BASE`). `Sql::new` refuses a string whose first
+(`turso_db.rs:411@840631dfed67`). `Sql::new` refuses a string whose first
 keyword is `BEGIN`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT` or
 `RELEASE`, because a stray `COMMIT` would end another consumer's
 transaction on the shared connection.
 
 That check looks only at the first keyword. `"SELECT 1; COMMIT"` gets
-past it, and the doc comment at `turso_db.rs:406@BASE` says that
+past it, and the doc comment at `turso_db.rs:406@840631dfed67` says that
 "the typed SQL builder is what closes that".
 
 The builder is the second way to make a statement. It enforces safety
@@ -131,8 +131,8 @@ express those ten. The other 106 are the acceptance test:
 4. No API of the crate yields `BEGIN`, `COMMIT`, `ROLLBACK`, `END`,
    `SAVEPOINT`, `RELEASE`, or two statements in one.
 5. A test double for the host's connection, with the same shape as
-   event-sorcerer's `Conn` and `Prepared<'_>` (`turso_db.rs:534@BASE`
-   and `turso_db.rs:577@BASE`), implements the crate's connection
+   event-sorcerer's `Conn` and `Prepared<'_>` (`turso_db.rs:534@840631dfed67`
+   and `turso_db.rs:577@840631dfed67`), implements the crate's connection
    trait, and the `tx.delete()...execute()` calling style compiles and
    runs through it. `Prepared<'c>` borrows the connection so that a
    prepared statement cannot outlive the guard that holds the mutex;
@@ -210,7 +210,7 @@ statement, each carrying its own parameters.
   fails at compile time on a bad name.
 - *What is a bad name.* event-sorcerer's rule today is only "wrap in
   double quotes and double each embedded double quote"
-  (`event-sorcerer-wire/src/topic.rs:258@BASE`). It has no length
+  (`event-sorcerer-wire/src/topic.rs:258@840631dfed67`). It has no length
   limit and no check for keywords. *Recommendation:* refuse the empty
   name and a name with a NUL byte, and accept everything else, because
   quoting makes it safe.
@@ -230,7 +230,7 @@ statement, each carrying its own parameters.
 and blob, with `From` for the plain Rust types and for `Option<T>`.
 The host converts it to its driver's type. The conversion must move a
 blob and not copy it: event-sorcerer has a test that a bound blob keeps
-its allocation (`event_store.rs:2461@BASE`). A boolean is bound as
+its allocation (`event_store.rs:2461@840631dfed67`). A boolean is bound as
 integer 0 or 1 today (`event_store.rs`).
 
 <a name="q-placeholders"></a>
@@ -257,7 +257,7 @@ a parameter unless the caller asks for a literal by name.
 **8. Several statements run together.** event-sorcerer's init script is
 16 statements in one string (`event-sorcerer-sdk/src/storage/mod.rs`),
 and `turso_db::open` takes it as `init_sql: &str`
-(`turso_db.rs:171@BASE`). A builder statement is one statement.
+(`turso_db.rs:171@840631dfed67`). A builder statement is one statement.
 *Recommendation:* the host runs an ordered list of builder statements,
 one at a time, in its own transaction. This crate needs no "script"
 type. Two event-sorcerer tests edit the init script as text to rebuild
@@ -306,7 +306,7 @@ exists.
 <a name="q-turso-dev-dependency"></a>
 **13. Running the tests against turso.** event-sorcerer depends on
 `turso_core` from a git fork with no pinned revision in its manifest
-(`event-sorcerer-sdk/Cargo.toml:14@BASE`); `Cargo.lock` holds the
+(`event-sorcerer-sdk/Cargo.toml:14@840631dfed67`); `Cargo.lock` holds the
 revision. *Recommendation:* this crate takes turso as a dev-dependency
 only, at the same fork, and never as a dependency. Check that
 `cargo package` accepts a git dev-dependency before relying on it, since

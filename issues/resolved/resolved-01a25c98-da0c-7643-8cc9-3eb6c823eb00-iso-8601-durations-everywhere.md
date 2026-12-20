@@ -92,7 +92,7 @@ compatibility period.
   (`PT0.5S`), with `.` as the separator, down to millisecond precision.
   Reject anything finer (`PT0.0005S`) with an error; never round.
   Microseconds were considered and declined: timestamps and stored
-  durations are integer milliseconds (`CONTEXT.md:575@BASE`, `vision.md:168@BASE`),
+  durations are integer milliseconds (`CONTEXT.md:575@840631dfed67`, `vision.md:168@840631dfed67`),
   so finer input would have nothing to act on. The rule can be relaxed
   later if timestamps ever move to microseconds.
 - Q: Field and flag names? — A: Hard rename, no compatibility: `ttlMillis`

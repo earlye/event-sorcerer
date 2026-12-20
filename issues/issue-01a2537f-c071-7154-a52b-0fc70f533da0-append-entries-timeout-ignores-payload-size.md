@@ -25,7 +25,7 @@ bytes, and a single entry cannot be split.
 A timed-out attempt is lost if the follower has not yet handed the request
 to openraft's core. The follower's handler collects and decodes the whole
 body before it calls `raft.append_entries`
-(`event-sorcerer-sdk/src/routes.rs:114-123@BASE`). When the leader gives
+(`event-sorcerer-sdk/src/routes.rs:114-123@840631dfed67`). When the leader gives
 up, the follower drops that handler, so the work it did is thrown away.
 
 So an entry that takes longer than `heartbeat_interval` to send and decode
@@ -40,13 +40,13 @@ multi-threaded runtime.
 
 Nothing reports a follower that is stuck like this. The health projector
 flags a member as lagging only after 1,000 entries
-(`event-sorcerer-sdk-metrics/src/health.rs:125@BASE`). openraft does log
+(`event-sorcerer-sdk-metrics/src/health.rs:125@840631dfed67`). openraft does log
 each failed send at warn level ("error replication to target=...").
 
 ## Possible fixes
 
 - A per-payload timeout in our reqwest network layer
-  (`event-sorcerer-sdk/src/network.rs:228-246@BASE`). Because openraft's
+  (`event-sorcerer-sdk/src/network.rs:228-246@840631dfed67`). Because openraft's
   own timeout wraps our call, a longer timeout inside our layer cannot
   extend it on its own. It would need to let the HTTP request keep running
   in a spawned task after openraft drops the call. The follower then still
@@ -58,11 +58,11 @@ each failed send at warn level ("error replication to target=...").
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/routes.rs:114-123@BASE` — the follower's
+- `event-sorcerer-sdk/src/routes.rs:114-123@840631dfed67` — the follower's
   append handler.
-- `event-sorcerer-sdk/src/network.rs:228-246@BASE` — the leader's
+- `event-sorcerer-sdk/src/network.rs:228-246@840631dfed67` — the leader's
   request.
-- `event-sorcerer-sdk-metrics/src/health.rs:125@BASE` — the lag
+- `event-sorcerer-sdk-metrics/src/health.rs:125@840631dfed67` — the lag
   threshold.
 - `issues/issue-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`
   — related: the raft timeouts, including the heartbeat, are per-member

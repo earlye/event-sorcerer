@@ -27,7 +27,7 @@ fix it.
   `three_node_convergence_and_leader_failover` in a different way. The
   1 MiB publish succeeded and replicated to every node. Then the 3 MiB
   publish to the same node was refused because that node was no longer
-  the leader. The panic is at `api/tests/cluster.rs:391@BASE`, and the
+  the leader. The panic is at `api/tests/cluster.rs:391@840631dfed67`, and the
   log shows:
   `3145728-byte publish -> WsError { code: "unavailable", message: "not
   the leader; forward to: Some(Node { ... port: Some(19103), ... })" }`.
@@ -63,10 +63,10 @@ A timed-out attempt loses its work only if the timeout fires before the
 follower hands the request to openraft's core:
 
 - The leader encodes the 3 MiB body inside the timeout
-  (`event-sorcerer-sdk/src/network.rs:467-473@BASE`).
+  (`event-sorcerer-sdk/src/network.rs:467-473@840631dfed67`).
 - The follower's axum handler collects and decodes the whole body, then
   calls `raft.append_entries`
-  (`event-sorcerer-sdk/src/routes.rs:114-123@BASE`). That call
+  (`event-sorcerer-sdk/src/routes.rs:114-123@840631dfed67`). That call
   passes the request to RaftCore over an unbounded channel. From then on,
   RaftCore finishes the append even if the leader disconnects.
 - A resend of an entry that RaftCore already holds appends nothing, so
@@ -88,7 +88,7 @@ retries of entries up to 256 MiB eventually succeeded there.
 
 Nothing reports a follower that is stuck one entry behind. The health
 projector flags a member as lagging only after 1,000 entries
-(`event-sorcerer-sdk-metrics/src/health.rs:125@BASE`). openraft does log
+(`event-sorcerer-sdk-metrics/src/health.rs:125@840631dfed67`). openraft does log
 each failed send at warn level.
 
 Only CI hits this: there is no production deployment (2026-12-07).
@@ -163,10 +163,10 @@ with temporary code that was not committed.
 
 ## Relevant files
 
-- `api/tests/cluster.rs:259@BASE` — `three_node_convergence_and_leader_failover`.
-- `api/tests/cluster.rs:379@BASE` — the loop that publishes the 1 MiB and
+- `api/tests/cluster.rs:259@840631dfed67` — `three_node_convergence_and_leader_failover`.
+- `api/tests/cluster.rs:379@840631dfed67` — the loop that publishes the 1 MiB and
   3 MiB bundles.
-- `api/tests/cluster.rs:395-405@BASE` — the 20 s wait and the panic
+- `api/tests/cluster.rs:395-405@840631dfed67` — the 20 s wait and the panic
   message seen in CI.
 - `event-sorcerer-sdk/src/node.rs` — where the openraft
   `Config` is built; `heartbeat_interval` comes from `RaftTimeouts`.

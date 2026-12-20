@@ -22,13 +22,13 @@ second.
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/storage/state_machine.rs:232@BASE` —
+- `event-sorcerer-sdk/src/storage/state_machine.rs:232@840631dfed67` —
   `discard_stale_checkpoint` begins the transaction and returns early.
-- `event-sorcerer-sdk/src/storage/turso_db.rs:966@BASE` —
+- `event-sorcerer-sdk/src/storage/turso_db.rs:966@840631dfed67` —
   `Drop for Tx`, which logs the warning.
-- `event-sorcerer-sdk/src/node.rs:1295@BASE` —
+- `event-sorcerer-sdk/src/node.rs:1295@840631dfed67` —
   `clean_up_evicted_copies`, the caller.
-- `event-sorcerer-sdk/src/evict.rs:258@BASE` — `run(interval)`,
+- `event-sorcerer-sdk/src/evict.rs:258@840631dfed67` — `run(interval)`,
   the evict task loop.
 
 ## Proposed fix

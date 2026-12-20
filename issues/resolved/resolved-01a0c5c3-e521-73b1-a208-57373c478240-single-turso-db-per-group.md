@@ -86,7 +86,7 @@ section are to `origin/main` before the change:
 | today | merged | writer | keys |
 | --- | --- | --- | --- |
 | `log` | `es_raft_log` | log store | — |
-| `meta` | `es_raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:90-91@BASE`) |
+| `meta` | `es_raft_log_meta` | log store | `vote`, `last_purged` (`log.rs:90-91@840631dfed67`) |
 | `sm_meta` | `es_raft_state_machine_meta` | state machine | `last_applied_log`, `last_membership`, `current_snapshot` (`state_machine.rs`) |
 | `events` | `es_events` | state machine | — |
 | `link_edges` (added on main by #24) | `es_link_edges` | state machine | — |
@@ -535,7 +535,7 @@ Q12):
 None needed. There is no Dockerfile, compose file, k8s manifest or CI in
 the repo; the only deployment artifacts are `dev-single/tmprocs.yml` and
 `dev-cluster/tmprocs.yml`, and `dev-single/data` and `dev-cluster/data`
-are both gitignored (`.gitignore:3-4@BASE`). There is no installed base.
+are both gitignored (`.gitignore:3-4@840631dfed67`). There is no installed base.
 
 ## Blocking
 
@@ -651,7 +651,7 @@ are both gitignored (`.gitignore:3-4@BASE`). There is no installed base.
   `sm_meta` → `raft_state_machine_meta` (`last_applied_log`,
   `last_membership`). Both are RAFT bookkeeping, so the prefix is on
   both — `raft_meta` beside `sm_meta` would have implied the latter
-  isn't. Keys are disjoint (`log.rs:90-91@BASE`, `state_machine.rs:112-113@BASE`)
+  isn't. Keys are disjoint (`log.rs:90-91@840631dfed67`, `state_machine.rs:112-113@840631dfed67`)
   so a merge was safe, but one-writer-per-table keeps ownership
   structural once consumers get their own connections. No installed
   base, so renames are free. The identity row's home is

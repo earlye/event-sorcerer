@@ -6,8 +6,8 @@ non-contending concurrent writers when those writers touch disjoint *tables*, so
 per-topic tables would let different topics be written in parallel. That reason
 does not survive contact with the write path. A group's RAFT log is a total
 order with one authoritative writer; openraft's `RaftCore` is a single task, and
-`apply` is `&mut self` (`state_machine.rs apply() :722@BASE`) iterating entries in commit order
-(`state_machine.rs apply_entries() :812@BASE`). Publishers, and **Event apprentices** forwarding
+`apply` is `&mut self` (`state_machine.rs apply() :722@840631dfed67`) iterating entries in commit order
+(`state_machine.rs apply_entries() :812@840631dfed67`). Publishers, and **Event apprentices** forwarding
 over any number of connections, multiply concurrency *upstream* of storage and
 then funnel into that one serial applier. Topic-vs-topic write contention never
 materialises, so disjoint tables buy nothing against it.

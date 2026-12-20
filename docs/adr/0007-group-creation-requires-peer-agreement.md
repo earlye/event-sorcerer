@@ -9,7 +9,7 @@ initializing it or starting empty and catching up.
 
 Today only the first condition is checked, and the local half of the
 check is weaker than it looks. `bootstrap()` swallows
-`InitializeError::NotAllowed` (`node.rs bootstrap() :1007-1010@BASE`), which openraft
+`InitializeError::NotAllowed` (`node.rs bootstrap() :1007-1010@840631dfed67`), which openraft
 defines purely in terms of *this* node's persisted `vote` and
 `last_log_id`; it says nothing about the group. `spawn_bootstrap`
 polls each peer's `/cluster/metrics` until it returns success and

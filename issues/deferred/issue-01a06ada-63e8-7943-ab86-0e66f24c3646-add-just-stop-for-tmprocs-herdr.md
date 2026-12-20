@@ -13,7 +13,7 @@ under `~/.local/state/tmprocs/<cwd-slug>/`, and **exits** — it is no
 longer a blocking dashboard, and there is no `q` to stop everything.
 Teardown moves to a new `tmprocs stop` subcommand.
 
-Both run recipes are affected (`justfile:1-5@BASE`):
+Both run recipes are affected (`justfile:1-5@840631dfed67`):
 
 ```just
 run:
@@ -47,6 +47,6 @@ trade-off, recorded in the tmprocs issue and `~/tmprocs/docs/adr/0001-*`.
 
 ## Relevant files
 
-- `justfile:1-5@BASE` — `run` and `run-single`.
+- `justfile:1-5@840631dfed67` — `run` and `run-single`.
 - `dev-cluster/tmprocs.yml` — the cluster proc list.
 - `dev-single/` — the single-node equivalent.

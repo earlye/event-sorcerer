@@ -41,11 +41,11 @@ The early return arrived with the evicted-copies cleanup in `250ae8b`
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/storage/turso_db.rs:967-987@BASE`: the `Drop`
+- `event-sorcerer-sdk/src/storage/turso_db.rs:967-987@840631dfed67`: the `Drop`
   impl for `Tx`, which logs the warning and rolls back.
-- `event-sorcerer-sdk/src/storage/mod.rs:92@BASE`: where the handle gets
+- `event-sorcerer-sdk/src/storage/mod.rs:92@840631dfed67`: where the handle gets
   the `"state machine"` label.
 - `event-sorcerer-sdk/src/storage/state_machine.rs discard_stale_checkpoint()`: the suspected
   early return in `discard_stale_checkpoint`.
-- `event-sorcerer-sdk/src/node.rs:1293@BASE` and
-  `event-sorcerer-sdk/src/evict.rs:267-273@BASE`: the per-tick call path.
+- `event-sorcerer-sdk/src/node.rs:1293@840631dfed67` and
+  `event-sorcerer-sdk/src/evict.rs:267-273@840631dfed67`: the per-tick call path.

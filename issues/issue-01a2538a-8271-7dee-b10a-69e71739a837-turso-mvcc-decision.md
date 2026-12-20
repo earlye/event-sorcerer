@@ -33,20 +33,20 @@ connection.
   today.
 - Enabling MVCC alone would not remove the queueing. `GroupDb::handle()`
   gives every consumer a clone of the same `Arc<Mutex<Conn>>`
-  (`event-sorcerer-sdk/src/storage/turso_db.rs:727@BASE`), so each
+  (`event-sorcerer-sdk/src/storage/turso_db.rs:727@840631dfed67`), so each
   consumer would also need its own connection. The module doc already
   names per-consumer handles as the seam for that
-  (`event-sorcerer-sdk/src/storage/turso_db.rs:4@BASE`).
+  (`event-sorcerer-sdk/src/storage/turso_db.rs:4@840631dfed67`).
 - Under MVCC, turso keeps a logical log beside the db, which a host must
   copy and wipe with it
-  (`event-sorcerer-sdk/src/storage/turso_db.rs:54@BASE`).
+  (`event-sorcerer-sdk/src/storage/turso_db.rs:54@840631dfed67`).
 
 ### What has changed since
 
 - The ordering guard is now one statement: `upsert_row` runs `INSERT …
   ON CONFLICT(id) DO UPDATE … WHERE excluded.source_index >
   {table}.source_index RETURNING id`
-  (`event-sorcerer-sdk/src/storage/projection.rs:379@BASE`). There is
+  (`event-sorcerer-sdk/src/storage/projection.rs:379@840631dfed67`). There is
   no gap between the comparison and the write, so concurrent writers on
   separate connections cannot break the guard. The conformance test
   `turso-conformance/tests/claim_conditional_upsert.rs` pins that a
@@ -61,11 +61,11 @@ connection.
 
 ### What MVCC would mean for `apply()`
 
-`apply()` (`event-sorcerer-sdk/src/storage/state_machine.rs:722@BASE`)
+`apply()` (`event-sorcerer-sdk/src/storage/state_machine.rs:722@840631dfed67`)
 runs each batch in one transaction on the shared connection. With its own
 connection and `BEGIN CONCURRENT`, it could commit at the same time as a
 bypassed write (`store_bypassed`,
-`event-sorcerer-sdk/src/storage/demux.rs:751@BASE`) on another
+`event-sorcerer-sdk/src/storage/demux.rs:751@840631dfed67`) on another
 connection. Two questions follow:
 
 - A bypassed write and `apply()` that touch the same row would get a

@@ -55,8 +55,8 @@ in time. Enumerating them corrects the original framing:
 many connections, or many ordinary publishers, all converge on the
 group's single authoritative writer: a group's RAFT log is a total
 order, openraft's `RaftCore` is one task, and both `append_to_log` and
-`apply` are serialized by it (`state_machine.rs:722@BASE` — `apply(&mut
-self, entries)`; `apply_entries` at `:812@BASE` iterates in commit
+`apply` are serialized by it (`state_machine.rs:722@840631dfed67` — `apply(&mut
+self, entries)`; `apply_entries` at `:812@840631dfed67` iterates in commit
 order). Upstream connection count multiplies concurrency *before*
 storage, then funnels. So **topic-vs-topic contention never
 materialises for published events** — which is the specific rationale

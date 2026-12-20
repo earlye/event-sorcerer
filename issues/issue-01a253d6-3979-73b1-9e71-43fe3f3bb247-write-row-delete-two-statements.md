@@ -35,15 +35,15 @@ behaviour that #70 chose.
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/storage/projection.rs:417@BASE` —
+- `event-sorcerer-sdk/src/storage/projection.rs:417@840631dfed67` —
   `write_row`; the guarded `DELETE` is at line 362 and the `SELECT` at
   line 368.
-- `event-sorcerer-sdk/src/storage/projection.rs:987@BASE` —
+- `event-sorcerer-sdk/src/storage/projection.rs:987@840631dfed67` —
   `a_type_without_tombstones_deletes_under_the_guard`, which covers the
   equal, older, newer and missing-id cases.
-- `event-sorcerer-sdk/src/storage/demux.rs:728@BASE` — the caller in
+- `event-sorcerer-sdk/src/storage/demux.rs:728@840631dfed67` — the caller in
   `apply()` and bypassed writes.
-- `event-sorcerer-sdk/src/storage/state_machine.rs:242@BASE` — a
+- `event-sorcerer-sdk/src/storage/state_machine.rs:242@840631dfed67` — a
   follower storing a pushed write.
 - `issues/resolved/resolved-01a25141-0d49-747a-9982-33a60b064935-turso-mvcc-not-enabled.md`
   — why the guard moved into SQL.

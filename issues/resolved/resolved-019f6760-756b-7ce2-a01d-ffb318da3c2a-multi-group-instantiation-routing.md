@@ -31,7 +31,7 @@ as the first consumer.
   already anticipates this: *"a caller `.nest()`s wherever it likes...
   one call per group"* (also see `resolved-019f628c-...-sdk-mountable-raft-router.md`).
   The SDK's router is prefix-agnostic; `DEFAULT_RAFT_PREFIX` is
-  `api`'s own choice, at `api/src/routes/mod.rs DEFAULT_RAFT_PREFIX :49@BASE`.
+  `api`'s own choice, at `api/src/routes/mod.rs DEFAULT_RAFT_PREFIX :49@840631dfed67`.
 - `event-sorcerer-sdk/src/ttl.rs TTL_TOPIC` — `TTL_TOPIC`, the fixed string
   `"es.ttl"` this issue retires in favour of the group-topic.
 - `api/src/routes/admin.rs` — current cluster-wide (non-group-scoped)
@@ -71,7 +71,7 @@ id-collides-with-instance checks, then removing them.
   `/{group-id}` at parse time, so `A@http://a:9001/raft` in group `G1`
   becomes the membership entry `http://a:9001/raft/G1`. The convention
   fixes only the suffix, so per-peer prefix freedom survives
-  (`api/tests/cluster.rs three_node_convergence_and_leader_failover() :263-267@BASE` runs three nodes at `/raft`,
+  (`api/tests/cluster.rs three_node_convergence_and_leader_failover() :263-267@840631dfed67` runs three nodes at `/raft`,
   `/internal/raft/v1` and `/x`) and `network.rs` is untouched. A peer
   that does not follow the convention is still addable at runtime via
   `add-learner`, which takes a verbatim `base_url`.
@@ -336,7 +336,7 @@ holds. Three fall out:
   submits one atomic bundle (`group.created`, plus `topic.created` per
   always-present topic) via `submit_bundle`, building the parts by
   hand — no `Event` type or SDK addition needed. The bootstrap path
-  (`api/src/lib.rs spawn_bootstrap() :293@BASE`, which also hardcodes
+  (`api/src/lib.rs spawn_bootstrap() :293@840631dfed67`, which also hardcodes
   `/cluster/metrics` at `lib.rs spawn_bootstrap()`) is already being rewritten
   per-group by this issue; deferring would mean shipping a group whose
   existence is recorded nowhere in its own log and reopening this same
@@ -347,12 +347,12 @@ holds. Three fall out:
   codec trait — JSON first (universal, easy), protobuf via plugin
   (compact, fast), XML supported for those who want it. The wire
   format already carries this per part: a part keeps its own
-  `Content-Type` untouched (`bundle/mod.rs encode() :477@BASE`), so the encoding is
+  `Content-Type` untouched (`bundle/mod.rs encode() :477@840631dfed67`), so the encoding is
   self-describing on the wire and the trait is only about who parses
   a body. This issue emits JSON and does not build the trait.
 - Q: Which topics must every group always have? — A: Not this issue's
   question to settle — topics are effectively auto-created (Gate 2 at
-  `storage/demux.rs store_event() :487@BASE` reads `es-topic` and writes it as a column
+  `storage/demux.rs store_event() :487@840631dfed67` reads `es-topic` and writes it as a column
   with no registry existence check), so a group needs no prepopulated
   topic list. Group config is the one that must always exist.
 - Q: Does a group get a human-readable name distinct from its opaque
@@ -438,7 +438,7 @@ holds. Three fall out:
   about whether an already-committed entry is acceptable"), apply time
   re-runs structural checks only (`demux.rs apply_bundle()`); TTL interval is
   local pacing; chunk size rides in the replicated body and is clamped
-  at apply (`ttl.rs TtlChunkBody::decode() :126@BASE`). Keeping the byte limit instance-wide also
+  at apply (`ttl.rs TtlChunkBody::decode() :126@840631dfed67`). Keeping the byte limit instance-wide also
   keeps `routes/mod.rs router()`'s invariant trivially true — a follower
   must never refuse an entry its leader already accepted, so the RAFT
   peer nest stays `DefaultBodyLimit::disable()`d, whereas a per-group
@@ -508,7 +508,7 @@ holds. Three fall out:
   yields membership entries `http://a:9001/raft/G1` and
   `http://b:9001/internal/raft/v1/G1`. The convention fixes only the
   suffix, so per-peer prefix freedom survives —
-  `api/tests/cluster.rs three_node_convergence_and_leader_failover() :263-267@BASE` runs three nodes at `/raft`,
+  `api/tests/cluster.rs three_node_convergence_and_leader_failover() :263-267@840631dfed67` runs three nodes at `/raft`,
   `/internal/raft/v1` and `/x` deliberately — and `network.rs` is
   untouched. Writing each peer URL out in full was the alternative and
   was rejected for repeating the group uuid once per peer. The escape

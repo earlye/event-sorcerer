@@ -25,7 +25,7 @@ functions), `demux.rs` production code, `api/`, `es-admin-sdk/`, `es-admin-servi
 
 ### How a statement is run
 
-The wrapper in `turso_db.rs` offers exactly these paths (`event-sorcerer-sdk/src/storage/turso_db.rs:540@BASE` to `:602@BASE`):
+The wrapper in `turso_db.rs` offers exactly these paths (`event-sorcerer-sdk/src/storage/turso_db.rs:540@840631dfed67` to `:602@840631dfed67`):
 
 - **execute**: `Conn::execute(Sql)`. No parameters, no rows. Accepts a multi-statement string.
 - **prepare + bind + run_ignore_rows**: `Conn::prepare(Sql)` then `Prepared::bind_at(NonZero<usize>, turso_core::Value)` then `run_ignore_rows()`.
@@ -34,7 +34,7 @@ The wrapper in `turso_db.rs` offers exactly these paths (`event-sorcerer-sdk/src
 - **control**: `Conn::control(&str)`, private to `turso_db.rs`, calls the backend's `execute` without going through `Sql::new`.
 - **raw**: `turso_core::Connection::execute(&str)` called directly, bypassing `Conn` and `Sql`.
 
-`Sql::new` (`turso_db.rs:421@BASE`) refuses a string whose leading keyword (after whitespace, `--` comments, `/* */` comments and empty `;` statements) is one of `BEGIN, COMMIT, ROLLBACK, END, SAVEPOINT, RELEASE`, case-insensitively. Only the first statement is checked. The doc comment at `turso_db.rs:406@BASE` says: "A multi-statement string whose *later* statement is `COMMIT` gets through; the typed SQL builder is what closes that."
+`Sql::new` (`turso_db.rs:421@840631dfed67`) refuses a string whose leading keyword (after whitespace, `--` comments, `/* */` comments and empty `;` statements) is one of `BEGIN, COMMIT, ROLLBACK, END, SAVEPOINT, RELEASE`, case-insensitively. Only the first statement is checked. The doc comment at `turso_db.rs:406@840631dfed67` says: "A multi-statement string whose *later* statement is `COMMIT` gets through; the typed SQL builder is what closes that."
 
 ### Bound value types
 
@@ -67,7 +67,7 @@ Where a statement below shows `⟨NAME⟩`, the text is the constant expanded he
          substr(b.bytes, e.body_start + 1, e.part_end - e.body_start)
   FROM es_events e LEFT JOIN es_bundles b ON b.log_index = e.log_index
   ```
-  Columns read back: the 12 event columns with the types above, then column 12 as a blob. `blob_at` fails on NULL, so a missing bundle row (the `LEFT JOIN` gives NULL) is an error on purpose (`event_store.rs:1098@BASE`).
+  Columns read back: the 12 event columns with the types above, then column 12 as a blob. `blob_at` fails on NULL, so a missing bundle row (the `LEFT JOIN` gives NULL) is an error on purpose (`event_store.rs:1098@840631dfed67`).
 - `LIVE` exists twice: `e.deleted_by IS NULL` (`event_store.rs`) and `deleted_by IS NULL` (`projection.rs`).
 - `⟨CHAIN_CTE⟩` (`event_store.rs`):
   ```sql
@@ -81,9 +81,9 @@ Where a statement below shows `⟨NAME⟩`, the text is the constant expanded he
 
 ### Dynamic table identifiers
 
-- `{ptable}` below is `ProjectionTable`'s `Display` (`event-sorcerer-wire/src/topic.rs:250@BASE`): the name `{projection_type}_projections` passed through `quote_identifier`. Examples: `"widgets_projections"`, `"metrics.health_projections"`, `"es.topics_projections"` (the registry).
-- `{pindex}` is `ProjectionTable::delete_after_index()` (`topic.rs:245@BASE`): `quote_identifier("{name}_delete_after_id")`, for example `"metrics.health_projections_delete_after_id"`.
-- `quote_identifier` (`event-sorcerer-wire/src/topic.rs:258@BASE`) is `format!("\"{}\"", name.replace('"', "\"\""))`: wrap in double quotes and double every embedded double quote. It applies no other rule (no length limit, no case folding, no keyword check).
+- `{ptable}` below is `ProjectionTable`'s `Display` (`event-sorcerer-wire/src/topic.rs:250@840631dfed67`): the name `{projection_type}_projections` passed through `quote_identifier`. Examples: `"widgets_projections"`, `"metrics.health_projections"`, `"es.topics_projections"` (the registry).
+- `{pindex}` is `ProjectionTable::delete_after_index()` (`topic.rs:245@840631dfed67`): `quote_identifier("{name}_delete_after_id")`, for example `"metrics.health_projections_delete_after_id"`.
+- `quote_identifier` (`event-sorcerer-wire/src/topic.rs:258@840631dfed67`) is `format!("\"{}\"", name.replace('"', "\"\""))`: wrap in double quotes and double every embedded double quote. It applies no other rule (no length limit, no case folding, no keyword check).
 
 ---
 
@@ -93,30 +93,30 @@ All production. All go through `Conn::control`, which bypasses `Sql::new`. No pa
 
 | Citation | SQL | Issued by | Notes |
 |---|---|---|---|
-| `turso_db.rs:819@BASE` | `BEGIN` | `Handle::view` | On a second connection that was just set query-only; the snapshot is taken by the first read. |
-| `turso_db.rs:881@BASE` | `BEGIN` | `Tx::begin` | Plain `BEGIN` (deferred). `BEGIN CONCURRENT` is mentioned only in a doc comment. |
-| `turso_db.rs:907@BASE` | `COMMIT` | `Tx::commit` | A failure is followed by `ROLLBACK` if a transaction is still open. |
-| `turso_db.rs:846@BASE` | `ROLLBACK` | `roll_back` (Tx drop, Tx::rollback, failed commit) | Only issued when `in_transaction()` is true. |
-| `turso_db.rs:1170@BASE` | `ROLLBACK` | `View::drop` | Only issued when `in_transaction()` is true. |
-| `turso_db.rs:948@BASE` | `SAVEPOINT sp_{n}` | `Tx::savepoint` | `n` is a per-transaction counter, interpolated with `format!`. Name is a bare identifier. |
-| `turso_db.rs:1003@BASE` | `RELEASE sp_{n}` | `Savepoint::release` | |
-| `turso_db.rs:1062@BASE` | `ROLLBACK TO sp_{n}` | `Savepoint::undo` | Always followed by the `RELEASE` on the next line. |
-| `turso_db.rs:1063@BASE` | `RELEASE sp_{n}` | `Savepoint::undo` | |
+| `turso_db.rs:819@840631dfed67` | `BEGIN` | `Handle::view` | On a second connection that was just set query-only; the snapshot is taken by the first read. |
+| `turso_db.rs:881@840631dfed67` | `BEGIN` | `Tx::begin` | Plain `BEGIN` (deferred). `BEGIN CONCURRENT` is mentioned only in a doc comment. |
+| `turso_db.rs:907@840631dfed67` | `COMMIT` | `Tx::commit` | A failure is followed by `ROLLBACK` if a transaction is still open. |
+| `turso_db.rs:846@840631dfed67` | `ROLLBACK` | `roll_back` (Tx drop, Tx::rollback, failed commit) | Only issued when `in_transaction()` is true. |
+| `turso_db.rs:1170@840631dfed67` | `ROLLBACK` | `View::drop` | Only issued when `in_transaction()` is true. |
+| `turso_db.rs:948@840631dfed67` | `SAVEPOINT sp_{n}` | `Tx::savepoint` | `n` is a per-transaction counter, interpolated with `format!`. Name is a bare identifier. |
+| `turso_db.rs:1003@840631dfed67` | `RELEASE sp_{n}` | `Savepoint::release` | |
+| `turso_db.rs:1062@840631dfed67` | `ROLLBACK TO sp_{n}` | `Savepoint::undo` | Always followed by the `RELEASE` on the next line. |
+| `turso_db.rs:1063@840631dfed67` | `RELEASE sp_{n}` | `Savepoint::undo` | |
 
-Not SQL, but part of the same surface: `Read` and `View` call `backend.set_query_only(true)` (`turso_db.rs:1130@BASE`, `:813@BASE`), a turso API call rather than `PRAGMA query_only`.
+Not SQL, but part of the same surface: `Read` and `View` call `backend.set_query_only(true)` (`turso_db.rs:1130@840631dfed67`, `:813@840631dfed67`), a turso API call rather than `PRAGMA query_only`.
 
 Test-only strings in this area that never reach a database:
 
-- `turso_db.rs:1719@BASE` to `:1736@BASE`: 18 strings that `Sql::new` must refuse (`BEGIN`, `BEGIN CONCURRENT`, `COMMIT`, `ROLLBACK`, `ROLLBACK TO sp_1`, `END`, `END TRANSACTION`, `SAVEPOINT sp_1`, `RELEASE sp_1`, `begin;`, `CoMmIt`, leading whitespace, leading `--` and `/* */` comments, leading `;`).
-- `turso_db.rs:1748@BASE` to `:1754@BASE`: 7 strings that `Sql::new` must accept, never executed (`SELECT 1`, `INSERT INTO t (k) VALUES (1)`, `-- BEGIN\nSELECT 1`, `/* COMMIT */ SELECT 1`, `SELECT 'ROLLBACK'`, `  pragma foreign_keys = ON`, `BEGINNING`).
-- `turso_db.rs:1864@BASE` to `:1881@BASE` and the assertions at `:1913@BASE`, `:2023@BASE` etc.: a fake backend that records `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT sp_1`, `RELEASE sp_1`, `ROLLBACK TO sp_1` as strings.
+- `turso_db.rs:1719@840631dfed67` to `:1736@840631dfed67`: 18 strings that `Sql::new` must refuse (`BEGIN`, `BEGIN CONCURRENT`, `COMMIT`, `ROLLBACK`, `ROLLBACK TO sp_1`, `END`, `END TRANSACTION`, `SAVEPOINT sp_1`, `RELEASE sp_1`, `begin;`, `CoMmIt`, leading whitespace, leading `--` and `/* */` comments, leading `;`).
+- `turso_db.rs:1748@840631dfed67` to `:1754@840631dfed67`: 7 strings that `Sql::new` must accept, never executed (`SELECT 1`, `INSERT INTO t (k) VALUES (1)`, `-- BEGIN\nSELECT 1`, `/* COMMIT */ SELECT 1`, `SELECT 'ROLLBACK'`, `  pragma foreign_keys = ON`, `BEGINNING`).
+- `turso_db.rs:1864@840631dfed67` to `:1881@840631dfed67` and the assertions at `:1913@840631dfed67`, `:2023@840631dfed67` etc.: a fake backend that records `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT sp_1`, `RELEASE sp_1`, `ROLLBACK TO sp_1` as strings.
 
 ## 2. PRAGMAs
 
 | Citation | Code | SQL | How run |
 |---|---|---|---|
 | `event-sorcerer-sdk/src/storage/turso_db.rs` | production | `PRAGMA foreign_keys = ON` | **raw** `turso_core::Connection::execute`, on every open, before `GroupDb` wraps the connection. The comment says it is per connection, off by default, and a no-op inside a transaction. |
-| `event-sorcerer-sdk/src/storage/turso_db.rs:1790@BASE` | test | `PRAGMA foreign_keys = ON` | `Conn::execute(Sql)` through a `Read` guard. This is the only place a PRAGMA passes through `Sql::new`. |
+| `event-sorcerer-sdk/src/storage/turso_db.rs:1790@840631dfed67` | test | `PRAGMA foreign_keys = ON` | `Conn::execute(Sql)` through a `Read` guard. This is the only place a PRAGMA passes through `Sql::new`. |
 
 Note: a `View` opens a second connection through `db.connect()` (`turso_db.rs`) and that connection does **not** get the pragma; it is read-only, so the cascade is not needed there.
 
@@ -143,24 +143,24 @@ Run: prepare + rows, no binds. Reads: column 0 text. Reads `sqlite_schema` (the 
 | Citation | SQL | Kind | How run |
 |---|---|---|---|
 | `turso_db.rs` | `CREATE TABLE t (k INTEGER PRIMARY KEY)` | CREATE TABLE | as `init_sql` through `open` (T2) |
-| `turso_db.rs:1224@BASE` | `INSERT INTO t (k) VALUES ({k})` | INSERT | execute; `k: i64` interpolated with `format!` |
-| `turso_db.rs:1234@BASE` | `SELECT k FROM t ORDER BY k` | SELECT | prepare + rows; reads int |
+| `turso_db.rs:1224@840631dfed67` | `INSERT INTO t (k) VALUES ({k})` | INSERT | execute; `k: i64` interpolated with `format!` |
+| `turso_db.rs:1234@840631dfed67` | `SELECT k FROM t ORDER BY k` | SELECT | prepare + rows; reads int |
 | `turso_db.rs` | `CREATE TABLE es_a (x)` | CREATE TABLE | as `init_sql`; column with **no type** |
 | `turso_db.rs` | `CREATE TABLE es_a (x); CREATE TABLE es_b (x)` | 2 x CREATE TABLE | as `init_sql`; multi-statement |
-| `turso_db.rs:1428@BASE` | `CREATE TABLE invoices (id INTEGER PRIMARY KEY)` | CREATE TABLE | **raw** via `prepopulate` (`:1311@BASE`) |
-| `turso_db.rs:1441@BASE` | `CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, meta_json BLOB NOT NULL, payload BLOB)` | CREATE TABLE | raw |
-| `turso_db.rs:1453@BASE` | `DROP TABLE es_link_edges` | DROP TABLE | raw; no `IF EXISTS` |
-| `turso_db.rs:1464@BASE` | `CREATE TABLE es_foo (x)` | CREATE TABLE | raw |
-| `turso_db.rs:1476@BASE` | `CREATE TABLE "es.foo_projections" (x)` | CREATE TABLE | raw; quoted dotted name |
-| `turso_db.rs:1489@BASE` | `CREATE TABLE es_topics_projections (x)` | CREATE TABLE | raw |
-| `turso_db.rs:1502@BASE` | `CREATE TABLE "metrics.health_projections" (x)` | CREATE TABLE | raw; quoted dotted name |
-| `turso_db.rs:1516@BASE` | `CREATE TABLE {quote_identifier(table)} (x)` | CREATE TABLE | raw; one per `OPTIONAL_CORE_TABLES` entry |
-| `turso_db.rs:1528@BASE` | `CREATE TABLE widget_projections (x)` | CREATE TABLE | raw |
-| `turso_db.rs:1641@BASE` | `INSERT INTO t (k) VALUES (2)` | INSERT | execute through a `Read`; expected to be refused (query-only) |
-| `turso_db.rs:1645@BASE` | `DELETE FROM t` | DELETE | **prepare only**, through a `Read`; expected to fail at prepare |
+| `turso_db.rs:1428@840631dfed67` | `CREATE TABLE invoices (id INTEGER PRIMARY KEY)` | CREATE TABLE | **raw** via `prepopulate` (`:1311@840631dfed67`) |
+| `turso_db.rs:1441@840631dfed67` | `CREATE TABLE es_raft_log (log_index INTEGER PRIMARY KEY, meta_json BLOB NOT NULL, payload BLOB)` | CREATE TABLE | raw |
+| `turso_db.rs:1453@840631dfed67` | `DROP TABLE es_link_edges` | DROP TABLE | raw; no `IF EXISTS` |
+| `turso_db.rs:1464@840631dfed67` | `CREATE TABLE es_foo (x)` | CREATE TABLE | raw |
+| `turso_db.rs:1476@840631dfed67` | `CREATE TABLE "es.foo_projections" (x)` | CREATE TABLE | raw; quoted dotted name |
+| `turso_db.rs:1489@840631dfed67` | `CREATE TABLE es_topics_projections (x)` | CREATE TABLE | raw |
+| `turso_db.rs:1502@840631dfed67` | `CREATE TABLE "metrics.health_projections" (x)` | CREATE TABLE | raw; quoted dotted name |
+| `turso_db.rs:1516@840631dfed67` | `CREATE TABLE {quote_identifier(table)} (x)` | CREATE TABLE | raw; one per `OPTIONAL_CORE_TABLES` entry |
+| `turso_db.rs:1528@840631dfed67` | `CREATE TABLE widget_projections (x)` | CREATE TABLE | raw |
+| `turso_db.rs:1641@840631dfed67` | `INSERT INTO t (k) VALUES (2)` | INSERT | execute through a `Read`; expected to be refused (query-only) |
+| `turso_db.rs:1645@840631dfed67` | `DELETE FROM t` | DELETE | **prepare only**, through a `Read`; expected to fail at prepare |
 | `turso_db.rs` | `CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (parent_id INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED);` | 2 x CREATE TABLE | as `init_sql`; the only `DEFERRABLE INITIALLY DEFERRED` in the repo |
-| `turso_db.rs:1794@BASE` | `INSERT INTO child (parent_id) VALUES (1)` | INSERT | execute |
-| `turso_db.rs:1801@BASE` | `SELECT count(*) FROM child` | SELECT | prepare + rows; reads int |
+| `turso_db.rs:1794@840631dfed67` | `INSERT INTO child (parent_id) VALUES (1)` | INSERT | execute |
+| `turso_db.rs:1801@840631dfed67` | `SELECT count(*) FROM child` | SELECT | prepare + rows; reads int |
 
 ---
 
@@ -222,7 +222,7 @@ Run: prepare + rows. Bind: text. Reads: blob.
 **Lt1** `event-sorcerer-sdk/src/storage/log.rs` — test — multi-statement DDL derived from production text
 The init script with `INIT_SQL.replace("meta_json BLOB NOT NULL, payload BLOB", "entry_json BLOB NOT NULL")`, passed to `turso_db::open` as `init_sql`. The test edits the SQL **as text**.
 
-**Lt2** `event-sorcerer-sdk/src/storage/log.rs:517@BASE` — test — INSERT
+**Lt2** `event-sorcerer-sdk/src/storage/log.rs:517@840631dfed67` — test — INSERT
 ```sql
 INSERT INTO es_raft_log (log_index, meta_json, payload) VALUES (1, CAST('{json}' AS BLOB), {NULL | X'0102' | X'01'})
 ```
@@ -238,12 +238,12 @@ Run: execute. Everything is inlined with `format!`: an integer literal, a single
 
 ### Tests (`mod tests`, from line 122)
 
-Both go through `raw_execute` (`mod.rs:161@BASE`), a **raw** `turso_core::Connection::execute`.
+Both go through `raw_execute` (`mod.rs:161@840631dfed67`), a **raw** `turso_core::Connection::execute`.
 
 | Citation | SQL | Kind |
 |---|---|---|
-| `event-sorcerer-sdk/src/storage/mod.rs:169@BASE` | `DELETE FROM es_raft_log_meta WHERE key = 'instance_id'` | DELETE (string literal inline) |
-| `event-sorcerer-sdk/src/storage/mod.rs:244@BASE` | `CREATE TABLE invoices (id INTEGER PRIMARY KEY)` | CREATE TABLE |
+| `event-sorcerer-sdk/src/storage/mod.rs:169@840631dfed67` | `DELETE FROM es_raft_log_meta WHERE key = 'instance_id'` | DELETE (string literal inline) |
+| `event-sorcerer-sdk/src/storage/mod.rs:244@840631dfed67` | `CREATE TABLE invoices (id INTEGER PRIMARY KEY)` | CREATE TABLE |
 
 ---
 
@@ -278,10 +278,10 @@ Run: prepare + bind + run_ignore_rows. Bind: text.
 
 | Citation | SQL | Kind | How run |
 |---|---|---|---|
-| `state_machine.rs:1424@BASE` | `DELETE FROM es_events WHERE log_index = 1` | DELETE | execute; integer literal inline |
-| `state_machine.rs:1776@BASE` | `SELECT link_key, target_id, source_id FROM es_link_edges ORDER BY target_id, link_key, source_id` | SELECT | prepare + rows; reads text, text, text |
-| `state_machine.rs:2014@BASE` | `DELETE FROM es_events` | DELETE | execute |
-| `state_machine.rs:2737@BASE` | `DROP TABLE {ptable}` | DROP TABLE | execute; no `IF EXISTS`; quoted dynamic name |
+| `state_machine.rs:1424@840631dfed67` | `DELETE FROM es_events WHERE log_index = 1` | DELETE | execute; integer literal inline |
+| `state_machine.rs:1776@840631dfed67` | `SELECT link_key, target_id, source_id FROM es_link_edges ORDER BY target_id, link_key, source_id` | SELECT | prepare + rows; reads text, text, text |
+| `state_machine.rs:2014@840631dfed67` | `DELETE FROM es_events` | DELETE | execute |
+| `state_machine.rs:2737@840631dfed67` | `DROP TABLE {ptable}` | DROP TABLE | execute; no `IF EXISTS`; quoted dynamic name |
 
 ---
 
@@ -756,12 +756,12 @@ DELETE FROM es_events WHERE id IN (
    WHERE id IN (SELECT id FROM chain) AND deleted_by IS NULL
    ORDER BY log_index DESC, part DESC LIMIT ?3)
 ```
-Run: prepare + bind + run_ignore_rows. Binds as E55 (one closure binds both statements). The comment at `:2329@BASE` says `ORDER BY`/`LIMIT` sit in a subselect "because turso's translator refuses them directly on a `DELETE`", and at `:2326@BASE` that the statement is the one that `turso-conformance/tests/claim_recursive_cte_chain_delete.rs` measures.
+Run: prepare + bind + run_ignore_rows. Binds as E55 (one closure binds both statements). The comment at `:2329@840631dfed67` says `ORDER BY`/`LIMIT` sit in a subselect "because turso's translator refuses them directly on a `DELETE`", and at `:2326@840631dfed67` that the statement is the one that `turso-conformance/tests/claim_recursive_cte_chain_delete.rs` measures.
 
 ### Tests (`mod tests`, from line 1981)
 
 **Et1** `event-sorcerer-sdk/src/storage/event_store.rs` — test — multi-statement DDL derived from production text
-The init script with `.replace(ranges, "body BLOB NOT NULL,")`, then `.split_inclusive(';')` and a filter that drops every statement containing `_bundles`. Passed to `turso_db::open` as `init_sql` (`:2447@BASE`). The test edits and **splits the SQL as text**.
+The init script with `.replace(ranges, "body BLOB NOT NULL,")`, then `.split_inclusive(';')` and a filter that drops every statement containing `_bundles`. Passed to `turso_db::open` as `init_sql` (`:2447@840631dfed67`). The test edits and **splits the SQL as text**.
 
 **Et2** `event-sorcerer-sdk/src/storage/event_store.rs` — test — DELETE — `DELETE FROM es_bundles WHERE log_index = 1` — execute.
 
@@ -821,7 +821,7 @@ ON CONFLICT(id) DO UPDATE SET
 WHERE excluded.source_index > {ptable}.source_index
 RETURNING id
 ```
-Run: prepare + bind + **run_with_row_callback**; the callback ignores the row and only records that one arrived (that is how the code learns whether the write won; the comment at `:372@BASE` says the turso wrapper exposes no rows-changed count). Binds as P4. The `SET` list is generated by `set_every_column()`, which splits the `ROW_COLUMNS` **string** on `", "` and drops `id`. The `WHERE` qualifies a column with the quoted dynamic table name: `"metrics.health_projections".source_index`.
+Run: prepare + bind + **run_with_row_callback**; the callback ignores the row and only records that one arrived (that is how the code learns whether the write won; the comment at `:372@840631dfed67` says the turso wrapper exposes no rows-changed count). Binds as P4. The `SET` list is generated by `set_every_column()`, which splits the `ROW_COLUMNS` **string** on `", "` and drops `id`. The `WHERE` qualifies a column with the quoted dynamic table name: `"metrics.health_projections".source_index`.
 
 **P6** `event-sorcerer-sdk/src/storage/projection.rs` — production — DELETE
 ```sql
@@ -936,11 +936,11 @@ Production code has no SQL. Tests (`mod tests`, from line 1682):
 
 | Citation | SQL | Kind | How run |
 |---|---|---|---|
-| `event-sorcerer-sdk/src/storage/demux.rs:2951@BASE` | `SELECT COUNT(*) FROM es_link_edges` | SELECT | prepare + rows; reads int. Upper-case `COUNT`. |
-| `event-sorcerer-sdk/src/storage/demux.rs:4051@BASE` | `SELECT name FROM sqlite_master WHERE type = 'index'` | SELECT | prepare + rows; reads text |
-| `event-sorcerer-sdk/src/storage/demux.rs:4169@BASE` | `DELETE FROM es_events` | DELETE | execute |
+| `event-sorcerer-sdk/src/storage/demux.rs:2951@840631dfed67` | `SELECT COUNT(*) FROM es_link_edges` | SELECT | prepare + rows; reads int. Upper-case `COUNT`. |
+| `event-sorcerer-sdk/src/storage/demux.rs:4051@840631dfed67` | `SELECT name FROM sqlite_master WHERE type = 'index'` | SELECT | prepare + rows; reads text |
+| `event-sorcerer-sdk/src/storage/demux.rs:4169@840631dfed67` | `DELETE FROM es_events` | DELETE | execute |
 
-`demux.rs` runs `state_machine::init_sql()` alone as `init_sql`. `demux.rs:2583@BASE` and `:5033@BASE` pass the hostile table name `es_events"; DROP TABLE es_events--` to production code; it reaches SQL only as a bound value (E27), and `quote_identifier` would double the `"` if it went further.
+`demux.rs` runs `state_machine::init_sql()` alone as `init_sql`. `demux.rs:2583@840631dfed67` and `:5033@840631dfed67` pass the hostile table name `es_events"; DROP TABLE es_events--` to production code; it reaches SQL only as a bound value (E27), and `quote_identifier` would double the `"` if it went further.
 
 ---
 
@@ -949,106 +949,106 @@ Production code has no SQL. Tests (`mod tests`, from line 1682):
 Everything here is test code that calls `turso_core::Connection` directly (`execute`, `query`, `prepare`); none of it goes through `Sql`/`Conn`. The crate pins turso behaviours that the production statements rely on. Listed by distinct statement text per file.
 
 **`turso-conformance/src/lib.rs`**
-- `:23@BASE` `PRAGMA journal_mode = mvcc`
+- `:23@840631dfed67` `PRAGMA journal_mode = mvcc`
 
 **`turso-conformance/tests/smoke.rs`**
-- `:11@BASE`, `:38@BASE` `CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)`
-- `:13@BASE`, `:44@BASE` `INSERT INTO t (k, v) VALUES (1, 'a')`
-- `:17@BASE` `SELECT v FROM t WHERE k = 1`
-- `:40@BASE` `BEGIN CONCURRENT`; `:46@BASE` `COMMIT`
+- `:11@840631dfed67`, `:38@840631dfed67` `CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT)`
+- `:13@840631dfed67`, `:44@840631dfed67` `INSERT INTO t (k, v) VALUES (1, 'a')`
+- `:17@840631dfed67` `SELECT v FROM t WHERE k = 1`
+- `:40@840631dfed67` `BEGIN CONCURRENT`; `:46@840631dfed67` `COMMIT`
 
 **`turso-conformance/tests/claim_bounded_eviction_chunk.rs`**
-- `:236@BASE` `CREATE TABLE events (id INTEGER PRIMARY KEY, delete_after INTEGER)`
-- `:240@BASE` `CREATE INDEX events_delete_after ON events ({columns})` where `{columns}` is `delete_after, id` or `delete_after, id DESC` (`:214@BASE`, `:215@BASE`)
-- `:254@BASE` `INSERT INTO events (id, delete_after) VALUES ({id}, NULL)`; `:272@BASE` `... VALUES ({id}, {delete_after})`
-- `:280@BASE` `SELECT id FROM events ORDER BY id`
-- `:311@BASE` `SELECT 1 FROM events WHERE delete_after < {cutoff} LIMIT 1`
-- `:122@BASE` `DELETE FROM events WHERE delete_after < {cutoff} ORDER BY delete_after, id LIMIT {limit}` (expected to be **refused** by turso; the test is a tripwire)
+- `:236@840631dfed67` `CREATE TABLE events (id INTEGER PRIMARY KEY, delete_after INTEGER)`
+- `:240@840631dfed67` `CREATE INDEX events_delete_after ON events ({columns})` where `{columns}` is `delete_after, id` or `delete_after, id DESC` (`:214@840631dfed67`, `:215@840631dfed67`)
+- `:254@840631dfed67` `INSERT INTO events (id, delete_after) VALUES ({id}, NULL)`; `:272@840631dfed67` `... VALUES ({id}, {delete_after})`
+- `:280@840631dfed67` `SELECT id FROM events ORDER BY id`
+- `:311@840631dfed67` `SELECT 1 FROM events WHERE delete_after < {cutoff} LIMIT 1`
+- `:122@840631dfed67` `DELETE FROM events WHERE delete_after < {cutoff} ORDER BY delete_after, id LIMIT {limit}` (expected to be **refused** by turso; the test is a tripwire)
 - `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE delete_after < {cutoff} ORDER BY delete_after, id LIMIT {limit})` (the production spelling of E28/P8/P9's pick)
 - the same without `ORDER BY`; the same with `ORDER BY delete_after` only (controls)
-- `:450@BASE` `SELECT id FROM events WHERE delete_after < {cutoff} ORDER BY delete_after, id LIMIT {limit}` (made with `replacen("DELETE FROM", "SELECT id FROM", 1)`)
+- `:450@840631dfed67` `SELECT id FROM events WHERE delete_after < {cutoff} ORDER BY delete_after, id LIMIT {limit}` (made with `replacen("DELETE FROM", "SELECT id FROM", 1)`)
 
 **`turso-conformance/tests/claim_checkpoint_failed_is_durable.rs`**
-- `:378@BASE` `CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)`
-- `:382@BASE` `PRAGMA wal_checkpoint(TRUNCATE)`
-- `:391@BASE` `BEGIN`; `:396@BASE` `COMMIT`
-- `:393@BASE` `INSERT INTO t (k, v) VALUES (1, randomblob({blob}))`
-- `:439@BASE` `SELECT count(*) FROM t WHERE k = 1`
+- `:378@840631dfed67` `CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)`
+- `:382@840631dfed67` `PRAGMA wal_checkpoint(TRUNCATE)`
+- `:391@840631dfed67` `BEGIN`; `:396@840631dfed67` `COMMIT`
+- `:393@840631dfed67` `INSERT INTO t (k, v) VALUES (1, randomblob({blob}))`
+- `:439@840631dfed67` `SELECT count(*) FROM t WHERE k = 1`
 
 **`turso-conformance/tests/claim_conditional_upsert.rs`**
-- `:29@BASE` `CREATE TABLE widgets_projections (id TEXT PRIMARY KEY, source_index INTEGER NOT NULL, body TEXT NOT NULL)`
-- `:42@BASE` `INSERT INTO widgets_projections (id, source_index, body) VALUES ('{id}', {source_index}, '{body}') ON CONFLICT(id) DO UPDATE SET source_index = excluded.source_index, body = excluded.body WHERE excluded.source_index > widgets_projections.source_index`
-- `:147@BASE` the same with `RETURNING id` (the shape of P5)
-- `:55@BASE` `SELECT id, source_index, body FROM widgets_projections ORDER BY id`
-- `:129@BASE`, `:208@BASE` `BEGIN`; `:133@BASE`, `:224@BASE` `COMMIT`
+- `:29@840631dfed67` `CREATE TABLE widgets_projections (id TEXT PRIMARY KEY, source_index INTEGER NOT NULL, body TEXT NOT NULL)`
+- `:42@840631dfed67` `INSERT INTO widgets_projections (id, source_index, body) VALUES ('{id}', {source_index}, '{body}') ON CONFLICT(id) DO UPDATE SET source_index = excluded.source_index, body = excluded.body WHERE excluded.source_index > widgets_projections.source_index`
+- `:147@840631dfed67` the same with `RETURNING id` (the shape of P5)
+- `:55@840631dfed67` `SELECT id, source_index, body FROM widgets_projections ORDER BY id`
+- `:129@840631dfed67`, `:208@840631dfed67` `BEGIN`; `:133@840631dfed67`, `:224@840631dfed67` `COMMIT`
 
 **`turso-conformance/tests/claim_mvcc_granularity.rs`**
-- `:25@BASE` `CREATE TABLE events (k INTEGER PRIMARY KEY, payload TEXT)`
-- `:34@BASE` `INSERT INTO events (k, payload) VALUES ({k}, 'p{k}')`
-- `:175@BASE` `INSERT INTO events (k, payload) VALUES ({k}, 'upserted{k}') ON CONFLICT(k) DO UPDATE SET payload = 'upserted{k}'` (a `DO UPDATE` with no `WHERE` and a literal on the right)
-- `:49@BASE` (and `:50@BASE`, `:80@BASE`, `:81@BASE`, `:119@BASE`, `:120@BASE`, `:152@BASE`, `:153@BASE`) `BEGIN CONCURRENT`; `:55@BASE` (and `:56@BASE`, `:88@BASE`, `:89@BASE`, `:125@BASE`, `:126@BASE`, `:158@BASE`, `:159@BASE`) `COMMIT`
+- `:25@840631dfed67` `CREATE TABLE events (k INTEGER PRIMARY KEY, payload TEXT)`
+- `:34@840631dfed67` `INSERT INTO events (k, payload) VALUES ({k}, 'p{k}')`
+- `:175@840631dfed67` `INSERT INTO events (k, payload) VALUES ({k}, 'upserted{k}') ON CONFLICT(k) DO UPDATE SET payload = 'upserted{k}'` (a `DO UPDATE` with no `WHERE` and a literal on the right)
+- `:49@840631dfed67` (and `:50@840631dfed67`, `:80@840631dfed67`, `:81@840631dfed67`, `:119@840631dfed67`, `:120@840631dfed67`, `:152@840631dfed67`, `:153@840631dfed67`) `BEGIN CONCURRENT`; `:55@840631dfed67` (and `:56@840631dfed67`, `:88@840631dfed67`, `:89@840631dfed67`, `:125@840631dfed67`, `:126@840631dfed67`, `:158@840631dfed67`, `:159@840631dfed67`) `COMMIT`
 
 **`turso-conformance/tests/claim_on_delete_cascade.rs`**
-- `:22@BASE` `PRAGMA foreign_keys = ON`
-- `:24@BASE` `CREATE TABLE events (id TEXT PRIMARY KEY, payload TEXT)`
-- `:27@BASE` `CREATE TABLE link_edges (link_key TEXT NOT NULL, target_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, source_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, PRIMARY KEY (link_key, target_id, source_id))`
-- `:39@BASE`, `:41@BASE` `INSERT INTO events (id, payload) VALUES ('A', 'caused')` / `('C', 'causing')`
-- `:45@BASE` `INSERT INTO link_edges (link_key, target_id, source_id) VALUES ('physical', 'A', 'C')`
-- `:54@BASE` `SELECT COUNT(*) FROM link_edges`
-- `:75@BASE` `DELETE FROM events WHERE id = 'A'`; `:95@BASE` `... = 'C'`
+- `:22@840631dfed67` `PRAGMA foreign_keys = ON`
+- `:24@840631dfed67` `CREATE TABLE events (id TEXT PRIMARY KEY, payload TEXT)`
+- `:27@840631dfed67` `CREATE TABLE link_edges (link_key TEXT NOT NULL, target_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, source_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE, PRIMARY KEY (link_key, target_id, source_id))`
+- `:39@840631dfed67`, `:41@840631dfed67` `INSERT INTO events (id, payload) VALUES ('A', 'caused')` / `('C', 'causing')`
+- `:45@840631dfed67` `INSERT INTO link_edges (link_key, target_id, source_id) VALUES ('physical', 'A', 'C')`
+- `:54@840631dfed67` `SELECT COUNT(*) FROM link_edges`
+- `:75@840631dfed67` `DELETE FROM events WHERE id = 'A'`; `:95@840631dfed67` `... = 'C'`
 
 **`turso-conformance/tests/claim_orphan_wal_policy.rs`**
-- `:59@BASE` `SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name`
-- `:80@BASE` `CREATE TABLE old_t (x, b); CREATE TABLE old_v (w);` (two statements, typeless columns)
-- `:84@BASE` `INSERT INTO old_t VALUES ({i}, randomblob(200)); INSERT INTO old_v VALUES (randomblob(300));` (two statements, **no column list**)
-- `:160@BASE` `BEGIN; CREATE TABLE z (q); ROLLBACK;` (transaction control inside a multi-statement string)
+- `:59@840631dfed67` `SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name`
+- `:80@840631dfed67` `CREATE TABLE old_t (x, b); CREATE TABLE old_v (w);` (two statements, typeless columns)
+- `:84@840631dfed67` `INSERT INTO old_t VALUES ({i}, randomblob(200)); INSERT INTO old_v VALUES (randomblob(300));` (two statements, **no column list**)
+- `:160@840631dfed67` `BEGIN; CREATE TABLE z (q); ROLLBACK;` (transaction control inside a multi-statement string)
 
 **`turso-conformance/tests/claim_query_only_refuses_writes.rs`**
-- `:33@BASE` `CREATE TABLE t (k INTEGER PRIMARY KEY)`; `:86@BASE` `CREATE TABLE u (x)`
-- `:35@BASE` (and `:63@BASE`, `:65@BASE`, `:83@BASE`, `:123@BASE`, `:154@BASE`, `:159@BASE`) `INSERT INTO t (k) VALUES ({1|2|3})`
-- `:41@BASE` `SELECT k FROM t ORDER BY k`
-- `:69@BASE`, `:87@BASE` `PRAGMA user_version = 7`; `:144@BASE` `PRAGMA foreign_keys = ON`
-- `:84@BASE` `UPDATE t SET k = 3 WHERE k = 1`; `:85@BASE` `DELETE FROM t`
-- `:158@BASE` `BEGIN`; `:161@BASE` `COMMIT`
+- `:33@840631dfed67` `CREATE TABLE t (k INTEGER PRIMARY KEY)`; `:86@840631dfed67` `CREATE TABLE u (x)`
+- `:35@840631dfed67` (and `:63@840631dfed67`, `:65@840631dfed67`, `:83@840631dfed67`, `:123@840631dfed67`, `:154@840631dfed67`, `:159@840631dfed67`) `INSERT INTO t (k) VALUES ({1|2|3})`
+- `:41@840631dfed67` `SELECT k FROM t ORDER BY k`
+- `:69@840631dfed67`, `:87@840631dfed67` `PRAGMA user_version = 7`; `:144@840631dfed67` `PRAGMA foreign_keys = ON`
+- `:84@840631dfed67` `UPDATE t SET k = 3 WHERE k = 1`; `:85@840631dfed67` `DELETE FROM t`
+- `:158@840631dfed67` `BEGIN`; `:161@840631dfed67` `COMMIT`
 
 **`turso-conformance/tests/claim_quoted_dotted_table_names.rs`**
-- `:19@BASE` `CREATE TABLE "metrics.health_projections" (id TEXT PRIMARY KEY, delete_after INTEGER, body TEXT NOT NULL); CREATE INDEX "metrics.health_projections_delete_after_id" ON "metrics.health_projections" (delete_after, id)` (two statements)
-- `:113@BASE` the same with `IF NOT EXISTS` on both
-- `:59@BASE` `INSERT OR REPLACE INTO "metrics.health_projections" (id, delete_after, body) VALUES ('a', 10, 'first'), ('b', 500, 'second')` (**multi-row VALUES**)
-- `:143@BASE` `INSERT INTO "metrics.health_projections" (id, delete_after, body) VALUES ('a', 10, 'first')`
-- `:40@BASE` `SELECT body FROM "metrics.health_projections" WHERE delete_after < 100 ORDER BY delete_after, id`
-- `:68@BASE` `SELECT count(*) FROM "metrics.health_projections"`
-- `:75@BASE` `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metrics.health_projections'`
-- `:84@BASE` `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'metrics.health_projections_delete_after_id'`
-- `:98@BASE`, `:126@BASE` `SELECT count(*) FROM sqlite_master WHERE name LIKE 'metrics.%'`
-- `:91@BASE` `DELETE FROM "metrics.health_projections" WHERE id = 'a'`
-- `:93@BASE` `DROP TABLE "metrics.health_projections"`
+- `:19@840631dfed67` `CREATE TABLE "metrics.health_projections" (id TEXT PRIMARY KEY, delete_after INTEGER, body TEXT NOT NULL); CREATE INDEX "metrics.health_projections_delete_after_id" ON "metrics.health_projections" (delete_after, id)` (two statements)
+- `:113@840631dfed67` the same with `IF NOT EXISTS` on both
+- `:59@840631dfed67` `INSERT OR REPLACE INTO "metrics.health_projections" (id, delete_after, body) VALUES ('a', 10, 'first'), ('b', 500, 'second')` (**multi-row VALUES**)
+- `:143@840631dfed67` `INSERT INTO "metrics.health_projections" (id, delete_after, body) VALUES ('a', 10, 'first')`
+- `:40@840631dfed67` `SELECT body FROM "metrics.health_projections" WHERE delete_after < 100 ORDER BY delete_after, id`
+- `:68@840631dfed67` `SELECT count(*) FROM "metrics.health_projections"`
+- `:75@840631dfed67` `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'metrics.health_projections'`
+- `:84@840631dfed67` `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'metrics.health_projections_delete_after_id'`
+- `:98@840631dfed67`, `:126@840631dfed67` `SELECT count(*) FROM sqlite_master WHERE name LIKE 'metrics.%'`
+- `:91@840631dfed67` `DELETE FROM "metrics.health_projections" WHERE id = 'a'`
+- `:93@840631dfed67` `DROP TABLE "metrics.health_projections"`
 
 **`turso-conformance/tests/claim_recursive_cte_chain_delete.rs`**
-- `:232@BASE` `PRAGMA foreign_keys = ON`
-- `:235@BASE` `CREATE TABLE es_events (id TEXT PRIMARY KEY, log_index INTEGER NOT NULL, part INTEGER NOT NULL, topic TEXT NOT NULL, delete_after INTEGER)`
-- `:244@BASE` `CREATE TABLE es_link_edges (...)` identical to production's
-- `:242@BASE`, `:243@BASE`, `:249@BASE` the three `CREATE INDEX` statements (without `IF NOT EXISTS`)
-- `:256@BASE` `INSERT INTO es_events (id, log_index, part, topic, delete_after) VALUES ('{id}', {log_index}, {part}, 't', NULL)`
-- `:263@BASE` `INSERT INTO es_link_edges (link_key, target_id, source_id) VALUES ('{key}', '{target}', '{source}')`
-- `:334@BASE` `SELECT id FROM es_events ORDER BY id`
-- `:349@BASE` `SELECT link_key, target_id, source_id FROM es_link_edges ORDER BY 1, 2, 3` (**ORDER BY ordinals**)
+- `:232@840631dfed67` `PRAGMA foreign_keys = ON`
+- `:235@840631dfed67` `CREATE TABLE es_events (id TEXT PRIMARY KEY, log_index INTEGER NOT NULL, part INTEGER NOT NULL, topic TEXT NOT NULL, delete_after INTEGER)`
+- `:244@840631dfed67` `CREATE TABLE es_link_edges (...)` identical to production's
+- `:242@840631dfed67`, `:243@840631dfed67`, `:249@840631dfed67` the three `CREATE INDEX` statements (without `IF NOT EXISTS`)
+- `:256@840631dfed67` `INSERT INTO es_events (id, log_index, part, topic, delete_after) VALUES ('{id}', {log_index}, {part}, 't', NULL)`
+- `:263@840631dfed67` `INSERT INTO es_link_edges (link_key, target_id, source_id) VALUES ('{key}', '{target}', '{source}')`
+- `:334@840631dfed67` `SELECT id FROM es_events ORDER BY id`
+- `:349@840631dfed67` `SELECT link_key, target_id, source_id FROM es_link_edges ORDER BY 1, 2, 3` (**ORDER BY ordinals**)
 - `CHUNK_SQL`: `WITH RECURSIVE chain(id) AS (SELECT ?1 UNION SELECT e.source_id FROM es_link_edges e JOIN chain c ON e.target_id = c.id WHERE e.link_key = ?2) DELETE FROM es_events WHERE id IN (SELECT id FROM es_events WHERE id IN (SELECT id FROM chain) ORDER BY log_index DESC, part DESC LIMIT ?3)` (E56 without `AND deleted_by IS NULL`)
 - `COUNT_SQL`: the same CTE, then `SELECT count(*) FROM es_events WHERE id IN (SELECT id FROM chain)`
-- `:95@BASE` `ONE_LEVEL_CHUNK_SQL`: a **non-recursive** `WITH chain(id) AS (SELECT ?1 UNION SELECT e.source_id FROM es_link_edges e WHERE e.target_id = ?1 AND e.link_key = ?2) DELETE ...` (control)
-- `:107@BASE` `ANY_KEY_CHUNK_SQL`: the recursive CTE with `WHERE ?2 IS NOT NULL` (control; **`IS NOT NULL` on a placeholder**)
-- `:120@BASE` `UNION_ALL_COUNT_SQL`: `WITH RECURSIVE chain(id, depth) AS (SELECT ?1, 0 UNION ALL SELECT e.source_id, c.depth + 1 FROM es_link_edges e JOIN chain c ON e.target_id = c.id WHERE e.link_key = ?2 AND c.depth < ?3) SELECT count(*) FROM chain` (control)
-- Binds (`:304@BASE`): prepare + `bind_at` with text, text, int.
+- `:95@840631dfed67` `ONE_LEVEL_CHUNK_SQL`: a **non-recursive** `WITH chain(id) AS (SELECT ?1 UNION SELECT e.source_id FROM es_link_edges e WHERE e.target_id = ?1 AND e.link_key = ?2) DELETE ...` (control)
+- `:107@840631dfed67` `ANY_KEY_CHUNK_SQL`: the recursive CTE with `WHERE ?2 IS NOT NULL` (control; **`IS NOT NULL` on a placeholder**)
+- `:120@840631dfed67` `UNION_ALL_COUNT_SQL`: `WITH RECURSIVE chain(id, depth) AS (SELECT ?1, 0 UNION ALL SELECT e.source_id, c.depth + 1 FROM es_link_edges e JOIN chain c ON e.target_id = c.id WHERE e.link_key = ?2 AND c.depth < ?3) SELECT count(*) FROM chain` (control)
+- Binds (`:304@840631dfed67`): prepare + `bind_at` with text, text, int.
 
 **`turso-conformance/tests/claim_savepoint_rollback_to.rs`**
-- `:50@BASE` `CREATE TABLE events (k INTEGER PRIMARY KEY, payload TEXT)`
-- `:58@BASE` `INSERT INTO events (k, payload) VALUES ({k}, 'p{k}')`
-- `:66@BASE` `SELECT k FROM events ORDER BY k`
-- `:43@BASE` `BEGIN`; `:45@BASE` `BEGIN CONCURRENT`; `:93@BASE` `SAVEPOINT entry_7`; `:95@BASE` `RELEASE entry_7`; `:118@BASE` `ROLLBACK TO entry_7`; `:96@BASE` `COMMIT` (also `entry_1`, `entry_2`, `entry_3` at `:257@BASE` to `:269@BASE`)
+- `:50@840631dfed67` `CREATE TABLE events (k INTEGER PRIMARY KEY, payload TEXT)`
+- `:58@840631dfed67` `INSERT INTO events (k, payload) VALUES ({k}, 'p{k}')`
+- `:66@840631dfed67` `SELECT k FROM events ORDER BY k`
+- `:43@840631dfed67` `BEGIN`; `:45@840631dfed67` `BEGIN CONCURRENT`; `:93@840631dfed67` `SAVEPOINT entry_7`; `:95@840631dfed67` `RELEASE entry_7`; `:118@840631dfed67` `ROLLBACK TO entry_7`; `:96@840631dfed67` `COMMIT` (also `entry_1`, `entry_2`, `entry_3` at `:257@840631dfed67` to `:269@840631dfed67`)
 
 **`turso-conformance/tests/claim_wal_through_supplied_io.rs`**
-- `:33@BASE` `CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)`
-- `:35@BASE` `INSERT INTO t (k, v) VALUES (1, randomblob(100))`
+- `:33@840631dfed67` `CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)`
+- `:35@840631dfed67` `INSERT INTO t (k, v) VALUES (1, randomblob(100))`
 
 ---
 
@@ -1059,30 +1059,30 @@ Everything here is test code that calls `turso_core::Connection` directly (`exec
 | Citation | What is interpolated | Reason given in the code |
 |---|---|---|
 | `event-sorcerer-sdk/src/storage/event_store.rs` (E28) | `cutoff: i64` after `delete_after <`; `max_events: u64` after `LIMIT` | Doc comment: "`cutoff` and `max_events` are interpolated rather than bound so the pick is textually the one the conformance test measures." |
-| `event-sorcerer-sdk/src/storage/projection.rs` (P8, P9) | `cutoff: i64`, `limit: i64` | No comment at the site. `event_store.rs:1604@BASE` says that `projection::expire` "picks its rows with the same predicate and order". |
-| `event-sorcerer-sdk/src/storage/event_store.rs` (E34) | `cutoff: i64` | No comment about binding. The doc at `:1758@BASE` says the predicate "must match [`chunk`]'s exactly". |
+| `event-sorcerer-sdk/src/storage/projection.rs` (P8, P9) | `cutoff: i64`, `limit: i64` | No comment at the site. `event_store.rs:1604@840631dfed67` says that `projection::expire` "picks its rows with the same predicate and order". |
+| `event-sorcerer-sdk/src/storage/event_store.rs` (E34) | `cutoff: i64` | No comment about binding. The doc at `:1758@840631dfed67` says the predicate "must match [`chunk`]'s exactly". |
 | `event-sorcerer-sdk/src/storage/event_store.rs` (E35) | `cutoff: i64` | None. (The matching query in the chunk itself, E32, binds the same value.) |
 | `event-sorcerer-sdk/src/storage/log.rs` (L4) | `LIMIT {n}`, `n: u64` (only ever `1`) | None. |
 | `event-sorcerer-sdk/src/storage/log.rs` (L4) | the keyword `ASC` or `DESC`, from a `&str` argument | None. |
-| `event-sorcerer-sdk/src/storage/turso_db.rs:947@BASE` (used at `:948@BASE`, `:1003@BASE`, `:1062@BASE`, `:1063@BASE`) | savepoint name `sp_{counter}` | None; a savepoint name cannot be a parameter. |
-| `event-sorcerer-sdk/src/storage/turso_db.rs:1224@BASE` (test) | `k: i64` in `VALUES ({k})` | None. |
-| `event-sorcerer-sdk/src/storage/log.rs:518@BASE` (test) | a hand-escaped string literal, `X'..'` blob literals, `NULL` | None; the test needs rows that the production writer cannot produce. |
+| `event-sorcerer-sdk/src/storage/turso_db.rs:947@840631dfed67` (used at `:948@840631dfed67`, `:1003@840631dfed67`, `:1062@840631dfed67`, `:1063@840631dfed67`) | savepoint name `sp_{counter}` | None; a savepoint name cannot be a parameter. |
+| `event-sorcerer-sdk/src/storage/turso_db.rs:1224@840631dfed67` (test) | `k: i64` in `VALUES ({k})` | None. |
+| `event-sorcerer-sdk/src/storage/log.rs:518@840631dfed67` (test) | a hand-escaped string literal, `X'..'` blob literals, `NULL` | None; the test needs rows that the production writer cannot produce. |
 | `event-sorcerer-sdk/src/storage/event_store.rs` (test) | integers, `NULL`, `'row'` | Same. |
 
-Literals that are written inline (not interpolated, but not bound either): `'table'` (`turso_db.rs`, `event_store.rs`), `'index'` (`demux.rs:4051@BASE`, test), `as_projection = 0` / `= 1` (`event_store.rs`), `SELECT 1`, `LIMIT 1`, `LIMIT 0`, `e.body_start + 1`, `= NULL` in `SET`.
+Literals that are written inline (not interpolated, but not bound either): `'table'` (`turso_db.rs`, `event_store.rs`), `'index'` (`demux.rs:4051@840631dfed67`, test), `as_projection = 0` / `= 1` (`event_store.rs`), `SELECT 1`, `LIMIT 1`, `LIMIT 0`, `e.body_start + 1`, `= NULL` in `SET`.
 
 ### Identifiers
 
 | Citation | What is interpolated | Quoted? |
 |---|---|---|
-| `projection.rs`; `state_machine.rs:2737@BASE` (test) | projection table name (`ProjectionTable` `Display`) | Yes, by `quote_identifier` inside `Display`. |
+| `projection.rs`; `state_machine.rs:2737@840631dfed67` (test) | projection table name (`ProjectionTable` `Display`) | Yes, by `quote_identifier` inside `Display`. |
 | `projection.rs` | index name `{name}_delete_after_id` | Yes (`delete_after_index()`). |
 | `event_store.rs` (E13) (E34) | table name from an unquoted `&str` | Yes, `quote_identifier(table)` at the site. |
 | `event_store.rs` (E4) (E5) (E14) | table name from a `&str` argument | **No.** Callers pass only the constants `es_bundles`, `es_checkpoint_staging_bundles`, `es_events`, `es_checkpoint_staging`. |
 | `event_store.rs` | `{EVENTS_TABLE}` constant | No (constant). |
 | `projection.rs` | `{STAGING_TABLE}` constant | No (constant). |
 | `event_store.rs` (E31) | **column name** `source_id` / `target_id` | No (literal array). |
-| `turso_db.rs:1516@BASE` (test) | `quote_identifier(table)` for each optional core table | Yes. |
+| `turso_db.rs:1516@840631dfed67` (test) | `quote_identifier(table)` for each optional core table | Yes. |
 | Column lists `EVENT_COLUMNS`, `BUNDLE_COLUMNS`, `PURGE_COLUMNS`, `RECALC_COLUMNS`, `ROW_COLUMNS`; `projection.rs` builds `col = excluded.col` from a split of `ROW_COLUMNS` | column names | No (constants). |
 
 ### SQL fragments passed between functions as strings
@@ -1093,7 +1093,7 @@ Literals that are written inline (not interpolated, but not bound either): `'tab
 - `event_store.rs` `after_sql(select: &str, topic)`: the `SELECT ... FROM ...` head as an argument.
 - `event_store.rs` `DOOMED` `CHAIN_CTE`: a subselect and a CTE prefix shared by a `SELECT` and a `DELETE`.
 - `event_store.rs` and `projection.rs` `doomed_ids`: a subselect built once and spliced into two statements (`projection.rs`) or one (`event_store.rs`).
-- `turso_db.rs:171@BASE` `open(storage, tables, init_sql: &str, layout_probes: &[&str], on_open)`: the public signature takes a script and a list of statements as strings.
+- `turso_db.rs:171@840631dfed67` `open(storage, tables, init_sql: &str, layout_probes: &[&str], on_open)`: the public signature takes a script and a list of statements as strings.
 
 ---
 
@@ -1124,12 +1124,12 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 - [ ] No statement mixes `?` and `?N`.
 - [ ] Bound value types: text, integer (i64), blob, NULL; nullable integer, nullable text, nullable blob — `event_store.rs`, `log.rs`
 - [ ] A boolean stored and bound as integer 0/1 — `event_store.rs`
-- [ ] `IS NOT NULL` applied to a placeholder (conformance) — `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:112@BASE`
+- [ ] `IS NOT NULL` applied to a placeholder (conformance) — `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:112@840631dfed67`
 
 ### Identifiers
 - [ ] Plain unquoted table and column names — everywhere
 - [ ] Column names that are SQLite non-reserved keywords, unquoted: `key`, `value`, `mode`, `part`, `topic`, `bytes` — `event_store.rs`
-- [ ] Quoted identifiers that contain a dot (`"metrics.health_projections"`, `"es.topics_projections"`), for tables and for an index — `projection.rs`, rule at `event-sorcerer-wire/src/topic.rs:258@BASE`
+- [ ] Quoted identifiers that contain a dot (`"metrics.health_projections"`, `"es.topics_projections"`), for tables and for an index — `projection.rs`, rule at `event-sorcerer-wire/src/topic.rs:258@840631dfed67`
 - [ ] The `quote_identifier` rule: wrap in `"`, double each embedded `"`, nothing else
 - [ ] Table names chosen at runtime (projection type; one of two fixed tables) — `projection.rs`, `event_store.rs`
 - [ ] An index name derived at runtime — `projection.rs`
@@ -1140,7 +1140,7 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 - [ ] Alias-qualified columns (`e.id`, `b.bytes`, `l.link_key`, `c.id`) — `event_store.rs`
 - [ ] The `excluded` pseudo-table in an upsert — `projection.rs`
 - [ ] Reads of the catalog: `sqlite_schema` — `turso_db.rs`; `sqlite_master` — `event_store.rs`; with columns `name`, `type`
-- [ ] Bare savepoint names `sp_{n}` — `turso_db.rs:947@BASE`
+- [ ] Bare savepoint names `sp_{n}` — `turso_db.rs:947@840631dfed67`
 
 ### SELECT
 - [ ] Column list; `SELECT 1`; `SELECT count(*)` — `event_store.rs`, `event_store.rs`
@@ -1166,10 +1166,10 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 - [ ] `WITH RECURSIVE name(col) AS (seed UNION recursive-select)` in front of a `SELECT` — `event_store.rs`
 - [ ] The same CTE in front of a `DELETE` — `event_store.rs`
 - [ ] `UNION` (deduplicating; the code relies on it to end cycles) — `event_store.rs`
-- [ ] `UNION ALL`, a non-recursive `WITH`, a two-column CTE, arithmetic on a CTE column (conformance) — `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:120@BASE`, `:95@BASE`
-- [ ] `ORDER BY 1, 2, 3` ordinals (conformance) — `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:349@BASE`
-- [ ] `LIKE` (conformance) — `turso-conformance/tests/claim_quoted_dotted_table_names.rs:98@BASE`
-- [ ] `COUNT(*)` in upper case (test) — `demux.rs:2951@BASE`
+- [ ] `UNION ALL`, a non-recursive `WITH`, a two-column CTE, arithmetic on a CTE column (conformance) — `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:120@840631dfed67`, `:95@840631dfed67`
+- [ ] `ORDER BY 1, 2, 3` ordinals (conformance) — `turso-conformance/tests/claim_recursive_cte_chain_delete.rs:349@840631dfed67`
+- [ ] `LIKE` (conformance) — `turso-conformance/tests/claim_quoted_dotted_table_names.rs:98@840631dfed67`
+- [ ] `COUNT(*)` in upper case (test) — `demux.rs:2951@840631dfed67`
 
 ### INSERT
 - [ ] `INSERT INTO t (cols) VALUES (?, ...)` with 2 to 13 values — `event_store.rs`
@@ -1179,8 +1179,8 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 - [ ] `INSERT INTO t (cols) SELECT cols FROM other` — `event_store.rs`
 - [ ] `INSERT INTO t (cols) SELECT cols FROM other WHERE col = ?` — `projection.rs`
 - [ ] `INSERT INTO t (cols) SELECT ?, col, ? FROM other WHERE ...` — `event_store.rs`
-- [ ] Inline literals in `VALUES`: integers, strings, `NULL`, `CAST('..' AS BLOB)`, `X'0102'` (test) — `log.rs:517@BASE`, `event_store.rs`
-- [ ] `DO UPDATE SET col = 'literal'` with no `WHERE`; multi-row `VALUES`; `INSERT INTO t VALUES (...)` with no column list; `randomblob(n)` (conformance) — `turso-conformance/tests/claim_mvcc_granularity.rs:175@BASE`, `claim_quoted_dotted_table_names.rs:59@BASE`, `claim_orphan_wal_policy.rs:84@BASE`
+- [ ] Inline literals in `VALUES`: integers, strings, `NULL`, `CAST('..' AS BLOB)`, `X'0102'` (test) — `log.rs:517@840631dfed67`, `event_store.rs`
+- [ ] `DO UPDATE SET col = 'literal'` with no `WHERE`; multi-row `VALUES`; `INSERT INTO t VALUES (...)` with no column list; `randomblob(n)` (conformance) — `turso-conformance/tests/claim_mvcc_granularity.rs:175@840631dfed67`, `claim_quoted_dotted_table_names.rs:59@840631dfed67`, `claim_orphan_wal_policy.rs:84@840631dfed67`
 
 ### UPDATE
 - [ ] `UPDATE t SET col = ? WHERE col = ?` — `event_store.rs`
@@ -1195,7 +1195,7 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 - [ ] `DELETE ... WHERE id IN (subselect with ORDER BY and LIMIT)`, optionally followed by `AND NOT (...)` — `projection.rs`
 - [ ] `DELETE ... WHERE ... AND (... OR ...) AND NOT EXISTS (...)` — `event_store.rs`
 - [ ] `WITH RECURSIVE ... DELETE ...` — `event_store.rs`
-- [ ] `DELETE ... ORDER BY ... LIMIT` directly on the `DELETE` is **not** used and is expected to be refused by turso (conformance tripwire) — `turso-conformance/tests/claim_bounded_eviction_chunk.rs:122@BASE`
+- [ ] `DELETE ... ORDER BY ... LIMIT` directly on the `DELETE` is **not** used and is expected to be refused by turso (conformance tripwire) — `turso-conformance/tests/claim_bounded_eviction_chunk.rs:122@840631dfed67`
 
 ### DDL
 - [ ] `CREATE TABLE IF NOT EXISTS` — `event_store.rs`; plain `CREATE TABLE` (test) — `turso_db.rs`
@@ -1207,18 +1207,18 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 - [ ] `REFERENCES t (col) DEFERRABLE INITIALLY DEFERRED` (test) — `turso_db.rs`
 - [ ] `CREATE INDEX IF NOT EXISTS name ON t (a)` and `(a, b)` — `event_store.rs`, `event_store.rs`
 - [ ] `CREATE INDEX` with a quoted index name on a quoted table — `projection.rs`
-- [ ] `CREATE INDEX ... (a, b DESC)` (conformance) — `turso-conformance/tests/claim_bounded_eviction_chunk.rs:215@BASE`
-- [ ] `DROP TABLE IF EXISTS "t"` — `projection.rs`; `DROP TABLE t` (test) — `turso_db.rs:1453@BASE`
+- [ ] `CREATE INDEX ... (a, b DESC)` (conformance) — `turso-conformance/tests/claim_bounded_eviction_chunk.rs:215@840631dfed67`
+- [ ] `DROP TABLE IF EXISTS "t"` — `projection.rs`; `DROP TABLE t` (test) — `turso_db.rs:1453@840631dfed67`
 - [ ] Not used anywhere: `UNIQUE`, `CHECK`, `DEFAULT`, `AUTOINCREMENT`, table-level `FOREIGN KEY`, `WITHOUT ROWID`, `STRICT`, `ALTER TABLE`, `DROP INDEX`, views, triggers.
 
 ### Transaction control and PRAGMA
-- [ ] `BEGIN`, `COMMIT`, `ROLLBACK` — `turso_db.rs:881@BASE`, `:907@BASE`, `:846@BASE`
-- [ ] `SAVEPOINT name`, `RELEASE name`, `ROLLBACK TO name` — `turso_db.rs:948@BASE`, `:1003@BASE`, `:1062@BASE`
-- [ ] `BEGIN CONCURRENT` (conformance; production only mentions it in a comment) — `turso-conformance/tests/smoke.rs:40@BASE`
-- [ ] Transaction control inside a multi-statement string (conformance) — `turso-conformance/tests/claim_orphan_wal_policy.rs:160@BASE`
+- [ ] `BEGIN`, `COMMIT`, `ROLLBACK` — `turso_db.rs:881@840631dfed67`, `:907@840631dfed67`, `:846@840631dfed67`
+- [ ] `SAVEPOINT name`, `RELEASE name`, `ROLLBACK TO name` — `turso_db.rs:948@840631dfed67`, `:1003@840631dfed67`, `:1062@840631dfed67`
+- [ ] `BEGIN CONCURRENT` (conformance; production only mentions it in a comment) — `turso-conformance/tests/smoke.rs:40@840631dfed67`
+- [ ] Transaction control inside a multi-statement string (conformance) — `turso-conformance/tests/claim_orphan_wal_policy.rs:160@840631dfed67`
 - [ ] `PRAGMA name = ON` — `turso_db.rs`
-- [ ] `PRAGMA name = 7`, `PRAGMA name = mvcc`, `PRAGMA name(ARG)` (conformance) — `turso-conformance/tests/claim_query_only_refuses_writes.rs:69@BASE`, `turso-conformance/src/lib.rs:23@BASE`, `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs:382@BASE`
-- [ ] The rule that `Sql::new` enforces today: a checked statement must not start with `BEGIN`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT` or `RELEASE` — `turso_db.rs:416@BASE`
+- [ ] `PRAGMA name = 7`, `PRAGMA name = mvcc`, `PRAGMA name(ARG)` (conformance) — `turso-conformance/tests/claim_query_only_refuses_writes.rs:69@840631dfed67`, `turso-conformance/src/lib.rs:23@840631dfed67`, `turso-conformance/tests/claim_checkpoint_failed_is_durable.rs:382@840631dfed67`
+- [ ] The rule that `Sql::new` enforces today: a checked statement must not start with `BEGIN`, `COMMIT`, `ROLLBACK`, `END`, `SAVEPOINT` or `RELEASE` — `turso_db.rs:416@840631dfed67`
 
 ### Not used in production (so the builder does not need them for the event-sorcerer-sdk inventory)
 `GROUP BY`, `HAVING`, `DISTINCT`, `OFFSET`, `BETWEEN`, `CASE`, `LIKE`, `<>`/`!=`, `IS NOT NULL`, `IN (list)`, `EXISTS` (only `NOT EXISTS`), aggregates other than `count(*)`, scalar functions other than `substr`, `CAST`, blob/hex literals, `||`, column aliases (`AS`), window functions, `UNION ALL`, `RIGHT`/`FULL`/`CROSS JOIN`, multi-row `VALUES`, `UPDATE ... FROM`, `REPLACE INTO`, `INSERT OR IGNORE`, named parameters (`:x`, `@x`, `$x`).
@@ -1227,7 +1227,7 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 
 ## 12. Things that a typed single-statement builder would have trouble with
 
-1. **Multi-statement strings are part of the API.** `turso_db::open` takes `init_sql: &str` (16 statements in production) and `layout_probes: &[&str]` (`turso_db.rs:171@BASE`). `projection::create_sql` returns two statements in one string (`projection.rs`).
+1. **Multi-statement strings are part of the API.** `turso_db::open` takes `init_sql: &str` (16 statements in production) and `layout_probes: &[&str]` (`turso_db.rs:171@840631dfed67`). `projection::create_sql` returns two statements in one string (`projection.rs`).
 2. **Tests edit production SQL as text.** `log.rs` calls `INIT_SQL.replace(...)`; `event_store.rs` calls `.replace(...)`, `.split_inclusive(';')` and filters statements by substring to rebuild an older schema.
 3. **Prepare-only probes.** Five `SELECT ... LIMIT 0` statements exist so that `prepare` fails on an older layout (`turso_db.rs`). They must be allowed to name columns that the current schema type says nothing special about, and they are never executed.
 4. **A write that returns rows.** The upsert (`projection.rs`) is run with `run_with_row_callback`, and the presence of a row is the result.
@@ -1239,9 +1239,9 @@ Each item has one example citation. "(test)" or "(conformance)" marks a feature 
 10. **Identifiers chosen at runtime in every position**: table (quoted and unquoted), index name, a column name (`event_store.rs`), a quoted table name as a column qualifier (`projection.rs`), and a sort direction (`log.rs`).
 11. **A `SET` list derived by splitting a column-list string** (`projection.rs`).
 12. **An unaliased subquery in `FROM`** (`event_store.rs`) and a **boolean expression as a selected column** read as an integer (`event_store.rs`).
-13. **A `LEFT JOIN` whose NULL result is deliberately read as a non-null blob** so that a missing bundle row fails the read (`event_store.rs:1098@BASE`).
-14. **SQL that bypasses `Sql`/`Conn`**: the production `PRAGMA foreign_keys = ON` on the raw connection (`turso_db.rs`), the nine transaction-control calls through `Conn::control`, and the test helpers `prepopulate` (`turso_db.rs:1311@BASE`) and `raw_execute` (`mod.rs:161@BASE`).
-15. **Statements that are expected to fail**: a `DELETE` prepared through a query-only `Read` (`turso_db.rs:1645@BASE`), an `INSERT` executed through one (`turso_db.rs:1641@BASE`), and the 25 strings fed only to `Sql::new` (`turso_db.rs:1719@BASE`, `:1748@BASE`).
+13. **A `LEFT JOIN` whose NULL result is deliberately read as a non-null blob** so that a missing bundle row fails the read (`event_store.rs:1098@840631dfed67`).
+14. **SQL that bypasses `Sql`/`Conn`**: the production `PRAGMA foreign_keys = ON` on the raw connection (`turso_db.rs`), the nine transaction-control calls through `Conn::control`, and the test helpers `prepopulate` (`turso_db.rs:1311@840631dfed67`) and `raw_execute` (`mod.rs:161@840631dfed67`).
+15. **Statements that are expected to fail**: a `DELETE` prepared through a query-only `Read` (`turso_db.rs:1645@840631dfed67`), an `INSERT` executed through one (`turso_db.rs:1641@840631dfed67`), and the 25 strings fed only to `Sql::new` (`turso_db.rs:1719@840631dfed67`, `:1748@840631dfed67`).
 16. **Inconsistent binding of the same value**: the cutoff is inlined in E28, E34, E35, P8 and P9 but bound in E32 (`event_store.rs`). Table names from `&str` are quoted at two sites and unquoted at three (section 10).
 
 ---

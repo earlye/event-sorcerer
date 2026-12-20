@@ -29,10 +29,10 @@ after the watchdog's event still orders correctly.
 
 - `issues/resolved/resolved-01a246e2-e7dd-70c6-9ab7-86d2de4d3103-health-projector-leader-only.md`:
   resolved. Where the health projector runs is chosen per node with
-  `--health-projector` (`api/src/cli.rs:368@BASE`): `when-leader`
+  `--health-projector` (`api/src/cli.rs:368@840631dfed67`): `when-leader`
   (the default, so by default only the leader runs it), `on` (whatever the
   node's role) or `off`. Every running projector writes through
-  `HttpForwarder` (`api/src/metrics.rs:278@BASE`), and several nodes may
+  `HttpForwarder` (`api/src/metrics.rs:278@840631dfed67`), and several nodes may
   run it at once. Who posts the watchdog event, and whether the leader's
   own sample already acts as the tick, can now be decided on that basis;
   the watchdog cannot assume that any particular node runs the projector.

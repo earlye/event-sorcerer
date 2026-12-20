@@ -83,14 +83,14 @@ in the binary.
 
 **This costs almost nothing, because the seam already exists and is
 already threaded.** `turso_core` is a direct dependency
-(`event-sorcerer-sdk/Cargo.toml:14@BASE`) and its `IO` trait is public at the
+(`event-sorcerer-sdk/Cargo.toml:14@840631dfed67`) and its `IO` trait is public at the
 crate root. `Database::open_file(io, path)` takes it as its first
 parameter, and `turso_db.rs open()` already constructs one —
 `Arc::new(turso_core::PlatformIO::new()?)` — and discards the choice.
 That line is the entire hardcoding. Making `turso_db::open` accept the
 IO rather than build it is a signature change at three call sites
 (`log.rs LogStore::open()`, `state_machine.rs StateMachineStore::open()`, `demux.rs store()`) plus the duplicate
-construction in `turso-conformance/src/lib.rs open_mvcc() :16@BASE`.
+construction in `turso-conformance/src/lib.rs open_mvcc() :16@840631dfed67`.
 
 The trait is small: `IO` requires only `open_file` and `remove_file`,
 `File` adds seven methods, and the `Clock` supertrait adds two with
@@ -104,7 +104,7 @@ wrapping it. Decoupling from turso is explicitly not a goal of this
 issue: the SDK is already turso-coupled far more deeply than a config
 field would make it — `turso_core::Value` is threaded through roughly
 sixty call sites, `LimboError` appears in store function signatures
-(`log.rs corrupt()`, `state_machine.rs corrupt() :595@BASE`) rather than only at the boundary,
+(`log.rs corrupt()`, `state_machine.rs corrupt() :595@840631dfed67`) rather than only at the boundary,
 and ADR 0003 exists because unverified turso behaviour needed its own
 conformance crate. An abstraction erected here to avoid coupling that
 already pervades the storage layer would buy nothing and cost an
