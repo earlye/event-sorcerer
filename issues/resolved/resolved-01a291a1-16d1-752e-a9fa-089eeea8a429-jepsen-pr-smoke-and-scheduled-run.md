@@ -48,3 +48,17 @@ that.
    checks out the default branch, which is the default for `schedule`.
 7. Update the header comment of the workflow, `jepsen/README.md`, and any
    other doc that states the triggers or the 600 s default.
+
+## Outcome
+
+Implemented in `.github/workflows/jepsen.yml`: `TIME_LIMIT` resolves to the
+input, else 1800 on a schedule, else 180 on a pull request. A limit below 90 s
+(`PROGRESS_WINDOW_SECONDS` 60 plus `PROGRESS_MARGIN_SECONDS` 30) emits a
+warning annotation and a summary line. The `schedule` trigger is
+`cron: '17 5 */2 * *'`, and the `changes` job skips the Jepsen job when the
+default branch has no commit within `SCHEDULE_WINDOW_HOURS` (48) plus
+`SCHEDULE_TOLERANCE_MINUTES` (60). The date arithmetic is in
+`.github/scripts/commits-in-window.sh`, tested by
+`just commits-in-window-selftest`, which CI runs in the `citations` job.
+`jepsen/README.md` describes the triggers. Not exercised locally: the
+workflow itself and the GitHub API call, which only a real run can show.
