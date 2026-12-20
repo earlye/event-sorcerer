@@ -73,6 +73,11 @@ check-citations:
 check-citations-selftest:
     .github/scripts/check-citations-selftest.sh
 
+# Tests the date arithmetic that decides whether a scheduled Jepsen run is
+# skipped, against a fixed clock. See .github/workflows/jepsen.yml.
+commits-in-window-selftest:
+    .github/scripts/commits-in-window-selftest.sh
+
 # Jepsen safety test: builds the images (including the Linux `api` binary), brings up
 # a three- or five-node Docker Compose cluster (`node_count`), runs the test, and prints PASS or
 # FAIL. `time_limit` is the number of seconds of load and faults; `faults` is a comma-separated
