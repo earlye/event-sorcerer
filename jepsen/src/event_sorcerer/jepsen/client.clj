@@ -3,10 +3,14 @@
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
   :write-row does the same for one row of the projection type, with `es-consensus: required` or
   `es-consensus: bypass` according to its :mode. A :read returns the ids of every topic and of the
-  projection type, in the order that this node stores them, and the body length of each. A
-  :metrics polls every node's /cluster/{group}/metrics and records the reduced answers in the
-  history, for the membership checks."
+  projection type, in the order that this node stores them, and the body length of each. :peek is
+  a read of the topics that makes one quick attempt, aimed at config/catch-up-target, for reading
+  during a checkpoint transfer. A :metrics means one of two things. In membership mode it polls
+  every node's /cluster/{group}/metrics and records the reduced answers in the history, for the
+  membership checks. Otherwise, in the checkpoint scenarios, it reports the checkpoint and purge
+  indexes of this node's log."
   (:require [event-sorcerer.jepsen.config :as config]
+            [event-sorcerer.jepsen.db :as es-db]
             [event-sorcerer.jepsen.http :as http]
             [event-sorcerer.jepsen.membership :as membership]
             [jepsen.client :as client])
@@ -46,8 +50,9 @@
 (defn publish-headers
   "The request headers for `value`. A value with a :mode is an upsert of one row of the optional
   projection type, with `es-consensus` set to that mode. Every row is a new entity at source
-  index 1, so the ordering guard never skips one."
-  [{:keys [topic id mode]}]
+  index 1, so the ordering guard never skips one. Any other value is a `jepsen.appended` event whose
+  es-ttl is its :ttl, an ISO 8601 duration such as \"PT20S\", or \"null\" for none."
+  [{:keys [topic id mode ttl]}]
   (if mode
     {"es-event-kind"   "projection-entry.upserted"
      "es-id"           id
@@ -58,7 +63,7 @@
     {"es-event-kind" "jepsen.appended"
      "es-id"         id
      "es-topic"      topic
-     "es-ttl"        "null"
+     "es-ttl"        (or ttl "null")
      "content-type"  "text/plain"}))
 
 (defn publish
@@ -139,15 +144,17 @@
 
 (defn read-topic
   "The ids in `topic` as `node` stores them, in order, and the body length of each, as
-  {:ids [...] :lengths {id n}}. Throws unless the node answers 200."
-  [node topic]
-  (let [{:keys [status body]}
-        (http/request :get
-                      (str (http/base-url node config/port) "/topics/v1/" config/group "/" topic)
-                      {} nil 30000)]
-    (if (= 200 status)
-      {:ids (parse-ids body) :lengths (parse-body-lengths body)}
-      (throw (ex-info "topic read failed" {:node node :topic topic :status status})))))
+  {:ids [...] :lengths {id n}}. Throws unless the node answers 200 within `timeout-ms`, which is
+  long by default because a topic that holds large entries is several MiB."
+  ([node topic] (read-topic node topic 30000))
+  ([node topic timeout-ms]
+   (let [{:keys [status body]}
+         (http/request :get
+                       (str (http/base-url node config/port) "/topics/v1/" config/group "/" topic)
+                       {} nil timeout-ms)]
+     (if (= 200 status)
+       {:ids (parse-ids body) :lengths (parse-body-lengths body)}
+       (throw (ex-info "topic read failed" {:node node :topic topic :status status}))))))
 
 (defn read!
   "Reads every topic from this node, trying again up to 30 times, 2 s apart, because right after a heal
@@ -168,6 +175,42 @@
         (< tries 30) (do (Thread/sleep 2000) (recur (inc tries)))
         :else (assoc op :type :fail :error (:error result))))))
 
+(def peek-timeout-ms "How long one topic read of a :peek may take." 1000)
+
+(defn peek!
+  "Reads every topic once from the catching-up node, or from this client's own node when no
+  scenario has named one. The value's :target? says whether a scenario had named one yet.
+  Nothing is retried: a node that is paused or has no leader just fails the op, and the checker
+  looks only at the peeks that succeeded."
+  [op node]
+  (let [named  @config/catch-up-target
+        target (or named node)]
+    (try (assoc op :type :ok
+                :value {:node    target
+                        :target? (some? named)
+                        :topics (into {} (map (fn [t] [t (:ids (read-topic target t peek-timeout-ms))]))
+                                      config/topics)})
+         (catch InterruptedException e (throw e))
+         (catch Exception e (assoc op :type :fail :error (str e))))))
+
+(defn summarize-metrics
+  "The indexes that the checkpoint precondition uses, from a node's /cluster/{group}/metrics map:
+  {:snapshot :purged :last-applied}, each an index or nil."
+  [m]
+  {:snapshot     (es-db/log-index (:snapshot m))
+   :purged       (es-db/log-index (:purged m))
+   :last-applied (es-db/log-index (:last_applied m))})
+
+(defn metrics!
+  "Reads this node's checkpoint and purge indexes, trying again for up to a minute."
+  [op node]
+  (loop [tries 0]
+    (let [m (es-db/metrics node)]
+      (cond
+        m (assoc op :type :ok :value (assoc (summarize-metrics m) :node node))
+        (< tries 30) (do (Thread/sleep 2000) (recur (inc tries)))
+        :else (assoc op :type :fail :error :no-metrics)))))
+
 (defrecord Client [node]
   client/Client
   (open! [this _test node] (assoc this :node node))
@@ -175,8 +218,13 @@
   (invoke! [_this test op]
     (case (:f op)
       (:write :write-row) (write! test op node)
-      :read  (read! op node)
-      :metrics (assoc op :type :ok :value (membership/poll-nodes (:nodes test)))))
+      :read    (read! op node)
+      :peek    (peek! op node)
+      ;; Membership mode polls every node for the membership checks. The checkpoint scenarios,
+      ;; which never run in membership mode, read this node's checkpoint and purge indexes.
+      :metrics (if (:membership? test)
+                 (assoc op :type :ok :value (membership/poll-nodes (:nodes test)))
+                 (metrics! op node))))
   (teardown! [_this _test])
   (close! [_this _test]))
 

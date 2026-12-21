@@ -17,6 +17,13 @@
 
 (def bootstrap-node "The node that creates the group, as dev-cluster does with node-a." "n1")
 
+;; A namespace-level atom rather than a test-map entry, so that Jepsen does not try to serialize it
+;; into the store.
+(def catch-up-target
+  "The node that the checkpoint scenarios have made fall behind or wiped, or nil. The nemesis sets
+  it; :peek operations read it, so that clients read from the catching-up node."
+  (atom nil))
+
 (def max-bundle-bytes
   "The `--max-bundle-bytes` that db.clj passes to every node. The server's default is 64 MiB, which
   is too large to send on a Jepsen timescale, so the test pins a smaller limit that it knows."

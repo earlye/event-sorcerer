@@ -89,13 +89,20 @@ commits-in-window-selftest:
 # `membership` is `on` or `off` (the default). `on` also changes the cluster membership while
 # the faults run and checks the metrics; it needs `node_count` 5, where n1 to n3 are voters and
 # n4 and n5 are spares that join through add-learner. Example: `just jepsen 300 5 partition,kill,pause on`.
-jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" membership="off":
+#
+# `scenario` is the fifth argument: safety (the default), checkpoint-lag or checkpoint-wipe. The
+# checkpoint scenarios need a `time_limit` of at least 60, ignore `faults`, and cannot be combined
+# with `membership` on. Example: `just jepsen 120 3 partition off checkpoint-wipe`.
+jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" membership="off" scenario="safety":
     #!/usr/bin/env bash
     set -uo pipefail
     compose="docker compose -f jepsen/docker-compose.yml"
     membership_flag=""
     case {{membership}} in
         on) membership_flag="--membership"
+            if [ {{scenario}} != safety ]; then
+                echo "jepsen: membership on cannot be combined with scenario {{scenario}}" >&2; exit 3
+            fi
             if [ {{node_count}} != 5 ]; then
                 echo "jepsen: membership on needs node_count 5 (three voters and two spares)" >&2; exit 3
             fi ;;
@@ -127,7 +134,8 @@ jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" membe
         $membership_flag \
         --username root --password root \
         --concurrency $(({{node_count}} * 2)) \
-        --time-limit {{time_limit}}
+        --time-limit {{time_limit}} \
+        --scenario {{scenario}}
     status=$?
     # lein also exits 1 for a load error before the test starts, so look for fresh results.
     if [ $status -eq 1 ] && ! [ jepsen/store/latest/results.edn -nt "$marker" ]; then
