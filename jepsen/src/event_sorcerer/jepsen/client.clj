@@ -2,11 +2,19 @@
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
   :read returns every topic's ids, in the order that this node stores them, and the body length
-  of each."
+  of each. A read marked :final (after the last heal) tries for up to a minute; any other read is
+  one attempt, and a node that is down, paused or partitioned makes it :fail, which is no
+  violation."
   (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.http :as http]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
+
+(def read-timeout-ms "How long one read of one topic may take during the run." 3000)
+(def final-read-timeout-ms
+  "How long one read of one topic may take after the last heal. It is long because a topic that
+  holds large entries is several MiB."
+  30000)
 
 (def attempt-timeout-ms "How long one HTTP attempt may take, for a small body." 3000)
 (def write-deadline-ms "How long one write keeps trying before it gives up, for a small body." 15000)
@@ -122,14 +130,26 @@
 (defn read-topic
   "The ids in `topic` as `node` stores them, in order, and the body length of each, as
   {:ids [...] :lengths {id n}}. Throws unless the node answers 200."
-  [node topic]
+  [node topic timeout-ms]
   (let [{:keys [status body]}
         (http/request :get
                       (str (http/base-url node config/port) "/topics/v1/" config/group "/" topic)
-                      {} nil 30000)]
+                      {} nil timeout-ms)]
     (if (= 200 status)
       {:ids (parse-ids body) :lengths (parse-body-lengths body)}
       (throw (ex-info "topic read failed" {:node node :topic topic :status status})))))
+
+(defn read-once!
+  "One attempt to read every topic from this node, for a read during the run. The read is :fail
+  when the node cannot answer, because a read changes nothing, so a failed one is certain not to
+  have shown anything."
+  [op node]
+  (try (assoc op :type :ok
+              :value {:node node
+                      :topics (into {} (map (fn [t] [t (:ids (read-topic node t read-timeout-ms))]))
+                                    config/topics)})
+       (catch InterruptedException e (throw e))
+       (catch Exception e (assoc op :type :fail :error (str e) :node node))))
 
 (defn read!
   "Reads every topic from this node, trying again up to 30 times, 2 s apart, because right after a heal
@@ -137,7 +157,7 @@
   a topic that holds large entries is several MiB."
   [op node]
   (loop [tries 0]
-    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t)])) config/topics)}
+    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t final-read-timeout-ms)])) config/topics)}
                       (catch Exception e {:error (str e)}))]
       (cond
         (:reads result)
@@ -156,7 +176,7 @@
   (invoke! [_this test op]
     (case (:f op)
       :write (write! test op node)
-      :read  (read! op node)))
+      :read  (if (:final op) (read! op node) (read-once! op node))))
   (teardown! [_this _test])
   (close! [_this _test]))
 

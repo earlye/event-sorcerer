@@ -1,5 +1,6 @@
 (ns event-sorcerer.jepsen.checker
-  "The safety checks, applied to the final reads that every node answers after the last heal.
+  "The safety checks. Checks 1 to 6 apply to the writes and to the final reads that every node
+  answers after the last heal.
 
   1. Every acknowledged publish appears in its topic on every node.
   2. Each topic reads as the same sequence of ids on every node, with no id missing from one node
@@ -16,12 +17,26 @@
 
   An id that a node returns but that no client ever tried to publish is also a failure.
 
-  The result is :unknown, not valid, when some node has no final read to check, when no write was
-  acknowledged, or when the share of writes that were not acknowledged (failed or indeterminate)
-  exceeds `max-unacknowledged-share`. Checks 1 to 3 require nothing of a write that was not
-  acknowledged, so a run in which most writes crashed would otherwise pass without exercising the
-  system. With large payloads on, it is also :unknown when an over-limit write is indeterminate or
-  no in-limit large write was acknowledged."
+  Two more checks apply to the reads that clients make during the run, while faults are active.
+  They assert only what ADR 0030 promises for a local read, and not linearizability:
+
+  7. No read shows data that is later lost: every id that any read returned was attempted by some
+     write, and appears in the converged state of the final reads. A write that was never
+     acknowledged may be observed, so an :info or :fail write is fine, provided that it survives.
+  8. One client never sees data go backward. For one client process reading one topic from one
+     node, a later read contains every id that an earlier read showed. The check is per
+     (process, node, topic) and never compares reads that different nodes served, because a local
+     read may be stale, and a client that moves to a lagging node legitimately sees an older state.
+
+  A read that failed, because its node was down, paused or partitioned, is ignored.
+
+  The result is :unknown, not valid, when a check has nothing to examine: a node has no final
+  read, no write was acknowledged, or no read during the run succeeded. It is also :unknown when
+  the share of writes that were not acknowledged (failed or indeterminate) exceeds
+  `max-unacknowledged-share`. Checks 1 to 3 require nothing of a write that was not acknowledged,
+  so a run in which most writes crashed would otherwise pass without exercising the system. With
+  large payloads on, it is also :unknown when an over-limit write is indeterminate or no in-limit
+  large write was acknowledged."
   (:require [clojure.set :as set]
             [event-sorcerer.jepsen.config :as config]
             [jepsen.checker :as checker]))
@@ -43,6 +58,62 @@
   (->> (frequencies ids) (filter (fn [[_ n]] (> n 1))) (map key) sort vec))
 
 (defn- limited [xs] (vec (take 20 xs)))
+
+(defn- final? [op] (boolean (:final op)))
+
+(defn check-reads-not-lost
+  "Check 7. `attempted-ids` is the set of ids that some write tried. `final-reads` maps each node
+  to its final topics map. `reads` are the ok reads, final and not. Returns {:valid? :unexpected
+  :lost}, the last two each a map of topic to at most 20 ids. :valid? is :unknown when there is no
+  final read to say what survived."
+  [attempted-ids final-reads reads]
+  (let [survivors  (fn [topic] (into #{} (mapcat #(get % topic)) (vals final-reads)))
+        seen       (reduce (fn [m op]
+                             (reduce (fn [m [topic ids]] (update m topic (fnil into #{}) ids))
+                                     m (:topics (:value op))))
+                           {} reads)
+        unexpected (into {} (for [[topic ids] seen
+                                  :let [u (remove attempted-ids ids)]
+                                  :when (seq u)]
+                              [topic (limited (sort u))]))
+        lost       (when (seq final-reads)
+                     (into {} (for [[topic ids] seen
+                                    :let [gone (set/difference ids (survivors topic))]
+                                    :when (seq gone)]
+                                [topic (limited (sort gone))])))]
+    {:valid?     (cond (or (seq unexpected) (seq lost)) false
+                       (empty? final-reads) :unknown
+                       :else true)
+     :unexpected unexpected
+     :lost       (or lost {})}))
+
+(defn- topic-violations
+  "The reads in `ops` (one process, one node, in history order) that lack an id which an earlier
+  read of `topic` showed."
+  [process node topic ops]
+  (loop [reads (keep #(get-in % [:value :topics topic]) ops)
+         n     0
+         seen  #{}
+         out   []]
+    (if-let [[ids & more] (seq reads)]
+      (let [gone (set/difference seen (set ids))]
+        (recur more (inc n) (into seen ids)
+               (cond-> out
+                 (seq gone) (conj {:process process :node node :topic topic
+                                   :read-number n :lost (limited (sort gone))}))))
+      out)))
+
+(defn check-monotonic-reads
+  "Check 8. `reads` are the ok reads in history order. Returns {:valid? :violations}. Each
+  violation names the process, node and topic, the position of the offending read among that
+  key's reads, and the ids that an earlier read showed and this one lacks."
+  [reads]
+  (let [violations (for [[[process node] ops] (group-by (juxt :process (comp :node :value)) reads)
+                         topic (distinct (mapcat (comp keys :topics :value) ops))
+                         v     (topic-violations process node topic ops)]
+                     v)]
+    {:valid?     (empty? violations)
+     :violations (limited violations)}))
 
 (def default-max-unacknowledged-share
   "Faults make some writes fail or time out, and that is expected. A run where more than this share
@@ -90,11 +161,12 @@
                                             (not (config/over-limit? (:size (:value %)))))
                                       acked))
         retried-ids    (into #{} (comp (filter :retried) (map (comp :id :value))) writes)
-        final-reads    (->> history
-                            (filter #(and (= :read (:f %)) (ok? %)))
+        reads          (filter #(and (= :read (:f %)) (ok? %)) history)
+        final-reads    (->> reads
+                            (filter final?)
                             (reduce (fn [m op] (assoc m (:node (:value op)) (:topics (:value op)))) {}))
-        final-lengths  (->> history
-                            (filter #(and (= :read (:f %)) (ok? %)))
+        final-lengths  (->> reads
+                            (filter final?)
                             (reduce (fn [m op] (assoc m (:node (:value op)) (:lengths (:value op)))) {}))
         missing-nodes  (vec (remove final-reads nodes))
         per-topic
@@ -146,6 +218,9 @@
                             (or (not large-payloads?)
                                 (and (empty? over-limit-bad) (empty? in-limit-refused))))
         retried-acked  (count (filter :retried acked))
+        not-lost       (check-reads-not-lost attempted-ids final-reads reads)
+        monotonic      (check-monotonic-reads reads)
+        run-reads      (filter #(and (= :read (:f %)) (not (final? %)) (not (invoke? %))) history)
         completed      (remove invoke? writes)
         failed-count   (count (filter #(= :fail (:type %)) completed))
         info-count     (count (filter #(= :info (:type %)) completed))
@@ -154,8 +229,11 @@
                          0.0)
         too-many-unacked? (> unacked-share max-unacknowledged-share)]
     {:valid?                (cond (not topic-valid?) false
+                                  (false? (:valid? not-lost)) false
+                                  (false? (:valid? monotonic)) false
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
+                                  (zero? (count (filter ok? run-reads))) :unknown
                                   too-many-unacked? :unknown
                                   (and large-payloads?
                                        (or (seq over-limit-indeterminate) (zero? large-acked)))
@@ -178,6 +256,10 @@
      :in-limit-refused      in-limit-refused
      :writes-retried        (count retried-ids)
      :retried-then-acknowledged retried-acked
+     :reads-during-run      {:ok     (count (filter ok? run-reads))
+                             :failed (count (remove ok? run-reads))}
+     :reads-not-lost        not-lost
+     :monotonic-reads       monotonic
      :topics                per-topic})))
 
 (defn checker
@@ -205,16 +287,48 @@
        sort
        vec))
 
-(defn check-progress
-  "After every heal, some write must be acknowledged within `progress-window-ns`. A heal that is
-  too close to the end of the load to give the window its full length is not assessed. The result
-  is :unknown when heals happened but none could be assessed."
+(defn node-fault-events
+  "The completions of the nemesis operations that pause, resume, kill or start nodes, in time
+  order. A completion carries a map of node to outcome, such as {\"n1\" :paused}; an invocation
+  carries the target, such as :primaries, and is left out."
   [history]
-  (let [writes      (filter #(= :write (:f %)) history)
-        last-invoke (reduce max 0 (map :time (filter invoke? writes)))
-        ok-times    (mapv :time (filter ok? writes))
-        heals       (heal-times history)
-        assessable  (filter #(<= (+ % progress-window-ns) last-invoke) heals)
+  (->> history
+       (filter #(and (= :nemesis (:process %))
+                     (#{:pause :resume :kill :start} (:f %))
+                     (map? (:value %))))
+       (sort-by :time)))
+
+(defn nodes-down-at
+  "The nodes that are paused or killed at time `t`, according to the completions in `events`."
+  [events t]
+  (let [nodes-with (fn [outcome value] (keep (fn [[n o]] (when (= outcome o) n)) value))]
+    (->> events
+         (take-while #(<= (:time %) t))
+         (reduce (fn [down {:keys [f value]}]
+                   (case f
+                     :pause  (into down (map (fn [n] [:paused n])) (nodes-with :paused value))
+                     :resume (apply disj down (map (fn [n] [:paused n]) (nodes-with :resumed value)))
+                     :kill   (into down (map (fn [n] [:killed n])) (nodes-with :killed value))
+                     :start  (apply disj down (map (fn [n] [:killed n]) (nodes-with :started value)))))
+                 #{})
+         (map second)
+         set)))
+
+(defn check-progress
+  "After every heal, some write must be acknowledged within `progress-window-ns`. A heal is not
+  assessed when it is too close to the end of the load to give the window its full length, or when
+  more than a minority of the `node-count` nodes are still paused or killed at the heal, because
+  no write can be acknowledged until enough of them come back. The result is :unknown when heals
+  happened but none could be assessed."
+  [history node-count]
+  (let [writes       (filter #(= :write (:f %)) history)
+        last-invoke  (reduce max 0 (map :time (filter invoke? writes)))
+        ok-times     (mapv :time (filter ok? writes))
+        heals        (heal-times history)
+        fault-events (node-fault-events history)
+        quorum-down? (fn [h] (> (count (nodes-down-at fault-events h)) (quot (dec node-count) 2)))
+        assessable   (filter #(and (<= (+ % progress-window-ns) last-invoke) (not (quorum-down? %)))
+                             heals)
         stalled     (remove (fn [h] (some #(and (> % h) (<= % (+ h progress-window-ns))) ok-times))
                             assessable)]
     {:valid?              (cond (seq stalled) false
@@ -228,5 +342,5 @@
   "A jepsen.checker/Checker for check-progress."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (check-progress history))))
+    (check [_ test history _opts]
+      (check-progress history (count (:nodes test))))))

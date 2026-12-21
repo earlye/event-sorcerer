@@ -1,6 +1,7 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and
-  event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis, and the checks in
+  "The test: concurrent appends to a few topics, reads of them during the faults, faults from
+  jepsen.nemesis.combined and event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis, and
+  the checks in
   event-sorcerer.jepsen.checker. Run it with `just jepsen`."
   (:require [clojure.string :as str]
             [event-sorcerer.jepsen.checker :as es-checker]
@@ -39,6 +40,11 @@
                        :id    (str (java.util.UUID/randomUUID))}
                 size (assoc :size size))})))
 
+(defn read-op
+  "A read of every topic from the client's own node, during the run. It is not :final."
+  []
+  {:f :read})
+
 (defn es-test
   "Builds the test map from the command-line options. The nodes are n1 to n`node-count`; any
   --node options are ignored."
@@ -75,7 +81,8 @@
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
             :generator (gen/phases
-                        (->> (gen/stagger (/ 1 (:rate opts)) (write-op (:large-payloads opts)))
+                        (->> (gen/any (gen/stagger (/ 1 (:rate opts)) (write-op (:large-payloads opts)))
+                                      (gen/stagger (/ 4 (:rate opts)) read-op))
                              (gen/nemesis (:generator pkg))
                              (gen/time-limit (:time-limit opts)))
                         (gen/log "Healing every fault")
@@ -83,7 +90,7 @@
                         (gen/log "Waiting for the cluster to settle")
                         (gen/sleep (:settle-time opts))
                         (gen/log "Reading every topic from every node")
-                        (gen/clients (gen/each-thread (gen/once {:f :read}))))})))
+                        (gen/clients (gen/each-thread (gen/once {:f :read :final true}))))})))
 
 (def fault-names (str/join ", " (map name (sort known-faults))))
 
@@ -103,7 +110,7 @@
     :default 8
     :parse-fn #(Double/parseDouble %)
     :validate [pos? "must be positive"]]
-   [nil "--rate HZ" "Approximate total writes per second."
+   [nil "--rate HZ" "Approximate total writes per second. Reads run at a quarter of this rate."
     :default 20
     :parse-fn #(Double/parseDouble %)
     :validate [pos? "must be positive"]]
