@@ -45,6 +45,10 @@
       (let [t (core/es-test (assoc opts :node-count 3))]
         (is (not (:chain-purge? t)))
         (is (not-any? #{"--evict-interval"} (db/flags t "n1")))))
+    (testing "it needs at least one fault that it supports"
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (core/es-test (assoc purge-opts :faults #{:clock}))))
+      (is (:chain-purge? (core/es-test (assoc purge-opts :faults #{:pause})))))
     (testing "it does not combine with --membership"
       (is (thrown? clojure.lang.ExceptionInfo
                    (core/es-test (assoc purge-opts :membership true :node-count 5)))))))

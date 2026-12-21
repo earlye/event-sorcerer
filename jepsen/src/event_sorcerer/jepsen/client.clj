@@ -13,6 +13,7 @@
   once it has settled."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
+            [clojure.tools.logging :refer [warn]]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
             [event-sorcerer.jepsen.http :as http]
@@ -203,11 +204,14 @@
       (throw (ex-info "es.evict read failed" {:node node :status status})))))
 
 (defn read-completions
-  "Like `fetch-completions` with a short timeout, but nil when the node does not answer."
+  "Like `fetch-completions` with a short timeout, but nil when the read fails. A failure is logged
+  at warn, because the caller polls and would otherwise see only \"no completion yet\"."
   [node]
   (try (fetch-completions node 3000)
        (catch InterruptedException e (throw e))
-       (catch Exception _ nil)))
+       (catch Exception e
+         (warn "could not read" config/evict-topic "from" node ":" (str e))
+         nil)))
 
 (defn read!
   "Reads every topic from this node, trying again up to 30 times, 2 s apart, because right after a heal
@@ -273,37 +277,54 @@
   "A node's /cluster/{group}/eviction-cleanup map reduced to what the chain-purge check needs:
   {:purged-through :compact-through :staged-checkpoint :staging-stale? :cleanup-enabled? :settled?}.
   :settled? is true when nothing is staged or stale, the cleanup loop is on, and this node's log is
-  purged through the last purge completion that it has applied (or, with none applied, through
-  anything at all)."
-  [c]
-  (let [purged  (:purged_through c)
-        compact (:compact_through c)]
-    {:purged-through    purged
-     :compact-through   compact
-     :staged-checkpoint (:staged_checkpoint c)
-     :staging-stale?    (boolean (:staging_stale c))
-     :cleanup-enabled?  (boolean (:cleanup_enabled c))
-     :settled?          (boolean (and (nil? (:staged_checkpoint c))
-                                      (not (:staging_stale c))
-                                      (:cleanup_enabled c)
-                                      (some? purged)
-                                      (or (nil? compact) (>= purged compact))))}))
+  purged through `target`, the log index of the latest purge completion. `target` is nil when no
+  completion is known, and then any purged index will do. Without `target`, the node's own
+  compact_through is the target."
+  ([c] (summarize-cleanup c (:compact_through c)))
+  ([c target]
+   (let [purged (:purged_through c)]
+     {:purged-through    purged
+      :compact-through   (:compact_through c)
+      :staged-checkpoint (:staged_checkpoint c)
+      :staging-stale?    (boolean (:staging_stale c))
+      :cleanup-enabled?  (boolean (:cleanup_enabled c))
+      :settled?          (boolean (and (nil? (:staged_checkpoint c))
+                                       (not (:staging_stale c))
+                                       (:cleanup_enabled c)
+                                       (some? purged)
+                                       (or (nil? target) (>= purged target))))})))
+
+(defn- read-cleanups
+  "The eviction-cleanup map of every node in `nodes`, nil for a node that does not answer, as a map
+  of node to map."
+  [nodes]
+  (into {} (pmap (fn [n] [n (es-db/eviction-cleanup n)]) nodes)))
 
 (defn cleanup!
-  "Reads this node's eviction-cleanup state until it has settled (see `summarize-cleanup`), trying
-  again up to 30 times, 2 s apart, because each member removes its own log and staging copies on
-  its next purge-loop tick. Returns the last state that it read when the node has not settled by
-  then, and a :fail when the node never answered."
-  [op node]
-  (loop [tries 0
+  "Reads the eviction-cleanup state of this node until it has settled (see `summarize-cleanup`).
+  Each pass also reads every node in `nodes`, and the target is the highest compact_through that
+  they report in that pass. The checker judges every node against that same value, because a
+  node that is behind reports an older one. Tries again up to 30 times, 2 s apart, because each
+  member removes its own log and staging copies on its next purge-loop tick. The value has
+  :settled? and :tries. When the node has not settled by then, returns the last state that it
+  read, with :settled? false, and logs a warning if its last try got no answer. Returns a :fail
+  when the node never answered."
+  [op node nodes]
+  (loop [tries     0
          last-seen nil]
-    (let [c       (es-db/eviction-cleanup node)
-          summary (when c (assoc (summarize-cleanup c) :node node))]
+    (let [states  (read-cleanups (distinct (cons node nodes)))
+          target  (some->> (vals states) (keep :compact_through) seq (apply max))
+          summary (when-let [c (get states node)]
+                    (assoc (summarize-cleanup c target) :node node))
+          seen    (or summary last-seen)]
       (cond
-        (:settled? summary) (assoc op :type :ok :value summary)
-        (< tries 30) (do (Thread/sleep 2000) (recur (inc tries) (or summary last-seen)))
-        (or summary last-seen) (assoc op :type :ok :value (or summary last-seen))
-        :else (assoc op :type :fail :error :no-eviction-cleanup)))))
+        (:settled? summary) (assoc op :type :ok :value (assoc summary :tries (inc tries)))
+        (< tries 30)        (do (config/sleep! 2000) (recur (inc tries) seen))
+        seen                (do (when-not summary
+                                  (warn "eviction-cleanup of" node "did not answer on its last try;"
+                                        "reporting the state from an earlier one"))
+                                (assoc op :type :ok :value (assoc seen :tries (inc tries))))
+        :else               (assoc op :type :fail :error :no-eviction-cleanup)))))
 
 (defrecord Client [node]
   client/Client
@@ -313,7 +334,7 @@
     (case (:f op)
       (:write :write-row) (write! test op node)
       :read    (read! op node (boolean (:chain-purge? test)))
-      :cleanup (cleanup! op node)
+      :cleanup (cleanup! op node (:nodes test))
       :peek    (peek! op node)
       ;; Membership mode polls every node for the membership checks. The checkpoint scenarios,
       ;; which never run in membership mode, read this node's checkpoint and purge indexes.

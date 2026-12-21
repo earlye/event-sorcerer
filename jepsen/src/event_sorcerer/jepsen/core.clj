@@ -168,6 +168,10 @@
     (when (and membership? (or checkpoint? purge?))
       (throw (ex-info "--membership cannot be combined with a checkpoint scenario or chain-purge"
                       {:scenario (:scenario opts)})))
+    (when (and purge? (= [:none] (purge/cycle-faults (:faults opts))))
+      (throw (ex-info (str "chain-purge needs at least one of the faults kill, pause and partition "
+                           "in --faults; the others do not apply to it")
+                      {:faults (:faults opts)})))
     (when (and membership? (not= config/membership-node-count (:node-count opts)))
       (throw (ex-info (str "--membership needs --node-count " config/membership-node-count
                            ": three voters and two spares")
@@ -207,7 +211,9 @@
                                      :perf           (checker/perf)
                                      :exceptions     (checker/unhandled-exceptions)}
                               membership? (assoc :membership (es-membership-checker/checker))
-                              purge?      (assoc :chain-purge (es-purge-checker/checker))))
+                              purge?      (assoc :chain-purge
+                                                     (es-purge-checker/checker
+                                                      (purge/cycle-faults (:faults opts))))))
               :generator   (apply gen/phases
                                   (concat
                                    [(->> (client-generator opts)

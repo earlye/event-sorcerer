@@ -26,7 +26,7 @@
 
 (def decoy-link "The link key of a decoy that links to a chain root. A purge must not follow it." "audit")
 
-(def bootstrap-node"The node that creates the group, as dev-cluster does with node-a." "n1")
+(def bootstrap-node "The node that creates the group, as dev-cluster does with node-a." "n1")
 
 ;; A namespace-level atom rather than a test-map entry, so that Jepsen does not try to serialize it
 ;; into the store.
@@ -80,3 +80,9 @@
   "The hostnames n1 to n`count`, which are the services in docker-compose.yml."
   [count]
   (mapv #(str "n" %) (range 1 (inc count))))
+
+(defn sleep!
+  "Sleeps for `ms` milliseconds. The chain-purge code and the cleanup poll wait through this
+  function, so that their tests can replace the waiting."
+  [ms]
+  (Thread/sleep (long ms)))

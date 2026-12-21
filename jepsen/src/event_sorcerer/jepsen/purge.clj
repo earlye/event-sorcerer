@@ -28,7 +28,8 @@
                    the purge has completed on the others. The follower cannot replay the log that
                    held the purged data: it catches up from a checkpoint.
   :restart-all     No fault until the purge has completed. Then SIGKILL every node and start them
-                   again, so that the data must stay gone across a restart.
+                   again, so that the data must stay gone across a restart. If the purge request
+                   is not acknowledged, the cycle does not restart the nodes.
 
   Each completed cycle is one nemesis operation whose :value records what was written, what the
   server acknowledged and what the cycle observed. A cycle never throws once the chain is being
@@ -98,10 +99,14 @@
      :attempted      every id that was written, acknowledged or not
      :members-acked  the root and every member whose write was acknowledged. Each of them links,
                      through acknowledged events only, to the root
-     :decoys-acked   the decoys whose writes were acknowledged}."
-  [test node chain-length]
+     :decoys-acked   the decoys whose writes were acknowledged}.
+  With an `attempted*` atom of a vector, adds each id to it before writing that id, so that a
+  caller whose build throws part-way still knows what may be on the cluster."
+  ([test node chain-length] (build-chain! test node chain-length nil))
+  ([test node chain-length attempted*]
   (let [root-id (new-id)
         write!  (fn [id links]
+                  (when attempted* (swap! attempted* conj id))
                   (acked? (publish! test node (cond-> {:topic config/chain-topic
                                                        :id    id
                                                        :kind  chain-kind}
@@ -129,7 +134,7 @@
          :decoys-acked  (cond-> []
                           plain? (conj plain-id)
                           audit? (conj audit-id)
-                          under? (conj under-id))}))))
+                          under? (conj under-id))})))))
 
 (defn request-purge!
   "Publishes `events.evict_immediately` for the chain at `root-id`, through `node`. Returns
@@ -158,7 +163,7 @@
                     {:node node :deleted deleted}))
                 (shuffle nodes))
           (when (< (System/currentTimeMillis) deadline)
-            (Thread/sleep 500)
+            (config/sleep! 500)
             (recur))))))
 
 (defn- leader! [test]
@@ -219,6 +224,7 @@
   [test fault {:keys [chain-length] :or {chain-length default-chain-length}}]
   (let [acc      (atom {:fault fault})
         add!     (fn [m] (swap! acc merge m))
+        attempted* (atom [])
         state    (atom nil)
         inject-now! (fn []
                       (reset! state (inject! test fault))
@@ -230,7 +236,7 @@
         other-node  (fn [] (rand-nth (vec (remove #{(:node @state)} (:nodes test)))))]
     (try
       (when (= :lag-follower fault) (inject-now!))
-      (let [chain (build-chain! test (other-node) chain-length)]
+      (let [chain (build-chain! test (other-node) chain-length attempted*)]
         (add! {:chain chain})
         (when (:root-acked? chain)
           (let [request (request-purge! test (other-node) (:root chain))]
@@ -242,7 +248,7 @@
                                                    (remove #{(:node @state)} (:nodes test))
                                                    completion-timeout-ms))})
                 (do (inject-now!)
-                    (when @state (Thread/sleep hold-ms))))
+                    (when @state (config/sleep! hold-ms))))
               (heal-now!)
               (add! {:completion (await-completion! (:id request) (:nodes test)
                                                     completion-timeout-ms)})
@@ -252,7 +258,15 @@
       (catch InterruptedException e (throw e))
       (catch Exception e
         (warn e "chain-purge cycle with" fault "failed")
-        (add! {:error (str e)}))
+        (add! {:error (str e)})
+        ;; The chain may have been written in part. Its ids are on the cluster, and the checker
+        ;; must not report them as ids that no cycle wrote.
+        (when (and (not (:chain @acc)) (seq @attempted*))
+          (add! {:chain {:root          (first @attempted*)
+                         :root-acked?   false
+                         :attempted     @attempted*
+                         :members-acked []
+                         :decoys-acked  []}})))
       (finally
         (try (heal-now!)
              (catch Exception e (warn e "could not heal after the" fault "cycle")))))
@@ -261,15 +275,20 @@
 
 (defn- nemesis-op [f value] {:type :info :f f :value value})
 
+(defn cycle-ops
+  "One round of the generator: for each fault of `cycle-faults`, a :purge-cycle operation and a
+  pause for writes."
+  [faults]
+  (into []
+        (mapcat (fn [fault] [(nemesis-op :purge-cycle fault) (gen/sleep gap-seconds)]))
+        (cycle-faults faults)))
+
 (defn generator
   "The nemesis operations of the scenario: a pause for writes, then every cycle of `cycle-faults`
   for the test's --faults, over and over until the time limit."
   [{:keys [faults]}]
   [(gen/sleep warmup-seconds)
-   (gen/cycle
-    (into []
-          (mapcat (fn [fault] [(nemesis-op :purge-cycle fault) (gen/sleep gap-seconds)]))
-          (cycle-faults faults)))])
+   (gen/cycle (cycle-ops faults))])
 
 (defn final-generator
   "Undoes every fault that a cycle cut short."

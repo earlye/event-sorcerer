@@ -20,17 +20,24 @@
   5. Residual copies are cleaned up (ADR 0008, \"Residual copies\"). Every node reports, from
      GET /cluster/{group}/eviction-cleanup, that its cleanup loop is on, that it holds no staged
      checkpoint and no stale staging, and that it has purged its log through the highest
-     `compact_through` that any node reports: the log index of the latest purge completion. A
-     node that lags may report an older `compact_through`, so the highest one is the target for
-     all. The endpoint cannot show that the log has no copy of an evicted event, only that the log
-     is purged through the entry that completed the purge, which is what the server promises.
+     `compact_through` that any node reports: the log index of the latest purge completion. ADR
+     0008 names the leader's `compact_through`, read once the completion appears in es.evict, as
+     the target, and says that a member's own value is only a record of what it has seen. A node
+     that lags reports an older one. The checker has no way to tell which node is the leader at
+     the end, so it uses the highest value across nodes as a stand-in. The endpoint cannot show
+     that the log has no copy of an evicted event, only that the log is purged through the entry
+     that completed the purge, which is what the server promises.
 
   What is not checked: a member whose write was not acknowledged, and a request that was
   indeterminate, may or may not be purged, so nothing is asked of them. A purge does not remove
   free pages in the database file (ADR 0008), and Jepsen cannot look at them.
 
   The result is :unknown, not valid, when some node has no final read or no cleanup state, when no
-  purge request was acknowledged, or when no node reports a `compact_through`."
+  purge request was acknowledged, when no node reports a `compact_through`, when any cycle
+  recorded an :error, or when a fault that the run was to exercise has no acknowledged cycle in
+  which it took effect. A :lag-follower cycle took effect only if the other nodes completed the
+  purge while the follower was away, and a :restart-all cycle only if it restarted the nodes.
+  Without that last rule, a run in which every fault failed to start would be valid."
   (:require [clojure.set :as set]
             [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.config :as config]
@@ -44,6 +51,16 @@
                      (= :purge-cycle (:f %))
                      (map? (:value %))
                      (:chain (:value %))))
+       (mapv :value)))
+
+(defn- all-cycles
+  "The :value of every completed :purge-cycle operation, including one that failed before it wrote
+  a chain."
+  [history]
+  (->> history
+       (filter #(and (= :nemesis (:process %))
+                     (= :purge-cycle (:f %))
+                     (map? (:value %))))
        (mapv :value)))
 
 (defn- acked-request? [c] (= :acked (get-in c [:request :outcome])))
@@ -138,11 +155,29 @@
               :when (seq problems)]
           [node problems])))
 
+(defn- took-effect?
+  "Did the fault of cycle `c` take effect, as far as the record shows? The cycle must have had an
+  acknowledged request and no error, and for :lag-follower and :restart-all it must have the flag
+  that says that the fault did its work."
+  [c]
+  (and (acked-request? c)
+       (not (:error c))
+       (case (:fault c)
+         :lag-follower (true? (:completed-while-lagging? c))
+         :restart-all  (true? (:restarted-all? c))
+         true)))
+
 (defn check-purge
-  "`nodes` are the expected nodes and `history` the test's history. Returns the result map."
-  [nodes history]
+  "`nodes` are the expected nodes and `history` the test's history. `faults` is the vector of faults
+  that the run was to exercise (see event-sorcerer.jepsen.purge/cycle-faults). The result is
+  :unknown when one of them never took effect. Without `faults`, that is not checked. Returns the
+  result map."
+  ([nodes history] (check-purge nodes history nil))
+  ([nodes history faults]
   (let [cs            (cycles history)
+        errors        (filter :error (all-cycles history))
         acked-cycles  (filter acked-request? cs)
+        not-exercised (vec (remove (set (map :fault (filter took-effect? cs))) faults))
         reads         (latest-by-node :read history)
         cleanups      (latest-by-node :cleanup history)
         missing-reads (vec (remove reads nodes))
@@ -173,7 +208,10 @@
                                               (empty? acked-cycles) :unknown
                                               (seq missing-state) :unknown
                                               (nil? target) :unknown
+                                              (seq errors) :unknown
+                                              (seq not-exercised) :unknown
                                               :else true)
+     :faults-not-exercised              not-exercised
      :nodes-without-final-read          missing-reads
      :nodes-without-cleanup-state       missing-state
      :cycles                            (count cs)
@@ -181,18 +219,18 @@
      :acknowledged-by-fault             (frequencies (map :fault acked-cycles))
      :completed-after-heal              (count (filter :completion acked-cycles))
      :cycle-errors                      (es-checker/limited
-                                         (for [c cs :when (:error c)]
+                                         (for [c errors]
                                            (select-keys c [:fault :error])))
      :compact-through-target            target
      :per-node-problems                 per-node
      :differs-from-first-node           diverged
      :completion-differs                disagree
      :cleanup-problems                  cleanup-bad
-     :cleanup                           cleanups}))
+     :cleanup                           cleanups})))
 
 (defn checker
-  "A jepsen.checker/Checker for the checks above."
-  []
+  "A jepsen.checker/Checker for the checks above. `faults` is what `check-purge` takes."
+  [faults]
   (reify checker/Checker
     (check [_ test history _opts]
-      (check-purge (:nodes test) history))))
+      (check-purge (:nodes test) history faults))))

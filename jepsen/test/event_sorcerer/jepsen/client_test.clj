@@ -3,7 +3,9 @@
   header set, and a rejected write shows up as :fail, so a mistake here would not fail loudly."
   (:require [cheshire.core]
             [clojure.test :refer [deftest is testing]]
-            [event-sorcerer.jepsen.client :as client]))
+            [event-sorcerer.jepsen.client :as client]
+            [event-sorcerer.jepsen.config :as config]
+            [event-sorcerer.jepsen.db :as es-db]))
 
 (deftest a-required-row-carries-its-mode-and-no-ttl
   (let [h (client/publish-headers {:topic "jepsen_rows" :id "r1" :mode :required})]
@@ -82,4 +84,86 @@
       (is (false? (:settled? (client/summarize-cleanup (assoc settled :staging_stale true)))))
       (is (false? (:settled? (client/summarize-cleanup
                               (assoc settled :staged_checkpoint {:id "x"})))))
-      (is (false? (:settled? (client/summarize-cleanup (assoc settled :cleanup_enabled false))))))))
+      (is (false? (:settled? (client/summarize-cleanup (assoc settled :cleanup_enabled false))))))
+    (testing "an explicit target replaces the node's own compact_through"
+      (is (false? (:settled? (client/summarize-cleanup (assoc settled :compact_through nil) 21))))
+      (is (true? (:settled? (client/summarize-cleanup (assoc settled :compact_through 25) 20)))))))
+
+(def settled-state
+  {:purged_through 20 :compact_through 18 :staged_checkpoint nil
+   :staging_stale false :cleanup_enabled true})
+
+(defn scripted-cleanup
+  "A stand-in for es-db/eviction-cleanup. `script` maps a node to the answers that it gives, one per
+  call. The last answer repeats. An answer of nil is a node that does not respond."
+  [script]
+  (let [asked (atom {})]
+    (fn [node]
+      (let [n       (get @asked node 0)
+            answers (get script node)]
+        (swap! asked update node (fnil inc 0))
+        (nth answers (min n (dec (count answers))))))))
+
+(defn run-cleanup
+  "Runs `cleanup!` for n1, with n2 as the other node, against `script`, with no real waiting.
+  Returns {:result the operation, :sleeps how many times it waited}."
+  [script]
+  (let [sleeps (atom 0)]
+    (with-redefs [es-db/eviction-cleanup (scripted-cleanup script)
+                  config/sleep!          (fn [_] (swap! sleeps inc))]
+      (let [result (client/cleanup! {:f :cleanup} "n1" ["n1" "n2"])]
+        {:result result :sleeps @sleeps}))))
+
+(deftest cleanup-waits-until-the-node-has-settled
+  (let [{:keys [result sleeps]} (run-cleanup {"n1" [(assoc settled-state :purged_through 17)
+                                                    settled-state]
+                                              "n2" [settled-state]})]
+    (is (= :ok (:type result)))
+    (is (true? (get-in result [:value :settled?])))
+    (is (= 2 (get-in result [:value :tries])))
+    (is (= "n1" (get-in result [:value :node])))
+    (is (= 1 sleeps))))
+
+(deftest cleanup-settles-against-the-highest-compact-through-of-the-nodes
+  (testing "a node that reports no compact_through of its own is not settled at a stale index"
+    (let [behind  (assoc settled-state :purged_through 15 :compact_through nil)
+          caught  (assoc settled-state :purged_through 20 :compact_through nil)
+          {:keys [result sleeps]} (run-cleanup {"n1" [behind caught]
+                                                "n2" [settled-state]})]
+      (is (true? (get-in result [:value :settled?])))
+      (is (= 2 (get-in result [:value :tries])))
+      (is (= 1 sleeps)))))
+
+(deftest cleanup-fails-when-the-node-never-answers
+  (let [{:keys [result sleeps]} (run-cleanup {"n1" [nil] "n2" [nil]})]
+    (is (= :fail (:type result)))
+    (is (= :no-eviction-cleanup (:error result)))
+    (is (= 30 sleeps))))
+
+(deftest cleanup-reports-the-last-state-it-saw-when-the-node-stops-answering
+  (let [behind (assoc settled-state :purged_through 17)
+        {:keys [result]} (run-cleanup {"n1" [behind nil] "n2" [settled-state]})
+        v      (:value result)]
+    (is (= :ok (:type result)))
+    (is (false? (:settled? v)))
+    (is (= 17 (:purged-through v)))
+    (is (= "n1" (:node v)))
+    (is (= 31 (:tries v)))))
+
+(deftest read-returns-the-purge-completions-only-for-the-chain-purge-scenario
+  (let [fetched (atom 0)]
+    (with-redefs [client/read-topic        (fn [& _] {:ids ["a"] :lengths [1]})
+                  client/fetch-completions (fn [_ _] (swap! fetched inc) {"req" 3})]
+      (testing "with chain-purge? it reads the chain topic and es.evict"
+        (let [r (client/read! {:f :read} "n1" true)]
+          (is (= :ok (:type r)))
+          (is (= {"req" 3} (get-in r [:value :evict-completions])))
+          (is (contains? (get-in r [:value :topics]) config/chain-topic))
+          (is (= 1 @fetched))))
+      (testing "without it, or with the two-argument form, it reads neither"
+        (reset! fetched 0)
+        (doseq [r [(client/read! {:f :read} "n1" false) (client/read! {:f :read} "n1")]]
+          (is (= :ok (:type r)))
+          (is (not (contains? (:value r) :evict-completions)))
+          (is (not (contains? (:topics (:value r)) config/chain-topic))))
+        (is (zero? @fetched))))))

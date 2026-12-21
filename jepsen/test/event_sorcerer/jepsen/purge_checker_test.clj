@@ -199,13 +199,75 @@
                      pop pop))]
     (is (false? (:valid? r)))))
 
-(deftest cycles-that-never-wrote-a-chain-are-left-out
+(deftest cycles-that-never-wrote-a-chain-are-not-counted-but-their-errors-are
   (let [bad (cycle-op {:fault :kill-leader :error "no node reports itself leader"})
         r   (check (cons bad (good-history)))]
     (is (= 1 (:cycles r)))
-    (is (true? (:valid? r)))))
+    (is (= :unknown (:valid? r)))
+    (is (= [{:fault :kill-leader :error "no node reports itself leader"}] (:cycle-errors r)))))
 
 (deftest cycle-errors-are-reported
   (let [r (check (cons (cycle-op (chain-value 100 {:error "boom" :request nil :completion nil}))
                        (good-history)))]
     (is (= [{:fault :none :error "boom"}] (:cycle-errors r)))))
+
+(defn history-with-second-cycle
+  "The history of `good-history`, plus a second cycle `value` (a chain-value based at 100) that the
+  final reads show as purged: its root and member are gone and its decoys are on both nodes."
+  [value]
+  [(cycle-op (chain-value 0))
+   (cycle-op value)
+   (read-op "n1" [3 4 103 104] {9 2 109 2})
+   (read-op "n2" [3 4 103 104] {9 2 109 2})
+   (cleanup-op "n1")
+   (cleanup-op "n2" {:compact-through nil})])
+
+(defn check-faults [faults history] (pc/check-purge nodes (vec history) faults))
+
+(deftest a-fault-with-no-acknowledged-cycle-makes-the-result-unknown
+  (testing "only the control cycle ran"
+    (let [r (check-faults [:none :kill-leader] (good-history))]
+      (is (= :unknown (:valid? r)))
+      (is (= [:kill-leader] (:faults-not-exercised r)))))
+  (testing "the fault ran with an acknowledged request"
+    (let [r (check-faults [:none :kill-leader]
+                          (history-with-second-cycle (chain-value 100 {:fault :kill-leader})))]
+      (is (true? (:valid? r)) (pr-str r))
+      (is (= [] (:faults-not-exercised r)))))
+  (testing "the fault's request was not acknowledged"
+    (let [r (check-faults [:none :kill-leader]
+                          (history-with-second-cycle
+                           (chain-value 100 {:fault :kill-leader
+                                             :request {:id (id 109) :outcome :failed}
+                                             :completion nil})))]
+      (is (= :unknown (:valid? r)))
+      (is (= [:kill-leader] (:faults-not-exercised r)))))
+  (testing "without a list of faults, nothing is asked"
+    (is (true? (:valid? (check-faults nil (good-history)))))))
+
+(deftest a-lagging-follower-and-a-restart-count-only-with-their-flags
+  (testing "the follower cycle did not see the purge complete while the follower was away"
+    (let [r (check-faults [:none :lag-follower]
+                          (history-with-second-cycle (chain-value 100 {:fault :lag-follower})))]
+      (is (= :unknown (:valid? r)))
+      (is (= [:lag-follower] (:faults-not-exercised r)))))
+  (testing "the follower cycle saw it"
+    (let [r (check-faults [:none :lag-follower]
+                          (history-with-second-cycle
+                           (chain-value 100 {:fault :lag-follower :completed-while-lagging? true})))]
+      (is (true? (:valid? r)) (pr-str r))))
+  (testing "the restart cycle did not restart the nodes"
+    (let [r (check-faults [:none :restart-all]
+                          (history-with-second-cycle (chain-value 100 {:fault :restart-all})))]
+      (is (= :unknown (:valid? r)))
+      (is (= [:restart-all] (:faults-not-exercised r)))))
+  (testing "the restart cycle restarted them"
+    (let [r (check-faults [:none :restart-all]
+                          (history-with-second-cycle
+                           (chain-value 100 {:fault :restart-all :restarted-all? true})))]
+      (is (true? (:valid? r)) (pr-str r)))))
+
+(deftest a-cycle-with-an-error-makes-the-result-unknown
+  (let [r (check (history-with-second-cycle (chain-value 100 {:fault :kill-leader :error "boom"})))]
+    (is (= :unknown (:valid? r)))
+    (is (= [{:fault :kill-leader :error "boom"}] (:cycle-errors r)))))

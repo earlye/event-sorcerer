@@ -418,8 +418,9 @@ Options: `--scenario`, `--lag-fault`, `--interrupt`,
 
 `--scenario chain-purge` tests `events.evict_immediately`, the chain purge of
 `docs/adr/0008-chain-purge.md`. Like the checkpoint scenarios, it is the fifth
-argument of `just jepsen`, it cannot be combined with `--membership` (`just jepsen`
-exits 3 and the test throws), and it needs a longer run: give it at least 120
+argument of `just jepsen`. It cannot be combined with `--membership`: `just jepsen`
+exits 3 and the test throws. It also throws when `--faults` has none of `kill`,
+`pause` and `partition`, because no fault would run. Give it at least 120
 seconds, because each cycle below waits for its purge to complete.
 
 ```sh
@@ -492,8 +493,10 @@ ordinary writes, and so "no acknowledged non-purged write is lost", are covered 
   final reads, reports from `GET /cluster/:group/eviction-cleanup`
   `cleanup_enabled: true`, no `staged_checkpoint`, `staging_stale: false`, and a
   `purged_through` at or past the highest `compact_through` that any node
-  reports. That is the log index of the latest purge completion, and ADR 0008 says
-  it is the target for every member. This shows that each log is compacted past
+  reports. That is the log index of the latest purge completion. ADR 0008 names the
+  leader's `compact_through`, read once the completion appears in `es.evict`, as the
+  target, and the checker uses the highest value across nodes as a stand-in for it.
+  The poll uses the same target. This shows that each log is compacted past
   the purge. It cannot show that no copy remains, and it says nothing about free
   pages in the database file, which ADR 0008 lists as an open limit.
 
@@ -503,8 +506,11 @@ indeterminate (the client timed out) is checked only if a node lists a completio
 for it, in which case its acknowledged members must be gone.
 
 The result is `UNKNOWN`, not valid, when no purge request was acknowledged, when a
-node has no final read or no cleanup state, or when no node reports a
-`compact_through`.
+node has no final read or no cleanup state, when no node reports a
+`compact_through`, when a cycle recorded an `:error`, or when a fault of the run
+never took effect in a cycle with an acknowledged request. A `lag-follower` cycle
+took effect only if the other nodes completed the purge while the follower was
+away, and a `restart-all` cycle only if it restarted the nodes.
 
 Options: `--scenario chain-purge`, `--chain-length`, `--evict-interval`,
 `--evict-chunk-events`, and `--faults` for the cycles above. Its unit tests are in

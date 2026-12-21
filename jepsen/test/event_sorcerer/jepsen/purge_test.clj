@@ -102,3 +102,121 @@
           (is (= "application/json" (:content-type value)))
           (is (= {"start_of_chain" "root-id" "events_caused_via_link" config/chain-link}
                  (json/parse-string (:body value)))))))))
+
+(deftest a-chain-reports-each-id-to-the-attempted-atom-before-it-writes-it
+  (let [calls      (atom [])
+        attempted* (atom [])]
+    (with-redefs [client/write! (fake-write calls (fn [_ _] :ok))]
+      (let [chain (purge/build-chain! {} "n1" 3 attempted*)]
+        (is (= (:attempted chain) @attempted*))
+        (is (= 7 (count @attempted*)))))))
+
+(defn- note! [calls & event] (swap! calls conj (vec event)))
+
+(defn run-stubbed
+  "Runs `purge/run-cycle!` for `fault` with every effect replaced by a recorder that adds
+  [tag & args] to the atom `calls`, and returns the cycle's result. `opts` may hold :outcome, the
+  outcome of the purge request (default :acked), and :inject or :build, a replacement for the
+  stub of `inject!` or of `build-chain!`. The nodes are n1, n2 and n3. The fake `inject!` of a
+  fault that has something to heal hits n1."
+  [calls fault {:keys [outcome inject build] :or {outcome :acked}}]
+  (with-redefs [purge/inject!          (or inject
+                                           (fn [_ f]
+                                             (note! calls :inject f)
+                                             (when-not (#{:none :restart-all} f)
+                                               {:fault f :node "n1"})))
+                purge/heal!            (fn [_ s] (note! calls :heal (:fault s)))
+                purge/build-chain!     (or build
+                                           (fn [_ node _ _]
+                                             (note! calls :build node)
+                                             {:root "root" :root-acked? true :attempted ["root"]
+                                              :members-acked ["root"] :decoys-acked []}))
+                purge/request-purge!   (fn [_ node _]
+                                         (note! calls :request node)
+                                         {:id "req" :outcome outcome})
+                purge/await-completion! (fn [_ nodes _]
+                                          (note! calls :await (set nodes))
+                                          {:node "n2" :deleted 1})
+                purge/restart-all!     (fn [_] (note! calls :restart))
+                config/sleep!          (fn [ms] (note! calls :sleep ms))]
+    (purge/run-cycle! {:nodes ["n1" "n2" "n3"]} fault {:chain-length 3})))
+
+(deftest a-cycle-puts-the-fault-in-place-after-the-request-and-heals-before-it-waits
+  (let [hold [:build :request :inject :sleep :heal :await]]
+    (doseq [[fault order] [[:none             [:build :request :inject :await]]
+                           [:kill-leader      hold]
+                           [:pause-leader     hold]
+                           [:partition-leader hold]
+                           [:lag-follower     [:inject :build :request :await :heal :await]]
+                           [:restart-all      [:build :request :inject :await :restart]]]]
+      (let [calls  (atom [])
+            result (run-stubbed calls fault {})]
+        (is (= order (mapv first @calls)) (str fault))
+        (is (nil? (:error result)) (str fault))
+        (is (= {:node "n2" :deleted 1} (:completion result)) (str fault))
+        (is (= :acked (get-in result [:request :outcome])) (str fault))
+        (is (= (= :restart-all fault) (boolean (:restarted-all? result))) (str fault))))))
+
+(deftest a-cycle-holds-the-fault-for-the-hold-time
+  (let [calls (atom [])]
+    (run-stubbed calls :kill-leader {})
+    (is (some #{[:sleep purge/hold-ms]} @calls))))
+
+(deftest a-lagging-follower-is-left-out-of-the-first-completion-poll
+  (let [calls  (atom [])
+        result (run-stubbed calls :lag-follower {})
+        awaits (filter #(= :await (first %)) @calls)]
+    (is (= [#{"n2" "n3"} #{"n1" "n2" "n3"}] (map second awaits)))
+    (is (true? (:completed-while-lagging? result)))
+    (is (= "n1" (:fault-node result)))
+    (testing "the chain and the request go to a node that is not lagging"
+      (is (every? #{"n2" "n3"}
+                  (for [[tag node] @calls :when (#{:build :request} tag)] node))))))
+
+(deftest a-request-that-was-not-acknowledged-has-no-fault-and-no-wait
+  (doseq [[fault outcome order] [[:kill-leader  :indeterminate [:build :request]]
+                                 [:restart-all  :failed        [:build :request]]
+                                 [:lag-follower :failed        [:inject :build :request :heal]]]]
+    (let [calls  (atom [])
+          result (run-stubbed calls fault {:outcome outcome})]
+      (is (= order (mapv first @calls)) (str fault))
+      (is (not (contains? result :completion)) (str fault))
+      (is (not (contains? result :restarted-all?)) (str fault))
+      (is (nil? (:error result)) (str fault)))))
+
+(deftest a-throwing-inject-is-recorded-as-an-error-and-keeps-the-chain
+  (let [calls  (atom [])
+        result (run-stubbed calls :kill-leader
+                            {:inject (fn [_ _] (note! calls :inject) (throw (ex-info "boom" {})))})]
+    (is (re-find #"boom" (:error result)))
+    (is (= "root" (get-in result [:chain :root])))
+    (is (= :acked (get-in result [:request :outcome])))
+    (is (not (contains? result :completion)))
+    (is (= [:build :request :inject] (mapv first @calls)) "nothing was put in place to heal")))
+
+(deftest a-throwing-build-still-heals-the-fault-that-was-already-in-place
+  (let [calls  (atom [])
+        result (run-stubbed calls :lag-follower
+                            {:build (fn [_ _ _ _] (note! calls :build) (throw (ex-info "disk" {})))})]
+    (is (re-find #"disk" (:error result)))
+    (is (= [:inject :build :heal] (mapv first @calls)))
+    (is (= [:heal :lag-follower] (last @calls)))))
+
+(deftest a-build-that-throws-part-way-leaves-its-ids-in-the-cycle
+  (let [calls  (atom [])
+        result (run-stubbed calls :none
+                            {:build (fn [_ _ _ attempted*]
+                                      (swap! attempted* conj "a" "b")
+                                      (throw (ex-info "late" {})))})]
+    (is (re-find #"late" (:error result)))
+    (is (= ["a" "b"] (get-in result [:chain :attempted])))
+    (is (false? (get-in result [:chain :root-acked?])))
+    (is (empty? (get-in result [:chain :members-acked])))
+    (is (not (contains? result :request)))))
+
+(deftest the-generator-runs-the-cycles-in-fault-order
+  (let [faults #{:partition :kill :pause}
+        cycles (filter #(= :purge-cycle (:f %)) (purge/cycle-ops faults))]
+    (is (= (purge/cycle-faults faults) (mapv :value cycles)))
+    (is (every? #(= :info (:type %)) cycles))
+    (is (= 2 (count (purge/generator {:faults faults}))) "a warm-up pause, then the cycles")))
