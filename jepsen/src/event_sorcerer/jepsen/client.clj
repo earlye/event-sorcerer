@@ -2,19 +2,28 @@
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
   :write-row does the same for one row of the projection type, with `es-consensus: required` or
-  `es-consensus: bypass` according to its :mode. A :read returns the ids of every topic and of the
-  projection type, in the order that this node stores them, and the body length of each. :peek is
-  a read of the topics that makes one quick attempt, aimed at config/catch-up-target, for reading
-  during a checkpoint transfer. A :metrics means one of two things. In membership mode it polls
-  every node's /cluster/{group}/metrics and records the reduced answers in the history, for the
-  membership checks. Otherwise, in the checkpoint scenarios, it reports the checkpoint and purge
-  indexes of this node's log."
+  `es-consensus: bypass` according to its :mode. A :read returns the ids of every topic, in the
+  order that this node stores them, and the body length of each; a final read also returns the
+  ids and body lengths of the projection type. A read marked :final (after the last heal) tries
+  for up to a minute; any other read is one attempt, and a node that is down, paused or
+  partitioned makes it :fail, which is no violation. :peek is a read of the topics that makes
+  one quick attempt, aimed at config/catch-up-target, for reading during a checkpoint transfer.
+  A :metrics means one of two things. In membership mode it polls every node's
+  /cluster/{group}/metrics and records the reduced answers in the history, for the membership
+  checks. Otherwise, in the checkpoint scenarios, it reports the checkpoint and purge indexes of
+  this node's log."
   (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
             [event-sorcerer.jepsen.http :as http]
             [event-sorcerer.jepsen.membership :as membership]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
+
+(def read-timeout-ms "How long one read of one topic may take during the run." 3000)
+(def final-read-timeout-ms
+  "How long one read of one topic may take after the last heal. It is long because a topic that
+  holds large entries is several MiB."
+  30000)
 
 (def attempt-timeout-ms "How long one HTTP attempt may take, for a small body." 3000)
 (def write-deadline-ms "How long one write keeps trying before it gives up, for a small body." 15000)
@@ -156,13 +165,25 @@
        {:ids (parse-ids body) :lengths (parse-body-lengths body)}
        (throw (ex-info "topic read failed" {:node node :topic topic :status status}))))))
 
+(defn read-once!
+  "One attempt to read every topic from this node, for a read during the run. The read is :fail
+  when the node cannot answer, because a read changes nothing, so a failed one is certain not to
+  have shown anything."
+  [op node]
+  (try (assoc op :type :ok
+              :value {:node node
+                      :topics (into {} (map (fn [t] [t (:ids (read-topic node t read-timeout-ms))]))
+                                    config/topics)})
+       (catch InterruptedException e (throw e))
+       (catch Exception e (assoc op :type :fail :error (str e) :node node))))
+
 (defn read!
   "Reads every topic from this node, trying again up to 30 times, 2 s apart, because right after a heal
   the node may still be catching up. The read timeout is longer than a small topic needs, because
   a topic that holds large entries is several MiB."
   [op node]
   (loop [tries 0]
-    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t)]))
+    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t final-read-timeout-ms)]))
                                     (conj config/topics config/projection))}
                       (catch Exception e {:error (str e)}))]
       (cond
@@ -218,7 +239,7 @@
   (invoke! [_this test op]
     (case (:f op)
       (:write :write-row) (write! test op node)
-      :read    (read! op node)
+      :read    (if (:final op) (read! op node) (read-once! op node))
       :peek    (peek! op node)
       ;; Membership mode polls every node for the membership checks. The checkpoint scenarios,
       ;; which never run in membership mode, read this node's checkpoint and purge indexes.
