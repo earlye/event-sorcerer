@@ -8,8 +8,7 @@
 //!
 //! GraphQL names match `[_A-Za-z][_0-9A-Za-z]*`, so a hyphenated name cannot be written in a
 //! query. Every key of the view's objects, at every depth (including inside arrays), is mapped by
-//! replacing each `-` with `_`, and nothing else. The mapping is mechanical, so a client can
-//! predict it without a table.
+//! replacing each `-` with `_`, and nothing else.
 //!
 //! Two keys of one object can map to the same name, such as `a-b` and `a_b`, or a body field
 //! `es_id` beside the header `es-id`. The view then leaves out all of the colliding keys of that

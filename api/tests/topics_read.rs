@@ -498,7 +498,7 @@ async fn an_empty_range_is_an_empty_bundle() {
 async fn a_malformed_bound_is_a_400() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
-    for query in ["since=-1", "length=many", "until=last-tuesday", "lenght=10"] {
+    for query in ["since=-1", "length=many", "until=last-tuesday"] {
         let response = server
             .get(&format!("/topics/v1/{GROUP}/orders?{query}"))
             .await;

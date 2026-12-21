@@ -11,7 +11,7 @@
 //! ignore them, and the routes must not reject a parameter only because they do not recognize
 //! it, since it may belong to the language.
 //!
-//! Nothing here names GraphQL. The default language is [`graphql::GraphqlQueryLanguage`], a thin
+//! The API does not depend on any one language. The default is [`graphql::GraphqlQueryLanguage`], a thin
 //! adapter to the `event-sorcerer-query-graphql` crate behind the `query-graphql` cargo feature
 //! (on by default). With the feature off, [`default_query_language`] is [`NoQueryLanguage`], and
 //! a fork installs its own language by passing it to
@@ -70,8 +70,10 @@ pub trait QueryLanguage: Send + Sync {
     fn build_query(&self, raw_query: &str) -> Result<Option<Arc<dyn CompiledQuery>>, BadQuery>;
 }
 
-/// A query, parsed once and evaluated for each entry. Every method takes the entry as the JSON
-/// view of [`view`], with GraphQL-legal names.
+/// A query, parsed once and evaluated for each entry. `matches` and `select` take the entry as
+/// the JSON view of [`view`], with GraphQL-legal names. `filters` and `selects` describe the
+/// query alone. Callers call `matches` only when `filters` is true and `select` only when
+/// `selects` is true; the result in any other case is unspecified.
 pub trait CompiledQuery: Send + Sync {
     /// Whether the query has a filter. A single-entry read refuses one.
     fn filters(&self) -> bool;
@@ -149,14 +151,14 @@ impl Warnings {
         values
     }
 
-    /// Appends an `es-query-warning` header for each warning.
+    /// Appends an `es-query-warning` header to a WebSocket document's headers for each warning.
     pub(crate) fn write_to_headers(&self, headers: &mut Headers) {
         for value in self.values() {
             headers.push(bundle::ES_QUERY_WARNING, value);
         }
     }
 
-    /// Appends an `es-query-warning` header for each warning.
+    /// Appends an `es-query-warning` header to an HTTP response for each warning.
     pub(crate) fn write_to_response(&self, response: &mut axum::response::Response) {
         for value in self.values() {
             // Percent-encoded text is printable ASCII, which is always a valid header value.

@@ -198,8 +198,10 @@
 //! `rejected` before any entry is evaluated. The query then applies to the subscription's history
 //! and to its live stream.
 //!
-//! - **Events.** An event that the filter does not match is not sent. It still moves the
-//!   subscription's cursor, and does not count against `es-meta-length`. A selection replaces the
+//! - **Events.** An event that the filter does not match is not sent. Reading moves past it,
+//!   so it is not read again, and it does not count against `es-meta-length`. The position that a
+//!   `lagged` error gives for resubscribing is the last event that was sent, so a resubscribe
+//!   reads the skipped events again and filters them again. A selection replaces the
 //!   body of each event that is sent with JSON, and its `Content-Type` with `application/json`.
 //! - **Projection types.** The filter is compared before and after each write, as `vision.md`
 //!   describes (Subscribing to a projection type, "A filter on a projection subscription is
@@ -2355,7 +2357,7 @@ mod tests {
         for write in [
             // Neither the old row nor the new one matches: nothing.
             upserted_with("a", 1, "closed"),
-            // Enters the view: an upsert, with no separate "entered" kind.
+            // Enters the view: an upsert.
             upserted_with("a", 2, "open"),
             // Still matches: another upsert.
             upserted_with("a", 3, "open"),
@@ -2388,7 +2390,7 @@ mod tests {
         assert!(left_view.body.is_empty());
     }
 
-    /// Without a query, a delete is sent whether or not the subscriber ever saw the row, as before.
+    /// Without a query, a delete is sent whether or not the subscriber ever saw the row.
     #[test]
     fn without_a_query_every_delete_is_sent() {
         let (feed, writes) = broadcast::channel(16);
