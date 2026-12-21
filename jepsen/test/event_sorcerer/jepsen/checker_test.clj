@@ -1,5 +1,6 @@
 (ns event-sorcerer.jepsen.checker-test
-  "Tests of the checks on hand-built histories."
+  "Tests of the checks on hand-built histories, including the progress and mixed-consensus checks.
+  Run them with `lein test` in jepsen/."
   (:require [clojure.test :refer [deftest is testing]]
             [event-sorcerer.jepsen.checker :as checker]
             [event-sorcerer.jepsen.client :as client]
@@ -488,3 +489,114 @@
           r (checker/check-progress h 3)]
       (is (false? (:valid? r)))
       (is (= 1 (:heals-assessed r))))))
+
+(def mixed-nodes ["n1" "n2" "n3"])
+(def projection "jepsen_rows")
+
+(defn- row [id mode] {:topic projection :id id :mode mode})
+
+(defn- acked
+  "An invoke and an :ok completion of a write of `id` in `mode`."
+  [id mode]
+  [{:type :invoke :f :write-row :value (row id mode)}
+   {:type :ok :f :write-row :value (row id mode)}])
+
+(defn- indeterminate [id mode]
+  [{:type :invoke :f :write-row :value (row id mode)}
+   {:type :info :f :write-row :value (row id mode)}])
+
+(defn- mixed-final-read [node ids]
+  {:type :ok :f :read :value {:node node :topics {projection (vec ids)}}})
+
+(defn- mixed-check [history] (checker/check-mixed-history mixed-nodes projection history))
+
+(defn- mixed-writes [& specs] (vec (mapcat (fn [[id mode]] (acked id mode)) specs)))
+
+(deftest everything-survives
+  (let [r (mixed-check (concat (mixed-writes ["a" :required] ["b" :bypass])
+                         (map #(mixed-final-read % ["a" "b"]) mixed-nodes)))]
+    (is (true? (:valid? r)))
+    (is (zero? (:bypassed-lost-count r)))))
+
+(deftest a-lost-bypassed-row-is-legitimate
+  (testing "the leader changed before the acknowledged bypassed row b replicated"
+    (let [r (mixed-check (concat (mixed-writes ["a" :required] ["b" :bypass])
+                           (map #(mixed-final-read % ["a"]) mixed-nodes)))]
+      (is (true? (:valid? r)))
+      (is (= 1 (:bypassed-lost-count r)))
+      (is (= {"n1" ["b"] "n2" ["b"] "n3" ["b"]} (:lost-bypassed r)))
+      (is (empty? (:lost-required r))))))
+
+(deftest a-lost-required-row-is-a-violation
+  (let [r (mixed-check (concat (mixed-writes ["a" :required] ["b" :bypass])
+                         [(mixed-final-read "n1" ["a" "b"])
+                          (mixed-final-read "n2" ["b"])
+                          (mixed-final-read "n3" ["a" "b"])]))]
+    (is (false? (:valid? r)))
+    (is (= {"n2" ["a"]} (:lost-required r)))))
+
+(deftest a-node-may-lack-a-bypassed-row-that-others-hold
+  (let [r (mixed-check (concat (mixed-writes ["a" :required] ["b" :bypass])
+                         [(mixed-final-read "n1" ["a" "b"])
+                          (mixed-final-read "n2" ["a"])
+                          (mixed-final-read "n3" ["a"])]))]
+    (is (true? (:valid? r)))))
+
+(deftest bypassed-rows-do-not-hide-a-difference-between-required-rows
+  (let [r (mixed-check (concat (mixed-writes ["a" :required] ["b" :required] ["c" :bypass])
+                         [(mixed-final-read "n1" ["a" "c" "b"])
+                          (mixed-final-read "n2" ["a" "b"])
+                          (mixed-final-read "n3" ["b" "a"])]))]
+    (is (false? (:valid? r)))
+    (is (= #{"n3"} (set (keys (:required-differs-from-first-node r)))))))
+
+(deftest the-bypassed-lost-count-is-not-capped
+  (let [ids (map #(format "b%03d" %) (range 30))
+        r   (mixed-check (concat (mixed-writes ["a" :required])
+                           (mapcat #(acked % :bypass) ids)
+                           (map #(mixed-final-read % ["a"]) mixed-nodes)))]
+    (is (true? (:valid? r)))
+    (is (= 30 (:bypassed-lost-count r)))
+    (is (= 20 (count (get-in r [:lost-bypassed "n1"]))))))
+
+(deftest an-unacknowledged-row-may-be-present-or-absent
+  (let [history (fn [ids] (concat (mixed-writes ["a" :required])
+                                  (indeterminate "b" :required)
+                                  (indeterminate "c" :bypass)
+                                  (map #(mixed-final-read % ids) mixed-nodes)))]
+    (is (true? (:valid? (mixed-check (history ["a"])))))
+    (is (true? (:valid? (mixed-check (history ["a" "b" "c"])))))))
+
+(deftest a-row-that-no-client-wrote-is-a-violation
+  (let [r (mixed-check (concat (mixed-writes ["a" :required])
+                         (map #(mixed-final-read % ["a" "ghost"]) mixed-nodes)))]
+    (is (false? (:valid? r)))
+    (is (= ["ghost"] (get (:invented r) "n1")))))
+
+(deftest a-duplicated-row-is-a-violation
+  (let [r (mixed-check (concat (mixed-writes ["a" :required] ["b" :bypass])
+                         (map #(mixed-final-read % ["a" "b" "b"]) mixed-nodes)))]
+    (is (false? (:valid? r)))
+    (is (= ["b"] (get (:duplicated r) "n1")))))
+
+(deftest a-node-without-a-final-read-is-unknown
+  (let [r (mixed-check (concat (mixed-writes ["a" :required])
+                         [(mixed-final-read "n1" ["a"])
+                          (mixed-final-read "n2" ["a"])]))]
+    (is (= :unknown (:valid? r)))
+    (is (= ["n3"] (:nodes-without-final-read r)))))
+
+(deftest no-acknowledged-required-write-is-unknown
+  (let [r (mixed-check (concat (mixed-writes ["b" :bypass])
+                         (map #(mixed-final-read % []) mixed-nodes)))]
+    (is (= :unknown (:valid? r)))))
+
+(deftest five-nodes-are-checked-like-three
+  (let [five ["n1" "n2" "n3" "n4" "n5"]
+        h    (concat (mixed-writes ["a" :required] ["b" :bypass])
+                     (map #(mixed-final-read % ["a"]) (take 4 five))
+                     [(mixed-final-read "n5" [])])
+        r    (checker/check-mixed-history five projection h)]
+    (is (false? (:valid? r)))
+    (is (= {"n5" ["a"]} (:lost-required r)))
+    (is (= 5 (count (:entries r))))))

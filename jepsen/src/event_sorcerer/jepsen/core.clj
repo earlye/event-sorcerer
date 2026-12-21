@@ -1,6 +1,7 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults, and the checks in
-  event-sorcerer.jepsen.checker. Run it with `just jepsen`.
+  "The test: concurrent appends to a few topics and projection upserts that mix required and
+  bypassed consensus, faults, and the checks in event-sorcerer.jepsen.checker. Run it with
+  `just jepsen`.
 
   Clients also read every topic during the run. The default scenario, safety, uses the faults of jepsen.nemesis.combined and
   event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis. With --membership it also changes
@@ -66,17 +67,25 @@
   []
   {:f :read})
 
+(defn row-op
+  "A fresh upsert of a unique id into the projection type, by a randomly chosen write mode."
+  []
+  {:f     :write-row
+   :value {:topic config/projection
+           :id    (str (java.util.UUID/randomUUID))
+           :mode  (rand-nth [:required :bypass])}})
+
 (defn client-generator
-  "What the clients do: writes and reads at about :rate per second, with a fifth of the writes
-  replaced by :peek reads (a quick read from the node that is catching up) when :peek? is set,
-  and a plain read of every topic about a quarter as often as a write. In membership mode, one
-  more thread polls the metrics of every node about once a second."
+  "What the clients do: operations at about :rate per second, a fifth of which are :peek reads
+  (a quick read from the node that is catching up) when :peek? is set, and the rest writes of topic
+  events and projection rows, plus a plain read of every topic about a quarter as often as a
+  write. In membership mode, one more thread polls the metrics of every node about once a second."
   [{:keys [rate peek? membership] :as opts}]
   (let [write            (fn [] (write-op opts))
         ops              (gen/stagger (/ 1 rate)
                                       (if peek?
-                                        (gen/mix [write write write write (fn [] {:f :peek})])
-                                        write))
+                                        (gen/mix [write write row-op row-op (fn [] {:f :peek})])
+                                        (gen/mix [write row-op])))
         writes-and-reads (gen/any ops (gen/stagger (/ 4 rate) read-op))]
     (if membership
       (gen/reserve 1 (gen/stagger 1 (gen/repeat {:f :metrics})) writes-and-reads)
@@ -174,6 +183,7 @@
                                                       config/topics
                                                       (:large-payloads opts)
                                                       {:require-checkpoint? checkpoint?})
+                                     :mixed-consensus (es-checker/mixed-checker config/projection)
                                      :progress       (es-checker/progress-checker)
                                      :perf           (checker/perf)
                                      :exceptions     (checker/unhandled-exceptions)}

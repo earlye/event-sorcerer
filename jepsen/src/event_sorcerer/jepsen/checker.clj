@@ -312,7 +312,10 @@
         retried-acked  (count (filter :retried acked))
         ;; A write with a TTL may be seen by a read and expired by the final reads, and that is
         ;; neither lost data nor data going backward, so checks 7 and 8 leave those ids out.
-        stable-reads   (map (fn [op] (update-in op [:value :topics] update-vals #(vec (remove expirable %))))
+        ;; Final reads also carry the projection type, which checks 7 and 8 do not cover.
+        stable-reads   (map (fn [op] (update-in op [:value :topics]
+                                                #(-> % (select-keys topics)
+                                                     (update-vals (fn [ids] (vec (remove expirable ids)))))))
                             reads)
         not-lost       (check-reads-not-lost attempted-ids final-reads stable-reads)
         monotonic      (if monotonic?
@@ -414,6 +417,90 @@
                               (not (or (:membership? test)
                                        (= "checkpoint-wipe" (:scenario test)))))
          require-checkpoint? (with-checkpoint-checks history))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Mixed-consensus workload
+;;
+;; Every :write-row upserts one new row of an optional-consensus projection type, tagged with the
+;; write mode that the client chose, :required or :bypass
+;; (docs/adr/0024-optional-consensus-lets-each-write-choose.md). The promise of each mode:
+;;
+;;   :required  An acknowledged write is durable and is on every node after the heal, the same
+;;              way on each node. Losing one is a violation.
+;;   :bypass    The ack comes after the leader's local commit only
+;;              (docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md). The leader
+;;              pushes the row to followers on a best-effort basis, and the row is lost if the
+;;              leader changes first. Losing an acknowledged bypassed row is expected, and so is
+;;              a node that lacks a row that another node holds. A row that is present must still
+;;              be one that a client wrote, and must appear once.
+;;
+;; The checker tells a lost bypassed row from a lost required one by the mode tag in the history,
+;; never by what a node returns. Each row is a distinct entity at source index 1, so no write
+;; can be skipped by the ordering guard because of another. A read returns rows in es-id order, so
+;; comparing the required rows between nodes in that order detects a required row that one node
+;; lacks. It says nothing about log order, which a client cannot see through the read API.
+;; Whether a client should learn that a bypassed write was lost is an open question in
+;; issues/resolved/resolved-01a27b05-be50-7196-b278-6fa03b4d8e55-jepsen-bypass-optional-consensus-writes.md.
+
+(defn check-mixed-history
+  "`nodes` is the expected nodes, `projection` the projection type's name. `history` is the test's
+  history. Reports bypassed losses and disagreement without failing the run for them."
+  [nodes projection history]
+  (let [writes         (filter #(= :write-row (:f %)) history)
+        mode-of        (into {} (comp (filter invoke?) (map :value) (map (juxt :id :mode))) writes)
+        acked-ids      (fn [mode] (into #{} (comp (filter ok?) (map (comp :id :value))
+                                                  (filter #(= mode (mode-of %))))
+                                        writes))
+        acked-required (acked-ids :required)
+        acked-bypassed (acked-ids :bypass)
+        required?      #(= :required (mode-of %))
+        final-reads    (->> history
+                            (filter #(and (= :read (:f %)) (ok? %)
+                                          (contains? (:topics (:value %)) projection)))
+                            (reduce (fn [m op] (assoc m (:node (:value op))
+                                                      (get (:topics (:value op)) projection)))
+                                    {}))
+        missing-nodes  (vec (remove final-reads nodes))
+        seqs           (into {} (for [n nodes :when (contains? final-reads n)]
+                                  [n (final-reads n)]))
+        required-seqs  (update-vals seqs #(filterv required? %))
+        reference      (get required-seqs (first (filter required-seqs nodes)))
+        per-node       (fn [f] (into {} (for [[n ids] seqs :let [r (f ids)] :when (seq r)]
+                                          [n (limited r)])))
+        lost-required  (per-node #(sort (set/difference acked-required (set %))))
+        lost-bypassed  (per-node #(sort (set/difference acked-bypassed (set %))))
+        dups           (per-node duplicates)
+        invented       (per-node #(remove mode-of %))
+        diverged       (into {} (for [[n ids] required-seqs
+                                      :let [d (first-difference reference ids)]
+                                      :when d]
+                                  [n d]))
+        valid-so-far?  (and (empty? lost-required) (empty? dups) (empty? invented)
+                            (empty? diverged))]
+    {:valid?                (cond (not valid-so-far?) false
+                                  (seq missing-nodes) :unknown
+                                  (empty? acked-required) :unknown
+                                  :else true)
+     :nodes-without-final-read missing-nodes
+     :required-acknowledged (count acked-required)
+     :bypassed-acknowledged (count acked-bypassed)
+     :entries               (into {} (for [[n ids] seqs] [n (count ids)]))
+     ;; Violations.
+     :lost-required         lost-required
+     :duplicated            dups
+     :invented              invented
+     :required-differs-from-first-node diverged
+     ;; Expected under the bypass promise, so reported but never a failure.
+     :lost-bypassed         lost-bypassed
+     :bypassed-lost-count   (count (set/difference acked-bypassed
+                                                   (into #{} (mapcat val) seqs)))}))
+
+(defn mixed-checker
+  "A jepsen.checker/Checker for the mixed-consensus rules above."
+  [projection]
+  (reify checker/Checker
+    (check [_ test history _opts]
+      (check-mixed-history (:nodes test) projection history))))
 
 (def heal-fs "The nemesis operations that heal a partition." #{:stop-partition :stop-shape})
 
