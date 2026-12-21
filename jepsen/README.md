@@ -1,7 +1,7 @@
 # Jepsen safety test
 
 This directory holds a [Jepsen](https://github.com/jepsen-io/jepsen) test for
-Event Sorcerer. It runs a real three-node cluster in Docker, injects faults
+Event Sorcerer. It runs a real three- or five-node cluster in Docker, injects faults
 while clients publish events, and then checks what the nodes stored.
 
 The test is a first version. It runs on a laptop, and on demand in CI (see below).
@@ -10,7 +10,7 @@ Its design and the decisions behind it are in the Grill Log of the issue
 
 ## What it tests
 
-The cluster has three nodes, `n1` to `n3`, and one group. Each node runs the
+The cluster has three nodes, `n1` to `n3`, or five with `n1` to `n5` (see "Five nodes"), and one group. Each node runs the
 Linux `api` binary, started with the flags that `dev-cluster/tmprocs.yml` uses,
 adapted to container hostnames. `n1` also has `--bootstrap-group`, so it
 creates the group from `resources/bootstrap.bundle` once its peers answer.
@@ -19,7 +19,9 @@ creates the group from `resources/bootstrap.bundle` once its peers answer.
 `POST /events/v1/:group`. Each client starts at the node that Jepsen assigns
 it, and moves to another node when a node answers 503 (not the leader) or
 fails. If an attempt times out,
-the client sends the event again with the same `es-id`.
+the client sends the event again with the same `es-id`. Some clients instead
+upsert rows into a projection type, half with `es-consensus: required` and
+half with `es-consensus: bypass` (see "Claims it checks").
 
 **Faults.** The nemesis alternates faults with heal periods:
 
@@ -96,6 +98,18 @@ These come from `vision.md`:
   nodes.
 - Publishing with the same `es-id` again is idempotent.
 
+It also upserts rows into a projection type with `consensus: optional`
+(`jepsen_rows`), half with `es-consensus: required` and half with
+`es-consensus: bypass`. The `:mixed-consensus` check fails on a lost required
+row, a duplicate, an id that no client wrote, or required rows that differ
+between nodes when each is read in `es-id` order. This detects a missing
+required row and says nothing about log order, which the read API does not
+expose. It reports a lost bypassed row under `:lost-bypassed`
+but does not fail on it, because a bypassed write is acknowledged after the
+leader's local commit and can be lost on a leader change. The check covers
+whatever nodes the run has, so it applies to three or five. Run its unit
+tests with `lein test` in `jepsen/`.
+
 These claims are checked while clocks jump and drift too: wall-clock skew must
 not lose an acknowledged write or change the order on any node. The cluster must
 also elect a leader and answer every final read after the skew stops. A node
@@ -107,8 +121,7 @@ wait for one, and the read API shows no log indexes. Checking it needs the term
 of each committed entry, or a periodic sample of every node's metrics saved in
 the history.
 
-It makes no claim about reads during faults, writes that bypass consensus or
-membership changes. The workload sets no TTLs and no ISO-8601 durations, so the
+It makes no claim about reads during faults or membership changes. The workload sets no TTLs and no ISO-8601 durations, so the
 claims that TTL expiry is identical on every node under skew, and that durations
 are parsed the same way on every node, are not checked. They remain open.
 See the follow-up issues below.
@@ -399,7 +412,6 @@ These are tracked as issues under `issues/`:
 
 - `jepsen-membership-changes`
 - `jepsen-checkpoint-catch-up`
-- `jepsen-bypass-optional-consensus-writes`
 - `jepsen-read-linearizability-during-faults`
 - `jepsen-five-node-cluster`
 - `jepsen-ci-workflow`

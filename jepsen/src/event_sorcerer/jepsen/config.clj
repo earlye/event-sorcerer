@@ -10,6 +10,11 @@
 
 (def topics "The topics that the workload appends to." ["jepsen-a" "jepsen-b" "jepsen-c"])
 
+(def projection
+  "The projection type that the mixed-consensus workload upserts rows into. It is declared with
+  `consensus: optional` in resources/bootstrap.bundle."
+  "jepsen_rows")
+
 (def bootstrap-node "The node that creates the group, as dev-cluster does with node-a." "n1")
 
 (def max-bundle-bytes

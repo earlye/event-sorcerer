@@ -1,7 +1,8 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and
-  event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis, and the checks in
-  event-sorcerer.jepsen.checker. Run it with `just jepsen`."
+  "The test: concurrent appends to a few topics and projection upserts that mix required and
+  bypassed consensus, faults from jepsen.nemesis.combined and event-sorcerer.jepsen.clock and
+  event-sorcerer.jepsen.nemesis, and the checks in event-sorcerer.jepsen.checker. Run it with
+  `just jepsen`."
   (:require [clojure.string :as str]
             [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
@@ -39,6 +40,14 @@
                        :id    (str (java.util.UUID/randomUUID))}
                 size (assoc :size size))})))
 
+(defn row-op
+  "A fresh upsert of a unique id into the projection type, by a randomly chosen write mode."
+  []
+  {:f     :write-row
+   :value {:topic config/projection
+           :id    (str (java.util.UUID/randomUUID))
+           :mode  (rand-nth [:required :bypass])}})
+
 (defn es-test
   "Builds the test map from the command-line options. The nodes are n1 to n`node-count`; any
   --node options are ignored."
@@ -70,12 +79,14 @@
             :nemesis   (:nemesis pkg)
             :plot      {:nemeses (:perf pkg)}
             :checker   (checker/compose
-                        {:event-sorcerer (es-checker/checker config/topics (:large-payloads opts))
-                         :progress       (es-checker/progress-checker)
-                         :perf           (checker/perf)
-                         :exceptions     (checker/unhandled-exceptions)})
+                        {:event-sorcerer  (es-checker/checker config/topics (:large-payloads opts))
+                         :mixed-consensus (es-checker/mixed-checker config/projection)
+                         :progress        (es-checker/progress-checker)
+                         :perf            (checker/perf)
+                         :exceptions      (checker/unhandled-exceptions)})
             :generator (gen/phases
-                        (->> (gen/stagger (/ 1 (:rate opts)) (write-op (:large-payloads opts)))
+                        (->> (gen/stagger (/ 1 (:rate opts))
+                                          (gen/mix [(write-op (:large-payloads opts)) row-op]))
                              (gen/nemesis (:generator pkg))
                              (gen/time-limit (:time-limit opts)))
                         (gen/log "Healing every fault")

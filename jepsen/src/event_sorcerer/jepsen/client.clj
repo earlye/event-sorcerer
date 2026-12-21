@@ -1,8 +1,9 @@
 (ns event-sorcerer.jepsen.client
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
-  :read returns every topic's ids, in the order that this node stores them, and the body length
-  of each."
+  :write-row does the same for one row of the projection type, with `es-consensus: required` or
+  `es-consensus: bypass` according to its :mode. A :read returns the ids of every topic and of the
+  projection type, in the order that this node stores them, and the body length of each."
   (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.http :as http]
             [jepsen.client :as client])
@@ -39,17 +40,31 @@
         (map (fn [[_ id colon xs]] [id (+ config/id-length (count colon) (count xs))]))
         (re-seq #"(?m)^([0-9a-fA-F-]{36})(:?)(x*)\r?$" body)))
 
+(defn publish-headers
+  "The request headers for `value`. A value with a :mode is an upsert of one row of the optional
+  projection type, with `es-consensus` set to that mode. Every row is a new entity at source
+  index 1, so the ordering guard never skips one."
+  [{:keys [topic id mode]}]
+  (if mode
+    {"es-event-kind"   "projection-entry.upserted"
+     "es-id"           id
+     "es-topic"        topic
+     "es-source-index" "1"
+     "es-consensus"    (name mode)
+     "content-type"    "text/plain"}
+    {"es-event-kind" "jepsen.appended"
+     "es-id"         id
+     "es-topic"      topic
+     "es-ttl"        "null"
+     "content-type"  "text/plain"}))
+
 (defn publish
-  "One attempt to publish `id`, with a body of `size` bytes (nil for a small one), to `topic`
-  through `node`."
-  [node topic id size]
+  "One attempt to publish `value` (see `publish-headers`) through `node`. The body is `size` bytes
+  long when the value has a :size (see `config/payload`), and the id otherwise."
+  [node {:keys [id size] :as value}]
   (http/request :post
                 (str (http/base-url node config/port) "/events/v1/" config/group)
-                {"es-event-kind" "jepsen.appended"
-                 "es-id"         id
-                 "es-topic"      topic
-                 "es-ttl"        "null"
-                 "content-type"  "text/plain"}
+                (publish-headers value)
                 (config/payload id size)
                 (+ attempt-timeout-ms (extra-ms size))))
 
@@ -70,7 +85,7 @@
   :info, as with other 4xx answers. A node may reset the connection while it receives an over-limit
   body, so an exception on an over-limit write is also a :fail :too-large."
   [test op start-node]
-  (let [{:keys [topic id size]} (:value op)
+  (let [{:keys [size]} (:value op)
         over-limit? (and size (config/over-limit? size))
         deadline (+ (now-ms) write-deadline-ms (* 3 (extra-ms size)))]
     (loop [node start-node
@@ -79,7 +94,7 @@
         (if uncertain?
           (assoc op :type :info :error :timeout :retried true)
           (assoc op :type :fail :error :no-leader))
-        (let [result (try (publish node topic id size)
+        (let [result (try (publish node (:value op))
                           (catch ConnectException e {:definitely-not-sent (str e)})
                           (catch InterruptedException e (throw e))
                           (catch Exception e {:unknown (str e)}))
@@ -137,7 +152,8 @@
   a topic that holds large entries is several MiB."
   [op node]
   (loop [tries 0]
-    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t)])) config/topics)}
+    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t)]))
+                                    (conj config/topics config/projection))}
                       (catch Exception e {:error (str e)}))]
       (cond
         (:reads result)
@@ -155,7 +171,7 @@
   (setup! [_this _test])
   (invoke! [_this test op]
     (case (:f op)
-      :write (write! test op node)
+      (:write :write-row) (write! test op node)
       :read  (read! op node)))
   (teardown! [_this _test])
   (close! [_this _test]))
