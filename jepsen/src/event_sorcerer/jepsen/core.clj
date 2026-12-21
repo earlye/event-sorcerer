@@ -3,7 +3,7 @@
   bypassed consensus, faults, and the checks in event-sorcerer.jepsen.checker. Run it with
   `just jepsen`.
 
-  The default scenario, safety, uses the faults of jepsen.nemesis.combined and
+  Clients also read every topic during the run. The default scenario, safety, uses the faults of jepsen.nemesis.combined and
   event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis. With --membership it also changes
   the cluster membership while the faults run, and checks the metrics
   (event-sorcerer.jepsen.membership-checker). The checkpoint scenarios (see
@@ -62,6 +62,11 @@
                ttl? (assoc :ttl (str "PT" ttl-seconds "S"))
                size (assoc :size size))})))
 
+(defn read-op
+  "A read of every topic from the client's own node, during the run. It is not :final."
+  []
+  {:f :read})
+
 (defn row-op
   "A fresh upsert of a unique id into the projection type, by a randomly chosen write mode."
   []
@@ -73,17 +78,18 @@
 (defn client-generator
   "What the clients do: operations at about :rate per second, a fifth of which are :peek reads
   (a quick read from the node that is catching up) when :peek? is set, and the rest writes of topic
-  events and projection rows. In membership mode, one more thread polls the metrics of every node
-  about once a second."
+  events and projection rows, plus a plain read of every topic about a quarter as often as a
+  write. In membership mode, one more thread polls the metrics of every node about once a second."
   [{:keys [rate peek? membership] :as opts}]
-  (let [write (fn [] (write-op opts))
-        ops   (gen/stagger (/ 1 rate)
-                           (if peek?
-                             (gen/mix [write write row-op row-op (fn [] {:f :peek})])
-                             (gen/mix [write row-op])))]
+  (let [write            (fn [] (write-op opts))
+        ops              (gen/stagger (/ 1 rate)
+                                      (if peek?
+                                        (gen/mix [write write row-op row-op (fn [] {:f :peek})])
+                                        (gen/mix [write row-op])))
+        writes-and-reads (gen/any ops (gen/stagger (/ 4 rate) read-op))]
     (if membership
-      (gen/reserve 1 (gen/stagger 1 (gen/repeat {:f :metrics})) ops)
-      ops)))
+      (gen/reserve 1 (gen/stagger 1 (gen/repeat {:f :metrics})) writes-and-reads)
+      writes-and-reads)))
 
 (defn safety-faults
   "The default faults: the partitions, kills, pauses and other shapes that --faults selects, and
@@ -198,7 +204,7 @@
                                      [(gen/log "Polling the metrics of every node")
                                       (gen/clients (gen/each-thread (gen/once {:f :metrics})))])
                                    [(gen/log "Reading every topic from every node")
-                                    (gen/clients (gen/each-thread (gen/once {:f :read})))]
+                                    (gen/clients (gen/each-thread (gen/once {:f :read :final true})))]
                                    (when checkpoint?
                                      [(gen/log "Reading the checkpoint and purge indexes")
                                       (gen/clients (gen/each-thread (gen/once {:f :metrics})))])))}))))
@@ -227,7 +233,7 @@
     :default 8
     :parse-fn #(Double/parseDouble %)
     :validate [pos? "must be positive"]]
-   [nil "--rate HZ" "Approximate total writes per second."
+   [nil "--rate HZ" "Approximate total writes per second. Reads run at a quarter of this rate."
     :default 20
     :parse-fn #(Double/parseDouble %)
     :validate [pos? "must be positive"]]
