@@ -394,8 +394,8 @@ legitimately lag.
 
 **Acks and consumer positions.** In both scenarios, one client operation in seven
 is an `:ack`: the client picks a random acknowledged topic write (one without a
-TTL and not a large payload) and publishes an `ack` of it to `es.acks` for the consumer of that write's
-topic. There are three fixed consumers, one per topic (`config/consumer-ids`).
+TTL and not a large payload) and publishes an `ack` of it to `es.acks` for the
+consumer of that write's topic. There are three fixed consumers, one per topic (`config/consumer-ids`).
 Another operation in seven is a `:positions`, a quick read of `es.consumers` from
 the catching-up node. After the final reads, every node also answers a final
 `:positions`: its whole `es.acks` topic and every consumer's row. The checker
@@ -415,6 +415,8 @@ the catching-up node. After the final reads, every node also answers a final
 The result is `UNKNOWN` unless every node has a final read, some ack was
 acknowledged, and some acknowledged ack was written during the transfer: between
 the start of the resume or wipe and 15 seconds after the last catch-up operation.
+It is also `UNKNOWN` when no quick read of `es.consumers` from the catching-up
+node succeeded, because the regression check would then compare nothing.
 The read API does not show log positions, so the checker cannot compute the
 position that an ack should have produced. It shows that the members agree and
 that a position that was held is kept. `results.edn` has the details under `:acks`.

@@ -353,8 +353,8 @@
 (defn position-regressions
   "The places where a node's consumer position went back or its row vanished. `polls` is the
   :value of the position reads to compare. Two reads of one node are compared only when the first
-  finished before the second started, so that overlapping reads are never ordered. Returns up to 20 maps of :node, :consumer, :earlier and :later (nil when the row was
-  gone)."
+  finished before the second started, so that overlapping reads are never ordered. Returns up to
+  20 maps of :node, :consumer, :earlier and :later (nil when the row was gone)."
   [polls]
   (vec (take 20
              (for [[node reads] (group-by :node polls)

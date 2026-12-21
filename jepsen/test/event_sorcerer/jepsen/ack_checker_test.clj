@@ -164,6 +164,14 @@
                                      (final-positions "n1" [1] agreed)
                                      (final-positions "n2" [1] agreed)]))))))
 
+(deftest a-failed-ack-without-a-value-and-a-failed-final-read-are-ignored
+  (let [out (check (into (good-history)
+                         [{:type :fail :f :ack :process 0 :time (* 11 sec) :error :no-target}
+                          {:type :fail :f :positions :process 0 :error "timeout"
+                           :value nil}]))]
+    (is (true? (:valid? out)))
+    (is (= 1 (:acks-attempted out)))))
+
 (deftest is-unknown-when-no-quick-read-from-the-catching-up-node-succeeded
   (let [out (check (into nemesis-ops [(ack-op 1 c1 :ok 12)
                                       (final-positions "n1" [1] agreed)
