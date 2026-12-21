@@ -112,6 +112,35 @@
             (concat (nemesis-heal :start-partition (* 10 sec))
                     (timed-write (* 11 sec) (* 12 sec))))))))
 
+(defn- publish-and-read
+  "A history in which \"w1\" is written and acknowledged on topic \"t\", and both nodes finally read
+  \"w1\" and \"p1\". `extra` is added to the history."
+  [& extra]
+  (concat [{:process 0 :type :invoke :f :write :time 1 :value {:topic "t" :id "w1"}}
+           {:process 0 :type :ok :f :write :time 2 :value {:topic "t" :id "w1"}}
+           {:process 1 :type :ok :f :read :time 3
+            :value {:node "n1" :topics {"t" ["w1" "p1"]}
+                    :lengths {"t" {"w1" config/id-length}}}}
+           {:process 2 :type :ok :f :read :time 4
+            :value {:node "n2" :topics {"t" ["w1" "p1"]}
+                    :lengths {"t" {"w1" config/id-length}}}}]
+          extra))
+
+(deftest probe-ids-are-attempted-test
+  (testing "an id that only a learner-probe step tried is not unexpected"
+    (let [probe {:process :nemesis :type :info :f :learner-probe :time 5
+                 :steps [{:action :learner-probe :probe-ids #{"p1"} :acked #{}}]}
+          r     (checker/check-history ["n1" "n2"] ["t"] (publish-and-read probe) false 1)]
+      (is (true? (:valid? r)))))
+  (testing "the same id with no probe step is unexpected"
+    (let [r (checker/check-history ["n1" "n2"] ["t"] (publish-and-read) false 1)]
+      (is (false? (:valid? r)))
+      (is (= ["p1"] (get-in r [:topics "t" :unexpected "n1"]))))))
+
+(deftest no-expected-nodes-test
+  (testing "with no node expected to hold a final read, the result is :unknown"
+    (is (= :unknown (:valid? (checker/check-history [] ["t"] (publish-and-read) false 1))))))
+
 (deftest check-progress-test
   (testing "a heal followed by an acknowledged write is valid"
     (let [h (concat (nemesis-heal :stop-partition (* 10 sec))
