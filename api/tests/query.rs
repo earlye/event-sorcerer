@@ -319,6 +319,35 @@ async fn an_event_range_is_filtered_too() {
     assert_eq!(read.bodies(), [r#"{"status":"open"}"#; 2]);
 }
 
+/// A point lookup of an event takes a selection, and refuses a filter.
+#[tokio::test]
+async fn an_event_point_lookup_takes_a_selection_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = sorted_ids(1).remove(0);
+    server
+        .publish("orders", &id, r#"{"status":"open","n":1}"#)
+        .await;
+    let path = format!("/topics/v1/{GROUP}/orders/entry/{id}");
+
+    let response = server
+        .http
+        .get(format!("http://{}{path}", server.addr))
+        .query(&[("q", "{ status }")])
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["es-id"], id.as_str());
+    assert_eq!(response.text().await.expect("body"), r#"{"status":"open"}"#);
+
+    let read = server
+        .read(&path, &[("q", r#"(where: {status: "open"})"#)])
+        .await;
+    assert_eq!(read.status, StatusCode::BAD_REQUEST);
+}
+
 /// The API's own parameters keep working beside a query, and a parameter that nothing owns is
 /// ignored rather than refused.
 #[tokio::test]
