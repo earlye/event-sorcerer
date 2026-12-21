@@ -2,10 +2,16 @@
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
   :write-row does the same for one row of the projection type, with `es-consensus: required` or
-  `es-consensus: bypass` according to its :mode. A :read returns the ids of every topic and of the
-  projection type, in the order that this node stores them, and the body length of each. :peek is
-  a read of the topics that makes one quick attempt, aimed at config/catch-up-target, for reading
-  during a checkpoint transfer. A :metrics means one of two things. In membership mode it polls
+  `es-consensus: bypass` according to its :mode. A :read returns the ids of every topic, in the
+  order that this node stores them, and the body length of each; a final read also returns the
+  ids and body lengths of the projection type. A read marked :final (after the last heal) tries
+  for up to a minute; any other read is one attempt, and a node that is down, paused or
+  partitioned makes it :fail, which is no violation. :peek is a read of the topics that makes
+  one quick attempt, aimed at config/catch-up-target, for reading during a checkpoint transfer.
+  An :ack publishes an ack of a random acknowledged write, for the consumer of that write's
+  topic, to es.acks. A :positions reads every consumer's position from es.consumers: a quick
+  read from the catching-up node, or with :final? in its value, a full read of es.acks and
+  es.consumers from this node. A :metrics means one of two things. In membership mode it polls
   every node's /cluster/{group}/metrics and records the reduced answers in the history, for the
   membership checks. Otherwise, in the checkpoint scenarios, it reports the checkpoint and purge
   indexes of this node's log. In the chain-purge scenario a :read also returns the purge
@@ -20,6 +26,12 @@
             [event-sorcerer.jepsen.membership :as membership]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
+
+(def read-timeout-ms "How long one read of one topic may take during the run." 3000)
+(def final-read-timeout-ms
+  "How long one read of one topic may take after the last heal. It is long because a topic that
+  holds large entries is several MiB."
+  30000)
 
 (def attempt-timeout-ms "How long one HTTP attempt may take, for a small body." 3000)
 (def write-deadline-ms "How long one write keeps trying before it gives up, for a small body." 15000)
@@ -55,12 +67,13 @@
 (defn publish-headers
   "The request headers for `value`. A value with a :mode is an upsert of one row of the optional
   projection type, with `es-consensus` set to that mode. Every row is a new entity at source
-  index 1, so the ordering guard never skips one. A value with a :kind is an event of that kind,
+  index 1, so the ordering guard never skips one. A value with a :consumer is an `ack` event for
+  es.acks, which names the acked event in es-links. A value with a :kind is an event of that kind,
   with no TTL, with an `es-links` header when it has :links (a map of link key to target id) and
   the content type :content-type (text/plain by default): the chain-purge scenario's chain events
   and purge requests. Any other value is a `jepsen.appended` event whose es-ttl is its :ttl, an
   ISO 8601 duration such as \"PT20S\", or \"null\" for none."
-  [{:keys [topic id mode ttl kind links content-type]}]
+  [{:keys [topic id mode ttl consumer acks kind links content-type]}]
   (cond
     mode
     {"es-event-kind"   "projection-entry.upserted"
@@ -78,6 +91,14 @@
              "content-type"  (or content-type "text/plain")}
       links (assoc "es-links" (json/generate-string links)))
 
+    consumer
+    {"es-event-kind" "ack"
+     "es-id"         id
+     "es-topic"      config/acks-topic
+     "es-consumer"   consumer
+     "es-links"      (json/generate-string {"acks" acks})
+     "es-ttl"        "null"}
+
     :else
     {"es-event-kind" "jepsen.appended"
      "es-id"         id
@@ -88,12 +109,12 @@
 (defn publish
   "One attempt to publish `value` (see `publish-headers`) through `node`. The body is `size` bytes
   long when the value has a :size (see `config/payload`), the value's :body when it has one, and
-  the id otherwise."
-  [node {:keys [id size body] :as value}]
+  the id otherwise. An ack, a value with a :consumer, has an empty body."
+  [node {:keys [id size body consumer] :as value}]
   (http/request :post
                 (str (http/base-url node config/port) "/events/v1/" config/group)
                 (publish-headers value)
-                (or body (config/payload id size))
+                (cond consumer "" body body :else (config/payload id size))
                 (+ attempt-timeout-ms (extra-ms size))))
 
 (defn other-node [test node]
@@ -213,6 +234,18 @@
          (warn "could not read" config/evict-topic "from" node ":" (str e))
          nil)))
 
+(defn read-once!
+  "One attempt to read every topic from this node, for a read during the run. The read is :fail
+  when the node cannot answer, because a read changes nothing, so a failed one is certain not to
+  have shown anything."
+  [op node]
+  (try (assoc op :type :ok
+              :value {:node node
+                      :topics (into {} (map (fn [t] [t (:ids (read-topic node t read-timeout-ms))]))
+                                    config/topics)})
+       (catch InterruptedException e (throw e))
+       (catch Exception e (assoc op :type :fail :error (str e) :node node))))
+
 (defn read!
   "Reads every topic from this node, trying again up to 30 times, 2 s apart, because right after a heal
   the node may still be catching up. The read timeout is longer than a small topic needs, because
@@ -223,8 +256,9 @@
    (loop [tries 0]
      (let [topics (cond-> (conj config/topics config/projection)
                     chain-purge? (conj config/chain-topic))
-           result (try (cond-> {:reads (into {} (map (fn [t] [t (read-topic node t)])) topics)}
-                         chain-purge? (assoc :completions (fetch-completions node 30000)))
+           result (try (cond-> {:reads (into {} (map (fn [t] [t (read-topic node t final-read-timeout-ms)]))
+                                             topics)}
+                         chain-purge? (assoc :completions (fetch-completions node final-read-timeout-ms)))
                        (catch Exception e {:error (str e)}))]
        (cond
          (:reads result)
@@ -252,6 +286,106 @@
                         :target? (some? named)
                         :topics (into {} (map (fn [t] [t (:ids (read-topic target t peek-timeout-ms))]))
                                       config/topics)})
+         (catch InterruptedException e (throw e))
+         (catch Exception e (assoc op :type :fail :error (str e))))))
+
+(defn note-ackable!
+  "Remembers an acknowledged topic write that an :ack may later ack, in config/ack-targets. A write
+  with a TTL or a :size is not remembered: an ack of an expired event moves no position, and a
+  large write is slow."
+  [op done]
+  (let [{:keys [topic id ttl size]} (:value done)]
+    (when (and (= :write (:f op)) (= :ok (:type done)) (not ttl) (not size))
+      (swap! config/ack-targets conj {:topic topic :id id}))))
+
+(defn ack!
+  "Acks one acknowledged write for the consumer of its topic, which the :ack op does not name: the
+  client picks a random write from config/ack-targets and fills in the op's value as {:topic :acks
+  :consumer :id}, where :acks is the acked event's id and :id is the ack's own es-id. The ack is
+  published as `write!` publishes a write, so it has the same retries and outcomes. With nothing to
+  ack yet, the op is a :fail :no-target, and for a topic with no consumer, a :fail :no-consumer."
+  [test op node]
+  (let [targets            @config/ack-targets
+        {:keys [topic id]} (when (seq targets) (rand-nth targets))
+        consumer           (config/consumer-ids topic)]
+    (cond
+      (nil? id)
+      (assoc op :type :fail :error :no-target)
+
+      (nil? consumer)
+      (assoc op :type :fail :error :no-consumer)
+
+      :else
+      (write! test
+              (assoc op :value {:topic    topic
+                                :acks     id
+                                :consumer consumer
+                                :id       (str (java.util.UUID/randomUUID))})
+              node))))
+
+(def position-pattern
+  "The body of a row of es.consumers: {\"index\":n,\"part\":n}."
+  #"\{\s*\"index\"\s*:\s*(\d+)\s*,\s*\"part\"\s*:\s*(\d+)\s*\}")
+
+(defn parse-positions
+  "The rows of a read of es.consumers, as a map of consumer id to [index part]. A row is one part
+  whose es-id is the consumer and whose body is the position. Throws if the bodies and ids do not
+  pair up."
+  [body]
+  (let [ids       (parse-ids body)
+        positions (mapv (fn [[_ i p]] [(parse-long i) (parse-long p)])
+                        (re-seq position-pattern body))]
+    (when-not (= (count ids) (count positions))
+      (throw (ex-info "es.consumers read: rows and positions differ in number"
+                      {:ids (count ids) :positions (count positions)})))
+    (zipmap (map str/lower-case ids) positions)))
+
+(defn read-consumers
+  "Every consumer's position on `node`, as a map of consumer id to [index part]. Throws unless the
+  node answers 200 within `timeout-ms`. A node that has applied no ack has no such rows and
+  answers with none."
+  [node timeout-ms]
+  (let [{:keys [status body]}
+        (http/request :get
+                      (str (http/base-url node config/port) "/topics/v1/" config/group "/"
+                           config/consumers-type)
+                      {} nil timeout-ms)]
+    (if (= 200 status)
+      (parse-positions body)
+      (throw (ex-info "consumer read failed" {:node node :status status})))))
+
+(defn positions!
+  "The final read of consumer positions: this node's es.acks ids, in order, and every consumer's
+  position, with the :final? flag that the checker looks for. Tries up to 30 times, 2 s apart, as
+  `read!` does. :started-ms and :finished-ms bracket the attempt that succeeded."
+  [op node]
+  (loop [tries 0]
+    (let [started (now-ms)
+          result  (try {:acks      (:ids (read-topic node config/acks-topic))
+                        :consumers (read-consumers node 30000)}
+                       (catch InterruptedException e (throw e))
+                       (catch Exception e {:error (str e)}))]
+      (if (:error result)
+        (if (< tries 30)
+          (do (Thread/sleep 2000) (recur (inc tries)))
+          (assoc op :type :fail :error (:error result)))
+        (assoc op :type :ok
+               :value (assoc result :node node :final? true
+                             :started-ms started :finished-ms (now-ms)))))))
+
+(defn peek-positions!
+  "Reads every consumer's position once, from the catching-up node or from this client's own node
+  when no scenario has named one, as `peek!` does for topics. Nothing is retried. The value has
+  :started-ms and :finished-ms, which let the checker compare two reads only when one finished
+  before the other started."
+  [op node]
+  (let [named   @config/catch-up-target
+        target  (or named node)
+        started (now-ms)]
+    (try (let [consumers (read-consumers target peek-timeout-ms)]
+           (assoc op :type :ok
+                  :value {:node target :target? (some? named) :consumers consumers
+                          :started-ms started :finished-ms (now-ms)}))
          (catch InterruptedException e (throw e))
          (catch Exception e (assoc op :type :fail :error (str e))))))
 
@@ -332,10 +466,19 @@
   (setup! [_this _test])
   (invoke! [_this test op]
     (case (:f op)
-      (:write :write-row) (write! test op node)
-      :read    (read! op node (boolean (:chain-purge? test)))
+      (:write :write-row) (let [done (write! test op node)]
+                            (note-ackable! op done)
+                            done)
+      :ack     (ack! test op node)
+      :read    (if (:final op)
+                 (read! op node (boolean (:chain-purge? test)))
+                 (read-once! op node))
       :cleanup (cleanup! op node (:nodes test))
       :peek    (peek! op node)
+      ;; A final :positions is the one with :final? in its value. Any other is a quick read.
+      :positions (if (:final? (:value op))
+                   (positions! op node)
+                   (peek-positions! op node))
       ;; Membership mode polls every node for the membership checks. The checkpoint scenarios,
       ;; which never run in membership mode, read this node's checkpoint and purge indexes.
       :metrics (if (:membership? test)

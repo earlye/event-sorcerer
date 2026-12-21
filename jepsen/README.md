@@ -62,6 +62,9 @@ off by default; turn them on with `--faults` (see "Five nodes" below):
 The leader shapes use the leader that `/cluster/:group/metrics` reports, and
 pick a random node when none reports itself leader.
 
+**Reads during faults.** About a quarter as often as writes, a client reads
+every topic from its own node, with one attempt and a short timeout.
+
 **Checks.** After the last fault is healed and the cluster has had time to
 settle, every client reads every topic from its own node. The checker then
 requires, for each topic:
@@ -79,9 +82,11 @@ A separate `:progress` check requires that after every partition heal, some
 write is acknowledged within 60 seconds. A heal that comes less than 60 seconds
 before the last write attempt is not assessed. The check is `:unknown` when
 partitions healed but none could be assessed, so use a time limit longer than
-60 seconds with partitions. Faults that overlap a heal, such as a node that is
-still killed, can delay progress and fail this check; read `history.txt` before
-treating a failure as a bug.
+60 seconds with partitions. A heal at which a majority of the nodes are still
+paused or killed is not assessed either, because no write can be acknowledged
+until enough of them come back. A minority of paused or killed nodes can still
+delay progress and fail this check; read `history.txt` before treating a
+failure as a bug.
 
 The check detects a cluster that never recovers, not one that is slow to
 recover. The nemesis starts a new fault about every 8 seconds, and the check
@@ -120,7 +125,6 @@ samples the metrics only to find a leader or to wait for one, and the read API
 shows no log indexes. So "at most one leader commits per term" is not checked in
 that mode. With `--membership` it is: see "Membership mode" below.
 
-It makes no claim about reads during faults.
 Membership changes are covered only in membership mode. The workload sets no
 TTLs and no ISO-8601 durations, so the claims that TTL expiry is identical on
 every node under skew, and that durations are parsed the same way on every
@@ -217,6 +221,38 @@ count toward the quorum, and one of three if they do not, so the probe can
 tell those cases apart. If only one spare answers, the side holds two of four
 members, which is not a majority either way, and the probe then catches only
 a larger error, such as a leader that acknowledges without a quorum.
+
+In membership mode the check that no client sees data go backward is skipped (its result is
+`:unknown`), because a node that the test wipes and rejoins legitimately starts again from an empty
+state. The check that no read shows data that is later lost still applies.
+
+## What it claims about reads during faults
+
+The test reads every topic during the run, including while a node is killed,
+paused or partitioned, and records which node served each read. These are
+*local reads* (ADR 0030): a node answers from its own applied state, so a read
+may be stale. The test checks only these two promises, for writes through
+consensus:
+
+1. **No read shows data that is later lost.** Every id that a read returned
+   was attempted by some write, and appears in the converged state of the final
+   reads. A write that no client saw acknowledged may be observed, provided it
+   survives.
+2. **No client sees data go backward.** For one client process reading one
+   topic from one node, a later read contains every id that an earlier read
+   showed. The check is per (process, node, topic). It does not compare reads
+   that different nodes served, because a lagging node may legitimately show
+   an older state than the node that a client used before.
+
+A read that fails is ignored. If no read during the run succeeds, the result is
+unknown, not a pass, because the two checks above then examined nothing.
+
+It does **not** check linearizability, and uses neither Elle nor Knossos. No
+read path promises it (a local read can miss an acknowledged write), so a check
+for it would assert a claim that the product does not make. A check that
+asserts more than the two promises and fails is a test bug. A failure of
+either promise is a product bug. Stronger reads are planned as the
+`es-read-mode` header, and a later issue will check the `linear-*` modes.
 
 ## How to run it
 
@@ -357,8 +393,8 @@ second), and a follower would catch up from the log.
 **checkpoint-lag.** The nemesis picks a follower and pauses it with SIGSTOP (or
 partitions it, with `--lag-fault partition`). It keeps writing for about twice
 as long as it takes to write `every + keep` entries at the `--rate` of
-operations per second (about 0.8 of them writes when peeks are on), so that the leader compacts
-its log past the follower, and then brings the follower back. It then polls the
+operations per second (about 5 in 7 of them add an entry or an ack when peeks
+are on), so that the leader compacts its log past the follower, and then brings the follower back. It then polls the
 follower's `/cluster/{group}/eviction-cleanup` for a staged checkpoint, which
 means that a transfer is under way, and interrupts the transfer by killing the
 leader (the default) or by partitioning the follower from the leader
@@ -380,7 +416,7 @@ same helpers as the membership mode wipe-and-rejoin scenario in `membership.clj`
 (`stop-and-wipe!`, `restart-fresh!` and `call!`), so a request follows redirects
 and retries in the same way.
 
-**Reads during the transfer.** In both scenarios, one client operation in five
+**Reads during the transfer.** In both scenarios, one client operation in seven
 is a `:peek`: one quick read of every topic from the node that is catching up.
 A peek counts only from the moment that the node starts catching up: when the
 lagging follower resumes (or the partition heals), or when the wiped node's old
@@ -391,6 +427,35 @@ The checker looks at the peeks that succeeded, and fails the run if a topic list
 an id twice or lists an id that no client tried to publish. It does not compare
 a peek with the final state, because a read in the middle of a transfer may
 legitimately lag.
+
+**Acks and consumer positions.** In both scenarios, one client operation in seven
+is an `:ack`: the client picks a random acknowledged topic write (one without a
+TTL and not a large payload) and publishes an `ack` of it to `es.acks` for the
+consumer of that write's topic. There are three fixed consumers, one per topic (`config/consumer-ids`).
+Another operation in seven is a `:positions`, a quick read of `es.consumers` from
+the catching-up node. After the final reads, every node also answers a final
+`:positions`: its whole `es.acks` topic and every consumer's row. The checker
+(`check-acks` in `checker.clj`) requires:
+
+- every acknowledged ack is in `es.acks` on every node, exactly once, and the
+  sequence is the same on every node (an ack that the cluster applied twice would
+  appear twice);
+- every consumer with an acknowledged ack has a row on every node, every node
+  holds the same position, and no row names a consumer that never sent an ack;
+- a node's position never goes back and its row never disappears, comparing two
+  reads of one node only when the first finished before the second started. Only
+  the final reads and the quick reads taken after the nemesis named the node as
+  catching up are used, because a wiped node's earlier reads describe a store
+  that no longer exists.
+
+The result is `UNKNOWN` unless every node has a final read, some ack was
+acknowledged, and some acknowledged ack was written during the transfer: between
+the start of the resume or wipe and 15 seconds after the last catch-up operation.
+It is also `UNKNOWN` when no quick read of `es.consumers` from the catching-up
+node succeeded, because the regression check would then compare nothing.
+The read API does not show log positions, so the checker cannot compute the
+position that an ack should have produced. It shows that the members agree and
+that a position that was held is kept. `results.edn` has the details under `:acks`.
 
 **TTL.** `--ttl-fraction F` gives that fraction of writes an `es-ttl` of
 `--ttl-seconds` (default 20, kept above the client's 15 second write deadline).
@@ -573,7 +638,11 @@ points to the newest one. In it:
   reports, for each topic, the number of entries each node stores, the number
   of acknowledged writes, and the ids that were lost, duplicated, unexpected,
   or in a different place on a node. A topic's `:valid?` is false if any of
-  those lists is not empty.
+  those lists is not empty. `:reads-during-run` counts the ok and failed reads
+  during the run. `:reads-not-lost` lists the ids that a read showed and the
+  final state lacks (`:lost`) or that no write attempted (`:unexpected`).
+  `:monotonic-reads` lists each `:violations` entry with its process, node,
+  topic and read number.
 - `history.edn` is every operation, including the nemesis operations, in
   order. Writes that ended with `:type :info` timed out with their outcome
   unknown; the test allows such an event to be present or absent.
@@ -581,11 +650,12 @@ points to the newest one. In it:
 - `latency-raw.png`, `rate.png` and the other plots show the faults as shaded
   bands.
 
-A verdict of `UNKNOWN` means one of three things: some node never answered its
-final read, no write was acknowledged, or too many writes failed or were
-indeterminate. In the last case the checks covered only a small share of the
-writes. With `--large-payloads`, `UNKNOWN` also results when an over-limit write
-was indeterminate or no in-limit large write was acknowledged.
+A verdict of `UNKNOWN` means one of four things: some node never answered its
+final read, no write was acknowledged, no read during the run succeeded, or too
+many writes failed or were indeterminate. In the last case the checks covered
+only a small share of the writes. With `--large-payloads`, `UNKNOWN` also
+results when an over-limit write was indeterminate or no in-limit large write
+was acknowledged.
 
 The limit is `--max-unacknowledged-share` (default 0.75). It is compared with
 the share of completed writes that ended as `:fail` or `:info`, and a value of 1
@@ -711,7 +781,6 @@ These are tracked as issues under `issues/`:
 - `jepsen-checkpoint-catch-up` (reuses the wipe and rejoin scenario)
 - `tombstone-lost-node-data` (a Jepsen scenario for it follows once it lands)
 - `setup-group-local-config` (would remove the need for the `:node-flags` atom)
-- `jepsen-read-linearizability-during-faults`
 - `jepsen-five-node-cluster`
 - `jepsen-ci-workflow`
 - `rust-jepsen-replacement`

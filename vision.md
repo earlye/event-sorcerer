@@ -416,6 +416,16 @@ This decomposes into at least four largely independent axes, not one:
    accepting the rare chance a value gets superseded or rolled back if
    that specific write later fails to actually reach quorum (leader
    failover, partition).
+
+   **Decision (2026-12-17, ADR 0030):** the reference server does not
+   read optimistically today. A write through consensus becomes
+   readable on a member when that member applies the committed entry,
+   so no read shows a consensus write that later fails to reach
+   quorum. No read path promises linearizability for now. Every read
+   is a *local read* (`CONTEXT.md#local-read`): it answers from the
+   serving member's own applied state and may be stale. Stronger
+   reads come from a later `es-read-mode` request header
+   (`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
 3. **When does the core forward a write to *other* subscribers
    (projectors, replicators, WebSocket clients) — optimistically
    before consensus, after quorum but before `fsync`'d durability, or
@@ -524,7 +534,12 @@ check.
 - Optimistic (pre-quorum) local reads need a defined rollback/
   visibility story for the rare case a locally-visible write fails to
   actually reach quorum — what does a reader observe when that
-  happens? Not addressed here.
+  happens? Still open for a future optimistic mode. The reference
+  server has no such mode: a consensus write is readable only after
+  its entry applies, which happens after commit (ADR 0030). A bypassed
+  write is the exception, because the leader stores it without the log
+  and a leader change can lose it
+  (`docs/adr/0024-optional-consensus-lets-each-write-choose.md`).
 - The same rollback/visibility question extends to axis 3, one layer
   further out: a subscriber that received an optimistic,
   before-consensus notification for a write that later fails to reach
@@ -760,6 +775,26 @@ choice.
 
 <a name="group-scoped-topics"></a>
 ## Consistency and replication
+
+**Reads are local reads, and none promises linearizability.**
+(2026-12-17, ADR 0030.) A read answers from the serving member's own
+applied state (`CONTEXT.md#local-read`), so a follower, or a leader
+that a newer leader has deposed without knowing yet, can return a
+state older than the latest acknowledged write. For data written
+through consensus, a read does promise two things:
+
+- It does not show data that is later lost (ADR 0030 notes an open audit).
+  A member applies an entry only after it commits.
+- One client never sees data go backward: successive reads of a topic
+  from the same member do not lose an entry that an earlier read
+  showed.
+
+A client that needs more has to wait for the `es-read-mode` request
+header (`local`, `near-linear-redirect`, `linear-redirect`,
+`linear-catchup`), tracked in
+`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`.
+Neither promise covers a bypassed write, which a leader change can
+lose.
 
 **Every topic has exactly one authoritative writer: a group.**
 (`8245`, resolved.) A group is a named collection of topics and their

@@ -44,8 +44,9 @@
 (defn lag-seconds
   "How long to keep a follower away so that the leader writes past `every` + `keep-entries`
   entries, with room to spare: twice the time to write `every` + `keep-entries` entries at `rate`
-  writes per second, and at least `warmup-seconds`. When :peek? is set, a fifth of the operations
-  are reads, so the wait covers about 1.6 times that many entries."
+  writes per second, and at least `warmup-seconds`. When :peek? is set, two operations in seven are
+  reads and the rest add an entry or an ack, so the wait covers about 1.4 times that many
+  entries."
   [rate every keep-entries]
   (max warmup-seconds (long (Math/ceil (/ (* 2 (+ every keep-entries)) rate)))))
 
