@@ -6,7 +6,12 @@
   hostname. One node, n1, also has --bootstrap-group: once its peers answer, it creates the group
   from resources/bootstrap.bundle, so no manual /cluster/{group}/init or add-learner step is
   needed. A node that restarts passes the same flags; a node that already holds state for the
-  group ignores --bootstrap-group."
+  group ignores --bootstrap-group.
+
+  The flags come from an atom in the test, :node-flags, so that the membership nemesis can change
+  a node's peers or drop --bootstrap-group before it restarts the node. In membership mode the
+  spare nodes are in no other node's peer list; each spare lists the voters as its peers and has
+  no --bootstrap-group."
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info]]
             [event-sorcerer.jepsen.config :as config]
@@ -43,14 +48,37 @@
 (defn peer-url [node]
   (str (http/base-url node config/port) "/raft"))
 
+(defn initial-flags
+  "The starting flags of every node, as a map of node to {:bootstrap? :peers :hold?}. Every node
+  lists the voters other than itself as peers, so a spare, which is not a voter, lists them all.
+  Only the bootstrap node creates the group. :hold? is true while a nemesis keeps the node
+  stopped on purpose: `start!` then leaves it down."
+  [nodes voters]
+  (into {} (for [n nodes]
+             [n {:bootstrap? (= n config/bootstrap-node)
+                 :peers      (vec (remove #{n} voters))
+                 :hold?      false}])))
+
+(defn node-flags
+  "The current flag state of `node`: from the test's :node-flags atom, or the initial state when
+  the test has none."
+  [test node]
+  (or (some-> (:node-flags test) deref (get node))
+      (get (initial-flags (:nodes test) (:nodes test)) node)))
+
+(defn update-flags!
+  "Applies `f` and `args` to the flag state of `node`, in the test's :node-flags atom."
+  [test node f & args]
+  (apply swap! (:node-flags test) update node f args))
+
 (defn flags [test node]
-  (let [peers (remove #{node} (:nodes test))]
+  (let [{:keys [bootstrap? peers]} (node-flags test node)]
     (concat
      ["--storage-root" data-dir
       "--http-addr" (str node ":" config/port)
       "--max-bundle-bytes" (str config/max-bundle-bytes)
       "--group" (str config/group ":" (str/join "," (map peer-url peers)))]
-     (when (= node config/bootstrap-node)
+     (when bootstrap?
        ["--bootstrap-group" (str config/group "=" bundle-path)]))))
 
 (defn metrics
@@ -68,6 +96,18 @@
           (some? (:current_leader m)) (info node "sees leader" (:current_leader m))
           (> (System/currentTimeMillis) deadline)
           (throw (ex-info "no leader before the deadline" {:node node :metrics m}))
+          :else (do (Thread/sleep 500) (recur)))))))
+
+(defn await-id!
+  "Blocks until `node` answers its metrics, and returns its member id. Throws after `timeout-ms`."
+  [node timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (loop []
+      (let [m (metrics node)]
+        (cond
+          (some? (:id m)) (:id m)
+          (> (System/currentTimeMillis) deadline)
+          (throw (ex-info "no metrics before the deadline" {:node node}))
           :else (do (Thread/sleep 500) (recur)))))))
 
 (defn write-faketime!
@@ -103,6 +143,11 @@
   (signal! :-9)
   (c/exec :rm :-f pidfile))
 
+(defn wipe-data!
+  "Deletes the node's storage. Stop the node first."
+  []
+  (c/exec :rm :-rf data-dir))
+
 (defn db []
   (reify
     db/DB
@@ -115,7 +160,10 @@
       (c/upload local-bundle bundle-path)
       (write-faketime! faketime-neutral)
       (start-node! test node)
-      (await-leader! node 180000))
+      ;; A spare has no group to lead until add-learner brings it in, so it only has to answer.
+      (if (contains? (set (:spares test)) node)
+        (await-id! node 180000)
+        (await-leader! node 180000)))
 
     (teardown! [_ _test node]
       (info node "tearing down")
@@ -126,7 +174,10 @@
     (log-files [_ _test _node] [logfile])
 
     db/Kill
-    (start! [_ test node] (start-node! test node) :started)
+    (start! [_ test node]
+      (if (:hold? (node-flags test node))
+        :held
+        (do (start-node! test node) :started)))
     (kill! [_ _test _node] (kill-node!) :killed)
 
     db/Pause

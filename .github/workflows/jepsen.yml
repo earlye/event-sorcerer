@@ -3,13 +3,18 @@ name: Jepsen
 # Safety test: a three- or five-node Docker cluster, faults, and a checker. It
 # runs on every push to a pull request (three nodes, 180 s of load), every
 # second day on a schedule (1800 s, skipped when the default branch has no new
-# commit), and on demand. See jepsen/README.md. Do not make this a required
-# check, and do not add it to ci.yml: a run takes the time limit plus a long
-# first Docker build.
+# commit), and on demand. The scheduled and manual runs also change the cluster
+# membership while the faults run by default (membership mode: three voters and
+# two spares, five nodes). The 180 s pull request run does not: membership mode
+# needs at least 300 s to reach every scenario. Set membership to false for the
+# plain test, which uses three nodes unless node_count says otherwise. See
+# jepsen/README.md. Do not make this a required check, and do not add it to
+# ci.yml: a run takes the time limit plus a long first Docker build.
 #
 # Start it with:
 #   gh workflow run jepsen.yml -f time_limit=600
-#   gh workflow run jepsen.yml -f node_count=5
+#   gh workflow run jepsen.yml -f node_count=5 -f membership=false
+#   gh workflow run jepsen.yml -f membership=false
 #   gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 on:
   workflow_dispatch:
@@ -19,9 +24,13 @@ on:
         type: string
         default: "600"
       node_count:
-        description: Cluster size, 3 or 5. Five nodes are untested on the standard runner; use runner_group if runs stall.
+        description: Cluster size, 3 or 5. Empty means 5 with membership and 3 without. If runs stall on the standard runner, set runner_group.
         type: string
-        default: "3"
+        default: ""
+      membership:
+        description: "true to change the membership while faults run (needs 5 nodes), false for the plain test"
+        type: string
+        default: "true"
       runner_group:
         description: Runner group to use. Empty means GitHub-hosted runners.
         type: string
@@ -118,7 +127,12 @@ jobs:
       # on a schedule, else 180 on a pull request.
       TIME_LIMIT: ${{ inputs.time_limit || (github.event_name == 'schedule' && '1800' || '180') }}
       EVENT_NAME: ${{ github.event_name }}
-      NODE_COUNT: ${{ inputs.node_count || '3' }}
+      # The input if given (a manual run always has it, default true), else
+      # true on a schedule and false on a pull request: the 180 s smoke run is
+      # too short for the membership scenarios.
+      MEMBERSHIP: ${{ inputs.membership || (github.event_name == 'schedule' && 'true' || 'false') }}
+      # The input if given, else 5 when membership mode is on and 3 otherwise.
+      NODE_COUNT: ${{ inputs.node_count || ((inputs.membership == 'true' || github.event_name == 'schedule') && '5' || '3') }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v6
@@ -152,6 +166,13 @@ jobs:
             3|5) ;;
             *) echo "node_count must be 3 or 5" >&2; exit 1 ;;
           esac
+      - name: Check the membership switch
+        run: |
+          case "$MEMBERSHIP" in
+            true) [ "$NODE_COUNT" = 5 ] || { echo "membership needs node_count 5" >&2; exit 1; } ;;
+            false) ;;
+            *) echo "membership must be true or false" >&2; exit 1 ;;
+          esac
       # The nodes' iptables is the legacy one, and it needs the host kernel's
       # filter table. A fresh GitHub-hosted runner has not loaded the module,
       # which made the nemesis fail with "Table does not exist".
@@ -162,11 +183,16 @@ jobs:
       #   0    PASS.
       #   1    FAIL: a check found a violation.
       #   2    UNKNOWN: a check could not decide, such as a node with no
-      #        final read. Nothing was verified, so this is not a pass.
+      #        final read, or a membership check with nothing to examine (see
+      #        :membership in results.edn). Nothing was verified, so this is
+      #        not a pass.
       #   3    the cluster did not start, or the ssh key setup failed.
       #   255  the test crashed (the recipe also maps a lein load error to this).
       - name: Run Jepsen
-        run: just jepsen "$TIME_LIMIT" "$NODE_COUNT"
+        run: |
+          mode=off
+          [ "$MEMBERSHIP" = true ] && mode=on
+          just jepsen "$TIME_LIMIT" "$NODE_COUNT" partition,kill,pause "$mode"
       - name: Stop the cluster
         if: always()
         run: just jepsen-down
@@ -176,7 +202,7 @@ jobs:
           {
             echo "## Jepsen"
             echo
-            echo "Trigger: ${EVENT_NAME}, time limit: ${TIME_LIMIT} s, nodes: ${NODE_COUNT}"
+            echo "Trigger: ${EVENT_NAME}, time limit: ${TIME_LIMIT} s, nodes: ${NODE_COUNT}, membership: ${MEMBERSHIP}"
             echo
             if [ -f jepsen/store/latest/results.edn ]; then
               echo '```'

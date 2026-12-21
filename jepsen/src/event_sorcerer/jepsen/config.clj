@@ -44,6 +44,15 @@
 
 (def default-node-count 3)
 
+(def membership-node-count
+  "The cluster size in membership mode: `membership-voter-count` voters and the rest spares."
+  5)
+
+(def membership-voter-count
+  "In membership mode, n1 to n3 are the voters. The other nodes are spares: they are in no other
+  node's --group list and join only through add-learner."
+  3)
+
 (defn node-names
   "The hostnames n1 to n`count`, which are the services in docker-compose.yml."
   [count]
