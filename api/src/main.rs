@@ -165,13 +165,14 @@ async fn main() -> anyhow::Result<()> {
              --allowed-event-kinds if untrusted clients can write"
         );
     }
-    let app = routes::router(
+    let app = routes::router_with_query_language(
         groups,
         routes::DEFAULT_RAFT_PREFIX,
         Some(max_bundle_bytes),
         event_kinds,
         args.subscription_lag_limit,
         args.ws_until_grace,
+        api::query::default_query_language(),
     );
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     tracing::info!("listening on {}", args.http_addr);

@@ -21,8 +21,8 @@
 //!   topic.
 //! - `GET`/`HEAD /topics/v1/{group}/{topic}` returns the events in a range as a `multipart/mixed`
 //!   bundle, one part per event, bounded by the `?since=`, `?until=` and `?length=` query
-//!   parameters. Any other query parameter is a 400, so that a misspelled bound is not read as
-//!   no bound.
+//!   parameters. A bad value for one of them is a 400. A parameter that this route does not
+//!   know is not rejected, because the query language may own it (see below).
 //!
 //! Each part carries the same envelope headers as a point lookup, except that a point lookup
 //! leaves out a header name that HTTP rejects (see `envelope_response`). A part inside a wrapped
@@ -55,6 +55,21 @@
 //! These are one-shot reads. A client that wants history followed by live events subscribes on
 //! the WebSocket (`super::ws`), which takes the same `since`, `until` and `length` bounds.
 //!
+//! # Filtering and selecting
+//!
+//! Every route here that returns an entry (`entry/{id}` and the two collection reads) passes the
+//! request's raw query string to the installed query language (`crate::query`), which compiles
+//! it. A query that the language refuses is a 400 before any entry is read. The links routes
+//! take no query.
+//!
+//! - A collection read keeps the entries that match the filter, and replaces each one's body with
+//!   the selection, as JSON with `Content-Type: application/json`. `length` and `after` bound
+//!   what is read, and the filter then removes entries from that, so a filtered page can hold
+//!   fewer than `length` entries and an empty page does not mean the end.
+//! - A read of one entry applies the selection only. A filter on it is a 400.
+//! - Each distinct warning from evaluating the entries is an `es-query-warning` header on the
+//!   response.
+//!
 //! `HEAD` is axum's: a `get` route also answers `HEAD` with the same headers and the body
 //! removed. vision.md#api-surface-routes describes a range `HEAD` as returning headers-only
 //! parts, but an HTTP `HEAD` response carries no body, so this route returns only the `GET`
@@ -72,11 +87,13 @@
 use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::Query;
+use axum::extract::RawQuery;
 use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::get;
+use axum::Extension;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Headers;
@@ -90,13 +107,22 @@ use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::EventSorcererNode;
 use serde::Deserialize;
 
+use crate::query::refine;
+use crate::query::select_only;
+use crate::query::CompiledQuery;
+use crate::query::QueryLanguage;
+use crate::query::Refined;
+use crate::query::Warnings;
+
+use std::sync::Arc;
+
 use super::mixed_response;
 use super::GroupNode;
 use super::Groups;
 
 type Rejection = (StatusCode, String);
 
-pub fn router() -> Router<Groups> {
+pub fn router(query_language: Arc<dyn QueryLanguage>) -> Router<Groups> {
     Router::new()
         .route("/topics/v1/:group/:topic", get(read_range))
         .route("/topics/v1/:group/:topic/entry/:id", get(read_one))
@@ -105,34 +131,102 @@ pub fn router() -> Router<Groups> {
             "/topics/v1/:group/:topic/entry/:id/links/:key",
             get(read_links_under_key),
         )
+        .layer(Extension(query_language))
+}
+
+/// Compiles the request's query, or answers a 400 before any entry is read. Nothing is returned
+/// when the request has no query.
+fn build_query(
+    language: &dyn QueryLanguage,
+    raw_query: Option<&str>,
+) -> Result<Option<Arc<dyn CompiledQuery>>, Rejection> {
+    language
+        .build_query(raw_query.unwrap_or_default())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad query: {e}")))
 }
 
 async fn read_one(
     GroupNode(node): GroupNode,
+    Extension(language): Extension<Arc<dyn QueryLanguage>>,
+    RawQuery(raw_query): RawQuery,
     Path((_group, topic, id)): Path<(String, String, String)>,
 ) -> Result<Response, Rejection> {
     const OP: &str = "topics/read_one";
+    let query = build_query(&*language, raw_query.as_deref())?;
+    if query.as_ref().is_some_and(|query| query.filters()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "bad query: a read of one entry takes a selection only; a filter has nothing to \
+             choose between"
+                .to_string(),
+        ));
+    }
+    let mut warnings = Warnings::default();
     let projection_type = node
         .projection_type_of(&topic)
         .await
         .map_err(|e| internal(OP, &topic, e))?;
-    if let Some(projection_type) = projection_type {
+    let mut response = if let Some(projection_type) = projection_type {
         let row = node
             .read_projection_row(&projection_type, &id)
             .await
             .map_err(|e| internal(OP, &topic, e))?
             .ok_or_else(|| not_found(&topic, &id))?;
         let part = upserted_part(&projection_type, &row).map_err(|e| internal(OP, &topic, e))?;
-        return envelope_response(&row.id, part.headers, part.body.into_owned())
-            .map_err(|e| internal(OP, &topic, e));
+        let (headers, body) = selected(
+            query.as_deref(),
+            part.headers,
+            part.body.into_owned(),
+            &mut warnings,
+        );
+        envelope_response(&row.id, headers, body).map_err(|e| internal(OP, &topic, e))?
+    } else {
+        let event = node
+            .read_event(&topic, &id)
+            .await
+            .map_err(|e| internal(OP, &topic, e))?
+            .ok_or_else(|| not_found(&topic, &id))?;
+        let headers = envelope_headers(&event).map_err(|e| internal(OP, &topic, e))?;
+        let (headers, body) = selected(query.as_deref(), headers, event.body, &mut warnings);
+        envelope_response(&event.id, headers, body).map_err(|e| internal(OP, &topic, e))?
+    };
+    warnings.write_to_response(&mut response);
+    Ok(response)
+}
+
+/// The entry after the query's selection, or as it is when there is none.
+fn selected<'h>(
+    query: Option<&dyn CompiledQuery>,
+    headers: Headers<'h>,
+    body: Vec<u8>,
+    warnings: &mut Warnings,
+) -> (Headers<'h>, Vec<u8>) {
+    match query.and_then(|query| select_only(query, &headers, &body, warnings)) {
+        Some(replaced) => replaced,
+        None => (headers, body),
     }
-    let event = node
-        .read_event(&topic, &id)
-        .await
-        .map_err(|e| internal(OP, &topic, e))?
-        .ok_or_else(|| not_found(&topic, &id))?;
-    let headers = envelope_headers(&event).map_err(|e| internal(OP, &topic, e))?;
-    envelope_response(&event.id, headers, event.body).map_err(|e| internal(OP, &topic, e))
+}
+
+/// The parts that match the query, each after its selection. Without a query, all of them as
+/// they are.
+fn refine_parts<'p>(
+    query: Option<&dyn CompiledQuery>,
+    parts: Vec<Part<'p>>,
+    warnings: &mut Warnings,
+) -> Vec<Part<'p>> {
+    let Some(query) = query else {
+        return parts;
+    };
+    parts
+        .into_iter()
+        .filter_map(
+            |part| match refine(query, &part.headers, &part.body, warnings) {
+                Refined::Unchanged => Some(part),
+                Refined::Replaced(headers, body) => Some(Part::new(headers, body)),
+                Refined::Skipped => None,
+            },
+        )
+        .collect()
 }
 
 async fn read_links(
@@ -227,10 +321,10 @@ pub(super) struct RangeQuery {
     pub length: Option<String>,
 }
 
-/// The collection route's query string: [`RangeQuery`]'s bounds for an ordinary topic, or
-/// `after` and `length` for a projection type.
+/// The collection route's own parameters: [`RangeQuery`]'s bounds for an ordinary topic, or
+/// `after` and `length` for a projection type. Other parameters are not rejected, because the
+/// query language may own them (`crate::query`).
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct CollectionQuery {
     since: Option<String>,
     until: Option<String>,
@@ -240,11 +334,16 @@ struct CollectionQuery {
 
 async fn read_range(
     GroupNode(node): GroupNode,
+    Extension(language): Extension<Arc<dyn QueryLanguage>>,
+    RawQuery(raw_query): RawQuery,
     Path((_group, topic)): Path<(String, String)>,
     Query(query): Query<CollectionQuery>,
 ) -> Result<Response, Rejection> {
     const OP: &str = "topics/read_range";
     let bad_request = |e: String| (StatusCode::BAD_REQUEST, e);
+    let compiled = build_query(&*language, raw_query.as_deref())?;
+    let compiled = compiled.as_deref();
+    let mut warnings = Warnings::default();
     let projection_type = node
         .projection_type_of(&topic)
         .await
@@ -275,7 +374,10 @@ async fn read_range(
             .map(|row| upserted_part(&projection_type, row))
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|e| internal(OP, &topic, e))?;
-        return mixed_response(&parts).map_err(|e| internal(OP, &topic, e));
+        let parts = refine_parts(compiled, parts, &mut warnings);
+        let mut response = mixed_response(&parts).map_err(|e| internal(OP, &topic, e))?;
+        warnings.write_to_response(&mut response);
+        return Ok(response);
     }
 
     if query.after.is_some() {
@@ -298,7 +400,10 @@ async fn read_range(
         .map(event_part)
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(|e| internal(OP, &topic, e))?;
-    mixed_response(&parts).map_err(|e| internal(OP, &topic, e))
+    let parts = refine_parts(compiled, parts, &mut warnings);
+    let mut response = mixed_response(&parts).map_err(|e| internal(OP, &topic, e))?;
+    warnings.write_to_response(&mut response);
+    Ok(response)
 }
 
 /// One event as a part of a `multipart/mixed` response: its envelope headers and its payload.

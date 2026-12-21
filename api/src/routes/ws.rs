@@ -22,6 +22,11 @@
 //!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
 //! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
 //!   entry `since`, rather than after the whole entry.
+//! - `es-meta-query` is the subscription's query for the installed query language
+//!   (`crate::query`): the raw query string that follows `?` on `GET /topics/v1/{group}/{topic}`,
+//!   such as `q=%28where%3A%20%7Bstatus%3A%20%22open%22%7D%29`. The language reads its own
+//!   parameters from it, so this header carries no name that belongs to one language. See
+//!   "Queries" below.
 //!
 //! The client sends:
 //!
@@ -186,6 +191,30 @@
 //! publish, open another connection, or use `POST /events/v1/{group}`, which runs requests in
 //! parallel. There is no ordering between connections, nor between `POST` requests.
 //!
+//! # Queries
+//!
+//! A `subscribe` may carry `es-meta-query`. The server compiles it once, when the `subscribe`
+//! arrives, and a query that the language refuses ends the request with an `error` of code
+//! `rejected` before any entry is evaluated. The query then applies to the subscription's history
+//! and to its live stream.
+//!
+//! - **Events.** An event that the filter does not match is not sent. It still moves the
+//!   subscription's cursor, and does not count against `es-meta-length`. A selection replaces the
+//!   body of each event that is sent with JSON, and its `Content-Type` with `application/json`.
+//! - **Projection types.** The filter is compared before and after each write, as `vision.md`
+//!   describes (Subscribing to a projection type, "A filter on a projection subscription is
+//!   compared before and after each write"): a new row that matches is sent as
+//!   `projection-entry.upserted`; a new row that does not match, whose old row the subscriber
+//!   has in view, is sent as `projection-entry.left-view`, which has the `es-id`, `es-topic`,
+//!   `es-event-kind` and `es-source-index` of the write and no body; a delete is sent only if
+//!   the old row was in view. The live feed carries the new row and not the old one, so the
+//!   subscription tracks the old row itself: the ids of the rows that it sent as upserts and has
+//!   not since sent as `left-view` or `deleted`. A pass of current rows that starts again (see
+//!   above) starts that set again too. The filter applies to the current rows as well.
+//! - **Warnings.** Each document that carries an entry has an `es-query-warning` header for each
+//!   distinct warning from evaluating it. An event that the filter does not match has no document
+//!   to carry its warnings, so they are not reported.
+//!
 //! # Wrong kind
 //!
 //! A subscription whose stated kind contradicts its topic ends with an `error` of code
@@ -204,6 +233,7 @@
 //! its topic up in the registry again.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -240,6 +270,7 @@ use event_sorcerer_sdk::bundle::socket::OP_PUBLISHED;
 use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBE;
 use event_sorcerer_sdk::bundle::socket::OP_UNSUBSCRIBE;
 use event_sorcerer_sdk::bundle::socket::PART;
+use event_sorcerer_sdk::bundle::socket::QUERY;
 use event_sorcerer_sdk::bundle::socket::REQ;
 use event_sorcerer_sdk::bundle::socket::SINCE;
 use event_sorcerer_sdk::bundle::socket::SINCE_PART;
@@ -278,6 +309,11 @@ use super::events;
 use super::topics;
 use super::EventKindAllowList;
 use super::Groups;
+use crate::query::refine;
+use crate::query::CompiledQuery;
+use crate::query::QueryLanguage;
+use crate::query::Refined;
+use crate::query::Warnings;
 
 mod stage;
 
@@ -290,6 +326,11 @@ pub const DEFAULT_SUBSCRIPTION_LAG_LIMIT: u64 = 10_000;
 /// The default for `--ws-until-grace` (`PT5S`): how long past a time `until` a subscription waits
 /// for an event stamped after it before it ends anyway.
 pub const DEFAULT_WS_UNTIL_GRACE: Duration = Duration::from_secs(5);
+
+/// The `es-event-kind` of a document that tells a filtered projection subscriber that a row it
+/// holds no longer matches. Delivery-only: the server makes it for each subscriber it applies to,
+/// it is never written to the log, and `apply()` never sees it.
+pub const PROJECTION_ENTRY_LEFT_VIEW: &str = "projection-entry.left-view";
 
 /// Events, or rows, per store read for one subscription.
 const PAGE: u64 = 64;
@@ -364,6 +405,7 @@ fn code_for(status: StatusCode) -> Code {
 
 #[derive(Clone)]
 struct Settings {
+    query_language: Arc<dyn QueryLanguage>,
     max_bundle_bytes: Option<usize>,
     event_kinds: Option<Arc<EventKindAllowList>>,
     lag_limit: u64,
@@ -375,8 +417,10 @@ pub fn router(
     event_kinds: Option<Arc<EventKindAllowList>>,
     subscription_lag_limit: u64,
     until_grace: Duration,
+    query_language: Arc<dyn QueryLanguage>,
 ) -> Router<Groups> {
     let settings = Settings {
+        query_language,
         max_bundle_bytes,
         event_kinds,
         lag_limit: subscription_lag_limit,
@@ -611,6 +655,7 @@ impl Connection {
             )
         })?;
         let node = self.node(doc, about)?;
+        let query = self.build_query(doc, about)?;
         let Some(topic) = doc.headers.get(TOPIC) else {
             if kind == Kind::Projections {
                 return Err(error_document(
@@ -619,7 +664,7 @@ impl Connection {
                     &format!("{KIND} projections needs {TOPIC}"),
                 ));
             }
-            return self.subscribe_to_events(doc, id, node, None).await;
+            return self.subscribe_to_events(doc, id, node, None, query).await;
         };
         // Attached before the lookup, so that a registry write that the lookup misses is still
         // passed to the subscription.
@@ -638,7 +683,10 @@ impl Connection {
             return Err(wrong_kind_error(id, &node, topic, kind));
         }
         match kind {
-            Kind::Events => self.subscribe_to_events(doc, id, node, Some(topic)).await,
+            Kind::Events => {
+                self.subscribe_to_events(doc, id, node, Some(topic), query)
+                    .await
+            }
             Kind::Projections => {
                 let projection_type = match entry.and_then(|entry| entry.projection_type) {
                     Some(projection_type) => projection_type,
@@ -650,9 +698,25 @@ impl Connection {
                         )
                     })?,
                 };
-                self.subscribe_to_rows(doc, id, node, projection_type)
+                self.subscribe_to_rows(doc, id, node, projection_type, query)
             }
         }
+    }
+
+    /// The subscription's query, compiled from its `es-meta-query`, or an `error` if the query
+    /// language refuses it. A subscribe without `es-meta-query` has no query.
+    fn build_query(
+        &self,
+        doc: &Document,
+        about: Option<About>,
+    ) -> Result<Option<Arc<dyn CompiledQuery>>, Vec<u8>> {
+        let Some(raw) = doc.headers.get(QUERY) else {
+            return Ok(None);
+        };
+        self.settings
+            .query_language
+            .build_query(raw)
+            .map_err(|e| error_document(Code::Rejected, about, &format!("bad query: {e}")))
     }
 
     /// Subscribes to the events of `topic`, or of every topic in the group when it is `None`, as
@@ -663,6 +727,7 @@ impl Connection {
         id: &str,
         node: Arc<EventSorcererNode>,
         topic: Option<&str>,
+        query: Option<Arc<dyn CompiledQuery>>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         let about = Some(About::Sub(id));
         let consumer = required(doc, CONSUMER, about)?;
@@ -749,6 +814,7 @@ impl Connection {
             resume_after: cursor,
             caught_up: false,
             kind_guard: topic.map(|topic| KindGuard::new(Kind::Events, topic)),
+            query,
         });
         Ok(Vec::new())
     }
@@ -761,6 +827,7 @@ impl Connection {
         id: &str,
         node: Arc<EventSorcererNode>,
         projection_type: ProjectionType,
+        query: Option<Arc<dyn CompiledQuery>>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         if let Some(bound) = [SINCE, SINCE_PART, UNTIL, LENGTH]
             .into_iter()
@@ -783,6 +850,7 @@ impl Connection {
                 node.group_id,
                 projection_type,
                 node.projection_writes(),
+                query,
             ),
             node,
         });
@@ -1044,6 +1112,8 @@ struct Subscription {
     /// `Some` exactly for a topic subscription; `None` for a subscription to the whole group,
     /// which has no topic to check.
     kind_guard: Option<KindGuard>,
+    /// Filters and selects the events that the stage releases, if the subscribe had a query.
+    query: Option<Arc<dyn CompiledQuery>>,
 }
 
 /// The deadline of a subscription with a time `until`: the local clock passing `until` plus the
@@ -1202,8 +1272,11 @@ impl Subscription {
     fn deliver_all(&mut self, events: Vec<StoredEvent>, out: &mut Vec<Vec<u8>>) -> bool {
         for event in events {
             let position = (event.log_index, event.part);
-            match event_document(&self.id, self.node.group_id, &event) {
-                Ok(document) => out.push(document),
+            match event_document(&self.id, self.node.group_id, &event, self.query.as_deref()) {
+                Ok(Some(document)) => out.push(document),
+                // The event does not match the query: nothing is sent, and it is not counted
+                // against `length`.
+                Ok(None) => continue,
                 Err(e) => {
                     out.push(self.internal(e));
                     return true;
@@ -1261,6 +1334,15 @@ struct RowStream {
     /// while they are being sent is missed.
     writes: broadcast::Receiver<Arc<ProjectionWrite>>,
     phase: RowPhase,
+    /// The subscription's query, if its subscribe had one.
+    query: Option<Arc<dyn CompiledQuery>>,
+    /// With a query, the ids of the rows that the subscriber currently has in its view: each row
+    /// that was sent as an upsert and has not since been sent as `projection-entry.left-view` or
+    /// `projection-entry.deleted`. It stands for "the old row matched" in the rule that decides
+    /// what an upsert or a delete sends ([`Self::send_row`] and [`Self::drain`]), because the
+    /// live feed carries the new row only, and what the subscriber was sent is exactly what
+    /// matched. Empty without a query, which never consults it.
+    in_view: BTreeSet<String>,
 }
 
 /// Where a [`RowSubscription`] is.
@@ -1324,6 +1406,7 @@ impl RowStream {
         group: GroupId,
         projection_type: ProjectionType,
         writes: broadcast::Receiver<Arc<ProjectionWrite>>,
+        query: Option<Arc<dyn CompiledQuery>>,
     ) -> Self {
         RowStream {
             id,
@@ -1331,7 +1414,51 @@ impl RowStream {
             projection_type,
             writes,
             phase: RowPhase::Rows { after: None },
+            query,
+            in_view: BTreeSet::new(),
         }
+    }
+
+    /// Appends what `row`, as this write or this page of current rows has it, sends the
+    /// subscriber:
+    ///
+    /// - the row matches the query, or there is no query: the upsert, with the query's
+    ///   selection applied to its body;
+    /// - the row does not match, and the subscriber has the old row in view:
+    ///   `projection-entry.left-view`;
+    /// - otherwise nothing.
+    fn send_row(&mut self, row: &ProjectionRow, out: &mut Vec<Vec<u8>>) -> anyhow::Result<()> {
+        let mut part = topics::upserted_part(&self.projection_type, row)?;
+        let Some(query) = self.query.clone() else {
+            out.push(entry_document(&self.id, &part.headers, &part.body));
+            return Ok(());
+        };
+        let mut warnings = Warnings::default();
+        match refine(&*query, &part.headers, &part.body, &mut warnings) {
+            Refined::Skipped => {
+                if self.in_view.remove(&row.id) {
+                    let mut headers = topics::projection_entry_headers(
+                        &self.projection_type,
+                        PROJECTION_ENTRY_LEFT_VIEW,
+                        &row.id,
+                        row.source_index,
+                    );
+                    warnings.write_to_headers(&mut headers);
+                    out.push(entry_document(&self.id, &headers, &[]));
+                }
+            }
+            Refined::Unchanged => {
+                self.in_view.insert(row.id.clone());
+                warnings.write_to_headers(&mut part.headers);
+                out.push(entry_document(&self.id, &part.headers, &part.body));
+            }
+            Refined::Replaced(mut headers, body) => {
+                self.in_view.insert(row.id.clone());
+                warnings.write_to_headers(&mut headers);
+                out.push(entry_document(&self.id, &headers, &body));
+            }
+        }
+        Ok(())
     }
 
     fn has_work(&self) -> bool {
@@ -1364,7 +1491,7 @@ impl RowStream {
                 out.push(sub_document(OP_CURRENT_ROWS, &self.id));
             }
             for row in page {
-                out.push(upserted_document(&self.id, &self.projection_type, row)?);
+                self.send_row(row, out)?;
             }
             if page.len() as u64 == PAGE {
                 self.phase = RowPhase::Rows {
@@ -1414,7 +1541,7 @@ impl RowStream {
                     projection_type,
                     row,
                 } if *projection_type == self.projection_type && row_sent(&self.phase, &row.id) => {
-                    out.push(upserted_document(&self.id, projection_type, row)?);
+                    self.send_row(row, out)?;
                 }
                 ProjectionWrite::Deleted {
                     projection_type,
@@ -1422,7 +1549,11 @@ impl RowStream {
                     source_index,
                     deleted_by,
                     bypassed,
-                } if *projection_type == self.projection_type && row_sent(&self.phase, id) => {
+                } if *projection_type == self.projection_type
+                    && row_sent(&self.phase, id)
+                    // With a query, a delete is sent only if the old row was in view.
+                    && (self.query.is_none() || self.in_view.remove(id)) =>
+                {
                     let mut headers = topics::projection_entry_headers(
                         projection_type,
                         PROJECTION_ENTRY_DELETED,
@@ -1455,6 +1586,9 @@ impl RowStream {
     fn send_rows_again(&mut self) {
         self.writes = self.writes.resubscribe();
         self.phase = RowPhase::Rows { after: None };
+        // The new pass sends only the current rows that match, and the subscriber drops the rest
+        // when it sweeps, so nothing is in view until the pass sends it.
+        self.in_view.clear();
     }
 }
 
@@ -1661,16 +1795,6 @@ fn internal_error(sub: &str, node: &EventSorcererNode, e: impl std::fmt::Display
     error_document(Code::Internal, Some(About::Sub(sub)), &e.to_string())
 }
 
-/// One row, or one applied upsert, sent to a row subscription; see the module doc.
-fn upserted_document(
-    sub: &str,
-    projection_type: &ProjectionType,
-    row: &ProjectionRow,
-) -> anyhow::Result<Vec<u8>> {
-    let part = topics::upserted_part(projection_type, row)?;
-    Ok(entry_document(sub, &part.headers, &part.body))
-}
-
 /// A projection entry sent to the row subscription `sub`.
 fn entry_document(sub: &str, headers: &Headers, body: &[u8]) -> Vec<u8> {
     let mut meta = Headers::new();
@@ -1734,7 +1858,15 @@ async fn consumer_position(
 }
 
 /// One delivered event; see the module doc.
-fn event_document(sub: &str, group: GroupId, event: &StoredEvent) -> anyhow::Result<Vec<u8>> {
+///
+/// With a `query`, the event is filtered and its body selected, as the module doc says. `None` is
+/// an event that the query's filter does not match.
+fn event_document(
+    sub: &str,
+    group: GroupId,
+    event: &StoredEvent,
+    query: Option<&dyn CompiledQuery>,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let mut headers = topics::envelope_headers(event)?;
     let mut positions: Vec<serde_json::Value> = match headers.get(bundle::ES_POSITIONS) {
         Some(stored) => serde_json::from_str(stored)?,
@@ -1759,9 +1891,20 @@ fn event_document(sub: &str, group: GroupId, event: &StoredEvent) -> anyhow::Res
         meta.push(DELETE_AFTER, delete_after.to_string());
     }
     meta.push(SUB, sub.to_string());
+    let mut warnings = Warnings::default();
+    let refined = match query {
+        Some(query) => refine(query, &headers, &event.body, &mut warnings),
+        None => Refined::Unchanged,
+    };
+    let (mut headers, body) = match refined {
+        Refined::Skipped => return Ok(None),
+        Refined::Unchanged => (headers, std::borrow::Cow::Borrowed(event.body.as_slice())),
+        Refined::Replaced(headers, body) => (headers, std::borrow::Cow::Owned(body)),
+    };
+    warnings.write_to_headers(&mut headers);
     let mut out = Vec::new();
-    write_document(&mut out, &headers, &meta, &event.body);
-    Ok(out)
+    write_document(&mut out, &headers, &meta, &body);
+    Ok(Some(out))
 }
 
 fn published_document(req: &str, node: &EventSorcererNode, parts: &[Part]) -> Vec<u8> {
@@ -2016,6 +2159,7 @@ mod tests {
             GroupId::nil(),
             ProjectionType::new("orders").unwrap(),
             writes,
+            None,
         )
     }
 
@@ -2103,5 +2247,181 @@ mod tests {
             sent(&out),
             ["current-rows", "a", "b", "c", "d", "caught-up"]
         );
+    }
+
+    /// A query for the tests: matches an entry whose `status` is `open`, and selects nothing.
+    struct Open;
+
+    impl CompiledQuery for Open {
+        fn filters(&self) -> bool {
+            true
+        }
+        fn selects(&self) -> bool {
+            false
+        }
+        fn matches(&self, entry: &serde_json::Value) -> (bool, Vec<String>) {
+            (entry["status"] == "open", Vec::new())
+        }
+        fn select(&self, entry: &serde_json::Value) -> (serde_json::Value, Vec<String>) {
+            (entry.clone(), Vec::new())
+        }
+    }
+
+    fn filtered_stream(writes: broadcast::Receiver<Arc<ProjectionWrite>>) -> RowStream {
+        RowStream::new(
+            "s".to_string(),
+            GroupId::nil(),
+            ProjectionType::new("orders").unwrap(),
+            writes,
+            Some(Arc::new(Open)),
+        )
+    }
+
+    fn row_with(id: &str, source_index: u64, status: &str) -> ProjectionRow {
+        ProjectionRow {
+            source_index,
+            body: format!(r#"{{"status":"{status}"}}"#).into_bytes(),
+            ..row(id)
+        }
+    }
+
+    fn upserted_with(id: &str, source_index: u64, status: &str) -> Arc<ProjectionWrite> {
+        Arc::new(ProjectionWrite::Upserted {
+            projection_type: ProjectionType::new("orders").unwrap(),
+            row: row_with(id, source_index, status),
+        })
+    }
+
+    fn deleted(id: &str, source_index: u64) -> Arc<ProjectionWrite> {
+        Arc::new(ProjectionWrite::Deleted {
+            projection_type: ProjectionType::new("orders").unwrap(),
+            id: id.to_string(),
+            source_index,
+            deleted_by: "d".to_string(),
+            bypassed: false,
+        })
+    }
+
+    /// Each document's `es-meta-op`, or its `es-id` and `es-event-kind` if it is an entry.
+    fn kinds(out: &[Vec<u8>]) -> Vec<String> {
+        out.iter()
+            .map(|bytes| {
+                let doc = Document::parse(bytes).unwrap();
+                match doc.headers.get(OP) {
+                    Some(op) => op.to_string(),
+                    None => format!(
+                        "{} {}",
+                        doc.headers.get(bundle::ES_ID).unwrap(),
+                        doc.headers.get(bundle::ES_EVENT_KIND).unwrap()
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// The current rows leave out a row that does not match.
+    #[test]
+    fn a_filter_leaves_non_matching_rows_out_of_the_current_rows() {
+        let (_feed, writes) = broadcast::channel(8);
+        let mut rows = filtered_stream(writes);
+        let mut out = Vec::new();
+        let current = [
+            row_with("a", 1, "open"),
+            row_with("b", 1, "closed"),
+            row_with("c", 1, "open"),
+        ];
+        rows.advance(Some(&current), &mut out).unwrap();
+        assert_eq!(
+            kinds(&out),
+            [
+                "current-rows",
+                "a projection-entry.upserted",
+                "c projection-entry.upserted",
+                "caught-up"
+            ]
+        );
+    }
+
+    /// Entering the filter's view sends an upsert, leaving it sends `left-view` once, and a delete
+    /// is sent only for a row that the subscriber has in view.
+    #[test]
+    fn a_filter_compares_the_old_and_new_row_of_each_write() {
+        let (feed, writes) = broadcast::channel(16);
+        let mut rows = filtered_stream(writes);
+        let mut out = Vec::new();
+        rows.advance(Some(&[]), &mut out).unwrap();
+        assert_eq!(kinds(&out), ["current-rows", "caught-up"]);
+
+        for write in [
+            // Neither the old row nor the new one matches: nothing.
+            upserted_with("a", 1, "closed"),
+            // Enters the view: an upsert, with no separate "entered" kind.
+            upserted_with("a", 2, "open"),
+            // Still matches: another upsert.
+            upserted_with("a", 3, "open"),
+            // Leaves the view: left-view.
+            upserted_with("a", 4, "closed"),
+            // Neither matches again: nothing.
+            upserted_with("a", 5, "closed"),
+            // A delete of a row that is not in view: nothing.
+            deleted("a", 6),
+            // A delete of a row that is in view: sent.
+            upserted_with("b", 1, "open"),
+            deleted("b", 2),
+        ] {
+            feed.send(write).unwrap();
+        }
+        let mut out = Vec::new();
+        rows.advance(None, &mut out).unwrap();
+        assert_eq!(
+            kinds(&out),
+            [
+                "a projection-entry.upserted",
+                "a projection-entry.upserted",
+                "a projection-entry.left-view",
+                "b projection-entry.upserted",
+                "b projection-entry.deleted",
+            ]
+        );
+        let left_view = Document::parse(&out[2]).unwrap();
+        assert_eq!(left_view.headers.get(bundle::ES_SOURCE_INDEX), Some("4"));
+        assert!(left_view.body.is_empty());
+    }
+
+    /// Without a query, a delete is sent whether or not the subscriber ever saw the row, as before.
+    #[test]
+    fn without_a_query_every_delete_is_sent() {
+        let (feed, writes) = broadcast::channel(16);
+        let mut rows = stream(writes);
+        let mut out = Vec::new();
+        rows.advance(Some(&[]), &mut out).unwrap();
+        feed.send(deleted("a", 1)).unwrap();
+        let mut out = Vec::new();
+        rows.advance(None, &mut out).unwrap();
+        assert_eq!(kinds(&out), ["a projection-entry.deleted"]);
+    }
+
+    /// A new pass of current rows forgets which rows were in view: the pass sends the matching
+    /// rows again, and the subscriber's sweep drops the rest.
+    #[test]
+    fn a_pass_that_starts_again_forgets_the_rows_in_view() {
+        let (feed, writes) = broadcast::channel(2);
+        let mut rows = filtered_stream(writes);
+        let mut out = Vec::new();
+        rows.advance(Some(&[row_with("a", 1, "open")]), &mut out)
+            .unwrap();
+        assert!(rows.in_view.contains("a"));
+        for id in ["x", "y", "z"] {
+            feed.send(upserted_with(id, 1, "closed")).unwrap();
+        }
+        let mut out = Vec::new();
+        rows.advance(None, &mut out).unwrap();
+        assert!(rows.in_view.is_empty());
+        // The row left the view while the subscriber was behind; the new pass does not send it,
+        // and no left-view follows.
+        let mut out = Vec::new();
+        rows.advance(Some(&[row_with("a", 2, "closed")]), &mut out)
+            .unwrap();
+        assert_eq!(kinds(&out), ["current-rows", "caught-up"]);
     }
 }
