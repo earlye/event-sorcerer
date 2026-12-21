@@ -15,6 +15,9 @@
 //! object, so a query never silently reads one of them, and each collision adds a warning that
 //! names the keys and where they are. The query then sees those fields as missing.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use event_sorcerer_sdk::bundle::Headers;
 use serde_json::Map;
 use serde_json::Value;
@@ -42,19 +45,21 @@ pub(crate) fn query_name(name: &str) -> String {
 }
 
 fn map_fields(fields: Vec<(String, Value)>, path: &str, warnings: &mut Vec<String>) -> Value {
-    let mapped: Vec<String> = fields.iter().map(|(name, _)| query_name(name)).collect();
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, _) in &fields {
+        groups
+            .entry(query_name(name))
+            .or_default()
+            .push(name.clone());
+    }
+    let mut reported = HashSet::new();
     let mut out = Map::new();
-    for (index, (_, value)) in fields.iter().enumerate() {
-        let target = &mapped[index];
-        let clashes: Vec<&str> = fields
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| mapped[*other] == *target)
-            .map(|(_, (name, _))| name.as_str())
-            .collect();
+    for (name, value) in fields {
+        let target = query_name(&name);
+        let clashes = &groups[&target];
         if clashes.len() > 1 {
-            // Reported once per group, by its first member.
-            if mapped[..index].iter().all(|earlier| earlier != target) {
+            // Reported once per group, at its first member.
+            if reported.insert(target.clone()) {
                 let at = if path.is_empty() {
                     "the entry".to_string()
                 } else {
@@ -68,10 +73,8 @@ fn map_fields(fields: Vec<(String, Value)>, path: &str, warnings: &mut Vec<Strin
             }
             continue;
         }
-        out.insert(
-            target.clone(),
-            map_value(value.clone(), &child(path, target), warnings),
-        );
+        let mapped = map_value(value, &child(path, &target), warnings);
+        out.insert(target, mapped);
     }
     Value::Object(out)
 }
