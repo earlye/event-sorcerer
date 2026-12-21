@@ -39,6 +39,7 @@
   large write was acknowledged."
   (:require [clojure.set :as set]
             [event-sorcerer.jepsen.config :as config]
+            [event-sorcerer.jepsen.membership-checker :as membership]
             [jepsen.checker :as checker]))
 
 (defn- ok? [op] (= :ok (:type op)))
@@ -123,13 +124,19 @@
 (defn check-history
   "`nodes` and `topics` are the expected nodes and topics. `history` is the test's history.
   `large-payloads?` turns on check 6. `max-unacknowledged-share` is the largest share of completed
-  writes that may be failed or indeterminate before the result is :unknown."
+  writes that may be failed or indeterminate before the result is :unknown. `monotonic?` turns on
+  check 8; it is false in membership mode, where a node that the test wipes and rejoins legitimately
+  starts again from an empty state."
   ([nodes topics history large-payloads?]
    (check-history nodes topics history large-payloads? default-max-unacknowledged-share))
   ([nodes topics history large-payloads? max-unacknowledged-share]
+   (check-history nodes topics history large-payloads? max-unacknowledged-share true))
+  ([nodes topics history large-payloads? max-unacknowledged-share monotonic?]
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
-        attempted-ids  (into #{} (comp (filter invoke?) (map (comp :id :value))) writes)
+        attempted-ids  (into (membership/probe-ids (membership/steps history))
+                             (comp (filter invoke?) (map (comp :id :value)))
+                             writes)
         acked-by-topic (reduce (fn [m op] (update m (:topic (:value op)) (fnil conj #{}) (:id (:value op))))
                                {} acked)
         sizes          (into {} (comp (filter invoke?) (map :value)
@@ -219,7 +226,9 @@
                                 (and (empty? over-limit-bad) (empty? in-limit-refused))))
         retried-acked  (count (filter :retried acked))
         not-lost       (check-reads-not-lost attempted-ids final-reads reads)
-        monotonic      (check-monotonic-reads reads)
+        monotonic      (if monotonic?
+                         (check-monotonic-reads reads)
+                         {:valid? :unknown :skipped "membership mode"})
         run-reads      (filter #(and (= :read (:f %)) (not (final? %)) (not (invoke? %))) history)
         completed      (remove invoke? writes)
         failed-count   (count (filter #(= :fail (:type %)) completed))
@@ -231,6 +240,7 @@
     {:valid?                (cond (not topic-valid?) false
                                   (false? (:valid? not-lost)) false
                                   (false? (:valid? monotonic)) false
+                                  (empty? nodes) :unknown
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
                                   (zero? (count (filter ok? run-reads))) :unknown
@@ -264,12 +274,19 @@
 
 (defn checker
   "A jepsen.checker/Checker for the checks above. `large-payloads?` is the test's --large-payloads
-  flag. The unacknowledged-write threshold comes from the test's :max-unacknowledged-share option."
+  flag. The threshold comes from the test's :max-unacknowledged-share option. In membership mode
+  the final reads are required only from the voters that the last metrics poll shows, because a
+  node that was removed, or never joined, holds
+  no promise about the writes."
   [topics large-payloads?]
   (reify checker/Checker
     (check [_ test history _opts]
-      (check-history (:nodes test) topics history large-payloads?
-                     (get test :max-unacknowledged-share default-max-unacknowledged-share)))))
+      (check-history (if (:membership? test)
+                       (membership/final-member-hosts (:nodes test) history)
+                       (:nodes test))
+                     topics history large-payloads?
+                     (get test :max-unacknowledged-share default-max-unacknowledged-share)
+                     (not (:membership? test))))))
 
 (def heal-fs "The nemesis operations that heal a partition." #{:stop-partition :stop-shape})
 

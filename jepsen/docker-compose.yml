@@ -3,7 +3,8 @@
 # `docker compose -f jepsen/docker-compose.yml --profile five up -d --build --wait`. The control
 # container does not depend on n4 and n5, because a profile's services may be absent; `up --wait`
 # returns once every started node is healthy. Modelled on the upstream Jepsen docker setup. Run it
-# with `just jepsen`.
+# with `just jepsen`. Membership mode (`just jepsen 300 5 partition,kill,pause on`) uses the same
+# five nodes.
 #
 # The nodes are privileged because the nemesis changes their iptables rules. The
 # root password is "root", which is acceptable only because the nodes are reachable on the compose

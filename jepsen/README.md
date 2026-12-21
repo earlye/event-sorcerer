@@ -106,17 +106,111 @@ not lose an acknowledged write or change the order on any node. The cluster must
 also elect a leader and answer every final read after the skew stops. A node
 that cannot answer makes the verdict `UNKNOWN`.
 
-"At most one leader commits per term" is not checked. The harness records no
-term and no leader history: it samples the metrics only to find a leader or to
-wait for one, and the read API shows no log indexes. Checking it needs the term
-of each committed entry, or a periodic sample of every node's metrics saved in
-the history.
+Without `--membership` the harness records no term and no leader history: it
+samples the metrics only to find a leader or to wait for one, and the read API
+shows no log indexes. So "at most one leader commits per term" is not checked in
+that mode. With `--membership` it is: see "Membership mode" below.
 
-It makes no claim about writes that bypass consensus or membership changes.
-The workload sets no TTLs and no ISO-8601 durations, so the claims that TTL
-expiry is identical on every node under skew, and that durations are parsed the
-same way on every node, are not checked. They remain open. See the follow-up
-issues below.
+It makes no claim about writes that bypass consensus. Membership changes are covered only in
+membership mode. The workload sets no TTLs and no ISO-8601 durations, so the claims that TTL
+expiry is identical on every node under skew, and that durations are parsed the same way on every
+node, are not checked. They remain open. See the follow-up issues below.
+
+### Membership mode
+
+`--membership` (`just jepsen 300 5 partition,kill,pause on`) changes the
+cluster membership while the faults run. It needs five nodes: `n1` to `n3` are
+the voters, and `n4` and `n5` are spares. A spare is in no other node's
+`--group` list and has no `--bootstrap-group`. It lists the three voters as its
+peers, and joins only through `add-learner`. The flags of each node live in an
+atom in the test (`:node-flags`), which the membership nemesis updates before it
+restarts a node: it drops `--bootstrap-group` from a wiped `n1`, and it keeps the
+peer lists equal to the current voters. While the nemesis holds a node down
+on purpose, the kill fault's restart leaves that node down.
+
+The membership nemesis runs the `/init` scenario (the last one below) once,
+first. After that it picks one of the other scenarios about every two nemesis
+intervals, while partitions, kills and pauses run:
+
+- Add a spare as a learner, promote it, then remove a follower, and wipe the
+  removed node so that it becomes a spare.
+- The same, removing the current leader, which removes itself. The client then
+  asks a remaining member for `current_leader`.
+- The same as the first, with every request sent twice at once and once more
+  afterwards, to cover concurrent and repeated requests.
+- Wipe a follower and rejoin it by the operator procedure of ADR 0007: keep it
+  stopped, `remove-voters` its old id on the leader, restart it without
+  `--bootstrap-group`, read its new id from its own metrics, `add-learner`,
+  `promote-learners`, and wait for it to report the new membership. The check
+  that a wiped node that was not removed first is refused is not part of this
+  test, and the scenario does not force the checkpoint path.
+- Call `/cluster/{group}/init` on a node that already holds the group.
+
+A background poller records the `/cluster/{group}/metrics` of every reachable
+node about once a second as `:metrics` operations. After the last fault heals, a
+phase of its own runs the learner probe: it waits for a leader, adds both
+spares as learners, and partitions the leader and the learners from the other
+nodes. The leader's side then holds one of the three voters, and the other two
+voters are on the other side. It tries to publish through the leader and each
+learner. The probe controls the partition itself, so it does not run under the
+random faults. Afterwards it promotes one learner, removes it and wipes it; the
+other stays a learner.
+
+The membership client reports each request like a write: `:ok` on 200, `:fail`
+on 400, 409 and 502, and `:info` on a timeout, a 504, or no answer after the
+request was sent. A 400, 409 or 502 that follows an earlier 500 is `:info`,
+because the request that got the 500 may have been applied. A connection that
+was refused or timed out before it was made means that nothing was sent: the
+client tries the next node, and if none connects before the deadline the result
+is `:fail` with `:error :unreachable`. It follows a 307, retries 503 and 500,
+and asks a remaining member for the leader after a leader removes itself.
+
+The `:membership` checker adds these claims, each reported under its name in
+`results.edn`:
+
+- `:leaders`: no two nodes report Leader in the same term.
+- `:learners`: a learner that was added and not yet promoted is in no voter
+  set that any node reports.
+- `:metrics`: every membership that a node reports is one that the test
+  committed or may have committed, and after each acknowledged change some node
+  reports exactly that voter set. A request that ended `:info` accepts the old
+  or the new voter set, and both stay accepted for the rest of the run, even
+  after a later poll shows which one took effect. A report that matches neither
+  is a failure. The result is `:unknown` when no acknowledged change had a
+  convergence window that contained a poll.
+- `:init`: `/init` on an initialized node answers `initialized: false`. The
+  test checks only that answer. It does not compare the membership before and
+  after the call.
+- `:probe`: no write on the side of the leader and the learners is
+  acknowledged. The result is `:unknown` unless some write was refused (a
+  rejection, a 500, a 503 or a 504) or got no answer, and unless a control
+  write through the leader, sent before the partition, was acknowledged. Any
+  other status, such as a 404, counts as a harness error and shows nothing.
+- `:nemesis`: no membership operation threw. One that did makes the run
+  `:unknown`, because some scenarios may not have run.
+- `:final`: after the last operation, the voters report the last committed
+  membership, and a node that was wiped and rejoined reports it under its new
+  id.
+
+The existing checks apply as before: no acknowledged write is lost and every
+voter reads the same sequence. In membership mode they are required only of the
+voters that the last leader report shows, because a removed or never-joined
+node holds no promise about the writes. The probe's writes count as attempted
+writes, so one that is stored without an acknowledgment is not reported as
+unexpected.
+
+A check with nothing to examine is `:unknown`, not valid. A short run may not
+reach every scenario, so use at least 300 seconds.
+
+With two learners, the leader's side holds three of five members if learners
+count toward the quorum, and one of three if they do not, so the probe can
+tell those cases apart. If only one spare answers, the side holds two of four
+members, which is not a majority either way, and the probe then catches only
+a larger error, such as a leader that acknowledges without a quorum.
+
+In membership mode the check that no client sees data go backward is skipped (its result is
+`:unknown`), because a node that the test wipes and rejoins legitimately starts again from an empty
+state. The check that no read shows data that is later lost still applies.
 
 ## What it claims about reads during faults
 
@@ -200,7 +294,7 @@ The test accepts more options. To change them, run the test directly:
 docker compose -f jepsen/docker-compose.yml exec control lein run test --help
 ```
 
-The options that this project adds are `--node-count`, `--faults`,
+The options that this project adds are `--node-count`, `--membership`, `--faults`,
 `--nemesis-interval`, `--rate`, `--settle-time` and `--large-payloads`.
 
 ### Large payloads
@@ -257,7 +351,9 @@ limit (`--max-bundle-bytes`) and the final-read timeout changed.
 
 The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand, on pull requests and on a schedule. It
 is not part of `ci.yml` and is not a required check. Its inputs are
-`time_limit` (seconds, default 600), `node_count` (3 or 5, default 3),
+`time_limit` (seconds, default 600), `node_count` (3 or 5; empty means 5 with
+membership mode and 3 without), `membership` (`true` by default for a manual
+run, which then uses five nodes; `false` runs the plain test),
 `runner_group` (empty means GitHub-hosted runners) and `runner_labels` (a JSON
 array, default `["ubuntu-latest"]`; the expression language cannot split a
 comma-separated string). It uploads `jepsen/store` as the `jepsen-store`
@@ -265,12 +361,14 @@ artifact for 14 days and writes the verdict to the job summary.
 
 ```sh
 gh workflow run jepsen.yml -f time_limit=600
+gh workflow run jepsen.yml -f membership=false     # the plain three-node test
 gh workflow run jepsen.yml -f runner_group=my-group -f 'runner_labels=["self-hosted","x64"]'
 ```
 
 The workflow also runs on every push to a pull request, with a 180 second
-limit. A newer push to the same PR cancels the run in progress. It is still not
-a required check.
+limit, three nodes and no membership mode, because membership mode needs at least
+300 s to reach every scenario. A newer push to the same PR cancels the run in
+progress. It is still not a required check.
 
 The time limit resolves to the `time_limit` input if given, else 1800 for a
 scheduled run, else 180 for a pull request. The progress check requires a write
@@ -281,7 +379,7 @@ therefore assesses no heal: the progress verdict is `:unknown` and the job exits
 line, and the run continues.
 
 A scheduled run starts at 05:17 UTC on every second day of the month, with a
-1800 second limit, and checks out the default branch. GitHub cron cannot express
+1800 second limit and membership mode on (five nodes), and checks out the default branch. GitHub cron cannot express
 an exact 48 hour period, so the gap at a month end is shorter, and one commit
 can be covered by two runs. The first job, `changes`, asks the GitHub API whether
 the default branch has a commit newer than 48 hours plus 60 minutes of tolerance
@@ -406,6 +504,11 @@ Things that the runs found and that you may meet again:
 
 Still unverified:
 
+- The timeouts in `membership.clj` and the convergence window in
+  `membership_checker.clj` have not been tuned against a real run. Whether a
+  spare that starts with `--group` and the voters as peers answers its metrics
+  before it joins is untested.
+
 - The five-node cluster, the new partition shapes and the `:progress` check
   have not been run. They were written against the Jepsen 0.3.5 API without a
   Clojure toolchain, so expect to fix a load error or two on the first run.
@@ -435,8 +538,9 @@ The pinned Jepsen version is in `project.clj`.
 
 These are tracked as issues under `issues/`:
 
-- `jepsen-membership-changes`
-- `jepsen-checkpoint-catch-up`
+- `jepsen-checkpoint-catch-up` (reuses the wipe and rejoin scenario)
+- `tombstone-lost-node-data` (a Jepsen scenario for it follows once it lands)
+- `setup-group-local-config` (would remove the need for the `:node-flags` atom)
 - `jepsen-bypass-optional-consensus-writes`
 - `jepsen-five-node-cluster`
 - `jepsen-ci-workflow`

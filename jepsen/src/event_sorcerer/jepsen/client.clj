@@ -4,9 +4,11 @@
   :read returns every topic's ids, in the order that this node stores them, and the body length
   of each. A read marked :final (after the last heal) tries for up to a minute; any other read is
   one attempt, and a node that is down, paused or partitioned makes it :fail, which is no
-  violation."
+  violation. A :metrics polls every node's /cluster/{group}/metrics and records the reduced answers
+  in the history, for the membership checks."
   (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.http :as http]
+            [event-sorcerer.jepsen.membership :as membership]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
 
@@ -176,7 +178,8 @@
   (invoke! [_this test op]
     (case (:f op)
       :write (write! test op node)
-      :read  (if (:final op) (read! op node) (read-once! op node))))
+      :read  (if (:final op) (read! op node) (read-once! op node))
+      :metrics (assoc op :type :ok :value (membership/poll-nodes (:nodes test)))))
   (teardown! [_this _test])
   (close! [_this _test]))
 

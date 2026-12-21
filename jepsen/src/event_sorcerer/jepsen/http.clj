@@ -30,6 +30,12 @@
        :body     (str (.body resp))
        :location (.orElse (.firstValue (.headers resp) "location") nil)})))
 
+(defn post-json
+  "POSTs `body`, encoded as JSON, to `url`. Returns {:status :body :location}, and throws as
+  `request` does."
+  [url body timeout-ms]
+  (request :post url {"content-type" "application/json"} (json/generate-string body) timeout-ms))
+
 (defn base-url [node port]
   (str "http://" node ":" port))
 
