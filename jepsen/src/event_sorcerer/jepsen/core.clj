@@ -71,15 +71,20 @@
            :mode  (rand-nth [:required :bypass])}})
 
 (defn client-generator
-  "What the clients do: operations at about :rate per second, a fifth of which are :peek reads
-  (a quick read from the node that is catching up) when :peek? is set, and the rest writes of topic
-  events and projection rows. In membership mode, one more thread polls the metrics of every node
-  about once a second."
+  "What the clients do: operations at about :rate per second, mostly writes of topic events and
+  projection rows. When :peek? is set, which the checkpoint scenarios do, one operation in seven is
+  a :peek (a quick read of the topics from the node that is catching up), one is a :positions (a
+  quick read of the consumer positions from that node), and one is an :ack of a random
+  acknowledged write. In membership mode, one more thread polls the metrics of every node about
+  once a second."
   [{:keys [rate peek? membership] :as opts}]
   (let [write (fn [] (write-op opts))
         ops   (gen/stagger (/ 1 rate)
                            (if peek?
-                             (gen/mix [write write row-op row-op (fn [] {:f :peek})])
+                             (gen/mix [write write row-op row-op
+                                       (fn [] {:f :peek})
+                                       (fn [] {:f :ack})
+                                       (fn [] {:f :positions})])
                              (gen/mix [write row-op])))]
     (if membership
       (gen/reserve 1 (gen/stagger 1 (gen/repeat {:f :metrics})) ops)
@@ -141,6 +146,7 @@
   --node options are ignored. With --membership, n1 to n3 are the voters and the other nodes are
   spares. --membership and a checkpoint scenario cannot be combined."
   [opts]
+  (reset! config/ack-targets [])
   (let [opts        (with-scenario-defaults opts)
         checkpoint? (checkpoint-scenario? (:scenario opts))
         membership? (boolean (:membership opts))]
@@ -200,7 +206,11 @@
                                    [(gen/log "Reading every topic from every node")
                                     (gen/clients (gen/each-thread (gen/once {:f :read})))]
                                    (when checkpoint?
-                                     [(gen/log "Reading the checkpoint and purge indexes")
+                                     [(gen/log "Reading the acks and consumer positions")
+                                      (gen/clients (gen/each-thread
+                                                    (gen/once {:f :positions
+                                                               :value {:final? true}})))
+                                      (gen/log "Reading the checkpoint and purge indexes")
                                       (gen/clients (gen/each-thread (gen/once {:f :metrics})))])))}))))
 
 (def fault-names (str/join ", " (map name (sort known-faults))))

@@ -357,7 +357,7 @@ second), and a follower would catch up from the log.
 **checkpoint-lag.** The nemesis picks a follower and pauses it with SIGSTOP (or
 partitions it, with `--lag-fault partition`). It keeps writing for about twice
 as long as it takes to write `every + keep` entries at the `--rate` of
-operations per second (about 0.8 of them writes when peeks are on), so that the leader compacts
+operations per second (about 5 in 7 of them add an entry or an ack when peeks are on), so that the leader compacts
 its log past the follower, and then brings the follower back. It then polls the
 follower's `/cluster/{group}/eviction-cleanup` for a staged checkpoint, which
 means that a transfer is under way, and interrupts the transfer by killing the
@@ -380,7 +380,7 @@ same helpers as the membership mode wipe-and-rejoin scenario in `membership.clj`
 (`stop-and-wipe!`, `restart-fresh!` and `call!`), so a request follows redirects
 and retries in the same way.
 
-**Reads during the transfer.** In both scenarios, one client operation in five
+**Reads during the transfer.** In both scenarios, one client operation in seven
 is a `:peek`: one quick read of every topic from the node that is catching up.
 A peek counts only from the moment that the node starts catching up: when the
 lagging follower resumes (or the partition heals), or when the wiped node's old
@@ -391,6 +391,33 @@ The checker looks at the peeks that succeeded, and fails the run if a topic list
 an id twice or lists an id that no client tried to publish. It does not compare
 a peek with the final state, because a read in the middle of a transfer may
 legitimately lag.
+
+**Acks and consumer positions.** In both scenarios, one client operation in seven
+is an `:ack`: the client picks a random acknowledged topic write (one without a
+TTL) and publishes an `ack` of it to `es.acks` for the consumer of that write's
+topic. There are three fixed consumers, one per topic (`config/consumer-ids`).
+Another operation in seven is a `:positions`, a quick read of `es.consumers` from
+the catching-up node. After the final reads, every node also answers a final
+`:positions`: its whole `es.acks` topic and every consumer's row. The checker
+(`check-acks` in `checker.clj`) requires:
+
+- every acknowledged ack is in `es.acks` on every node, exactly once, and the
+  sequence is the same on every node (an ack that the cluster applied twice would
+  appear twice);
+- every consumer with an acknowledged ack has a row on every node, every node
+  holds the same position, and no row names a consumer that never sent an ack;
+- a node's position never goes back and its row never disappears, comparing two
+  reads of one node only when the first finished before the second started. Only
+  the final reads and the quick reads taken after the nemesis named the node as
+  catching up are used, because a wiped node's earlier reads describe a store
+  that no longer exists.
+
+The result is `UNKNOWN` unless every node has a final read, some ack was
+acknowledged, and some acknowledged ack was written during the transfer: between
+the start of the resume or wipe and 15 seconds after the last catch-up operation.
+The read API does not show log positions, so the checker cannot compute the
+position that an ack should have produced. It shows that the members agree and
+that a position that was held is kept. `results.edn` has the details under `:acks`.
 
 **TTL.** `--ttl-fraction F` gives that fraction of writes an `es-ttl` of
 `--ttl-seconds` (default 20, kept above the client's 15 second write deadline).
