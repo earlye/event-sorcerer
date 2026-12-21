@@ -8,6 +8,7 @@ use clap::Parser;
 use event_sorcerer_sdk::bundle::duration;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
+use event_sorcerer_sdk::CheckpointPolicy;
 use event_sorcerer_sdk::RaftTimeouts;
 
 use crate::metrics::HealthProjector;
@@ -307,6 +308,30 @@ pub struct Cli {
     )]
     pub evict_chunk_events: u64,
 
+    /// Take a checkpoint once this many log entries have been applied since the last one. Applies
+    /// to every group. Zero is refused at startup.
+    ///
+    /// A follower that needs an entry the leader has compacted away is sent a checkpoint instead,
+    /// so with `--checkpoint-keep-entries` this decides how far behind a follower can fall and
+    /// still catch up from the log. The default is openraft's. Small values exist so that a test
+    /// can force that path with a few dozen writes.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_CHECKPOINT_EVERY_ENTRIES",
+        default_value_t = CheckpointPolicy::DEFAULT.every_entries,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub checkpoint_every_entries: u64,
+
+    /// Applied log entries to keep behind the last checkpoint. Applies to every group. `0` keeps
+    /// none, so the log is compacted up to the checkpoint.
+    #[arg(
+        long,
+        env = "EVENT_SORCERER_CHECKPOINT_KEEP_ENTRIES",
+        default_value_t = CheckpointPolicy::DEFAULT.keep_entries,
+    )]
+    pub checkpoint_keep_entries: u64,
+
     /// How often this node samples its own metrics in each group, as an ISO 8601 duration.
     /// `PT0S` disables metrics.
     ///
@@ -423,6 +448,14 @@ impl Cli {
             heartbeat_interval: self.heartbeat_interval,
             election_timeout_min: self.election_timeout_min,
             election_timeout_max: self.election_timeout_max,
+        }
+    }
+
+    /// The checkpoint policy this node runs with, from the two checkpoint flags.
+    pub fn checkpoint_policy(&self) -> CheckpointPolicy {
+        CheckpointPolicy {
+            every_entries: self.checkpoint_every_entries,
+            keep_entries: self.checkpoint_keep_entries,
         }
     }
 
@@ -647,6 +680,7 @@ mod tests {
     use super::Retention;
     use crate::routes;
     use clap::Parser;
+    use event_sorcerer_sdk::CheckpointPolicy;
     use event_sorcerer_sdk::RaftTimeouts;
 
     const G1: &str = "019f6760-0000-7000-8000-000000000001";
@@ -694,6 +728,7 @@ mod tests {
         );
         assert!(cli.bootstrap_groups.is_empty());
         assert_eq!(cli.raft_timeouts(), RaftTimeouts::DEFAULT);
+        assert_eq!(cli.checkpoint_policy(), CheckpointPolicy::DEFAULT);
         assert_eq!(cli.heartbeat_interval, Duration::from_millis(100));
         assert_eq!(cli.election_timeout_min, Duration::from_millis(300));
         assert_eq!(cli.election_timeout_max, Duration::from_millis(600));
@@ -995,6 +1030,74 @@ mod tests {
         let err = Cli::try_parse_from(args).expect_err("should be refused");
 
         assert!(err.to_string().contains("is not in"), "{err}");
+    }
+
+    /// Zero entries between checkpoints is not an interval the node can honour.
+    #[test]
+    fn a_zero_checkpoint_interval_is_refused_at_startup() {
+        let mut args = base();
+        args.extend(["--checkpoint-every-entries", "0"]);
+
+        let err = Cli::try_parse_from(args).expect_err("should be refused");
+
+        assert!(err.to_string().contains("is not in"), "{err}");
+    }
+
+    #[test]
+    fn the_checkpoint_flags_set_the_matching_policy_fields() {
+        let mut args = base();
+        args.extend([
+            "--checkpoint-every-entries",
+            "50",
+            "--checkpoint-keep-entries",
+            "7",
+        ]);
+
+        let cli = Cli::try_parse_from(args).expect("parses");
+
+        assert_eq!(
+            cli.checkpoint_policy(),
+            CheckpointPolicy {
+                every_entries: 50,
+                keep_entries: 7
+            }
+        );
+    }
+
+    /// Keeping no entries behind the checkpoint is what the Jepsen scenarios use.
+    #[test]
+    fn keeping_no_entries_behind_the_checkpoint_is_accepted() {
+        let mut args = base();
+        args.extend(["--checkpoint-keep-entries", "0"]);
+
+        let cli = Cli::try_parse_from(args).expect("parses");
+
+        assert_eq!(cli.checkpoint_policy().keep_entries, 0);
+    }
+
+    /// Tests do not set process environment variables, which would race with each other, so this
+    /// checks the names that clap was given instead.
+    #[test]
+    fn the_checkpoint_flags_read_their_environment_variables() {
+        use clap::CommandFactory as _;
+
+        let command = Cli::command();
+        for (flag, var) in [
+            (
+                "checkpoint_every_entries",
+                "EVENT_SORCERER_CHECKPOINT_EVERY_ENTRIES",
+            ),
+            (
+                "checkpoint_keep_entries",
+                "EVENT_SORCERER_CHECKPOINT_KEEP_ENTRIES",
+            ),
+        ] {
+            let arg = command
+                .get_arguments()
+                .find(|a| a.get_id() == flag)
+                .unwrap_or_else(|| panic!("no argument {flag}"));
+            assert_eq!(arg.get_env().and_then(|v| v.to_str()), Some(var), "{flag}");
+        }
     }
 
     /// Zero would reject every bundle the node is sent.
