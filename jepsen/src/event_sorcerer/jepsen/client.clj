@@ -8,10 +8,10 @@
   during a checkpoint transfer. An :ack publishes an ack of a random acknowledged write, for the
   consumer of that write's topic, to es.acks. A :positions reads every consumer's position from
   es.consumers: a quick read from the catching-up node, or with :final? in its value, a full read
-  of es.acks and es.consumers from this node. A :metrics means one of two things. In membership mode it polls
-  every node's /cluster/{group}/metrics and records the reduced answers in the history, for the
-  membership checks. Otherwise, in the checkpoint scenarios, it reports the checkpoint and purge
-  indexes of this node's log."
+  of es.acks and es.consumers from this node. A :metrics means one of two things. In membership
+  mode it polls every node's /cluster/{group}/metrics and records the reduced answers in the
+  history, for the membership checks. Otherwise, in the checkpoint scenarios, it reports the
+  checkpoint and purge indexes of this node's log."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [event-sorcerer.jepsen.config :as config]
@@ -55,8 +55,9 @@
 (defn publish-headers
   "The request headers for `value`. A value with a :mode is an upsert of one row of the optional
   projection type, with `es-consensus` set to that mode. Every row is a new entity at source
-  index 1, so the ordering guard never skips one. Any other value is a `jepsen.appended` event whose
-  es-ttl is its :ttl, an ISO 8601 duration such as \"PT20S\", or \"null\" for none."
+  index 1, so the ordering guard never skips one. A value with a :consumer is an `ack` event for
+  es.acks, which names the acked event in es-links. Any other value is a `jepsen.appended` event
+  whose es-ttl is its :ttl, an ISO 8601 duration such as \"PT20S\", or \"null\" for none."
   [{:keys [topic id mode ttl consumer acks]}]
   (cond
     mode
@@ -224,16 +225,25 @@
   client picks a random write from config/ack-targets and fills in the op's value as {:topic :acks
   :consumer :id}, where :acks is the acked event's id and :id is the ack's own es-id. The ack is
   published as `write!` publishes a write, so it has the same retries and outcomes. With nothing to
-  ack yet, the op is a :fail :no-target."
+  ack yet, the op is a :fail :no-target, and for a topic with no consumer, a :fail :no-consumer."
   [test op node]
-  (if-let [{:keys [topic id]} (some-> (seq @config/ack-targets) vec rand-nth)]
-    (write! test
-            (assoc op :value {:topic    topic
-                              :acks     id
-                              :consumer (config/consumer-ids topic)
-                              :id       (str (java.util.UUID/randomUUID))})
-            node)
-    (assoc op :type :fail :error :no-target)))
+  (let [targets            @config/ack-targets
+        {:keys [topic id]} (when (seq targets) (rand-nth targets))
+        consumer           (config/consumer-ids topic)]
+    (cond
+      (nil? id)
+      (assoc op :type :fail :error :no-target)
+
+      (nil? consumer)
+      (assoc op :type :fail :error :no-consumer)
+
+      :else
+      (write! test
+              (assoc op :value {:topic    topic
+                                :acks     id
+                                :consumer consumer
+                                :id       (str (java.util.UUID/randomUUID))})
+              node))))
 
 (def position-pattern
   "The body of a row of es.consumers: {\"index\":n,\"part\":n}."
@@ -275,14 +285,12 @@
     (let [started (now-ms)
           result  (try {:acks      (:ids (read-topic node config/acks-topic))
                         :consumers (read-consumers node 30000)}
+                       (catch InterruptedException e (throw e))
                        (catch Exception e {:error (str e)}))]
-      (cond
-        (:error result)
+      (if (:error result)
         (if (< tries 30)
           (do (Thread/sleep 2000) (recur (inc tries)))
           (assoc op :type :fail :error (:error result)))
-
-        :else
         (assoc op :type :ok
                :value (assoc result :node node :final? true
                              :started-ms started :finished-ms (now-ms)))))))
@@ -293,8 +301,8 @@
   :started-ms and :finished-ms, which let the checker compare two reads only when one finished
   before the other started."
   [op node]
-  (let [named  @config/catch-up-target
-        target (or named node)
+  (let [named   @config/catch-up-target
+        target  (or named node)
         started (now-ms)]
     (try (let [consumers (read-consumers target peek-timeout-ms)]
            (assoc op :type :ok

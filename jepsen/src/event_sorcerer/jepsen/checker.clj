@@ -328,7 +328,8 @@
 ;; The read API does not show log positions, so the checker cannot compute a position from the
 ;; acked event. It can only show that the members agree, and that a position held once is kept.
 ;; The result is :unknown without a final read from every node, without an acknowledged ack, or
-;; when no acknowledged ack was written during the transfer (see `transfer-window`).
+;; when no acknowledged ack was written during the transfer (see `transfer-window`), or when no
+;; quick read from the catching-up node succeeded, since check 3 would then compare nothing.
 
 (def transfer-grace-ns
   "How long after the last catch-up operation that an ack still counts as written during the
@@ -352,8 +353,7 @@
 (defn position-regressions
   "The places where a node's consumer position went back or its row vanished. `polls` is the
   :value of the position reads to compare. Two reads of one node are compared only when the first
-  finished before the second started, so that two reads in flight together are never ordered by
-  guesswork. Returns up to 20 maps of :node, :consumer, :earlier and :later (nil when the row was
+  finished before the second started, so that overlapping reads are never ordered. Returns up to 20 maps of :node, :consumer, :earlier and :later (nil when the row was
   gone)."
   [polls]
   (vec (take 20
@@ -420,6 +420,7 @@
                                    (seq missing-nodes) :unknown
                                    (empty? acked) :unknown
                                    (zero? in-window) :unknown
+                                   (zero? (count (filter :target? polls))) :unknown
                                    :else true)
      :nodes-without-final-read missing-nodes
      :acks-attempted         (count attempted-ids)

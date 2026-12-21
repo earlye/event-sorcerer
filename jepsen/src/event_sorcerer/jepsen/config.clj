@@ -38,7 +38,7 @@
   moves no position) and no :size."
   (atom []))
 
-(def bootstrap-node"The node that creates the group, as dev-cluster does with node-a." "n1")
+(def bootstrap-node "The node that creates the group, as dev-cluster does with node-a." "n1")
 
 ;; A namespace-level atom rather than a test-map entry, so that Jepsen does not try to serialize it
 ;; into the store.

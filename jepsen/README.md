@@ -357,8 +357,8 @@ second), and a follower would catch up from the log.
 **checkpoint-lag.** The nemesis picks a follower and pauses it with SIGSTOP (or
 partitions it, with `--lag-fault partition`). It keeps writing for about twice
 as long as it takes to write `every + keep` entries at the `--rate` of
-operations per second (about 5 in 7 of them add an entry or an ack when peeks are on), so that the leader compacts
-its log past the follower, and then brings the follower back. It then polls the
+operations per second (about 5 in 7 of them add an entry or an ack when peeks
+are on), so that the leader compacts its log past the follower, and then brings the follower back. It then polls the
 follower's `/cluster/{group}/eviction-cleanup` for a staged checkpoint, which
 means that a transfer is under way, and interrupts the transfer by killing the
 leader (the default) or by partitioning the follower from the leader
@@ -394,7 +394,7 @@ legitimately lag.
 
 **Acks and consumer positions.** In both scenarios, one client operation in seven
 is an `:ack`: the client picks a random acknowledged topic write (one without a
-TTL) and publishes an `ack` of it to `es.acks` for the consumer of that write's
+TTL and not a large payload) and publishes an `ack` of it to `es.acks` for the consumer of that write's
 topic. There are three fixed consumers, one per topic (`config/consumer-ids`).
 Another operation in seven is a `:positions`, a quick read of `es.consumers` from
 the catching-up node. After the final reads, every node also answers a final

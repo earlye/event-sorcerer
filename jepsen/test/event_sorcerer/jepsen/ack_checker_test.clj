@@ -12,7 +12,8 @@
 (defn ack-id [n] (format "00000000-0000-0000-0000-%012d" n))
 
 (defn ack-op
-  "A completed ack numbered `n` for `consumer`, at test time `t` seconds."
+  "An ack numbered `n` for `consumer`, of `type` (:ok, :fail or :info), at test time `t`
+  seconds."
   [n consumer type t]
   {:type type :f :ack :process 0 :time (* t sec)
    :value {:id (ack-id n) :acks "x" :consumer consumer :topic "t"}})
@@ -33,8 +34,13 @@
 
 (defn nemesis-op [f t] {:type :info :process :nemesis :f f :time (* t sec)})
 
-(def transfer [(nemesis-op :resume-follower 10) (nemesis-op :resume-follower 10)
-               (nemesis-op :heal-interrupt 20) (nemesis-op :heal-interrupt 20)])
+(def nemesis-ops [(nemesis-op :resume-follower 10) (nemesis-op :resume-follower 10)
+                  (nemesis-op :heal-interrupt 20) (nemesis-op :heal-interrupt 20)])
+
+(def transfer
+  "The nemesis operations of a transfer, and one quick read of the catching-up node that holds no
+  rows, so that it can never be a regression."
+  (conj nemesis-ops (poll "n1" {} 50 51)))
 
 (def agreed {c1 [5 0]})
 
@@ -157,6 +163,34 @@
     (is (= :unknown (:valid? (check [(ack-op 1 c1 :ok 12)
                                      (final-positions "n1" [1] agreed)
                                      (final-positions "n2" [1] agreed)]))))))
+
+(deftest is-unknown-when-no-quick-read-from-the-catching-up-node-succeeded
+  (let [out (check (into nemesis-ops [(ack-op 1 c1 :ok 12)
+                                      (final-positions "n1" [1] agreed)
+                                      (final-positions "n2" [1] agreed)]))]
+    (is (= :unknown (:valid? out)))
+    (is (zero? (:position-reads-from-target out)))))
+
+(deftest transfer-window-runs-from-the-first-start-to-the-grace-period-after-the-last-end
+  (testing "a wipe alone"
+    (is (= [(* 10 sec) (+ (* 10 sec) checker/transfer-grace-ns)]
+           (checker/transfer-window [(nemesis-op :wipe-rejoin 10)]))))
+  (testing "a lagging follower"
+    (is (= [(* 10 sec) (+ (* 20 sec) checker/transfer-grace-ns)]
+           (checker/transfer-window nemesis-ops))))
+  (testing "no nemesis operations"
+    (is (nil? (checker/transfer-window [(ack-op 1 c1 :ok 12)]))))
+  (testing "a nemesis operation without a time"
+    (is (nil? (checker/transfer-window [{:process :nemesis :f :resume-follower}])))))
+
+(deftest an-ack-at-either-edge-of-the-window-counts
+  (let [edge (fn [t] (:acks-during-transfer
+                      (check (into transfer [(ack-op 1 c1 :ok t)
+                                             (final-positions "n1" [1] agreed)
+                                             (final-positions "n2" [1] agreed)]))))]
+    (is (= 1 (edge 10)))
+    (is (= 1 (edge 35)))
+    (is (= 0 (edge 36)))))
 
 (deftest with-ack-checks-combines-verdicts
   (let [history (good-history)]
