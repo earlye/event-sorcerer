@@ -419,7 +419,7 @@ Options: `--scenario`, `--lag-fault`, `--interrupt`,
 `--scenario chain-purge` tests `events.evict_immediately`, the chain purge of
 `docs/adr/0008-chain-purge.md`. Like the checkpoint scenarios, it is the fifth
 argument of `just jepsen`. It cannot be combined with `--membership`: `just jepsen`
-exits 3 and the test throws. It also throws when `--faults` has none of `kill`,
+exits 3 before the test starts, and `lein run test` called directly throws. It also throws when `--faults` has none of `kill`,
 `pause` and `partition`, because no fault would run. Give it at least 120
 seconds, because each cycle below waits for its purge to complete.
 
@@ -427,13 +427,11 @@ seconds, because each cycle below waits for its purge to complete.
 just jepsen 180 3 partition,kill,pause off chain-purge
 ```
 
-**Can a client publish the request?** Yes. `POST /events/v1/:group` takes
-`events.evict_immediately` for `es.evict` as it takes any kind, because the `api`
-binary's default `--allowed-event-kinds` is `*` (`api/src/routes/event_kinds.rs`
-is only installed when the list is narrower) and the test passes no such flag. No
-change to the server or a test-only path was needed. A deployment that narrows the
-list would refuse the request with a 400, which the cycle records as a failed
-request, and the verdict would be `:unknown`.
+A client can publish the request. `POST /events/v1/:group` accepts
+`events.evict_immediately` for `es.evict` as it accepts any kind, because the `api`
+binary's default `--allowed-event-kinds` is `*` and the test passes no such flag. A
+deployment that narrows the list would refuse the request with a 400. The cycle
+records a failed request, and the verdict is `:unknown`.
 
 **The workload.** The usual writes (topic events and projection rows) keep
 running. On top of them, the nemesis runs purge cycles, one after another until
@@ -453,9 +451,8 @@ the time limit. Each cycle:
 
 The servers run with `--evict-interval PT0.5S` and `--evict-chunk-events 4`, so a
 purge takes three or more chunks and has a leader change or fault in the way.
-`--evict-interval` and `--evict-chunk-events` are test options too (`PT0.5S` and 4 are their defaults in this
-scenario, and the server's own defaults, PT1S and the TTL chunk size, apply in the
-others). The checkpoint policy keeps the server's defaults, so the log compaction
+Both are also test options. In this scenario they default to `PT0.5S` and 4. In the
+other scenarios the server's own defaults apply (PT1S and the TTL chunk size). The checkpoint policy keeps the server's defaults, so the log compaction
 that the test observes is the one that a purge asks for, not the policy's.
 
 **The faults.** One cycle for each fault, in this order, taken from `--faults`
@@ -512,9 +509,7 @@ never took effect in a cycle with an acknowledged request. A `lag-follower` cycl
 took effect only if the other nodes completed the purge while the follower was
 away, and a `restart-all` cycle only if it restarted the nodes.
 
-Options: `--scenario chain-purge`, `--chain-length`, `--evict-interval`,
-`--evict-chunk-events`, and `--faults` for the cycles above. Its unit tests are in
-`purge_checker_test.clj` and `purge_test.clj`.
+Unit tests: `purge_checker_test.clj` and `purge_test.clj`.
 
 ## Running it from CI
 
@@ -672,8 +667,7 @@ Still unverified:
   JSON shape of `snapshot` and `purged` in `/cluster/{group}/metrics`, the response
   body of `remove-voters`, whether a TTL-expired event disappears from topic reads,
   and the `jepsen.net` calls for partitions.
-- The chain-purge scenario has never been run, and it was written without a Clojure
-  toolchain. Unchecked: that `GET /topics/v1/:group/es.evict` can be read and lists
+- The chain-purge scenario has not been run against a cluster. Unchecked: that `GET /topics/v1/:group/es.evict` can be read and lists
   each part's `es-event-kind` and JSON body in the way that `parse-completions`
   expects, that a completion's `deleted` counts the root, which is what the
   `:completion-undercounts` check assumes, that a node that caught up from a

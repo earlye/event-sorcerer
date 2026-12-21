@@ -116,16 +116,16 @@
 (defn run-stubbed
   "Runs `purge/run-cycle!` for `fault` with every effect replaced by a recorder that adds
   [tag & args] to the atom `calls`, and returns the cycle's result. `opts` may hold :outcome, the
-  outcome of the purge request (default :acked), and :inject or :build, a replacement for the
-  stub of `inject!` or of `build-chain!`. The nodes are n1, n2 and n3. The fake `inject!` of a
+  outcome of the purge request (default :acked), and :inject, :build, :heal or :restart, a
+  replacement for the stub of `inject!`, `build-chain!`, `heal!` or `restart-all!`. The nodes are n1, n2 and n3. The fake `inject!` of a
   fault that has something to heal hits n1."
-  [calls fault {:keys [outcome inject build] :or {outcome :acked}}]
+  [calls fault {:keys [outcome inject build heal restart] :or {outcome :acked}}]
   (with-redefs [purge/inject!          (or inject
                                            (fn [_ f]
                                              (note! calls :inject f)
                                              (when-not (#{:none :restart-all} f)
                                                {:fault f :node "n1"})))
-                purge/heal!            (fn [_ s] (note! calls :heal (:fault s)))
+                purge/heal!            (or heal (fn [_ s] (note! calls :heal (:fault s))))
                 purge/build-chain!     (or build
                                            (fn [_ node _ _]
                                              (note! calls :build node)
@@ -137,7 +137,7 @@
                 purge/await-completion! (fn [_ nodes _]
                                           (note! calls :await (set nodes))
                                           {:node "n2" :deleted 1})
-                purge/restart-all!     (fn [_] (note! calls :restart))
+                purge/restart-all!     (or restart (fn [_] (note! calls :restart)))
                 config/sleep!          (fn [ms] (note! calls :sleep ms))]
     (purge/run-cycle! {:nodes ["n1" "n2" "n3"]} fault {:chain-length 3})))
 
@@ -201,6 +201,30 @@
     (is (re-find #"disk" (:error result)))
     (is (= [:inject :build :heal] (mapv first @calls)))
     (is (= [:heal :lag-follower] (last @calls)))))
+
+(deftest a-heal-that-throws-is-tried-again-after-the-cycle
+  (let [calls  (atom [])
+        heals  (atom 0)
+        result (run-stubbed calls :pause-leader
+                            {:heal (fn [_ s]
+                                     (note! calls :heal (:fault s))
+                                     (when (= 1 (swap! heals inc)) (throw (ex-info "stuck" {}))))})]
+    (is (re-find #"stuck" (:error result)))
+    (is (= 2 (count (filter #(= :heal (first %)) @calls))))
+    (is (not (contains? result :heal-error)) "the second heal succeeded")))
+
+(deftest a-heal-that-fails-twice-is-recorded
+  (let [calls  (atom [])
+        result (run-stubbed calls :pause-leader
+                            {:heal (fn [_ _] (note! calls :heal) (throw (ex-info "stuck" {})))})]
+    (is (re-find #"stuck" (:heal-error result)))))
+
+(deftest a-throwing-restart-all-is-recorded-and-the-nodes-are-not-marked-restarted
+  (let [calls  (atom [])
+        result (run-stubbed calls :restart-all
+                            {:restart (fn [_] (note! calls :restart) (throw (ex-info "no leader" {})))})]
+    (is (re-find #"no leader" (:error result)))
+    (is (not (contains? result :restarted-all?)))))
 
 (deftest a-build-that-throws-part-way-leaves-its-ids-in-the-cycle
   (let [calls  (atom [])

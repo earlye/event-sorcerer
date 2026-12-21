@@ -252,7 +252,8 @@
     :default false]
    [nil "--faults FAULTS" (str "Comma-separated faults. Any of: " fault-names ". "
                                "The checkpoint scenarios ignore this option, and chain-purge uses "
-                               "only kill, pause and partition, aimed at the leader.")
+                               "only kill, pause and partition, aimed at the leader, except that "
+                               "lag-follower pauses a follower and restart-all kills every node.")
     :default default-faults
     :parse-fn parse-faults
     :validate [#(and (seq %) (every? known-faults %)) (str "must be a list from: " fault-names)]]

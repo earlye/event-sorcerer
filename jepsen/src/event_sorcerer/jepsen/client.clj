@@ -277,9 +277,9 @@
   "A node's /cluster/{group}/eviction-cleanup map reduced to what the chain-purge check needs:
   {:purged-through :compact-through :staged-checkpoint :staging-stale? :cleanup-enabled? :settled?}.
   :settled? is true when nothing is staged or stale, the cleanup loop is on, and this node's log is
-  purged through `target`, the log index of the latest purge completion. `target` is nil when no
-  completion is known, and then any purged index will do. Without `target`, the node's own
-  compact_through is the target."
+  purged through `target`. `cleanup!` passes the highest compact_through that any node reports,
+  which is also what the checker uses. A nil `target` accepts any purged index. The 1-arity uses
+  the node's own compact_through as `target`."
   ([c] (summarize-cleanup c (:compact_through c)))
   ([c target]
    (let [purged (:purged_through c)]

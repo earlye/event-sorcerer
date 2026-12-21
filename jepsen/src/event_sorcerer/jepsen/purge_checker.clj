@@ -174,59 +174,59 @@
   result map."
   ([nodes history] (check-purge nodes history nil))
   ([nodes history faults]
-  (let [cs            (cycles history)
-        errors        (filter :error (all-cycles history))
-        acked-cycles  (filter acked-request? cs)
-        not-exercised (vec (remove (set (map :fault (filter took-effect? cs))) faults))
-        reads         (latest-by-node :read history)
-        cleanups      (latest-by-node :cleanup history)
-        missing-reads (vec (remove reads nodes))
-        missing-state (vec (remove cleanups nodes))
-        per-node      (into {}
-                            (for [n nodes
-                                  :when (contains? reads n)
-                                  :let [p (check-node cs (reads n))]
-                                  :when (seq p)]
-                              [n p]))
-        reference     (first (filter reads nodes))
-        chain-ids     (fn [n] (get-in reads [n :topics config/chain-topic] []))
-        diverged      (into {}
-                            (for [n nodes
-                                  :when (and (contains? reads n) reference (not= n reference))
-                                  :let [d (es-checker/first-difference (chain-ids reference)
-                                                                       (chain-ids n))]
-                                  :when d]
-                              [n d]))
-        disagree      (completion-disagreements cs reads)
-        compacts      (keep :compact-through (vals cleanups))
-        target        (when (seq compacts) (apply max compacts))
-        cleanup-bad   (if (seq acked-cycles) (cleanup-problems cleanups target) {})
-        violation?    (or (seq per-node) (seq diverged) (seq disagree) (seq cleanup-bad))]
-    {:valid?                            (cond violation? false
-                                              (empty? nodes) :unknown
-                                              (seq missing-reads) :unknown
-                                              (empty? acked-cycles) :unknown
-                                              (seq missing-state) :unknown
-                                              (nil? target) :unknown
-                                              (seq errors) :unknown
-                                              (seq not-exercised) :unknown
-                                              :else true)
-     :faults-not-exercised              not-exercised
-     :nodes-without-final-read          missing-reads
-     :nodes-without-cleanup-state       missing-state
-     :cycles                            (count cs)
-     :cycles-with-acknowledged-request  (count acked-cycles)
-     :acknowledged-by-fault             (frequencies (map :fault acked-cycles))
-     :completed-after-heal              (count (filter :completion acked-cycles))
-     :cycle-errors                      (es-checker/limited
-                                         (for [c errors]
-                                           (select-keys c [:fault :error])))
-     :compact-through-target            target
-     :per-node-problems                 per-node
-     :differs-from-first-node           diverged
-     :completion-differs                disagree
-     :cleanup-problems                  cleanup-bad
-     :cleanup                           cleanups})))
+    (let [cs            (cycles history)
+          errors        (filter (some-fn :error :heal-error) (all-cycles history))
+          acked-cycles  (filter acked-request? cs)
+          not-exercised (vec (remove (set (map :fault (filter took-effect? cs))) faults))
+          reads         (latest-by-node :read history)
+          cleanups      (latest-by-node :cleanup history)
+          missing-reads (vec (remove reads nodes))
+          missing-state (vec (remove cleanups nodes))
+          per-node      (into {}
+                              (for [n nodes
+                                    :when (contains? reads n)
+                                    :let [p (check-node cs (reads n))]
+                                    :when (seq p)]
+                                [n p]))
+          reference     (first (filter reads nodes))
+          chain-ids     (fn [n] (get-in reads [n :topics config/chain-topic] []))
+          diverged      (into {}
+                              (for [n nodes
+                                    :when (and (contains? reads n) reference (not= n reference))
+                                    :let [d (es-checker/first-difference (chain-ids reference)
+                                                                         (chain-ids n))]
+                                    :when d]
+                                [n d]))
+          disagree      (completion-disagreements cs reads)
+          compacts      (keep :compact-through (vals cleanups))
+          target        (when (seq compacts) (apply max compacts))
+          cleanup-bad   (if (seq acked-cycles) (cleanup-problems cleanups target) {})
+          violation?    (or (seq per-node) (seq diverged) (seq disagree) (seq cleanup-bad))]
+      {:valid?                            (cond violation? false
+                                                (empty? nodes) :unknown
+                                                (seq missing-reads) :unknown
+                                                (empty? acked-cycles) :unknown
+                                                (seq missing-state) :unknown
+                                                (nil? target) :unknown
+                                                (seq errors) :unknown
+                                                (seq not-exercised) :unknown
+                                                :else true)
+       :faults-not-exercised              not-exercised
+       :nodes-without-final-read          missing-reads
+       :nodes-without-cleanup-state       missing-state
+       :cycles                            (count cs)
+       :cycles-with-acknowledged-request  (count acked-cycles)
+       :acknowledged-by-fault             (frequencies (map :fault acked-cycles))
+       :completed-after-heal              (count (filter :completion acked-cycles))
+       :cycle-errors                      (es-checker/limited
+                                           (for [c errors]
+                                             (select-keys c [:fault :error :heal-error])))
+       :compact-through-target            target
+       :per-node-problems                 per-node
+       :differs-from-first-node           diverged
+       :completion-differs                disagree
+       :cleanup-problems                  cleanup-bad
+       :cleanup                           cleanups})))
 
 (defn checker
   "A jepsen.checker/Checker for the checks above. `faults` is what `check-purge` takes."

@@ -104,37 +104,36 @@
   caller whose build throws part-way still knows what may be on the cluster."
   ([test node chain-length] (build-chain! test node chain-length nil))
   ([test node chain-length attempted*]
-  (let [root-id (new-id)
-        write!  (fn [id links]
-                  (when attempted* (swap! attempted* conj id))
-                  (acked? (publish! test node (cond-> {:topic config/chain-topic
-                                                       :id    id
-                                                       :kind  chain-kind}
-                                                links (assoc :links links)))))]
-    (if-not (write! root-id nil)
-      {:root root-id :root-acked? false :attempted [root-id] :members-acked [] :decoys-acked []}
-      (let [[members attempted]
-            (reduce (fn [[acked attempted] _]
-                      (let [id (new-id)
-                            ok? (write! id {config/chain-link (pick-target acked)})]
-                        [(cond-> acked ok? (conj id)) (conj attempted id)]))
-                    [[root-id] [root-id]]
-                    (range chain-length))
-            plain-id  (new-id)
-            plain?    (write! plain-id nil)
-            audit-id  (new-id)
-            audit?    (write! audit-id {config/decoy-link root-id})
-            under-id  (new-id)
-            under?    (and plain? (write! under-id {config/chain-link plain-id}))]
-        {:root          root-id
-         :root-acked?   true
-         :attempted     (cond-> (conj attempted plain-id audit-id)
-                          plain? (conj under-id))
-         :members-acked members
-         :decoys-acked  (cond-> []
-                          plain? (conj plain-id)
-                          audit? (conj audit-id)
-                          under? (conj under-id))})))))
+   (let [attempted (or attempted* (atom []))
+         root-id   (new-id)
+         write!    (fn [id links]
+                     (swap! attempted conj id)
+                     (acked? (publish! test node (cond-> {:topic config/chain-topic
+                                                          :id    id
+                                                          :kind  chain-kind}
+                                                   links (assoc :links links)))))]
+     (if-not (write! root-id nil)
+       {:root root-id :root-acked? false :attempted @attempted :members-acked [] :decoys-acked []}
+       (let [members   (reduce (fn [acked _]
+                                 (let [id (new-id)]
+                                   (cond-> acked
+                                     (write! id {config/chain-link (pick-target acked)}) (conj id))))
+                               [root-id]
+                               (range chain-length))
+             plain-id  (new-id)
+             plain?    (write! plain-id nil)
+             audit-id  (new-id)
+             audit?    (write! audit-id {config/decoy-link root-id})
+             under-id  (new-id)
+             under?    (and plain? (write! under-id {config/chain-link plain-id}))]
+         {:root          root-id
+          :root-acked?   true
+          :attempted     @attempted
+          :members-acked members
+          :decoys-acked  (cond-> []
+                           plain? (conj plain-id)
+                           audit? (conj audit-id)
+                           under? (conj under-id))})))))
 
 (defn request-purge!
   "Publishes `events.evict_immediately` for the chain at `root-id`, through `node`. Returns
@@ -174,25 +173,6 @@
   (es-db/on-node! test node #(db/pause! (:db test) test node))
   (catch-up/await-responding! node false))
 
-(defn inject!
-  "Puts `fault` in place and returns what `heal!` needs, or nil for a fault that has nothing to
-  heal."
-  [test fault]
-  (case fault
-    (:none :restart-all) nil
-    :kill-leader      (let [leader (leader! test)]
-                        (es-db/on-node! test leader es-db/kill-node!)
-                        {:fault fault :node leader})
-    :pause-leader     (let [leader (leader! test)]
-                        (pause! test leader)
-                        {:fault fault :node leader})
-    :partition-leader (let [leader (leader! test)]
-                        (catch-up/isolate! test leader)
-                        {:fault fault :node leader})
-    :lag-follower     (let [node (catch-up/random-follower test)]
-                        (pause! test node)
-                        {:fault fault :node node})))
-
 (defn heal!
   "Undoes what `inject!` returned."
   [test {:keys [fault node]}]
@@ -201,6 +181,32 @@
     (:pause-leader :lag-follower)  (do (es-db/on-node! test node #(db/resume! (:db test) test node))
                                        (catch-up/await-responding! node true))
     :partition-leader              (net/heal! (:net test) test)))
+
+(defn inject!
+  "Puts `fault` in place and returns what `heal!` needs, or nil for a fault that has nothing to
+  heal. When putting the fault in place throws part-way, heals what was done and rethrows."
+  [test fault]
+  (let [in-place (fn [node f]
+                   (try (f)
+                        (catch Exception e
+                          (try (heal! test {:fault fault :node node})
+                               (catch Exception h
+                                 (warn h "could not heal the part of" fault "that was in place")))
+                          (throw e))))]
+    (case fault
+      (:none :restart-all) nil
+      :kill-leader      (let [leader (leader! test)]
+                          (in-place leader #(es-db/on-node! test leader es-db/kill-node!))
+                          {:fault fault :node leader})
+      :pause-leader     (let [leader (leader! test)]
+                          (in-place leader #(pause! test leader))
+                          {:fault fault :node leader})
+      :partition-leader (let [leader (leader! test)]
+                          (in-place leader #(catch-up/isolate! test leader))
+                          {:fault fault :node leader})
+      :lag-follower     (let [node (catch-up/random-follower test)]
+                          (in-place node #(pause! test node))
+                          {:fault fault :node node}))))
 
 (defn restart-all!
   "Kills every node, starts every node again, and waits for a leader."
@@ -269,7 +275,9 @@
                          :decoys-acked  []}})))
       (finally
         (try (heal-now!)
-             (catch Exception e (warn e "could not heal after the" fault "cycle")))))
+             (catch Exception e
+               (warn e "could not heal after the" fault "cycle")
+               (add! {:heal-error (str e)})))))
     (info "chain-purge cycle" fault "done:" (select-keys @acc [:request :completion :error]))
     @acc))
 
