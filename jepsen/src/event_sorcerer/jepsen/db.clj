@@ -48,6 +48,26 @@
 (defn peer-url [node]
   (str (http/base-url node config/port) "/raft"))
 
+(defn scenario-flags
+  "Flags that the test options set. Each is left out when its option is nil, so a run without these
+  options starts the server with no extra flags. :checkpoint-every-entries and
+  :checkpoint-keep-entries make the log compact after a few dozen writes; :ttl-interval makes the
+  TTL eviction pass run often enough for a short TTL to expire. :ttl-interval also applies to the
+  safety scenario when `--ttl-fraction` is above zero."
+  [test]
+  (concat
+   (when-let [n (:checkpoint-every-entries test)]
+     ["--checkpoint-every-entries" (str n)])
+   (when-let [n (:checkpoint-keep-entries test)]
+     ["--checkpoint-keep-entries" (str n)])
+   (when-let [interval (:ttl-interval test)]
+     ["--ttl-interval" interval])))
+
+(defn cluster-url
+  "The URL of /cluster/{group}/`suffix` on `node`."
+  [node suffix]
+  (str (http/base-url node config/port) "/cluster/" config/group "/" suffix))
+
 (defn initial-flags
   "The starting flags of every node, as a map of node to {:bootstrap? :peers :hold?}. Every node
   lists the voters other than itself as peers, so a spare, which is not a voter, lists them all.
@@ -71,7 +91,9 @@
   [test node f & args]
   (apply swap! (:node-flags test) update node f args))
 
-(defn flags [test node]
+(defn flags
+  "The api flags for `node`: the node's entry in :node-flags, then the scenario flags."
+  [test node]
   (let [{:keys [bootstrap? peers]} (node-flags test node)]
     (concat
      ["--storage-root" data-dir
@@ -79,12 +101,33 @@
       "--max-bundle-bytes" (str config/max-bundle-bytes)
       "--group" (str config/group ":" (str/join "," (map peer-url peers)))]
      (when bootstrap?
-       ["--bootstrap-group" (str config/group "=" bundle-path)]))))
+       ["--bootstrap-group" (str config/group "=" bundle-path)])
+     (scenario-flags test))))
 
 (defn metrics
   "This node's /cluster/{group}/metrics as a map, or nil if the node does not answer."
   [node]
-  (http/get-json (str (http/base-url node config/port) "/cluster/" config/group "/metrics") 2000))
+  (http/get-json (cluster-url node "metrics") 2000))
+
+(defn log-index
+  "The index of a log id as /cluster/{group}/metrics reports it, such as its :snapshot or :purged,
+  or nil when the log id is null."
+  [log-id]
+  (:index log-id))
+
+(defn staged-checkpoint
+  "The checkpoint that `node` is receiving, from /cluster/{group}/eviction-cleanup, or nil when it
+  has none staged or does not answer."
+  [node]
+  (:staged_checkpoint (http/get-json (cluster-url node "eviction-cleanup") 1000)))
+
+(defn leader-node
+  "The first of `candidates` that reports itself leader, or nil."
+  [candidates]
+  (->> candidates
+       (pmap (fn [node] (when (= "Leader" (:state (metrics node))) node)))
+       (remove nil?)
+       first))
 
 (defn await-leader!
   "Blocks until `node` reports a leader for the group, or throws after `timeout-ms`."
@@ -142,6 +185,16 @@
 (defn kill-node! []
   (signal! :-9)
   (c/exec :rm :-f pidfile))
+
+(defn on-node!
+  "Runs `f`, a function of no arguments, on `node` over SSH."
+  [test node f]
+  (c/on-nodes test [node] (fn [_ _] (f))))
+
+(defn others
+  "The nodes of `test` other than `node`."
+  [test node]
+  (remove #{node} (:nodes test)))
 
 (defn wipe-data!
   "Deletes the node's storage. Stop the node first."

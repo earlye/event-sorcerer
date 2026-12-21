@@ -16,6 +16,15 @@
 
   An id that a node returns but that no client ever tried to publish is also a failure.
 
+  A write that carried a TTL may be missing, as long as every node agrees: such an id is exempt
+  from check 1, is dropped before check 2, and must be present on all nodes or on none.
+
+  The checkpoint scenarios add two checks. Every successful :peek, a read taken mid-run from the
+  node that is catching up, must show no duplicate id and no id that no client tried to publish.
+  And the run only counts if each node that fell behind or was wiped ended with a checkpoint
+  installed (see `checkpoint-installed`), and at least one successful :peek came from such a node;
+  otherwise the result is :unknown.
+
   The result is :unknown, not valid, when some node has no final read to check, when no write was
   acknowledged, or when the share of writes that were not acknowledged (failed or indeterminate)
   exceeds `max-unacknowledged-share`. Checks 1 to 3 require nothing of a write that was not
@@ -45,6 +54,77 @@
 
 (defn- limited [xs] (vec (take 20 xs)))
 
+(defn- attempted-write-ids
+  "The ids of every write that a client tried to publish."
+  [history]
+  (into #{}
+        (comp (filter #(and (= :write (:f %)) (invoke? %)))
+              (map (comp :id :value)))
+        history))
+
+(defn expirable-ids
+  "The ids of the writes that asked for a TTL, which the cluster may have expired by the final
+  reads."
+  [history]
+  (into #{}
+        (comp (filter #(and (= :write (:f %)) (invoke? %)))
+              (keep (fn [op] (when (:ttl (:value op)) (:id (:value op))))))
+        history))
+
+(defn expiry-mismatches
+  "The ids in `expirable` that some nodes hold and others do not, sorted. Expiry is driven by the
+  log, so every node must agree on it. `seqs` is a map of node to the ids that it read."
+  [expirable seqs]
+  (let [held (map (fn [[_ ids]] (set/intersection expirable (set ids))) seqs)]
+    (if (empty? held)
+      []
+      (vec (sort (set/difference (apply set/union held) (apply set/intersection held)))))))
+
+(defn peek-violations
+  "Checks the successful :peek reads, which a client took from the catching-up node mid-run: a
+  topic must not list an id twice or list an id that no client tried to publish. Nothing else is
+  checked, because a mid-run read can legitimately lag. Returns {:peeks :problems}, where
+  :problems has one map per bad topic read."
+  [attempted-ids history]
+  (let [peeks (filter #(and (= :peek (:f %)) (ok? %)) history)]
+    {:peeks    (count peeks)
+     :problems (vec (for [op                 peeks
+                          [topic ids]        (:topics (:value op))
+                          :let [dups       (duplicates ids)
+                                unexpected (remove attempted-ids ids)]
+                          :when (or (seq dups) (seq unexpected))]
+                      {:node       (:node (:value op))
+                       :topic      topic
+                       :duplicated (limited dups)
+                       :unexpected (limited unexpected)}))}))
+
+(defn checkpoint-targets
+  "The nodes that the nemesis made fall behind or wiped, as {:node :fell-behind-index
+  :leader-purged}, taken from the completed :resume-follower and :wipe-rejoin operations.
+  :fell-behind-index is the last log index that the node had applied (-1 for a wiped node), and
+  :leader-purged is how far the leader's log had been compacted when the node came back."
+  [history]
+  (->> history
+       (filter #(and (= :nemesis (:process %))
+                     (#{:resume-follower :wipe-rejoin} (:f %))
+                     (:node (:value %))))
+       (mapv :value)))
+
+(defn checkpoint-installed
+  "For each of `targets` (see `checkpoint-targets`), whether the log can no longer have served it
+  and it holds a checkpoint. That needs the leader's log compacted past where the node stopped,
+  so catching up from the log was impossible, and the node itself reporting a checkpoint and a
+  purge past that point. `final-metrics` maps a node to its {:snapshot :purged} indexes after the
+  last heal. Returns one map per target with :installed? set."
+  [targets final-metrics]
+  (vec (for [{:keys [node fell-behind-index leader-purged] :as target} targets
+             :let [{:keys [snapshot purged]} (get final-metrics node)
+                   past? (fn [index] (and (some? index) (> index fell-behind-index)))]]
+         (assoc target
+                :snapshot snapshot
+                :purged purged
+                :installed? (boolean (and (some? snapshot) (past? purged) (past? leader-purged)))))))
+
 (def default-max-unacknowledged-share
   "Faults make some writes fail or time out, and that is expected. A run where more than this share
   of writes ended that way is reported as :unknown."
@@ -59,9 +139,9 @@
   ([nodes topics history large-payloads? max-unacknowledged-share]
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
+        expirable      (expirable-ids history)
         attempted-ids  (into (membership/probe-ids (membership/steps history))
-                             (comp (filter invoke?) (map (comp :id :value)))
-                             writes)
+                             (attempted-write-ids history))
         acked-by-topic (reduce (fn [m op] (update m (:topic (:value op)) (fnil conj #{}) (:id (:value op))))
                                {} acked)
         sizes          (into {} (comp (filter invoke?) (map :value)
@@ -108,7 +188,7 @@
                      acked-ids (get acked-by-topic topic #{})
                      reference (first (vals seqs))
                      lost      (into {} (for [[n ids] seqs
-                                              :let [gone (set/difference acked-ids (set ids))]
+                                              :let [gone (set/difference acked-ids expirable (set ids))]
                                               :when (seq gone)]
                                           [n (limited (sort gone))]))
                      dups      (into {} (for [[n ids] seqs :let [d (duplicates ids)] :when (seq d)]
@@ -130,12 +210,15 @@
                                                            {:id id :expected want :read got})]
                                               :when (seq bad)]
                                           [n (limited bad)]))
+                     kept      (fn [ids] (vec (remove expirable ids)))
                      diverged  (into {} (for [[n ids] seqs
-                                              :let [d (first-difference reference ids)]
+                                              :let [d (first-difference (kept reference) (kept ids))]
                                               :when d]
-                                          [n d]))]
+                                          [n d]))
+                     expiry-gaps (expiry-mismatches expirable seqs)]
                  [topic {:valid?          (and (empty? lost) (empty? dups)
                                                (empty? unexpected) (empty? diverged)
+                                               (empty? expiry-gaps)
                                                (empty? over-applied) (empty? corrupted))
                          :entries         (into {} (for [[n ids] seqs] [n (count ids)]))
                          :acked           (count acked-ids)
@@ -144,7 +227,8 @@
                          :unexpected      unexpected
                          :over-limit-applied over-applied
                          :corrupted       corrupted
-                         :differs-from-first-node diverged}])))
+                         :differs-from-first-node diverged
+                         :expired-on-some-nodes-only expiry-gaps}])))
         topic-valid?   (and (every? :valid? (vals per-topic)) (empty? over-limit-acked)
                             (or (not large-payloads?)
                                 (and (empty? over-limit-bad) (empty? in-limit-refused))))
@@ -184,20 +268,56 @@
      :retried-then-acknowledged retried-acked
      :topics                per-topic})))
 
+(defn final-metrics
+  "Each node's {:snapshot :purged :last-applied} from the :metrics operations after the last heal,
+  as a map of node to that map."
+  [history]
+  (->> history
+       (filter #(and (= :metrics (:f %)) (ok? %)))
+       (reduce (fn [m op] (assoc m (:node (:value op)) (:value op))) {})))
+
+(defn with-checkpoint-checks
+  "Adds the checkpoint scenarios' checks to `result`, the result of `check-history`: the :peeks
+  verdict and the :checkpoint precondition. A failed peek makes the run invalid. A run that
+  passes the other checks is :unknown unless every node that fell behind or was wiped shows an
+  installed checkpoint, and at least one successful :peek came from such a node after the nemesis
+  had named it (the peek's :target? is true), so it never passes without having covered
+  catch-up."
+  [result history]
+  (let [peeks        (peek-violations (attempted-write-ids history) history)
+        targets      (checkpoint-installed (checkpoint-targets history) (final-metrics history))
+        installed?   (boolean (and (seq targets) (every? :installed? targets)))
+        target-nodes (set (map :node targets))
+        peeked?      (boolean (some #(and (= :peek (:f %)) (ok? %)
+                                          (:target? (:value %))
+                                          (target-nodes (:node (:value %))))
+                                    history))]
+    (assoc result
+           :peeks (assoc peeks :valid? (empty? (:problems peeks)) :from-target? peeked?)
+           :checkpoint {:installed? installed? :targets targets}
+           :valid? (cond (false? (:valid? result)) false
+                         (seq (:problems peeks)) false
+                         (not installed?) :unknown
+                         (not peeked?) :unknown
+                         :else (:valid? result)))))
+
 (defn checker
   "A jepsen.checker/Checker for the checks above. `large-payloads?` is the test's --large-payloads
   flag. The threshold comes from the test's :max-unacknowledged-share option. In membership mode
   the final reads are required only from the voters that the last metrics poll shows, because a
-  node that was removed, or never joined, holds
-  no promise about the writes."
-  [topics large-payloads?]
-  (reify checker/Checker
-    (check [_ test history _opts]
-      (check-history (if (:membership? test)
-                       (membership/final-member-hosts (:nodes test) history)
-                       (:nodes test))
-                     topics history large-payloads?
-                     (get test :max-unacknowledged-share default-max-unacknowledged-share)))))
+  node that was removed, or never joined, holds no promise about the writes. With
+  :require-checkpoint? the checkpoint scenarios' checks apply too."
+  ([topics large-payloads?] (checker topics large-payloads? {}))
+  ([topics large-payloads? {:keys [require-checkpoint?]}]
+   (reify checker/Checker
+     (check [_ test history _opts]
+       (cond-> (check-history (if (:membership? test)
+                                (membership/final-member-hosts (:nodes test) history)
+                                (:nodes test))
+                              topics history large-payloads?
+                              (get test :max-unacknowledged-share
+                                   default-max-unacknowledged-share))
+         require-checkpoint? (with-checkpoint-checks history))))))
 
 (def heal-fs "The nemesis operations that heal a partition." #{:stop-partition :stop-shape})
 

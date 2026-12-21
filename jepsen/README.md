@@ -259,7 +259,8 @@ docker compose -f jepsen/docker-compose.yml exec control lein run test --help
 ```
 
 The options that this project adds are `--node-count`, `--membership`, `--faults`,
-`--nemesis-interval`, `--rate`, `--settle-time` and `--large-payloads`.
+`--nemesis-interval`, `--rate`, `--settle-time`, `--large-payloads` and the scenario options in the
+next section.
 
 ### Large payloads
 
@@ -310,6 +311,94 @@ healthy run without them points at that issue.
 
 Without the flag, the default run sends the same writes as before. Only the node
 limit (`--max-bundle-bytes`) and the final-read timeout changed.
+
+## Checkpoint catch-up scenarios
+
+The default scenario, `safety`, is the run described above. Two more scenarios
+test a member that has to catch up from a checkpoint instead of from the log.
+They need a longer run, so give them at least 60 seconds. The scenario is the
+fifth argument of `just jepsen`, after the node count, the faults and the
+membership switch (`on` or `off`). The checkpoint scenarios ignore the faults,
+because the nemesis supplies its own. They also cannot be combined with
+membership mode: `just jepsen` exits 3 with `membership on` and a checkpoint
+scenario, and `--membership` with `--scenario checkpoint-lag` or
+`checkpoint-wipe` throws an error when the test starts. The wipe in
+`checkpoint-wipe` is a single scripted rejoin, not the randomized membership
+changes of membership mode.
+
+```sh
+just jepsen 90 3 partition,kill,pause off checkpoint-lag    # a follower falls behind, then the transfer is interrupted
+just jepsen 90 3 partition,kill,pause off checkpoint-wipe   # a node is wiped and rejoins as a new member
+```
+
+On the command line of the test, the two choices are independent options:
+`--membership` and `--scenario NAME` (`safety` by default).
+
+Both start the servers with `--checkpoint-every-entries 50` and
+`--checkpoint-keep-entries 0` (the `api` flags; their defaults are 5000 and
+1000). At the default 20 writes per second, the default policy would not
+compact the log in a run shorter than about four minutes (5000 writes at 20 per
+second), and a follower would catch up from the log.
+
+**checkpoint-lag.** The nemesis picks a follower and pauses it with SIGSTOP (or
+partitions it, with `--lag-fault partition`). It keeps writing for about twice
+as long as it takes to write `every + keep` entries at the `--rate` of
+operations per second (about 0.8 of them writes when peeks are on), so that the leader compacts
+its log past the follower, and then brings the follower back. It then polls the
+follower's `/cluster/{group}/eviction-cleanup` for a staged checkpoint, which
+means that a transfer is under way, and interrupts the transfer by killing the
+leader (the default) or by partitioning the follower from the leader
+(`--interrupt partition`; `--interrupt none` skips it). If no transfer shows up
+within 15 seconds, it interrupts about 16 seconds after the follower resumed
+(the 15-second wait plus 1 second). The
+polling interval is 25 ms and a small checkpoint may finish between two polls,
+so the history records `:transfer-seen?` for the interruption. A run in which
+that is false waited for the fallback delay instead. That includes a poll that
+got no answer from the endpoint. With `--interrupt partition`, the partition was
+then applied at the fallback delay.
+
+**checkpoint-wipe.** After the leader has compacted its log, the nemesis wipes
+a follower's data. The sequence is in `catch_up.clj`, function `wipe-and-rejoin!`,
+and follows `dev-cluster/tmprocs.yml`: stop the node and delete `/opt/es/data`,
+`remove-voters` with its old id, start it (n1 without `--bootstrap-group`), read
+its new id, `add-learner`, `promote-learners`. It never calls `init`. It uses the
+same helpers as the membership mode wipe-and-rejoin scenario in `membership.clj`
+(`stop-and-wipe!`, `restart-fresh!` and `call!`), so a request follows redirects
+and retries in the same way.
+
+**Reads during the transfer.** In both scenarios, one client operation in five
+is a `:peek`: one quick read of every topic from the node that is catching up.
+A peek counts only from the moment that the node starts catching up: when the
+lagging follower resumes (or the partition heals), or when the wiped node's old
+process has been killed. Before that, peeks go to the client's own node. They
+still get the duplicate and unknown-id checks, but they do not satisfy the
+requirement that a peek was taken from the catching-up node.
+The checker looks at the peeks that succeeded, and fails the run if a topic lists
+an id twice or lists an id that no client tried to publish. It does not compare
+a peek with the final state, because a read in the middle of a transfer may
+legitimately lag.
+
+**TTL.** `--ttl-fraction F` gives that fraction of writes an `es-ttl` of
+`--ttl-seconds` (default 20, kept above the client's 15 second write deadline).
+The servers then run their TTL pass every second. The checkpoint scenarios
+default to a fraction of 0.1; `safety` defaults to 0. The checker lets an
+expired id be missing, but requires every node to agree: an id with a TTL must
+be present on all nodes or on none. Ids with a TTL are left out when the
+sequences of ids are compared between nodes.
+
+**The checkpoint precondition.** After the final reads, each node reports
+`snapshot` and `purged` from `/cluster/{group}/metrics`. A run that passes the
+other checks is `UNKNOWN` unless, for every node that fell behind or was wiped, the leader's `purged`
+index at the time of the resume was past the index that the node had applied,
+and the node ends with a non-null `snapshot` and a `purged` past that index.
+`results.edn` lists each target under `:checkpoint`. The metrics cannot tell a
+checkpoint that arrived from the leader from one that the node took itself, so
+the condition that the leader had compacted past the node is what rules out
+catching up from the log.
+
+Options: `--scenario`, `--lag-fault`, `--interrupt`,
+`--checkpoint-every-entries`, `--checkpoint-keep-entries`, `--ttl-fraction`,
+`--ttl-seconds`. Run `lein run test --help` for the details.
 
 ## Running it from CI
 
@@ -463,6 +552,10 @@ Things that the runs found and that you may meet again:
 
 Still unverified:
 
+- The checkpoint scenarios have never been run. These assumptions are unchecked: the
+  JSON shape of `snapshot` and `purged` in `/cluster/{group}/metrics`, the response
+  body of `remove-voters`, whether a TTL-expired event disappears from topic reads,
+  and the `jepsen.net` calls for partitions.
 - The timeouts in `membership.clj` and the convergence window in
   `membership_checker.clj` have not been tuned against a real run. Whether a
   spare that starts with `--group` and the voters as peers answers its metrics
