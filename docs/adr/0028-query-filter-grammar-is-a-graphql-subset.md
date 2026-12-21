@@ -120,8 +120,11 @@ reverse, because clients write queries in it.
 ## Consequences
 
 - **Hyphenated names are not queryable as written.** GraphQL names are
-  `[_A-Za-z][_0-9A-Za-z]*`, so `event-kind` becomes `event_kind` in
-  queries. The mapping is decided in the wiring issue.
+  `[_A-Za-z][_0-9A-Za-z]*`, so every `-` in an entry's key becomes `_`
+  in queries, and nothing else changes: `es-event-kind` is
+  `es_event_kind`. Two keys of one object that map to the same name are
+  both hidden from the query, with a warning (`vision.md`, What a query
+  sees). `api` does this, not the query crate.
 - **A field whose name starts with `_` cannot be filtered by name**,
   because a key that starts with `_` is read as an operator.
 - **Quantifiers make the common array questions longer to write**,
