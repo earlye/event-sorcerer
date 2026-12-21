@@ -40,6 +40,8 @@ use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::EventSorcererNode;
 
+use crate::query::QueryLanguage;
+
 pub(crate) use events::message_from_request;
 
 /// Where this instance mounts `event_sorcerer_sdk::raft_router`'s peer-RPC routes by default. Purely
@@ -205,6 +207,9 @@ impl FromRequestParts<Groups> for GroupNode {
 ///
 /// `ws_until_grace` is how long past a time `until` a WebSocket subscription waits for an event
 /// stamped after it before it ends anyway; [`DEFAULT_WS_UNTIL_GRACE`] is the default.
+///
+/// This installs [`default_query_language`](crate::query::default_query_language) for entry
+/// filtering and selection; [`router_with_query_language`] takes another.
 pub fn router(
     groups: Groups,
     raft_prefix: &str,
@@ -213,16 +218,39 @@ pub fn router(
     subscription_lag_limit: u64,
     ws_until_grace: Duration,
 ) -> Router {
+    router_with_query_language(
+        groups,
+        raft_prefix,
+        max_bundle_bytes,
+        event_kinds,
+        subscription_lag_limit,
+        ws_until_grace,
+        crate::query::default_query_language(),
+    )
+}
+
+/// [`router`] with `query_language` as the language that filters and selects entries on the topic
+/// reads and the WebSocket `subscribe` (see [`crate::query`]).
+pub fn router_with_query_language(
+    groups: Groups,
+    raft_prefix: &str,
+    max_bundle_bytes: Option<usize>,
+    event_kinds: Option<EventKindAllowList>,
+    subscription_lag_limit: u64,
+    ws_until_grace: Duration,
+    query_language: Arc<dyn QueryLanguage>,
+) -> Router {
     let event_kinds = event_kinds.map(Arc::new);
     let mut app = Router::new()
         .merge(admin::router())
         .merge(events::router(max_bundle_bytes, event_kinds.clone()))
-        .merge(topics::router())
+        .merge(topics::router(query_language.clone()))
         .merge(ws::router(
             max_bundle_bytes,
             event_kinds,
             subscription_lag_limit,
             ws_until_grace,
+            query_language,
         ))
         .with_state(groups.clone());
     for node in groups.nodes() {

@@ -1738,11 +1738,8 @@ language instead
 (`docs/adr/0028-query-filter-grammar-is-a-graphql-subset.md`). The
 query parameter names `q` and `gql` below are the default
 implementation's, not the API's. The API's own names (`since`,
-`until`, `length`) stay reserved. The `api` side, a trait that the
-default implementation fills in, how a hyphenated name such as
-`es-event-kind` maps onto a GraphQL name such as `event_kind`, and
-the `400` for a bad query are specified in
-`issues/issue-01a27a79-2da1-70ae-9135-957fe68450ec-wire-query-filter-into-endpoints.md`.
+`until`, `length`, `after`) stay reserved. The `api` side is described
+under **The API side**, below.
 
 **Two forms.** `?q=` takes the text after the root field name, parsed
 as `entries` followed by that text:
@@ -1755,7 +1752,8 @@ as `entries` followed by that text:
 id name } }`, restricted for now to what `q` can express. A subscribe
 filter uses the same two forms. A single-entry read takes a selection
 set only. GraphQL names are `[_A-Za-z][_0-9A-Za-z]*`, so a query
-names `event_kind`, never `event-kind`.
+names `es_event_kind`, never `es-event-kind` (see **What a query
+sees**, below).
 
 **Filtering.** `where:` takes an object. A bare `{status: "open"}` means
 `_eq`, and several keys in one object mean AND. The operators are
@@ -1808,6 +1806,52 @@ entry is evaluated.
 the text is at most 8 KiB, nesting is at most 8 levels deep, one
 `where` has at most 64 operators, and an `_in` or `_nin` list has at
 most 1,000 values.
+
+**The API side.** `api` knows no query language. It defines a trait,
+`QueryLanguage`, whose `build_query` takes a request's raw query string
+(what follows `?` on a read, or the `es-meta-query` header of a
+WebSocket `subscribe`) and returns no query, a compiled query, or a
+refusal. The compiled query has `matches` and `select`, each of which
+returns its result and a list of warning texts. The implementation
+finds and decodes its own parameters, so `q` and `gql` belong to the
+default one. The default implementation is a thin adapter to
+`event-sorcerer-query-graphql`, behind the cargo feature `query-graphql`
+(on by default). A fork that turns the feature off does not compile the
+GraphQL parser, and passes its own `QueryLanguage` to
+`routes::router_with_query_language`, which `main` calls with
+`query::default_query_language()`. The API's own parameters are
+reserved: an implementation ignores them, and the routes never reject a
+parameter only because they do not know it, since it may belong to the
+implementation. A bad query is a `400` before any entry is evaluated,
+or an `error` with code `rejected` on a WebSocket `subscribe`, whichever
+language is installed.
+
+- A **collection read** (`GET /topics/v1/{group}/{topic}`) keeps the
+  entries that match, and replaces each one's body with the selection,
+  as JSON with `Content-Type: application/json`. Their other headers
+  are unchanged. `length` and `after` bound what is read before the
+  filter runs, so a filtered page can hold fewer than `length` entries.
+- A **single-entry read** applies the selection only. A filter on it is
+  a `400`.
+- Each distinct warning is one `es-query-warning` header
+  (percent-encoded, at most 32, then one header that counts the rest) on
+  an HTTP response, and on each WebSocket document that carries an
+  entry. A WebSocket subscription cannot report the warnings of an event
+  that it does not deliver.
+
+**What a query sees.** A query is evaluated against one JSON object per
+entry: the entry's envelope headers, each as a string (`es-event-kind`,
+`es-id`, `content-type`, and so on), and, when the body is a JSON
+object, the body's fields. A body that is not a JSON object adds no
+fields. GraphQL names cannot hold a hyphen, so every key at every depth
+(inside arrays too) has each `-` replaced by `_` and nothing else:
+`es-event-kind` is `es_event_kind` and `content-type` is
+`content_type`. The mapping is the same for header names and for
+projection field names, and selected output uses the mapped names.
+Two keys of one object can map to the same name, such as `a-b` and
+`a_b`, or a body field `es_id` and the header `es-id`. The query then
+sees neither: it treats both as missing, and the response carries an
+`es-query-warning` that names the keys and where they are.
 
 ### In-process BFF plugins: ad-hoc read composition, opt-in and trust-scoped
 
@@ -2182,12 +2226,23 @@ protocol
 
 **Filtering reuses the Projections API's selection-set syntax
 (`c745`), not a new grammar**: a subscription's filter is the same
-GraphQL-selection-set-derived expression (`entries(where: {event_kind:
-"foo"})`) that the default query language's `q` and `gql` parameters
-take for collection filtering on `GET /topics/v1/{group}/{topic}` for
-a projection type. One filter-expression implementation serves both
-read paths; the grammar is specified in Entry query language, above,
-and not duplicated here. Filtering is not built yet.
+GraphQL-selection-set-derived expression (`entries(where:
+{es_event_kind: "foo"})`) that the default query language's `q` and
+`gql` parameters take for collection filtering on `GET
+/topics/v1/{group}/{topic}`. One filter-expression implementation
+serves both read paths; the grammar is specified in Entry query
+language, above, and not duplicated here.
+
+A `subscribe` carries its query in `es-meta-query`: the same raw query
+string that follows `?` on a read (`q=%28where%3A%20...`), which the
+installed query language reads its own parameters from. The header name
+mentions no language. It applies to the history and to the live stream,
+for events and for projection types. A query that the language refuses
+ends the request with an `error` of code `rejected`. On an events
+subscription, an event that does not match is not sent. It moves the
+cursor, and does not count against `es-meta-length`. A selection
+replaces each delivered body with JSON. Each delivered document carries
+an `es-query-warning` header for each warning from evaluating it.
 
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not
@@ -2230,6 +2285,13 @@ A delete has no new row, so the server checks only the old row: if it
 matched, the server sends `projection-entry.deleted`; if it did not,
 the server sends nothing.
 
+The live feed of writes carries the new row only, so the server does
+not read the old row back. Each filtered subscription instead keeps
+the ids of the rows that it has sent as upserts and not since sent as
+`left-view` or `deleted`, and "the old row matched" means that the id
+is in that set. A pass of current rows that starts again empties the
+set, because that pass sends only the rows that match.
+
 `projection-entry.left-view` is a **delivery-only** kind: the server
 creates it for each subscriber it applies to, it is never written to
 the log, and `apply()` never sees it. It is not a synthetic `.deleted`,
@@ -2258,7 +2320,8 @@ subscription id and publish request id that the client chose,
 type's rows, `es-meta-consumer` (required on every `events`
 subscription) names the consumer it reads as, and `es-meta-since`
 (with `es-meta-since-part` to start partway through an entry),
-`es-meta-until` and `es-meta-length` bound a subscription.
+`es-meta-until` and `es-meta-length` bound a subscription, and
+`es-meta-query` carries its filter and selection.
 
 - **The client sends** `subscribe` (no `es-meta-topic` means the whole
   group, and needs `es-meta-kind: events`), `unsubscribe`, and

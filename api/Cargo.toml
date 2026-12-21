@@ -8,7 +8,16 @@ repository.workspace = true
 description = "HTTP and WebSocket server binary that hosts an event-sorcerer instance."
 publish = false
 
+[features]
+default = ["query-graphql"]
+# The default query language, a thin adapter to `event-sorcerer-query-graphql`. A fork that
+# installs its own `QueryLanguage` turns this off, and the GraphQL parser is then not compiled.
+# Features are additive: this only decides whether `query::graphql` exists, and `main` picks the
+# language in code.
+query-graphql = ["dep:event-sorcerer-query-graphql"]
+
 [dependencies]
+event-sorcerer-query-graphql = { path = "../event-sorcerer-query-graphql", optional = true }
 event-sorcerer-sdk = { path = "../event-sorcerer-sdk" }
 event-sorcerer-sdk-metrics = { path = "../event-sorcerer-sdk-metrics" }
 openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }

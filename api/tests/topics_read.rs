@@ -498,7 +498,7 @@ async fn an_empty_range_is_an_empty_bundle() {
 async fn a_malformed_bound_is_a_400() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
-    for query in ["since=-1", "length=many", "until=last-tuesday", "lenght=10"] {
+    for query in ["since=-1", "length=many", "until=last-tuesday"] {
         let response = server
             .get(&format!("/topics/v1/{GROUP}/orders?{query}"))
             .await;
@@ -862,8 +862,8 @@ async fn a_projection_point_lookup_returns_the_row_or_404() {
     assert_eq!(body["asProjection"], true);
 }
 
-/// A projection type's rows have no log position, so `since` and `until` are a 400, and
-/// `?query=` is a 400 on any topic. `after` is a 400 on an ordinary topic.
+/// A projection type's rows have no log position, so `since` and `until` are a 400.
+/// `after` is a 400 on an ordinary topic. Unknown parameters are left to the query language.
 #[tokio::test]
 async fn the_bounds_of_the_other_kind_of_topic_are_a_400() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -876,10 +876,8 @@ async fn the_bounds_of_the_other_kind_of_topic_are_a_400() {
     for path in [
         format!("/topics/v1/{GROUP}/{WIDGETS}?since=1"),
         format!("/topics/v1/{GROUP}/{WIDGETS}?until=1"),
-        format!("/topics/v1/{GROUP}/{WIDGETS}?query=x"),
         format!("/topics/v1/{GROUP}/{WIDGETS}?length=many"),
         format!("/topics/v1/{GROUP}/orders?after=x"),
-        format!("/topics/v1/{GROUP}/orders?query=x"),
     ] {
         assert_eq!(
             server.get(&path).await.status(),
