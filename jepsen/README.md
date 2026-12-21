@@ -62,6 +62,9 @@ off by default; turn them on with `--faults` (see "Five nodes" below):
 The leader shapes use the leader that `/cluster/:group/metrics` reports, and
 pick a random node when none reports itself leader.
 
+**Reads during faults.** About a quarter as often as writes, a client reads
+every topic from its own node, with one attempt and a short timeout.
+
 **Checks.** After the last fault is healed and the cluster has had time to
 settle, every client reads every topic from its own node. The checker then
 requires, for each topic:
@@ -79,9 +82,11 @@ A separate `:progress` check requires that after every partition heal, some
 write is acknowledged within 60 seconds. A heal that comes less than 60 seconds
 before the last write attempt is not assessed. The check is `:unknown` when
 partitions healed but none could be assessed, so use a time limit longer than
-60 seconds with partitions. Faults that overlap a heal, such as a node that is
-still killed, can delay progress and fail this check; read `history.txt` before
-treating a failure as a bug.
+60 seconds with partitions. A heal at which a majority of the nodes are still
+paused or killed is not assessed either, because no write can be acknowledged
+until enough of them come back. A minority of paused or killed nodes can still
+delay progress and fail this check; read `history.txt` before treating a
+failure as a bug.
 
 The check detects a cluster that never recovers, not one that is slow to
 recover. The nemesis starts a new fault about every 8 seconds, and the check
@@ -120,7 +125,6 @@ samples the metrics only to find a leader or to wait for one, and the read API
 shows no log indexes. So "at most one leader commits per term" is not checked in
 that mode. With `--membership` it is: see "Membership mode" below.
 
-It makes no claim about reads during faults.
 Membership changes are covered only in membership mode. The workload sets no
 TTLs and no ISO-8601 durations, so the claims that TTL expiry is identical on
 every node under skew, and that durations are parsed the same way on every
@@ -217,6 +221,38 @@ count toward the quorum, and one of three if they do not, so the probe can
 tell those cases apart. If only one spare answers, the side holds two of four
 members, which is not a majority either way, and the probe then catches only
 a larger error, such as a leader that acknowledges without a quorum.
+
+In membership mode the check that no client sees data go backward is skipped (its result is
+`:unknown`), because a node that the test wipes and rejoins legitimately starts again from an empty
+state. The check that no read shows data that is later lost still applies.
+
+## What it claims about reads during faults
+
+The test reads every topic during the run, including while a node is killed,
+paused or partitioned, and records which node served each read. These are
+*local reads* (ADR 0030): a node answers from its own applied state, so a read
+may be stale. The test checks only these two promises, for writes through
+consensus:
+
+1. **No read shows data that is later lost.** Every id that a read returned
+   was attempted by some write, and appears in the converged state of the final
+   reads. A write that no client saw acknowledged may be observed, provided it
+   survives.
+2. **No client sees data go backward.** For one client process reading one
+   topic from one node, a later read contains every id that an earlier read
+   showed. The check is per (process, node, topic). It does not compare reads
+   that different nodes served, because a lagging node may legitimately show
+   an older state than the node that a client used before.
+
+A read that fails is ignored. If no read during the run succeeds, the result is
+unknown, not a pass, because the two checks above then examined nothing.
+
+It does **not** check linearizability, and uses neither Elle nor Knossos. No
+read path promises it (a local read can miss an acknowledged write), so a check
+for it would assert a claim that the product does not make. A check that
+asserts more than the two promises and fails is a test bug. A failure of
+either promise is a product bug. Stronger reads are planned as the
+`es-read-mode` header, and a later issue will check the `linear-*` modes.
 
 ## How to run it
 
@@ -505,7 +541,11 @@ points to the newest one. In it:
   reports, for each topic, the number of entries each node stores, the number
   of acknowledged writes, and the ids that were lost, duplicated, unexpected,
   or in a different place on a node. A topic's `:valid?` is false if any of
-  those lists is not empty.
+  those lists is not empty. `:reads-during-run` counts the ok and failed reads
+  during the run. `:reads-not-lost` lists the ids that a read showed and the
+  final state lacks (`:lost`) or that no write attempted (`:unexpected`).
+  `:monotonic-reads` lists each `:violations` entry with its process, node,
+  topic and read number.
 - `history.edn` is every operation, including the nemesis operations, in
   order. Writes that ended with `:type :info` timed out with their outcome
   unknown; the test allows such an event to be present or absent.
@@ -513,11 +553,12 @@ points to the newest one. In it:
 - `latency-raw.png`, `rate.png` and the other plots show the faults as shaded
   bands.
 
-A verdict of `UNKNOWN` means one of three things: some node never answered its
-final read, no write was acknowledged, or too many writes failed or were
-indeterminate. In the last case the checks covered only a small share of the
-writes. With `--large-payloads`, `UNKNOWN` also results when an over-limit write
-was indeterminate or no in-limit large write was acknowledged.
+A verdict of `UNKNOWN` means one of four things: some node never answered its
+final read, no write was acknowledged, no read during the run succeeded, or too
+many writes failed or were indeterminate. In the last case the checks covered
+only a small share of the writes. With `--large-payloads`, `UNKNOWN` also
+results when an over-limit write was indeterminate or no in-limit large write
+was acknowledged.
 
 The limit is `--max-unacknowledged-share` (default 0.75). It is compared with
 the share of completed writes that ended as `:fail` or `:info`, and a value of 1
@@ -636,7 +677,6 @@ These are tracked as issues under `issues/`:
 - `jepsen-checkpoint-catch-up` (reuses the wipe and rejoin scenario)
 - `tombstone-lost-node-data` (a Jepsen scenario for it follows once it lands)
 - `setup-group-local-config` (would remove the need for the `:node-flags` atom)
-- `jepsen-read-linearizability-during-faults`
 - `jepsen-five-node-cluster`
 - `jepsen-ci-workflow`
 - `rust-jepsen-replacement`
