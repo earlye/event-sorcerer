@@ -80,6 +80,17 @@ impl Query {
         parse::compile(document)
     }
 
+    /// Whether the query has a `where` argument.
+    pub fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// Whether the query has a selection set. [`Query::select`] returns the whole entry when it
+    /// does not.
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
     /// Whether the entry satisfies the `where` argument. A query without one
     /// matches every entry.
     pub fn matches(&self, entry: &Value) -> Evaluated<bool> {

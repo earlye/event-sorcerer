@@ -39,6 +39,10 @@ pub const SINCE_PART: &str = "es-meta-since-part";
 pub const UNTIL: &str = "es-meta-until";
 /// Ends a subscription after this many events.
 pub const LENGTH: &str = "es-meta-length";
+/// A `subscribe`'s query: the raw query string (`name=value&name=value`, percent-encoded as in a
+/// URL) that the installed query language reads its own parameters from, for filtering and
+/// selecting fields. It is the same string that follows `?` on `GET /topics/v1/{group}/{topic}`.
+pub const QUERY: &str = "es-meta-query";
 /// The code of an `error` document.
 pub const CODE: &str = "es-meta-code";
 /// A delivered event's log index, and on a `lagged` error the index to resume after.

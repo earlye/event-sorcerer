@@ -155,6 +155,12 @@ pub const ES_REASON: &str = "es-reason";
 /// Reverse-link reads only: the link key under which a returned event links to the target.
 pub const ES_LINK_KEY: &str = "es-link-key";
 
+/// Responses and WebSocket documents only: one thing in an entry that the request's query could
+/// not use as written, such as a comparison against a value of the wrong type. A response carries
+/// one header per distinct warning, percent-encoded since it is free text. The query language
+/// produces the text and knows no header name; `api` writes it here.
+pub const ES_QUERY_WARNING: &str = "es-query-warning";
+
 pub const CONTENT_TYPE: &str = "content-type";
 
 /// Reserved for the store's own bookkeeping, which a checkpoint carries beside each event's

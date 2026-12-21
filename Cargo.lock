@@ -171,6 +171,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "event-sorcerer-query-graphql",
  "event-sorcerer-sdk",
  "event-sorcerer-sdk-metrics",
  "futures",
