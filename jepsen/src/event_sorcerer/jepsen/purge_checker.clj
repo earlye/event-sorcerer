@@ -34,7 +34,7 @@
 
   The result is :unknown, not valid, when some node has no final read or no cleanup state, when no
   purge request was acknowledged, when no node reports a `compact_through`, when any cycle
-  recorded an :error, or when a fault that the run was to exercise has no acknowledged cycle in
+  recorded an :error or a :heal-error, or when a fault that the run was to exercise has no acknowledged cycle in
   which it took effect. A :lag-follower cycle took effect only if the other nodes completed the
   purge while the follower was away, and a :restart-all cycle only if it restarted the nodes.
   Without that last rule, a run in which every fault failed to start would be valid."

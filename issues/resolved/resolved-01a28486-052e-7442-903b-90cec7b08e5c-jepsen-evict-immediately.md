@@ -18,12 +18,13 @@ and their unit tests are written (`--scenario chain-purge`; see
 
 Unknown, resolved: whether a Jepsen client may publish that event kind.
 `api/src/routes/event_kinds.rs` restricts which kinds can be published, and
-`events.evict_chunk` is disallowed. The restriction is the optional allow-list,
-and its default is `*`: the `api` binary installs no list unless
+`events.evict_chunk` is disallowed only if an allow-list excludes it. The
+restriction is the optional allow-list, and its default is `*`, which accepts
+every kind, including `events.evict_chunk`: the `api` binary installs no list unless
 `--allowed-event-kinds` is narrower, and the Jepsen test passes no such flag.
 So a client may publish `events.evict_immediately`, and no server change or
 test-only path was needed. `events.evict_chunk` is proposed by the leader's
-purge loop, never by a client.
+purge loop; the Jepsen client never publishes it.
 
 ## Things to check
 

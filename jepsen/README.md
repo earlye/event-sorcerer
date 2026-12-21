@@ -504,7 +504,7 @@ for it, in which case its acknowledged members must be gone.
 
 The result is `UNKNOWN`, not valid, when no purge request was acknowledged, when a
 node has no final read or no cleanup state, when no node reports a
-`compact_through`, when a cycle recorded an `:error`, or when a fault of the run
+`compact_through`, when a cycle recorded an `:error` or a `:heal-error`, or when a fault of the run
 never took effect in a cycle with an acknowledged request. A `lag-follower` cycle
 took effect only if the other nodes completed the purge while the follower was
 away, and a `restart-all` cycle only if it restarted the nodes.
