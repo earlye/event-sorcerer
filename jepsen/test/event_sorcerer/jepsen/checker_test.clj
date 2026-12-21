@@ -186,6 +186,197 @@
     (is (= :unknown (:valid? r)))))
 
 
+(def topics-t ["t"])
+
+(defn- write-t [id & {:keys [ttl ack?] :or {ack? true}}]
+  (let [value (cond-> {:topic "t" :id id} ttl (assoc :ttl "PT1S"))]
+    (cond-> [{:type :invoke :f :write :process 0 :value value}]
+      ack? (conj {:type :ok :f :write :process 0 :value value}))))
+
+(defn- final-read-t [node ids]
+  {:type :ok :f :read :process 0
+   :value {:node    node
+           :topics  {"t" ids}
+           :lengths {"t" (zipmap ids (repeat config/id-length))}}})
+
+(defn- peek-op [node ids & {:keys [type target?] :or {type :ok target? true}}]
+  {:type type :f :peek :process 0 :value {:node node :target? target? :topics {"t" ids}}})
+
+(defn- nemesis-op [f value]
+  {:type :info :process :nemesis :f f :value value})
+
+(defn- metrics-op [node snapshot purged]
+  {:type :ok :f :metrics :process 0 :value {:node node :snapshot snapshot :purged purged}})
+
+(defn- check-t
+  "The result of the three safety checks, with the share-of-unacknowledged-writes check turned off."
+  [history]
+  (checker/check-history nodes topics-t history false 1.0))
+
+(deftest an-expired-ttl-id-missing-everywhere-is-valid
+  (let [result (check-t (concat (write-t "a") (write-t "b" :ttl true)
+                              [(final-read-t "n1" ["a"]) (final-read-t "n2" ["a"])]))]
+    (is (true? (:valid? result)))
+    (is (empty? (get-in result [:topics "t" :lost])))))
+
+(deftest a-ttl-id-on-one-node-and-not-another-is-invalid
+  (let [result (check-t (concat (write-t "a") (write-t "b" :ttl true)
+                              [(final-read-t "n1" ["a" "b"]) (final-read-t "n2" ["a"])]))]
+    (is (false? (:valid? result)))
+    (is (= ["b"] (get-in result [:topics "t" :expired-on-some-nodes-only])))))
+
+(deftest a-non-ttl-id-missing-from-a-node-is-lost
+  (let [result (check-t (concat (write-t "a") (write-t "c")
+                              [(final-read-t "n1" ["a" "c"]) (final-read-t "n2" ["a"])]))]
+    (is (false? (:valid? result)))
+    (is (= {"n2" ["c"]} (get-in result [:topics "t" :lost])))))
+
+(deftest a-reordered-topic-is-reported-as-diverged
+  (let [result (check-t (concat (write-t "a") (write-t "b") (write-t "c")
+                              [(final-read-t "n1" ["a" "b" "c"]) (final-read-t "n2" ["a" "c" "b"])]))
+        diverged (get-in result [:topics "t" :differs-from-first-node])]
+    (is (false? (:valid? result)))
+    (is (= #{"n2"} (set (keys diverged))))
+    (is (= 1 (:index (get diverged "n2"))))))
+
+(deftest diverged-ignores-the-position-of-expirable-ids
+  (let [result (check-t (concat (write-t "a") (write-t "b") (write-t "x" :ttl true)
+                              [(final-read-t "n1" ["a" "x" "b"]) (final-read-t "n2" ["a" "b" "x"])]))]
+    (is (empty? (get-in result [:topics "t" :differs-from-first-node])))
+    (is (true? (:valid? result)))))
+
+(deftest an-id-that-no-client-tried-to-publish-is-invalid
+  (let [result (check-t (concat (write-t "a")
+                              [(final-read-t "n1" ["a" "z"]) (final-read-t "n2" ["a" "z"])]))]
+    (is (false? (:valid? result)))
+    (is (= {"n1" ["z"] "n2" ["z"]} (get-in result [:topics "t" :unexpected])))))
+
+(deftest a-missing-final-read-is-unknown
+  (let [result (check-t (concat (write-t "a") [(final-read-t "n1" ["a"])]))]
+    (is (= :unknown (:valid? result)))
+    (is (= ["n2"] (:nodes-without-final-read result)))))
+
+(deftest expirable-ids-are-the-ttl-writes
+  (is (= #{"b"} (checker/expirable-ids (concat (write-t "a") (write-t "b" :ttl true))))))
+
+(deftest expiry-mismatches-lists-ids-that-only-some-nodes-hold
+  (is (= ["b"] (checker/expiry-mismatches #{"b" "c"} {"n1" ["a" "b"] "n2" ["a"]})))
+  (is (= [] (checker/expiry-mismatches #{"b"} {"n1" ["a" "b"] "n2" ["b"]})))
+  (is (= [] (checker/expiry-mismatches #{"b"} {}))))
+
+(deftest peek-violations-reports-a-duplicate-id
+  (let [{:keys [peeks problems]} (checker/peek-violations #{"a" "b"} [(peek-op "n2" ["a" "a"])])]
+    (is (= 1 peeks))
+    (is (= [{:node "n2" :topic "t" :duplicated ["a"] :unexpected []}] problems))))
+
+(deftest peek-violations-reports-an-unattempted-id
+  (let [{:keys [problems]} (checker/peek-violations #{"a" "b"} [(peek-op "n2" ["a" "z"])])]
+    (is (= [{:node "n2" :topic "t" :duplicated [] :unexpected ["z"]}] problems))))
+
+(deftest peek-violations-accepts-a-read-that-is-merely-behind
+  (let [{:keys [peeks problems]} (checker/peek-violations #{"a" "b"} [(peek-op "n2" ["a"])])]
+    (is (= 1 peeks))
+    (is (empty? problems))))
+
+(deftest peek-violations-ignores-failed-and-indeterminate-peeks
+  (let [{:keys [peeks problems]} (checker/peek-violations
+                                  #{"a"}
+                                  [(peek-op "n2" ["a" "a"] :type :fail)
+                                   (peek-op "n2" ["z"] :type :info)])]
+    (is (= 0 peeks))
+    (is (empty? problems))))
+
+(deftest checkpoint-targets-takes-only-completed-resume-and-wipe-operations
+  (let [history [{:type :invoke :process :nemesis :f :resume-follower}
+                 (nemesis-op :lag-follower {:node "n1" :fell-behind-index 3})
+                 (nemesis-op :resume-follower {:node "n2" :fell-behind-index 10 :leader-purged 20})
+                 (nemesis-op :resume-follower {:how :pause})
+                 (nemesis-op :wipe-rejoin {:node "n3" :fell-behind-index -1 :leader-purged 5})
+                 {:type :ok :process 0 :f :resume-follower :value {:node "n1"}}]]
+    (is (= [{:node "n2" :fell-behind-index 10 :leader-purged 20}
+            {:node "n3" :fell-behind-index -1 :leader-purged 5}]
+           (checker/checkpoint-targets history)))))
+
+(def target {:node "n2" :fell-behind-index 10 :leader-purged 20})
+
+(defn- installed? [target metrics]
+  (-> (checker/checkpoint-installed [target] metrics) first :installed?))
+
+(deftest checkpoint-installed-needs-a-snapshot-and-purges-past-the-node
+  (is (true? (installed? target {"n2" {:snapshot 25 :purged 22}})))
+  (testing "no snapshot"
+    (is (false? (installed? target {"n2" {:snapshot nil :purged 22}}))))
+  (testing "purged at the index the node had applied"
+    (is (false? (installed? target {"n2" {:snapshot 25 :purged 10}}))))
+  (testing "purged one past it"
+    (is (true? (installed? target {"n2" {:snapshot 25 :purged 11}}))))
+  (testing "the leader had not purged past the node"
+    (is (false? (installed? (assoc target :leader-purged 10) {"n2" {:snapshot 25 :purged 22}})))
+    (is (false? (installed? (assoc target :leader-purged nil) {"n2" {:snapshot 25 :purged 22}}))))
+  (testing "no final metrics for the node"
+    (is (false? (installed? target {})))))
+
+(deftest checkpoint-installed-accepts-a-wiped-node-with-any-purge
+  (let [wiped {:node "n2" :fell-behind-index -1 :leader-purged 0}]
+    (is (true? (installed? wiped {"n2" {:snapshot 5 :purged 0}})))))
+
+(deftest final-metrics-keeps-the-last-ok-reading-per-node
+  (let [history [(metrics-op "n1" 1 1)
+                 (metrics-op "n1" 2 2)
+                 (assoc (metrics-op "n1" 9 9) :type :fail)
+                 (metrics-op "n2" 3 3)]]
+    (is (= {"n1" {:node "n1" :snapshot 2 :purged 2}
+            "n2" {:node "n2" :snapshot 3 :purged 3}}
+           (checker/final-metrics history)))))
+
+(def resumed (nemesis-op :resume-follower {:node "n2" :fell-behind-index 10 :leader-purged 20}))
+
+(defn- verdict [result history]
+  (checker/with-checkpoint-checks result history))
+
+(deftest with-checkpoint-checks-passes-when-covered
+  (let [out (verdict {:valid? true}
+                     [resumed (metrics-op "n2" 25 22) (peek-op "n2" [])])]
+    (is (true? (:valid? out)))
+    (is (true? (get-in out [:checkpoint :installed?])))
+    (is (true? (get-in out [:peeks :valid?])))))
+
+(deftest with-checkpoint-checks-is-unknown-without-an-installed-checkpoint
+  (let [out (verdict {:valid? true}
+                     [resumed (metrics-op "n2" nil nil) (peek-op "n2" [])])]
+    (is (= :unknown (:valid? out)))
+    (is (false? (get-in out [:checkpoint :installed?])))))
+
+(deftest with-checkpoint-checks-is-unknown-when-there-were-no-targets
+  (is (= :unknown (:valid? (verdict {:valid? true} [(peek-op "n2" [])])))))
+
+(deftest with-checkpoint-checks-fails-on-a-bad-peek
+  (let [out (verdict {:valid? true}
+                     [resumed (metrics-op "n2" 25 22) (peek-op "n2" ["z"])])]
+    (is (false? (:valid? out)))
+    (is (false? (get-in out [:peeks :valid?])))))
+
+(deftest with-checkpoint-checks-keeps-an-invalid-result-invalid
+  (is (false? (:valid? (verdict {:valid? false}
+                                [resumed (metrics-op "n2" 25 22) (peek-op "n2" [])])))))
+
+(deftest with-checkpoint-checks-ignores-a-peek-taken-before-a-target-was-named
+  (is (= :unknown (:valid? (verdict {:valid? true}
+                                    [(peek-op "n2" [] :target? false)
+                                     resumed
+                                     (metrics-op "n2" 25 22)])))))
+
+(deftest with-checkpoint-checks-is-unknown-without-a-peek-from-the-target
+  (testing "no peek at all"
+    (is (= :unknown (:valid? (verdict {:valid? true} [resumed (metrics-op "n2" 25 22)])))))
+  (testing "only a peek from another node"
+    (is (= :unknown (:valid? (verdict {:valid? true}
+                                      [resumed (metrics-op "n2" 25 22) (peek-op "n1" [])])))))
+  (testing "only a failed peek from the target"
+    (is (= :unknown (:valid? (verdict {:valid? true}
+                                      [resumed (metrics-op "n2" 25 22)
+                                       (peek-op "n2" [] :type :fail)]))))))
+
 (def sec (* 1000 1000 1000))
 
 (defn nemesis-heal
