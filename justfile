@@ -90,9 +90,12 @@ commits-in-window-selftest:
 # the faults run and checks the metrics; it needs `node_count` 5, where n1 to n3 are voters and
 # n4 and n5 are spares that join through add-learner. Example: `just jepsen 300 5 partition,kill,pause on`.
 #
-# `scenario` is the fifth argument: safety (the default), checkpoint-lag or checkpoint-wipe. The
-# checkpoint scenarios need a `time_limit` of at least 60, ignore `faults`, and cannot be combined
-# with `membership` on. Example: `just jepsen 120 3 partition off checkpoint-wipe`.
+# `scenario` is the fifth argument: safety (the default), checkpoint-lag, checkpoint-wipe or
+# chain-purge. The checkpoint scenarios need a `time_limit` of at least 60, ignore `faults`, and
+# cannot be combined with `membership` on. chain-purge (purges with events.evict_immediately under
+# faults) needs a `time_limit` of at least 120, uses only the kill, pause and partition faults,
+# and cannot be combined with `membership` on either.
+# Example: `just jepsen 120 3 partition off checkpoint-wipe`.
 jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" membership="off" scenario="safety":
     #!/usr/bin/env bash
     set -uo pipefail

@@ -15,6 +15,17 @@
   `consensus: optional` in resources/bootstrap.bundle."
   "jepsen_rows")
 
+(def chain-topic
+  "The topic that the chain-purge scenario writes its chains and decoys to. Only that scenario reads
+  it back."
+  "jepsen-chain")
+
+(def evict-topic "The reserved topic that holds purge requests, progress and completions." "es.evict")
+
+(def chain-link "The link key that chain members use, and that a purge request walks." "logical")
+
+(def decoy-link "The link key of a decoy that links to a chain root. A purge must not follow it." "audit")
+
 (def acks-topic "The reserved topic that acks are published to and stored in." "es.acks")
 
 (def consumers-type
@@ -92,3 +103,9 @@
   "The hostnames n1 to n`count`, which are the services in docker-compose.yml."
   [count]
   (mapv #(str "n" %) (range 1 (inc count))))
+
+(defn sleep!
+  "Sleeps for `ms` milliseconds. The chain-purge code and the cleanup poll wait through this
+  function, so that their tests can replace the waiting."
+  [ms]
+  (Thread/sleep (long ms)))

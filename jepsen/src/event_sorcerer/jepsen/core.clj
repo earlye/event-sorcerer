@@ -8,7 +8,8 @@
   the cluster membership while the faults run, and checks the metrics
   (event-sorcerer.jepsen.membership-checker). The checkpoint scenarios (see
   event-sorcerer.jepsen.catch-up) replace the faults and add checks; they do not combine with
-  --membership."
+  --membership. So does the chain-purge scenario (event-sorcerer.jepsen.purge), which requests
+  chain purges with events.evict_immediately and faults the cluster while they run."
   (:require [clojure.string :as str]
             [event-sorcerer.jepsen.catch-up :as catch-up]
             [event-sorcerer.jepsen.checker :as es-checker]
@@ -19,6 +20,8 @@
             [event-sorcerer.jepsen.membership-checker :as es-membership-checker]
             [event-sorcerer.jepsen.membership-nemesis :as es-membership-nemesis]
             [event-sorcerer.jepsen.nemesis :as es-nemesis]
+            [event-sorcerer.jepsen.purge :as purge]
+            [event-sorcerer.jepsen.purge-checker :as es-purge-checker]
             [jepsen.checker :as checker]
             [jepsen.cli :as cli]
             [jepsen.generator :as gen]
@@ -29,7 +32,12 @@
 
 (def scenarios
   "The values of --scenario."
-  #{"safety" "checkpoint-lag" "checkpoint-wipe"})
+  #{"safety" "checkpoint-lag" "checkpoint-wipe" "chain-purge"})
+
+(defn purge-scenario?
+  "Does this scenario purge chains with events.evict_immediately?"
+  [scenario]
+  (= "chain-purge" scenario))
 
 (defn checkpoint-scenario?
   "Does this scenario make a node install a checkpoint?"
@@ -135,10 +143,19 @@
                       (catch-up/lag-generator opts))
    :final-generator (catch-up/final-generator)})
 
+(defn purge-faults
+  "The faults of the chain-purge scenario: one purge cycle per fault of --faults that it supports
+  (see event-sorcerer.jepsen.purge/cycle-faults), repeated until the time limit."
+  [opts]
+  {:nemesis         (purge/nemesis opts)
+   :generator       (purge/generator opts)
+   :final-generator (purge/final-generator)})
+
 (defn with-scenario-defaults
   "Fills in what the scenario and the TTL option need: small checkpoint settings, a quick TTL pass
-  on the server, and mid-run reads. The default scenario with no TTL option is returned unchanged
-  apart from :ttl-fraction."
+  on the server, and mid-run reads. The chain-purge scenario gets a quick purge loop and small purge
+  chunks, so that a chain takes several chunks. The default scenario with no TTL option is returned
+  unchanged apart from :ttl-fraction."
   [opts]
   (let [checkpoint? (checkpoint-scenario? (:scenario opts))
         fraction    (or (:ttl-fraction opts) (if checkpoint? 0.1 0))]
@@ -146,20 +163,28 @@
       checkpoint?   (assoc :checkpoint-every-entries (or (:checkpoint-every-entries opts) 50)
                            :checkpoint-keep-entries (or (:checkpoint-keep-entries opts) 0)
                            :peek? true)
+      (purge-scenario? (:scenario opts))
+      (assoc :evict-interval (or (:evict-interval opts) "PT0.5S")
+             :evict-chunk-events (or (:evict-chunk-events opts) 4))
       (pos? fraction) (assoc :ttl-interval "PT1S"))))
 
 (defn es-test
   "Builds the test map from the command-line options. The nodes are n1 to n`node-count`; any
   --node options are ignored. With --membership, n1 to n3 are the voters and the other nodes are
-  spares. --membership and a checkpoint scenario cannot be combined."
+  spares. --membership cannot be combined with a checkpoint scenario or the chain-purge scenario."
   [opts]
   (reset! config/ack-targets [])
   (let [opts        (with-scenario-defaults opts)
         checkpoint? (checkpoint-scenario? (:scenario opts))
+        purge?      (purge-scenario? (:scenario opts))
         membership? (boolean (:membership opts))]
-    (when (and membership? checkpoint?)
-      (throw (ex-info "--membership cannot be combined with a checkpoint scenario"
+    (when (and membership? (or checkpoint? purge?))
+      (throw (ex-info "--membership cannot be combined with a checkpoint scenario or chain-purge"
                       {:scenario (:scenario opts)})))
+    (when (and purge? (= [:none] (purge/cycle-faults (:faults opts))))
+      (throw (ex-info (str "chain-purge needs at least one of the faults kill, pause and partition "
+                           "in --faults; the others do not apply to it")
+                      {:faults (:faults opts)})))
     (when (and membership? (not= config/membership-node-count (:node-count opts)))
       (throw (ex-info (str "--membership needs --node-count " config/membership-node-count
                            ": three voters and two spares")
@@ -167,13 +192,17 @@
     (let [db     (es-db/db)
           nodes  (config/node-names (:node-count opts))
           voters (if membership? (vec (take config/membership-voter-count nodes)) nodes)
-          faults (if checkpoint?
-                   (checkpoint-faults opts)
-                   (safety-faults opts db membership?))]
+          faults (cond
+                   checkpoint? (checkpoint-faults opts)
+                   purge?      (purge-faults opts)
+                   :else       (safety-faults opts db membership?))]
       (merge tests/noop-test
              opts
              (select-keys faults [:plot])
-             {:name        (if checkpoint? (str "event-sorcerer-" (:scenario opts)) "event-sorcerer")
+             {:name        (if (or checkpoint? purge?)
+                             (str "event-sorcerer-" (:scenario opts))
+                             "event-sorcerer")
+              :chain-purge? purge?
               :nodes       nodes
               :membership? membership?
               :voters      voters
@@ -194,7 +223,10 @@
                                      :progress       (es-checker/progress-checker)
                                      :perf           (checker/perf)
                                      :exceptions     (checker/unhandled-exceptions)}
-                              membership? (assoc :membership (es-membership-checker/checker))))
+                              membership? (assoc :membership (es-membership-checker/checker))
+                              purge?      (assoc :chain-purge
+                                                     (es-purge-checker/checker
+                                                      (purge/cycle-faults (:faults opts))))))
               :generator   (apply gen/phases
                                   (concat
                                    [(->> (client-generator opts)
@@ -218,7 +250,10 @@
                                                     (gen/once {:f :positions
                                                                :value {:final? true}})))
                                       (gen/log "Reading the checkpoint and purge indexes")
-                                      (gen/clients (gen/each-thread (gen/once {:f :metrics})))])))}))))
+                                      (gen/clients (gen/each-thread (gen/once {:f :metrics})))])
+                                   (when purge?
+                                     [(gen/log "Waiting for every node to clean up its copies")
+                                      (gen/clients (gen/each-thread (gen/once {:f :cleanup})))])))}))))
 
 (def fault-names (str/join ", " (map name (sort known-faults))))
 
@@ -233,7 +268,9 @@
          "with --scenario safety.")
     :default false]
    [nil "--faults FAULTS" (str "Comma-separated faults. Any of: " fault-names ". "
-                               "The checkpoint scenarios ignore this option.")
+                               "The checkpoint scenarios ignore this option, and chain-purge uses "
+                               "only kill, pause and partition, aimed at the leader, except that "
+                               "lag-follower pauses a follower and restart-all kills every node.")
     :default default-faults
     :parse-fn parse-faults
     :validate [#(and (seq %) (every? known-faults %)) (str "must be a list from: " fault-names)]]
@@ -261,8 +298,9 @@
    [nil "--scenario NAME"
     (str "The faults and checks to run: safety (random partitions, kills and pauses), "
          "checkpoint-lag (a follower falls behind the compacted log, then the transfer is "
-         "interrupted) or checkpoint-wipe (a node is wiped and rejoins). "
-         "The checkpoint scenarios need --time-limit of at least 60.")
+         "interrupted), checkpoint-wipe (a node is wiped and rejoins) or chain-purge (chains are "
+         "purged with events.evict_immediately while faults run). "
+         "The checkpoint scenarios need --time-limit of at least 60, chain-purge at least 120.")
     :default "safety"
     :validate [scenarios (str "must be one of " (pr-str (sort scenarios)))]]
    [nil "--lag-fault FAULT" "checkpoint-lag: how to keep the follower away: pause or partition."
@@ -291,6 +329,19 @@
     (str "The TTL of those writes. Keep it above the client's 15 second write deadline, so that "
          "a retried write cannot outlive its own TTL.")
     :default 20
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "must be positive"]]
+   [nil "--evict-interval DURATION"
+    (str "The server's --evict-interval, an ISO 8601 duration such as PT0.5S. chain-purge "
+         "defaults to PT0.5S; the other scenarios leave the server's default of PT1S.")
+    :validate [#(re-matches #"PT.+" %) "must be an ISO 8601 duration such as PT0.5S"]]
+   [nil "--evict-chunk-events N"
+    "The server's --evict-chunk-events. chain-purge defaults to 4, so that a chain takes several chunks."
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "must be positive"]]
+   [nil "--chain-length N"
+    "chain-purge: members written under each chain's root, not counting the root or the decoys."
+    :default purge/default-chain-length
     :parse-fn #(Long/parseLong %)
     :validate [pos? "must be positive"]]])
 

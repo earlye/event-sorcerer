@@ -27,3 +27,28 @@
       (is (not (:membership? t)))
       (is (= [] (:spares t)))
       (is (= ["n2" "n3" "n4" "n5"] (:peers (db/node-flags t "n1")))))))
+
+(deftest chain-purge-scenario-test
+  (let [purge-opts (assoc opts :scenario "chain-purge" :node-count 3 :chain-length 5)]
+    (testing "it quickens the purge loop and shrinks the chunks, and marks the test"
+      (let [t (core/es-test purge-opts)]
+        (is (:chain-purge? t))
+        (is (= "event-sorcerer-chain-purge" (:name t)))
+        (is (= "PT0.5S" (:evict-interval t)))
+        (is (= 4 (:evict-chunk-events t)))
+        (is (some #{"--evict-chunk-events"} (db/flags t "n1")))))
+    (testing "an explicit setting wins"
+      (let [t (core/es-test (assoc purge-opts :evict-interval "PT2S" :evict-chunk-events 9))]
+        (is (= "PT2S" (:evict-interval t)))
+        (is (= 9 (:evict-chunk-events t)))))
+    (testing "the other scenarios leave the server's purge settings alone"
+      (let [t (core/es-test (assoc opts :node-count 3))]
+        (is (not (:chain-purge? t)))
+        (is (not-any? #{"--evict-interval"} (db/flags t "n1")))))
+    (testing "it needs at least one fault that it supports"
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (core/es-test (assoc purge-opts :faults #{:clock}))))
+      (is (:chain-purge? (core/es-test (assoc purge-opts :faults #{:pause})))))
+    (testing "it does not combine with --membership"
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (core/es-test (assoc purge-opts :membership true :node-count 5)))))))

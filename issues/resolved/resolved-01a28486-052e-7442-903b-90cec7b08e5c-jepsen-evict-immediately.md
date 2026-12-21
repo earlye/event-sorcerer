@@ -11,9 +11,20 @@ PurgeManager loop runs every `--evict-interval` (default 1 s). It compacts
 the log through `clean_up_evicted_copies`, which calls
 `raft.trigger().snapshot()` and `.purge_log()`.
 
-Unknown: whether a Jepsen client may publish that event kind.
+Status: implemented, not yet run against a cluster. The scenario, the checker
+and their unit tests are written (`--scenario chain-purge`; see
+`jepsen/README.md`, "Chain-purge scenario"). The CI workflow only runs
+`safety`, so this scenario runs on demand.
+
+Unknown, resolved: whether a Jepsen client may publish that event kind.
 `api/src/routes/event_kinds.rs` restricts which kinds can be published, and
-`events.evict_chunk` is disallowed.
+`events.evict_chunk` is disallowed only if an allow-list excludes it. The
+restriction is the optional allow-list, and its default is `*`, which accepts
+every kind, including `events.evict_chunk`: the `api` binary installs no list unless
+`--allowed-event-kinds` is narrower, and the Jepsen test passes no such flag.
+So a client may publish `events.evict_immediately`, and no server change or
+test-only path was needed. `events.evict_chunk` is proposed by the leader's
+purge loop; the Jepsen client never publishes it.
 
 ## Things to check
 
