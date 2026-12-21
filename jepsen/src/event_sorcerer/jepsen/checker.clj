@@ -24,7 +24,8 @@
   node that is catching up, must show no duplicate id and no id that no client tried to publish.
   And the run only counts if each node that fell behind or was wiped ended with a checkpoint
   installed (see `checkpoint-installed`), and at least one successful :peek came from such a node;
-  otherwise the result is :unknown.
+  otherwise the result is :unknown. They also add the ack checks, which are described with
+  `check-acks`.
 
   Two more checks apply to the reads that clients make during the run, while faults are active.
   They assert only what ADR 0030 promises for a local read, and not linearizability:
@@ -397,13 +398,165 @@
                          (not peeked?) :unknown
                          :else (:valid? result)))))
 
+;; ---------------------------------------------------------------------------------------------
+;; Acks and consumer positions in the checkpoint scenarios
+;;
+;; Acks go to the reserved topic es.acks, and apply() raises the consumer's row in es.consumers to
+;; the position of the acked event (docs/adr/0019-acks-live-on-the-reserved-es-acks-topic.md,
+;; docs/adr/0025-consumer-positions-are-derived-from-acks-in-apply.md). A node that installs a
+;; checkpoint must end with the same rows as the other members, and an ack that was written while
+;; the transfer ran must be neither lost nor applied twice. The checks, on the final :positions
+;; reads of every node and on the quick ones taken from the catching-up node:
+;;
+;;   1. Every acknowledged ack is in es.acks on every node, and no ack is in it twice (an ack that
+;;      the apply step ran twice would be there twice). An id that no client tried to publish is a
+;;      failure too, and so is es.acks listing a different sequence on one node than on another.
+;;   2. Every consumer that has an acknowledged ack has a row on every node, and every node holds
+;;      the same position for it. No row names a consumer that never sent an ack. A position is
+;;      the highest acked position, so an ack that applied twice is invisible in a row; check 1
+;;      covers it.
+;;   3. A node's position never goes back and its row never disappears: if a read finished before
+;;      another read of the same node started, and the first holds a row, the second holds that
+;;      row at the same position or a higher one. Only reads that the checker can trust to
+;;      come from a surviving store count: the final reads and the quick reads from the node that
+;;      the nemesis had already named as catching up.
+;;
+;; The read API does not show log positions, so the checker cannot compute a position from the
+;; acked event. It can only show that the members agree, and that a position held once is kept.
+;; The result is :unknown without a final read from every node, without an acknowledged ack, or
+;; when no acknowledged ack was written during the transfer (see `transfer-window`), or when no
+;; quick read from the catching-up node succeeded, since check 3 would then compare nothing.
+
+(def transfer-grace-ns
+  "How long after the last catch-up operation that an ack still counts as written during the
+  transfer: a checkpoint transfer may go on after the nemesis has moved to its next step."
+  (* 15 1000 1000 1000))
+
+(defn transfer-window
+  "The time range [start end], in nanoseconds of test time, in which a node was catching up from a
+  checkpoint, from the nemesis operations in `history`, or nil when there were none. It starts
+  when the follower resumed or the wipe began, and ends `transfer-grace-ns` after the last
+  catch-up operation (the resume, the interruption of the transfer, the heal of that interruption
+  or the end of the rejoin)."
+  [history]
+  (let [nemesis (filter #(= :nemesis (:process %)) history)
+        times   (fn [fs] (keep #(when (and (fs (:f %)) (:time %)) (:time %)) nemesis))
+        starts  (times #{:resume-follower :wipe-rejoin})
+        ends    (times #{:resume-follower :interrupt-transfer :heal-interrupt :wipe-rejoin})]
+    (when (and (seq starts) (seq ends))
+      [(apply min starts) (+ (apply max ends) transfer-grace-ns)])))
+
+(defn position-regressions
+  "The places where a node's consumer position went back or its row vanished. `polls` is the
+  :value of the position reads to compare. Two reads of one node are compared only when the first
+  finished before the second started, so that overlapping reads are never ordered. Returns up to
+  20 maps of :node, :consumer, :earlier and :later (nil when the row was gone)."
+  [polls]
+  (vec (take 20
+             (for [[node reads] (group-by :node polls)
+                   a            reads
+                   b            reads
+                   :when        (< (:finished-ms a) (:started-ms b))
+                   [consumer earlier] (:consumers a)
+                   :let         [later (get (:consumers b) consumer)]
+                   :when        (or (nil? later) (neg? (compare later earlier)))]
+               {:node node :consumer consumer :earlier earlier :later later}))))
+
+(defn check-acks
+  "The ack checks above, on `history`, for the expected `nodes`. Returns a map with :valid? and
+  the counts and violations that it was built from."
+  [nodes history]
+  (let [ack-ops        (filter #(and (= :ack (:f %)) (not (invoke? %)) (:id (:value %))) history)
+        acked          (filter ok? ack-ops)
+        attempted-ids  (into #{} (map (comp :id :value)) ack-ops)
+        acked-ids      (into #{} (map (comp :id :value)) acked)
+        attempted-cons (into #{} (map (comp :consumer :value)) ack-ops)
+        acked-cons     (into #{} (map (comp :consumer :value)) acked)
+        finals         (->> history
+                            (filter #(and (= :positions (:f %)) (ok? %) (:final? (:value %))))
+                            (reduce (fn [m op] (assoc m (:node (:value op)) (:value op))) {}))
+        missing-nodes  (vec (remove finals nodes))
+        present        (filter finals nodes)
+        reference      (first present)
+        per-node       (fn [f] (into {} (for [n present :let [r (f (finals n))] :when (seq r)]
+                                          [n (limited r)])))
+        lost-acks      (per-node #(sort (set/difference acked-ids (set (:acks %)))))
+        dup-acks       (per-node #(duplicates (:acks %)))
+        unexpected-acks (per-node #(remove attempted-ids (:acks %)))
+        diverged-acks  (into {} (for [n present
+                                      :let [d (first-difference (:acks (finals reference))
+                                                                (:acks (finals n)))]
+                                      :when d]
+                                  [n d]))
+        lost-positions (per-node #(sort (set/difference acked-cons (set (keys (:consumers %))))))
+        unexpected-cons (per-node #(sort (remove attempted-cons (keys (:consumers %)))))
+        diverged-positions
+        (into {} (for [n present
+                       :let [mine (:consumers (finals n))
+                             ref  (:consumers (finals reference))
+                             d    (for [c (sort (set/union (set (keys mine)) (set (keys ref))))
+                                        :when (not= (get mine c) (get ref c))]
+                                    {:consumer c :here (get mine c) :first-node (get ref c)})]
+                       :when (seq d)]
+                   [n (limited d)]))
+        polls          (->> history
+                            (filter #(and (= :positions (:f %)) (ok? %)
+                                          (or (:final? (:value %)) (:target? (:value %)))))
+                            (map :value))
+        regressions    (position-regressions polls)
+        window         (transfer-window history)
+        in-window      (if window
+                         (count (filter #(<= (first window) (:time %) (second window)) acked))
+                         0)
+        violations?    (boolean (some seq [lost-acks dup-acks unexpected-acks diverged-acks
+                                           lost-positions unexpected-cons diverged-positions
+                                           regressions]))]
+    {:valid?                 (cond violations? false
+                                   (empty? nodes) :unknown
+                                   (seq missing-nodes) :unknown
+                                   (empty? acked) :unknown
+                                   (zero? in-window) :unknown
+                                   (zero? (count (filter :target? polls))) :unknown
+                                   :else true)
+     :nodes-without-final-read missing-nodes
+     :acks-attempted         (count attempted-ids)
+     :acks-acknowledged      (count acked-ids)
+     :acks-during-transfer   in-window
+     :transfer-window-ns     window
+     :position-reads-from-target (count (filter :target? polls))
+     :acks-per-node          (into {} (for [n present] [n (count (:acks (finals n)))]))
+     :positions-per-node     (into {} (for [n present] [n (:consumers (finals n))]))
+     ;; Violations.
+     :lost-acks              lost-acks
+     :duplicated-acks        dup-acks
+     :unexpected-acks        unexpected-acks
+     :acks-differ-from-first-node diverged-acks
+     :consumers-without-a-row lost-positions
+     :unexpected-consumers   unexpected-cons
+     :positions-differ-from-first-node diverged-positions
+     :position-regressions   regressions}))
+
+(defn with-ack-checks
+  "Adds the ack and consumer-position checks to `result`: the :acks verdict. A violation makes the
+  run invalid. A run that passes the other checks is :unknown when the ack checks could not
+  decide."
+  [result history nodes]
+  (let [acks (check-acks nodes history)]
+    (assoc result
+           :acks acks
+           :valid? (cond (false? (:valid? result)) false
+                         (false? (:valid? acks)) false
+                         (not= true (:valid? result)) (:valid? result)
+                         :else (:valid? acks)))))
+
 (defn checker
   "A jepsen.checker/Checker for the checks above. `large-payloads?` is the test's --large-payloads
   flag. The threshold comes from the test's :max-unacknowledged-share option. In membership mode
   the final reads are required only from the voters that the last metrics poll shows, because a
   node that was removed, or never joined, holds no promise about the writes. Check 8 is off in
   membership mode and in the checkpoint-wipe scenario, where a node starts again from an empty
-  state. With :require-checkpoint? the checkpoint scenarios' checks apply too."
+  state. With :require-checkpoint? the checkpoint scenarios' checks apply too, and so do the ack
+  checks."
   ([topics large-payloads?] (checker topics large-payloads? {}))
   ([topics large-payloads? {:keys [require-checkpoint?]}]
    (reify checker/Checker
@@ -416,7 +569,8 @@
                                    default-max-unacknowledged-share)
                               (not (or (:membership? test)
                                        (= "checkpoint-wipe" (:scenario test)))))
-         require-checkpoint? (with-checkpoint-checks history))))))
+         require-checkpoint? (with-checkpoint-checks history)
+         require-checkpoint? (with-ack-checks history (:nodes test)))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Mixed-consensus workload

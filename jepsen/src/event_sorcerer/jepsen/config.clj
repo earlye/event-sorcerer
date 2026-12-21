@@ -15,6 +15,29 @@
   `consensus: optional` in resources/bootstrap.bundle."
   "jepsen_rows")
 
+(def acks-topic "The reserved topic that acks are published to and stored in." "es.acks")
+
+(def consumers-type
+  "The reserved projection type that holds one row per consumer: the position of the highest event
+  that the consumer acked. The server writes it from acks, in apply."
+  "es.consumers")
+
+(def consumer-ids
+  "The consumer that acks each topic's events: a map of topic to a fixed UUID in hyphenated
+  lowercase form, which is also the id of the consumer's row. One consumer per topic lets the
+  checker tell consumers apart."
+  (zipmap topics
+          ["c0a5e000-0000-4000-8000-000000000001"
+           "c0a5e000-0000-4000-8000-000000000002"
+           "c0a5e000-0000-4000-8000-000000000003"]))
+
+;; A namespace-level atom, as for catch-up-target.
+(def ack-targets
+  "The acknowledged writes that an :ack may ack, as a vector of {:topic :id}. The client adds a
+  write once it is acknowledged, and only when the write has no TTL (an ack of an expired event
+  moves no position) and no :size."
+  (atom []))
+
 (def bootstrap-node "The node that creates the group, as dev-cluster does with node-a." "n1")
 
 ;; A namespace-level atom rather than a test-map entry, so that Jepsen does not try to serialize it
