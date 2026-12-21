@@ -57,3 +57,15 @@
       (is (some #{"--bootstrap-group"} flags))
       (is (= "2ed425bb-1165-4059-8188-37560e9bc427:http://n2:9000/raft,http://n3:9000/raft"
              (group-flag flags))))))
+
+(deftest purge-flags-test
+  (testing "the evict options become server flags"
+    (let [flags (db/flags {:nodes ["n1" "n2" "n3"] :evict-interval "PT0.5S" :evict-chunk-events 4}
+                          "n2")]
+      (is (= ["--evict-interval" "PT0.5S"]
+             (take 2 (drop-while #(not= "--evict-interval" %) flags))))
+      (is (= ["--evict-chunk-events" "4"]
+             (take 2 (drop-while #(not= "--evict-chunk-events" %) flags))))))
+  (testing "a run without them passes neither flag"
+    (let [flags (db/flags {:nodes ["n1" "n2" "n3"]} "n2")]
+      (is (not-any? #{"--evict-interval" "--evict-chunk-events"} flags)))))

@@ -414,6 +414,102 @@ Options: `--scenario`, `--lag-fault`, `--interrupt`,
 `--checkpoint-every-entries`, `--checkpoint-keep-entries`, `--ttl-fraction`,
 `--ttl-seconds`. Run `lein run test --help` for the details.
 
+## Chain-purge scenario
+
+`--scenario chain-purge` tests `events.evict_immediately`, the chain purge of
+`docs/adr/0008-chain-purge.md`. Like the checkpoint scenarios, it is the fifth
+argument of `just jepsen`, it cannot be combined with `--membership` (`just jepsen`
+exits 3 and the test throws), and it needs a longer run: give it at least 120
+seconds, because each cycle below waits for its purge to complete.
+
+```sh
+just jepsen 180 3 partition,kill,pause off chain-purge
+```
+
+**Can a client publish the request?** Yes. `POST /events/v1/:group` takes
+`events.evict_immediately` for `es.evict` as it takes any kind, because the `api`
+binary's default `--allowed-event-kinds` is `*` (`api/src/routes/event_kinds.rs`
+is only installed when the list is narrower) and the test passes no such flag. No
+change to the server or a test-only path was needed. A deployment that narrows the
+list would refuse the request with a 400, which the cycle records as a failed
+request, and the verdict would be `:unknown`.
+
+**The workload.** The usual writes (topic events and projection rows) keep
+running. On top of them, the nemesis runs purge cycles, one after another until
+the time limit. Each cycle:
+
+1. writes a chain to the topic `jepsen-chain`: a root, and 12 members
+   (`--chain-length`), each linking under the key `logical` to a root or member
+   whose write was **acknowledged**. The server records a link only if its
+   target is already stored, so a link to an unacknowledged event could silently
+   leave a member out of the chain. The links form a mix of deep and wide trees;
+2. writes three decoys that a purge must not touch: an event with no links, an
+   event that links to the root under another key (`audit`), and an event that
+   links to the first decoy under `logical`;
+3. publishes `events.evict_immediately` for the root, following `logical`;
+4. puts a fault in place, holds it for 6 seconds, heals it, and waits up to 60
+   seconds for an `events.evict_completed` for the request in `es.evict`.
+
+The servers run with `--evict-interval PT0.5S` and `--evict-chunk-events 4`, so a
+purge takes three or more chunks and has a leader change or fault in the way.
+`--evict-interval` and `--evict-chunk-events` are test options too (`PT0.5S` and 4 are their defaults in this
+scenario, and the server's own defaults, PT1S and the TTL chunk size, apply in the
+others). The checkpoint policy keeps the server's defaults, so the log compaction
+that the test observes is the one that a purge asks for, not the policy's.
+
+**The faults.** One cycle for each fault, in this order, taken from `--faults`
+(`clock` and the partition shapes do not apply here):
+
+| Cycle | Needs | What it does |
+| --- | --- | --- |
+| `none` | always | No fault. A control. |
+| `kill-leader` | `kill` | SIGKILL the leader right after the request, restart it after the hold. A new leader resumes the purge from the replicated table. |
+| `pause-leader` | `pause` | SIGSTOP the leader for the hold. |
+| `partition-leader` | `partition` | Cut the leader off from the others for the hold. |
+| `lag-follower` | `pause` | SIGSTOP a follower before the chain is written and resume it after the others completed the purge. It cannot replay the compacted log, so it catches up from a checkpoint. |
+| `restart-all` | `kill` | After the purge completed, SIGKILL every node and start them again. |
+
+A cycle records what it wrote, what the cluster acknowledged, and whether a
+completion appeared (`:chain`, `:request`, `:completion` on the `:purge-cycle`
+operation). A failure part-way is recorded as `:error` in the cycle, so an
+acknowledged purge is never lost from the history.
+
+**The checks** (`purge_checker.clj`, under `:chain-purge` in `results.edn`). The
+ordinary writes, and so "no acknowledged non-purged write is lost", are covered by
+`:event-sorcerer` as before. These are new:
+
+- *Purged data is gone on every node.* After the last heal and the settle time,
+  no acknowledged chain member of an acknowledged request is in the chain topic on
+  any node, including a node that caught up from a checkpoint or restarted.
+- *The purge completed everywhere.* Every node lists an `events.evict_completed`
+  for each acknowledged request, with the same `deleted` total on every node and
+  no smaller than the number of acknowledged members (all of them were stored
+  before the request and reachable from the root).
+- *Nothing else was purged.* Every acknowledged decoy is on every node.
+- *No divergence.* The chain topic has no repeated id, no id that no cycle wrote,
+  and the same sequence on every node.
+- *Residual copies are cleaned up.* Each node, polled for up to a minute after the
+  final reads, reports from `GET /cluster/:group/eviction-cleanup`
+  `cleanup_enabled: true`, no `staged_checkpoint`, `staging_stale: false`, and a
+  `purged_through` at or past the highest `compact_through` that any node
+  reports. That is the log index of the latest purge completion, and ADR 0008 says
+  it is the target for every member. This shows that each log is compacted past
+  the purge. It cannot show that no copy remains, and it says nothing about free
+  pages in the database file, which ADR 0008 lists as an open limit.
+
+What the checker asks of a member or request that is uncertain: a member whose
+write was not acknowledged may be present or absent, and a request that was
+indeterminate (the client timed out) is checked only if a node lists a completion
+for it, in which case its acknowledged members must be gone.
+
+The result is `UNKNOWN`, not valid, when no purge request was acknowledged, when a
+node has no final read or no cleanup state, or when no node reports a
+`compact_through`.
+
+Options: `--scenario chain-purge`, `--chain-length`, `--evict-interval`,
+`--evict-chunk-events`, and `--faults` for the cycles above. Its unit tests are in
+`purge_checker_test.clj` and `purge_test.clj`.
+
 ## Running it from CI
 
 The workflow `.github/workflows/jepsen.yml` runs the same recipe on demand, on pull requests and on a schedule. It
@@ -570,6 +666,14 @@ Still unverified:
   JSON shape of `snapshot` and `purged` in `/cluster/{group}/metrics`, the response
   body of `remove-voters`, whether a TTL-expired event disappears from topic reads,
   and the `jepsen.net` calls for partitions.
+- The chain-purge scenario has never been run, and it was written without a Clojure
+  toolchain. Unchecked: that `GET /topics/v1/:group/es.evict` can be read and lists
+  each part's `es-event-kind` and JSON body in the way that `parse-completions`
+  expects, that a completion's `deleted` counts the root, which is what the
+  `:completion-undercounts` check assumes, that a node that caught up from a
+  checkpoint reports a `purged_through` at or past the target, and that 60 seconds is
+  enough for every node to settle. The scenario is not in the CI workflow, which
+  only runs `safety`.
 - The timeouts in `membership.clj` and the convergence window in
   `membership_checker.clj` have not been tuned against a real run. Whether a
   spare that starts with `--group` and the voters as peers answers its metrics

@@ -39,7 +39,7 @@
 (defn- ok? [op] (= :ok (:type op)))
 (defn- invoke? [op] (= :invoke (:type op)))
 
-(defn- first-difference
+(defn first-difference
   "The first index at which two sequences differ, with the element each has there (nil past its
   end), or nil if they are equal."
   [a b]
@@ -49,10 +49,10 @@
               (when (not= x y) {:index i :a x :b y})))
           (range n))))
 
-(defn- duplicates [ids]
+(defn duplicates [ids]
   (->> (frequencies ids) (filter (fn [[_ n]] (> n 1))) (map key) sort vec))
 
-(defn- limited [xs] (vec (take 20 xs)))
+(defn limited [xs] (vec (take 20 xs)))
 
 (defn- attempted-write-ids
   "The ids of every write that a client tried to publish."

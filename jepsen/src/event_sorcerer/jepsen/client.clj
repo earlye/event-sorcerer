@@ -8,8 +8,12 @@
   during a checkpoint transfer. A :metrics means one of two things. In membership mode it polls
   every node's /cluster/{group}/metrics and records the reduced answers in the history, for the
   membership checks. Otherwise, in the checkpoint scenarios, it reports the checkpoint and purge
-  indexes of this node's log."
-  (:require [event-sorcerer.jepsen.config :as config]
+  indexes of this node's log. In the chain-purge scenario a :read also returns the purge
+  completions listed in `es.evict`, and a :cleanup reports this node's /eviction-cleanup state
+  once it has settled."
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]
+            [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
             [event-sorcerer.jepsen.http :as http]
             [event-sorcerer.jepsen.membership :as membership]
@@ -50,16 +54,30 @@
 (defn publish-headers
   "The request headers for `value`. A value with a :mode is an upsert of one row of the optional
   projection type, with `es-consensus` set to that mode. Every row is a new entity at source
-  index 1, so the ordering guard never skips one. Any other value is a `jepsen.appended` event whose
-  es-ttl is its :ttl, an ISO 8601 duration such as \"PT20S\", or \"null\" for none."
-  [{:keys [topic id mode ttl]}]
-  (if mode
+  index 1, so the ordering guard never skips one. A value with a :kind is an event of that kind,
+  with no TTL, with an `es-links` header when it has :links (a map of link key to target id) and
+  the content type :content-type (text/plain by default): the chain-purge scenario's chain events
+  and purge requests. Any other value is a `jepsen.appended` event whose es-ttl is its :ttl, an
+  ISO 8601 duration such as \"PT20S\", or \"null\" for none."
+  [{:keys [topic id mode ttl kind links content-type]}]
+  (cond
+    mode
     {"es-event-kind"   "projection-entry.upserted"
      "es-id"           id
      "es-topic"        topic
      "es-source-index" "1"
      "es-consensus"    (name mode)
      "content-type"    "text/plain"}
+
+    kind
+    (cond-> {"es-event-kind" kind
+             "es-id"         id
+             "es-topic"      topic
+             "es-ttl"        "null"
+             "content-type"  (or content-type "text/plain")}
+      links (assoc "es-links" (json/generate-string links)))
+
+    :else
     {"es-event-kind" "jepsen.appended"
      "es-id"         id
      "es-topic"      topic
@@ -68,12 +86,13 @@
 
 (defn publish
   "One attempt to publish `value` (see `publish-headers`) through `node`. The body is `size` bytes
-  long when the value has a :size (see `config/payload`), and the id otherwise."
-  [node {:keys [id size] :as value}]
+  long when the value has a :size (see `config/payload`), the value's :body when it has one, and
+  the id otherwise."
+  [node {:keys [id size body] :as value}]
   (http/request :post
                 (str (http/base-url node config/port) "/events/v1/" config/group)
                 (publish-headers value)
-                (config/payload id size)
+                (or body (config/payload id size))
                 (+ attempt-timeout-ms (extra-ms size))))
 
 (defn other-node [test node]
@@ -156,24 +175,63 @@
        {:ids (parse-ids body) :lengths (parse-body-lengths body)}
        (throw (ex-info "topic read failed" {:node node :topic topic :status status}))))))
 
+(defn parse-completions
+  "The purge completions in a read of the es.evict topic, as a map of request id to the `deleted`
+  total. A part counts when its kind is events.evict_completed. Progress events and the requests
+  themselves are left out."
+  [body]
+  (into {}
+        (keep (fn [part]
+                (when (re-find #"(?mi)^es-event-kind:\s*events\.evict_completed\s*$" part)
+                  (let [request (second (re-find #"\"request\"\s*:\s*\"([0-9a-fA-F-]+)\"" part))
+                        deleted (second (re-find #"\"deleted\"\s*:\s*(\d+)" part))]
+                    (when (and request deleted)
+                      [request (Long/parseLong deleted)])))))
+        (str/split body #"(?m)^--")))
+
+(defn fetch-completions
+  "The purge completions that `node` lists in es.evict (see `parse-completions`). Throws unless the
+  node answers 200 within `timeout-ms`."
+  [node timeout-ms]
+  (let [{:keys [status body]}
+        (http/request :get
+                      (str (http/base-url node config/port) "/topics/v1/" config/group "/"
+                           config/evict-topic)
+                      {} nil timeout-ms)]
+    (if (= 200 status)
+      (parse-completions body)
+      (throw (ex-info "es.evict read failed" {:node node :status status})))))
+
+(defn read-completions
+  "Like `fetch-completions` with a short timeout, but nil when the node does not answer."
+  [node]
+  (try (fetch-completions node 3000)
+       (catch InterruptedException e (throw e))
+       (catch Exception _ nil)))
+
 (defn read!
   "Reads every topic from this node, trying again up to 30 times, 2 s apart, because right after a heal
   the node may still be catching up. The read timeout is longer than a small topic needs, because
-  a topic that holds large entries is several MiB."
-  [op node]
-  (loop [tries 0]
-    (let [result (try {:reads (into {} (map (fn [t] [t (read-topic node t)]))
-                                    (conj config/topics config/projection))}
-                      (catch Exception e {:error (str e)}))]
-      (cond
-        (:reads result)
-        (let [reads (:reads result)]
-          (assoc op :type :ok
-                 :value {:node    node
-                         :topics  (update-vals reads :ids)
-                         :lengths (update-vals reads :lengths)}))
-        (< tries 30) (do (Thread/sleep 2000) (recur (inc tries)))
-        :else (assoc op :type :fail :error (:error result))))))
+  a topic that holds large entries is several MiB. With `chain-purge?` it also reads the chain topic
+  and the purge completions in es.evict, and returns them as :evict-completions."
+  ([op node] (read! op node false))
+  ([op node chain-purge?]
+   (loop [tries 0]
+     (let [topics (cond-> (conj config/topics config/projection)
+                    chain-purge? (conj config/chain-topic))
+           result (try (cond-> {:reads (into {} (map (fn [t] [t (read-topic node t)])) topics)}
+                         chain-purge? (assoc :completions (fetch-completions node 30000)))
+                       (catch Exception e {:error (str e)}))]
+       (cond
+         (:reads result)
+         (let [reads (:reads result)]
+           (assoc op :type :ok
+                  :value (cond-> {:node    node
+                                  :topics  (update-vals reads :ids)
+                                  :lengths (update-vals reads :lengths)}
+                           chain-purge? (assoc :evict-completions (:completions result)))))
+         (< tries 30) (do (Thread/sleep 2000) (recur (inc tries)))
+         :else (assoc op :type :fail :error (:error result)))))))
 
 (def peek-timeout-ms "How long one topic read of a :peek may take." 1000)
 
@@ -211,6 +269,42 @@
         (< tries 30) (do (Thread/sleep 2000) (recur (inc tries)))
         :else (assoc op :type :fail :error :no-metrics)))))
 
+(defn summarize-cleanup
+  "A node's /cluster/{group}/eviction-cleanup map reduced to what the chain-purge check needs:
+  {:purged-through :compact-through :staged-checkpoint :staging-stale? :cleanup-enabled? :settled?}.
+  :settled? is true when nothing is staged or stale, the cleanup loop is on, and this node's log is
+  purged through the last purge completion that it has applied (or, with none applied, through
+  anything at all)."
+  [c]
+  (let [purged  (:purged_through c)
+        compact (:compact_through c)]
+    {:purged-through    purged
+     :compact-through   compact
+     :staged-checkpoint (:staged_checkpoint c)
+     :staging-stale?    (boolean (:staging_stale c))
+     :cleanup-enabled?  (boolean (:cleanup_enabled c))
+     :settled?          (boolean (and (nil? (:staged_checkpoint c))
+                                      (not (:staging_stale c))
+                                      (:cleanup_enabled c)
+                                      (some? purged)
+                                      (or (nil? compact) (>= purged compact))))}))
+
+(defn cleanup!
+  "Reads this node's eviction-cleanup state until it has settled (see `summarize-cleanup`), trying
+  again up to 30 times, 2 s apart, because each member removes its own log and staging copies on
+  its next purge-loop tick. Returns the last state that it read when the node has not settled by
+  then, and a :fail when the node never answered."
+  [op node]
+  (loop [tries 0
+         last-seen nil]
+    (let [c       (es-db/eviction-cleanup node)
+          summary (when c (assoc (summarize-cleanup c) :node node))]
+      (cond
+        (:settled? summary) (assoc op :type :ok :value summary)
+        (< tries 30) (do (Thread/sleep 2000) (recur (inc tries) (or summary last-seen)))
+        (or summary last-seen) (assoc op :type :ok :value (or summary last-seen))
+        :else (assoc op :type :fail :error :no-eviction-cleanup)))))
+
 (defrecord Client [node]
   client/Client
   (open! [this _test node] (assoc this :node node))
@@ -218,7 +312,8 @@
   (invoke! [_this test op]
     (case (:f op)
       (:write :write-row) (write! test op node)
-      :read    (read! op node)
+      :read    (read! op node (boolean (:chain-purge? test)))
+      :cleanup (cleanup! op node)
       :peek    (peek! op node)
       ;; Membership mode polls every node for the membership checks. The checkpoint scenarios,
       ;; which never run in membership mode, read this node's checkpoint and purge indexes.

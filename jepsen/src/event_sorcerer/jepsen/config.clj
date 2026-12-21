@@ -15,7 +15,18 @@
   `consensus: optional` in resources/bootstrap.bundle."
   "jepsen_rows")
 
-(def bootstrap-node "The node that creates the group, as dev-cluster does with node-a." "n1")
+(def chain-topic
+  "The topic that the chain-purge scenario writes its chains and decoys to. Only that scenario reads
+  it back."
+  "jepsen-chain")
+
+(def evict-topic "The reserved topic that holds purge requests, progress and completions." "es.evict")
+
+(def chain-link "The link key that chain members use, and that a purge request walks." "logical")
+
+(def decoy-link "The link key of a decoy that links to a chain root. A purge must not follow it." "audit")
+
+(def bootstrap-node"The node that creates the group, as dev-cluster does with node-a." "n1")
 
 ;; A namespace-level atom rather than a test-map entry, so that Jepsen does not try to serialize it
 ;; into the store.

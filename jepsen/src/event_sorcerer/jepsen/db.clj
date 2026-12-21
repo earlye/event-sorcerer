@@ -53,7 +53,8 @@
   options starts the server with no extra flags. :checkpoint-every-entries and
   :checkpoint-keep-entries make the log compact after a few dozen writes; :ttl-interval makes the
   TTL eviction pass run often enough for a short TTL to expire. :ttl-interval also applies to the
-  safety scenario when `--ttl-fraction` is above zero."
+  safety scenario when `--ttl-fraction` is above zero. :evict-interval and :evict-chunk-events set
+  how often the chain-purge loop runs and how many events one chunk may delete."
   [test]
   (concat
    (when-let [n (:checkpoint-every-entries test)]
@@ -61,7 +62,11 @@
    (when-let [n (:checkpoint-keep-entries test)]
      ["--checkpoint-keep-entries" (str n)])
    (when-let [interval (:ttl-interval test)]
-     ["--ttl-interval" interval])))
+     ["--ttl-interval" interval])
+   (when-let [interval (:evict-interval test)]
+     ["--evict-interval" interval])
+   (when-let [n (:evict-chunk-events test)]
+     ["--evict-chunk-events" (str n)])))
 
 (defn cluster-url
   "The URL of /cluster/{group}/`suffix` on `node`."
@@ -120,6 +125,13 @@
   has none staged or does not answer."
   [node]
   (:staged_checkpoint (http/get-json (cluster-url node "eviction-cleanup") 1000)))
+
+(defn eviction-cleanup
+  "This node's /cluster/{group}/eviction-cleanup as a map with the server's keys (:purged_through,
+  :compact_through, :staged_checkpoint, :staging_stale, :cleanup_enabled), or nil when the node
+  does not answer."
+  [node]
+  (http/get-json (cluster-url node "eviction-cleanup") 2000))
 
 (defn leader-node
   "The first of `candidates` that reports itself leader, or nil."

@@ -79,13 +79,13 @@
 (def ^:private on-node! es-db/on-node!)
 (def ^:private others es-db/others)
 
-(defn- random-follower
+(defn random-follower
   "A random node other than the leader."
   [test]
   (let [leader (es-db/leader-node (:nodes test))]
     (rand-nth (vec (remove #{leader} (:nodes test))))))
 
-(defn- await-responding!
+(defn await-responding!
   "Polls `node`'s metrics until it answers (`responding?` true) or stops answering (false). Throws
   after `signal-timeout-ms`, because a SIGSTOP or SIGCONT that did nothing would leave the
   scenario testing something other than what it claims."
@@ -99,7 +99,7 @@
                         {:node node}))
         :else (do (Thread/sleep poll-interval-ms) (recur))))))
 
-(defn- isolate!
+(defn isolate!
   "Drops every packet between `node` and the other nodes."
   [test node]
   (net/drop-all! test (nemesis/complete-grudge [[node] (others test node)])))
