@@ -2,11 +2,15 @@
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
   :read returns every topic's ids, in the order that this node stores them, and the body length
-  of each. :peek is a read that makes one quick attempt, aimed at config/catch-up-target, for reading during a checkpoint
-  transfer. :metrics reports the checkpoint and purge indexes of this node's log."
+  of each. :peek is a read that makes one quick attempt, aimed at config/catch-up-target, for
+  reading during a checkpoint transfer. A :metrics means one of two things. In membership mode it
+  polls every node's /cluster/{group}/metrics and records the reduced answers in the history, for
+  the membership checks. Otherwise, in the checkpoint scenarios, it reports the checkpoint and
+  purge indexes of this node's log."
   (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
             [event-sorcerer.jepsen.http :as http]
+            [event-sorcerer.jepsen.membership :as membership]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
 
@@ -200,7 +204,11 @@
       :write (write! test op node)
       :read    (read! op node)
       :peek    (peek! op node)
-      :metrics (metrics! op node)))
+      ;; Membership mode polls every node for the membership checks. The checkpoint scenarios,
+      ;; which never run in membership mode, read this node's checkpoint and purge indexes.
+      :metrics (if (:membership? test)
+                 (assoc op :type :ok :value (membership/poll-nodes (:nodes test)))
+                 (metrics! op node))))
   (teardown! [_this _test])
   (close! [_this _test]))
 

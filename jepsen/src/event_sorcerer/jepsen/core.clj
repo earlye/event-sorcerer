@@ -3,8 +3,11 @@
   event-sorcerer.jepsen.checker. Run it with `just jepsen`.
 
   The default scenario, safety, uses the faults of jepsen.nemesis.combined and
-  event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis. The checkpoint scenarios (see
-  event-sorcerer.jepsen.catch-up) replace the faults and add checks."
+  event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis. With --membership it also changes
+  the cluster membership while the faults run, and checks the metrics
+  (event-sorcerer.jepsen.membership-checker). The checkpoint scenarios (see
+  event-sorcerer.jepsen.catch-up) replace the faults and add checks; they do not combine with
+  --membership."
   (:require [clojure.string :as str]
             [event-sorcerer.jepsen.catch-up :as catch-up]
             [event-sorcerer.jepsen.checker :as es-checker]
@@ -12,11 +15,14 @@
             [event-sorcerer.jepsen.clock :as es-clock]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
+            [event-sorcerer.jepsen.membership-checker :as es-membership-checker]
+            [event-sorcerer.jepsen.membership-nemesis :as es-membership-nemesis]
             [event-sorcerer.jepsen.nemesis :as es-nemesis]
             [jepsen.checker :as checker]
             [jepsen.cli :as cli]
             [jepsen.generator :as gen]
             [jepsen.nemesis.combined :as nc]
+            [jepsen.net :as net]
             [jepsen.os :as os]
             [jepsen.tests :as tests]))
 
@@ -57,18 +63,23 @@
 
 (defn client-generator
   "What the clients do: operations at about :rate per second, a fifth of which are :peek reads
-  (a quick read from the node that is catching up) when :peek? is set, and the rest writes."
-  [{:keys [rate peek?] :as opts}]
-  (let [write (fn [] (write-op opts))]
-    (gen/stagger (/ 1 rate)
-                 (if peek?
-                   (gen/mix [write write write write (fn [] {:f :peek})])
-                   write))))
+  (a quick read from the node that is catching up) when :peek? is set, and the rest writes. In
+  membership mode, one more thread polls the metrics of every node about once a second."
+  [{:keys [rate peek? membership] :as opts}]
+  (let [write (fn [] (write-op opts))
+        ops   (gen/stagger (/ 1 rate)
+                           (if peek?
+                             (gen/mix [write write write write (fn [] {:f :peek})])
+                             write))]
+    (if membership
+      (gen/reserve 1 (gen/stagger 1 (gen/repeat {:f :metrics})) ops)
+      ops)))
 
 (defn safety-faults
-  "The default faults: the partitions, kills, pauses and other shapes that --faults selects.
-  Returns the :nemesis, :generator, :final-generator and :plot parts of the test."
-  [opts db]
+  "The default faults: the partitions, kills, pauses and other shapes that --faults selects, and
+  with `membership?` the membership nemesis. Returns the :nemesis, :generator, :final-generator
+  and :plot parts of the test, and in membership mode the :probe-generator."
+  [opts db membership?]
   (let [fault-opts {:db        db
                     :interval  (:nemesis-interval opts)
                     :faults    (:faults opts)
@@ -80,14 +91,17 @@
                     :pause     {:targets [:one :primaries]}}
         ;; Not nc/nemesis-package: it always composes the file-corruption nemesis, whose setup
         ;; downloads an x86_64 bitflip binary onto every node even when that fault is disabled.
-        pkg (nc/compose-packages [(nc/partition-package fault-opts)
-                                  (nc/db-package fault-opts)
-                                  (es-clock/clock-package fault-opts)
-                                  (es-nemesis/package fault-opts)])]
-    {:nemesis         (:nemesis pkg)
-     :generator       (:generator pkg)
-     :final-generator (:final-generator pkg)
-     :plot            {:nemeses (:perf pkg)}}))
+        pkg (nc/compose-packages
+             (cond-> [(nc/partition-package fault-opts)
+                      (nc/db-package fault-opts)
+                      (es-clock/clock-package fault-opts)
+                      (es-nemesis/package fault-opts)]
+               membership? (conj (es-membership-nemesis/package fault-opts))))]
+    (cond-> {:nemesis         (:nemesis pkg)
+             :generator       (:generator pkg)
+             :final-generator (:final-generator pkg)
+             :plot            {:nemeses (:perf pkg)}}
+      membership? (assoc :probe-generator es-membership-nemesis/probe-generator))))
 
 (defn checkpoint-faults
   "The faults of a checkpoint scenario. `opts` must already hold the checkpoint settings. The
@@ -114,42 +128,69 @@
 
 (defn es-test
   "Builds the test map from the command-line options. The nodes are n1 to n`node-count`; any
-  --node options are ignored."
+  --node options are ignored. With --membership, n1 to n3 are the voters and the other nodes are
+  spares. --membership and a checkpoint scenario cannot be combined."
   [opts]
   (let [opts        (with-scenario-defaults opts)
         checkpoint? (checkpoint-scenario? (:scenario opts))
-        db          (es-db/db)
-        faults      (if checkpoint? (checkpoint-faults opts) (safety-faults opts db))]
-    (merge tests/noop-test
-           opts
-           (select-keys faults [:plot])
-           {:name      (if checkpoint? (str "event-sorcerer-" (:scenario opts)) "event-sorcerer")
-            :nodes     (config/node-names (:node-count opts))
-            :os        os/noop
-            :db        db
-            :client    (es-client/client)
-            :nemesis   (:nemesis faults)
-            :checker   (checker/compose
-                        {:event-sorcerer (es-checker/checker config/topics
-                                                             (:large-payloads opts)
-                                                             {:require-checkpoint? checkpoint?})
-                         :progress       (es-checker/progress-checker)
-                         :perf           (checker/perf)
-                         :exceptions     (checker/unhandled-exceptions)})
-            :generator (apply gen/phases
-                              (cond->
-                               [(->> (client-generator opts)
-                                     (gen/nemesis (:generator faults))
-                                     (gen/time-limit (:time-limit opts)))
-                                (gen/log "Healing every fault")
-                                (gen/nemesis (:final-generator faults))
-                                (gen/log "Waiting for the cluster to settle")
-                                (gen/sleep (:settle-time opts))
-                                (gen/log "Reading every topic from every node")
-                                (gen/clients (gen/each-thread (gen/once {:f :read})))]
-                                checkpoint?
-                                (into [(gen/log "Reading the checkpoint and purge indexes")
-                                       (gen/clients (gen/each-thread (gen/once {:f :metrics})))])))})))
+        membership? (boolean (:membership opts))]
+    (when (and membership? checkpoint?)
+      (throw (ex-info "--membership cannot be combined with a checkpoint scenario"
+                      {:scenario (:scenario opts)})))
+    (when (and membership? (not= config/membership-node-count (:node-count opts)))
+      (throw (ex-info (str "--membership needs --node-count " config/membership-node-count
+                           ": three voters and two spares")
+                      {:node-count (:node-count opts)})))
+    (let [db     (es-db/db)
+          nodes  (config/node-names (:node-count opts))
+          voters (if membership? (vec (take config/membership-voter-count nodes)) nodes)
+          faults (if checkpoint?
+                   (checkpoint-faults opts)
+                   (safety-faults opts db membership?))]
+      (merge tests/noop-test
+             opts
+             (select-keys faults [:plot])
+             {:name        (if checkpoint? (str "event-sorcerer-" (:scenario opts)) "event-sorcerer")
+              :nodes       nodes
+              :membership? membership?
+              :voters      voters
+              :spares      (vec (remove (set voters) nodes))
+              :node-flags  (atom (es-db/initial-flags nodes voters))
+              :os          os/noop
+              ;; Partitions, including the learner probe, call net/drop-all! on this.
+              :net         net/iptables
+              :db          db
+              :client      (es-client/client)
+              :nemesis     (:nemesis faults)
+              :checker     (checker/compose
+                            (cond-> {:event-sorcerer (es-checker/checker
+                                                      config/topics
+                                                      (:large-payloads opts)
+                                                      {:require-checkpoint? checkpoint?})
+                                     :progress       (es-checker/progress-checker)
+                                     :perf           (checker/perf)
+                                     :exceptions     (checker/unhandled-exceptions)}
+                              membership? (assoc :membership (es-membership-checker/checker))))
+              :generator   (apply gen/phases
+                                  (concat
+                                   [(->> (client-generator opts)
+                                         (gen/nemesis (:generator faults))
+                                         (gen/time-limit (:time-limit opts)))
+                                    (gen/log "Healing every fault")
+                                    (gen/nemesis (:final-generator faults))]
+                                   (when membership?
+                                     [(gen/log "Probing learners with no other fault running")
+                                      (gen/nemesis (:probe-generator faults))])
+                                   [(gen/log "Waiting for the cluster to settle")
+                                    (gen/sleep (:settle-time opts))]
+                                   (when membership?
+                                     [(gen/log "Polling the metrics of every node")
+                                      (gen/clients (gen/each-thread (gen/once {:f :metrics})))])
+                                   [(gen/log "Reading every topic from every node")
+                                    (gen/clients (gen/each-thread (gen/once {:f :read})))]
+                                   (when checkpoint?
+                                     [(gen/log "Reading the checkpoint and purge indexes")
+                                      (gen/clients (gen/each-thread (gen/once {:f :metrics})))])))}))))
 
 (def fault-names (str/join ", " (map name (sort known-faults))))
 
@@ -158,6 +199,11 @@
     :default config/default-node-count
     :parse-fn #(Long/parseLong %)
     :validate [config/node-counts "must be 3 or 5"]]
+   [nil "--membership"
+    (str "Change the membership while the faults run, and check the metrics. Needs --node-count "
+         config/membership-node-count ": n1 to n3 are voters and n4 and n5 are spares. Only "
+         "with --scenario safety.")
+    :default false]
    [nil "--faults FAULTS" (str "Comma-separated faults. Any of: " fault-names ". "
                                "The checkpoint scenarios ignore this option.")
     :default default-faults

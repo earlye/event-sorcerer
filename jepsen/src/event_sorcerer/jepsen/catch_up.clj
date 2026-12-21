@@ -7,7 +7,7 @@
   watches for the transfer to start and interrupts it, by killing the leader or by partitioning the
   follower from it, and then heals.
 
-  checkpoint-wipe: wipe one follower's data and rejoin it as a new member (db/wipe-and-rejoin!), so
+  checkpoint-wipe: wipe one follower's data and rejoin it as a new member (wipe-and-rejoin!), so
   that it also has to install a checkpoint.
 
   Both set config/catch-up-target to the node that is catching up, which is where :peek reads go.
@@ -18,6 +18,7 @@
   (:require [clojure.tools.logging :refer [info warn]]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.db :as es-db]
+            [event-sorcerer.jepsen.membership :as membership]
             [jepsen.control :as c]
             [jepsen.db :as db]
             [jepsen.generator :as gen]
@@ -187,6 +188,57 @@
                      (db/resume! (:db t) t node)
                      (es-db/start-node! t node))))
 
+(defn- change!
+  "Sends one membership change with membership/call!, up to three times, and returns the parsed
+  response body. The routes tolerate a repeated request, and add-learner resumes its wait. Throws
+  when no attempt has the outcome :ok."
+  [test route body]
+  (loop [tries 1]
+    (let [r (membership/call! (:nodes test) (membership/admin-route route) body)]
+      (cond
+        (= :ok (:outcome r)) (:body r)
+        (< tries 3) (recur (inc tries))
+        :else (throw (ex-info "membership change did not succeed" {:route route :result r}))))))
+
+(defn wipe-and-rejoin!
+  "Wipes `node`'s data and brings it back as a new member of the running group, so that it has to
+  install a checkpoint. The order follows dev-cluster/tmprocs.yml. A wiped node gets a new member
+  id, and the node answers 421 to its peers' requests for the old id until the membership changes,
+  so the steps cannot be reordered. Never call init on a wiped member
+  (docs/adr/0007-group-creation-requires-peer-agreement.md).
+
+  1. Read the old member id, then stop the node and delete its data, holding it down
+     (membership/stop-and-wipe!).
+  2. remove-voters on the leader with the old id.
+  3. Start the node without --bootstrap-group, even for n1, and read its new member id
+     (membership/restart-fresh!).
+  4. add-learner, then promote-learners, on the leader.
+
+  `after-kill`, when given, is called with no arguments once step 1 has stopped the node. The hold
+  is released on the way out, so a failed procedure does not leave the node down.
+
+  Must run where Jepsen's SSH sessions are available, such as inside a nemesis. Returns
+  {:old-id :new-id}."
+  [test node & {:keys [after-kill]}]
+  (let [old-id (:id (es-db/metrics node))]
+    (when-not old-id
+      (throw (ex-info "cannot wipe a node that does not report its member id" {:node node})))
+    (info node "wiping and rejoining; old member id" old-id)
+    (try
+      (membership/stop-and-wipe! test node)
+      (when after-kill (after-kill))
+      (let [voters (change! test "remove-voters" [old-id])]
+        (when (some #{old-id} voters)
+          (throw (ex-info "the old member id is still a voter" {:node node :voters voters}))))
+      (let [new-id (membership/restart-fresh! test node)]
+        (when (= old-id new-id)
+          (throw (ex-info "the restarted node kept its old member id" {:node node :id new-id})))
+        (info node "restarted with member id" new-id)
+        (change! test "add-learner" {:id new-id :base_url (membership/raft-url node)})
+        (change! test "promote-learners" [new-id])
+        {:old-id old-id :new-id new-id})
+      (finally (membership/release-hold! test node)))))
+
 (defn wipe-rejoin!
   "Wipes a random follower and rejoins it. The node becomes config/catch-up-target once its old
   process is killed, so a peek that succeeds comes from the restarted node.
@@ -194,7 +246,7 @@
   is -1 because the node starts from nothing."
   [test]
   (let [node (random-follower test)
-        ids  (es-db/wipe-and-rejoin! test node
+        ids  (wipe-and-rejoin! test node
                                      :after-kill #(reset! config/catch-up-target node))]
     (assoc ids
            :node node

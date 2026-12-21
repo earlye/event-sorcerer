@@ -6,9 +6,13 @@
   hostname. One node, n1, also has --bootstrap-group: once its peers answer, it creates the group
   from resources/bootstrap.bundle, so no manual /cluster/{group}/init or add-learner step is
   needed. A node that restarts passes the same flags; a node that already holds state for the
-  group ignores --bootstrap-group."
-  (:require [cheshire.core :as json]
-            [clojure.string :as str]
+  group ignores --bootstrap-group.
+
+  The flags come from an atom in the test, :node-flags, so that the membership nemesis can change
+  a node's peers or drop --bootstrap-group before it restarts the node. In membership mode the
+  spare nodes are in no other node's peer list; each spare lists the voters as its peers and has
+  no --bootstrap-group."
+  (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info]]
             [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.http :as http]
@@ -44,11 +48,6 @@
 (defn peer-url [node]
   (str (http/base-url node config/port) "/raft"))
 
-(defn raft-url
-  "The URL that add-learner records for `node`: its RAFT base mount followed by the group id."
-  [node]
-  (str (peer-url node) "/" config/group))
-
 (defn scenario-flags
   "Flags that the test options set. Each is left out when its option is nil, so a run without these
   options starts the server with no extra flags. :checkpoint-every-entries and
@@ -64,25 +63,46 @@
    (when-let [interval (:ttl-interval test)]
      ["--ttl-interval" interval])))
 
-(defn flags
-  "The api flags for `node`. A node that is rejoining after a wipe passes `:bootstrap? false`,
-  because a fresh n1 that finds its peers running the group refuses to serve it."
-  ([test node] (flags test node {}))
-  ([test node {:keys [bootstrap?] :or {bootstrap? true}}]
-   (let [peers (remove #{node} (:nodes test))]
-     (concat
-      ["--storage-root" data-dir
-       "--http-addr" (str node ":" config/port)
-       "--max-bundle-bytes" (str config/max-bundle-bytes)
-       "--group" (str config/group ":" (str/join "," (map peer-url peers)))]
-      (when (and bootstrap? (= node config/bootstrap-node))
-        ["--bootstrap-group" (str config/group "=" bundle-path)])
-      (scenario-flags test)))))
-
 (defn cluster-url
   "The URL of /cluster/{group}/`suffix` on `node`."
   [node suffix]
   (str (http/base-url node config/port) "/cluster/" config/group "/" suffix))
+
+(defn initial-flags
+  "The starting flags of every node, as a map of node to {:bootstrap? :peers :hold?}. Every node
+  lists the voters other than itself as peers, so a spare, which is not a voter, lists them all.
+  Only the bootstrap node creates the group. :hold? is true while a nemesis keeps the node
+  stopped on purpose: `start!` then leaves it down."
+  [nodes voters]
+  (into {} (for [n nodes]
+             [n {:bootstrap? (= n config/bootstrap-node)
+                 :peers      (vec (remove #{n} voters))
+                 :hold?      false}])))
+
+(defn node-flags
+  "The current flag state of `node`: from the test's :node-flags atom, or the initial state when
+  the test has none."
+  [test node]
+  (or (some-> (:node-flags test) deref (get node))
+      (get (initial-flags (:nodes test) (:nodes test)) node)))
+
+(defn update-flags!
+  "Applies `f` and `args` to the flag state of `node`, in the test's :node-flags atom."
+  [test node f & args]
+  (apply swap! (:node-flags test) update node f args))
+
+(defn flags
+  "The api flags for `node`: the node's entry in :node-flags, then the scenario flags."
+  [test node]
+  (let [{:keys [bootstrap? peers]} (node-flags test node)]
+    (concat
+     ["--storage-root" data-dir
+      "--http-addr" (str node ":" config/port)
+      "--max-bundle-bytes" (str config/max-bundle-bytes)
+      "--group" (str config/group ":" (str/join "," (map peer-url peers)))]
+     (when bootstrap?
+       ["--bootstrap-group" (str config/group "=" bundle-path)])
+     (scenario-flags test))))
 
 (defn metrics
   "This node's /cluster/{group}/metrics as a map, or nil if the node does not answer."
@@ -121,6 +141,18 @@
           (throw (ex-info "no leader before the deadline" {:node node :metrics m}))
           :else (do (Thread/sleep 500) (recur)))))))
 
+(defn await-id!
+  "Blocks until `node` answers its metrics, and returns its member id. Throws after `timeout-ms`."
+  [node timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (loop []
+      (let [m (metrics node)]
+        (cond
+          (some? (:id m)) (:id m)
+          (> (System/currentTimeMillis) deadline)
+          (throw (ex-info "no metrics before the deadline" {:node node}))
+          :else (do (Thread/sleep 500) (recur)))))))
+
 (defn write-faketime!
   "Sets the wall clock of the api process on the current node to `setting`, a libfaketime string
   such as \"+3600\" or \"+0 x2\". The file is replaced by rename, so the process never reads a
@@ -130,18 +162,16 @@
     (cu/write-file! (str setting "\n") tmp)
     (c/exec :mv :-f tmp faketime-file)))
 
-(defn start-node!
-  ([test node] (start-node! test node {}))
-  ([test node flag-opts]
-   (apply cu/start-daemon!
-          {:logfile logfile :pidfile pidfile :chdir dir
-           ;; Only the wall clock is faked: Tokio's timers need the monotonic clock to stay real.
-           :env     {:LD_PRELOAD                   faketime-lib
-                     :FAKETIME_TIMESTAMP_FILE      faketime-file
-                     :FAKETIME_NO_CACHE            "1"
-                     :FAKETIME_DONT_FAKE_MONOTONIC "1"}}
-          binary
-          (flags test node flag-opts))))
+(defn start-node! [test node]
+  (apply cu/start-daemon!
+         {:logfile logfile :pidfile pidfile :chdir dir
+          ;; Only the wall clock is faked: Tokio's timers need the monotonic clock to stay real.
+          :env     {:LD_PRELOAD                   faketime-lib
+                    :FAKETIME_TIMESTAMP_FILE      faketime-file
+                    :FAKETIME_NO_CACHE            "1"
+                    :FAKETIME_DONT_FAKE_MONOTONIC "1"}}
+         binary
+         (flags test node)))
 
 (defn signal!
   "Sends `sig` to the api process. pkill exits 1 when no process matched, which is expected for a
@@ -156,47 +186,6 @@
   (signal! :-9)
   (c/exec :rm :-f pidfile))
 
-(defn post-json
-  "POSTs `body` as JSON to /cluster/{group}/`route` on `node`. Returns {:status :body :location}."
-  [node route body timeout-ms]
-  (http/request :post (cluster-url node route)
-                {"content-type" "application/json"}
-                (json/generate-string body)
-                timeout-ms))
-
-(defn membership-change!
-  "Calls the leader's /cluster/{group}/`route` with `body` until it answers 200, and returns the
-  response body. The leader is looked up among `candidates` before every attempt, because a
-  membership change can move it, and a follower answers 307 or 503. Throws after `timeout-ms`.
-  The routes tolerate a repeated request: a voter that is already removed or promoted is skipped,
-  and add-learner resumes its wait."
-  [candidates route body timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (let [leader (leader-node candidates)
-            result (when leader
-                     (try (post-json leader route body 15000)
-                          (catch Exception e {:error (str e)})))]
-        (cond
-          (= 200 (:status result)) (:body result)
-          (> (System/currentTimeMillis) deadline)
-          (throw (ex-info "membership change did not succeed before the deadline"
-                          {:route route :leader leader :result result}))
-          :else (do (Thread/sleep 1000) (recur)))))))
-
-(defn await-new-id!
-  "Blocks until `node` reports a member id other than `old-id`, and returns it. Throws after
-  `timeout-ms`."
-  [node old-id timeout-ms]
-  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
-    (loop []
-      (let [id (:id (metrics node))]
-        (cond
-          (and id (not= id old-id)) id
-          (> (System/currentTimeMillis) deadline)
-          (throw (ex-info "the restarted node did not report a new member id" {:node node}))
-          :else (do (Thread/sleep 500) (recur)))))))
-
 (defn on-node!
   "Runs `f`, a function of no arguments, on `node` over SSH."
   [test node f]
@@ -207,42 +196,10 @@
   [test node]
   (remove #{node} (:nodes test)))
 
-(defn wipe-and-rejoin!
-  "Wipes `node`'s data and brings it back as a new member of the running group, so that it has to
-  install a checkpoint. The order follows dev-cluster/tmprocs.yml. A wiped node gets a new member
-  id, and the node answers 421 to its peers' requests for the old id until the membership changes,
-  so the steps cannot be reordered. Never call init on a wiped member
-  (docs/adr/0007-group-creation-requires-peer-agreement.md).
-
-  1. Read the old member id, then stop the node.
-  2. remove-voters on the leader with the old id.
-  3. Delete the data directory and start the node, without --bootstrap-group even for n1.
-  4. Read the new member id from the node's own metrics.
-  5. add-learner, then promote-learners, on the leader.
-
-  `after-kill`, when given, is called with no arguments once step 1 has stopped the node.
-
-  Must run where Jepsen's SSH sessions are available, such as inside a nemesis. Returns
-  {:old-id :new-id}."
-  [test node & {:keys [after-kill]}]
-  (let [peers  (others test node)
-        old-id (:id (metrics node))]
-    (when-not old-id
-      (throw (ex-info "cannot wipe a node that does not report its member id" {:node node})))
-    (info node "wiping and rejoining; old member id" old-id)
-    (on-node! test node kill-node!)
-    (when after-kill (after-kill))
-    (let [voters (membership-change! peers "remove-voters" [old-id] 60000)]
-      (when (str/includes? voters old-id)
-        (throw (ex-info "the old member id is still a voter" {:node node :voters voters}))))
-    (on-node! test node #(c/exec :rm :-rf data-dir))
-    (on-node! test node #(start-node! test node {:bootstrap? false}))
-    (let [new-id (await-new-id! node old-id 60000)]
-      (info node "restarted with member id" new-id)
-      (membership-change! (:nodes test) "add-learner"
-                          {:id new-id :base_url (raft-url node)} 120000)
-      (membership-change! (:nodes test) "promote-learners" [new-id] 120000)
-      {:old-id old-id :new-id new-id})))
+(defn wipe-data!
+  "Deletes the node's storage. Stop the node first."
+  []
+  (c/exec :rm :-rf data-dir))
 
 (defn db []
   (reify
@@ -256,7 +213,10 @@
       (c/upload local-bundle bundle-path)
       (write-faketime! faketime-neutral)
       (start-node! test node)
-      (await-leader! node 180000))
+      ;; A spare has no group to lead until add-learner brings it in, so it only has to answer.
+      (if (contains? (set (:spares test)) node)
+        (await-id! node 180000)
+        (await-leader! node 180000)))
 
     (teardown! [_ _test node]
       (info node "tearing down")
@@ -267,7 +227,10 @@
     (log-files [_ _test _node] [logfile])
 
     db/Kill
-    (start! [_ test node] (start-node! test node) :started)
+    (start! [_ test node]
+      (if (:hold? (node-flags test node))
+        :held
+        (do (start-node! test node) :started)))
     (kill! [_ _test _node] (kill-node!) :killed)
 
     db/Pause

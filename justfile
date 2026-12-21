@@ -84,13 +84,31 @@ commits-in-window-selftest:
 # list (see jepsen/README.md). The first run compiles the whole Rust workspace
 # inside Docker and takes a while. Results land in jepsen/store/latest. The cluster is left
 # running for inspection and for a quicker next run; `just jepsen-down` removes it. Needs Docker
-# with Compose. `scenario` is safety (the default), checkpoint-lag or checkpoint-wipe; the
-# checkpoint scenarios need a `time_limit` of at least 60 and ignore `faults`. See
-# jepsen/README.md.
-jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" scenario="safety":
+# with Compose. See jepsen/README.md.
+#
+# `membership` is `on` or `off` (the default). `on` also changes the cluster membership while
+# the faults run and checks the metrics; it needs `node_count` 5, where n1 to n3 are voters and
+# n4 and n5 are spares that join through add-learner. Example: `just jepsen 300 5 partition,kill,pause on`.
+#
+# `scenario` is the fifth argument: safety (the default), checkpoint-lag or checkpoint-wipe. The
+# checkpoint scenarios need a `time_limit` of at least 60, ignore `faults`, and cannot be combined
+# with `membership` on. Example: `just jepsen 120 3 partition off checkpoint-wipe`.
+jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" membership="off" scenario="safety":
     #!/usr/bin/env bash
     set -uo pipefail
     compose="docker compose -f jepsen/docker-compose.yml"
+    membership_flag=""
+    case {{membership}} in
+        on) membership_flag="--membership"
+            if [ {{scenario}} != safety ]; then
+                echo "jepsen: membership on cannot be combined with scenario {{scenario}}" >&2; exit 3
+            fi
+            if [ {{node_count}} != 5 ]; then
+                echo "jepsen: membership on needs node_count 5 (three voters and two spares)" >&2; exit 3
+            fi ;;
+        off) ;;
+        *) echo "jepsen: membership must be on or off" >&2; exit 3 ;;
+    esac
     case {{node_count}} in
         3) nodes="n1 n2 n3" ;;
         5) nodes="n1 n2 n3 n4 n5"; compose="$compose --profile five" ;;
@@ -113,6 +131,7 @@ jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" scena
         --ssh-private-key /root/.ssh/id_ed25519 \
         --node-count {{node_count}} \
         --faults {{faults}} \
+        $membership_flag \
         --username root --password root \
         --concurrency $(({{node_count}} * 2)) \
         --time-limit {{time_limit}} \
@@ -126,7 +145,7 @@ jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" scena
     case $status in
         0) echo "jepsen: PASS. Results: jepsen/store/latest" ;;
         1) echo "jepsen: FAIL. A check found a violation. Results: jepsen/store/latest" ;;
-        2) echo "jepsen: UNKNOWN. A check could not decide: a node had no final read, no write was acknowledged, too many writes failed or were indeterminate (see --max-unacknowledged-share), or no partition heal could be assessed for progress. Results: jepsen/store/latest" ;;
+        2) echo "jepsen: UNKNOWN. A check could not decide: a node had no final read, no write was acknowledged, too many writes failed or were indeterminate (see --max-unacknowledged-share), no partition heal could be assessed for progress, or a membership check had nothing to examine (see :membership in results.edn). Results: jepsen/store/latest" ;;
         *) echo "jepsen: the test crashed (exit $status). Look at its output above and at jepsen/store/latest" ;;
     esac
     exit $status

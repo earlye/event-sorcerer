@@ -33,6 +33,7 @@
   no in-limit large write was acknowledged."
   (:require [clojure.set :as set]
             [event-sorcerer.jepsen.config :as config]
+            [event-sorcerer.jepsen.membership-checker :as membership]
             [jepsen.checker :as checker]))
 
 (defn- ok? [op] (= :ok (:type op)))
@@ -139,7 +140,8 @@
   (let [writes         (filter #(= :write (:f %)) history)
         acked          (filter ok? writes)
         expirable      (expirable-ids history)
-        attempted-ids  (attempted-write-ids history)
+        attempted-ids  (into (membership/probe-ids (membership/steps history))
+                             (attempted-write-ids history))
         acked-by-topic (reduce (fn [m op] (update m (:topic (:value op)) (fnil conj #{}) (:id (:value op))))
                                {} acked)
         sizes          (into {} (comp (filter invoke?) (map :value)
@@ -239,6 +241,7 @@
                          0.0)
         too-many-unacked? (> unacked-share max-unacknowledged-share)]
     {:valid?                (cond (not topic-valid?) false
+                                  (empty? nodes) :unknown
                                   (seq missing-nodes) :unknown
                                   (empty? acked) :unknown
                                   too-many-unacked? :unknown
@@ -300,13 +303,18 @@
 
 (defn checker
   "A jepsen.checker/Checker for the checks above. `large-payloads?` is the test's --large-payloads
-  flag. The unacknowledged-write threshold comes from the test's :max-unacknowledged-share option.
-  With :require-checkpoint? the checkpoint scenarios' checks apply too."
+  flag. The threshold comes from the test's :max-unacknowledged-share option. In membership mode
+  the final reads are required only from the voters that the last metrics poll shows, because a
+  node that was removed, or never joined, holds no promise about the writes. With
+  :require-checkpoint? the checkpoint scenarios' checks apply too."
   ([topics large-payloads?] (checker topics large-payloads? {}))
   ([topics large-payloads? {:keys [require-checkpoint?]}]
    (reify checker/Checker
      (check [_ test history _opts]
-       (cond-> (check-history (:nodes test) topics history large-payloads?
+       (cond-> (check-history (if (:membership? test)
+                                (membership/final-member-hosts (:nodes test) history)
+                                (:nodes test))
+                              topics history large-payloads?
                               (get test :max-unacknowledged-share
                                    default-max-unacknowledged-share))
          require-checkpoint? (with-checkpoint-checks history))))))
