@@ -1,8 +1,12 @@
 (ns event-sorcerer.jepsen.core
-  "The test: concurrent appends to a few topics, faults from jepsen.nemesis.combined and
-  event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis, and the checks in
-  event-sorcerer.jepsen.checker. Run it with `just jepsen`."
+  "The test: concurrent appends to a few topics, faults, and the checks in
+  event-sorcerer.jepsen.checker. Run it with `just jepsen`.
+
+  The default scenario, safety, uses the faults of jepsen.nemesis.combined and
+  event-sorcerer.jepsen.clock and event-sorcerer.jepsen.nemesis. The checkpoint scenarios (see
+  event-sorcerer.jepsen.catch-up) replace the faults and add checks."
   (:require [clojure.string :as str]
+            [event-sorcerer.jepsen.catch-up :as catch-up]
             [event-sorcerer.jepsen.checker :as es-checker]
             [event-sorcerer.jepsen.client :as es-client]
             [event-sorcerer.jepsen.clock :as es-clock]
@@ -16,6 +20,15 @@
             [jepsen.os :as os]
             [jepsen.tests :as tests]))
 
+(def scenarios
+  "The values of --scenario."
+  #{"safety" "checkpoint-lag" "checkpoint-wipe"})
+
+(defn checkpoint-scenario?
+  "Does this scenario make a node install a checkpoint?"
+  [scenario]
+  (contains? #{"checkpoint-lag" "checkpoint-wipe"} scenario))
+
 (def default-faults #{:partition :kill :pause :clock})
 
 (def known-faults (into default-faults es-nemesis/shapes))
@@ -28,26 +41,37 @@
 (def large-fraction "The share of writes that are large, when --large-payloads is on." 0.05)
 
 (defn write-op
-  "A generator function. Each call makes a fresh write of a unique id to a random topic. With
-  `large-payloads?`, some writes carry one of config/large-sizes as their :size."
-  [large-payloads?]
-  (fn []
-    (let [size (when (and large-payloads? (< (rand) large-fraction))
+  "A fresh write of a unique id to a random topic. With probability :ttl-fraction the write asks
+  for a TTL of :ttl-seconds seconds. With :large-payloads, some writes carry one of
+  config/large-sizes as their :size."
+  ([] (write-op {}))
+  ([{:keys [ttl-fraction ttl-seconds large-payloads]}]
+   (let [ttl?  (and ttl-fraction (< (rand) ttl-fraction))
+         size  (when (and large-payloads (< (rand) large-fraction))
                  (rand-nth config/large-sizes))]
-      {:f     :write
-       :value (cond-> {:topic (rand-nth config/topics)
-                       :id    (str (java.util.UUID/randomUUID))}
-                size (assoc :size size))})))
+     {:f     :write
+      :value (cond-> {:topic (rand-nth config/topics)
+                      :id    (str (java.util.UUID/randomUUID))}
+               ttl? (assoc :ttl (str "PT" ttl-seconds "S"))
+               size (assoc :size size))})))
 
-(defn es-test
-  "Builds the test map from the command-line options. The nodes are n1 to n`node-count`; any
-  --node options are ignored."
-  [opts]
-  (let [db  (es-db/db)
-        faults (:faults opts)
-        fault-opts {:db        db
+(defn client-generator
+  "What the clients do: operations at about :rate per second, a fifth of which are :peek reads
+  (a quick read from the node that is catching up) when :peek? is set, and the rest writes."
+  [{:keys [rate peek?] :as opts}]
+  (let [write (fn [] (write-op opts))]
+    (gen/stagger (/ 1 rate)
+                 (if peek?
+                   (gen/mix [write write write write (fn [] {:f :peek})])
+                   write))))
+
+(defn safety-faults
+  "The default faults: the partitions, kills, pauses and other shapes that --faults selects.
+  Returns the :nemesis, :generator, :final-generator and :plot parts of the test."
+  [opts db]
+  (let [fault-opts {:db        db
                     :interval  (:nemesis-interval opts)
-                    :faults    faults
+                    :faults    (:faults opts)
                     ;; Partition the leader, one node or a majority. Aiming only at the leader
                     ;; does nothing while a kill or pause has left no reachable leader. Kill and
                     ;; pause either a random node or the leader.
@@ -60,30 +84,72 @@
                                   (nc/db-package fault-opts)
                                   (es-clock/clock-package fault-opts)
                                   (es-nemesis/package fault-opts)])]
+    {:nemesis         (:nemesis pkg)
+     :generator       (:generator pkg)
+     :final-generator (:final-generator pkg)
+     :plot            {:nemeses (:perf pkg)}}))
+
+(defn checkpoint-faults
+  "The faults of a checkpoint scenario. `opts` must already hold the checkpoint settings. The
+  --faults option does not apply."
+  [opts]
+  {:nemesis         (catch-up/catch-up-nemesis opts)
+   :generator       (if (= "checkpoint-wipe" (:scenario opts))
+                      (catch-up/wipe-generator opts)
+                      (catch-up/lag-generator opts))
+   :final-generator (catch-up/final-generator)})
+
+(defn with-scenario-defaults
+  "Fills in what the scenario and the TTL option need: small checkpoint settings, a quick TTL pass
+  on the server, and mid-run reads. The default scenario with no TTL option is returned unchanged
+  apart from :ttl-fraction."
+  [opts]
+  (let [checkpoint? (checkpoint-scenario? (:scenario opts))
+        fraction    (or (:ttl-fraction opts) (if checkpoint? 0.1 0))]
+    (cond-> (assoc opts :ttl-fraction fraction)
+      checkpoint?   (assoc :checkpoint-every-entries (or (:checkpoint-every-entries opts) 50)
+                           :checkpoint-keep-entries (or (:checkpoint-keep-entries opts) 0)
+                           :peek? true)
+      (pos? fraction) (assoc :ttl-interval "PT1S"))))
+
+(defn es-test
+  "Builds the test map from the command-line options. The nodes are n1 to n`node-count`; any
+  --node options are ignored."
+  [opts]
+  (let [opts        (with-scenario-defaults opts)
+        checkpoint? (checkpoint-scenario? (:scenario opts))
+        db          (es-db/db)
+        faults      (if checkpoint? (checkpoint-faults opts) (safety-faults opts db))]
     (merge tests/noop-test
            opts
-           {:name      "event-sorcerer"
+           (select-keys faults [:plot])
+           {:name      (if checkpoint? (str "event-sorcerer-" (:scenario opts)) "event-sorcerer")
             :nodes     (config/node-names (:node-count opts))
             :os        os/noop
             :db        db
             :client    (es-client/client)
-            :nemesis   (:nemesis pkg)
-            :plot      {:nemeses (:perf pkg)}
+            :nemesis   (:nemesis faults)
             :checker   (checker/compose
-                        {:event-sorcerer (es-checker/checker config/topics (:large-payloads opts))
+                        {:event-sorcerer (es-checker/checker config/topics
+                                                             (:large-payloads opts)
+                                                             {:require-checkpoint? checkpoint?})
                          :progress       (es-checker/progress-checker)
                          :perf           (checker/perf)
                          :exceptions     (checker/unhandled-exceptions)})
-            :generator (gen/phases
-                        (->> (gen/stagger (/ 1 (:rate opts)) (write-op (:large-payloads opts)))
-                             (gen/nemesis (:generator pkg))
-                             (gen/time-limit (:time-limit opts)))
-                        (gen/log "Healing every fault")
-                        (gen/nemesis (:final-generator pkg))
-                        (gen/log "Waiting for the cluster to settle")
-                        (gen/sleep (:settle-time opts))
-                        (gen/log "Reading every topic from every node")
-                        (gen/clients (gen/each-thread (gen/once {:f :read}))))})))
+            :generator (apply gen/phases
+                              (cond->
+                               [(->> (client-generator opts)
+                                     (gen/nemesis (:generator faults))
+                                     (gen/time-limit (:time-limit opts)))
+                                (gen/log "Healing every fault")
+                                (gen/nemesis (:final-generator faults))
+                                (gen/log "Waiting for the cluster to settle")
+                                (gen/sleep (:settle-time opts))
+                                (gen/log "Reading every topic from every node")
+                                (gen/clients (gen/each-thread (gen/once {:f :read})))]
+                                checkpoint?
+                                (into [(gen/log "Reading the checkpoint and purge indexes")
+                                       (gen/clients (gen/each-thread (gen/once {:f :metrics})))])))})))
 
 (def fault-names (str/join ", " (map name (sort known-faults))))
 
@@ -92,7 +158,8 @@
     :default config/default-node-count
     :parse-fn #(Long/parseLong %)
     :validate [config/node-counts "must be 3 or 5"]]
-   [nil "--faults FAULTS" (str "Comma-separated faults. Any of: " fault-names ".")
+   [nil "--faults FAULTS" (str "Comma-separated faults. Any of: " fault-names ". "
+                               "The checkpoint scenarios ignore this option.")
     :default default-faults
     :parse-fn parse-faults
     :validate [#(and (seq %) (every? known-faults %)) (str "must be a list from: " fault-names)]]
@@ -116,7 +183,42 @@
          " From 0 to 1; 1 turns the check off.")
     :default es-checker/default-max-unacknowledged-share
     :parse-fn #(Double/parseDouble %)
-    :validate [#(<= 0 % 1) "must be between 0 and 1"]]])
+    :validate [#(<= 0 % 1) "must be between 0 and 1"]]
+   [nil "--scenario NAME"
+    (str "The faults and checks to run: safety (random partitions, kills and pauses), "
+         "checkpoint-lag (a follower falls behind the compacted log, then the transfer is "
+         "interrupted) or checkpoint-wipe (a node is wiped and rejoins). "
+         "The checkpoint scenarios need --time-limit of at least 60.")
+    :default "safety"
+    :validate [scenarios (str "must be one of " (pr-str (sort scenarios)))]]
+   [nil "--lag-fault FAULT" "checkpoint-lag: how to keep the follower away: pause or partition."
+    :default :pause
+    :parse-fn keyword
+    :validate [#{:pause :partition} "must be pause or partition"]]
+   [nil "--interrupt HOW"
+    "checkpoint-lag: how to interrupt the transfer: kill-leader, partition or none."
+    :default :kill-leader
+    :parse-fn keyword
+    :validate [#{:kill-leader :partition :none} "must be kill-leader, partition or none"]]
+   [nil "--checkpoint-every-entries N"
+    "The server's --checkpoint-every-entries. The checkpoint scenarios default to 50."
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "must be positive"]]
+   [nil "--checkpoint-keep-entries N"
+    "The server's --checkpoint-keep-entries. The checkpoint scenarios default to 0."
+    :parse-fn #(Long/parseLong %)
+    :validate [#(>= % 0) "must not be negative"]]
+   [nil "--ttl-fraction FRACTION"
+    (str "The fraction of writes, from 0 to 1, that carry a short TTL. The checkpoint scenarios "
+         "default to 0.1, the others to 0. The servers then run a TTL pass every second.")
+    :parse-fn #(Double/parseDouble %)
+    :validate [#(<= 0 % 1) "must be between 0 and 1"]]
+   [nil "--ttl-seconds SECONDS"
+    (str "The TTL of those writes. Keep it above the client's 15 second write deadline, so that "
+         "a retried write cannot outlive its own TTL.")
+    :default 20
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "must be positive"]]])
 
 (defn -main [& args]
   (cli/run! (merge (cli/single-test-cmd {:test-fn  es-test

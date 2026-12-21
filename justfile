@@ -84,8 +84,10 @@ commits-in-window-selftest:
 # list (see jepsen/README.md). The first run compiles the whole Rust workspace
 # inside Docker and takes a while. Results land in jepsen/store/latest. The cluster is left
 # running for inspection and for a quicker next run; `just jepsen-down` removes it. Needs Docker
-# with Compose. See jepsen/README.md.
-jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock":
+# with Compose. `scenario` is safety (the default), checkpoint-lag or checkpoint-wipe; the
+# checkpoint scenarios need a `time_limit` of at least 60 and ignore `faults`. See
+# jepsen/README.md.
+jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock" scenario="safety":
     #!/usr/bin/env bash
     set -uo pipefail
     compose="docker compose -f jepsen/docker-compose.yml"
@@ -113,7 +115,8 @@ jepsen time_limit="120" node_count="3" faults="partition,kill,pause,clock":
         --faults {{faults}} \
         --username root --password root \
         --concurrency $(({{node_count}} * 2)) \
-        --time-limit {{time_limit}}
+        --time-limit {{time_limit}} \
+        --scenario {{scenario}}
     status=$?
     # lein also exits 1 for a load error before the test starts, so look for fresh results.
     if [ $status -eq 1 ] && ! [ jepsen/store/latest/results.edn -nt "$marker" ]; then
