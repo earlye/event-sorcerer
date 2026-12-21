@@ -2,9 +2,11 @@
   "The workload's client. A :write publishes one event to one topic with POST /events/v1/{group},
   following not-the-leader answers and retrying an indeterminate attempt with the same es-id. A
   :read returns every topic's ids, in the order that this node stores them, and the body length
-  of each."
+  of each. A :metrics polls every node's /cluster/{group}/metrics and records the reduced answers
+  in the history, for the membership checks."
   (:require [event-sorcerer.jepsen.config :as config]
             [event-sorcerer.jepsen.http :as http]
+            [event-sorcerer.jepsen.membership :as membership]
             [jepsen.client :as client])
   (:import (java.net ConnectException URI)))
 
@@ -156,7 +158,8 @@
   (invoke! [_this test op]
     (case (:f op)
       :write (write! test op node)
-      :read  (read! op node)))
+      :read  (read! op node)
+      :metrics (assoc op :type :ok :value (membership/poll-nodes (:nodes test)))))
   (teardown! [_this _test])
   (close! [_this _test]))
 
