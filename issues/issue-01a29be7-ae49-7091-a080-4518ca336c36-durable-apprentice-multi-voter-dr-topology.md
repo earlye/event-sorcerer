@@ -14,7 +14,7 @@ Open question: is the DR replica a voter in the local group, or only a
 
 ## Blocked by
 
-- `issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
+- `issues/resolved/resolved-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
 - `issues/issue-01a29bca-6078-711b-8466-78bfa4586dc5-learner-catch-up-from-empty-state.md`
 
 ## Relevant files

@@ -23,7 +23,7 @@ crates should stay free of types that would block this facade.
 
 ## Blocked by
 
-- `issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
+- `issues/resolved/resolved-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
 
 ## Relevant files
 

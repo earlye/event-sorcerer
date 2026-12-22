@@ -16,7 +16,7 @@ in `event-sorcerer-sdk/src/storage/state_machine.rs`.
 
 ## Blocked by
 
-- `issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
+- `issues/resolved/resolved-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
 
 ## Relevant files
 

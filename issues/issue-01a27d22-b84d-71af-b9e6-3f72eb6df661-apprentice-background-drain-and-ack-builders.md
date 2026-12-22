@@ -25,7 +25,7 @@ The original design said "publishing appends locally, then drains
 upstream". The intent, confirmed in the PR #80 discussion, is a
 background drain: the upstream behaves like a subscriber of the local
 store. The durable apprentice tier
-(`issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`)
+(`issues/resolved/resolved-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`)
 will want the same model, so this should settle the shape before that
 tier is built.
 
@@ -84,4 +84,4 @@ Grill before implementing.
 
 - `event-sorcerer-client-sdk/src/apprentice.rs`
 - `event-sorcerer-client-sdk/src/connection.rs`
-- `issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
+- `issues/resolved/resolved-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
