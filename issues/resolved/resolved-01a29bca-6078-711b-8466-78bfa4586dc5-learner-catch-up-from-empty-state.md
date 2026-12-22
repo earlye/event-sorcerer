@@ -47,7 +47,13 @@ Unconfirmed:
 `api/tests/cluster.rs` covers the first and third unconfirmed points. Three
 voters purge the log entries that hold the group's state, an empty learner is
 added with `add_learner`, and the learner's checkpoint stream is compared with
-the leader's. No code change outside the test was needed.
+the leader's.
+
+The test found one bug, which is fixed. A follower refused a checkpoint that
+held the tombstone of an event whose topic has `tombstoneTtl: null`, because
+such a tombstone has no `es-meta-delete-after`. The leader then could not bring
+that follower up to date at all. The receive side of
+`event-sorcerer-sdk/src/storage/checkpoint.rs` now accepts that tombstone.
 
 Still unconfirmed:
 
