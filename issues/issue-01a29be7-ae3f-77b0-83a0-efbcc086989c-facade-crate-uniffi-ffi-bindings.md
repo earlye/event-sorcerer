@@ -2,9 +2,7 @@
 
 ## Context
 
-Split from `issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
-during its 2026-12-21 grill. Per
-`docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`, the engine is
+Per `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`, the engine is
 bound rather than ported.
 
 Add a dedicated facade crate for the FFI boundary. It uses UniFFI for

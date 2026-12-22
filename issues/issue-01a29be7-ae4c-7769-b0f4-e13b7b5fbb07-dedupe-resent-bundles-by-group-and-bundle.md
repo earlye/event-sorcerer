@@ -2,9 +2,6 @@
 
 ## Context
 
-Split from `issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
-during its 2026-12-21 grill.
-
 The durable apprentice resends unanswered published events after a crash
 (at-least-once delivery). That includes events already acked upstream
 whose removal was not journaled before the crash.

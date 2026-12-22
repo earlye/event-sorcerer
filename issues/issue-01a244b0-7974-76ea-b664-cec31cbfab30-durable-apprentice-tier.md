@@ -2,16 +2,19 @@
 
 ## Context
 
-Split out of `client-sdk-crate` on 2026-12-04. That issue built only
-the thin wire client. The ephemeral apprentice is resolved
+The ephemeral apprentice is resolved
 (`issues/resolved/resolved-01a244b0-7971-...-ephemeral-apprentice-tier.md`);
 it lives in `event-sorcerer-client-sdk/src/apprentice.rs`.
 
 The durable tier is the same `Apprentice`, constructed with a storage
 implementation. Ephemeral storage is in memory: the apprentice group id and
 the upstream consumer id change on every restart. Persistent storage keeps
-the group id, the consumer ids, the unanswered published events and the
-position counter, so offline writes and positions survive a restart.
+the group id, the unanswered published events and the position counter, so
+offline writes and positions survive a restart. It also keeps each
+subscription's consumer id, scope and options, which the apprentice exposes
+as `restored_subscriptions()`. The apprentice does not subscribe again by
+itself: the caller subscribes again, and must reuse the consumer ids,
+because the journal keeps every subscription row it was given.
 
 The engine is bound, never ported
 (`docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`). The
@@ -33,8 +36,11 @@ that thin-tier consumers don't pay for turso.
 Design (see the Grill Log): the `Window` stays in memory as the working set.
 The journal is a narrow trait: `load()` at construction, then appends for
 the durable facts. `send_events` returns `Ok` only after its journal write
-is durable. Removals on ack are written asynchronously, so a crash can
-cause a resend of an already-acked event (at-least-once delivery).
+is durable, and `subscribe` (async) returns only after the subscription is
+recorded. Removals on ack are written asynchronously from a writer task that
+keeps a failed record and tries it again before later records and on
+`flush_journal`, which reports a record that still cannot be written. A crash
+can cause a resend of an already-acked event (at-least-once delivery).
 
 ## Out of scope (follow-up issues)
 
@@ -47,6 +53,8 @@ cause a resend of an already-acked event (at-least-once delivery).
   `issue-01a29bca-6078-711b-8466-78bfa4586dc5-learner-catch-up-from-empty-state.md`.
 - Server-side de-duplication of a resent bundle by `(group, bundle)`, if it
   does not exist.
+- Removing subscription rows from the journal, which needs an unsubscribe
+  record.
 
 ## Relevant files
 
@@ -67,12 +75,6 @@ cause a resend of an already-acked event (at-least-once delivery).
 - Q: Is DR in scope? — A: Out of scope for now, to be revisited once
   `issue-01a29bca-6078-711b-8466-78bfa4586dc5-learner-catch-up-from-empty-state.md`
   confirms that an empty learner catches up.
-- Q: Is the durable tier a new trait or the same `Apprentice` with swappable
-  storage? — A: Same `Apprentice`, constructed with a storage
-  implementation. Ephemeral storage is a memory chunk, and the apprentice
-  group id and the consumer id for the upstream group change on every
-  restart. Persistent storage keeps the group id and consumer id in the
-  client app's config or turso, so they survive a restart.
 - Q: How does a persistent store fit the synchronous, mutex-guarded
   `Window` (mutations happen in `Drop` impls and `Stream::poll_next`)? —
   A: The `Window` stays in memory as the working set. The storage trait is a
@@ -87,7 +89,6 @@ cause a resend of an already-acked event (at-least-once delivery).
   task, so a crash can cause a resend of an event already acked upstream;
   at-least-once delivery is accepted. (Unchecked: whether the server
   de-duplicates a resent bundle by `(group, bundle)`.)
-- Q: Final scope? — A: The Scope section above. The facade, UniFFI/FFI and
-  WASM/OPFS work, cross-compile checks, DR and bundle de-duplication move to
-  follow-up issues. `remote=` is treated as already provided by the
-  apprentice's upstream `Connection` and `drain`.
+- Q: Does the durable tier need its own `remote=` support? — A: No.
+  `remote=` is already provided by the apprentice's upstream `Connection`
+  and `drain`.

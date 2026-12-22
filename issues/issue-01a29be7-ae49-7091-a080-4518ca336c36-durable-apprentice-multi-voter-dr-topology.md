@@ -2,9 +2,6 @@
 
 ## Context
 
-Split from `issues/issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
-during its 2026-12-21 grill.
-
 The local group may or may not be single-voter. One application runs a
 remote replica for disaster recovery. Single-voter is the default, not an
 invariant. Deferred for now.
