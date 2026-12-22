@@ -487,6 +487,15 @@ enum Stored {
     Received(Event),
 }
 
+/// What `append` kept in the window.
+struct Appended {
+    counters: Vec<u64>,
+    /// The events to send, with their `es-positions` entries.
+    positioned: Vec<Publishable>,
+    /// What the journal should hold of them. `None` without a journal.
+    record: Option<JournalRecord>,
+}
+
 /// A bundle that was published and not yet answered.
 struct Unsent {
     group: GroupId,
@@ -791,7 +800,11 @@ impl Apprentice {
         if events.is_empty() {
             return Err(PublishError::NoEvents);
         }
-        let (counters, positioned, record) = self.append(group, events)?;
+        let Appended {
+            counters,
+            positioned,
+            record,
+        } = self.append(group, events)?;
         let mut flight = Flight::new(&self.window, &self.journal, counters);
         if let (Some(journal), Some(record)) = (&self.journal, record) {
             if let Err(error) = journal.journal.append(record).await {
@@ -858,11 +871,7 @@ impl Apprentice {
 
     /// Keeps `events` in the window, each with its position, and returns their counters and the
     /// positioned events to send.
-    fn append(
-        &self,
-        group: GroupId,
-        events: Vec<Publishable>,
-    ) -> Result<(Vec<u64>, Vec<Publishable>, Option<JournalRecord>), PublishError> {
+    fn append(&self, group: GroupId, events: Vec<Publishable>) -> Result<Appended, PublishError> {
         let mut window = lock(&self.window);
         // The counters that the pushes below will give, in order, because the lock is held.
         let bundle = window.next_counter;
@@ -917,7 +926,11 @@ impl Apprentice {
                 })
                 .collect(),
         });
-        Ok((counters, positioned, record))
+        Ok(Appended {
+            counters,
+            positioned,
+            record,
+        })
     }
 
     /// Subscribes as [`Connection::subscribe`] does, through the window.

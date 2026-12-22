@@ -6,6 +6,7 @@ members = [
     "event-sorcerer-sdk-metrics",
     "api",
     "event-sorcerer-client-sdk",
+    "event-sorcerer-client-durable",
     "es-admin-sdk",
     "es-admin-service",
     "event-sorcerer-query-graphql",
