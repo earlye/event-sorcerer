@@ -740,8 +740,8 @@ impl CheckpointDocument for Document {
     /// The event this document describes, which is stored in `stored_in`. Its stored headers are
     /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them. A
     /// tombstone's are an empty list, and its id, topic and kind come from the document. A
-    /// tombstone without `es-meta-delete-after` is kept until something else removes it: its
-    /// topic's `tombstoneTtl` is `null`, never (ADR 0023).
+    /// tombstone without `es-meta-delete-after` is never deleted: its topic's `tombstoneTtl` is
+    /// `null` (ADR 0023).
     fn event(self, stored_in: &BundleRow) -> Result<EventRow, ReceiveError> {
         let log_index: u64 = self.parsed(LOG_INDEX)?;
         if log_index != stored_in.log_index {
