@@ -66,3 +66,12 @@ settled design, from the "Engine strategy" section of the
   for disaster recovery. Single-voter is the default, not an invariant, so
   the durable tier cannot assume "no RAFT protocol". (Open follow-up: is
   the DR replica a voter in the local group, or only a `remote=` target?)
+- Q: Is DR in scope? — A: Out of scope for now, to be revisited once
+  `issue-01a29bca-6078-711b-8466-78bfa4586dc5-learner-catch-up-from-empty-state.md`
+  confirms that an empty learner catches up.
+- Q: Is the durable tier a new trait or the same `Apprentice` with swappable
+  storage? — A: Same `Apprentice`, constructed with a storage
+  implementation. Ephemeral storage is a memory chunk, and the apprentice
+  group id and the consumer id for the upstream group change on every
+  restart. Persistent storage keeps the group id and consumer id in the
+  client app's config or turso, so they survive a restart.
