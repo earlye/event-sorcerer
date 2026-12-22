@@ -71,7 +71,7 @@ const RECORD_HEADER: u64 = 16;
 /// How many bundles one run archives, at most.
 pub const DEFAULT_MAX_BUNDLES: u64 = 64;
 
-/// How many rows one page of `read_pending_scrub` holds when the caller gives no length.
+/// How many rows one page of pending scrubs holds when the caller gives no length.
 pub const DEFAULT_PENDING_SCRUB_LENGTH: u64 = 50;
 
 /// The engine's own row number, which breaks ties in the ordering of `es_pending_scrub` rows: the
@@ -103,13 +103,13 @@ pub struct PendingScrubRow {
     /// The byte after the last byte of the range.
     pub end: u64,
     /// A pin on the bundle's hot file is making the sweep skip this row. `false` does not mean
-    /// that the next sweep will remove the row; it can be stuck for another reason (see
-    /// `sweep_pending`).
+    /// that the next sweep will remove the row; the sweep also keeps a row when it cannot
+    /// overwrite the file.
     pub pinned: bool,
 }
 
-/// The position of a row in the order that `read_pending_scrub` pages through. It stays usable
-/// after the sweep has deleted the row. Its text form is `<log_index>:<rowid>`, which callers
+/// The position of a row in the order that `EventSorcererNode::pending_scrub` pages through. It
+/// stays usable after the sweep has deleted the row. Its text form is `<log_index>:<rowid>`, which callers
 /// should treat as opaque.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingScrubCursor {
@@ -1945,6 +1945,30 @@ mod tests {
         assert_eq!(flags(page(&db, None, None).await), [true, false, false]);
         drop(pin);
         assert_eq!(flags(page(&db, None, None).await), [false, false, false]);
+    }
+
+    /// The totals read every row, so a bad row is an error even when the page holds no rows.
+    #[tokio::test]
+    async fn a_bad_row_is_an_error_that_names_its_log_index() {
+        for (start, end) in [(5i64, 4i64), (-1, 4)] {
+            let (db, _dir) = open(None);
+            let tx = db.begin().await.expect("begin");
+            tx.insert_into(ES_PENDING_SCRUB)
+                .columns([LOG_INDEX, FILE, RANGE_START, RANGE_END])
+                .values([
+                    val(7),
+                    val(bundle_files::file_name(7)),
+                    val(start),
+                    val(end),
+                ])
+                .execute()
+                .expect("insert");
+            tx.commit().expect("commit");
+
+            let conn = db.read().await.expect("read");
+            let error = read_pending_scrub(&conn, None, Some(0)).expect_err("bad row");
+            assert!(error.to_string().contains("log index 7:"), "{error}");
+        }
     }
 
     #[tokio::test]

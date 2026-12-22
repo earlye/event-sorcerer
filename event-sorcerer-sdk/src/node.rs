@@ -1258,10 +1258,11 @@ impl EventSorcererNode {
     }
 
     /// The purge scrubs that this member has not yet done, as recorded in `es_pending_scrub`.
-    /// `GET /cluster/{group}/pending-scrub` reports the same thing. Totals cover the whole table. The page holds
-    /// at most `length` rows (by default [`DEFAULT_PENDING_SCRUB_LENGTH`]) after `after`, oldest
-    /// log index first; [`PendingScrub::next`] is the `after` of the following page. The table is
-    /// member-local, so each member answers for itself. It does not scrub or delete anything.
+    /// `GET /cluster/{group}/pending-scrub` reports the same thing. Totals cover the whole table.
+    /// The page holds at most `length` rows (by default [`DEFAULT_PENDING_SCRUB_LENGTH`]) after
+    /// `after`, oldest log index first; [`PendingScrub::next`] is the `after` of the following
+    /// page. The table is member-local, so each member answers for itself. It does not scrub or
+    /// delete anything.
     pub async fn pending_scrub(
         &self,
         after: Option<PendingScrubCursor>,
