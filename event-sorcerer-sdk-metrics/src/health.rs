@@ -676,6 +676,7 @@ async fn run(
     let timer_driven = sinks.iter().any(|sink| !sink.orders_by_last_applied());
     let mut tick = tokio::time::interval(rejudge_interval(config));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut follow: Option<Follow> = None;
     loop {
         let (is_active, applied, stopped) = {
@@ -698,15 +699,15 @@ async fn run(
             }
         } else {
             let current = follow.get_or_insert_with(|| {
-                Follow::new(node.group_id, config, sinks.len(), Arc::new(SystemClock))
+                Follow::new(node.group_id, config, sinks.len(), clock.clone())
             });
             if current.applied != Some(applied) {
                 current.applied = Some(applied);
                 let source_index = applied.unwrap_or_default();
                 if let Err(e) = current.catch_up(&node, &sinks, source_index).await {
                     tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "health projector failed; it will rebuild");
-                    follow = None;
-                    for sink in &sinks {
+                    current.restart(node.group_id, config, clock.clone());
+                    for sink in sinks.iter().filter(|sink| sink.orders_by_last_applied()) {
                         sink.deactivated().await;
                     }
                 }
@@ -748,6 +749,15 @@ impl Follow {
             applied: None,
             baselines: Baselines::new(sinks),
         }
+    }
+
+    /// Starts the fold and the cursor over after a failed catch-up, and keeps the baselines, so
+    /// that a sink does not report every node as new. The rebuilt fold stamps every sample as
+    /// received now, so a node that was close to stale gets a fresh `stale_after` window.
+    fn restart(&mut self, group_id: GroupId, config: HealthConfig, clock: Arc<dyn Clock>) {
+        self.fold = HealthFold::with_clock(group_id, config, clock);
+        self.metrics_cursor = None;
+        self.applied = None;
     }
 
     /// Folds every `metrics.samples` event past the cursor up to log index `source_index`, then
@@ -1300,6 +1310,28 @@ pub(crate) mod tests {
         assert_eq!(
             calls[1][0].new.as_ref().map(|h| h.status),
             Some(Status::Down)
+        );
+    }
+
+    #[tokio::test]
+    async fn follow_restart_keeps_the_baselines_so_nothing_is_reported_twice() {
+        let clock = ManualClock::new();
+        let mut follow = Follow::new(GROUP, config(), 1, clock.clone());
+        let recorder = crate::sink::tests::Recorder::new(false, false);
+        let sinks: Vec<Arc<dyn HealthSink>> = vec![recorder.clone()];
+
+        feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
+        follow.push(GROUP, &sinks).await;
+        assert_eq!(recorder.calls().len(), 1);
+
+        follow.restart(GROUP, config(), clock.clone());
+        assert!(follow.fold.newest_at().is_none());
+        feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
+        follow.push(GROUP, &sinks).await;
+        assert_eq!(
+            recorder.calls().len(),
+            1,
+            "the rebuilt verdict is unchanged"
         );
     }
 

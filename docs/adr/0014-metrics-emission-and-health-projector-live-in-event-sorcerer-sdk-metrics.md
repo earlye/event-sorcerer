@@ -122,7 +122,7 @@ The reasons:
   A sample's `ingested_at` cannot make a node time out when no sample arrives, which can happen
   to a projector that projects elsewhere and outlives the leader of the group it reads. So the
   fold also records, on a monotonic clock, when it folded each node's sample (the clock is
-  injectable), and a timer re-judges every third of `stale_after`. A node that the projector has
+  injectable), and a timer re-judges at intervals of one third of `stale_after`. A node that the projector has
   not heard from within `stale_after` is `Down`. Local receipt time avoids clock skew between
   nodes. The existing rule stays: a sample older than `stale_after`, measured against the newest
   `ingested_at`, is still stale, so one node's fast clock cannot make the others stale.
@@ -135,9 +135,11 @@ The reasons:
   only sinks that return false. `ProjectionSink` returns true, so the timer never writes it.
   The `metrics.health` projection is written when a sample arrives, or when a later raft apply
   makes the projector compare the fold with the rows again after a write (the recheck). A
-  stored verdict now also depends on local receipt time, not only on the log. Rejected: a synthetic index above `last_applied` (a
-  later real entry could carry a lower index and lose), bypassing the `source_index` guard,
-  and sending every sink the full verdict set so that each sink de-duplicates.
+  stored verdict now also depends on local receipt time, not only on the log.
+
+  Rejected: a synthetic index above `last_applied` (a later real entry could carry a lower
+  index and lose), bypassing the `source_index` guard, and sending every sink the full verdict
+  set so that each sink de-duplicates.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
   has no samples and no health rows. Metrics are for monitoring and troubleshooting groups

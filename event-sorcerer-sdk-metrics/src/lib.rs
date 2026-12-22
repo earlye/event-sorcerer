@@ -15,8 +15,9 @@
 //!   supplies one that reaches the leader from a follower.
 //! - [`spawn_health_projector`] folds the `metrics.samples` topic into each node's current health
 //!   and keeps one row per node in the `metrics.health` projection, which it declares itself
-//!   ([`health`] documents the rows). It needs the group's topic registry, and writes nothing
-//!   without it. The embedder decides where it runs: on any node whatever its role
+//!   ([`health`] documents the rows). Only the in-group [`ProjectionSink`] needs the group's
+//!   topic registry, and it writes nothing without one; a projector with only a [`ConsoleSink`]
+//!   reads samples and writes lines without it. The embedder decides where it runs: on any node whatever its role
 //!   ([`always`]), with a forwarder that reaches the leader, or only while its node leads
 //!   ([`while_leader`]). Several nodes may run it at once. It delivers verdicts to
 //!   [`HealthSink`]s: the in-group [`ProjectionSink`], a [`BroadcastSink`], or a [`ConsoleSink`]
