@@ -41,3 +41,4 @@ event). The admin UI is the consumer.
 ### 2026-12-22
 
 - Q: Which transport: SDK method plus HTTP route, SDK method only, or a metrics event? — A: SDK method plus HTTP route. `node.pending_scrub()` and `GET /cluster/{group}/pending-scrub`, copying `eviction-cleanup`. A metrics event was rejected because a lagging or partitioned member could not report, and the row list would be replicated and retained.
+- Q: Does this issue include the admin UI page? — A: No, backend only. The UI is tracked in `issue-01a29ed2-7d76-7061-8859-56789e99ac85-admin-ui-pending-scrub-widget.md`, as a web component wired into the admin UI.
