@@ -88,11 +88,13 @@
 //! when the projector outlives the leader of the group it reads. So the fold also records, on a
 //! monotonic clock, when it folded each node's sample, and a timer re-judges on an interval: a
 //! node that the projector has not heard from within `stale_after` is `Down`. The verdicts are
-//! therefore not a pure function of the log: a rebuild treats every sample as received now. The
-//! timer drives only sinks that do not order by `last_applied`, because the SDK's `source_index`
-//! guard would drop a write made at an unchanged `last_applied`. The in-group
-//! [`ProjectionSink`] is written when a sample arrives, or when a later raft apply makes it
-//! compare the fold with the rows again after a write; the timer never writes it.
+//! therefore not a pure function of the log. A rebuild after a failed catch-up keeps the receipt
+//! times of the samples that the old fold held. A rebuild after the projector becomes active again
+//! drops the fold and those times, and treats every sample as received now. The timer drives only
+//! sinks that do not order by `last_applied`, because the SDK's `source_index` guard would drop a
+//! write made at an unchanged `last_applied`. The in-group [`ProjectionSink`] is written when a
+//! sample arrives, or when a later raft apply makes it compare the fold with the rows again after
+//! a write; the timer never writes it.
 //!
 //! Each time it becomes active it rebuilds: it folds the whole `metrics.samples` topic, then
 //! compares the result with the rows. On every later change it folds the `metrics.samples` events
@@ -351,15 +353,23 @@ impl HealthFold {
         }
     }
 
-    /// The receipt time of every sample this fold holds, by `es-id`, for
-    /// [`Self::carry_receipts`] on a fold that replaces this one.
+    /// The receipt time of every sample this fold holds, and of every sample that an earlier fold
+    /// carried and this one has not folded yet, by `es-id`, for [`Self::carry_receipts`] on a fold
+    /// that replaces this one. A sample in both keeps the older time.
     fn receipts(&self) -> HashMap<Uuid, Instant> {
+        let mut receipts = self.carried.clone();
         let held = self.latest.values().chain(self.leader.as_ref());
-        held.map(|folded| (folded.id, folded.received)).collect()
+        for folded in held {
+            receipts
+                .entry(folded.id)
+                .and_modify(|time| *time = (*time).min(folded.received))
+                .or_insert(folded.received);
+        }
+        receipts
     }
 
-    /// Makes a sample folded from now on with an `es-id` in `receipts` keep that receipt time,
-    /// unless it is later than now. A sample with another `es-id` is received now.
+    /// Makes a sample folded from now on with an `es-id` in `receipts` keep that receipt time. A
+    /// sample with another `es-id` is received now.
     fn carry_receipts(&mut self, receipts: HashMap<Uuid, Instant>) {
         self.carried = receipts;
     }
@@ -385,10 +395,7 @@ impl HealthFold {
             id,
             ingested_at,
             delete_after,
-            received: self
-                .carried
-                .get(&id)
-                .map_or(now, |earlier| (*earlier).min(now)),
+            received: self.carried.get(&id).copied().unwrap_or(now),
         };
         let node_id = folded.sample.node_id;
         if folded.sample.leader_view.is_some()
@@ -1372,6 +1379,32 @@ pub(crate) mod tests {
         follow.push(GROUP, &sinks).await;
         let delivered = recorder.calls().len();
 
+        follow.restart(GROUP, config(), clock.clone());
+        feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
+        follow.push(GROUP, &sinks).await;
+
+        let calls = recorder.calls();
+        let came_up = calls.iter().flatten().any(|change| {
+            change.old.as_ref().map(|h| h.status) == Some(Status::Down)
+                && change.new.as_ref().map(|h| h.status) == Some(Status::Up)
+        });
+        assert!(!came_up, "no down -> up change is delivered");
+        assert_eq!(calls.len(), delivered, "the verdict is unchanged");
+    }
+
+    #[tokio::test]
+    async fn a_second_restart_keeps_receipt_times_of_samples_not_yet_folded() {
+        let clock = ManualClock::new();
+        let mut follow = Follow::new(GROUP, config(), 1, clock.clone());
+        let recorder = crate::sink::tests::Recorder::new(false, false);
+        let sinks: Vec<Arc<dyn HealthSink>> = vec![recorder.clone()];
+
+        feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
+        clock.advance(Duration::from_secs(31));
+        follow.push(GROUP, &sinks).await;
+        let delivered = recorder.calls().len();
+
+        follow.restart(GROUP, config(), clock.clone());
         follow.restart(GROUP, config(), clock.clone());
         feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
         follow.push(GROUP, &sinks).await;

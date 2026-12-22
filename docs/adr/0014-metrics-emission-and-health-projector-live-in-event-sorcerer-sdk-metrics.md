@@ -128,9 +128,10 @@ The reasons:
   skew between nodes. The existing rule stays: a sample older than `stale_after`, measured against the newest
   `ingested_at`, is still stale, so one node's fast clock cannot make the others stale.
 
-  The cost is that the verdicts are no longer a pure function of the log: a rebuild treats every
-  remaining sample as received now, and replaying the same log later can give different
-  verdicts. The SDK's projection write guard drops a write whose `source_index` does not exceed
+  The cost is that the verdicts are no longer a pure function of the log. A rebuild after a failed
+  catch-up keeps the receipt times of the samples that the old fold held. A rebuild after the
+  projector becomes active again drops the fold and those times, and treats every sample as
+  received now. Replaying the same log later can give different verdicts. The SDK's projection write guard drops a write whose `source_index` does not exceed
   the stored row's, and a timer re-judge runs at an unchanged `last_applied`. So a sink
   declares whether it orders by `last_applied` (`orders_by_last_applied`), and the timer drives
   only sinks that return false. `ProjectionSink` returns true, so the timer never writes it.
