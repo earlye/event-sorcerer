@@ -40,3 +40,20 @@ Unconfirmed:
 - DR as a topic in
   `issue-01a244b0-7974-76ea-b664-cec31cbfab30-durable-apprentice-tier.md`
   is out of scope until this is confirmed, then revisited.
+
+## Resolution
+
+`an_empty_learner_catches_up_with_a_group_whose_log_was_purged` in
+`api/tests/cluster.rs` covers the first and third unconfirmed points. Three
+voters purge the log entries that hold the group's state, an empty learner is
+added with `add_learner`, and the learner's checkpoint stream is compared with
+the leader's. No code change outside the test was needed.
+
+Still unconfirmed:
+
+- Catch-up over a real network link between datacenters. The test runs on
+  localhost.
+- Catch-up of a large state. The test's state is small, so it does not show
+  that a large checkpoint arrives within the time that `add_learner` waits.
+
+Disaster recovery should treat both points as open.
