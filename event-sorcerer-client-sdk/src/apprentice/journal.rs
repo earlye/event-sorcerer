@@ -19,9 +19,9 @@
 //! the group id and the first target bound, which the constructor writes; each subscription,
 //! which [`Apprentice::subscribe`](crate::Apprentice::subscribe) writes; and the record of the
 //! events of each [`Apprentice::send_events`](crate::Apprentice::send_events), which it writes
-//! before it sends them. These records are queued and written afterwards, in order, by a task of
-//! the apprentice's own: `Released`, `Unreadable`, and the `TargetBound` that
-//! [`Apprentice::set_target_bound`](crate::Apprentice::set_target_bound) writes. So a crash can
+//! before it sends them. The other records (`Released`, `Unreadable`, and the `TargetBound`
+//! from [`Apprentice::set_target_bound`](crate::Apprentice::set_target_bound)) are queued and
+//! written afterwards, in order, by a task of their own. So a crash can
 //! lose a removal and send an acked event again. Delivery is at least once.
 
 use std::fmt;
@@ -131,6 +131,7 @@ pub struct JournalState {
 
 /// One change to what a journal holds.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum JournalRecord {
     /// The apprentice's group id.
     Group(GroupId),

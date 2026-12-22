@@ -88,8 +88,8 @@ enum Feed {
 const MIN_BOUND: usize = 1;
 
 /// The number of unreadable answers to one published event after which the event is given up. An
-/// unreadable answer is probably a mismatch with the server that sending again does not fix, so
-/// at this many the event is given up: released from the window as if answered, and no longer sent by `drain`.
+/// unreadable answer is probably a mismatch with the server that sending again does not fix. At
+/// this many, the event is released as if answered and `drain` no longer sends it.
 const BAD_REPLY_LIMIT: u32 = 3;
 
 /// Where a published event stands with the server.
@@ -560,13 +560,16 @@ async fn write_loop(journal: Arc<dyn Journal>, mut queue: mpsc::UnboundedReceive
 }
 
 /// Writes `pending` in order, and stops at the first record that fails with an
-/// [`JournalErrorKind::Io`] error, leaving it and the ones after it in the list. A record that
-/// fails with any other kind of error cannot succeed on a second try, so it is logged and dropped,
-/// and does not hold back the records after it.
+/// [`JournalErrorKind::Io`] error, leaving it and the ones after it in the list, and returns
+/// that error. A record that fails with any other kind of error cannot succeed on a second try,
+/// so it is logged and dropped, and does not hold back the records after it. After the loop, if
+/// a record was dropped, this returns the first dropped error, so that a flush does not report
+/// success for a record that was lost.
 async fn write_pending(
     journal: &dyn Journal,
     pending: &mut VecDeque<JournalRecord>,
 ) -> Result<(), JournalError> {
+    let mut dropped: Option<JournalError> = None;
     while let Some(record) = pending.front() {
         if let Err(error) = journal.append(record.clone()).await {
             if error.kind() == JournalErrorKind::Io {
@@ -583,12 +586,13 @@ async fn write_pending(
                 record = %record.summary(),
                 "the apprentice could not write a journal record, and it cannot be written; it is dropped"
             );
+            dropped.get_or_insert(error);
             pending.pop_front();
             continue;
         }
         pending.pop_front();
     }
-    Ok(())
+    dropped.map_or(Ok(()), Err)
 }
 
 /// Appends `record`, which holds the events that `flight` guards, in a task that stays alive if
@@ -841,7 +845,9 @@ impl Apprentice {
 
     /// Waits until every journal record that was queued so far has been written, trying again
     /// any that failed earlier. It returns the journal's error if a record still cannot be
-    /// written (the record stays queued, and the next flush tries it again), and a
+    /// written (the record stays queued, and the next flush tries it again). It also returns the
+    /// error of a record that cannot ever be written, which is dropped and reported once. It
+    /// returns a
     /// [`JournalErrorKind::Closed`] error if the task that writes the journal has stopped. It
     /// does nothing for an ephemeral apprentice. [`Apprentice::send_events`] and
     /// [`Apprentice::subscribe`] do not need it; use it before a clean shutdown, so that no
@@ -913,9 +919,9 @@ impl Apprentice {
     /// Sends again every published event that the server has not answered and that no other
     /// send waits on, one bundle at a time, as it was first sent. It stops at the first failure,
     /// and returns its error, which includes [`PublishError::Rejected`] if the group rejects a
-    /// bundle; that bundle's events are released all the same. Events that a [`Apprentice::send_events`] call is still sending are
-    /// left to that call. Sending an event twice is safe, because the server reports a repeated
-    /// `es-id` as a duplicate.
+    /// bundle; that bundle's events are released all the same. Events that a
+    /// [`Apprentice::send_events`] call is still sending are left to that call. Sending an event
+    /// twice is safe, because the server reports a repeated `es-id` as a duplicate.
     pub async fn drain(&self) -> Result<(), PublishError> {
         let mut bundles: Vec<Unsent> = Vec::new();
         for (counter, stored) in lock(&self.window).claim_unsent() {
@@ -1031,9 +1037,9 @@ impl Apprentice {
     /// With a [`Journal`], the connection subscribes first, and the subscription is then
     /// recorded in the journal before `subscribe` returns. If that write fails, the new
     /// subscription is dropped and `subscribe` returns [`SubscribeError::Journal`]. If the
-    /// connection fails, nothing is recorded. The journal keeps a subscription for [`Apprentice::restored_subscriptions`] for
-    /// good, so a caller should reuse its consumer ids across restarts, and subscribe again
-    /// from `restored_subscriptions`.
+    /// connection fails, nothing is recorded. The journal keeps a subscription for
+    /// [`Apprentice::restored_subscriptions`] for good, so a caller should reuse its consumer ids
+    /// across restarts, and subscribe again from `restored_subscriptions`.
     pub async fn subscribe(
         &self,
         group: GroupId,
@@ -1098,6 +1104,7 @@ impl Apprentice {
 
 /// Why [`Apprentice::subscribe`] failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubscribeError {
     /// The connection was lost.
     Connection(ConnectionError),
@@ -2408,8 +2415,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             sent.abort();
             let _ = sent.await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(lock(&apprentice.window).entries.is_empty());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !lock(&apprentice.window).entries.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the events were released");
             apprentice.drain().await.expect("drained");
             assert!(server.try_recv().is_err(), "nothing was sent");
         }
@@ -2464,8 +2476,59 @@ mod tests {
                 .expect("made");
             apprentice.set_target_bound(99);
             apprentice.set_target_bound(8);
-            apprentice.flush_journal().await.expect("flushed");
+            let error = apprentice
+                .flush_journal()
+                .await
+                .expect_err("a record was dropped");
+            assert_eq!(error.kind(), JournalErrorKind::Corrupt);
             assert_eq!(journal.inner.state().target_bound, Some(8));
+            // The dropped record is reported once; it is not queued again.
+            apprentice.flush_journal().await.expect("nothing is left");
+        }
+
+        /// A journal whose store is gone for good: every append fails with `Closed`.
+        #[derive(Default)]
+        struct ClosedJournal {
+            inner: MemoryJournal,
+            appends: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Journal for ClosedJournal {
+            fn load(&self) -> JournalFuture<'_, JournalState> {
+                self.inner.load()
+            }
+
+            fn append(&self, record: JournalRecord) -> JournalFuture<'_, ()> {
+                Box::pin(async move {
+                    self.appends
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if matches!(record, JournalRecord::Group(_)) {
+                        return self.inner.append(record).await;
+                    }
+                    Err(JournalError::new(JournalErrorKind::Closed, "gone"))
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn a_journal_that_fails_as_closed_is_not_retried() {
+            let journal = Arc::new(ClosedJournal::default());
+            let (connection, _server) = Connection::fake();
+            let apprentice = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made");
+            for bound in [4, 5, 6] {
+                apprentice.set_target_bound(bound);
+            }
+            apprentice.flush_journal().await.expect_err("dropped");
+            let appends = journal.appends.load(std::sync::atomic::Ordering::SeqCst);
+            // Each record was tried once, and none stays queued to be tried again.
+            apprentice.flush_journal().await.expect("nothing is left");
+            assert_eq!(
+                journal.appends.load(std::sync::atomic::Ordering::SeqCst),
+                appends
+            );
         }
 
         #[tokio::test]
