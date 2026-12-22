@@ -1,6 +1,9 @@
-//! The ephemeral apprentice tier: [`Apprentice`], an in-memory bounded window of the events that
-//! it published and received, in front of a [`Connection`]. The crate documentation describes the
-//! behaviour; [`Window`] is the logic, kept free of I/O so that it can be tested alone.
+//! The apprentice tier: [`Apprentice`], an in-memory bounded window of the events that it
+//! published and received, in front of a [`Connection`]. It is ephemeral when made with
+//! `Connection::apprentice`, and durable when made with `Connection::apprentice_with_journal`,
+//! which keeps the facts that must survive a restart in a [`Journal`]. The crate documentation
+//! describes the behaviour; [`Window`] is the logic, kept free of I/O so that it can be tested
+//! alone.
 //!
 //! Two properties of the publishing path are easy to miss:
 //!
@@ -556,21 +559,32 @@ async fn write_loop(journal: Arc<dyn Journal>, mut queue: mpsc::UnboundedReceive
     let _ = write_pending(journal.as_ref(), &mut pending).await;
 }
 
-/// Writes `pending` in order, and stops at the first record that fails, leaving it and the ones
-/// after it in the list.
+/// Writes `pending` in order, and stops at the first record that fails with an
+/// [`JournalErrorKind::Io`] error, leaving it and the ones after it in the list. A record that
+/// fails with any other kind of error cannot succeed on a second try, so it is logged and dropped,
+/// and does not hold back the records after it.
 async fn write_pending(
     journal: &dyn Journal,
     pending: &mut VecDeque<JournalRecord>,
 ) -> Result<(), JournalError> {
     while let Some(record) = pending.front() {
         if let Err(error) = journal.append(record.clone()).await {
-            tracing::warn!(
+            if error.kind() == JournalErrorKind::Io {
+                tracing::warn!(
+                    %error,
+                    record = %record.summary(),
+                    unwritten = pending.len(),
+                    "the apprentice could not write a journal record; it will be tried again"
+                );
+                return Err(error);
+            }
+            tracing::error!(
                 %error,
                 record = %record.summary(),
-                unwritten = pending.len(),
-                "the apprentice could not write a journal record; it will be tried again"
+                "the apprentice could not write a journal record, and it cannot be written; it is dropped"
             );
-            return Err(error);
+            pending.pop_front();
+            continue;
         }
         pending.pop_front();
     }
@@ -581,20 +595,18 @@ async fn write_pending(
 /// the caller is cancelled. The task owns `flight`, so the events stay in flight until the write
 /// has finished and `drain` cannot send them before they are in the journal. If the write fails,
 /// nothing was sent, so the events are released: sending them without a journal record would
-/// lose them in a crash.
+/// lose them in a crash. The flight is marked released while the write runs, so a panic in the
+/// write, which drops the flight, releases the events too; a successful write takes the mark off.
 async fn append_to_journal(
     journal: Arc<dyn Journal>,
     record: JournalRecord,
     mut flight: Flight,
 ) -> Result<Flight, JournalError> {
     let task = tokio::spawn(async move {
-        match journal.append(record).await {
-            Ok(()) => Ok(flight),
-            Err(error) => {
-                flight.release();
-                Err(error)
-            }
-        }
+        flight.release();
+        journal.append(record).await?;
+        flight.answer = Answer::None;
+        Ok(flight)
     });
     task.await.unwrap_or_else(|error| {
         Err(JournalError::new(
@@ -736,6 +748,7 @@ impl Connection {
         target_bound: usize,
         journal: Arc<dyn Journal>,
     ) -> Result<Apprentice, JournalError> {
+        let target_bound = target_bound.max(MIN_BOUND);
         let state = journal.load().await?;
         let group = match state.group {
             Some(group) => group,
@@ -778,9 +791,10 @@ impl Connection {
     }
 }
 
-/// The ephemeral apprentice tier: a [`Connection`] with a bounded in-memory window of the events
-/// that it published and received. See the crate documentation. Cheap to clone; every clone
-/// shares the window.
+/// The apprentice tier: a [`Connection`] with a bounded in-memory window of the events that it
+/// published and received. It is ephemeral when made with [`Connection::apprentice`], and durable
+/// when made with [`Connection::apprentice_with_journal`]. See the crate documentation. Cheap to
+/// clone; every clone shares the window.
 #[derive(Clone)]
 pub struct Apprentice {
     connection: Connection,
@@ -1011,11 +1025,13 @@ impl Apprentice {
         })
     }
 
-    /// Subscribes as [`Connection::subscribe`] does, through the window.
+    /// Subscribes as [`Connection::subscribe`] does, through the window. Unlike that method, it
+    /// is async and fails with [`SubscribeError`].
     ///
-    /// With a [`Journal`], the subscription is in the journal before the subscribe is made, and
-    /// `subscribe` returns [`SubscribeError::Journal`], having subscribed nothing, if that write
-    /// fails. The journal keeps a subscription for [`Apprentice::restored_subscriptions`] for
+    /// With a [`Journal`], the connection subscribes first, and the subscription is then
+    /// recorded in the journal before `subscribe` returns. If that write fails, the new
+    /// subscription is dropped and `subscribe` returns [`SubscribeError::Journal`]. If the
+    /// connection fails, nothing is recorded. The journal keeps a subscription for [`Apprentice::restored_subscriptions`] for
     /// good, so a caller should reuse its consumer ids across restarts, and subscribe again
     /// from `restored_subscriptions`.
     pub async fn subscribe(
@@ -1026,23 +1042,26 @@ impl Apprentice {
         options: SubscribeOptions,
     ) -> Result<ApprenticeSubscription, SubscribeError> {
         let scope = scope.into();
-        if let Some(journal) = &self.journal {
-            let record = JournalRecord::Subscribed(JournalSubscription {
+        let record = self.journal.as_ref().map(|_| {
+            JournalRecord::Subscribed(JournalSubscription {
                 group,
                 consumer,
                 scope: scope.clone(),
                 options: options.clone(),
-            });
+            })
+        });
+        let upstream = self
+            .connection
+            .subscribe(group, consumer, scope, options)
+            .map_err(SubscribeError::Connection)?;
+        if let (Some(journal), Some(record)) = (&self.journal, record) {
+            // On failure `upstream` is dropped here, which ends the new subscription.
             journal
                 .journal
                 .append(record)
                 .await
                 .map_err(SubscribeError::Journal)?;
         }
-        let upstream = self
-            .connection
-            .subscribe(group, consumer, scope, options)
-            .map_err(SubscribeError::Connection)?;
         Ok(self.wrap(upstream))
     }
 
@@ -1082,7 +1101,8 @@ impl Apprentice {
 pub enum SubscribeError {
     /// The connection was lost.
     Connection(ConnectionError),
-    /// The apprentice's journal could not record the subscription, so nothing was subscribed.
+    /// The apprentice's journal could not record the subscription, so the new subscription was
+    /// dropped.
     Journal(JournalError),
 }
 
@@ -2291,7 +2311,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_subscribe_whose_journal_write_fails_subscribes_nothing() {
+        async fn a_subscribe_whose_journal_write_fails_drops_the_new_subscription() {
             let journal = Arc::new(FlakyJournal::default());
             let (connection, mut server) = Connection::fake();
             let apprentice = flaky(&connection, &journal).await;
@@ -2305,7 +2325,182 @@ mod tests {
                 )
                 .await;
             assert!(matches!(result, Err(SubscribeError::Journal(_))));
-            assert!(server.try_recv().is_err(), "nothing was subscribed");
+            // The connection subscribed first, and the failed write dropped the subscription.
+            assert!(matches!(server.try_recv(), Ok(Command::Subscribe { .. })));
+            assert!(journal.inner.state().subscriptions.is_empty());
+        }
+
+        /// A journal that panics in `append` while `panicking` is set.
+        #[derive(Default)]
+        struct PanickingJournal {
+            inner: MemoryJournal,
+            panicking: std::sync::atomic::AtomicBool,
+        }
+
+        impl Journal for PanickingJournal {
+            fn load(&self) -> JournalFuture<'_, JournalState> {
+                self.inner.load()
+            }
+
+            fn append(&self, record: JournalRecord) -> JournalFuture<'_, ()> {
+                Box::pin(async move {
+                    if self.panicking.load(std::sync::atomic::Ordering::SeqCst) {
+                        panic!("the journal panicked");
+                    }
+                    self.inner.append(record).await
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn a_panic_in_the_journal_write_releases_the_events() {
+            let journal = Arc::new(PanickingJournal::default());
+            let (connection, mut server) = Connection::fake();
+            let apprentice = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made");
+            journal
+                .panicking
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let result = apprentice
+                .send_events(Uuid::nil(), vec![publishable("t")])
+                .await;
+            assert!(matches!(
+                result,
+                Err(PublishError::Journal(ref error)) if error.kind() == JournalErrorKind::Closed
+            ));
+            assert!(server.try_recv().is_err(), "nothing was sent");
+            assert!(!has_unanswered(&apprentice));
+            assert!(lock(&apprentice.window).entries.is_empty());
+        }
+
+        #[tokio::test]
+        async fn flush_reports_closed_when_the_writer_task_has_stopped() {
+            let journal = Arc::new(PanickingJournal::default());
+            let (connection, _server) = Connection::fake();
+            let apprentice = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made");
+            journal
+                .panicking
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // The writer task panics on this record, and stops.
+            apprentice.set_target_bound(7);
+            let error = apprentice
+                .flush_journal()
+                .await
+                .expect_err("the writer has stopped");
+            assert_eq!(error.kind(), JournalErrorKind::Closed);
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_send_whose_journal_write_then_fails_releases_its_events() {
+            let journal = Arc::new(FlakyJournal {
+                delay: Duration::from_millis(150),
+                ..FlakyJournal::default()
+            });
+            let (connection, mut server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            journal.fail(true);
+            let sent = spawn_send(&apprentice);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sent.abort();
+            let _ = sent.await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(lock(&apprentice.window).entries.is_empty());
+            apprentice.drain().await.expect("drained");
+            assert!(server.try_recv().is_err(), "nothing was sent");
+        }
+
+        #[tokio::test]
+        async fn pending_records_are_written_in_order_after_a_failure() {
+            let journal = Arc::new(FlakyJournal::default());
+            let (connection, _server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            journal.fail(true);
+            for bound in [4, 5, 6] {
+                apprentice.set_target_bound(bound);
+            }
+            apprentice.flush_journal().await.expect_err("still failing");
+            assert_eq!(journal.inner.state().target_bound, Some(3));
+            journal.fail(false);
+            apprentice.flush_journal().await.expect("written on retry");
+            // The journal keeps the last target bound that it was given, so the last one
+            // written shows the order.
+            assert_eq!(journal.inner.state().target_bound, Some(6));
+        }
+
+        /// A journal that cannot write `TargetBound(99)`, with an error that a second try does
+        /// not fix.
+        #[derive(Default)]
+        struct PickyJournal {
+            inner: MemoryJournal,
+        }
+
+        impl Journal for PickyJournal {
+            fn load(&self) -> JournalFuture<'_, JournalState> {
+                self.inner.load()
+            }
+
+            fn append(&self, record: JournalRecord) -> JournalFuture<'_, ()> {
+                Box::pin(async move {
+                    if matches!(record, JournalRecord::TargetBound(99)) {
+                        return Err(JournalError::new(JournalErrorKind::Corrupt, "unwritable"));
+                    }
+                    self.inner.append(record).await
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn a_record_that_can_never_be_written_does_not_block_the_ones_after_it() {
+            let journal = Arc::new(PickyJournal::default());
+            let (connection, _server) = Connection::fake();
+            let apprentice = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made");
+            apprentice.set_target_bound(99);
+            apprentice.set_target_bound(8);
+            apprentice.flush_journal().await.expect("flushed");
+            assert_eq!(journal.inner.state().target_bound, Some(8));
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_count_survives_a_restart_and_counts_toward_the_limit() {
+            let journal = Arc::new(MemoryJournal::new());
+            let (connection, mut server) = Connection::fake();
+            let unreadable = || Err(PublishError::BadReply("garbled".to_string()));
+            let first = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made");
+            let sent = spawn_send(&first);
+            next_publish(&mut server)
+                .await
+                .send(unreadable())
+                .expect("sent");
+            assert!(sent.await.expect("joined").is_err());
+            first.flush_journal().await.expect("flushed");
+            drop(first);
+
+            let second = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made again");
+            // One unreadable answer came from the first run, so two more give the event up.
+            for _ in 0..2 {
+                assert!(has_unanswered(&second));
+                let drained = spawn_drain(&second);
+                next_publish(&mut server)
+                    .await
+                    .send(unreadable())
+                    .expect("sent");
+                assert!(drained.await.expect("joined").is_err());
+            }
+            assert!(!has_unanswered(&second));
         }
 
         #[tokio::test]
