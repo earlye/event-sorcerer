@@ -56,3 +56,13 @@ settled design, from the "Engine strategy" section of the
 - `vision.md#raft-of-one-is-a-local-log`,
   `vision.md#mobile-process-lifecycle`,
   `vision.md#wasmtime-jit-forbidden-on-ios`
+
+## Grill Log
+
+### 2026-12-21
+
+- Q: Is the local group always single-voter? — A: No. The local group may
+  or may not be single-voter; one application is running a remote replica
+  for disaster recovery. Single-voter is the default, not an invariant, so
+  the durable tier cannot assume "no RAFT protocol". (Open follow-up: is
+  the DR replica a voter in the local group, or only a `remote=` target?)
