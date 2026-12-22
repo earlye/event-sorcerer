@@ -75,3 +75,17 @@ settled design, from the "Engine strategy" section of the
   group id and the consumer id for the upstream group change on every
   restart. Persistent storage keeps the group id and consumer id in the
   client app's config or turso, so they survive a restart.
+- Q: How does a persistent store fit the synchronous, mutex-guarded
+  `Window` (mutations happen in `Drop` impls and `Stream::poll_next`)? —
+  A: The `Window` stays in memory as the working set. The storage trait is a
+  narrow journal: `load()` at construction, then appends for the durable
+  facts (group id, `next_counter`, unanswered published events with bundle
+  and counter, consumer id plus subscription scope and options,
+  `target_bound`). `in_flight` resets to false on load. Cursors, eviction
+  lag counts, wakers and received-but-unread events stay in memory
+  (received events are redelivered, since the consumer position is
+  server-side). `send_events` returns `Ok` only after its journal write is
+  durable. Removals on ack are written asynchronously through a writer
+  task, so a crash can cause a resend of an event already acked upstream;
+  at-least-once delivery is accepted. (Unchecked: whether the server
+  de-duplicates a resent bundle by `(group, bundle)`.)
