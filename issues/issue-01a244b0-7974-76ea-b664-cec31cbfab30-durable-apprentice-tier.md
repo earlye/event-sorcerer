@@ -24,8 +24,9 @@ that thin-tier consumers don't pay for turso.
 ## Scope of this issue (native, host-only)
 
 1. In `event-sorcerer-client-sdk`, add a journal trait under the `apprentice`
-   feature. `Connection::apprentice` keeps its current behavior through a
-   no-op in-memory journal. A second constructor takes a journal.
+   feature. `Connection::apprentice` keeps its current behavior with no
+   journal. A second constructor takes a journal. `MemoryJournal` keeps a
+   journal's state in memory, for tests and for restarts within one process.
 2. Add a new crate, separate from the client-sdk, that depends on the
    client-sdk and on turso (the pinned `turso_core` fork). It provides the
    turso-backed journal on a caller-supplied storage root.
@@ -54,7 +55,8 @@ can cause a resend of an already-acked event (at-least-once delivery).
 - Server-side de-duplication of a resent bundle by `(group, bundle)`, if it
   does not exist.
 - Removing subscription rows from the journal, which needs an unsubscribe
-  record.
+  record, in
+  `issue-01a29c00-d527-7584-ab4c-3df8f97685ac-subscription-row-removal-via-unsubscribe-record.md`.
 
 ## Relevant files
 

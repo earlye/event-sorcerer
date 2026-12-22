@@ -13,7 +13,8 @@
 //! [`Apprentice::restored_subscriptions`], and the caller subscribes with the same consumer ids.
 //! The journal keeps a subscription row for good, so a caller that makes a new consumer id on
 //! every start adds a row on every start. Removing a subscription row, which needs a record for
-//! unsubscribing, is not built yet and is tracked as a follow-up issue.
+//! unsubscribing, is not built yet and is tracked as a follow-up issue,
+//! `issues/issue-01a29c00-d527-7584-ab4c-3df8f97685ac-subscription-row-removal-via-unsubscribe-record.md`.
 
 mod error;
 mod store;
