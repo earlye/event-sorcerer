@@ -77,7 +77,7 @@ Decided in the grill (see the log below).
 - Topic namespaces or a prefix for system topics:
   `issues/resolved/resolved-01a24422-a0e0-70b4-88a9-d563ff5911bf-system-topic-namespaces.md`.
 - Timing out silent nodes when no samples arrive at all:
-  `issues/issue-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`.
+  `issues/resolved/resolved-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`.
 
 ## Related
 
@@ -100,7 +100,7 @@ Decided in the grill (see the log below).
 - Q: Name the projection `es_health`, add a topic namespace, or keep `health`? — A: Keep `health` (consistent with `metrics`). `es_*` is reserved for the core and the metrics crate is External tier. Topic namespaces are tracked as a separate issue.
 - Q: What goes in each row's `es-source-index`? The node's own latest sample would carry the same index for an `Up` and a later `Down` write, and the guard silently drops the second. — A: The projector's `last_applied` raft index at the time of the write. Each health write is itself a later log entry, so the index strictly increases across writes, rebuilds and leader changes. This also answers the TTL open question: nothing dereferences `es-source-index`, so an expired sample does not matter. The user noted that a node can time out from inactivity with no new sample; a separate watchdog that posts an event (bumping the log index) could own that.
 - Q: What happens when a node leaves, and do health rows expire? — A: A node outside the leader's membership gets a tombstone (`projection-entry.deleted`) with `es-deleted-by` = the `es-id` of the leader sample that first showed it missing, and `es-source-index` = `last_applied`. The `Removed` status is dropped. The `health` type has no `ttlMillis` and no `tombstoneTtlMillis`.
-- Q: Track the inactivity watchdog separately? — A: Yes: `issues/issue-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`.
+- Q: Track the inactivity watchdog separately? — A: Yes: `issues/resolved/resolved-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`.
 
 ## Resolution notes
 
