@@ -109,8 +109,8 @@ pub struct PendingScrubRow {
 }
 
 /// The position of a row in the order that `EventSorcererNode::pending_scrub` pages through. It
-/// stays usable after the sweep has deleted the row. Its text form is `<log_index>:<rowid>`, which callers
-/// should treat as opaque.
+/// stays usable after the sweep has deleted the row. Its text form is `<log_index>:<rowid>`, which
+/// callers should treat as opaque.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingScrubCursor {
     log_index: i64,
@@ -1952,6 +1952,8 @@ mod tests {
     async fn a_bad_row_is_an_error_that_names_its_log_index() {
         for (start, end) in [(5i64, 4i64), (-1, 4)] {
             let (db, _dir) = open(None);
+            // The page reads only this row, so only the totals can reject the bad one.
+            record(&db, 1, &[(0, 1)]).await;
             let tx = db.begin().await.expect("begin");
             tx.insert_into(ES_PENDING_SCRUB)
                 .columns([LOG_INDEX, FILE, RANGE_START, RANGE_END])
