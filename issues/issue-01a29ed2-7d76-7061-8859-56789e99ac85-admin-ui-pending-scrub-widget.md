@@ -32,3 +32,7 @@ Observed on 2026-12-22, to be checked when this is picked up:
 - `es-admin-sdk/src/events/mod.rs` — the only tab today.
 - `es-admin-service/src/main.rs` — takes the single instance URL.
 - `api/src/routes/admin.rs` — the `/cluster` routes.
+
+## Decisions that apply
+
+- `docs/adr/0031-ui-components-are-web-components.md`
