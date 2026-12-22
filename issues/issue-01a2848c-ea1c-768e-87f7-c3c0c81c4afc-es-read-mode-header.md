@@ -46,3 +46,9 @@ A Jepsen read-linearizability check would later target the `linear-*` modes
 ## Blocked by
 
 None. Related: `7a0f4c5e9f66` (decides which reads promise what).
+
+## Grill Log
+
+### 2026-12-22
+
+- Q: What do the `linear-*` modes promise for bypassed writes? — A: They cover writes through consensus only. All modes behave the same for every topic, and we document that a follower can lack a bypassed row (consistent with ADR 0030 decision 5). Rejected: redirecting to the leader for `bypass`/`optional` types, and rejecting `linear-*` reads of those types. The user also has doubts about supporting bypass at all.
