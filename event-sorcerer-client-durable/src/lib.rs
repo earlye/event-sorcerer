@@ -8,10 +8,12 @@
 //! positions, and sends its unanswered events again when [`Apprentice::drain`] runs.
 //!
 //! This crate is separate from `event-sorcerer-client-sdk` so that consumers of the thin client
-//! do not compile turso. A restarted apprentice does not subscribe again by itself: it reads
+//! do not compile turso; see `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`. A
+//! restarted apprentice does not subscribe again by itself: it reads
 //! [`Apprentice::restored_subscriptions`], and the caller subscribes with the same consumer ids.
 //! The journal keeps a subscription row for good, so a caller that makes a new consumer id on
-//! every start adds a row on every start; removing rows is tracked as a follow-up. See `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`.
+//! every start adds a row on every start. Removing a subscription row, which needs a record for
+//! unsubscribing, is not built yet and is tracked as a follow-up issue.
 
 mod error;
 mod store;

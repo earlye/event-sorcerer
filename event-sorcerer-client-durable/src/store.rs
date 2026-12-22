@@ -110,6 +110,8 @@ impl TursoJournal {
                 _lock: lock,
                 conn,
                 poisoned: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_rollback: AtomicBool::new(false),
             })),
         })
     }
@@ -156,6 +158,9 @@ struct Store {
     /// Every later call fails at once, because each `BEGIN` would fail anyway, or worse, a
     /// statement would join the open transaction and never commit.
     poisoned: AtomicBool,
+    /// Makes `rollback` fail, so that tests can reach the poisoned state.
+    #[cfg(test)]
+    fail_rollback: AtomicBool,
 }
 
 /// A value that a row holds.
@@ -188,7 +193,7 @@ struct Rollback<'a> {
 
 impl Drop for Rollback<'_> {
     fn drop(&mut self) {
-        if self.armed && self.store.conn.execute("ROLLBACK").is_err() {
+        if self.armed && self.store.rollback().is_err() {
             self.store.poisoned.store(true, Ordering::SeqCst);
         }
     }
@@ -275,6 +280,16 @@ impl Store {
         Ok(rows)
     }
 
+    fn rollback(&self) -> Result<(), turso_core::LimboError> {
+        #[cfg(test)]
+        if self.fail_rollback.load(Ordering::SeqCst) {
+            return Err(turso_core::LimboError::InternalError(
+                "a rollback that a test made fail".to_string(),
+            ));
+        }
+        self.conn.execute("ROLLBACK").map(|_| ())
+    }
+
     /// Runs `work` in one transaction, which commits only if `work` succeeds.
     ///
     /// If `work` or the commit fails and the rollback fails too, the connection may still be
@@ -294,8 +309,8 @@ impl Store {
         guard.armed = false;
         match outcome {
             Ok(()) => Ok(()),
-            Err(error) => match self.conn.execute("ROLLBACK") {
-                Ok(_) => Err(error),
+            Err(error) => match self.rollback() {
+                Ok(()) => Err(error),
                 Err(rollback) => {
                     self.poisoned.store(true, Ordering::SeqCst);
                     Err(DurableError::Database(format!(
@@ -544,4 +559,102 @@ fn decode_subscription(bytes: &[u8]) -> Result<JournalSubscription, DurableError
             length: value["length"].as_u64(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::catch_unwind;
+    use std::panic::AssertUnwindSafe;
+
+    use super::*;
+
+    fn journal() -> (tempfile::TempDir, TursoJournal) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let journal = TursoJournal::open(dir.path()).expect("opened");
+        (dir, journal)
+    }
+
+    fn with_store<T>(journal: &TursoJournal, work: impl FnOnce(&Store) -> T) -> T {
+        let store = journal.store.lock().unwrap_or_else(PoisonError::into_inner);
+        work(&store)
+    }
+
+    fn fail_rollbacks(store: &Store, fail: bool) {
+        store.fail_rollback.store(fail, Ordering::SeqCst);
+    }
+
+    fn is_poisoned(error: &DurableError) -> bool {
+        matches!(error, DurableError::Database(why) if why.contains("poisoned"))
+    }
+
+    #[test]
+    fn a_failed_rollback_poisons_the_store_and_later_calls_fail_fast() {
+        let (_dir, journal) = journal();
+        with_store(&journal, |store| {
+            fail_rollbacks(store, true);
+            let error = store
+                .transaction(|_| Err(corrupt("the work failed")))
+                .expect_err("the work failed");
+            assert!(is_poisoned(&error), "{error}");
+            assert!(error.to_string().contains("the work failed"), "{error}");
+            // The rollback would work now, but the store stays poisoned.
+            fail_rollbacks(store, false);
+            let load = store.load().expect_err("load fails fast");
+            assert!(is_poisoned(&load), "{load}");
+            let apply = store
+                .apply(JournalRecord::TargetBound(5))
+                .expect_err("apply fails fast");
+            assert!(is_poisoned(&apply), "{apply}");
+        });
+    }
+
+    #[test]
+    fn a_rollback_that_works_leaves_the_store_usable() {
+        let (_dir, journal) = journal();
+        with_store(&journal, |store| {
+            let error = store
+                .transaction(|_| Err(corrupt("the work failed")))
+                .expect_err("the work failed");
+            assert!(matches!(error, DurableError::Corrupt(_)), "{error}");
+            store
+                .apply(JournalRecord::TargetBound(5))
+                .expect("the store still works");
+            assert_eq!(store.load().expect("loaded").target_bound, Some(5));
+        });
+    }
+
+    #[test]
+    fn a_panic_in_the_work_rolls_back_and_leaves_the_store_usable() {
+        let (_dir, journal) = journal();
+        with_store(&journal, |store| {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let _ = store.transaction(|store| {
+                    store.set_meta(META_NEXT_COUNTER, "9")?;
+                    panic!("the work panicked");
+                });
+            }));
+            assert!(outcome.is_err());
+            assert!(!store.poisoned.load(Ordering::SeqCst));
+            // The write inside the panicked transaction was rolled back.
+            assert_eq!(store.load().expect("loaded").next_counter, 0);
+            store
+                .apply(JournalRecord::TargetBound(5))
+                .expect("the store still works");
+        });
+    }
+
+    #[test]
+    fn a_panic_whose_rollback_fails_poisons_the_store() {
+        let (_dir, journal) = journal();
+        with_store(&journal, |store| {
+            fail_rollbacks(store, true);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let _ = store.transaction(|_| panic!("the work panicked"));
+            }));
+            assert!(outcome.is_err());
+            assert!(store.poisoned.load(Ordering::SeqCst));
+            let error = store.load().expect_err("load fails fast");
+            assert!(is_poisoned(&error), "{error}");
+        });
+    }
 }
