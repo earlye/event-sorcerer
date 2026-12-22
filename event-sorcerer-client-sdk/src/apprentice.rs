@@ -542,34 +542,41 @@ impl Journaling {
 /// Writes queued records, in order, until every sender is gone. A record that cannot be written
 /// stays at the head of a pending list, and is tried again before any record after it, whenever
 /// another record is queued and on every flush. A failure is logged and does not stop the
-/// apprentice.
+/// apprentice. The error of a record that was dropped is kept until the next flush, which
+/// reports it once and then clears it.
 async fn write_loop(journal: Arc<dyn Journal>, mut queue: mpsc::UnboundedReceiver<Write>) {
     let mut pending: VecDeque<JournalRecord> = VecDeque::new();
+    let mut dropped: Option<JournalError> = None;
     while let Some(write) = queue.recv().await {
         match write {
             Write::Record(record) => {
                 pending.push_back(record);
-                let _ = write_pending(journal.as_ref(), &mut pending).await;
+                let _ = write_pending(journal.as_ref(), &mut pending, &mut dropped).await;
             }
             Write::Flush(done) => {
-                let _ = done.send(write_pending(journal.as_ref(), &mut pending).await);
+                let written = write_pending(journal.as_ref(), &mut pending, &mut dropped).await;
+                let answer = match written {
+                    Err(error) => Err(error),
+                    Ok(()) => dropped.take().map_or(Ok(()), Err),
+                };
+                let _ = done.send(answer);
             }
         }
     }
-    let _ = write_pending(journal.as_ref(), &mut pending).await;
+    let _ = write_pending(journal.as_ref(), &mut pending, &mut dropped).await;
 }
 
 /// Writes `pending` in order, and stops at the first record that fails with an
 /// [`JournalErrorKind::Io`] error, leaving it and the ones after it in the list, and returns
 /// that error. A record that fails with any other kind of error cannot succeed on a second try,
-/// so it is logged and dropped, and does not hold back the records after it. After the loop, if
-/// a record was dropped, this returns the first dropped error, so that a flush does not report
-/// success for a record that was lost.
+/// so it is logged and dropped, and does not hold back the records after it. The first dropped
+/// error is stored in `dropped`, unless one is already there, so that a later flush does not
+/// report success for a record that was lost.
 async fn write_pending(
     journal: &dyn Journal,
     pending: &mut VecDeque<JournalRecord>,
+    dropped: &mut Option<JournalError>,
 ) -> Result<(), JournalError> {
-    let mut dropped: Option<JournalError> = None;
     while let Some(record) = pending.front() {
         if let Err(error) = journal.append(record.clone()).await {
             if error.kind() == JournalErrorKind::Io {
@@ -587,12 +594,10 @@ async fn write_pending(
                 "the apprentice could not write a journal record, and it cannot be written; it is dropped"
             );
             dropped.get_or_insert(error);
-            pending.pop_front();
-            continue;
         }
         pending.pop_front();
     }
-    dropped.map_or(Ok(()), Err)
+    Ok(())
 }
 
 /// Appends `record`, which holds the events that `flight` guards, in a task that stays alive if
@@ -847,9 +852,8 @@ impl Apprentice {
     /// any that failed earlier. It returns the journal's error if a record still cannot be
     /// written (the record stays queued, and the next flush tries it again). It also returns the
     /// error of a record that cannot ever be written, which is dropped and reported once. It
-    /// returns a
-    /// [`JournalErrorKind::Closed`] error if the task that writes the journal has stopped. It
-    /// does nothing for an ephemeral apprentice. [`Apprentice::send_events`] and
+    /// returns a [`JournalErrorKind::Closed`] error if the task that writes the journal has
+    /// stopped. It does nothing for an ephemeral apprentice. [`Apprentice::send_events`] and
     /// [`Apprentice::subscribe`] do not need it; use it before a clean shutdown, so that no
     /// removal is left unwritten.
     pub async fn flush_journal(&self) -> Result<(), JournalError> {
