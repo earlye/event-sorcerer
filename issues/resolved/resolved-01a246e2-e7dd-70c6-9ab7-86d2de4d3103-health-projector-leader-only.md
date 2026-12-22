@@ -3,7 +3,7 @@
 ## Context
 
 Found by the session that is grilling
-`issues/issue-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`
+`issues/resolved/resolved-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`
 (branch `earlye/fdf7e6fb2479/health-inactivity-watchdog`). The user says that
 the health projector was not supposed to be confined to the leader. Today it
 is. Code references are as of main 62cbb62.
@@ -31,7 +31,7 @@ ordered correctly. That has not been checked.
 
 ## Blocking
 
-- `issues/issue-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`
+- `issues/resolved/resolved-01a2442a-3695-7155-a894-fdf7e6fb2479-health-inactivity-watchdog.md`
   — the watchdog's design depends on where the projector runs.
 
 ## Relevant files
