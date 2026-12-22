@@ -35,3 +35,9 @@ event). The admin UI is the consumer.
   — the authorization that any admin read needs.
 - `event-sorcerer-sdk/src/storage/archive.rs` — holds `es_archive_shreds`,
   the table that `es_pending_scrub` generalizes.
+
+## Grill Log
+
+### 2026-12-22
+
+- Q: Which transport: SDK method plus HTTP route, SDK method only, or a metrics event? — A: SDK method plus HTTP route. `node.pending_scrub()` and `GET /cluster/{group}/pending-scrub`, copying `eviction-cleanup`. A metrics event was rejected because a lagging or partitioned member could not report, and the row list would be replicated and retained.
