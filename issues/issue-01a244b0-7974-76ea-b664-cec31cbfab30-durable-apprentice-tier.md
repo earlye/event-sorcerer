@@ -2,60 +2,58 @@
 
 ## Context
 
-Split out of `client-sdk-crate` on 2026-12-04. That issue builds only
-the thin wire client. The ephemeral apprentice is
-`issue-01a244b0-7971-...-ephemeral-apprentice-tier.md`.
+Split out of `client-sdk-crate` on 2026-12-04. That issue built only
+the thin wire client. The ephemeral apprentice is resolved
+(`issues/resolved/resolved-01a244b0-7971-...-ephemeral-apprentice-tier.md`);
+it lives in `event-sorcerer-client-sdk/src/apprentice.rs`.
 
-A durable apprentice is the ephemeral apprentice with a persisted log
-and a persisted group id, so its offline writes and its positions
-survive a restart. It is `event-sorcerer-sdk` running as a single-voter
-group, plus a `remote=` replicator built on `client-sdk`. A
-single-voter group needs no RAFT protocol: it reduces to an ordered
-local log with a permanent leader.
+The durable tier is the same `Apprentice`, constructed with a storage
+implementation. Ephemeral storage is in memory: the apprentice group id and
+the upstream consumer id change on every restart. Persistent storage keeps
+the group id, the consumer ids, the unanswered published events and the
+position counter, so offline writes and positions survive a restart.
 
 The engine is bound, never ported
 (`docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`). The
-settled design, from the "Engine strategy" section of the
-`client-sdk-crate` issue (`issue-019f6761-b0c8-...-client-sdk-crate.md`; `issues/resolved/resolved-019f6761-b0c8-...` once it closes):
+durable backend must load separately from `event-sorcerer-client-sdk`, so
+that thin-tier consumers don't pay for turso.
 
-- Native Rust over UniFFI for Swift and Kotlin, FFI for Go, C# and
-  desktop, and one WASM build for the browser.
-- The FFI boundary is a dedicated facade crate, not
-  `event-sorcerer-sdk`, whose public API is FFI-hostile (`pub raft`,
-  `anyhow::Result`, `RaftMetrics`, `url::Url`, `&Path`). The facade
-  uses concrete error enums, owned plain types and coarse calls.
-- There is one facade core with two thin binding adapters, UniFFI and
-  wasm-bindgen.
-- The browser build is WASM in a Web Worker over OPFS
-  `createSyncAccessHandle`. It is worker-only, so the JS adapter is
-  `postMessage`-shaped.
-- The durable backend must load separately, so that thin-tier consumers
-  don't pay for the WASM bundle.
+## Scope of this issue (native, host-only)
 
-## Open questions
+1. In `event-sorcerer-client-sdk`, add a journal trait under the `apprentice`
+   feature. `Connection::apprentice` keeps its current behavior through a
+   no-op in-memory journal. A second constructor takes a journal.
+2. Add a new crate, separate from the client-sdk, that depends on the
+   client-sdk and on turso (the pinned `turso_core` fork). It provides the
+   turso-backed journal on a caller-supplied storage root.
+3. Restart-survival tests on the host: unanswered published events survive
+   a restart and are resent; `next_counter` continues so positions don't
+   collide; the group id is stable; `target_bound` is restored.
 
-- `Send`/`Sync` on the facade's async signatures. Native wants
-  `Send + Sync`, but browser WASM futures are usually `!Send`.
+Design (see the Grill Log): the `Window` stays in memory as the working set.
+The journal is a narrow trait: `load()` at construction, then appends for
+the durable facts. `send_events` returns `Ok` only after its journal write
+is durable. Removals on ack are written asynchronously, so a crash can
+cause a resend of an already-acked event (at-least-once delivery).
 
-## Verify, don't assume
+## Out of scope (follow-up issues)
 
-- `turso_core` cross-compiles cleanly to `aarch64-apple-ios` and the
-  Android ABIs.
-- `turso_core`'s VFS works over OPFS sync access handles, including
-  whatever COOP/COEP headers that requires.
-- Browser durability semantics under OPFS, where there is no POSIX
-  `fsync`.
-
-## Blocked by
-
-- `issue-01a244b0-7971-...-ephemeral-apprentice-tier.md`
+- Facade crate with UniFFI and FFI bindings, including the `Send`/`Sync`
+  decision for async signatures.
+- WASM/OPFS browser build, including OPFS VFS and durability semantics
+  without `fsync`.
+- `turso_core` cross-compile to `aarch64-apple-ios` and the Android ABIs.
+- Multi-voter or disaster-recovery topology, deferred to
+  `issue-01a29bca-6078-711b-8466-78bfa4586dc5-learner-catch-up-from-empty-state.md`.
+- Server-side de-duplication of a resent bundle by `(group, bundle)`, if it
+  does not exist.
 
 ## Relevant files
 
+- `event-sorcerer-client-sdk/src/apprentice.rs`
 - `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`
 - `vision.md#raft-of-one-is-a-local-log`,
-  `vision.md#mobile-process-lifecycle`,
-  `vision.md#wasmtime-jit-forbidden-on-ios`
+  `vision.md#mobile-process-lifecycle`
 
 ## Grill Log
 
@@ -89,3 +87,7 @@ settled design, from the "Engine strategy" section of the
   task, so a crash can cause a resend of an event already acked upstream;
   at-least-once delivery is accepted. (Unchecked: whether the server
   de-duplicates a resent bundle by `(group, bundle)`.)
+- Q: Final scope? — A: The Scope section above. The facade, UniFFI/FFI and
+  WASM/OPFS work, cross-compile checks, DR and bundle de-duplication move to
+  follow-up issues. `remote=` is treated as already provided by the
+  apprentice's upstream `Connection` and `drain`.
