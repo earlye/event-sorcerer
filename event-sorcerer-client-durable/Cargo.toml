@@ -1,0 +1,27 @@
+[package]
+name = "event-sorcerer-client-durable"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A turso-backed journal for the event-sorcerer client SDK's apprentice tier, so that its group id, position counter and unanswered published events survive a restart."
+publish = false
+
+# The durable backend lives in its own crate so that consumers of the thin client
+# (`event-sorcerer-client-sdk`) never compile turso. It depends on the client SDK and on the same
+# pinned `turso_core` as the engine, and never on the engine (`event-sorcerer-sdk`).
+[dependencies]
+event-sorcerer-client-sdk = { path = "../event-sorcerer-client-sdk" }
+turso_core = { git = "https://github.com/earlye-forks/turso.git" }
+tokio = { version = "1", features = ["rt", "sync"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"
+event-sorcerer-wire = { path = "../event-sorcerer-wire" }
+futures = "0.3"
+tempfile = "3"

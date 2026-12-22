@@ -872,6 +872,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "event-sorcerer-client-durable"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "event-sorcerer-client-sdk",
+ "event-sorcerer-wire",
+ "futures",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "turso_core",
+ "uuid",
+]
+
+[[package]]
 name = "event-sorcerer-client-sdk"
 version = "0.1.0"
 dependencies = [
