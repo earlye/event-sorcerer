@@ -104,6 +104,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -325,6 +326,9 @@ pub struct HealthFold {
     removed: BTreeMap<NodeId, Uuid>,
     newest_at: Option<i64>,
     clock: Arc<dyn Clock>,
+    /// Receipt times that an earlier fold recorded, by `es-id`. A sample folded again keeps its
+    /// earlier receipt time.
+    carried: HashMap<Uuid, Instant>,
 }
 
 impl HealthFold {
@@ -343,7 +347,21 @@ impl HealthFold {
             leader: None,
             removed: BTreeMap::new(),
             newest_at: None,
+            carried: HashMap::new(),
         }
+    }
+
+    /// The receipt time of every sample this fold holds, by `es-id`, for
+    /// [`Self::carry_receipts`] on a fold that replaces this one.
+    fn receipts(&self) -> HashMap<Uuid, Instant> {
+        let held = self.latest.values().chain(self.leader.as_ref());
+        held.map(|folded| (folded.id, folded.received)).collect()
+    }
+
+    /// Makes a sample folded from now on with an `es-id` in `receipts` keep that receipt time,
+    /// unless it is later than now. A sample with another `es-id` is received now.
+    fn carry_receipts(&mut self, receipts: HashMap<Uuid, Instant>) {
+        self.carried = receipts;
     }
 
     /// Folds one sample, in log order, with the `es-id`, `ingested_at` and `delete_after` of its
@@ -361,12 +379,16 @@ impl HealthFold {
             return;
         }
         self.newest_at = Some(self.newest_at.map_or(ingested_at, |at| at.max(ingested_at)));
+        let now = self.clock.now();
         let folded = Folded {
             sample,
             id,
             ingested_at,
             delete_after,
-            received: self.clock.now(),
+            received: self
+                .carried
+                .get(&id)
+                .map_or(now, |earlier| (*earlier).min(now)),
         };
         let node_id = folded.sample.node_id;
         if folded.sample.leader_view.is_some()
@@ -752,10 +774,13 @@ impl Follow {
     }
 
     /// Starts the fold and the cursor over after a failed catch-up, and keeps the baselines, so
-    /// that a sink does not report every node as new. The rebuilt fold stamps every sample as
-    /// received now, so a node that was close to stale gets a fresh `stale_after` window.
+    /// that a sink does not report every node as new. The rebuilt fold gives a sample that the
+    /// old fold held the receipt time it had there, so a node already judged `Down` stays down
+    /// when its sample is folded again. A sample that the old fold had not seen is received now.
     fn restart(&mut self, group_id: GroupId, config: HealthConfig, clock: Arc<dyn Clock>) {
+        let receipts = self.fold.receipts();
         self.fold = HealthFold::with_clock(group_id, config, clock);
+        self.fold.carry_receipts(receipts);
         self.metrics_cursor = None;
         self.applied = None;
     }
@@ -1333,6 +1358,31 @@ pub(crate) mod tests {
             1,
             "the rebuilt verdict is unchanged"
         );
+    }
+
+    #[tokio::test]
+    async fn follow_restart_keeps_receipt_times_so_a_down_node_does_not_come_back_up() {
+        let clock = ManualClock::new();
+        let mut follow = Follow::new(GROUP, config(), 1, clock.clone());
+        let recorder = crate::sink::tests::Recorder::new(false, false);
+        let sinks: Vec<Arc<dyn HealthSink>> = vec![recorder.clone()];
+
+        feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
+        clock.advance(Duration::from_secs(31));
+        follow.push(GROUP, &sinks).await;
+        let delivered = recorder.calls().len();
+
+        follow.restart(GROUP, config(), clock.clone());
+        feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
+        follow.push(GROUP, &sinks).await;
+
+        let calls = recorder.calls();
+        let came_up = calls.iter().flatten().any(|change| {
+            change.old.as_ref().map(|h| h.status) == Some(Status::Down)
+                && change.new.as_ref().map(|h| h.status) == Some(Status::Up)
+        });
+        assert!(!came_up, "no down -> up change is delivered");
+        assert_eq!(calls.len(), delivered, "the verdict is unchanged");
     }
 
     #[test]

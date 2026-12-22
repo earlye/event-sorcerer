@@ -68,8 +68,9 @@ The reasons:
   `api` turns metrics on by default, so without a limit the `metrics` topic would grow, and add
   replication traffic, forever in a group with no governing TTL. The emitter therefore stamps
   an `es-ttl` on every sample: 14 days unless configured otherwise (`EmitterConfig::sample_ttl`,
-  and `--metrics-ttl` in `api`, where `null` stamps `es-ttl: null`, no request). A group whose governing TTL is
-  shorter still evicts sooner, since the stored retention is the shorter of the two. In a
+  and `--metrics-ttl` in `api`, where `null` stamps `es-ttl: null`, no request). A group whose
+  governing TTL is shorter still evicts sooner, since the stored retention is the shorter of
+  the two. In a
   group with a topic registry, a per-topic TTL on `metrics` also applies, and the stored
   retention is the shortest of the three.
 - **Health is a projection, and its rows do not expire.** The health projector keeps one row
@@ -122,9 +123,9 @@ The reasons:
   A sample's `ingested_at` cannot make a node time out when no sample arrives, which can happen
   to a projector that projects elsewhere and outlives the leader of the group it reads. So the
   fold also records, on a monotonic clock, when it folded each node's sample (the clock is
-  injectable), and a timer re-judges at intervals of one third of `stale_after`. A node that the projector has
-  not heard from within `stale_after` is `Down`. Local receipt time avoids clock skew between
-  nodes. The existing rule stays: a sample older than `stale_after`, measured against the newest
+  injectable), and a timer re-judges at intervals of one third of `stale_after`. A node that the
+  projector has not heard from within `stale_after` is `Down`. Local receipt time avoids clock
+  skew between nodes. The existing rule stays: a sample older than `stale_after`, measured against the newest
   `ingested_at`, is still stale, so one node's fast clock cannot make the others stale.
 
   The cost is that the verdicts are no longer a pure function of the log: a rebuild treats every
