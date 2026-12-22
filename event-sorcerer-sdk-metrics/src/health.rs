@@ -137,6 +137,7 @@ use crate::sample::METRICS_SAMPLED;
 use crate::sample::METRICS_TOPIC;
 use crate::sink::push_changes;
 use crate::sink::Baselines;
+use crate::sink::HealthChange;
 use crate::sink::HealthSink;
 use crate::sink::SyncContext;
 use crate::MetricsForwarder;
@@ -158,6 +159,17 @@ pub enum Status {
     /// Up, but more than [`HealthConfig::lagging_after`] entries behind the leader.
     Lagging,
     Down,
+}
+
+impl std::fmt::Display for Status {
+    /// The same lowercase name that the status has in a health row.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Status::Up => "up",
+            Status::Lagging => "lagging",
+            Status::Down => "down",
+        })
+    }
 }
 
 /// The part of a health row whose change causes a new write.
@@ -639,11 +651,16 @@ fn rejudge_interval(config: HealthConfig) -> Duration {
     (config.stale_after / 3).max(Duration::from_millis(100))
 }
 
-/// Milliseconds since the Unix epoch, for a sink's `at`.
+/// Milliseconds since the Unix epoch, for a sink's `at`. If the system clock reads before the
+/// epoch, logs a warning and returns 0.
 fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as i64)
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => since.as_millis() as i64,
+        Err(e) => {
+            tracing::warn!(error = %e, "the system clock is before the Unix epoch; sinks are told that now is 0");
+            0
+        }
+    }
 }
 
 async fn run(
@@ -680,13 +697,14 @@ async fn run(
                 }
             }
         } else {
-            let current =
-                follow.get_or_insert_with(|| Follow::new(node.group_id, config, sinks.len()));
+            let current = follow.get_or_insert_with(|| {
+                Follow::new(node.group_id, config, sinks.len(), Arc::new(SystemClock))
+            });
             if current.applied != Some(applied) {
                 current.applied = Some(applied);
                 let source_index = applied.unwrap_or_default();
                 if let Err(e) = current.catch_up(&node, &sinks, source_index).await {
-                    tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "health projector failed to read; it will rebuild");
+                    tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "health projector failed; it will rebuild");
                     follow = None;
                     for sink in &sinks {
                         sink.deactivated().await;
@@ -694,7 +712,7 @@ async fn run(
                 }
             }
             if let Some(current) = follow.as_mut() {
-                current.push(&sinks).await;
+                current.push(node.group_id, &sinks).await;
             }
         }
         tokio::select! {
@@ -723,9 +741,9 @@ struct Follow {
 }
 
 impl Follow {
-    fn new(group_id: GroupId, config: HealthConfig, sinks: usize) -> Self {
+    fn new(group_id: GroupId, config: HealthConfig, sinks: usize, clock: Arc<dyn Clock>) -> Self {
         Self {
-            fold: HealthFold::new(group_id, config),
+            fold: HealthFold::with_clock(group_id, config, clock),
             metrics_cursor: None,
             applied: None,
             baselines: Baselines::new(sinks),
@@ -760,11 +778,12 @@ impl Follow {
     }
 
     /// Sends each sink that does not order by `last_applied` its changes since its baseline.
-    async fn push(&mut self, sinks: &[Arc<dyn HealthSink>]) {
+    async fn push(&mut self, group_id: GroupId, sinks: &[Arc<dyn HealthSink>]) {
         if self.fold.newest_at().is_none() {
             return;
         }
         push_changes(
+            group_id,
             sinks,
             &mut self.baselines,
             &self.fold.health(),
@@ -774,12 +793,12 @@ impl Follow {
     }
 }
 
-/// Whether the `health` projection type is ready to write, as far as this activation knows.
+/// Whether the `metrics.health` projection type is ready to write, as far as this activation knows.
 enum Declared {
     /// Not checked yet, or the declaration has not landed yet.
     Pending,
     Ready(ProjectionType),
-    /// The group has no registry, or `health` is a plain topic. A warning has been logged.
+    /// The group has no registry, or `metrics.health` is a plain topic. A warning has been logged.
     Idle,
 }
 
@@ -800,11 +819,14 @@ impl ProjectionState {
     }
 }
 
-/// The in-group sink: it writes the group's `health` projection through a [`MetricsForwarder`].
+/// The in-group sink: it writes the group's `metrics.health` projection through a
+/// [`MetricsForwarder`].
 ///
 /// It reads the stored rows back as its own state, writes only rows that differ, and orders its
-/// writes by `last_applied` ([`HealthFold::writes`]). So the timer does not drive it, and it
-/// ignores [`HealthSink::apply`].
+/// writes by `last_applied` ([`HealthFold::writes`]). So the re-judge timer never writes it, and
+/// it ignores [`HealthSink::apply`]. It is written when a sample arrives, or when a later raft
+/// apply makes it compare the fold with the rows again after a write (the recheck). A stored
+/// verdict also depends on this projector's local receipt times, not only on the log.
 pub struct ProjectionSink {
     forwarder: Arc<dyn MetricsForwarder>,
     state: Mutex<ProjectionState>,
@@ -826,7 +848,7 @@ impl HealthSink for ProjectionSink {
 
     fn apply<'a>(
         &'a self,
-        _changes: &'a [crate::sink::HealthChange],
+        _changes: &'a [HealthChange],
         _at: i64,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async { Ok(()) })
@@ -1016,7 +1038,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sample::tests::id;
     use crate::sample::LeaderView;
@@ -1032,6 +1054,31 @@ mod tests {
         HealthConfig {
             stale_after: Duration::from_secs(30),
             lagging_after: 100,
+        }
+    }
+
+    /// A clock that only moves when a test says so.
+    pub(crate) struct ManualClock {
+        base: Instant,
+        offset: std::sync::Mutex<Duration>,
+    }
+
+    impl ManualClock {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                base: Instant::now(),
+                offset: std::sync::Mutex::new(Duration::ZERO),
+            })
+        }
+
+        pub(crate) fn advance(&self, by: Duration) {
+            *self.offset.lock().unwrap() += by;
+        }
+    }
+
+    impl Clock for ManualClock {
+        fn now(&self) -> Instant {
+            self.base + *self.offset.lock().unwrap()
         }
     }
 
@@ -1159,6 +1206,101 @@ mod tests {
         impostor.role = Role::Follower;
         feed(&mut fold, impostor);
         assert_eq!(fold.health()[&id(3)].status, Status::Up);
+    }
+
+    #[test]
+    fn a_fresh_sample_keeps_a_node_up_as_the_clock_moves() {
+        let clock = ManualClock::new();
+        let mut fold = HealthFold::with_clock(GROUP, config(), clock.clone());
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        clock.advance(Duration::from_secs(25));
+        feed(&mut fold, sample(2, 26_000, Role::Follower));
+        clock.advance(Duration::from_secs(25));
+        assert_eq!(fold.health()[&id(2)].status, Status::Up);
+    }
+
+    #[test]
+    fn a_leader_view_ages_out_by_receipt_time_even_though_its_ingested_at_is_the_newest() {
+        let clock = ManualClock::new();
+        let mut fold = HealthFold::with_clock(GROUP, config(), clock.clone());
+        feed(&mut fold, sample(2, 1_000, Role::Follower));
+        feed(&mut fold, leader_sample(1_000, &[], &[(2, 0), (3, 0)]));
+        assert_eq!(
+            statuses(&fold),
+            vec![
+                (id(1), Status::Up),
+                (id(2), Status::Up),
+                (id(3), Status::Up)
+            ]
+        );
+
+        // Nothing more is folded. The leader view is the newest sample by `ingested_at`, so it is
+        // never stale by that measure; only the local clock can age it.
+        clock.advance(Duration::from_secs(30));
+        assert_eq!(
+            fold.health()[&id(3)].status,
+            Status::Up,
+            "exactly stale_after is fresh"
+        );
+        clock.advance(Duration::from_secs(1));
+        // Node 3 has no sample of its own, and only a fresh leader view names it, so it drops out.
+        assert_eq!(
+            statuses(&fold),
+            vec![(id(1), Status::Down), (id(2), Status::Down)]
+        );
+    }
+
+    #[test]
+    fn the_rejudge_interval_is_a_third_of_stale_after_with_a_floor_of_100_ms() {
+        let for_stale_after = |stale_after| {
+            rejudge_interval(HealthConfig {
+                stale_after,
+                lagging_after: 100,
+            })
+        };
+        assert_eq!(
+            for_stale_after(Duration::from_secs(30)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            for_stale_after(Duration::from_millis(300)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            for_stale_after(Duration::from_millis(150)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(for_stale_after(Duration::ZERO), Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn follow_push_reports_a_silent_node_down_once_the_clock_passes_stale_after() {
+        let clock = ManualClock::new();
+        let mut follow = Follow::new(GROUP, config(), 1, clock.clone());
+        let recorder = crate::sink::tests::Recorder::new(false, false);
+        let sinks: Vec<Arc<dyn HealthSink>> = vec![recorder.clone()];
+
+        follow.push(GROUP, &sinks).await;
+        assert!(recorder.calls().is_empty(), "nothing has been folded");
+
+        feed(&mut follow.fold, sample(2, 1_000, Role::Follower));
+        follow.push(GROUP, &sinks).await;
+        clock.advance(Duration::from_secs(31));
+        follow.push(GROUP, &sinks).await;
+        follow.push(GROUP, &sinks).await;
+
+        let calls = recorder.calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "the second push after the change has nothing new"
+        );
+        assert_eq!(calls[0][0].new.as_ref().map(|h| h.status), Some(Status::Up));
+        assert_eq!(calls[1][0].old.as_ref().map(|h| h.status), Some(Status::Up));
+        assert_eq!(
+            calls[1][0].new.as_ref().map(|h| h.status),
+            Some(Status::Down)
+        );
     }
 
     #[test]

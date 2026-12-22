@@ -2,7 +2,9 @@
 //!
 //! A [`HealthSink`] receives only the nodes whose health changed, as [`HealthChange`]s. The
 //! projector keeps one baseline per sink: the verdicts that the sink last accepted. After a failed
-//! delivery the baseline stays where it was, so the next tick sends the same change again.
+//! delivery the baseline stays where it was. The projector retries on its next delivery attempt,
+//! which happens on every change of the raft metrics and on every timer tick. A retry sends the
+//! current verdicts' difference from the baseline, which need not be the change that failed.
 //!
 //! A sink either orders its writes by the projector's `last_applied` raft index or it does not
 //! ([`HealthSink::orders_by_last_applied`]). The SDK's projection write guard drops a write whose
@@ -21,7 +23,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::NodeId;
 use event_sorcerer_sdk::EventSorcererNode;
 use futures::future::BoxFuture;
@@ -51,6 +55,10 @@ pub struct SyncContext<'a> {
     pub folded: bool,
 }
 
+/// How long the projector waits for one call to [`HealthSink::apply`]. A call that takes longer
+/// counts as a failure, so that a hung sink cannot stall the projector's loop.
+pub const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A place that the health projector delivers verdicts to.
 pub trait HealthSink: Send + Sync {
     /// Whether this sink orders its writes by the projector's `last_applied` index. The timer
@@ -58,7 +66,13 @@ pub trait HealthSink: Send + Sync {
     fn orders_by_last_applied(&self) -> bool;
 
     /// Delivers `changes`, observed at `at` (milliseconds since the Unix epoch), or says why it
-    /// could not. On `Err` the projector sends the same changes again on its next tick.
+    /// could not. The projector gives up on a call after [`APPLY_TIMEOUT`]. On `Err` or a
+    /// timeout the sink's baseline stays where it was, and the projector's next delivery attempt
+    /// sends the difference between the current verdicts and that baseline.
+    ///
+    /// `changes` holds every change in a node's [`NodeHealth`], including ones that leave its
+    /// status as it was (a new role, term or leader). A sink that cares only about status must
+    /// skip those itself; [`ConsoleSink`] does.
     fn apply<'a>(
         &'a self,
         changes: &'a [HealthChange],
@@ -116,9 +130,11 @@ impl Baselines {
 }
 
 /// Sends each sink that does not order by `last_applied` the changes since its baseline. A sink
-/// that accepts them has its baseline moved to `health`; a sink that fails keeps its baseline, so
-/// that it is sent the same changes next time, and the failure is logged.
+/// that accepts them has its baseline moved to `health`. A sink that fails, or that takes longer
+/// than [`APPLY_TIMEOUT`], keeps its baseline, so that it is next sent the difference between the
+/// then-current verdicts and that baseline, and the failure is logged with `group_id`.
 pub async fn push_changes(
+    group_id: GroupId,
     sinks: &[Arc<dyn HealthSink>],
     baselines: &mut Baselines,
     health: &BTreeMap<NodeId, NodeHealth>,
@@ -132,13 +148,18 @@ pub async fn push_changes(
         if changes.is_empty() {
             continue;
         }
-        match sink.apply(&changes, at).await {
+        let result = match tokio::time::timeout(APPLY_TIMEOUT, sink.apply(&changes, at)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("timed out after {APPLY_TIMEOUT:?}")),
+        };
+        match result {
             Ok(()) => *baseline = health.clone(),
             Err(e) => {
                 tracing::warn!(
+                    group = %group_id,
                     sink = index,
                     error = format!("{e:#}"),
-                    "a health sink did not accept its changes; they will be sent again"
+                    "a health sink did not accept its changes; it will be sent the current difference from its baseline on the next delivery attempt"
                 );
             }
         }
@@ -153,8 +174,9 @@ struct Child {
 
 /// Sends the same changes to several sinks. Each child has its own baseline, so a child that
 /// failed is sent what it missed on a later call, and one failing child does not stop the others.
-/// When any child fails, [`Self::apply`] fails too, so the projector sends the same changes again
-/// and the failed child gets its retry.
+/// When any child fails, [`Self::apply`] fails too, so the projector's baseline for the broadcast
+/// stays put and the failed child gets its retry on the next delivery attempt. Each child's
+/// `apply` runs inside the broadcast's own [`APPLY_TIMEOUT`], shared by all children.
 pub struct BroadcastSink {
     children: Vec<Child>,
     /// What the projector last saw this sink accept: the verdicts that the changes in the next
@@ -231,10 +253,23 @@ impl HealthSink for BroadcastSink {
             Ok(())
         })
     }
+
+    /// Forgets what the projector last saw this sink accept, and tells the children. After a
+    /// reactivation the projector starts from an empty baseline, so the next changes list only
+    /// the nodes that currently have a verdict. Starting `confirmed` empty lets each child's own
+    /// baseline report a node that is no longer there as removed (`new: None`).
+    fn deactivated(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.confirmed.lock().await.clear();
+            futures::future::join_all(self.children.iter().map(|child| child.sink.deactivated()))
+                .await;
+        })
+    }
 }
 
-/// Writes one line per transition, such as `node 3: Up -> Down`, to stdout, stderr or a file. A
-/// node with no verdict on one side of the transition shows `none` there.
+/// Writes one line per status transition, such as `node 3: up -> down`, to stdout, stderr or a
+/// file. A node with no verdict on one side of the transition shows `none` there. A change that
+/// leaves the status as it was (a new role, term or leader) is delivered to the sink and skipped.
 pub struct ConsoleSink {
     out: Mutex<Box<dyn Write + Send>>,
 }
@@ -265,10 +300,17 @@ impl ConsoleSink {
 }
 
 fn describe(health: &Option<NodeHealth>) -> String {
-    health.as_ref().map_or_else(
-        || "none".to_string(),
-        |health| format!("{:?}", health.status),
-    )
+    health
+        .as_ref()
+        .map_or_else(|| "none".to_string(), |health| health.status.to_string())
+}
+
+/// Whether `change` moves a node between statuses, or to or from having no verdict.
+fn changes_status(change: &HealthChange) -> bool {
+    match (&change.old, &change.new) {
+        (Some(old), Some(new)) => old.status != new.status,
+        _ => true,
+    }
 }
 
 impl HealthSink for ConsoleSink {
@@ -283,7 +325,7 @@ impl HealthSink for ConsoleSink {
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let mut out = self.out.lock().await;
-            for change in changes {
+            for change in changes.iter().filter(|change| changes_status(change)) {
                 writeln!(
                     out,
                     "node {}: {} -> {}",
@@ -299,20 +341,18 @@ impl HealthSink for ConsoleSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::Mutex as StdMutex;
-    use std::time::Duration;
-    use std::time::Instant;
 
     use event_sorcerer_sdk::bundle::Bundle;
-    use event_sorcerer_sdk::types::GroupId;
     use uuid::Uuid;
 
     use super::*;
-    use crate::health::Clock;
+    use crate::health::tests::ManualClock;
     use crate::health::HealthConfig;
     use crate::health::ProjectionSink;
     use crate::health::Status;
@@ -324,31 +364,6 @@ mod tests {
     use crate::MetricsForwarder;
 
     const GROUP: GroupId = GroupId::from_u128(9);
-
-    /// A clock that only moves when a test says so.
-    struct ManualClock {
-        base: Instant,
-        offset: StdMutex<Duration>,
-    }
-
-    impl ManualClock {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                base: Instant::now(),
-                offset: StdMutex::new(Duration::ZERO),
-            })
-        }
-
-        fn advance(&self, by: Duration) {
-            *self.offset.lock().unwrap() += by;
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now(&self) -> Instant {
-            self.base + *self.offset.lock().unwrap()
-        }
-    }
 
     fn fold_with(clock: Arc<ManualClock>) -> HealthFold {
         let config = HealthConfig {
@@ -401,14 +416,14 @@ mod tests {
     }
 
     /// Records every call to `apply`, including the ones that it fails.
-    struct Recorder {
+    pub(crate) struct Recorder {
         ordered: bool,
-        failing: AtomicBool,
+        pub(crate) failing: AtomicBool,
         calls: StdMutex<Vec<Vec<HealthChange>>>,
     }
 
     impl Recorder {
-        fn new(ordered: bool, failing: bool) -> Arc<Self> {
+        pub(crate) fn new(ordered: bool, failing: bool) -> Arc<Self> {
             Arc::new(Self {
                 ordered,
                 failing: AtomicBool::new(failing),
@@ -416,7 +431,7 @@ mod tests {
             })
         }
 
-        fn calls(&self) -> Vec<Vec<HealthChange>> {
+        pub(crate) fn calls(&self) -> Vec<Vec<HealthChange>> {
             self.calls.lock().unwrap().clone()
         }
     }
@@ -449,7 +464,7 @@ mod tests {
         let sinks: Vec<Arc<dyn HealthSink>> = vec![recorder.clone()];
         let mut baselines = Baselines::new(1);
 
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
         assert_eq!(
             statuses(&recorder.calls()[0]),
             vec![
@@ -460,11 +475,11 @@ mod tests {
 
         // Nothing new is folded; the clock moves past `stale_after`.
         clock.advance(Duration::from_secs(20));
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
         assert_eq!(recorder.calls().len(), 1, "no change yet");
 
         clock.advance(Duration::from_secs(11));
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
         assert_eq!(recorder.calls().len(), 2);
         assert_eq!(
             statuses(&recorder.calls()[1]),
@@ -476,17 +491,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fresh_sample_keeps_a_node_up_as_the_clock_moves() {
-        let clock = ManualClock::new();
-        let mut fold = fold_with(clock.clone());
-        fold.fold(follower(2, 1_000), Uuid::from_u128(1), 1_000, None);
-        clock.advance(Duration::from_secs(25));
-        fold.fold(follower(2, 26_000), Uuid::from_u128(2), 26_000, None);
-        clock.advance(Duration::from_secs(25));
-        assert_eq!(fold.health()[&id(2)].status, Status::Up);
-    }
-
-    #[tokio::test]
     async fn the_timer_does_not_drive_a_sink_that_orders_by_last_applied() {
         let clock = ManualClock::new();
         let mut fold = fold_with(clock.clone());
@@ -495,11 +499,14 @@ mod tests {
         let sinks: Vec<Arc<dyn HealthSink>> = vec![ordered.clone()];
         let mut baselines = Baselines::new(1);
 
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
         clock.advance(Duration::from_secs(60));
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
         assert!(ordered.calls().is_empty());
+    }
 
+    #[test]
+    fn the_projection_sink_orders_by_last_applied() {
         struct Nowhere;
         impl MetricsForwarder for Nowhere {
             fn forward(&self, _bundle: Bundle<'static>) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -507,6 +514,62 @@ mod tests {
             }
         }
         assert!(ProjectionSink::new(Arc::new(Nowhere)).orders_by_last_applied());
+    }
+
+    #[test]
+    fn a_diff_with_an_addition_and_a_removal_lists_both_in_node_order() {
+        let baseline: BTreeMap<NodeId, NodeHealth> = [(id(2), health(2, Status::Up))].into();
+        let current: BTreeMap<NodeId, NodeHealth> = [(id(3), health(3, Status::Up))].into();
+        let changes = diff(&baseline, &current);
+        assert_eq!(
+            statuses(&changes),
+            vec![
+                (id(2), Some(Status::Up), None),
+                (id(3), None, Some(Status::Up))
+            ]
+        );
+        assert_eq!(changes[0].new, None);
+    }
+
+    /// Never finishes, and counts how many times it was called.
+    struct Hung(AtomicUsize);
+
+    impl HealthSink for Hung {
+        fn orders_by_last_applied(&self) -> bool {
+            false
+        }
+
+        fn apply<'a>(
+            &'a self,
+            _changes: &'a [HealthChange],
+            _at: i64,
+        ) -> BoxFuture<'a, anyhow::Result<()>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_sink_times_out_keeps_its_baseline_and_does_not_stop_the_others() {
+        let mut fold = fold_with(ManualClock::new());
+        fold.fold(follower(2, 1_000), Uuid::from_u128(1), 1_000, None);
+        let hung = Arc::new(Hung(AtomicUsize::new(0)));
+        let steady = Recorder::new(false, false);
+        let sinks: Vec<Arc<dyn HealthSink>> = vec![hung.clone(), steady.clone()];
+        let mut baselines = Baselines::new(2);
+
+        let started = tokio::time::Instant::now();
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
+        assert_eq!(started.elapsed(), APPLY_TIMEOUT);
+        assert_eq!(steady.calls().len(), 1);
+
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
+        assert_eq!(
+            hung.0.load(Ordering::SeqCst),
+            2,
+            "the hung sink's baseline did not move, so it is sent the change again"
+        );
+        assert_eq!(steady.calls().len(), 1, "the steady sink has nothing new");
     }
 
     #[tokio::test]
@@ -519,10 +582,10 @@ mod tests {
         let sinks: Vec<Arc<dyn HealthSink>> = vec![flaky.clone(), steady.clone()];
         let mut baselines = Baselines::new(2);
 
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
         flaky.failing.store(false, Ordering::SeqCst);
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
-        push_changes(&sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
+        push_changes(GROUP, &sinks, &mut baselines, &fold.health(), 0).await;
 
         let first = vec![HealthChange {
             node_id: id(2),
@@ -558,6 +621,61 @@ mod tests {
 
         broadcast.apply(&[], 0).await.unwrap();
         assert_eq!(failing.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_reports_a_node_removed_while_inactive_as_removed_after_reactivation() {
+        let child = Recorder::new(false, false);
+        let broadcast = BroadcastSink::new(vec![child.clone()]).unwrap();
+        let up = |node| HealthChange {
+            node_id: id(node),
+            old: None,
+            new: Some(health(node, Status::Up)),
+        };
+
+        broadcast.apply(&[up(2), up(3)], 0).await.unwrap();
+        broadcast.deactivated().await;
+        // After reactivation the projector rebuilds, and node 3 has no verdict any more.
+        broadcast.apply(&[up(2)], 0).await.unwrap();
+
+        let calls = child.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1],
+            vec![HealthChange {
+                node_id: id(3),
+                old: Some(health(3, Status::Up)),
+                new: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_forwards_deactivated_to_its_children() {
+        struct Counts(AtomicUsize);
+        impl HealthSink for Counts {
+            fn orders_by_last_applied(&self) -> bool {
+                false
+            }
+
+            fn apply<'a>(
+                &'a self,
+                _changes: &'a [HealthChange],
+                _at: i64,
+            ) -> BoxFuture<'a, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn deactivated(&self) -> BoxFuture<'_, ()> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+        let child = Arc::new(Counts(AtomicUsize::new(0)));
+        let broadcast = BroadcastSink::new(vec![child.clone()]).unwrap();
+        broadcast.deactivated().await;
+        assert_eq!(child.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -596,7 +714,7 @@ mod tests {
     }
 
     fn expected() -> String {
-        format!("node {}: Up -> Down\nnode {}: none -> Up\n", id(3), id(4))
+        format!("node {}: up -> down\nnode {}: none -> up\n", id(3), id(4))
     }
 
     #[tokio::test]
@@ -607,6 +725,32 @@ mod tests {
         assert_eq!(
             String::from_utf8(out.0.lock().unwrap().clone()).unwrap(),
             expected()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_console_sink_skips_a_change_that_leaves_the_status_as_it_was() {
+        let out = Shared::default();
+        let sink = ConsoleSink::new(Box::new(out.clone()));
+        let mut moved = health(3, Status::Up);
+        moved.term = Some(3);
+        moved.role = Some(Role::Leader);
+        let changes = vec![
+            HealthChange {
+                node_id: id(3),
+                old: Some(health(3, Status::Up)),
+                new: Some(moved),
+            },
+            HealthChange {
+                node_id: id(4),
+                old: Some(health(4, Status::Up)),
+                new: None,
+            },
+        ];
+        sink.apply(&changes, 0).await.unwrap();
+        assert_eq!(
+            String::from_utf8(out.0.lock().unwrap().clone()).unwrap(),
+            format!("node {}: up -> none\n", id(4))
         );
     }
 
