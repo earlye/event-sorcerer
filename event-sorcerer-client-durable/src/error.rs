@@ -13,8 +13,11 @@ pub enum DurableError {
     Database(String),
     /// A stored value could not be read back.
     Corrupt(String),
-    /// The apprentice's journal failed after the store opened.
+    /// The apprentice's journal failed, or the task that opens it did.
     Journal(JournalError),
+    /// An earlier transaction could not be rolled back, so the journal refuses every later call.
+    /// The apprentice does not retry it.
+    Poisoned(String),
 }
 
 impl fmt::Display for DurableError {
@@ -24,6 +27,7 @@ impl fmt::Display for DurableError {
             DurableError::Database(why) => write!(f, "the journal database failed: {why}"),
             DurableError::Corrupt(why) => write!(f, "the journal holds a bad value: {why}"),
             DurableError::Journal(error) => error.fmt(f),
+            DurableError::Poisoned(why) => write!(f, "the journal is poisoned: {why}"),
         }
     }
 }
@@ -41,6 +45,7 @@ impl From<DurableError> for JournalError {
         let kind = match &error {
             DurableError::Corrupt(_) => JournalErrorKind::Corrupt,
             DurableError::Journal(inner) => return inner.clone(),
+            DurableError::Poisoned(_) => JournalErrorKind::Closed,
             DurableError::Storage(_) | DurableError::Database(_) => JournalErrorKind::Io,
         };
         JournalError::new(kind, error.to_string())

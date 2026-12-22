@@ -238,9 +238,8 @@ impl Store {
     /// Fails if an earlier transaction could not be rolled back.
     fn check_not_poisoned(&self) -> Result<(), DurableError> {
         if self.poisoned.load(Ordering::SeqCst) {
-            return Err(DurableError::Database(
-                "the journal is poisoned: an earlier transaction could not be rolled back"
-                    .to_string(),
+            return Err(DurableError::Poisoned(
+                "an earlier transaction could not be rolled back".to_string(),
             ));
         }
         Ok(())
@@ -313,8 +312,8 @@ impl Store {
                 Ok(()) => Err(error),
                 Err(rollback) => {
                     self.poisoned.store(true, Ordering::SeqCst);
-                    Err(DurableError::Database(format!(
-                        "{error}; and the rollback failed, so the journal is poisoned: {rollback}"
+                    Err(DurableError::Poisoned(format!(
+                        "{error}; and the rollback failed: {rollback}"
                     )))
                 }
             },
@@ -441,6 +440,12 @@ impl Store {
                     vec![text(&encoded), blob(encoded.as_bytes())],
                 )
             }
+            // `JournalRecord` is non-exhaustive: a newer SDK may send a record that this crate
+            // does not know. Closed keeps the apprentice from retrying it.
+            _ => Err(DurableError::Journal(JournalError::new(
+                JournalErrorKind::Closed,
+                "this journal cannot store a record that it does not know",
+            ))),
         }
     }
 }
@@ -584,7 +589,23 @@ mod tests {
     }
 
     fn is_poisoned(error: &DurableError) -> bool {
-        matches!(error, DurableError::Database(why) if why.contains("poisoned"))
+        matches!(error, DurableError::Poisoned(_))
+    }
+
+    #[test]
+    fn a_poisoned_store_reports_an_error_that_is_not_retried() {
+        let (_dir, journal) = journal();
+        with_store(&journal, |store| {
+            fail_rollbacks(store, true);
+            let error = store
+                .transaction(|_| Err(corrupt("the work failed")))
+                .expect_err("the work failed");
+            assert_eq!(
+                JournalError::from(error).kind(),
+                JournalErrorKind::Closed,
+                "the apprentice retries only Io errors"
+            );
+        });
     }
 
     #[test]
