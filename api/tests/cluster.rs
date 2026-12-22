@@ -1133,20 +1133,25 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
     );
 }
 
-/// Publishes a `group.configured` event setting `key` on `node`'s group, which must be led by
-/// `node`.
-async fn configure(node: &EventSorcererNode, key: &str, value: &str) {
+/// A `group.configured` part that sets `key` to `value` for `group`.
+fn group_configured(group: Uuid, key: &str, value: &str) -> Part<'static> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
     headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
-    headers.push(bundle::ES_TOPIC, node.group_id.to_string());
+    headers.push(bundle::ES_TOPIC, group.to_string());
     headers.push(bundle::CONTENT_TYPE, "application/json");
+    Part::new(
+        headers,
+        group_config::GroupConfiguredBody::new(key, value).encode(),
+    )
+}
+
+/// Publishes a `group.configured` event setting `key` on `node`'s group, which must be led by
+/// `node`.
+async fn configure(node: &EventSorcererNode, key: &str, value: &str) {
     let response = node
-        .submit_bundle(Bundle::single(Part::new(
-            headers,
-            group_config::GroupConfiguredBody::new(key, value).encode(),
-        )))
+        .submit_bundle(Bundle::single(group_configured(node.group_id, key, value)))
         .await
         .expect("submit group.configured");
     assert_eq!(response.parts[0].outcome, Outcome::Applied);
@@ -2057,8 +2062,8 @@ async fn stopped_member_checkpoint(root: &Path, id: Uuid) -> (SnapshotMeta<Uuid,
 /// The state covers each kind that a checkpoint carries: events (with binary bodies and links),
 /// an expired event's tombstone, projection rows, a projection tombstone, a bypassed write (which
 /// is never logged), a projection type with no rows, `es.consumers`, the topic registry, group
-/// configuration, an ongoing chain purge and an ongoing TTL recalculation. No node here runs the
-/// TTL or purge loops, so the last two stay ongoing.
+/// configuration, retained unstored parts, an ongoing chain purge and an ongoing TTL
+/// recalculation. No node here runs the TTL or purge loops, so the last two stay ongoing.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2079,8 +2084,17 @@ async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
     let members = nodes.iter().collect::<Vec<_>>();
     let first_leader = bootstrap_group(&members).await;
 
-    // The registry and `widgets`. This must be the group's first application entry.
+    // The registry and `widgets`. This must be the group's first application entry, because only
+    // that entry may declare the topic registry (ADR 0013).
     declare_widgets_with_consensus(&first_leader.addr, "optional").await;
+    let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while members.iter().any(|n| applied(n) < applied(first_leader)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the followers never applied the declaration");
     let submit = |parts: Vec<Part<'static>>| {
         let members = &members;
         async move {
@@ -2094,6 +2108,13 @@ async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
         }
     };
     let control = |kind, body| topic_control(&first_leader.node, kind, body);
+    // From here on, each entry keeps the bytes of its parts that do not become events.
+    submit(vec![group_configured(
+        GROUP,
+        group_config::UNSTORED_PART_RETENTION_KEY,
+        "P30D",
+    )])
+    .await;
     submit(vec![
         control(
             topic::TOPIC_CREATED,
@@ -2204,15 +2225,10 @@ async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
         }),
     )])
     .await;
-    let mut configured = Headers::new();
-    configured.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
-    configured.push(bundle::ES_TTL, "null");
-    configured.push(bundle::ES_ID, Uuid::now_v7().to_string());
-    configured.push(bundle::ES_TOPIC, GROUP.to_string());
-    configured.push(bundle::CONTENT_TYPE, "application/json");
-    submit(vec![Part::new(
-        configured,
-        group_config::GroupConfiguredBody::new(group_config::GOVERNING_TTL_KEY, "P3650D").encode(),
+    submit(vec![group_configured(
+        GROUP,
+        group_config::GOVERNING_TTL_KEY,
+        "P3650D",
     )])
     .await;
 
@@ -2237,16 +2253,9 @@ async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
     .await
     .expect("the voters never purged their logs through the state");
 
-    let learner = spawn_node_as_with(
-        Uuid::now_v7(),
-        ports[3],
-        &roots[3],
-        "/raft",
-        None,
-        checkpoints,
-    )
-    .await
-    .expect("open the learner");
+    // The learner keeps the default checkpoint policy, which takes no checkpoint of its own in a
+    // log this short. A checkpoint that it reports therefore came from the leader.
+    let learner = spawn_node(ports[3], &roots[3], "/raft").await;
     assert_eq!(learner.node.metrics().last_log_index, None);
     assert_eq!(learner.node.read_events().await.expect("read"), vec![]);
 
@@ -2298,11 +2307,12 @@ async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
     );
     let config = leader.node.group_config().await.expect("config");
     assert!(config.contains_key(group_config::GOVERNING_TTL_KEY));
+    assert!(config.contains_key(group_config::UNSTORED_PART_RETENTION_KEY));
     assert_eq!(learner.node.group_config().await.expect("config"), config);
-    assert_eq!(
-        learner.node.projection_types().await.expect("types"),
-        leader.node.projection_types().await.expect("types")
-    );
+    let types = leader.node.projection_types().await.expect("types");
+    let gadgets = topic::ProjectionType::new("gadgets").expect("a valid name");
+    assert!(types.contains(&gadgets), "{types:?}");
+    assert_eq!(learner.node.projection_types().await.expect("types"), types);
     // Link edges are not in the stream: the install rebuilds them from the events.
     let chain_root = chain_root.to_string();
     let links = leader
@@ -2320,16 +2330,16 @@ async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
         links
     );
 
-    // Compare everything that is stored. The followers stop first: a leader without a quorum
-    // commits nothing more.
+    // Compare everything that a checkpoint stream carries. Link edges, the log and the vote are
+    // not in the stream. The followers stop first: a leader without a quorum commits nothing more.
     let (leader_id, learner_id) = (leader.id, learner.id);
-    let leader_root = &roots[nodes
+    let leader_at = nodes
         .iter()
         .position(|n| n.id == leader_id)
-        .expect("the leader is a voter")];
-    nodes.push(learner);
-    nodes.sort_by_key(|n| (n.id == leader_id, n.id == learner_id));
-    for n in nodes {
+        .expect("the leader is a voter");
+    let leader_root = &roots[leader_at];
+    let leader = nodes.remove(leader_at);
+    for n in nodes.into_iter().chain([learner, leader]) {
         n.kill().await;
         let _ = n.server.await;
     }
@@ -2358,7 +2368,8 @@ async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
         "es-meta-projection-type: es.consumers",
         "es-meta-projection-type: es.topics",
         "es-meta-projection-type: widgets",
-        "\"gadgets\"",
+        "es-meta-unstored-delete-after: ",
+        "es-meta-unstored-ranges: ",
     ] {
         assert!(contains(needle), "the checkpoint has no {needle}");
     }
