@@ -890,12 +890,12 @@ impl Apprentice {
     /// other refusal, and a rejection of the bundle by the group, releases them.
     ///
     /// With a [`Journal`], the events are in it before they are sent, and `send_events` returns
-    /// [`PublishError::Journal`], having sent nothing and released the events, if that write
-    /// fails. The write runs in a task that cancelling the send does not stop. A send that is
-    /// cancelled while it writes the journal leaves its events in the window, and they may or
-    /// may not be in the journal: if the write succeeds they are, and `drain` sends them
-    /// again; if it fails they are released from the window. `drain` does not take them before
-    /// the write has finished.
+    /// [`PublishError::Journal`], having sent nothing and released the events as if answered,
+    /// if that write fails: they can be evicted, and `drain` does not send them. The write runs
+    /// in a task that cancelling the send does not stop. A send that is cancelled while it
+    /// writes the journal leaves its events in the window, and they may or may not be in the
+    /// journal: if the write succeeds they are, and `drain` sends them again; if it fails they
+    /// are released as if answered. `drain` does not take them before the write has finished.
     pub async fn send_events(
         &self,
         group: GroupId,
@@ -2275,7 +2275,11 @@ mod tests {
                 .await;
             assert!(matches!(result, Err(PublishError::Journal(_))));
             assert!(server.try_recv().is_err(), "nothing was sent");
-            assert!(lock(&apprentice.window).entries.is_empty());
+            // Released as if answered: the event stays until room is needed, but no send waits
+            // on it and `drain` does not send it.
+            assert!(!has_unanswered(&apprentice));
+            apprentice.drain().await.expect("drained");
+            assert!(server.try_recv().is_err(), "drain sent nothing");
         }
 
         #[tokio::test]
@@ -2383,7 +2387,6 @@ mod tests {
             ));
             assert!(server.try_recv().is_err(), "nothing was sent");
             assert!(!has_unanswered(&apprentice));
-            assert!(lock(&apprentice.window).entries.is_empty());
         }
 
         #[tokio::test]
@@ -2420,7 +2423,7 @@ mod tests {
             sent.abort();
             let _ = sent.await;
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !lock(&apprentice.window).entries.is_empty() {
+                while has_unanswered(&apprentice) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -2490,10 +2493,12 @@ mod tests {
             apprentice.flush_journal().await.expect("nothing is left");
         }
 
-        /// A journal whose store is gone for good: every append fails with `Closed`.
+        /// A journal whose store is gone for good once `closed` is set: from then on every
+        /// append fails with `Closed`.
         #[derive(Default)]
         struct ClosedJournal {
             inner: MemoryJournal,
+            closed: std::sync::atomic::AtomicBool,
             appends: std::sync::atomic::AtomicUsize,
         }
 
@@ -2504,11 +2509,11 @@ mod tests {
 
             fn append(&self, record: JournalRecord) -> JournalFuture<'_, ()> {
                 Box::pin(async move {
-                    self.appends
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if matches!(record, JournalRecord::Group(_)) {
+                    if !self.closed.load(std::sync::atomic::Ordering::SeqCst) {
                         return self.inner.append(record).await;
                     }
+                    self.appends
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Err(JournalError::new(JournalErrorKind::Closed, "gone"))
                 })
             }
@@ -2522,11 +2527,15 @@ mod tests {
                 .apprentice_with_journal(3, journal.clone())
                 .await
                 .expect("made");
+            journal
+                .closed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             for bound in [4, 5, 6] {
                 apprentice.set_target_bound(bound);
             }
             apprentice.flush_journal().await.expect_err("dropped");
             let appends = journal.appends.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(appends, 3, "each record was tried once");
             // Each record was tried once, and none stays queued to be tried again.
             apprentice.flush_journal().await.expect("nothing is left");
             assert_eq!(
