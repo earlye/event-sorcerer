@@ -3,7 +3,7 @@
 ## Context
 
 Spun out of the 2026-12-22 grill of
-`issue-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`.
+`resolved-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`.
 That issue delivers only the backend read: `node.pending_scrub()` and
 `GET /cluster/{group}/pending-scrub`, answered by the member that receives
 the request. After a purge of leaked data, an operator needs to see in the
@@ -25,7 +25,7 @@ Observed on 2026-12-22, to be checked when this is picked up:
 
 ## Blocked by
 
-- `issue-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`
+- `resolved-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`
 
 ## Relevant files
 
