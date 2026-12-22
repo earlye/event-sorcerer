@@ -64,7 +64,11 @@ async fn server(answers: usize) -> (String, mpsc::UnboundedReceiver<Vec<u8>>) {
                     return;
                 };
                 while let Some(Ok(message)) = socket.next().await {
-                    let frame = message.into_data();
+                    // Close, ping and pong frames carry no publish. A close from an earlier
+                    // connection would otherwise arrive here as an empty frame.
+                    let Message::Binary(frame) = message else {
+                        continue;
+                    };
                     let n = answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if n < answers {
                         let _ = socket.send(Message::Binary(applied(&frame))).await;
