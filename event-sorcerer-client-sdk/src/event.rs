@@ -375,6 +375,51 @@ impl Publishable {
         })
     }
 
+    /// Every header of the event, as it is published.
+    #[cfg(feature = "apprentice")]
+    pub fn headers(&self) -> &Headers<'static> {
+        match self {
+            Publishable::System(event) => &event.headers,
+            Publishable::User(event) => &event.headers,
+        }
+    }
+
+    /// The event's payload.
+    #[cfg(feature = "apprentice")]
+    pub fn body(&self) -> &[u8] {
+        match self {
+            Publishable::System(event) => &event.body,
+            Publishable::User(event) => &event.body,
+        }
+    }
+
+    /// The event that has `headers` and `body`, such as [`Publishable::headers`] and
+    /// [`Publishable::body`] gave, to read a stored event back. `headers` must hold
+    /// `es-event-kind`, `es-id` and `es-topic`.
+    #[cfg(feature = "apprentice")]
+    pub fn from_parts(headers: Headers<'static>, body: Vec<u8>) -> Result<Publishable, String> {
+        let required = |name: &str| {
+            headers
+                .get(name)
+                .map(str::to_string)
+                .ok_or_else(|| format!("the headers have no {name}"))
+        };
+        let kind = required(wire::ES_EVENT_KIND)?;
+        let id = required(wire::ES_ID)?;
+        let id = Uuid::parse_str(&id).map_err(|_| format!("the es-id {id:?} is not a UUID"))?;
+        required(wire::ES_TOPIC)?;
+        let log = LogFields::default();
+        Ok(match SystemKind::parse(&kind) {
+            Some(system) => {
+                Publishable::System(LogEvent::delivered(system, id, headers, body, log))
+            }
+            None => {
+                let user = UserKind::new(kind.as_str()).unwrap_or_else(|_| UserKind::logged(kind));
+                Publishable::User(LogEvent::delivered(user, id, headers, body, log))
+            }
+        })
+    }
+
     /// The event as one part of a bundle.
     pub(crate) fn part(&self) -> Part<'_> {
         let (headers, body) = match self {

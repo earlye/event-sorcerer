@@ -19,6 +19,8 @@
 //! A background drain, and ack and nack as event builders, are tracked in
 //! `issues/issue-01a27d22-b84d-71af-b9e6-3f72eb6df661-apprentice-background-drain-and-ack-builders.md`.
 
+mod journal;
+
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -38,6 +40,8 @@ use event_sorcerer_wire::GroupId;
 use event_sorcerer_wire::PositionEntry;
 use futures::Stream;
 use futures::StreamExt;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::connection::notify_loop;
@@ -55,6 +59,15 @@ use crate::event::LogEvent;
 use crate::event::Publishable;
 use crate::kind::LogKind;
 use crate::protocol::Published;
+
+pub use journal::Journal;
+pub use journal::JournalEntry;
+pub use journal::JournalError;
+pub use journal::JournalFuture;
+pub use journal::JournalRecord;
+pub use journal::JournalState;
+pub use journal::JournalSubscription;
+pub use journal::MemoryJournal;
 
 /// Whose events an entry is, and so which cursors read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -180,6 +193,25 @@ impl<T: Clone> Window<T> {
             wakers: Vec::new(),
             released: Vec::new(),
         }
+    }
+
+    /// Puts back published events that the server had not answered, as ones that no send waits
+    /// on, and raises `next_counter` to at least the given one.
+    fn restore(&mut self, next_counter: u64, entries: impl IntoIterator<Item = (u64, T, u32)>) {
+        let mut entries: Vec<_> = entries.into_iter().collect();
+        entries.sort_by_key(|(counter, _, _)| *counter);
+        for (counter, item, unreadable) in entries {
+            self.entries.push_back(Entry {
+                counter,
+                source: Source::Published(Publication::Unanswered {
+                    in_flight: false,
+                    unreadable,
+                }),
+                item,
+            });
+            self.next_counter = self.next_counter.max(counter + 1);
+        }
+        self.next_counter = self.next_counter.max(next_counter);
     }
 
     /// Sets the bound that the window moves toward. A higher one applies at once; a lower one
@@ -337,7 +369,11 @@ impl<T: Clone> Window<T> {
     /// Ends a send of published events. An answered event can be evicted. An event whose answer
     /// was unreadable [`BAD_REPLY_LIMIT`] times is given up, and can be evicted too. Any other
     /// event can be sent again.
-    fn settle(&mut self, counters: &[u64], answer: Answer) {
+    ///
+    /// Returns what a journal should record of the change.
+    fn settle(&mut self, counters: &[u64], answer: Answer) -> Vec<JournalRecord> {
+        let mut released = Vec::new();
+        let mut unreadables = Vec::new();
         for entry in &mut self.entries {
             let counter = entry.counter;
             if !counters.contains(&counter) {
@@ -371,9 +407,21 @@ impl<T: Clone> Window<T> {
             };
             if answered {
                 *publication = Publication::Answered;
+                released.push(counter);
+            } else if answer == Answer::Unreadable {
+                if let Publication::Unanswered { unreadable, .. } = publication {
+                    unreadables.push(JournalRecord::Unreadable {
+                        counter,
+                        count: *unreadable,
+                    });
+                }
             }
         }
         self.wake();
+        if !released.is_empty() {
+            unreadables.push(JournalRecord::Released { counters: released });
+        }
+        unreadables
     }
 
     /// The published events that the server has not answered and that no send waits on, oldest
@@ -448,20 +496,61 @@ struct Unsent {
 
 type Shared = Arc<Mutex<Window<Stored>>>;
 
+/// What the writer task of a journal is asked to do.
+enum Write {
+    Record(JournalRecord),
+    /// Answers once every record that was queued before it has been written.
+    Flush(oneshot::Sender<()>),
+}
+
+/// An apprentice's journal, and the queue of its writer task. Removals and the like never wait
+/// for the journal, because they happen in `Drop` and `poll_next`, which cannot await.
+#[derive(Clone)]
+struct Journaling {
+    journal: Arc<dyn Journal>,
+    writer: mpsc::UnboundedSender<Write>,
+}
+
+impl Journaling {
+    /// Queues `record` for the writer task, without waiting.
+    fn write(&self, record: JournalRecord) {
+        let _ = self.writer.send(Write::Record(record));
+    }
+}
+
+/// Writes queued records, in order, until every sender is gone. A record that cannot be written
+/// is logged and dropped: the journal's failures must not stop the apprentice.
+async fn write_loop(journal: Arc<dyn Journal>, mut queue: mpsc::UnboundedReceiver<Write>) {
+    while let Some(write) = queue.recv().await {
+        match write {
+            Write::Record(record) => {
+                if let Err(error) = journal.append(record).await {
+                    tracing::warn!(%error, "the apprentice could not write a journal record");
+                }
+            }
+            Write::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
 /// One send of published events that waits for its answer. The events are marked in flight until
 /// it is dropped, so that no other send takes them, even if the future that holds it is
 /// cancelled.
 struct Flight {
     window: Shared,
+    journal: Option<Journaling>,
     counters: Vec<u64>,
     answer: Answer,
 }
 
 impl Flight {
     /// Guards `counters`, which are already marked in flight.
-    fn new(window: &Shared, counters: Vec<u64>) -> Flight {
+    fn new(window: &Shared, journal: &Option<Journaling>, counters: Vec<u64>) -> Flight {
         Flight {
             window: window.clone(),
+            journal: journal.clone(),
             counters,
             answer: Answer::None,
         }
@@ -488,7 +577,12 @@ impl Flight {
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        lock(&self.window).settle(&self.counters, self.answer);
+        let records = lock(&self.window).settle(&self.counters, self.answer);
+        if let Some(journal) = &self.journal {
+            for record in records {
+                journal.write(record);
+            }
+        }
     }
 }
 
@@ -547,7 +641,66 @@ impl Connection {
             connection: self.clone(),
             group: Uuid::now_v7(),
             window: Arc::new(Mutex::new(Window::new(target_bound))),
+            journal: None,
+            restored: Arc::new(Vec::new()),
         }
+    }
+
+    /// Makes a durable [`Apprentice`] on this connection, kept by `journal`.
+    ///
+    /// The apprentice takes from the journal its group id, its target bound, its position
+    /// counter and the events that the server had not answered when it last ran, which
+    /// [`Apprentice::drain`] sends again. A journal that holds nothing starts the apprentice
+    /// with a new group id and `target_bound`; a journal that holds a target bound overrides
+    /// `target_bound`. It must be called inside a tokio runtime, because it starts the task that
+    /// writes the journal. See [`Journal`] for what is kept and when it is written.
+    ///
+    /// The subscriptions that the journal holds are not made again: they are
+    /// [`Apprentice::restored_subscriptions`], for the caller to subscribe with.
+    pub async fn apprentice_with_journal(
+        &self,
+        target_bound: usize,
+        journal: Arc<dyn Journal>,
+    ) -> Result<Apprentice, JournalError> {
+        let state = journal.load().await?;
+        let group = match state.group {
+            Some(group) => group,
+            None => {
+                let group = Uuid::now_v7();
+                journal.append(JournalRecord::Group(group)).await?;
+                group
+            }
+        };
+        let target_bound = match state.target_bound {
+            Some(bound) => bound,
+            None => {
+                journal
+                    .append(JournalRecord::TargetBound(target_bound))
+                    .await?;
+                target_bound
+            }
+        };
+        let mut window = Window::new(target_bound);
+        window.restore(
+            state.next_counter,
+            state.unanswered.into_iter().map(|entry| {
+                let stored = Stored::Published {
+                    group: entry.group,
+                    bundle: entry.bundle,
+                    event: entry.event,
+                };
+                (entry.counter, stored, entry.unreadable)
+            }),
+        );
+        let (writer, queue) = mpsc::unbounded_channel();
+        tokio::spawn(write_loop(journal.clone(), queue));
+        Ok(Apprentice {
+            connection: self.clone(),
+            group,
+            window: Arc::new(Mutex::new(window)),
+            journal: Some(Journaling { journal, writer }),
+            restored: Arc::new(state.subscriptions),
+        })
     }
 }
 
@@ -559,11 +712,15 @@ pub struct Apprentice {
     connection: Connection,
     group: GroupId,
     window: Shared,
+    /// `None` for an ephemeral apprentice.
+    journal: Option<Journaling>,
+    restored: Arc<Vec<JournalSubscription>>,
 }
 
 impl Apprentice {
     /// The apprentice's own group id, a UUIDv7 made with it, which its `es-positions` entries
-    /// carry. It means nothing after the session.
+    /// carry. It means nothing after the session, unless the apprentice has a [`Journal`], which
+    /// keeps it.
     pub fn group_id(&self) -> GroupId {
         self.group
     }
@@ -583,6 +740,28 @@ impl Apprentice {
     /// [`Connection::apprentice`], a `target_bound` of 0 is raised to 1.
     pub fn set_target_bound(&self, target_bound: usize) {
         lock(&self.window).set_target_bound(target_bound);
+        if let Some(journal) = &self.journal {
+            journal.write(JournalRecord::TargetBound(target_bound.max(MIN_BOUND)));
+        }
+    }
+
+    /// The subscriptions that the journal held when this apprentice was made, for the caller to
+    /// subscribe with again. Empty for an ephemeral apprentice.
+    pub fn restored_subscriptions(&self) -> &[JournalSubscription] {
+        &self.restored
+    }
+
+    /// Waits until every journal record that was queued so far has been written. It does nothing
+    /// for an ephemeral apprentice. [`Apprentice::send_events`] does not need it; use it before
+    /// a clean shutdown, so that no removal is left unwritten.
+    pub async fn flush_journal(&self) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        let (done, flushed) = oneshot::channel();
+        if journal.writer.send(Write::Flush(done)).is_ok() {
+            let _ = flushed.await;
+        }
     }
 
     /// Publishes `events` to `group` as [`Connection::send_events`] does, after keeping them in
@@ -599,6 +778,11 @@ impl Apprentice {
     /// so the caller sees it, and a give-up is also logged as a warning. A refusal with
     /// `Internal` or `Unavailable` leaves the events in the window like a lost connection. Any
     /// other refusal, and a rejection of the bundle by the group, releases them.
+    ///
+    /// With a [`Journal`], the events are in it before they are sent, and `send_events` returns
+    /// [`PublishError::Journal`], having sent nothing and released the events, if that write
+    /// fails. A send that is cancelled while it writes the journal leaves its events in the
+    /// window but not in the journal.
     pub async fn send_events(
         &self,
         group: GroupId,
@@ -607,8 +791,15 @@ impl Apprentice {
         if events.is_empty() {
             return Err(PublishError::NoEvents);
         }
-        let (counters, positioned) = self.append(group, events)?;
-        let mut flight = Flight::new(&self.window, counters);
+        let (counters, positioned, record) = self.append(group, events)?;
+        let mut flight = Flight::new(&self.window, &self.journal, counters);
+        if let (Some(journal), Some(record)) = (&self.journal, record) {
+            if let Err(error) = journal.journal.append(record).await {
+                // Nothing was sent. Releasing the events keeps them from being sent undurably.
+                flight.answer = Answer::Answered;
+                return Err(PublishError::Journal(error));
+            }
+        }
         let answer = self.connection.send_events(group, positioned).await;
         flight.land(&answer);
         answer
@@ -647,7 +838,11 @@ impl Apprentice {
             .map(|unsent| {
                 let (counters, events): (Vec<u64>, Vec<Publishable>) =
                     unsent.events.into_iter().unzip();
-                (Flight::new(&self.window, counters), unsent.group, events)
+                (
+                    Flight::new(&self.window, &self.journal, counters),
+                    unsent.group,
+                    events,
+                )
             })
             .collect();
         for (flight, group, events) in &mut flights {
@@ -667,7 +862,7 @@ impl Apprentice {
         &self,
         group: GroupId,
         events: Vec<Publishable>,
-    ) -> Result<(Vec<u64>, Vec<Publishable>), PublishError> {
+    ) -> Result<(Vec<u64>, Vec<Publishable>, Option<JournalRecord>), PublishError> {
         let mut window = lock(&self.window);
         // The counters that the pushes below will give, in order, because the lock is held.
         let bundle = window.next_counter;
@@ -708,7 +903,21 @@ impl Apprentice {
             "the window gave counters that differ from the positions that were sent"
         );
         window.mark_in_flight(&counters);
-        Ok((counters, positioned))
+        let record = self.journal.as_ref().map(|_| JournalRecord::Published {
+            next_counter: window.next_counter,
+            entries: counters
+                .iter()
+                .zip(&positioned)
+                .map(|(&counter, event)| JournalEntry {
+                    counter,
+                    group,
+                    bundle,
+                    event: event.clone(),
+                    unreadable: 0,
+                })
+                .collect(),
+        });
+        Ok((counters, positioned, record))
     }
 
     /// Subscribes as [`Connection::subscribe`] does, through the window.
@@ -719,7 +928,18 @@ impl Apprentice {
         scope: impl Into<Scope>,
         options: SubscribeOptions,
     ) -> Result<ApprenticeSubscription, ConnectionError> {
-        let upstream = self.connection.subscribe(group, consumer, scope, options)?;
+        let scope = scope.into();
+        let upstream =
+            self.connection
+                .subscribe(group, consumer, scope.clone(), options.clone())?;
+        if let Some(journal) = &self.journal {
+            journal.write(JournalRecord::Subscribed(JournalSubscription {
+                group,
+                consumer,
+                scope,
+                options,
+            }));
+        }
         Ok(self.wrap(upstream))
     }
 
@@ -1797,6 +2017,58 @@ mod tests {
             }
             let mut cursor = apprentice.local_cursor();
             assert_eq!(cursor.pending(), Some(LocalItem::Lagged(1)));
+        }
+
+        #[tokio::test]
+        async fn an_apprentice_made_from_the_same_journal_keeps_what_the_server_did_not_answer() {
+            let journal = Arc::new(MemoryJournal::new());
+            let (connection, mut server) = Connection::fake();
+            let first = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made");
+            let sent = spawn_send(&first);
+            // Never answered: the apprentice is dropped with the event unanswered.
+            let _unanswered = next_publish(&mut server).await;
+            sent.abort();
+            let _ = sent.await;
+            let answered = spawn_send(&first);
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            answered.await.expect("joined").expect("published");
+            first.flush_journal().await;
+            let group = first.group_id();
+            drop(first);
+
+            let second = connection
+                .apprentice_with_journal(9, journal)
+                .await
+                .expect("made again");
+            assert_eq!(second.group_id(), group);
+            assert_eq!(second.target_bound(), 3);
+            assert!(has_unanswered(&second));
+            let drained = spawn_drain(&second);
+            let reply = next_publish(&mut server).await;
+            reply.send(answer()).expect("sent");
+            drained.await.expect("joined").expect("drained");
+            // The next position follows the two that were used.
+            let mut cursor = second.local_cursor();
+            let sent = spawn_send(&second);
+            next_publish(&mut server)
+                .await
+                .send(answer())
+                .expect("sent");
+            sent.await.expect("joined").expect("published");
+            let mut counters = Vec::new();
+            while let Some(item) = cursor.pending() {
+                if let LocalItem::Event { counter, .. } = item {
+                    counters.push(counter);
+                }
+            }
+            // Counter 1 was answered and evicted from the first window, so it is not restored.
+            assert_eq!(counters, vec![0, 2]);
         }
     }
 }

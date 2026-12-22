@@ -731,6 +731,10 @@ pub enum PublishError {
     /// apprentice cannot add its entry to it. Nothing was published or kept.
     #[cfg(feature = "apprentice")]
     MalformedPositions(String),
+    /// An apprentice's journal could not record the events, so nothing was published. The events
+    /// were released.
+    #[cfg(feature = "apprentice")]
+    Journal(crate::apprentice::JournalError),
 }
 
 impl fmt::Display for PublishError {
@@ -763,6 +767,8 @@ impl fmt::Display for PublishError {
             PublishError::MalformedPositions(why) => {
                 write!(f, "an event's es-positions header is malformed: {why}")
             }
+            #[cfg(feature = "apprentice")]
+            PublishError::Journal(error) => error.fmt(f),
         }
     }
 }
