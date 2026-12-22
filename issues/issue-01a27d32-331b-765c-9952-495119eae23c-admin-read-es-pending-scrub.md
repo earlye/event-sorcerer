@@ -30,9 +30,9 @@ the event log shows its length or contents.
   the last row returned, not a numeric offset, because the sweep deletes rows
   between pages.
 - Read-only. It does not scrub, retry or delete rows.
-- No authorization, like the neighbouring `/cluster` routes. That is
+- No authorization, like the neighbouring `/cluster` routes. Authorization is tracked in
   `issue-019f6762-413a-7493-9bfc-371804f6053a-minimal-admin-scoped-authz.md`.
-- No admin UI. That is
+- No admin UI. The admin UI is tracked in
   `issue-01a29ed2-7d76-7061-8859-56789e99ac85-admin-ui-pending-scrub-widget.md`.
 
 ## Relevant files

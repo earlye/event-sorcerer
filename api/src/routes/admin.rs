@@ -515,6 +515,7 @@ async fn eviction_cleanup(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PendingScrubQuery {
     after: Option<String>,
     length: Option<String>,
@@ -524,7 +525,8 @@ struct PendingScrubQuery {
 /// and `bytes_owed` over the whole of `es_pending_scrub`, and one page of `rows`, oldest log
 /// index first. `length` is the page length, 50 when absent. `next` is the `after` that reads the
 /// following page, or `null` when this page is the last or is empty. Each member answers for
-/// itself. A `length` or `after` that does not parse is a 400.
+/// itself. A `length` or `after` that does not parse, and any other
+/// query parameter, is a 400.
 async fn pending_scrub(
     GroupNode(node): GroupNode,
     Query(query): Query<PendingScrubQuery>,
@@ -535,7 +537,7 @@ async fn pending_scrub(
         .as_deref()
         .map(str::parse::<PendingScrubCursor>)
         .transpose()
-        .map_err(|e| bad_request(e.to_string()))?;
+        .map_err(|e| bad_request(format!("after: {e}")))?;
     let length = query
         .length
         .as_deref()

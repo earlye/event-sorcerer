@@ -71,11 +71,11 @@ const RECORD_HEADER: u64 = 16;
 /// How many bundles one run archives, at most.
 pub const DEFAULT_MAX_BUNDLES: u64 = 64;
 
-/// How many rows one page of [`read_pending_scrub`] holds when the caller gives no length.
+/// How many rows one page of `read_pending_scrub` holds when the caller gives no length.
 pub const DEFAULT_PENDING_SCRUB_LENGTH: u64 = 50;
 
-/// The engine's own row number, which makes the order of `es_pending_scrub` rows total: the table
-/// has no primary key and can hold the same range twice.
+/// The engine's own row number, which breaks ties in the ordering of `es_pending_scrub` rows: the
+/// table has no primary key and can hold the same range twice.
 const ROWID: Ident = Ident::from_static("rowid");
 
 /// What a member's `es_pending_scrub` holds: totals over the whole table, and one page of rows.
@@ -83,7 +83,7 @@ const ROWID: Ident = Ident::from_static("rowid");
 pub struct PendingScrub {
     /// How many rows the table holds.
     pub total_rows: u64,
-    /// The sum of `end - start` over every row. Ranges that overlap are counted once per row.
+    /// The sum of `end - start` over every row. Overlapping rows each add their own length.
     pub bytes_owed: u64,
     /// The page, oldest log index first.
     pub rows: Vec<PendingScrubRow>,
@@ -104,11 +104,11 @@ pub struct PendingScrubRow {
     pub end: u64,
     /// A pin on the bundle's hot file is making the sweep skip this row. `false` does not mean
     /// that the next sweep will remove the row; it can be stuck for another reason (see
-    /// [`sweep_pending`]).
+    /// `sweep_pending`).
     pub pinned: bool,
 }
 
-/// The position of a row in the order that [`read_pending_scrub`] pages through. It stays usable
+/// The position of a row in the order that `read_pending_scrub` pages through. It stays usable
 /// after the sweep has deleted the row. Its text form is `<log_index>:<rowid>`, which callers
 /// should treat as opaque.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,9 +481,30 @@ pub fn record_shreds(
     Ok(())
 }
 
+/// Is `file` the hot file of the bundle at `log_index`?
+fn is_hot_file(file: &str, log_index: u64) -> bool {
+    bundle_files::parse_file_name(file) == Some(log_index)
+}
+
+/// `(log_index, start, end)` of an `es_pending_scrub` row, or an error that names the log index
+/// when a number is negative or the range ends before it starts.
+fn checked_range(log_index: i64, start: i64, end: i64) -> Result<(u64, u64, u64), LimboError> {
+    match (
+        u64::try_from(log_index),
+        u64::try_from(start),
+        u64::try_from(end),
+    ) {
+        (Ok(log_index), Ok(start), Ok(end)) if start <= end => Ok((log_index, start, end)),
+        _ => Err(LimboError::InternalError(format!(
+            "es_pending_scrub: invalid row at log index {log_index}: range {start}..{end}"
+        ))),
+    }
+}
+
 /// The totals of `es_pending_scrub`, and at most `length` of its rows (by default
 /// [`DEFAULT_PENDING_SCRUB_LENGTH`]) after `after`, ordered by log index and then rowid. It
-/// changes nothing.
+/// changes nothing. A row with a negative number, or a range that ends before it starts, is an
+/// error.
 ///
 /// The totals and the page are separate statements. The caller's `conn` must keep the table from
 /// changing between them, as the guard of [`Handle::read`] does.
@@ -494,12 +515,13 @@ pub(crate) fn read_pending_scrub(
 ) -> Result<PendingScrub, LimboError> {
     let mut total_rows = 0;
     let mut bytes_owed = 0u64;
-    conn.select([RANGE_START, RANGE_END])
+    conn.select([LOG_INDEX, RANGE_START, RANGE_END])
         .from(ES_PENDING_SCRUB)
         .query(|row| {
+            let (_, start, end) =
+                checked_range(row.get::<i64>(0)?, row.get::<i64>(1)?, row.get::<i64>(2)?)?;
             total_rows += 1;
-            let len = row.get::<i64>(1)?.saturating_sub(row.get::<i64>(0)?);
-            bytes_owed = bytes_owed.saturating_add(len.max(0) as u64);
+            bytes_owed = bytes_owed.saturating_add(end - start);
             Ok(())
         })?;
 
@@ -523,28 +545,29 @@ pub(crate) fn read_pending_scrub(
                 rowid: row.get::<i64>(0)?,
                 log_index: row.get::<i64>(1)?,
             };
-            let log_index = cursor.log_index as u64;
+            let (log_index, start, end) =
+                checked_range(cursor.log_index, row.get::<i64>(3)?, row.get::<i64>(4)?)?;
             let file = row.get::<String>(2)?;
-            let pinned = bundle_files::parse_file_name(&file) == Some(log_index)
-                && conn.bundles().is_pinned(log_index);
+            let pinned = is_hot_file(&file, log_index) && conn.bundles().is_pinned(log_index);
             found.push((
                 cursor,
                 PendingScrubRow {
                     log_index,
                     file,
-                    start: row.get::<i64>(3)? as u64,
-                    end: row.get::<i64>(4)? as u64,
+                    start,
+                    end,
                     pinned,
                 },
             ));
             Ok(())
         })?;
 
-    let more = found.len() as u64 > length;
-    if more {
+    let next = if found.len() as u64 > length {
         found.pop();
-    }
-    let next = found.last().filter(|_| more).map(|(cursor, _)| *cursor);
+        found.last().map(|(cursor, _)| *cursor)
+    } else {
+        None
+    };
     Ok(PendingScrub {
         total_rows,
         bytes_owed,
@@ -562,7 +585,7 @@ pub fn clear_hot_pending(conn: &Conn) -> Result<(), LimboError> {
         .query(|row| {
             let log_index = row.get::<i64>(0)? as u64;
             let file = row.get::<String>(1)?;
-            if bundle_files::parse_file_name(&file) == Some(log_index) {
+            if is_hot_file(&file, log_index) {
                 hot.push((log_index, file));
             }
             Ok(())
@@ -843,7 +866,7 @@ pub(crate) fn sweep_pending(conn: &Conn) -> Result<u64, LimboError> {
     let mut written = 0;
     let mut done = Vec::new();
     for ((log_index, file), ranges) in &pending {
-        if bundle_files::parse_file_name(file) == Some(*log_index) {
+        if is_hot_file(file, *log_index) {
             if conn.bundles().is_pinned(*log_index) {
                 continue;
             }
@@ -1922,6 +1945,35 @@ mod tests {
         assert_eq!(flags(page(&db, None, None).await), [true, false, false]);
         drop(pin);
         assert_eq!(flags(page(&db, None, None).await), [false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn a_report_serializes_with_its_cursor_as_a_string() {
+        let (db, _dir) = open(None);
+        record(&db, 1, &[(0, 2), (3, 7)]).await;
+
+        let got = serde_json::to_value(page(&db, None, Some(1)).await).expect("serialize");
+        let next = got["next"].as_str().expect("next is a string").to_string();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "total_rows": 2,
+                "bytes_owed": 6,
+                "rows": [{
+                    "log_index": 1,
+                    "file": bundle_files::file_name(1),
+                    "start": 0,
+                    "end": 2,
+                    "pinned": false,
+                }],
+                "next": next,
+            })
+        );
+
+        let after = next.parse().expect("cursor");
+        let rest = page(&db, Some(after), Some(1)).await;
+        assert_eq!(positions(&rest), [(1, 3)]);
+        assert_eq!(rest.next, None);
     }
 
     #[test]
