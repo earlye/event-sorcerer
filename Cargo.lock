@@ -877,6 +877,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "event-sorcerer-client-sdk",
+ "event-sorcerer-wire",
  "futures",
  "serde_json",
  "tempfile",

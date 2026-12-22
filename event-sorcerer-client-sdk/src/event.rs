@@ -397,16 +397,16 @@ impl Publishable {
     /// [`Publishable::body`] gave, to read a stored event back. `headers` must hold
     /// `es-event-kind`, `es-id` and `es-topic`.
     #[cfg(feature = "apprentice")]
-    pub fn from_parts(headers: Headers<'static>, body: Vec<u8>) -> Result<Publishable, String> {
-        let required = |name: &str| {
+    pub fn from_parts(headers: Headers<'static>, body: Vec<u8>) -> Result<Publishable, PartsError> {
+        let required = |name: &'static str| {
             headers
                 .get(name)
                 .map(str::to_string)
-                .ok_or_else(|| format!("the headers have no {name}"))
+                .ok_or(PartsError::MissingHeader(name))
         };
         let kind = required(wire::ES_EVENT_KIND)?;
         let id = required(wire::ES_ID)?;
-        let id = Uuid::parse_str(&id).map_err(|_| format!("the es-id {id:?} is not a UUID"))?;
+        let id = Uuid::parse_str(&id).map_err(|_| PartsError::BadId(id))?;
         required(wire::ES_TOPIC)?;
         let log = LogFields::default();
         Ok(match SystemKind::parse(&kind) {
@@ -414,7 +414,7 @@ impl Publishable {
                 Publishable::System(LogEvent::delivered(system, id, headers, body, log))
             }
             None => {
-                let user = UserKind::new(kind.as_str()).unwrap_or_else(|_| UserKind::logged(kind));
+                let user = UserKind::new(kind).map_err(PartsError::BadKind)?;
                 Publishable::User(LogEvent::delivered(user, id, headers, body, log))
             }
         })
@@ -645,6 +645,32 @@ impl AckOrNack {
         builder.build().expect("an ack has its ttl").into()
     }
 }
+
+/// Why [`Publishable::from_parts`] could not make an event from stored headers.
+#[cfg(feature = "apprentice")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartsError {
+    /// The headers lack this required header.
+    MissingHeader(&'static str),
+    /// The `es-id` is not a UUID.
+    BadId(String),
+    /// The `es-event-kind` is not a kind that a user event can have.
+    BadKind(crate::kind::KindError),
+}
+
+#[cfg(feature = "apprentice")]
+impl fmt::Display for PartsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PartsError::MissingHeader(name) => write!(f, "the headers have no {name}"),
+            PartsError::BadId(id) => write!(f, "the es-id {id:?} is not a UUID"),
+            PartsError::BadKind(error) => write!(f, "the es-event-kind is bad: {error}"),
+        }
+    }
+}
+
+#[cfg(feature = "apprentice")]
+impl std::error::Error for PartsError {}
 
 #[cfg(test)]
 mod tests {

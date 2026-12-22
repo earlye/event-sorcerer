@@ -23,6 +23,7 @@ mod journal;
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::fmt;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::pin::Pin;
@@ -63,6 +64,7 @@ use crate::protocol::Published;
 pub use journal::Journal;
 pub use journal::JournalEntry;
 pub use journal::JournalError;
+pub use journal::JournalErrorKind;
 pub use journal::JournalFuture;
 pub use journal::JournalRecord;
 pub use journal::JournalState;
@@ -373,7 +375,7 @@ impl<T: Clone> Window<T> {
     /// Returns what a journal should record of the change.
     fn settle(&mut self, counters: &[u64], answer: Answer) -> Vec<JournalRecord> {
         let mut released = Vec::new();
-        let mut unreadables = Vec::new();
+        let mut records = Vec::new();
         for entry in &mut self.entries {
             let counter = entry.counter;
             if !counters.contains(&counter) {
@@ -410,7 +412,7 @@ impl<T: Clone> Window<T> {
                 released.push(counter);
             } else if answer == Answer::Unreadable {
                 if let Publication::Unanswered { unreadable, .. } = publication {
-                    unreadables.push(JournalRecord::Unreadable {
+                    records.push(JournalRecord::Unreadable {
                         counter,
                         count: *unreadable,
                     });
@@ -419,9 +421,9 @@ impl<T: Clone> Window<T> {
         }
         self.wake();
         if !released.is_empty() {
-            unreadables.push(JournalRecord::Released { counters: released });
+            records.push(JournalRecord::Released { counters: released });
         }
-        unreadables
+        records
     }
 
     /// The published events that the server has not answered and that no send waits on, oldest
@@ -508,8 +510,9 @@ type Shared = Arc<Mutex<Window<Stored>>>;
 /// What the writer task of a journal is asked to do.
 enum Write {
     Record(JournalRecord),
-    /// Answers once every record that was queued before it has been written.
-    Flush(oneshot::Sender<()>),
+    /// Answers once every record that was queued before it has been tried. The answer is an
+    /// error if a record is still unwritten.
+    Flush(oneshot::Sender<Result<(), JournalError>>),
 }
 
 /// An apprentice's journal, and the queue of its writer task. Removals and the like never wait
@@ -523,25 +526,82 @@ struct Journaling {
 impl Journaling {
     /// Queues `record` for the writer task, without waiting.
     fn write(&self, record: JournalRecord) {
-        let _ = self.writer.send(Write::Record(record));
+        let summary = record.summary();
+        if self.writer.send(Write::Record(record)).is_err() {
+            tracing::warn!(
+                record = %summary,
+                "the apprentice's journal writer has stopped, so a record was not written"
+            );
+        }
     }
 }
 
 /// Writes queued records, in order, until every sender is gone. A record that cannot be written
-/// is logged and dropped: the journal's failures must not stop the apprentice.
+/// stays at the head of a pending list, and is tried again before any record after it, whenever
+/// another record is queued and on every flush. A failure is logged and does not stop the
+/// apprentice.
 async fn write_loop(journal: Arc<dyn Journal>, mut queue: mpsc::UnboundedReceiver<Write>) {
+    let mut pending: VecDeque<JournalRecord> = VecDeque::new();
     while let Some(write) = queue.recv().await {
         match write {
             Write::Record(record) => {
-                if let Err(error) = journal.append(record).await {
-                    tracing::warn!(%error, "the apprentice could not write a journal record");
-                }
+                pending.push_back(record);
+                let _ = write_pending(journal.as_ref(), &mut pending).await;
             }
             Write::Flush(done) => {
-                let _ = done.send(());
+                let _ = done.send(write_pending(journal.as_ref(), &mut pending).await);
             }
         }
     }
+    let _ = write_pending(journal.as_ref(), &mut pending).await;
+}
+
+/// Writes `pending` in order, and stops at the first record that fails, leaving it and the ones
+/// after it in the list.
+async fn write_pending(
+    journal: &dyn Journal,
+    pending: &mut VecDeque<JournalRecord>,
+) -> Result<(), JournalError> {
+    while let Some(record) = pending.front() {
+        if let Err(error) = journal.append(record.clone()).await {
+            tracing::warn!(
+                %error,
+                record = %record.summary(),
+                unwritten = pending.len(),
+                "the apprentice could not write a journal record; it will be tried again"
+            );
+            return Err(error);
+        }
+        pending.pop_front();
+    }
+    Ok(())
+}
+
+/// Appends `record`, which holds the events that `flight` guards, in a task that stays alive if
+/// the caller is cancelled. The task owns `flight`, so the events stay in flight until the write
+/// has finished and `drain` cannot send them before they are in the journal. If the write fails,
+/// nothing was sent, so the events are released: sending them without a journal record would
+/// lose them in a crash.
+async fn append_to_journal(
+    journal: Arc<dyn Journal>,
+    record: JournalRecord,
+    mut flight: Flight,
+) -> Result<Flight, JournalError> {
+    let task = tokio::spawn(async move {
+        match journal.append(record).await {
+            Ok(()) => Ok(flight),
+            Err(error) => {
+                flight.release();
+                Err(error)
+            }
+        }
+    });
+    task.await.unwrap_or_else(|error| {
+        Err(JournalError::new(
+            JournalErrorKind::Closed,
+            format!("the journal task failed: {error}"),
+        ))
+    })
 }
 
 /// One send of published events that waits for its answer. The events are marked in flight until
@@ -556,13 +616,18 @@ struct Flight {
 
 impl Flight {
     /// Guards `counters`, which are already marked in flight.
-    fn new(window: &Shared, journal: &Option<Journaling>, counters: Vec<u64>) -> Flight {
+    fn new(window: &Shared, journal: Option<&Journaling>, counters: Vec<u64>) -> Flight {
         Flight {
             window: window.clone(),
-            journal: journal.clone(),
+            journal: journal.cloned(),
             counters,
             answer: Answer::None,
         }
+    }
+
+    /// Releases the events when the flight ends, as if the server had answered them.
+    fn release(&mut self) {
+        self.answer = Answer::Answered;
     }
 
     /// Records what the send got. A lost connection is not an answer: the publish may or may
@@ -728,8 +793,8 @@ pub struct Apprentice {
 
 impl Apprentice {
     /// The apprentice's own group id, a UUIDv7 made with it, which its `es-positions` entries
-    /// carry. It means nothing after the session, unless the apprentice has a [`Journal`], which
-    /// keeps it.
+    /// carry. Without a journal it means nothing after the process ends. With one, the journal
+    /// keeps it across restarts.
     pub fn group_id(&self) -> GroupId {
         self.group
     }
@@ -760,17 +825,29 @@ impl Apprentice {
         &self.restored
     }
 
-    /// Waits until every journal record that was queued so far has been written. It does nothing
-    /// for an ephemeral apprentice. [`Apprentice::send_events`] does not need it; use it before
-    /// a clean shutdown, so that no removal is left unwritten.
-    pub async fn flush_journal(&self) {
+    /// Waits until every journal record that was queued so far has been written, trying again
+    /// any that failed earlier. It returns the journal's error if a record still cannot be
+    /// written (the record stays queued, and the next flush tries it again), and a
+    /// [`JournalErrorKind::Closed`] error if the task that writes the journal has stopped. It
+    /// does nothing for an ephemeral apprentice. [`Apprentice::send_events`] and
+    /// [`Apprentice::subscribe`] do not need it; use it before a clean shutdown, so that no
+    /// removal is left unwritten.
+    pub async fn flush_journal(&self) -> Result<(), JournalError> {
         let Some(journal) = &self.journal else {
-            return;
+            return Ok(());
+        };
+        let closed = || {
+            JournalError::new(
+                JournalErrorKind::Closed,
+                "the task that writes the journal has stopped",
+            )
         };
         let (done, flushed) = oneshot::channel();
-        if journal.writer.send(Write::Flush(done)).is_ok() {
-            let _ = flushed.await;
-        }
+        journal
+            .writer
+            .send(Write::Flush(done))
+            .map_err(|_| closed())?;
+        flushed.await.map_err(|_| closed())?
     }
 
     /// Publishes `events` to `group` as [`Connection::send_events`] does, after keeping them in
@@ -790,8 +867,11 @@ impl Apprentice {
     ///
     /// With a [`Journal`], the events are in it before they are sent, and `send_events` returns
     /// [`PublishError::Journal`], having sent nothing and released the events, if that write
-    /// fails. A send that is cancelled while it writes the journal leaves its events in the
-    /// window but not in the journal.
+    /// fails. The write runs in a task that cancelling the send does not stop. A send that is
+    /// cancelled while it writes the journal leaves its events in the window, and they may or
+    /// may not be in the journal: if the write succeeds they are, and `drain` sends them
+    /// again; if it fails they are released from the window. `drain` does not take them before
+    /// the write has finished.
     pub async fn send_events(
         &self,
         group: GroupId,
@@ -805,13 +885,11 @@ impl Apprentice {
             positioned,
             record,
         } = self.append(group, events)?;
-        let mut flight = Flight::new(&self.window, &self.journal, counters);
+        let mut flight = Flight::new(&self.window, self.journal.as_ref(), counters);
         if let (Some(journal), Some(record)) = (&self.journal, record) {
-            if let Err(error) = journal.journal.append(record).await {
-                // Nothing was sent. Releasing the events keeps them from being sent undurably.
-                flight.answer = Answer::Answered;
-                return Err(PublishError::Journal(error));
-            }
+            flight = append_to_journal(journal.journal.clone(), record, flight)
+                .await
+                .map_err(PublishError::Journal)?;
         }
         let answer = self.connection.send_events(group, positioned).await;
         flight.land(&answer);
@@ -852,7 +930,7 @@ impl Apprentice {
                 let (counters, events): (Vec<u64>, Vec<Publishable>) =
                     unsent.events.into_iter().unzip();
                 (
-                    Flight::new(&self.window, &self.journal, counters),
+                    Flight::new(&self.window, self.journal.as_ref(), counters),
                     unsent.group,
                     events,
                 )
@@ -934,25 +1012,37 @@ impl Apprentice {
     }
 
     /// Subscribes as [`Connection::subscribe`] does, through the window.
-    pub fn subscribe(
+    ///
+    /// With a [`Journal`], the subscription is in the journal before the subscribe is made, and
+    /// `subscribe` returns [`SubscribeError::Journal`], having subscribed nothing, if that write
+    /// fails. The journal keeps a subscription for [`Apprentice::restored_subscriptions`] for
+    /// good, so a caller should reuse its consumer ids across restarts, and subscribe again
+    /// from `restored_subscriptions`.
+    pub async fn subscribe(
         &self,
         group: GroupId,
         consumer: Uuid,
         scope: impl Into<Scope>,
         options: SubscribeOptions,
-    ) -> Result<ApprenticeSubscription, ConnectionError> {
+    ) -> Result<ApprenticeSubscription, SubscribeError> {
         let scope = scope.into();
-        let upstream =
-            self.connection
-                .subscribe(group, consumer, scope.clone(), options.clone())?;
         if let Some(journal) = &self.journal {
-            journal.write(JournalRecord::Subscribed(JournalSubscription {
+            let record = JournalRecord::Subscribed(JournalSubscription {
                 group,
                 consumer,
-                scope,
-                options,
-            }));
+                scope: scope.clone(),
+                options: options.clone(),
+            });
+            journal
+                .journal
+                .append(record)
+                .await
+                .map_err(SubscribeError::Journal)?;
         }
+        let upstream = self
+            .connection
+            .subscribe(group, consumer, scope, options)
+            .map_err(SubscribeError::Connection)?;
         Ok(self.wrap(upstream))
     }
 
@@ -986,6 +1076,26 @@ impl Apprentice {
         }
     }
 }
+
+/// Why [`Apprentice::subscribe`] failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubscribeError {
+    /// The connection was lost.
+    Connection(ConnectionError),
+    /// The apprentice's journal could not record the subscription, so nothing was subscribed.
+    Journal(JournalError),
+}
+
+impl fmt::Display for SubscribeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SubscribeError::Connection(error) => error.fmt(f),
+            SubscribeError::Journal(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SubscribeError {}
 
 /// What an [`ApprenticeSubscription`] yields.
 #[derive(Clone, Debug, PartialEq)]
@@ -1496,7 +1606,7 @@ mod tests {
         }
 
         /// Opens a subscription, and returns the way to deliver to it.
-        fn subscribe(
+        async fn subscribe(
             apprentice: &Apprentice,
             server: &mut Server,
         ) -> (ApprenticeSubscription, mpsc::UnboundedSender<Delivery>) {
@@ -1507,6 +1617,7 @@ mod tests {
                     "t",
                     SubscribeOptions::default(),
                 )
+                .await
                 .expect("subscribed");
             match server.try_recv().expect("a subscribe command") {
                 Command::Subscribe { deliveries, .. } => (subscription, deliveries),
@@ -1650,7 +1761,7 @@ mod tests {
         async fn a_subscription_yields_received_events_and_meta_events() {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(2);
-            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server).await;
             let received = built("t");
             deliveries
                 .send(Ok(Event::User(received.clone())))
@@ -1673,7 +1784,7 @@ mod tests {
         async fn a_full_window_holds_one_event_back_until_room_frees() {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(1);
-            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server).await;
             let sent = spawn_send(&apprentice);
             let reply = next_publish(&mut server).await;
 
@@ -1695,8 +1806,8 @@ mod tests {
         async fn a_full_window_does_not_hide_a_lost_connection_or_the_end() {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(1);
-            let (mut lost, lost_deliveries) = subscribe(&apprentice, &mut server);
-            let (mut ended, ended_deliveries) = subscribe(&apprentice, &mut server);
+            let (mut lost, lost_deliveries) = subscribe(&apprentice, &mut server).await;
+            let (mut ended, ended_deliveries) = subscribe(&apprentice, &mut server).await;
             let sent = spawn_send(&apprentice);
             let _reply = next_publish(&mut server).await;
 
@@ -1761,7 +1872,7 @@ mod tests {
         async fn a_subscription_that_waits_for_room_is_woken_when_an_answer_arrives() {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(1);
-            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server).await;
             let sent = spawn_send(&apprentice);
             let reply = next_publish(&mut server).await;
             let received = built("t");
@@ -1817,7 +1928,7 @@ mod tests {
         async fn pending_event_takes_an_event_without_waiting() {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(2);
-            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server).await;
             assert!(subscription.pending_event().is_none());
 
             let received = built("t");
@@ -1835,7 +1946,7 @@ mod tests {
         async fn notify_to_calls_back_through_the_window_until_the_end() {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(2);
-            let (subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let (subscription, deliveries) = subscribe(&apprentice, &mut server).await;
             let seen = Arc::new(Mutex::new(Vec::new()));
             let notifier = subscription.notify_to({
                 let seen = seen.clone();
@@ -1958,7 +2069,7 @@ mod tests {
             let (connection, mut server) = Connection::fake();
             let apprentice = connection.apprentice(1);
             let mut cursor = apprentice.local_cursor();
-            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server);
+            let (mut subscription, deliveries) = subscribe(&apprentice, &mut server).await;
             let sent = spawn_send(&apprentice);
             next_publish(&mut server)
                 .await
@@ -2041,7 +2152,7 @@ mod tests {
                 .await
                 .expect("made");
             let sent = spawn_send(&first);
-            // Never answered: the apprentice is dropped with the event unanswered.
+            // Never answered: the send is cancelled after the server has the event.
             let _unanswered = next_publish(&mut server).await;
             sent.abort();
             let _ = sent.await;
@@ -2051,7 +2162,7 @@ mod tests {
                 .send(answer())
                 .expect("sent");
             answered.await.expect("joined").expect("published");
-            first.flush_journal().await;
+            first.flush_journal().await.expect("flushed");
             let group = first.group_id();
             drop(first);
 
@@ -2080,8 +2191,171 @@ mod tests {
                     counters.push(counter);
                 }
             }
-            // Counter 1 was answered and evicted from the first window, so it is not restored.
+            // Counter 1 was answered and released in the journal, so it is not restored.
             assert_eq!(counters, vec![0, 2]);
+        }
+
+        /// A journal that fails `append` while `failing` is set, and that can be slowed.
+        #[derive(Default)]
+        struct FlakyJournal {
+            inner: MemoryJournal,
+            failing: std::sync::atomic::AtomicBool,
+            delay: Duration,
+        }
+
+        impl FlakyJournal {
+            fn fail(&self, failing: bool) {
+                self.failing
+                    .store(failing, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        impl Journal for FlakyJournal {
+            fn load(&self) -> JournalFuture<'_, JournalState> {
+                self.inner.load()
+            }
+
+            fn append(&self, record: JournalRecord) -> JournalFuture<'_, ()> {
+                Box::pin(async move {
+                    tokio::time::sleep(self.delay).await;
+                    if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(JournalError::new(JournalErrorKind::Io, "refused"));
+                    }
+                    self.inner.append(record).await
+                })
+            }
+        }
+
+        async fn flaky(connection: &Connection, journal: &Arc<FlakyJournal>) -> Apprentice {
+            connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made")
+        }
+
+        #[tokio::test]
+        async fn a_send_whose_journal_write_fails_sends_nothing_and_releases_its_events() {
+            let journal = Arc::new(FlakyJournal::default());
+            let (connection, mut server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            journal.fail(true);
+            let result = apprentice
+                .send_events(Uuid::nil(), vec![publishable("t")])
+                .await;
+            assert!(matches!(result, Err(PublishError::Journal(_))));
+            assert!(server.try_recv().is_err(), "nothing was sent");
+            assert!(lock(&apprentice.window).entries.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_answer_is_journaled_with_its_count() {
+            let journal = Arc::new(FlakyJournal::default());
+            let (connection, mut server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            let sent = spawn_send(&apprentice);
+            next_publish(&mut server)
+                .await
+                .send(Err(PublishError::BadReply("garbled".to_string())))
+                .expect("sent");
+            assert!(matches!(
+                sent.await.expect("joined"),
+                Err(PublishError::BadReply(_))
+            ));
+            apprentice.flush_journal().await.expect("flushed");
+            let state = journal.inner.state();
+            assert_eq!(state.unanswered.len(), 1);
+            assert_eq!(state.unanswered[0].unreadable, 1);
+        }
+
+        #[tokio::test]
+        async fn a_subscription_is_journaled_before_subscribe_returns_and_restored() {
+            let journal = Arc::new(FlakyJournal::default());
+            let (connection, mut server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            let consumer = Uuid::now_v7();
+            let _subscription = apprentice
+                .subscribe(Uuid::nil(), consumer, "t", SubscribeOptions::default())
+                .await
+                .expect("subscribed");
+            assert!(matches!(server.try_recv(), Ok(Command::Subscribe { .. })));
+            // No flush: the record was written before `subscribe` returned.
+            let restored = connection
+                .apprentice_with_journal(3, journal.clone())
+                .await
+                .expect("made again");
+            let [subscription] = restored.restored_subscriptions() else {
+                panic!("expected one restored subscription");
+            };
+            assert_eq!(subscription.consumer, consumer);
+            assert_eq!(subscription.scope, Scope::Topic("t".to_string()));
+        }
+
+        #[tokio::test]
+        async fn a_subscribe_whose_journal_write_fails_subscribes_nothing() {
+            let journal = Arc::new(FlakyJournal::default());
+            let (connection, mut server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            journal.fail(true);
+            let result = apprentice
+                .subscribe(
+                    Uuid::nil(),
+                    Uuid::now_v7(),
+                    "t",
+                    SubscribeOptions::default(),
+                )
+                .await;
+            assert!(matches!(result, Err(SubscribeError::Journal(_))));
+            assert!(server.try_recv().is_err(), "nothing was subscribed");
+        }
+
+        #[tokio::test]
+        async fn a_changed_target_bound_is_journaled() {
+            let journal = Arc::new(FlakyJournal::default());
+            let (connection, _server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            apprentice.set_target_bound(7);
+            apprentice.flush_journal().await.expect("flushed");
+            assert_eq!(journal.inner.state().target_bound, Some(7));
+        }
+
+        #[tokio::test]
+        async fn a_failed_record_is_reported_by_flush_and_written_by_a_later_one() {
+            let journal = Arc::new(FlakyJournal::default());
+            let (connection, _server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            journal.fail(true);
+            apprentice.set_target_bound(7);
+            let error = apprentice
+                .flush_journal()
+                .await
+                .expect_err("a failed write");
+            assert_eq!(error.kind(), JournalErrorKind::Io);
+            assert_eq!(journal.inner.state().target_bound, Some(3));
+            journal.fail(false);
+            apprentice.flush_journal().await.expect("written on retry");
+            assert_eq!(journal.inner.state().target_bound, Some(7));
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_send_still_journals_its_events_and_drain_waits_for_them() {
+            let journal = Arc::new(FlakyJournal {
+                delay: Duration::from_millis(150),
+                ..FlakyJournal::default()
+            });
+            let (connection, mut server) = Connection::fake();
+            let apprentice = flaky(&connection, &journal).await;
+            let sent = spawn_send(&apprentice);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sent.abort();
+            let _ = sent.await;
+            assert!(journal.inner.state().unanswered.is_empty());
+            // The write is still running, so the events are still in flight, and drain leaves
+            // them alone.
+            apprentice.drain().await.expect("drained");
+            assert!(server.try_recv().is_err(), "drain sent nothing");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(journal.inner.state().unanswered.len(), 1);
+            assert!(has_unanswered(&apprentice));
         }
     }
 }

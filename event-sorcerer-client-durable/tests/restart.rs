@@ -1,22 +1,54 @@
 //! Restart survival of the durable apprentice. The upstream is a WebSocket server that reads
-//! every frame and never answers, so a publish stays unanswered, and the test reads what the
-//! apprentice sent.
+//! every frame and, unless a test asks it to answer, never answers, so a publish stays
+//! unanswered, and the test reads what the apprentice sent.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use es::Journal as _;
 use event_sorcerer_client_durable::open_apprentice;
+use event_sorcerer_client_durable::DurableError;
 use event_sorcerer_client_durable::TursoJournal;
 use event_sorcerer_client_sdk as es;
+use event_sorcerer_wire as wire;
+use event_sorcerer_wire::socket;
+use futures::SinkExt;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Accepts WebSocket connections and forwards every frame to the returned queue.
+/// Accepts WebSocket connections and forwards every frame to the returned queue. It never
+/// answers.
 async fn silent_server() -> (String, mpsc::UnboundedReceiver<Vec<u8>>) {
+    server(0).await
+}
+
+/// The `published` answer to a publish document of one event, which reports it as applied.
+fn applied(publish: &[u8]) -> Vec<u8> {
+    let doc = wire::document::Document::parse(publish).expect("a publish document");
+    let text = |name: &str| doc.headers.get(name).expect(name).to_string();
+    let mut part = wire::Headers::new();
+    part.push(wire::ES_ID, text(wire::ES_ID));
+    part.push(wire::ES_OUTCOME, "applied");
+    let (content_type, body) = wire::encode_mixed(&[wire::Part::new(part, &b""[..])]);
+    let mut headers = wire::Headers::new();
+    headers.push(wire::CONTENT_TYPE, content_type);
+    let mut meta = wire::Headers::new();
+    meta.push(socket::OP, socket::OP_PUBLISHED);
+    meta.push(socket::REQ, text(socket::REQ));
+    meta.push(socket::GROUP, text(socket::GROUP));
+    let mut out = Vec::new();
+    wire::document::write_document(&mut out, &headers, &meta, &body);
+    out
+}
+
+/// Like [`silent_server`], but it answers the first `answers` frames, which must be publishes
+/// of one event each, as applied.
+async fn server(answers: usize) -> (String, mpsc::UnboundedReceiver<Vec<u8>>) {
+    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("ws://{}", listener.local_addr().expect("address"));
     let (frames, received) = mpsc::unbounded_channel();
@@ -26,12 +58,18 @@ async fn silent_server() -> (String, mpsc::UnboundedReceiver<Vec<u8>>) {
                 return;
             };
             let frames = frames.clone();
+            let answered = answered.clone();
             tokio::spawn(async move {
                 let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
                 while let Some(Ok(message)) = socket.next().await {
-                    let _ = frames.send(message.into_data());
+                    let frame = message.into_data();
+                    let n = answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n < answers {
+                        let _ = socket.send(Message::Binary(applied(&frame))).await;
+                    }
+                    let _ = frames.send(frame);
                 }
             });
         }
@@ -59,15 +97,29 @@ async fn next_frame(received: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> String {
     String::from_utf8_lossy(&frame).into_owned()
 }
 
-/// Sends one event, and gives up on it once the server has it, as a crash would.
+/// Sends one event, then drops the apprentice without waiting for an answer, as a crash would.
 async fn send_unanswered(
     apprentice: &es::Apprentice,
     received: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     to: es::GroupId,
     event: es::UserEvent,
 ) -> String {
+    send_bundle_unanswered(apprentice, received, to, vec![event]).await
+}
+
+/// Sends `events` in one call, then gives up on the answer once the server has them.
+async fn send_bundle_unanswered(
+    apprentice: &es::Apprentice,
+    received: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    to: es::GroupId,
+    events: Vec<es::UserEvent>,
+) -> String {
     let apprentice = apprentice.clone();
-    let sending = tokio::spawn(async move { apprentice.send_events(to, vec![event.into()]).await });
+    let sending = tokio::spawn(async move {
+        apprentice
+            .send_events(to, events.into_iter().map(Into::into).collect())
+            .await
+    });
     let frame = next_frame(received).await;
     sending.abort();
     let _ = sending.await;
@@ -108,7 +160,7 @@ async fn start(
 
 /// Ends a run: writes what is queued, drops the apprentice, and closes the journal.
 async fn stop(apprentice: es::Apprentice, journal: Arc<TursoJournal>) {
-    apprentice.flush_journal().await;
+    apprentice.flush_journal().await.expect("flushed");
     drop(apprentice);
     close(journal).await;
 }
@@ -205,6 +257,134 @@ async fn a_different_root_has_its_own_group_id() {
         .await
         .expect("two");
     assert_ne!(first.group_id(), second.group_id());
+}
+
+/// Opens the apprentice under `root` again, retrying while the previous one's writer task
+/// still holds the lock on the root.
+async fn reopen(connection: &es::Connection, root: &std::path::Path) -> es::Apprentice {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match open_apprentice(connection, root, 5).await {
+                Ok(apprentice) => return apprentice,
+                Err(DurableError::Storage(_)) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(other) => panic!("reopened: {other}"),
+            }
+        }
+    })
+    .await
+    .expect("the root is released")
+}
+
+#[tokio::test]
+async fn the_same_root_restores_the_same_group_id() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (url, _received) = silent_server().await;
+    let connection = es::connect(&url).await.expect("connected");
+    let first = open_apprentice(&connection, root.path(), 5)
+        .await
+        .expect("first");
+    let group = first.group_id();
+    first.flush_journal().await.expect("flushed");
+    drop(first);
+    let second = reopen(&connection, root.path()).await;
+    assert_eq!(second.group_id(), group);
+}
+
+#[tokio::test]
+async fn a_second_journal_on_a_held_root_is_refused() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let first = TursoJournal::open(root.path()).expect("first");
+    assert!(matches!(
+        TursoJournal::open(root.path()),
+        Err(DurableError::Storage(_))
+    ));
+    drop(first);
+    TursoJournal::open(root.path()).expect("the root is free again");
+}
+
+#[tokio::test]
+async fn an_answered_event_stays_gone_after_a_restart() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (url, mut received) = server(1).await;
+    let to = group();
+
+    let connection = es::connect(&url).await.expect("connected");
+    let (first, journal) = start(&connection, root.path(), 8).await;
+    first
+        .send_events(to, vec![built("orders").into()])
+        .await
+        .expect("answered");
+    next_frame(&mut received).await;
+    stop(first, journal).await;
+
+    let (second, journal) = start(&connection, root.path(), 8).await;
+    assert!(
+        journal.load().await.expect("loaded").unanswered.is_empty(),
+        "the release of the answered event was written"
+    );
+    second.drain().await.expect("nothing to drain");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), received.recv())
+            .await
+            .is_err(),
+        "drain sent nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_bundle_is_restored_in_order_and_sent_again_as_one_frame() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (url, mut received) = silent_server().await;
+    let to = group();
+    let (one, two) = (built("orders"), built("orders"));
+    let ids = (one.id().to_string(), two.id().to_string());
+
+    let connection = es::connect(&url).await.expect("connected");
+    let (first, journal) = start(&connection, root.path(), 8).await;
+    send_bundle_unanswered(&first, &mut received, to, vec![one, two]).await;
+    stop(first, journal).await;
+
+    let (second, _journal) = start(&connection, root.path(), 8).await;
+    let draining = {
+        let second = second.clone();
+        tokio::spawn(async move { second.drain().await })
+    };
+    let frame = next_frame(&mut received).await;
+    let at = |id: &str| {
+        frame
+            .find(id)
+            .unwrap_or_else(|| panic!("{id} is in {frame}"))
+    };
+    assert!(at(&ids.0) < at(&ids.1), "the events are in order: {frame}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), received.recv())
+            .await
+            .is_err(),
+        "the bundle went in one frame"
+    );
+    draining.abort();
+}
+
+#[tokio::test]
+async fn a_subscription_is_restored_after_a_restart() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (url, _received) = silent_server().await;
+    let connection = es::connect(&url).await.expect("connected");
+    let (first, journal) = start(&connection, root.path(), 8).await;
+    let consumer = uuid::Uuid::now_v7();
+    let _subscription = first
+        .subscribe(group(), consumer, "orders", es::SubscribeOptions::default())
+        .await
+        .expect("subscribed");
+    stop(first, journal).await;
+
+    let (second, _journal) = start(&connection, root.path(), 8).await;
+    let [restored] = second.restored_subscriptions() else {
+        panic!("one subscription is restored");
+    };
+    assert_eq!(restored.consumer, consumer);
 }
 
 #[tokio::test]

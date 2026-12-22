@@ -8,7 +8,10 @@
 //! positions, and sends its unanswered events again when [`Apprentice::drain`] runs.
 //!
 //! This crate is separate from `event-sorcerer-client-sdk` so that consumers of the thin client
-//! do not compile turso. See `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`.
+//! do not compile turso. A restarted apprentice does not subscribe again by itself: it reads
+//! [`Apprentice::restored_subscriptions`], and the caller subscribes with the same consumer ids.
+//! The journal keeps a subscription row for good, so a caller that makes a new consumer id on
+//! every start adds a row on every start; removing rows is tracked as a follow-up. See `docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`.
 
 mod error;
 mod store;
@@ -16,6 +19,8 @@ mod store;
 pub use error::DurableError;
 use event_sorcerer_client_sdk::Apprentice;
 use event_sorcerer_client_sdk::Connection;
+use event_sorcerer_client_sdk::JournalError;
+use event_sorcerer_client_sdk::JournalErrorKind;
 pub use store::TursoJournal;
 
 /// Opens (or creates) the journal under `storage_root`, and makes an [`Apprentice`] on
@@ -26,9 +31,17 @@ pub async fn open_apprentice(
     storage_root: impl AsRef<std::path::Path>,
     target_bound: usize,
 ) -> Result<Apprentice, DurableError> {
-    let journal = TursoJournal::open(storage_root)?;
+    let root = storage_root.as_ref().to_path_buf();
+    let journal = tokio::task::spawn_blocking(move || TursoJournal::open(root))
+        .await
+        .map_err(|e| {
+            DurableError::Journal(JournalError::new(
+                JournalErrorKind::Closed,
+                format!("the task that opens the journal failed: {e}"),
+            ))
+        })??;
     connection
         .apprentice_with_journal(target_bound, std::sync::Arc::new(journal))
         .await
-        .map_err(|e| DurableError::Journal(e.message().to_string()))
+        .map_err(DurableError::Journal)
 }

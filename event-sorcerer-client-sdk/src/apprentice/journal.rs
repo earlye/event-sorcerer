@@ -32,18 +32,36 @@ use crate::connection::Scope;
 use crate::connection::SubscribeOptions;
 use crate::event::Publishable;
 
-/// A journal operation that failed. It carries only text, so a journal for any store can return
-/// one.
+/// What kind of failure a [`JournalError`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalErrorKind {
+    /// Reading or writing the store failed.
+    Io,
+    /// The store holds a value that cannot be read back.
+    Corrupt,
+    /// The journal, or the task that writes it, is closed or has stopped.
+    Closed,
+}
+
+/// A journal operation that failed. It carries a kind and text, so a journal for any store can
+/// return one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalError {
+    kind: JournalErrorKind,
     message: String,
 }
 
 impl JournalError {
-    pub fn new(message: impl Into<String>) -> JournalError {
+    pub fn new(kind: JournalErrorKind, message: impl Into<String>) -> JournalError {
         JournalError {
+            kind,
             message: message.into(),
         }
+    }
+
+    /// What kind of failure it is.
+    pub fn kind(&self) -> JournalErrorKind {
+        self.kind
     }
 
     /// What went wrong.
@@ -97,7 +115,9 @@ pub struct JournalState {
     pub target_bound: Option<usize>,
     /// The counter that the next published event takes.
     pub next_counter: u64,
-    /// The published events that the server has not answered, oldest first.
+    /// The published events that the server has not answered, oldest first. The apprentice sorts
+    /// them by counter, and raises `next_counter` above the last of them, when it loads them, so
+    /// a journal need not enforce that.
     pub unanswered: Vec<JournalEntry>,
     /// The subscriptions that the apprentice was asked to make.
     pub subscriptions: Vec<JournalSubscription>,
@@ -115,18 +135,45 @@ pub enum JournalRecord {
         next_counter: u64,
         entries: Vec<JournalEntry>,
     },
-    /// The events with these counters were answered, or given up.
+    /// The events with these counters were answered, or given up. A counter that the journal
+    /// does not hold is ignored.
     Released { counters: Vec<u64> },
-    /// The event with this counter got `count` unreadable answers so far.
+    /// The event with this counter got `count` unreadable answers so far. A counter that the
+    /// journal does not hold is ignored.
     Unreadable { counter: u64, count: u32 },
     /// The apprentice was asked to subscribe. Recording the same subscription again changes
     /// nothing.
     Subscribed(JournalSubscription),
 }
 
+impl JournalRecord {
+    /// The variant and its counters, for a log line. It leaves out event contents.
+    pub(crate) fn summary(&self) -> String {
+        match self {
+            JournalRecord::Group(group) => format!("Group({group})"),
+            JournalRecord::TargetBound(bound) => format!("TargetBound({bound})"),
+            JournalRecord::Published {
+                next_counter,
+                entries,
+            } => {
+                let counters: Vec<u64> = entries.iter().map(|e| e.counter).collect();
+                format!("Published(next_counter {next_counter}, counters {counters:?})")
+            }
+            JournalRecord::Released { counters } => format!("Released(counters {counters:?})"),
+            JournalRecord::Unreadable { counter, count } => {
+                format!("Unreadable(counter {counter}, count {count})")
+            }
+            JournalRecord::Subscribed(subscription) => format!(
+                "Subscribed(group {}, consumer {})",
+                subscription.group, subscription.consumer
+            ),
+        }
+    }
+}
+
 impl JournalState {
     /// Applies `record`, as a journal that keeps this state in memory does.
-    pub fn apply(&mut self, record: JournalRecord) {
+    pub(crate) fn apply(&mut self, record: JournalRecord) {
         match record {
             JournalRecord::Group(group) => self.group = Some(group),
             JournalRecord::TargetBound(bound) => self.target_bound = Some(bound),
@@ -136,10 +183,14 @@ impl JournalState {
             } => {
                 self.next_counter = self.next_counter.max(next_counter);
                 for entry in entries {
-                    self.unanswered.retain(|e| e.counter != entry.counter);
-                    self.unanswered.push(entry);
+                    match self
+                        .unanswered
+                        .binary_search_by_key(&entry.counter, |e| e.counter)
+                    {
+                        Ok(at) => self.unanswered[at] = entry,
+                        Err(at) => self.unanswered.insert(at, entry),
+                    }
                 }
-                self.unanswered.sort_by_key(|e| e.counter);
             }
             JournalRecord::Released { counters } => {
                 self.unanswered.retain(|e| !counters.contains(&e.counter));

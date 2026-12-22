@@ -79,14 +79,17 @@
 //! the connection: it has no `es-positions` entry of the apprentice's and is not kept in the
 //! window. It keeps an in-memory, bounded **window** of the events that it published and
 //! received, and acts as a session-scoped single-voter group of its own, under a UUIDv7 group id
-//! that it mints when it is made. Nothing survives the process.
+//! that it mints when it is made. Made with `Connection::apprentice`, nothing survives the
+//! process. Made with `Connection::apprentice_with_journal`, the group id, the position counter and
+//! the published events that the server has not answered survive a restart, as the `Journal`
+//! records them.
 //!
 //! - Each window entry has a counter that only grows and is independent of the entry's place in
 //!   the window, so a position never repeats after an eviction.
 //! - Publishing appends to the window, then sends upstream. The event stays until the server
 //!   answers, never merely until it is sent. Each published event carries a real `es-positions`
 //!   entry (group, counter, part 0, topic, and both timestamps) that is valid for the session
-//!   only: nobody can resolve it, because the upstream never dials a client. A publish that
+//!   only, or with a journal across restarts. Nobody can resolve it, because the upstream never dials a client. A publish that
 //!   fails without an answer, or that the server refuses as `Internal` or `Unavailable`, leaves its events in the window, and `Apprentice::drain` sends
 //!   them again. `drain` leaves alone events that another send is still waiting on, so it does
 //!   not send a bundle twice at once. An event whose answer is unreadable three times is given
@@ -185,6 +188,8 @@ pub use apprentice::JournalEntry;
 #[cfg(feature = "apprentice")]
 pub use apprentice::JournalError;
 #[cfg(feature = "apprentice")]
+pub use apprentice::JournalErrorKind;
+#[cfg(feature = "apprentice")]
 pub use apprentice::JournalFuture;
 #[cfg(feature = "apprentice")]
 pub use apprentice::JournalRecord;
@@ -198,6 +203,8 @@ pub use apprentice::LocalCursor;
 pub use apprentice::LocalItem;
 #[cfg(feature = "apprentice")]
 pub use apprentice::MemoryJournal;
+#[cfg(feature = "apprentice")]
+pub use apprentice::SubscribeError;
 #[cfg(feature = "apprentice")]
 pub use apprentice::Windowed;
 pub use connection::check_instance_url;
@@ -224,6 +231,8 @@ pub use event::EventBuilder;
 pub use event::LogEvent;
 pub use event::MetaEvent;
 pub use event::MissingTtl;
+#[cfg(feature = "apprentice")]
+pub use event::PartsError;
 pub use event::Publishable;
 pub use event::ServerError;
 pub use event::SystemEvent;

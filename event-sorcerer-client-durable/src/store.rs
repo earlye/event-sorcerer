@@ -2,6 +2,8 @@
 
 use std::num::NonZero;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -11,6 +13,7 @@ use event_sorcerer_client_sdk::Headers;
 use event_sorcerer_client_sdk::Journal;
 use event_sorcerer_client_sdk::JournalEntry;
 use event_sorcerer_client_sdk::JournalError;
+use event_sorcerer_client_sdk::JournalErrorKind;
 use event_sorcerer_client_sdk::JournalFuture;
 use event_sorcerer_client_sdk::JournalRecord;
 use event_sorcerer_client_sdk::JournalState;
@@ -28,6 +31,9 @@ use crate::error::DurableError;
 
 /// The file under the storage root that holds the journal.
 const FILE_NAME: &str = "apprentice-journal.db";
+
+/// The file under the storage root that a journal locks while it is open.
+const LOCK_NAME: &str = "apprentice-journal.lock";
 
 const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS journal_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)",
@@ -50,11 +56,38 @@ pub struct TursoJournal {
 
 impl TursoJournal {
     /// Opens the journal under `storage_root`, creating the directory and the tables if they do
-    /// not exist. Only one journal at a time should be open on a root.
+    /// not exist. It does blocking file I/O, so call it from `spawn_blocking` in async code, as
+    /// [`open_apprentice`](crate::open_apprentice) does.
+    ///
+    /// Only one journal at a time can be open on a root: the open takes an exclusive lock on a
+    /// lock file beside the database, and returns [`DurableError::Storage`] if another journal
+    /// holds it. The operating system releases the lock when the journal is dropped or the
+    /// process ends.
+    ///
+    /// The database opens with turso's default options, not the engine's
+    /// `OrphanWalPolicy::Discard`, which could throw away a committed WAL beside an empty file,
+    /// and would lose the first records of a new journal. The journal needs none of the
+    /// engine's per-connection settings, because it has no foreign keys and double-quotes no
+    /// name. `turso-conformance/tests/claim_committed_survives_unclean_stop.rs` checks that a
+    /// committed record survives a stop without a close, and that the default options open a
+    /// database that was stopped during a write.
     pub fn open(storage_root: impl AsRef<Path>) -> Result<TursoJournal, DurableError> {
         let root = storage_root.as_ref();
         std::fs::create_dir_all(root)
             .map_err(|e| DurableError::Storage(format!("{}: {e}", root.display())))?;
+        let lock_path = root.join(LOCK_NAME);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| DurableError::Storage(format!("{}: {e}", lock_path.display())))?;
+        lock.try_lock().map_err(|e| {
+            DurableError::Storage(format!(
+                "{} is held by another journal, or cannot be locked: {e}",
+                lock_path.display()
+            ))
+        })?;
         let path = root.join(FILE_NAME);
         let path = path.to_str().ok_or_else(|| {
             DurableError::Storage(format!("{} is not valid UTF-8", path.display()))
@@ -72,7 +105,12 @@ impl TursoJournal {
             conn.execute(statement)?;
         }
         Ok(TursoJournal {
-            store: Arc::new(Mutex::new(Store { _db: db, conn })),
+            store: Arc::new(Mutex::new(Store {
+                _db: db,
+                _lock: lock,
+                conn,
+                poisoned: AtomicBool::new(false),
+            })),
         })
     }
 
@@ -88,8 +126,13 @@ impl TursoJournal {
                 work(&store)
             })
             .await
-            .map_err(|e| JournalError::new(format!("the journal task failed: {e}")))?
-            .map_err(|e| JournalError::new(e.to_string()))
+            .map_err(|e| {
+                JournalError::new(
+                    JournalErrorKind::Closed,
+                    format!("the journal task failed: {e}"),
+                )
+            })?
+            .map_err(JournalError::from)
         })
     }
 }
@@ -106,7 +149,13 @@ impl Journal for TursoJournal {
 
 struct Store {
     _db: Arc<turso_core::Database>,
+    /// Holds the exclusive lock on the root until the store is dropped.
+    _lock: std::fs::File,
     conn: Arc<turso_core::Connection>,
+    /// Set when a transaction could not be rolled back, which leaves the connection inside it.
+    /// Every later call fails at once, because each `BEGIN` would fail anyway, or worse, a
+    /// statement would join the open transaction and never commit.
+    poisoned: AtomicBool,
 }
 
 /// A value that a row holds.
@@ -131,8 +180,28 @@ impl Cell {
     }
 }
 
+/// Rolls back a transaction when dropped while armed, which is when its work panicked.
+struct Rollback<'a> {
+    store: &'a Store,
+    armed: bool,
+}
+
+impl Drop for Rollback<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.store.conn.execute("ROLLBACK").is_err() {
+            self.store.poisoned.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 fn corrupt(why: impl std::fmt::Display) -> DurableError {
     DurableError::Corrupt(why.to_string())
+}
+
+fn int_u64(n: u64) -> Result<Value, DurableError> {
+    i64::try_from(n)
+        .map(int)
+        .map_err(|_| corrupt(format!("{n} does not fit a signed 64-bit integer")))
 }
 
 fn int(n: i64) -> Value {
@@ -148,13 +217,33 @@ fn text(s: &str) -> Value {
 }
 
 impl Store {
-    /// Runs one statement.
-    fn exec(&self, sql: &str, params: Vec<Value>) -> Result<(), DurableError> {
+    /// Prepares `sql` with `params` bound, in order, from parameter 1.
+    fn prepare(
+        &self,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> Result<turso_core::Statement, DurableError> {
         let mut statement = self.conn.prepare(sql)?;
         for (i, value) in params.into_iter().enumerate() {
             statement.bind_at(NonZero::new(i + 1).expect("one-based"), value)?;
         }
-        statement.run_ignore_rows()?;
+        Ok(statement)
+    }
+
+    /// Fails if an earlier transaction could not be rolled back.
+    fn check_not_poisoned(&self) -> Result<(), DurableError> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(DurableError::Database(
+                "the journal is poisoned: an earlier transaction could not be rolled back"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs one statement.
+    fn exec(&self, sql: &str, params: Vec<Value>) -> Result<(), DurableError> {
+        self.prepare(sql, params)?.run_ignore_rows()?;
         Ok(())
     }
 
@@ -165,10 +254,7 @@ impl Store {
         params: Vec<Value>,
         columns: usize,
     ) -> Result<Vec<Vec<Cell>>, DurableError> {
-        let mut statement = self.conn.prepare(sql)?;
-        for (i, value) in params.into_iter().enumerate() {
-            statement.bind_at(NonZero::new(i + 1).expect("one-based"), value)?;
-        }
+        let mut statement = self.prepare(sql, params)?;
         let mut rows = Vec::new();
         statement.run_with_row_callback(|row| {
             let mut cells = Vec::with_capacity(columns);
@@ -190,17 +276,33 @@ impl Store {
     }
 
     /// Runs `work` in one transaction, which commits only if `work` succeeds.
+    ///
+    /// If `work` or the commit fails and the rollback fails too, the connection may still be
+    /// inside the transaction. The store is then poisoned, and this returns an error that names
+    /// both failures. A panic in `work` rolls back the same way, from a guard.
     fn transaction(
         &self,
         work: impl FnOnce(&Store) -> Result<(), DurableError>,
     ) -> Result<(), DurableError> {
+        self.check_not_poisoned()?;
         self.conn.execute("BEGIN")?;
-        match work(self) {
-            Ok(()) => self.conn.execute("COMMIT").map_err(DurableError::from),
-            Err(error) => {
-                let _ = self.conn.execute("ROLLBACK");
-                Err(error)
-            }
+        let mut guard = Rollback {
+            store: self,
+            armed: true,
+        };
+        let outcome = work(self).and_then(|()| self.conn.execute("COMMIT").map_err(Into::into));
+        guard.armed = false;
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => match self.conn.execute("ROLLBACK") {
+                Ok(_) => Err(error),
+                Err(rollback) => {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                    Err(DurableError::Database(format!(
+                        "{error}; and the rollback failed, so the journal is poisoned: {rollback}"
+                    )))
+                }
+            },
         }
     }
 
@@ -235,6 +337,7 @@ impl Store {
     }
 
     fn load(&self) -> Result<JournalState, DurableError> {
+        self.check_not_poisoned()?;
         let group = self
             .meta(META_GROUP)?
             .map(|bytes| parse_uuid(&bytes))
@@ -269,6 +372,7 @@ impl Store {
     }
 
     fn apply(&self, record: JournalRecord) -> Result<(), DurableError> {
+        self.check_not_poisoned()?;
         match record {
             JournalRecord::Group(group) => self.set_meta(META_GROUP, group.to_string()),
             JournalRecord::TargetBound(bound) => {
@@ -290,9 +394,9 @@ impl Store {
                          bundle = excluded.bundle, headers = excluded.headers, \
                          body = excluded.body, unreadable = excluded.unreadable",
                         vec![
-                            int(entry.counter as i64),
+                            int_u64(entry.counter)?,
                             blob(entry.group.to_string()),
-                            int(entry.bundle as i64),
+                            int_u64(entry.bundle)?,
                             blob(encode_headers(entry.event.headers())),
                             blob(entry.event.body()),
                             int(i64::from(entry.unreadable)),
@@ -305,14 +409,14 @@ impl Store {
                 for counter in counters {
                     store.exec(
                         "DELETE FROM journal_published WHERE counter = ?1",
-                        vec![int(counter as i64)],
+                        vec![int_u64(counter)?],
                     )?;
                 }
                 Ok(())
             }),
             JournalRecord::Unreadable { counter, count } => self.exec(
                 "UPDATE journal_published SET unreadable = ?1 WHERE counter = ?2",
-                vec![int(i64::from(count)), int(counter as i64)],
+                vec![int(i64::from(count)), int_u64(counter)?],
             ),
             JournalRecord::Subscribed(subscription) => {
                 let encoded = encode_subscription(&subscription);
