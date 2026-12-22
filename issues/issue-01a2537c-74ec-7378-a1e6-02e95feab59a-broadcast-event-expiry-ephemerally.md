@@ -39,3 +39,9 @@ carries one.
 - `api/src/routes/ws.rs`: WebSocket subscribers
 - `docs/adr/0005-log-driven-ttl-eviction.md`
 - `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`
+
+## Grill Log
+
+### 2026-12-22
+
+- Q: Which member sends the broadcast? — A: Each member tells its own WebSocket subscribers when it applies the TTL chunk, best-effort. A lagging member announces late, and a member that catches up from a checkpoint announces nothing for the skipped chunks.
