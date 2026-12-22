@@ -407,7 +407,9 @@ impl Publishable {
         let kind = required(wire::ES_EVENT_KIND)?;
         let id = required(wire::ES_ID)?;
         let id = Uuid::parse_str(&id).map_err(|_| PartsError::BadId(id))?;
-        required(wire::ES_TOPIC)?;
+        headers
+            .get(wire::ES_TOPIC)
+            .ok_or(PartsError::MissingHeader(wire::ES_TOPIC))?;
         let log = LogFields::default();
         Ok(match SystemKind::parse(&kind) {
             Some(system) => {

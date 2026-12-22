@@ -4,9 +4,10 @@
 //! [`Connection`] is the thin tier: the wire protocol and nothing more. It keeps no local log,
 //! supplies no `es-positions` entry of its own, and its publishes fail when the connection is
 //! down. With the `apprentice` cargo feature (on by default), `Connection::apprentice` makes an
-//! `Apprentice`, the ephemeral apprentice tier described under "Apprentice" below. The crate
-//! depends on `event-sorcerer-wire` for the codec, and never on the engine. This crate's
-//! documentation is the reference for its API; clients in other languages follow it.
+//! `Apprentice`, the apprentice tier described under "Apprentice" below, which is ephemeral by
+//! default and durable when it is given a journal. The crate depends on `event-sorcerer-wire`
+//! for the codec, and never on the engine. This crate's documentation is the reference for its
+//! API; clients in other languages follow it.
 //!
 //! # Connecting
 //!
@@ -72,25 +73,27 @@
 //!
 //! # Apprentice
 //!
-//! An `Apprentice` (feature `apprentice`) has the same `send_events`, `subscribe` and
-//! `subscribe_rows` as [`Connection`], and the caller picks the tier by which one it builds. Its
+//! An `Apprentice` (feature `apprentice`) has the same `send_events` and `subscribe_rows` as
+//! [`Connection`]. Its `subscribe` is async and fails with `SubscribeError`, where
+//! `Connection::subscribe` is synchronous. The caller picks the tier by which one it builds. Its
 //! subscriptions read as a [`futures::Stream`], by `pending_event`, or by `notify_to`, all through
 //! the window, and have `ack` and `nack`. An ack or nack, with its follow-on events, goes straight to
 //! the connection: it has no `es-positions` entry of the apprentice's and is not kept in the
 //! window. It keeps an in-memory, bounded **window** of the events that it published and
-//! received, and acts as a session-scoped single-voter group of its own, under a UUIDv7 group id
-//! that it mints when it is made. Made with `Connection::apprentice`, nothing survives the
-//! process. Made with `Connection::apprentice_with_journal`, the group id, the position counter and
-//! the published events that the server has not answered survive a restart, as the `Journal`
-//! records them.
+//! received, and acts as a single-voter group of its own, under a UUIDv7 group id. Made with
+//! `Connection::apprentice`, it is ephemeral: it mints the group id when it is made, and nothing
+//! survives the process. Made with `Connection::apprentice_with_journal`, it is durable: the group
+//! id, the position counter and the published events that the server has not answered survive a
+//! restart, as the `Journal` records them.
 //!
 //! - Each window entry has a counter that only grows and is independent of the entry's place in
 //!   the window, so a position never repeats after an eviction.
 //! - Publishing appends to the window, then sends upstream. The event stays until the server
 //!   answers, never merely until it is sent. Each published event carries a real `es-positions`
 //!   entry (group, counter, part 0, topic, and both timestamps) that is valid for the session
-//!   only, or with a journal across restarts. Nobody can resolve it, because the upstream never dials a client. A publish that
-//!   fails without an answer, or that the server refuses as `Internal` or `Unavailable`, leaves its events in the window, and `Apprentice::drain` sends
+//!   only, or with a journal across restarts. Nobody can resolve it, because the upstream never
+//!   dials a client. A publish that fails without an answer, or that the server refuses as
+//!   `Internal` or `Unavailable`, leaves its events in the window, and `Apprentice::drain` sends
 //!   them again. `drain` leaves alone events that another send is still waiting on, so it does
 //!   not send a bundle twice at once. An event whose answer is unreadable three times is given
 //!   up and released as if answered, because sending again does not fix an answer that this

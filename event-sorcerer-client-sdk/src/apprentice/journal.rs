@@ -15,9 +15,14 @@
 //! Cursors, eviction counts, wakers and received events are not journaled. A received event is
 //! delivered again after a restart, because the consumer's position is on the server.
 //!
-//! [`Apprentice::send_events`](crate::Apprentice::send_events) returns `Ok` only after the
-//! record of its events is durable. Every other record is written afterwards, from a task of its
-//! own, so a crash can lose a removal and send an acked event again. Delivery is at least once.
+//! These records are awaited, so the call that makes them returns only after they are durable:
+//! the group id and the first target bound, which the constructor writes; each subscription,
+//! which [`Apprentice::subscribe`](crate::Apprentice::subscribe) writes; and the record of the
+//! events of each [`Apprentice::send_events`](crate::Apprentice::send_events), which it writes
+//! before it sends them. These records are queued and written afterwards, in order, by a task of
+//! the apprentice's own: `Released`, `Unreadable`, and the `TargetBound` that
+//! [`Apprentice::set_target_bound`](crate::Apprentice::set_target_bound) writes. So a crash can
+//! lose a removal and send an acked event again. Delivery is at least once.
 
 use std::fmt;
 use std::future::Future;
@@ -34,6 +39,7 @@ use crate::event::Publishable;
 
 /// What kind of failure a [`JournalError`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JournalErrorKind {
     /// Reading or writing the store failed.
     Io,
