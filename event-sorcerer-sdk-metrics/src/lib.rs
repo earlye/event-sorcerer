@@ -18,7 +18,10 @@
 //!   ([`health`] documents the rows). It needs the group's topic registry, and writes nothing
 //!   without it. The embedder decides where it runs: on any node whatever its role
 //!   ([`always`]), with a forwarder that reaches the leader, or only while its node leads
-//!   ([`while_leader`]). Several nodes may run it at once.
+//!   ([`while_leader`]). Several nodes may run it at once. It delivers verdicts to
+//!   [`HealthSink`]s: the in-group [`ProjectionSink`], a [`BroadcastSink`], or a [`ConsoleSink`]
+//!   ([`sink`]); a timer marks silent nodes down for the sinks that do not order by
+//!   `last_applied`.
 //!
 //! Neither the emitter nor the health projector writes anything until its node has applied the
 //! group's `bootstrapped` fact, which `apply()` records with the group's first application
@@ -32,6 +35,7 @@ pub mod emitter;
 pub mod forwarder;
 pub mod health;
 pub mod sample;
+pub mod sink;
 
 pub use emitter::spawn_emitter;
 pub use emitter::EmitterConfig;
@@ -45,8 +49,10 @@ pub use forwarder::NoLeader;
 pub use forwarder::LOCAL_TIMEOUT;
 pub use health::always;
 pub use health::spawn_health_projector;
+pub use health::spawn_health_projector_with_sinks;
 pub use health::while_leader;
 pub use health::ActivePredicate;
+pub use health::Clock;
 pub use health::Folded;
 pub use health::HealthConfig;
 pub use health::HealthFold;
@@ -54,7 +60,9 @@ pub use health::HealthProjectorHandle;
 pub use health::HealthRecord;
 pub use health::HealthRows;
 pub use health::NodeHealth;
+pub use health::ProjectionSink;
 pub use health::Status;
+pub use health::SystemClock;
 pub use health::DEFAULT_LAGGING_ENTRIES;
 pub use health::HEALTH_TOPIC;
 pub use sample::LeaderView;
@@ -66,3 +74,7 @@ pub use sample::Trigger;
 pub use sample::DEFAULT_SAMPLE_TTL;
 pub use sample::METRICS_SAMPLED;
 pub use sample::METRICS_TOPIC;
+pub use sink::BroadcastSink;
+pub use sink::ConsoleSink;
+pub use sink::HealthChange;
+pub use sink::HealthSink;

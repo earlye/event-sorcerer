@@ -78,6 +78,22 @@
 //! follower's writes are forwarded to the leader (see "Why several members can run it" above).
 //! Several nodes, or a follower and the leader, may run it at once.
 //!
+//! # Where the verdicts go, and the timer
+//!
+//! The projector delivers its verdicts to [`HealthSink`]s ([`crate::sink`]). [`ProjectionSink`]
+//! writes the `metrics.health` projection described above. Other sinks (a broadcast, the console
+//! or a file) receive only the nodes whose verdict changed, with a baseline per sink.
+//!
+//! A sample's `ingested_at` cannot make a node time out when no sample arrives at all, for example
+//! when the projector outlives the leader of the group it reads. So the fold also records, on a
+//! monotonic clock, when it folded each node's sample, and a timer re-judges on an interval: a
+//! node that the projector has not heard from within `stale_after` is `Down`. The verdicts are
+//! therefore not a pure function of the log: a rebuild treats every sample as received now. The
+//! timer drives only sinks that do not order by `last_applied`, because the SDK's `source_index`
+//! guard would drop a write made at an unchanged `last_applied`. The in-group
+//! [`ProjectionSink`] is written when a sample arrives, or when a later raft apply makes it
+//! compare the fold with the rows again after a write; the timer never writes it.
+//!
 //! Each time it becomes active it rebuilds: it folds the whole `metrics.samples` topic, then
 //! compares the result with the rows. On every later change it folds the `metrics.samples` events
 //! past its cursor and compares again. Its cursor is kept in memory only.
@@ -90,6 +106,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::Bundle;
@@ -104,9 +121,11 @@ use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::types::NodeId;
 use event_sorcerer_sdk::EventSorcererNode;
+use futures::future::BoxFuture;
 use openraft::RaftMetrics;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -116,6 +135,10 @@ use crate::sample::Role;
 use crate::sample::Sample;
 use crate::sample::METRICS_SAMPLED;
 use crate::sample::METRICS_TOPIC;
+use crate::sink::push_changes;
+use crate::sink::Baselines;
+use crate::sink::HealthSink;
+use crate::sink::SyncContext;
 use crate::MetricsForwarder;
 
 /// The projection type that holds one health row per node, in each group.
@@ -239,6 +262,21 @@ impl HealthConfig {
     }
 }
 
+/// A monotonic clock. The fold reads it when it folds a sample and when it judges; tests supply
+/// their own so that they need not sleep.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+/// The real monotonic clock.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 /// One folded sample, with the `es-id`, `ingested_at` and `delete_after` of the event that
 /// carried it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +287,8 @@ pub struct Folded {
     /// When storage may evict the event, in milliseconds since the Unix epoch on the leader's
     /// clock; `None` when it is never evicted.
     pub delete_after: Option<i64>,
+    /// When this projector folded the sample, on its own monotonic clock.
+    pub received: Instant,
 }
 
 impl Folded {
@@ -272,13 +312,21 @@ pub struct HealthFold {
     /// membership.
     removed: BTreeMap<NodeId, Uuid>,
     newest_at: Option<i64>,
+    clock: Arc<dyn Clock>,
 }
 
 impl HealthFold {
     pub fn new(group_id: GroupId, config: HealthConfig) -> Self {
+        Self::with_clock(group_id, config, Arc::new(SystemClock))
+    }
+
+    /// Like [`Self::new`], with `clock` supplying each sample's receipt time and the time that
+    /// [`Self::health`] judges against.
+    pub fn with_clock(group_id: GroupId, config: HealthConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             group_id,
             config,
+            clock,
             latest: BTreeMap::new(),
             leader: None,
             removed: BTreeMap::new(),
@@ -306,6 +354,7 @@ impl HealthFold {
             id,
             ingested_at,
             delete_after,
+            received: self.clock.now(),
         };
         let node_id = folded.sample.node_id;
         if folded.sample.leader_view.is_some()
@@ -372,16 +421,21 @@ impl HealthFold {
         &self.removed
     }
 
+    /// A sample is fresh when it is not older than `stale_after` measured against the newest
+    /// sample folded, and this fold received it no more than `stale_after` ago on its own clock.
     fn fresh(&self, folded: &Folded) -> bool {
         let age = self
             .newest_at
             .unwrap_or(folded.ingested_at)
             .saturating_sub(folded.ingested_at);
         age <= self.config.stale_after.as_millis() as i64
+            && self.clock.now().saturating_duration_since(folded.received)
+                <= self.config.stale_after
     }
 
     /// The health of every node that has reported, or that a fresh leader view names, except the
-    /// nodes in [`Self::removed`].
+    /// nodes in [`Self::removed`]. A sample that this fold received more than `stale_after` ago
+    /// on its own monotonic clock is not fresh either.
     ///
     /// With a fresh leader view, the leader's word decides: the leader itself is up, a node it
     /// reports down is down, a node too far behind is lagging, and a node it reports up is up. A
@@ -541,9 +595,11 @@ impl Drop for HealthProjectorHandle {
     }
 }
 
-/// Starts the health projector for `node`'s group. It reads through `node` and writes the
-/// `metrics.health` projection through `forwarder`, while `active` holds. Opt-in: nothing in the
-/// SDK calls this.
+/// Starts the health projector for `node`'s group, delivering to the `metrics.health` projection
+/// through `forwarder` (a [`ProjectionSink`]), while `active` holds. Opt-in: nothing in the SDK
+/// calls this.
+///
+/// It reads the `metrics.samples` topic whether or not the group's bootstrap declared health.
 ///
 /// It reads and writes nothing until `node` has applied its group's bootstrap fact
 /// ([`crate::bootstrap`]).
@@ -555,14 +611,44 @@ pub fn spawn_health_projector(
     config: HealthConfig,
     active: ActivePredicate,
 ) -> HealthProjectorHandle {
+    spawn_health_projector_with_sinks(
+        node,
+        config,
+        active,
+        vec![Arc::new(ProjectionSink::new(forwarder))],
+    )
+}
+
+/// Like [`spawn_health_projector`], delivering to `sinks` (see [`crate::sink`]). A sink that
+/// does not order by `last_applied` is also driven by the re-judge timer, so a node that goes
+/// silent is reported `Down` even when no sample arrives.
+pub fn spawn_health_projector_with_sinks(
+    node: Arc<EventSorcererNode>,
+    config: HealthConfig,
+    active: ActivePredicate,
+    sinks: Vec<Arc<dyn HealthSink>>,
+) -> HealthProjectorHandle {
     HealthProjectorHandle {
-        task: tokio::spawn(run(node, forwarder, config, active)),
+        task: tokio::spawn(run(node, sinks, config, active)),
     }
+}
+
+/// How often the timer re-judges: a third of `stale_after`, so that a silent node is reported
+/// within about a third of `stale_after` after it times out.
+fn rejudge_interval(config: HealthConfig) -> Duration {
+    (config.stale_after / 3).max(Duration::from_millis(100))
+}
+
+/// Milliseconds since the Unix epoch, for a sink's `at`.
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
 }
 
 async fn run(
     node: Arc<EventSorcererNode>,
-    forwarder: Arc<dyn MetricsForwarder>,
+    sinks: Vec<Arc<dyn HealthSink>>,
     config: HealthConfig,
     active: ActivePredicate,
 ) {
@@ -570,6 +656,9 @@ async fn run(
     if !wait_until_bootstrapped(&node, &mut watch, "health projector").await {
         return;
     }
+    let timer_driven = sinks.iter().any(|sink| !sink.orders_by_last_applied());
+    let mut tick = tokio::time::interval(rejudge_interval(config));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut follow: Option<Follow> = None;
     loop {
         let (is_active, applied, stopped) = {
@@ -585,35 +674,39 @@ async fn run(
             return;
         }
         if !is_active {
-            follow = None;
+            if follow.take().is_some() {
+                for sink in &sinks {
+                    sink.deactivated().await;
+                }
+            }
         } else {
-            let current = follow.get_or_insert_with(|| Follow::new(node.group_id, config));
+            let current =
+                follow.get_or_insert_with(|| Follow::new(node.group_id, config, sinks.len()));
             if current.applied != Some(applied) {
                 current.applied = Some(applied);
                 let source_index = applied.unwrap_or_default();
-                if let Err(e) = current
-                    .catch_up(&node, forwarder.as_ref(), source_index)
-                    .await
-                {
+                if let Err(e) = current.catch_up(&node, &sinks, source_index).await {
                     tracing::warn!(group = %node.group_id, error = format!("{e:#}"), "health projector failed to read; it will rebuild");
                     follow = None;
+                    for sink in &sinks {
+                        sink.deactivated().await;
+                    }
                 }
             }
+            if let Some(current) = follow.as_mut() {
+                current.push(&sinks).await;
+            }
         }
-        if watch.changed().await.is_err() {
-            tracing::info!(group = %node.group_id, "health projector stopping: raft stopped");
-            return;
+        tokio::select! {
+            changed = watch.changed() => {
+                if changed.is_err() {
+                    tracing::info!(group = %node.group_id, "health projector stopping: raft stopped");
+                    return;
+                }
+            }
+            _ = tick.tick(), if timer_driven => {}
         }
     }
-}
-
-/// Whether the `metrics.health` projection type is ready to write, as far as this activation knows.
-enum Declared {
-    /// Not checked yet, or the declaration has not landed yet.
-    Pending,
-    Ready(ProjectionType),
-    /// The group has no registry, or `metrics.health` is a plain topic. A warning has been logged.
-    Idle,
 }
 
 /// The projector's state while it is active. It starts empty and reads the `metrics.samples` topic
@@ -622,60 +715,157 @@ struct Follow {
     fold: HealthFold,
     /// The position of the last `metrics.samples` event read.
     metrics_cursor: Option<Position>,
-    declared: Declared,
     /// `last_applied` when the topics were last read; `Some(None)` for an empty log, `None`
     /// before the first read.
     applied: Option<Option<u64>>,
-    /// Whether the next catch-up compares the fold with the rows even when it folds no new
-    /// sample: true before the first comparison and after a comparison that wrote something, so
-    /// that a write that was refused or lost is checked again.
-    recheck: bool,
+    /// What each sink has accepted.
+    baselines: Baselines,
 }
 
 impl Follow {
-    fn new(group_id: GroupId, config: HealthConfig) -> Self {
+    fn new(group_id: GroupId, config: HealthConfig, sinks: usize) -> Self {
         Self {
             fold: HealthFold::new(group_id, config),
             metrics_cursor: None,
-            declared: Declared::Pending,
             applied: None,
-            recheck: true,
+            baselines: Baselines::new(sinks),
         }
     }
 
-    /// Makes sure that `metrics.health` is a projection type, then folds every `metrics.samples`
-    /// event past the cursor up to log index `source_index`, and writes the rows that changed,
-    /// each with `source_index`. Events past `source_index` are left for the next catch-up, so
-    /// that the rows written match the index stamped on them.
+    /// Folds every `metrics.samples` event past the cursor up to log index `source_index`, then
+    /// lets each sink that orders by `last_applied` bring its own state up to date, each write
+    /// with `source_index`. Events past `source_index` are left for the next catch-up, so that
+    /// the rows written match the index stamped on them.
     async fn catch_up(
         &mut self,
         node: &EventSorcererNode,
-        forwarder: &dyn MetricsForwarder,
+        sinks: &[Arc<dyn HealthSink>],
         source_index: u64,
     ) -> anyhow::Result<()> {
-        if let Declared::Pending = self.declared {
-            self.declared = declare(node, forwarder).await?;
-        }
-        let Declared::Ready(projection_type) = &self.declared else {
-            return Ok(());
-        };
-
         let fold = &mut self.fold;
         let mut folded = false;
         let each = |event: StoredEvent| folded |= fold_event(fold, &event);
         let read_page = |after| node.read_after(Some(METRICS_TOPIC), after, PAGE);
         self.metrics_cursor = read_all(read_page, self.metrics_cursor, source_index, each).await?;
-        if !(folded || self.recheck) || self.fold.newest_at().is_none() {
-            return Ok(());
-        }
-
-        let rows = read_rows(node, projection_type).await?;
-        let parts = self.fold.writes(&rows, source_index);
-        self.recheck = !parts.is_empty();
-        if !parts.is_empty() {
-            deliver(forwarder, Bundle::new(Headers::new(), parts), "health rows").await;
+        let ctx = SyncContext {
+            node,
+            fold: &self.fold,
+            source_index,
+            folded,
+        };
+        for sink in sinks.iter().filter(|sink| sink.orders_by_last_applied()) {
+            sink.sync(&ctx).await?;
         }
         Ok(())
+    }
+
+    /// Sends each sink that does not order by `last_applied` its changes since its baseline.
+    async fn push(&mut self, sinks: &[Arc<dyn HealthSink>]) {
+        if self.fold.newest_at().is_none() {
+            return;
+        }
+        push_changes(
+            sinks,
+            &mut self.baselines,
+            &self.fold.health(),
+            now_millis(),
+        )
+        .await;
+    }
+}
+
+/// Whether the `health` projection type is ready to write, as far as this activation knows.
+enum Declared {
+    /// Not checked yet, or the declaration has not landed yet.
+    Pending,
+    Ready(ProjectionType),
+    /// The group has no registry, or `health` is a plain topic. A warning has been logged.
+    Idle,
+}
+
+struct ProjectionState {
+    declared: Declared,
+    /// Whether the next sync compares the fold with the rows even when it folded no new sample:
+    /// true before the first comparison and after a comparison that wrote something, so that a
+    /// write that was refused or lost is checked again.
+    recheck: bool,
+}
+
+impl ProjectionState {
+    fn new() -> Self {
+        Self {
+            declared: Declared::Pending,
+            recheck: true,
+        }
+    }
+}
+
+/// The in-group sink: it writes the group's `health` projection through a [`MetricsForwarder`].
+///
+/// It reads the stored rows back as its own state, writes only rows that differ, and orders its
+/// writes by `last_applied` ([`HealthFold::writes`]). So the timer does not drive it, and it
+/// ignores [`HealthSink::apply`].
+pub struct ProjectionSink {
+    forwarder: Arc<dyn MetricsForwarder>,
+    state: Mutex<ProjectionState>,
+}
+
+impl ProjectionSink {
+    pub fn new(forwarder: Arc<dyn MetricsForwarder>) -> Self {
+        Self {
+            forwarder,
+            state: Mutex::new(ProjectionState::new()),
+        }
+    }
+}
+
+impl HealthSink for ProjectionSink {
+    fn orders_by_last_applied(&self) -> bool {
+        true
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _changes: &'a [crate::sink::HealthChange],
+        _at: i64,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Makes sure that `health` is a projection type, then writes the rows that differ from the
+    /// stored ones.
+    fn sync<'a>(&'a self, ctx: &'a SyncContext<'a>) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().await;
+            if let Declared::Pending = state.declared {
+                state.declared = declare(ctx.node, self.forwarder.as_ref()).await?;
+            }
+            let Declared::Ready(projection_type) = &state.declared else {
+                return Ok(());
+            };
+            if !(ctx.folded || state.recheck) || ctx.fold.newest_at().is_none() {
+                return Ok(());
+            }
+
+            let rows = read_rows(ctx.node, projection_type).await?;
+            let parts = ctx.fold.writes(&rows, ctx.source_index);
+            state.recheck = !parts.is_empty();
+            if !parts.is_empty() {
+                deliver(
+                    self.forwarder.as_ref(),
+                    Bundle::new(Headers::new(), parts),
+                    "health rows",
+                )
+                .await;
+            }
+            Ok(())
+        })
+    }
+
+    fn deactivated(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            *self.state.lock().await = ProjectionState::new();
+        })
     }
 }
 

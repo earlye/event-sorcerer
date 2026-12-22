@@ -106,6 +106,38 @@ The reasons:
   leadership harmless. The module doc of `event_sorcerer_sdk_metrics::health` ("Why several
   members can run it") gives the argument and its two short-lived gaps. A standalone
   executable that runs the projector through the client SDK is tracked separately.
+
+- **The projector delivers to sinks, and a local timer marks silent nodes down.** The projector
+  hands its verdicts to `HealthSink`s. A sink receives only the nodes whose health changed,
+  as `apply(changes, at)`, where each change holds the node, its old health and its new health.
+  The projector keeps one baseline per sink, the verdicts that the sink last accepted. A failed
+  delivery leaves the baseline unchanged. The projector retries on its next delivery attempt
+  (any raft metrics change, or the timer), and a retry sends the current verdicts' difference
+  from the baseline, which need not be the change that failed. Sinks
+  in `event-sorcerer-sdk-metrics`: `ProjectionSink` (the `health` projection described above,
+  which reads the stored rows as its own state), `BroadcastSink` (fans out to child sinks, with
+  one baseline per child, so that one failing child does not stop the others) and `ConsoleSink`
+  (stdout, stderr or a file). Datadog, Slack and PagerDuty sinks are not built.
+
+  A sample's `ingested_at` cannot make a node time out when no sample arrives, which can happen
+  to a projector that projects elsewhere and outlives the leader of the group it reads. So the
+  fold also records, on a monotonic clock, when it folded each node's sample (the clock is
+  injectable), and a timer re-judges every third of `stale_after`. A node that the projector has
+  not heard from within `stale_after` is `Down`. Local receipt time avoids clock skew between
+  nodes. The existing rule stays: a sample older than `stale_after`, measured against the newest
+  `ingested_at`, is still stale, so one node's fast clock cannot make the others stale.
+
+  The cost is that the verdicts are no longer a pure function of the log: a rebuild treats every
+  remaining sample as received now, and replaying the same log later can give different
+  verdicts. The SDK's projection write guard drops a write whose `source_index` does not exceed
+  the stored row's, and a timer re-judge runs at an unchanged `last_applied`. So a sink
+  declares whether it orders by `last_applied` (`orders_by_last_applied`), and the timer drives
+  only sinks that return false. `ProjectionSink` returns true, so the timer never writes it.
+  The `metrics.health` projection is written when a sample arrives, or when a later raft apply
+  makes the projector compare the fold with the rows again after a write (the recheck). A
+  stored verdict now also depends on local receipt time, not only on the log. Rejected: a synthetic index above `last_applied` (a
+  later real entry could carry a lower index and lose), bypassing the `source_index` guard,
+  and sending every sink the full verdict set so that each sink de-duplicates.
 - **A group that nothing has written to reports no metrics, by design.** A group initialized
   without a bootstrap bundle has no `bootstrapped` fact until its first write, so until then it
   has no samples and no health rows. Metrics are for monitoring and troubleshooting groups
