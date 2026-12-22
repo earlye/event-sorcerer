@@ -66,7 +66,3 @@ settled design, from the "Engine strategy" section of the
   for disaster recovery. Single-voter is the default, not an invariant, so
   the durable tier cannot assume "no RAFT protocol". (Open follow-up: is
   the DR replica a voter in the local group, or only a `remote=` target?)
-- Q: Does a DR replica need anything from the durable tier? — A: No. A
-  learner started in a remote DC and left to catch up already works with
-  `EventSorcererNode::add_learner` today. The durable tier does not need
-  DR-specific code; it must only not forbid multi-member groups.
