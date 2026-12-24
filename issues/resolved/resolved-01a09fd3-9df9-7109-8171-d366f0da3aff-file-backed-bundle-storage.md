@@ -76,7 +76,7 @@ become possible without a schema change.
 - `issue-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`
   — an out-of-band way for the admin UI to read the length and
   contents of `es_pending_scrub`.
-- `issue-01a27d32-331c-71c1-bdac-8f96ceb39e04-explode-compact-and-locator-table.md`
+- `resolved/resolved-01a27d32-331c-71c1-bdac-8f96ceb39e04-explode-compact-and-locator-table.md`
   — `explode()`, `compact()` and the locator table.
 - `issue-01a27d32-331d-7a9f-853c-31b80d54d033-file-backed-raft-log.md`
   — the RAFT log's payload in files, with hardlinks.

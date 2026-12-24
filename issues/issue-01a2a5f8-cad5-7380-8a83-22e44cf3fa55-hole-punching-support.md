@@ -3,7 +3,7 @@
 ## Context
 
 Raised on 2026-12-23 during the grill of
-`issue-01a27d32-331c-71c1-bdac-8f96ceb39e04-explode-compact-and-locator-table.md`.
+`resolved/resolved-01a27d32-331c-71c1-bdac-8f96ceb39e04-explode-compact-and-locator-table.md`.
 
 A purge overwrites a dead part of a bundle file with `SHRED_BYTE` (`0x55`), so the content
 is destroyed but the file keeps its full size on disk. Punching a hole (`fallocate` with
