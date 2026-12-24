@@ -20,10 +20,10 @@ A green test would also be green with the mechanism removed.
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-`jepsen/README.md` has a "Validation of the checks" section with deliberate bugs, and says that five of them test the checker and not the cluster's handling of retries. `just check-citations-selftest` is another example of a checked checker. No mutation testing of the Rust code was noticed.
+`jepsen/README.md` has a "Validation of the checks" section with deliberate bugs, and says that five of them test the checker and not the cluster's handling of retries. `just check-citations-selftest` also tests that a checker catches failures. No mutation testing of the Rust code was noticed.
 
 ## Relevant files
 
@@ -50,20 +50,21 @@ Add `docs/quality-assurance/tests-never-shown-able-to-fail.md` with a section th
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/tests-never-shown-able-to-fail.md`. Otherwise update that bullet.
+   `docs/quality-assurance/tests-never-shown-able-to-fail.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Safety tests are shown to fail when the mechanism that they guard is broken ([details](docs/quality-assurance/tests-never-shown-able-to-fail.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

@@ -20,8 +20,8 @@ Security exists on paper but the only working configuration turns it off.
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 Authorization of the event API is deferred: ADR 0024 says so for bypass, and the admin-scoped authz issue tracks the work. `es-admin-sdk/src/auth.rs` and `es-admin-service/src/tokens.rs` hold authentication for the admin UI; their behaviour was not examined here.
 
@@ -58,20 +58,21 @@ Add `docs/quality-assurance/authentication-unusable.md` with a section that expl
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/authentication-unusable.md`. Otherwise update that bullet.
+   `docs/quality-assurance/authentication-unusable.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Authentication can be configured as documented, and it rejects wrong credentials ([details](docs/quality-assurance/authentication-unusable.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

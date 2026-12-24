@@ -20,8 +20,8 @@ A misspelled name silently changes the result instead of failing.
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 This is partly by design here: entries are schemaless JSON, and the module docs of `event-sorcerer-query-graphql` say that a missing field makes a condition unknown, with warnings only for type mismatches. A misspelled field therefore appears to give an empty result with no message. Unknown operators are rejected. Unknown topics and projection types have their own rules (ADR 0017), not examined here.
 
@@ -56,20 +56,21 @@ Add `docs/quality-assurance/unknown-field-references-accepted.md` with a section
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/unknown-field-references-accepted.md`. Otherwise update that bullet.
+   `docs/quality-assurance/unknown-field-references-accepted.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] A reference to an unknown field, topic, type or operator is rejected or visibly reported ([details](docs/quality-assurance/unknown-field-references-accepted.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

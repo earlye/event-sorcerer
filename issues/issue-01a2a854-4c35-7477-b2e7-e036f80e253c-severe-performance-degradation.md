@@ -20,8 +20,8 @@ A safe setting is unusably slow, or cost grows with history until the service is
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 One connection and one mutex per member, a single log, and scans that may grow with retained events make this plausible. There is an open issue that the append-entries timeout ignores payload size. Degradation over time has not been measured.
 
@@ -56,20 +56,21 @@ Add `docs/quality-assurance/severe-performance-degradation.md` with a section th
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/severe-performance-degradation.md`. Otherwise update that bullet.
+   `docs/quality-assurance/severe-performance-degradation.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Latency and throughput stay bounded in every mode and as data accumulates ([details](docs/quality-assurance/severe-performance-degradation.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

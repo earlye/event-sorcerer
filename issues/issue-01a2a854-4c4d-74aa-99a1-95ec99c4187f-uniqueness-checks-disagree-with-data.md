@@ -20,14 +20,15 @@ The structure used to detect duplicates is stale or separate from the data, whic
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-ADR 0027 says that dedup is `ON CONFLICT (id) DO NOTHING` against the live rows. Once TTL or a purge removes an event, the same `es-id` may therefore be accepted again; whether that is intended is unverified. Tombstoned projection rows and resent bundles are related cases.
+Dedup matches any stored row, tombstones included (`event_store::contains`, ADR 0023). An id that expired by TTL therefore stays a duplicate until its tombstone is deleted, and an event that a chain purge evicts leaves no tombstone, so its id is free at once. Tombstoned projection rows and resent bundles are related cases.
 
 ## Relevant files
 
-- `docs/adr/0027-archived-bundle-bodies-are-member-local.md`
+- `docs/adr/0023-ttl-expiry-tombstones-an-event.md`
+- `event-sorcerer-sdk/src/storage/event_store.rs`
 - `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`
 - `event-sorcerer-sdk/src/storage/state_machine.rs`
 
@@ -58,20 +59,21 @@ Add `docs/quality-assurance/uniqueness-checks-disagree-with-data.md` with a sect
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/uniqueness-checks-disagree-with-data.md`. Otherwise update that bullet.
+   `docs/quality-assurance/uniqueness-checks-disagree-with-data.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Duplicate detection rejects exactly the duplicates of live data and nothing else ([details](docs/quality-assurance/uniqueness-checks-disagree-with-data.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

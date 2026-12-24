@@ -20,8 +20,8 @@ The write path finds a record by a different key or representation from the one 
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 The risk here is data that TTL eviction, chain purge, projection delete or cleanup cannot reach: ids or names with unusual characters, archived bundles (which `compact()` refuses), pending scrub entries that never complete, and consumer rows that nothing removes.
 
@@ -59,20 +59,21 @@ Add `docs/quality-assurance/records-cannot-be-updated-or-deleted.md` with a sect
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/records-cannot-be-updated-or-deleted.md`. Otherwise update that bullet.
+   `docs/quality-assurance/records-cannot-be-updated-or-deleted.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Every record that can be written can be updated, deleted or expired ([details](docs/quality-assurance/records-cannot-be-updated-or-deleted.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

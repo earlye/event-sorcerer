@@ -20,8 +20,8 @@ Within a single transaction or session, later results contradict earlier stateme
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 There are no multi-statement transactions. The analogues are reading after publishing on the same member, the positions in a publish response compared with a later read, a paged read that spans writes, and an apprentice that must show its own unsent events.
 
@@ -50,20 +50,21 @@ Add `docs/quality-assurance/internal-consistency-violations.md` with a section t
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/internal-consistency-violations.md`. Otherwise update that bullet.
+   `docs/quality-assurance/internal-consistency-violations.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Within one operation or session, reads reflect the client's own earlier actions ([details](docs/quality-assurance/internal-consistency-violations.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

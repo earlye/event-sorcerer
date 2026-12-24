@@ -20,10 +20,10 @@ A project cites formal methods, model checking or a proof as evidence of safety,
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-Searches of `README.md` and `vision.md` for "TLA" and "formal" found no formal-proof claim (not an exhaustive review). openraft is relied on for consensus, and ADR 0030 says that event-sorcerer has not written its own test that openraft calls `apply()` only for committed entries. Relying on an upstream library's correctness is the nearest form of this risk, which is a judgement and not a finding.
+Searches of `README.md` and `vision.md` for "TLA" and "formal" found no formal-proof claim (not an exhaustive review). openraft is relied on for consensus, and ADR 0030 says that event-sorcerer has not written its own test that openraft calls `apply()` only for committed entries. ADR 0030 also says that its Jepsen check detects a violation. The closest thing I see to this risk is relying on openraft being correct.
 
 ## Relevant files
 
@@ -38,7 +38,7 @@ Searches of `README.md` and `vision.md` for "TLA" and "formal" found no formal-p
 First check which of these already exist. Add the rest, or defer them as
 described under "Deferrals".
 
-- A repository check, run in CI, that fails when a tracked markdown file claims "formally verified", "formally proven" or "TLA+" about event-sorcerer without linking a specification file in the repository. Give the check a self-test with a fixture that must fail.
+- A repository check, run in CI, that fails when `README.md`, `vision.md` or a user-facing doc (not `issues/` or `docs/quality-assurance/`, which quote such claims) claims "formally verified", "formally proven" or "TLA+" about event-sorcerer without linking a specification file in the repository. Give the check a self-test with a fixture that must fail.
 - If a specification is ever added, run its model checker in CI and record which properties it checks and which code it abstracts.
 
 ### Documentation
@@ -51,20 +51,21 @@ Add `docs/quality-assurance/unsubstantiated-formal-proof-claim.md` with a sectio
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/unsubstantiated-formal-proof-claim.md`. Otherwise update that bullet.
+   `docs/quality-assurance/unsubstantiated-formal-proof-claim.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Claims of formal verification are backed by a published, checkable specification ([details](docs/quality-assurance/unsubstantiated-formal-proof-claim.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

@@ -20,10 +20,10 @@ A product says that it is compatible with a standard or supports a feature, and 
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-event-sorcerer claims a GraphQL subset (ADR 0028), a multiplexed WebSocket API (ADR 0012) and MIME bundles. `README.md` says that the query language is not wired into the endpoints, while a resolved issue (`wire-query-filter-into-endpoints`) suggests that it now is, so one of the two may be stale (unverified).
+event-sorcerer claims a GraphQL subset (ADR 0028), a multiplexed WebSocket API (ADR 0012) and MIME bundles. `README.md` says that the query language is not wired into the endpoints. That statement is stale: `api/src/main.rs` passes `default_query_language()` to the router, and the `query-graphql` feature behind it is on by default. Fix the README as part of this audit.
 
 ## Relevant files
 
@@ -58,20 +58,21 @@ Add `docs/quality-assurance/advertised-compatibility-not-supported.md` with a se
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/advertised-compatibility-not-supported.md`. Otherwise update that bullet.
+   `docs/quality-assurance/advertised-compatibility-not-supported.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Advertised compatibility and features are implemented, or rejected with a clear error ([details](docs/quality-assurance/advertised-compatibility-not-supported.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

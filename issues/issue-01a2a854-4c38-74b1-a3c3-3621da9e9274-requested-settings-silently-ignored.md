@@ -20,10 +20,10 @@ The caller asks for a behaviour, is told that the request succeeded, and does no
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-Unknown query operators are rejected, and `es-consensus` is refused where it does not apply (ADR 0024). Whether unknown `es-` headers, unknown JSON fields, unknown query parameters and unknown bootstrap fields are refused or ignored is unverified. Unrecognised headers may be kept on purpose, because bundles are stored as sent (ADR 0016).
+Unknown query operators are rejected, and `es-consensus` is refused where it does not apply (ADR 0024). Whether unknown `es-` headers, unknown JSON fields, unknown query parameters and unknown bootstrap fields are refused or ignored is unverified. Unrecognised headers may be kept on purpose, because the stored bundle keeps the client's headers (ADR 0016).
 
 ## Relevant files
 
@@ -51,20 +51,21 @@ Add `docs/quality-assurance/requested-settings-silently-ignored.md` with a secti
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/requested-settings-silently-ignored.md`. Otherwise update that bullet.
+   `docs/quality-assurance/requested-settings-silently-ignored.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] No request option, header or clause is accepted and then ignored ([details](docs/quality-assurance/requested-settings-silently-ignored.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

@@ -20,10 +20,10 @@ Mixed integer, float and decimal values are converted with loss or compared by r
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-The filter compares `serde_json::Number` values and offers `_max`, `_min`, `_sum` and `_avg`. Integers above 2 to the power 53, equality of integers and floats, and overflow of sums are the cases to check. Unverified.
+The filter compares `serde_json::Number` values and offers `_max`, `_min`, `_sum` and `_avg`. Integers above 2 to the power 53, equality of integers and floats, and overflow of sums are the cases to check. I have not checked any of these.
 
 ## Relevant files
 
@@ -55,20 +55,21 @@ Add `docs/quality-assurance/numeric-comparison-and-arithmetic-errors.md` with a 
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/numeric-comparison-and-arithmetic-errors.md`. Otherwise update that bullet.
+   `docs/quality-assurance/numeric-comparison-and-arithmetic-errors.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Numeric comparison and aggregation are exact, or their precision limits are documented and tested ([details](docs/quality-assurance/numeric-comparison-and-arithmetic-errors.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

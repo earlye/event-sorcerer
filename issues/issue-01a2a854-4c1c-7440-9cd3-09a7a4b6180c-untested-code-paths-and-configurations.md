@@ -20,10 +20,10 @@ A green run covers only the default path. Code that runs only for large data, ol
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-`jepsen/README.md` lists scenarios that have never been run (checkpoint catch-up, chain purge, five nodes in part) and says that the workload sets no TTLs and no durations; parts of that list may be out of date. Archive (ADR 0027), compaction packs (ADR 0032), checkpoints and apprentice tiers are paths that a short run may not reach.
+`jepsen/README.md` lists scenarios that have never been run (checkpoint catch-up, chain purge, five nodes in part) and says that the base workload sets no TTLs and no durations (the checkpoint scenarios set TTLs); parts of that list may be out of date. Archive (ADR 0027), compaction packs (ADR 0032), checkpoints and apprentice tiers are paths that a short run may not reach.
 
 ## Relevant files
 
@@ -58,20 +58,21 @@ Add `docs/quality-assurance/untested-code-paths-and-configurations.md` with a se
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/untested-code-paths-and-configurations.md`. Otherwise update that bullet.
+   `docs/quality-assurance/untested-code-paths-and-configurations.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Tests force every storage path, mode, interface and data encoding to run ([details](docs/quality-assurance/untested-code-paths-and-configurations.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

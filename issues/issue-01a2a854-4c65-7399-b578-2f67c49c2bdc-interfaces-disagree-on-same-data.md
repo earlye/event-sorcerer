@@ -20,10 +20,10 @@ Several front ends implement the same operation separately and drift apart.
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-Publish is available over HTTP, WebSocket and the embedded SDK. Reads go through HTTP history, subscriptions, the client SDK's apprentice tiers (which keep a local log) and the admin UI. ADR 0009 means that SDK `submit` skips checks that the `api` layer may add.
+Publish is available over HTTP, WebSocket and the embedded SDK. Reads go through HTTP history, subscriptions, the client SDK's apprentice tiers (which keep an in-memory window, plus a journal when one is configured) and the admin UI. ADR 0009 means that SDK `submit` skips checks that the `api` layer may add.
 
 ## Relevant files
 
@@ -58,20 +58,21 @@ Add `docs/quality-assurance/interfaces-disagree-on-same-data.md` with a section 
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/interfaces-disagree-on-same-data.md`. Otherwise update that bullet.
+   `docs/quality-assurance/interfaces-disagree-on-same-data.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Every interface and client returns the same data, types and errors ([details](docs/quality-assurance/interfaces-disagree-on-same-data.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

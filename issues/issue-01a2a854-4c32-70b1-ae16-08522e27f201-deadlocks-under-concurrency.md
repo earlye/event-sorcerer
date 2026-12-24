@@ -20,8 +20,8 @@ Lock or channel cycles leave requests, and sometimes the whole server, stuck.
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 According to the turso MVCC issue, reads and writes on a member (except the checkpoint view) take turns on one database connection behind one `tokio::sync::Mutex`. Apply, the evict loop, bypassed writes and subscriptions share it. A task that waits for that lock while holding it would hang. No such case is known.
 
@@ -58,20 +58,21 @@ Add `docs/quality-assurance/deadlocks-under-concurrency.md` with a section that 
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/deadlocks-under-concurrency.md`. Otherwise update that bullet.
+   `docs/quality-assurance/deadlocks-under-concurrency.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Concurrent requests always finish: there is no deadlock or permanent hang ([details](docs/quality-assurance/deadlocks-under-concurrency.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

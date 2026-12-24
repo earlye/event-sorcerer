@@ -20,10 +20,10 @@ Requests are served while recovery or replay is incomplete, or recovered in-memo
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-A restarted member continues from its last applied state and may replay part of the raft log. Whether it can answer local reads before it has re-applied everything that it showed before the crash bears on ADR 0030's promise that one client never sees data go backward. In-memory state is rebuilt at start. Unverified.
+A restarted member continues from its last applied state and may replay part of the raft log. Whether it can answer local reads before it has re-applied everything that it showed before the crash bears on ADR 0030's promise that one client never sees data go backward. In-memory state is rebuilt at start. I have not checked whether a member answers reads before replay finishes.
 
 ## Relevant files
 
@@ -45,7 +45,7 @@ First check which of these already exist. Add the rest, or defer them as
 described under "Deferrals".
 
 - Kill a member during heavy writes, restart it, and check that its first reads include everything that it had served before.
-- Extend the Jepsen checker to compare a member's reads before a kill with its reads right after restart.
+- The Jepsen backward-read check already compares one client's reads from one node, before and after a kill. Extend it to compare with reads by a new client right after restart.
 
 ### Documentation
 
@@ -57,20 +57,21 @@ Add `docs/quality-assurance/crash-recovery-serves-incomplete-state.md` with a se
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/crash-recovery-serves-incomplete-state.md`. Otherwise update that bullet.
+   `docs/quality-assurance/crash-recovery-serves-incomplete-state.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] A restarted node serves nothing until it has recovered everything that it had exposed ([details](docs/quality-assurance/crash-recovery-serves-incomplete-state.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

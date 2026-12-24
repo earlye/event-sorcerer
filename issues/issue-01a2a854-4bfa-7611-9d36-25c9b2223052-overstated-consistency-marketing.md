@@ -20,8 +20,8 @@ A short headline (ACID, strongly consistent, never loses data, exactly once, dur
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 `README.md` calls the project early and pre-release and tells readers not to rely on it for data that they cannot lose. `vision.md` describes an enterprise-grade, multi-region goal, which is not a claim about today. ADR 0030 states that no read promises linearizability. Claims such as "gap-free" and "idempotent" are listed in `jepsen/README.md` under "Claims it checks". Nobody has audited every claim against a test.
 
@@ -52,20 +52,21 @@ Add `docs/quality-assurance/overstated-consistency-marketing.md` with a section 
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/overstated-consistency-marketing.md`. Otherwise update that bullet.
+   `docs/quality-assurance/overstated-consistency-marketing.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Headline safety claims do not exceed the guarantees that tests demonstrate ([details](docs/quality-assurance/overstated-consistency-marketing.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

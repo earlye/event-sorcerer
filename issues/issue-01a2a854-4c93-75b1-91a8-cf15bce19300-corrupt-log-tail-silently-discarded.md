@@ -20,8 +20,8 @@ Recovery treats corruption in the middle of a log like a torn tail and continues
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
 State lives in turso database and WAL files, the raft log, bundle files and archive files. A quick read of `bundle_fs.rs` and a search for "checksum" found no checksum on bundle bytes, so a flipped bit in a body may be served unnoticed (unverified). What turso does with a bad WAL frame is unverified; a conformance claim could pin it.
 
@@ -45,7 +45,7 @@ Read them first, and link to their work rather than repeat it.
 First check which of these already exist. Add the rest, or defer them as
 described under "Deferrals".
 
-- Flip bits in and truncate each kind of file, in the middle and at the tail, then restart: the node must refuse to start or report an error and recover from a peer, and must never serve silently shortened or altered history.
+- Flip bits in and truncate each kind of file (the raft log is the `es_raft_log` table inside the group database), in the middle and at the tail, then restart: the node must refuse to start or report an error and recover from a peer, and must never serve silently shortened or altered history.
 - Add file corruption to the Jepsen nemesis, which `jepsen/README.md` says the test currently leaves out.
 
 ### Documentation
@@ -58,20 +58,21 @@ Add `docs/quality-assurance/corrupt-log-tail-silently-discarded.md` with a secti
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/corrupt-log-tail-silently-discarded.md`. Otherwise update that bullet.
+   `docs/quality-assurance/corrupt-log-tail-silently-discarded.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Detected corruption stops the node or is repaired from peers, and never silently drops acknowledged data ([details](docs/quality-assurance/corrupt-log-tail-silently-discarded.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 

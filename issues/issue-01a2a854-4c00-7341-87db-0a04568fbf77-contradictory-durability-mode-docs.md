@@ -20,16 +20,17 @@ The point at which a write is acknowledged, relative to fsync and replication, i
 
 ## How it could arise in event-sorcerer
 
-This comes from a brief look at the code and docs while filing the issue, not
-from an audit. Treat anything not described as seen as a guess.
+This comes from a quick look at the code and docs, not from an audit. Check each
+statement before relying on it.
 
-`vision.md` discusses durability tiers and `fsync` as a design question that is partly unbuilt. `bundle_fs.rs` calls `sync_all` on a bundle file and on its directory. Whether the turso database and the raft log are fsynced before an acknowledgement is unverified, and so is whether a member that loses un-fsynced writes can rejoin safely. The Jepsen harness kills processes, which does not drop the page cache, so it does not test power loss.
+`vision.md` discusses durability tiers and `fsync`. Parts of that design are not built. `bundle_fs.rs` calls `sync_all` on a bundle file and on its directory. The module comment in `event-sorcerer-sdk/src/storage/log.rs` says that turso defaults to `SyncMode::Full`, so a commit to the group database, which holds the raft log, is fsynced before the call returns. No test of that was seen. It is unverified whether a member that loses un-fsynced writes can rejoin safely. The Jepsen harness kills processes, which does not drop the page cache, so it does not test power loss.
 
 ## Relevant files
 
 - `event-sorcerer-sdk/src/storage/bundle_fs.rs`
 - `vision.md`
-- `turso-conformance/tests/claim_committed_survives_unclean_stop.rs`
+- `event-sorcerer-sdk/src/storage/log.rs`
+- `turso-conformance/tests/claim_committed_survives_unclean_stop.rs` (simulates a process stop, not the loss of unsynced writes)
 - `jepsen/README.md`
 
 ## Acceptance criteria
@@ -41,6 +42,7 @@ described under "Deferrals".
 
 - Add a power-loss fault to the Jepsen test (LazyFS or an equivalent) and run the lost-acknowledged-write check under it, including loss on every node at once.
 - Test the storage layer through fault-injecting file and turso IO that drops everything not yet synced, then reopen and check that acknowledged data is present.
+- Pin the `SyncMode::Full` default that `log.rs` relies on, with a power-loss test or a `turso-conformance` claim.
 - Document which fsyncs happen before each kind of acknowledgement.
 
 ### Documentation
@@ -53,20 +55,21 @@ Add `docs/quality-assurance/contradictory-durability-mode-docs.md` with a sectio
 
 ### Quality assurance checklist
 
-Do these steps idempotently, so that running them twice changes nothing:
+Running these steps twice must change nothing:
 
 1. Create `README-quality-assurance.md` at the repository root if it does not exist.
 2. Add the section `## Specific Quality Checks` to it if the section is missing.
 3. In that section, add the bullet below if no bullet links to
-   `docs/quality-assurance/contradictory-durability-mode-docs.md`. Otherwise update that bullet.
+   `docs/quality-assurance/contradictory-durability-mode-docs.md`. Otherwise update that bullet, without unticking a box
+   that is already `[x]` and still meets the rule below.
 
 ```md
 - [ ] Acknowledged writes survive power loss as documented, and the docs say what each acknowledgement means ([details](docs/quality-assurance/contradictory-durability-mode-docs.md))
 ```
 
-Mark it `- [x]` only when automated tests for this problem exist and have been
-seen to pass. Otherwise leave it `- [ ]`, and add to the bullet a link to the
-follow-up issue that tracks the gap.
+Mark it `- [x]` only when every test listed above exists and passes (or is shown
+not to apply), and no fix is deferred. Otherwise leave it `- [ ]`, and add to the
+bullet a link to the follow-up issue that tracks the gap.
 
 ### Deferrals
 
