@@ -75,8 +75,22 @@
 //! parts, but an HTTP `HEAD` response carries no body, so this route returns only the `GET`
 //! response's own headers. A caller that wants each part's headers uses `GET`.
 //!
-//! All of them read this member's own store. A follower that is behind its leader can answer 404
-//! for an event the leader already has.
+//! All of them read this member's own store. By default that is all they do, so a follower that
+//! is behind its leader can answer 404 for an event the leader already has.
+//!
+//! # Read modes
+//!
+//! The `es-read-mode` request header asks for more: `local` (the default), `near-linear-redirect`,
+//! `linear-redirect` or `linear-catchup` (`event_sorcerer_wire::read::ReadMode`,
+//! `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). The member checks
+//! the leader, and waits to catch up, before it reads anything. A redirect is a 307 whose
+//! `Location` is the same path and query on the leader. When no leader is known, no quorum
+//! answers, or the member does not catch up within `es-read-catchup-timeout` (an ISO 8601
+//! duration from `PT1S` to `PT120S`, `PT5S` by default), the answer is a 503, never a local one.
+//! A bad value in one of the headers is a 400.
+//!
+//! These modes promise linearizability for writes through consensus only. A follower can lack a
+//! bypassed row in any mode.
 //!
 //! `{group}` picks the group's own node, and an id this instance does not run is a 404.
 //!
@@ -88,14 +102,19 @@ use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::RawQuery;
+use axum::http::header::LOCATION;
+use axum::http::HeaderMap;
 use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
+use axum::http::Uri;
+use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Extension;
 use axum::Router;
 use event_sorcerer_sdk::bundle;
+use event_sorcerer_sdk::bundle::read::ReadOptions;
 use event_sorcerer_sdk::bundle::Headers;
 use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::storage::event_store::EventRange;
@@ -105,6 +124,7 @@ use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_UPSERTED;
 use event_sorcerer_sdk::EventSorcererNode;
+use event_sorcerer_sdk::ReadRefusal;
 use serde::Deserialize;
 
 use crate::query::refine;
@@ -116,11 +136,35 @@ use crate::query::Warnings;
 
 use std::sync::Arc;
 
+use super::admin::leader_url;
 use super::mixed_response;
 use super::GroupNode;
 use super::Groups;
 
 type Rejection = (StatusCode, String);
+
+/// Why a read was not answered: an error status with its reason, or a redirect to the leader.
+enum Refusal {
+    Status(Rejection),
+    Redirect { location: String, why: String },
+}
+
+impl From<Rejection> for Refusal {
+    fn from(rejection: Rejection) -> Refusal {
+        Refusal::Status(rejection)
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        match self {
+            Refusal::Status(rejection) => rejection.into_response(),
+            Refusal::Redirect { location, why } => {
+                (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, location)], why).into_response()
+            }
+        }
+    }
+}
 
 pub fn router(query_language: Arc<dyn QueryLanguage>) -> Router<Groups> {
     Router::new()
@@ -145,12 +189,71 @@ fn build_query(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad query: {e}")))
 }
 
+/// Does what the request's read headers ask for, before anything is read: returns once this
+/// member may answer, or else the response that refuses the request. See the module doc.
+async fn prepare_read(
+    node: &EventSorcererNode,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), Refusal> {
+    let options = read_options(headers).map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+    let refusal = node
+        .prepare_read(options.mode, options.catchup_timeout)
+        .await;
+    let (why, location) = match refusal {
+        Ok(()) => return Ok(()),
+        Err(ReadRefusal::Unavailable(why)) => (why, None),
+        Err(ReadRefusal::Redirect(leader)) => {
+            let route = uri.path_and_query().map_or(uri.path(), |at| at.as_str());
+            (
+                "this read is answered by the leader".to_string(),
+                leader_url(&leader, route),
+            )
+        }
+    };
+    tracing::info!(
+        group = %node.group_id,
+        path = uri.path(),
+        mode = options.mode.as_str(),
+        location = location.as_ref().map(tracing::field::display),
+        why,
+        "read not served here"
+    );
+    Err(match location {
+        Some(url) => Refusal::Redirect {
+            location: url.to_string(),
+            why,
+        },
+        None => (StatusCode::SERVICE_UNAVAILABLE, why).into(),
+    })
+}
+
+fn read_options(headers: &HeaderMap) -> Result<ReadOptions, String> {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .map(|value| {
+                value
+                    .to_str()
+                    .map_err(|_| format!("{name} is not valid ASCII"))
+            })
+            .transpose()
+    };
+    ReadOptions::parse(
+        get(bundle::ES_READ_MODE)?,
+        get(bundle::ES_READ_IDLE_CHECK)?,
+        get(bundle::ES_READ_CATCHUP_TIMEOUT)?,
+    )
+}
+
 async fn read_one(
     GroupNode(node): GroupNode,
     Extension(language): Extension<Arc<dyn QueryLanguage>>,
     RawQuery(raw_query): RawQuery,
     Path((_group, topic, id)): Path<(String, String, String)>,
-) -> Result<Response, Rejection> {
+    uri: Uri,
+    request_headers: HeaderMap,
+) -> Result<Response, Refusal> {
     const OP: &str = "topics/read_one";
     let query = build_query(&*language, raw_query.as_deref())?;
     if query.as_ref().is_some_and(|query| query.filters()) {
@@ -159,8 +262,10 @@ async fn read_one(
             "bad query: a read of one entry takes a selection only; a filter has nothing to \
              choose between"
                 .to_string(),
-        ));
+        )
+            .into());
     }
+    prepare_read(&node, &request_headers, &uri).await?;
     let mut warnings = Warnings::default();
     let projection_type = node
         .projection_type_of(&topic)
@@ -232,15 +337,21 @@ fn refine_parts<'p>(
 async fn read_links(
     GroupNode(node): GroupNode,
     Path((_group, topic, id)): Path<(String, String, String)>,
-) -> Result<Response, Rejection> {
-    links_response(&node, &topic, &id, None).await
+    uri: Uri,
+    request_headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    prepare_read(&node, &request_headers, &uri).await?;
+    Ok(links_response(&node, &topic, &id, None).await?)
 }
 
 async fn read_links_under_key(
     GroupNode(node): GroupNode,
     Path((_group, topic, id, key)): Path<(String, String, String, String)>,
-) -> Result<Response, Rejection> {
-    links_response(&node, &topic, &id, Some(&key)).await
+    uri: Uri,
+    request_headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    prepare_read(&node, &request_headers, &uri).await?;
+    Ok(links_response(&node, &topic, &id, Some(&key)).await?)
 }
 
 /// The events that link to `id`, each part carrying the key it matched under.
@@ -338,11 +449,14 @@ async fn read_range(
     RawQuery(raw_query): RawQuery,
     Path((_group, topic)): Path<(String, String)>,
     Query(query): Query<CollectionQuery>,
-) -> Result<Response, Rejection> {
+    uri: Uri,
+    request_headers: HeaderMap,
+) -> Result<Response, Refusal> {
     const OP: &str = "topics/read_range";
     let bad_request = |e: String| (StatusCode::BAD_REQUEST, e);
     let compiled = build_query(&*language, raw_query.as_deref())?;
     let compiled = compiled.as_deref();
+    prepare_read(&node, &request_headers, &uri).await?;
     let mut warnings = Warnings::default();
     let projection_type = node
         .projection_type_of(&topic)
@@ -353,7 +467,8 @@ async fn read_range(
             return Err(bad_request(format!(
                 "topic {topic:?} is a projection type, whose rows are paged with after and \
                  length, not since and until"
-            )));
+            ))
+            .into());
         }
         let length = query
             .length
@@ -383,7 +498,8 @@ async fn read_range(
     if query.after.is_some() {
         return Err(bad_request(format!(
             "after pages the rows of a projection type, and topic {topic:?} is not one"
-        )));
+        ))
+        .into());
     }
     let range = parse_range(&RangeQuery {
         since: query.since,

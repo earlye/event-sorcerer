@@ -50,8 +50,9 @@ reads during faults, we had to decide which reads promise what.
    header will choose `local`, `near-linear-redirect`,
    `linear-redirect` or `linear-catchup`
    (`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
-   Until it ships, there is no way to ask for a read that promises
-   linearizability.
+   It has shipped since this decision: see
+   `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`.
+   A read without the header is still a local read.
 7. **The Jepsen test checks only these promises.** It reads during
    partitions, pauses and kills, and asserts decision 3 and
    decision 4. It does not use Elle or Knossos, because there is no

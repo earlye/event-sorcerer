@@ -10,7 +10,11 @@ use api::routes::Groups;
 use event_sorcerer_client_sdk as es;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
+use event_sorcerer_wire::document::write_document;
+use event_sorcerer_wire::document::Document;
+use futures::SinkExt;
 use futures::StreamExt;
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 const GROUP: &str = "019f6923-0000-7000-8000-0000000000c1";
@@ -697,4 +701,74 @@ async fn a_notifier_ends_with_the_error_that_ends_its_subscription() {
         seen_rx.try_recv().as_deref(),
         Ok(es::MetaKind::Error.as_str())
     );
+}
+
+/// Takes one connection, reads its `subscribe`, and redirects it to `location`, as a follower
+/// does. It answers nothing else, so what the client does afterwards has to go to `location`.
+async fn redirecting_member(location: String) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("handshake");
+        let Some(Ok(Message::Binary(bytes))) = socket.next().await else {
+            panic!("a subscribe document");
+        };
+        let subscribe = Document::parse(&bytes).expect("a document");
+        assert_eq!(
+            subscribe.headers.get("es-read-mode"),
+            Some("linear-redirect")
+        );
+        let mut meta = es::Headers::new();
+        meta.push("es-meta-op", "redirect");
+        let sub = subscribe.headers.get("es-meta-sub").expect("a sub id");
+        meta.push("es-meta-sub", sub.to_string());
+        meta.push("location", location);
+        let mut redirect = Vec::new();
+        write_document(&mut redirect, &es::Headers::new(), &meta, &[]);
+        socket
+            .send(Message::Binary(redirect))
+            .await
+            .expect("send redirect");
+        // Kept open, and read, so that the client's connection is not lost.
+        while socket.next().await.is_some() {}
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_redirected_subscription_is_followed_and_acks_where_it_landed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    es::connect(&server.url)
+        .await
+        .expect("connect")
+        .send_events(group(), vec![user_event("moved", "a").into()])
+        .await
+        .expect("publish");
+    let follower = redirecting_member(format!("{}/ws/v1", server.url)).await;
+
+    let connection = es::connect(&follower).await.expect("connect");
+    let options = es::SubscribeOptions {
+        read: es::ReadOptions {
+            mode: es::ReadMode::LinearRedirect,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut subscription = connection
+        .subscribe(group(), Uuid::now_v7(), "moved", options)
+        .expect("subscribe");
+    let es::Event::User(event) = next(&mut subscription).await else {
+        panic!("a user event");
+    };
+    assert_eq!(event.body(), b"a");
+    tokio::time::timeout(TIMEOUT, subscription.ack(&event, Vec::new()))
+        .await
+        .expect("the ack is answered by the member that serves the subscription")
+        .expect("ack");
 }

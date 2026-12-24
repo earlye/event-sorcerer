@@ -71,3 +71,10 @@ pub const OP_CAUGHT_UP: &str = "caught-up";
 pub const OP_END: &str = "end";
 /// Server to client: a request or subscription failed, and has ended.
 pub const OP_ERROR: &str = "error";
+/// Server to client: this member will not serve the subscription, which has ended. The client
+/// subscribes again on a new connection to [`LOCATION`].
+pub const OP_REDIRECT: &str = "redirect";
+
+/// On an [`OP_REDIRECT`] document: the URL of the leader's WebSocket, such as
+/// `http://host:8080/ws/v1`.
+pub const LOCATION: &str = "location";

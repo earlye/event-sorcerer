@@ -63,6 +63,7 @@ use crate::event::LogEvent;
 use crate::event::Publishable;
 use crate::kind::LogKind;
 use crate::protocol::Published;
+use event_sorcerer_wire::read::ReadOptions;
 
 pub use journal::Journal;
 pub use journal::JournalEntry;
@@ -1082,6 +1083,19 @@ impl Apprentice {
         projection_type: impl Into<String>,
     ) -> Result<ApprenticeSubscription, ConnectionError> {
         let upstream = self.connection.subscribe_rows(group, projection_type)?;
+        Ok(self.wrap(upstream))
+    }
+
+    /// Subscribes as [`Connection::subscribe_rows_with`] does, through the window.
+    pub fn subscribe_rows_with(
+        &self,
+        group: GroupId,
+        projection_type: impl Into<String>,
+        read: ReadOptions,
+    ) -> Result<ApprenticeSubscription, ConnectionError> {
+        let upstream = self
+            .connection
+            .subscribe_rows_with(group, projection_type, read)?;
         Ok(self.wrap(upstream))
     }
 

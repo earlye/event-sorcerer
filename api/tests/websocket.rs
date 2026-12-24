@@ -2414,3 +2414,59 @@ async fn writes_after_subscribing_reach_the_subscriber() {
         apply_entry(&mut rows, &document);
     }
 }
+
+/// A read mode changes when a subscription starts reading, not what it delivers. The idle check
+/// of a healthy member passes, so the subscription outlives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linear_subscription_delivers_and_outlives_its_idle_check() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let first = Uuid::now_v7().to_string();
+    server.publish("linear", &first, "a").await;
+    let mut socket = server.connect().await;
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "linear"),
+            (bundle::ES_READ_MODE, "linear-catchup"),
+            (bundle::ES_READ_IDLE_CHECK, "PT1S"),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "s", &first);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let second = Uuid::now_v7().to_string();
+    server.publish("linear", &second, "b").await;
+    assert_event(&receive(&mut socket).await, "s", &second);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscribe_with_a_bad_read_header_is_malformed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    for (name, value) in [
+        (bundle::ES_READ_MODE, "linear"),
+        (bundle::ES_READ_IDLE_CHECK, "PT121S"),
+        (bundle::ES_READ_CATCHUP_TIMEOUT, "PT0S"),
+    ] {
+        common::subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", "s"),
+                ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
+                ("es-meta-group", GROUP),
+                (name, value),
+            ],
+        )
+        .await;
+        assert_error(&receive(&mut socket).await, "malformed", "s");
+    }
+}

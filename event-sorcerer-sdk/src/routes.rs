@@ -13,6 +13,8 @@
 //! `bypassed` takes the rows of a bypassed write that the leader pushes to its followers, outside
 //! the log, framed the same way
 //! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
+//! `GET read-index` answers a follower with the leader's read position, after the leader has
+//! confirmed with a quorum that it still leads (`crate::read`).
 //! `GET checkpoint` is the handshake of a checkpoint transfer, and `POST checkpoint` takes the
 //! stream, read as it arrives (`crate::storage::checkpoint` describes both). A body that cannot
 //! be decoded is answered with 400, which the sender reports to openraft as a network error.
@@ -76,6 +78,7 @@ pub fn raft_router(node: Arc<EventSorcererNode>) -> Router {
         .route("/vote", post(vote))
         .route("/checkpoint", get(staged_checkpoint).post(checkpoint))
         .route("/bypassed", post(bypassed))
+        .route("/read-index", get(read_index))
         .route_layer(axum::middleware::from_fn_with_state(
             node.clone(),
             require_target_member,
@@ -148,6 +151,17 @@ async fn bypassed(
             Err((StatusCode::INTERNAL_SERVER_ERROR, format!("bypassed: {e}")))
         }
     }
+}
+
+/// The read position of this member as leader. Answers 503 when it is not the leader, or when no
+/// quorum confirms that it is.
+async fn read_index(
+    State(node): State<Arc<EventSorcererNode>>,
+) -> Result<Json<Option<u64>>, (StatusCode, String)> {
+    node.confirm_read_position()
+        .await
+        .map(Json)
+        .map_err(|why| (StatusCode::SERVICE_UNAVAILABLE, why))
 }
 
 /// The handshake: the checkpoint that this member has staged, if any.

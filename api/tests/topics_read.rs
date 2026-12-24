@@ -909,3 +909,53 @@ async fn writes_of_the_wrong_kind_for_their_topic_are_rejected() {
         assert_eq!(published.outcome(0), "rejected", "{published:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_member_answers_every_read_mode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let id = Uuid::now_v7().to_string();
+    server.publish("modes", &id, "a", &[]).await;
+    let range = format!("/topics/v1/{GROUP}/modes");
+    let entry = format!("{range}/entry/{id}");
+    let links = format!("{entry}/links");
+
+    for mode in [
+        "local",
+        "near-linear-redirect",
+        "linear-redirect",
+        "linear-catchup",
+    ] {
+        for path in [&range, &entry, &links] {
+            let response = server
+                .http
+                .get(server.url(path))
+                .header(bundle::ES_READ_MODE, mode)
+                .send()
+                .await
+                .expect("get");
+            assert_eq!(response.status(), StatusCode::OK, "{mode} {path}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_read_header_is_a_400() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    for (name, value) in [
+        (bundle::ES_READ_MODE, "linear"),
+        (bundle::ES_READ_IDLE_CHECK, "PT121S"),
+        (bundle::ES_READ_CATCHUP_TIMEOUT, "PT0S"),
+    ] {
+        let response = server
+            .http
+            .get(server.url(&format!("/topics/v1/{GROUP}/modes")))
+            .header(name, value)
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        assert!(response.text().await.expect("body").starts_with(name));
+    }
+}

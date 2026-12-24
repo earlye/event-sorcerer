@@ -31,11 +31,12 @@
 //! The client sends:
 //!
 //! - `subscribe`, with `es-meta-sub`, `es-meta-group`, `es-meta-kind`, `es-meta-consumer` when
-//!   the kind is `events`, and optionally `es-meta-topic` and the bounds. A subscribe without
+//!   the kind is `events`, and optionally `es-meta-topic`, the bounds, and `es-read-mode`,
+//!   `es-read-idle-check` and `es-read-catchup-timeout` (see "Read modes" below). A subscribe without
 //!   `es-meta-kind`, with a value other than `events` or `projections` in it, with `events` and
 //!   no `es-meta-consumer` or one that is not a UUID, with `projections` and no `es-meta-topic`,
 //!   or with `projections` and a topic that the registry does not list and that cannot name a
-//!   projection type, is `malformed`.
+//!   projection type, is `malformed`, as is one with a bad value in an `es-read-` header.
 //! - `unsubscribe`, with `es-meta-sub`. The server answers with `end`.
 //! - `publish`, with `es-meta-req` and `es-meta-group`. Its other headers and its body are what a
 //!   `POST /events/v1/{group}` request carries: one event's `es-*` headers, or a `Content-Type`
@@ -59,6 +60,9 @@
 //! - `caught-up`, with `es-meta-sub`: the history is done, and live events follow.
 //! - `end`, with `es-meta-sub`: the subscription reached a bound, or the client unsubscribed.
 //!   Nothing more is sent for it.
+//! - `redirect`, with `es-meta-sub`, `location`, `es-meta-group`, `es-meta-leader` and
+//!   `es-meta-voters`: this member will not serve the subscription, which has ended. See "Read
+//!   modes" below.
 //! - `error`, with `es-meta-code`, the `es-meta-sub` or `es-meta-req` that it is about (if the
 //!   request carried one), and a `text/plain` message as its body. It ends that subscription or
 //!   request only; the connection stays open. The codes are listed on [`Code`]. An `error` that
@@ -217,6 +221,33 @@
 //!   distinct warning from evaluating it. An event that the filter does not match has no document
 //!   to carry its warnings, so they are not reported.
 //!
+//! # Read modes
+//!
+//! A `subscribe` may carry `es-read-mode`: `local` (the default), `near-linear-redirect`,
+//! `linear-redirect` or `linear-catchup` (`event_sorcerer_wire::read::ReadMode`,
+//! `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). In every mode but
+//! `local`, the member checks the leader, and waits to catch up, before it reads anything for the
+//! subscription, on a task of its own, so that the connection's other work goes on. The check and
+//! the wait take at most `es-read-catchup-timeout` (`PT1S` to `PT120S`, `PT5S` by default).
+//!
+//! It repeats the check whenever it has sent nothing for the subscription for
+//! `es-read-idle-check` (`PT1S` to `PT120S`, `PT30S` by default). The subscriptions of a group
+//! share a check's result for that long, so that many quiet topics do not each contact the
+//! quorum. A member that was cut off can therefore go unnoticed for up to twice that time.
+//!
+//! A check that does not pass ends the subscription, in one of two ways. A `redirect` document
+//! has in `location` the URL of the leader's WebSocket, such as `http://host:8080/ws/v1`; the
+//! client opens a new connection there and subscribes again, from the last event that it
+//! received. Otherwise, when no leader is known, no quorum answers, or the member does not catch
+//! up in time, an `error` of code `unavailable` carries `es-meta-group`, `es-meta-leader` and
+//! `es-meta-voters`. Which of the two a mode gives follows the HTTP reads
+//! (`super::topics`): `linear-redirect` redirects from any member that is not the leader,
+//! `near-linear-redirect` redirects a member that is behind, and `linear-catchup` never
+//! redirects.
+//!
+//! These modes promise linearizability for writes through consensus only. A follower can lack a
+//! bypassed row in any mode.
+//!
 //! # Wrong kind
 //!
 //! A subscription whose stated kind contradicts its topic ends with an `error` of code
@@ -252,6 +283,8 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::bundle::document;
 use event_sorcerer_sdk::bundle::document::write_document;
 use event_sorcerer_sdk::bundle::document::Document;
+use event_sorcerer_sdk::bundle::read::ReadMode;
+use event_sorcerer_sdk::bundle::read::ReadOptions;
 use event_sorcerer_sdk::bundle::socket::CODE;
 use event_sorcerer_sdk::bundle::socket::CONSUMER;
 use event_sorcerer_sdk::bundle::socket::DELETE_AFTER;
@@ -261,6 +294,7 @@ use event_sorcerer_sdk::bundle::socket::KIND;
 use event_sorcerer_sdk::bundle::socket::KIND_EVENTS;
 use event_sorcerer_sdk::bundle::socket::KIND_PROJECTIONS;
 use event_sorcerer_sdk::bundle::socket::LENGTH;
+use event_sorcerer_sdk::bundle::socket::LOCATION;
 use event_sorcerer_sdk::bundle::socket::LOG_INDEX;
 use event_sorcerer_sdk::bundle::socket::OP;
 use event_sorcerer_sdk::bundle::socket::OP_CAUGHT_UP;
@@ -269,6 +303,7 @@ use event_sorcerer_sdk::bundle::socket::OP_END;
 use event_sorcerer_sdk::bundle::socket::OP_ERROR;
 use event_sorcerer_sdk::bundle::socket::OP_PUBLISH;
 use event_sorcerer_sdk::bundle::socket::OP_PUBLISHED;
+use event_sorcerer_sdk::bundle::socket::OP_REDIRECT;
 use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBE;
 use event_sorcerer_sdk::bundle::socket::OP_UNSUBSCRIBE;
 use event_sorcerer_sdk::bundle::socket::PART;
@@ -295,6 +330,7 @@ use event_sorcerer_sdk::topic::ProjectionType;
 use event_sorcerer_sdk::topic::PROJECTION_ENTRY_DELETED;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::EventSorcererNode;
+use event_sorcerer_sdk::ReadRefusal;
 use futures::stream::SplitSink;
 use futures::stream::SplitStream;
 use futures::SinkExt;
@@ -304,9 +340,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
+use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::admin;
 use super::events;
 use super::topics;
 use super::EventKindAllowList;
@@ -351,8 +389,8 @@ enum Code {
     Malformed,
     /// This instance does not hold the group.
     UnknownGroup,
-    /// The group is refused on this instance, this member is not its leader, or the group's raft
-    /// has stopped.
+    /// The group is refused on this instance, this member is not its leader, the group's raft
+    /// has stopped, or a read mode other than `local` could not be satisfied.
     Unavailable,
     /// The bundle was refused before it was proposed, as `POST /events/v1/{group}` answers 400.
     Rejected,
@@ -455,6 +493,8 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
     // wait here than the publishes that were queued, in flight, or being queued when the loop last
     // read input.
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
+    // Unbounded, but each subscription has at most one check running.
+    let (check_tx, mut checks) = mpsc::unbounded_channel();
     let mut connection = Connection {
         publisher: tokio::spawn(publish_in_order(
             publish_rx,
@@ -463,8 +503,11 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
         )),
         groups,
         settings,
+        pending: Vec::new(),
         subs: Vec::new(),
         row_subs: Vec::new(),
+        check_tx,
+        next_check: 0,
         turn: 0,
         applied: Arc::new(Notify::new()),
         watchers: BTreeMap::new(),
@@ -501,6 +544,8 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
                 }
                 Some(Ok(message)) => connection.receive(message, &publish_tx).await,
             },
+            // The connection holds a sender, so the channel does not close.
+            Some(checked) = checks.recv() => connection.checked(checked).await,
             () = applied.notified() => Vec::new(),
             () = tokio::time::sleep_until(wake_at.unwrap_or_else(Instant::now)),
                 if wake_at.is_some() => connection.wake(Instant::now()),
@@ -554,8 +599,14 @@ fn is_too_large(e: axum::Error) -> bool {
 struct Connection {
     groups: Groups,
     settings: Settings,
+    /// The subscribes whose read mode has not let this member serve them yet.
+    pending: Vec<PendingSubscribe>,
     subs: Vec<Subscription>,
     row_subs: Vec<RowSubscription>,
+    /// Where each read-mode check sends its result.
+    check_tx: mpsc::UnboundedSender<Checked>,
+    /// The token of the next read-mode check.
+    next_check: u64,
     /// Where [`Self::step`] starts looking for a subscription with work, so that each gets a turn.
     /// It counts [`Self::subs`] first, then [`Self::row_subs`].
     turn: usize,
@@ -577,6 +628,105 @@ impl Drop for Connection {
         for watcher in self.watchers.values() {
             watcher.abort();
         }
+    }
+}
+
+/// A `subscribe` that has been read and found well formed, apart from what depends on the store.
+struct SubscribeRequest {
+    id: String,
+    doc: Document,
+    kind: Kind,
+    node: Arc<EventSorcererNode>,
+    query: Option<Arc<dyn CompiledQuery>>,
+    read: ReadOptions,
+}
+
+/// A subscribe that waits for its read mode's first check.
+struct PendingSubscribe {
+    request: SubscribeRequest,
+    check: CheckTask,
+}
+
+/// The result of a read-mode check: when the leader check that it used started, or why the
+/// member will not serve.
+struct Checked {
+    token: u64,
+    outcome: Result<Instant, ReadRefusal>,
+}
+
+/// A read-mode check running on a task of its own, which stops when this is dropped.
+struct CheckTask {
+    /// Tells this check's [`Checked`] apart from that of an earlier subscription with the same id.
+    token: u64,
+    task: AbortHandle,
+}
+
+impl Drop for CheckTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn spawn_check(
+    results: &mpsc::UnboundedSender<Checked>,
+    next_token: &mut u64,
+    check: impl std::future::Future<Output = Result<Instant, ReadRefusal>> + Send + 'static,
+) -> CheckTask {
+    let token = *next_token;
+    *next_token += 1;
+    let results = results.clone();
+    let task = tokio::spawn(async move {
+        let outcome = check.await;
+        // Fails only when the connection is gone.
+        let _ = results.send(Checked { token, outcome });
+    })
+    .abort_handle();
+    CheckTask { token, task }
+}
+
+/// What an open subscription in a read mode other than `local` keeps, to repeat its check.
+struct ReadWatch {
+    options: ReadOptions,
+    /// When the last leader check that passed started.
+    confirmed: Instant,
+    /// When a document was last sent for the subscription.
+    sent: Instant,
+    /// The idle check that is running, if one is.
+    check: Option<CheckTask>,
+}
+
+impl ReadWatch {
+    fn new(options: ReadOptions, confirmed: Instant) -> Self {
+        ReadWatch {
+            options,
+            confirmed,
+            sent: Instant::now(),
+            check: None,
+        }
+    }
+
+    /// When the next idle check is due, unless one is running.
+    fn due(&self) -> Option<Instant> {
+        self.check
+            .is_none()
+            .then(|| self.confirmed.max(self.sent) + self.options.idle_check)
+    }
+
+    /// Takes the result of the check `token`, if that is the one running here.
+    fn settle(
+        &mut self,
+        token: u64,
+        outcome: &Result<Instant, ReadRefusal>,
+    ) -> Option<Result<(), ReadRefusal>> {
+        self.check.as_ref().filter(|check| check.token == token)?;
+        self.check = None;
+        Some(match outcome {
+            Ok(confirmed) => {
+                self.confirmed = *confirmed;
+                Ok(())
+            }
+            Err(refusal) => Err(refusal.clone()),
+        })
     }
 }
 
@@ -616,8 +766,9 @@ impl Connection {
                 )]
             }
         };
-        let result = match doc.headers.get(OP) {
-            Some(OP_SUBSCRIBE) => self.subscribe(&doc).await,
+        let op = doc.headers.get(OP).map(str::to_string);
+        let result = match op.as_deref() {
+            Some(OP_SUBSCRIBE) => self.subscribe(doc).await,
             Some(OP_UNSUBSCRIBE) => self.unsubscribe(&doc),
             Some(OP_PUBLISH) => self.publish(&doc, publish_tx).await,
             Some(other) => Err(error_document(
@@ -634,8 +785,8 @@ impl Connection {
         result.unwrap_or_else(|error| vec![error])
     }
 
-    async fn subscribe(&mut self, doc: &Document) -> Result<Vec<Vec<u8>>, Vec<u8>> {
-        let id = required(doc, SUB, None)?;
+    async fn subscribe(&mut self, doc: Document) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        let id = required(&doc, SUB, None)?;
         let about = Some(About::Sub(id));
         if self.remove_sub(id) {
             return Err(error_document(
@@ -644,7 +795,7 @@ impl Connection {
                 &format!("subscription {id:?} was already open; both have ended"),
             ));
         }
-        let value = required(doc, KIND, about)?;
+        let value = required(&doc, KIND, about)?;
         let kind = Kind::parse(value).ok_or_else(|| {
             error_document(
                 Code::Malformed,
@@ -656,17 +807,64 @@ impl Connection {
                 ),
             )
         })?;
-        let node = self.node(doc, about)?;
-        let query = self.build_query(doc, about)?;
+        let node = self.node(&doc, about)?;
+        let query = self.build_query(&doc, about)?;
+        if kind == Kind::Projections && !doc.headers.contains(TOPIC) {
+            return Err(error_document(
+                Code::Malformed,
+                about,
+                &format!("{KIND} projections needs {TOPIC}"),
+            ));
+        }
+        let read = ReadOptions::parse(
+            doc.headers.get(bundle::ES_READ_MODE),
+            doc.headers.get(bundle::ES_READ_IDLE_CHECK),
+            doc.headers.get(bundle::ES_READ_CATCHUP_TIMEOUT),
+        )
+        .map_err(|e| error_document(Code::Malformed, about, &e))?;
+        let request = SubscribeRequest {
+            id: id.to_string(),
+            doc,
+            kind,
+            node,
+            query,
+            read,
+        };
+        if read.mode == ReadMode::Local {
+            return self.open(request, None).await;
+        }
+        let node = request.node.clone();
+        let started = Instant::now();
+        let check = spawn_check(&self.check_tx, &mut self.next_check, async move {
+            node.prepare_read(read.mode, read.catchup_timeout)
+                .await
+                .map(|()| started)
+        });
+        self.pending.push(PendingSubscribe { request, check });
+        Ok(Vec::new())
+    }
+
+    /// Opens a subscription that this member may serve. Everything that a subscribe reads from
+    /// the store, it reads from here on.
+    async fn open(
+        &mut self,
+        request: SubscribeRequest,
+        read: Option<ReadWatch>,
+    ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+        let SubscribeRequest {
+            id,
+            doc,
+            kind,
+            node,
+            query,
+            read: _,
+        } = request;
+        let (id, doc) = (id.as_str(), &doc);
+        let about = Some(About::Sub(id));
         let Some(topic) = doc.headers.get(TOPIC) else {
-            if kind == Kind::Projections {
-                return Err(error_document(
-                    Code::Malformed,
-                    about,
-                    &format!("{KIND} projections needs {TOPIC}"),
-                ));
-            }
-            return self.subscribe_to_events(doc, id, node, None, query).await;
+            return self
+                .subscribe_to_events(doc, id, node, None, query, read)
+                .await;
         };
         // Attached before the lookup, so that a registry write that the lookup misses is still
         // passed to the subscription.
@@ -686,7 +884,7 @@ impl Connection {
         }
         match kind {
             Kind::Events => {
-                self.subscribe_to_events(doc, id, node, Some(topic), query)
+                self.subscribe_to_events(doc, id, node, Some(topic), query, read)
                     .await
             }
             Kind::Projections => {
@@ -700,7 +898,7 @@ impl Connection {
                         )
                     })?,
                 };
-                self.subscribe_to_rows(doc, id, node, projection_type, query)
+                self.subscribe_to_rows(doc, id, node, projection_type, query, read)
             }
         }
     }
@@ -730,6 +928,7 @@ impl Connection {
         node: Arc<EventSorcererNode>,
         topic: Option<&str>,
         query: Option<Arc<dyn CompiledQuery>>,
+        read: Option<ReadWatch>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         let about = Some(About::Sub(id));
         let consumer = required(doc, CONSUMER, about)?;
@@ -817,6 +1016,7 @@ impl Connection {
             caught_up: false,
             kind_guard: topic.map(|topic| KindGuard::new(Kind::Events, topic)),
             query,
+            read,
         });
         Ok(Vec::new())
     }
@@ -830,6 +1030,7 @@ impl Connection {
         node: Arc<EventSorcererNode>,
         projection_type: ProjectionType,
         query: Option<Arc<dyn CompiledQuery>>,
+        read: Option<ReadWatch>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         if let Some(bound) = [SINCE, SINCE_PART, UNTIL, LENGTH]
             .into_iter()
@@ -855,6 +1056,7 @@ impl Connection {
                 query,
             ),
             node,
+            read,
         });
         Ok(Vec::new())
     }
@@ -871,8 +1073,91 @@ impl Connection {
         Ok(vec![end_document(id)])
     }
 
-    /// Removes the open subscription `id`, of either kind. Returns whether there was one.
+    /// Takes the result of a read-mode check: opens the subscribe that waited for it, or ends
+    /// the subscription whose idle check did not pass. A result for a subscription that has
+    /// since ended is dropped.
+    async fn checked(&mut self, Checked { token, outcome }: Checked) -> Vec<Vec<u8>> {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.check.token == token)
+        {
+            let PendingSubscribe { request, .. } = self.pending.remove(index);
+            return match outcome {
+                Ok(confirmed) => {
+                    let read = ReadWatch::new(request.read, confirmed);
+                    self.open(request, Some(read))
+                        .await
+                        .unwrap_or_else(|error| vec![error])
+                }
+                Err(refusal) => vec![refusal_document(&request.id, &request.node, refusal)],
+            };
+        }
+        let mut out = Vec::new();
+        self.subs.retain_mut(|sub| {
+            let settled = sub
+                .read
+                .as_mut()
+                .and_then(|read| read.settle(token, &outcome));
+            let Some(Err(refusal)) = settled else {
+                return true;
+            };
+            out.push(refusal_document(&sub.id, &sub.node, refusal));
+            false
+        });
+        self.row_subs.retain_mut(|sub| {
+            let settled = sub
+                .read
+                .as_mut()
+                .and_then(|read| read.settle(token, &outcome));
+            let Some(Err(refusal)) = settled else {
+                return true;
+            };
+            out.push(refusal_document(&sub.rows.id, &sub.node, refusal));
+            false
+        });
+        out
+    }
+
+    /// Starts the idle check of each subscription whose topic has been silent for long enough.
+    fn start_idle_checks(&mut self, now: Instant) {
+        let Self {
+            subs,
+            row_subs,
+            check_tx,
+            next_check,
+            ..
+        } = self;
+        let watched = subs
+            .iter_mut()
+            .map(|sub| (&sub.node, &mut sub.read))
+            .chain(row_subs.iter_mut().map(|sub| (&sub.node, &mut sub.read)));
+        for (node, read) in watched {
+            let Some(read) = read else {
+                continue;
+            };
+            if read.due().is_none_or(|due| due > now) {
+                continue;
+            }
+            let node = node.clone();
+            let options = read.options;
+            read.check = Some(spawn_check(check_tx, next_check, async move {
+                node.recheck_read(options.mode, options.idle_check, options.catchup_timeout)
+                    .await
+            }));
+        }
+    }
+
+    /// Removes the subscription `id`, open or pending. Returns whether there was one.
     fn remove_sub(&mut self, id: &str) -> bool {
+        if let Some(waiting) = self
+            .pending
+            .iter()
+            .position(|pending| pending.request.id == id)
+        {
+            self.pending.remove(waiting);
+            return true;
+        }
         if let Some(open) = self.subs.iter().position(|sub| sub.id == id) {
             self.subs.remove(open);
             return true;
@@ -1031,7 +1316,17 @@ impl Connection {
     }
 
     fn wake_at(&self) -> Option<Instant> {
-        self.subs.iter().filter_map(Subscription::wake_at).min()
+        let idle_checks = self
+            .subs
+            .iter()
+            .filter_map(|sub| sub.read.as_ref())
+            .chain(self.row_subs.iter().filter_map(|sub| sub.read.as_ref()))
+            .filter_map(ReadWatch::due);
+        self.subs
+            .iter()
+            .filter_map(Subscription::wake_at)
+            .chain(idle_checks)
+            .min()
     }
 
     /// One step of one subscription that has work, taking turns. Cancel-safe: until the store
@@ -1060,6 +1355,15 @@ impl Connection {
             Some(rows) => self.row_subs[rows].step().await,
         };
         self.turn = index + 1;
+        if !out.is_empty() {
+            let read = match row_index {
+                None => self.subs[index].read.as_mut(),
+                Some(rows) => self.row_subs[rows].read.as_mut(),
+            };
+            if let Some(read) = read {
+                read.sent = Instant::now();
+            }
+        }
         if ended {
             match row_index {
                 None => drop(self.subs.remove(index)),
@@ -1069,8 +1373,8 @@ impl Connection {
         out
     }
 
-    /// Marks each deadline that has come as reached, and runs every stage whose wake-up time has
-    /// come.
+    /// Marks each deadline that has come as reached, runs every stage whose wake-up time has
+    /// come, and starts every idle check that is due.
     fn wake(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         self.subs.retain_mut(|sub| {
@@ -1088,8 +1392,14 @@ impl Connection {
                 return true;
             }
             let released = sub.stage.wake(now);
-            !sub.deliver_all(released, &mut out)
+            let before = out.len();
+            let ended = sub.deliver_all(released, &mut out);
+            if let Some(read) = sub.read.as_mut().filter(|_| out.len() > before) {
+                read.sent = now;
+            }
+            !ended
         });
+        self.start_idle_checks(now);
         out
     }
 }
@@ -1116,6 +1426,8 @@ struct Subscription {
     kind_guard: Option<KindGuard>,
     /// Filters and selects the events that the stage releases, if the subscribe had a query.
     query: Option<Arc<dyn CompiledQuery>>,
+    /// `Some` in a read mode other than `local`.
+    read: Option<ReadWatch>,
 }
 
 /// The deadline of a subscription with a time `until`: the local clock passing `until` plus the
@@ -1323,6 +1635,8 @@ struct RowSubscription {
     node: Arc<EventSorcererNode>,
     rows: RowStream,
     kind_guard: KindGuard,
+    /// `Some` in a read mode other than `local`.
+    read: Option<ReadWatch>,
 }
 
 /// The part of a [`RowSubscription`] that needs no node: its feed and its place in the current
@@ -1795,6 +2109,40 @@ fn stopped_error(sub: &str, node: &EventSorcererNode) -> Vec<u8> {
 fn internal_error(sub: &str, node: &EventSorcererNode, e: impl std::fmt::Display) -> Vec<u8> {
     tracing::warn!(subscription = %sub, group = %node.group_id, error = %e, "subscription failed");
     error_document(Code::Internal, Some(About::Sub(sub)), &e.to_string())
+}
+
+/// What ends subscription `sub` when its read mode keeps `node` from serving it: a `redirect` to
+/// the leader, or an `unavailable` error. Both name the leader, if one is known.
+fn refusal_document(sub: &str, node: &EventSorcererNode, refusal: ReadRefusal) -> Vec<u8> {
+    let why = match refusal {
+        ReadRefusal::Unavailable(why) => why,
+        ReadRefusal::Redirect(leader) => match admin::leader_url(&leader, "/ws/v1") {
+            Some(url) => {
+                tracing::info!(
+                    subscription = %sub,
+                    group = %node.group_id,
+                    location = %url,
+                    "subscription redirected to the leader"
+                );
+                let mut meta = Headers::new();
+                meta.push(OP, OP_REDIRECT);
+                meta.push(SUB, sub.to_string());
+                meta.push(LOCATION, url.to_string());
+                for (name, value) in super::node_meta(node) {
+                    meta.push(name, value);
+                }
+                return text_document(meta, "this subscription is served by the leader");
+            }
+            None => "no URL can be built for the leader".to_string(),
+        },
+    };
+    tracing::info!(subscription = %sub, group = %node.group_id, why, "subscription unavailable");
+    error_document_with(
+        Code::Unavailable,
+        Some(About::Sub(sub)),
+        &why,
+        super::node_meta(node),
+    )
 }
 
 /// A projection entry sent to the row subscription `sub`.

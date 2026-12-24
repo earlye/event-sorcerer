@@ -5394,3 +5394,148 @@ async fn bypassed_writes_reach_every_member(ports: [u16; 3], consensus: &str) {
         node.kill().await;
     }
 }
+
+/// `GET url` with `es-read-mode: mode` and `headers`, without following a redirect.
+async fn get_in_mode(url: &str, mode: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let mut request = client.get(url).header(bundle::ES_READ_MODE, mode);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().await.expect("get")
+}
+
+/// A follower that is up to date serves every mode but `linear-redirect` itself. While it is
+/// behind, `local` still answers from its own state, `near-linear-redirect` redirects,
+/// `linear-catchup` gives up with a 503, and a redirect that is followed reaches the leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_serves_redirects_or_refuses_as_the_read_mode_says() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (nodes, leader) = spawn_with_gated_follower(
+        dir.path(),
+        [19931, 19932, 19933],
+        CheckpointPolicy::default(),
+        &gate,
+    )
+    .await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
+    let path = format!("/topics/v1/{GROUP}/reads?length=10");
+    let url = format!("http://{}{path}", follower.addr);
+    let on_leader = format!("http://{}{path}", leader.addr);
+
+    for mode in ["local", "linear-catchup"] {
+        assert_eq!(get_in_mode(&url, mode, &[]).await.status(), 200, "{mode}");
+    }
+    let redirected = get_in_mode(&url, "linear-redirect", &[]).await;
+    assert_eq!(redirected.status(), 307);
+    assert_eq!(redirected.headers()["location"], on_leader.as_str());
+
+    gate.store(true, Ordering::SeqCst);
+    post_event(&leader.addr, "test.happened", "reads", b"new".to_vec(), &[])
+        .await
+        .expect("publish");
+
+    assert_eq!(get_in_mode(&url, "local", &[]).await.status(), 200);
+    let redirected = get_in_mode(&url, "near-linear-redirect", &[]).await;
+    assert_eq!(redirected.status(), 307);
+    assert_eq!(redirected.headers()["location"], on_leader.as_str());
+    let behind = get_in_mode(
+        &url,
+        "linear-catchup",
+        &[(bundle::ES_READ_CATCHUP_TIMEOUT, "PT1S")],
+    )
+    .await;
+    assert_eq!(behind.status(), 503);
+    assert!(behind.headers().contains_key("es-meta-leader"));
+    let followed = reqwest::Client::new()
+        .get(&url)
+        .header(bundle::ES_READ_MODE, "near-linear-redirect")
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(followed.status(), 200);
+    assert!(followed.text().await.expect("body").contains("new"));
+
+    let mut socket = common::connect(&follower.addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &Uuid::now_v7().to_string()),
+            ("es-meta-group", &group),
+            ("es-meta-topic", "reads"),
+            (bundle::ES_READ_MODE, "near-linear-redirect"),
+        ],
+    )
+    .await;
+    let redirect = common::receive(&mut socket).await;
+    assert_eq!(common::op(&redirect), "redirect", "{:?}", redirect.headers);
+    assert_eq!(redirect.headers.get("es-meta-sub"), Some("s"));
+    let websocket = format!("http://{}/ws/v1", leader.addr);
+    assert_eq!(redirect.headers.get("location"), Some(websocket.as_str()));
+    gate.store(false, Ordering::SeqCst);
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// A leader that has lost its quorum still thinks that it leads. It refuses a `linear-*` read,
+/// and the idle check ends an open subscription, while a `local` read still answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_without_a_quorum_refuses_linear_reads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = Vec::new();
+    for port in [19941, 19942, 19943] {
+        nodes.push(spawn_node(port, &dir.path().join(port.to_string()), "/raft").await);
+    }
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+    let (leaders, followers): (Vec<_>, Vec<_>) =
+        nodes.iter().partition(|node| node.id == leader_id);
+    let leader = leaders[0];
+
+    let mut socket = common::connect(&leader.addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &Uuid::now_v7().to_string()),
+            ("es-meta-group", &group),
+            ("es-meta-topic", "quiet"),
+            (bundle::ES_READ_MODE, "linear-redirect"),
+            (bundle::ES_READ_IDLE_CHECK, "PT1S"),
+        ],
+    )
+    .await;
+    let caught_up = common::receive(&mut socket).await;
+    assert_eq!(
+        common::op(&caught_up),
+        "caught-up",
+        "{:?}",
+        caught_up.headers
+    );
+
+    for follower in followers {
+        follower.kill().await;
+    }
+
+    let ended = common::receive(&mut socket).await;
+    assert_eq!(common::op(&ended), "error", "{:?}", ended.headers);
+    assert_eq!(ended.headers.get("es-meta-code"), Some("unavailable"));
+    assert_eq!(ended.headers.get("es-meta-sub"), Some("s"));
+    assert!(ended.headers.contains("es-meta-leader"));
+
+    let url = format!("http://{}/topics/v1/{GROUP}/quiet", leader.addr);
+    assert_eq!(get_in_mode(&url, "local", &[]).await.status(), 200);
+    for mode in ["near-linear-redirect", "linear-redirect", "linear-catchup"] {
+        assert_eq!(get_in_mode(&url, mode, &[]).await.status(), 503, "{mode}");
+    }
+    leader.kill().await;
+}

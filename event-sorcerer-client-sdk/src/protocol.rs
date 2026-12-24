@@ -4,6 +4,9 @@
 use event_sorcerer_wire as wire;
 use event_sorcerer_wire::document::write_document;
 use event_sorcerer_wire::document::Document;
+use event_sorcerer_wire::duration;
+use event_sorcerer_wire::read::ReadMode;
+use event_sorcerer_wire::read::ReadOptions;
 use event_sorcerer_wire::socket;
 use event_sorcerer_wire::GroupId;
 use event_sorcerer_wire::Headers;
@@ -127,14 +130,38 @@ pub(crate) fn subscribe_document(
     if let Some(length) = options.length {
         meta.push(socket::LENGTH, length.to_string());
     }
+    push_read(&mut meta, &options.read);
     control_document(meta)
 }
 
 /// The `subscribe` document for the rows of `projection_type`.
-pub(crate) fn subscribe_rows_document(sub: &str, group: GroupId, projection_type: &str) -> Vec<u8> {
+pub(crate) fn subscribe_rows_document(
+    sub: &str,
+    group: GroupId,
+    projection_type: &str,
+    read: &ReadOptions,
+) -> Vec<u8> {
     let mut meta = subscribe_meta(sub, group, socket::KIND_PROJECTIONS);
     meta.push(socket::TOPIC, projection_type.to_string());
+    push_read(&mut meta, read);
     control_document(meta)
+}
+
+/// The `es-read-` headers for what `read` changes from the defaults.
+fn push_read(meta: &mut Headers<'static>, read: &ReadOptions) {
+    let default = ReadOptions::default();
+    if read.mode != ReadMode::Local {
+        meta.push(wire::ES_READ_MODE, read.mode.as_str());
+    }
+    if read.idle_check != default.idle_check {
+        meta.push(wire::ES_READ_IDLE_CHECK, duration::format(read.idle_check));
+    }
+    if read.catchup_timeout != default.catchup_timeout {
+        meta.push(
+            wire::ES_READ_CATCHUP_TIMEOUT,
+            duration::format(read.catchup_timeout),
+        );
+    }
 }
 
 fn subscribe_meta(sub: &str, group: GroupId, kind: &'static str) -> Headers<'static> {
@@ -171,6 +198,8 @@ pub(crate) enum Incoming {
     Refused { req: String, error: ServerError },
     /// An event, or a meta event, for subscription `sub`.
     Delivery { sub: String, event: Event },
+    /// Subscription `sub` has ended here, and is to be opened again at `location`.
+    Redirect { sub: String, location: String },
     /// A document of an operation that this crate does not know. It concerns nothing this crate
     /// is waiting for.
     Ignored(String),
@@ -211,6 +240,14 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
                     return Err(format!("the server could not read a document: {error}"))
                 }
             });
+        }
+        socket::OP_REDIRECT => {
+            let sub = sub.ok_or("a redirect document has no es-meta-sub")?;
+            let location = headers
+                .get(socket::LOCATION)
+                .ok_or("a redirect document has no location")?
+                .to_string();
+            return Ok(Incoming::Redirect { sub, location });
         }
         socket::OP_CAUGHT_UP => MetaEvent::CaughtUp,
         socket::OP_CURRENT_ROWS => MetaEvent::CurrentRows,
@@ -413,6 +450,7 @@ mod tests {
             }),
             until: Some(Until::Index(9)),
             length: Some(2),
+            ..Default::default()
         };
         let consumer = Uuid::now_v7();
         let doc = Document::parse(&subscribe_document(
@@ -458,8 +496,13 @@ mod tests {
 
     #[test]
     fn a_subscribe_to_rows_names_its_projection_type_and_no_consumer() {
-        let doc = Document::parse(&subscribe_rows_document("s3", group(), "widgets"))
-            .expect("a document");
+        let doc = Document::parse(&subscribe_rows_document(
+            "s3",
+            group(),
+            "widgets",
+            &ReadOptions::default(),
+        ))
+        .expect("a document");
         let content: Vec<_> = doc.content().collect();
         assert_eq!(
             content,
@@ -470,6 +513,23 @@ mod tests {
                 ("es-meta-kind", "projections"),
                 ("es-meta-topic", "widgets"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_subscribe_names_a_read_mode_and_its_durations() {
+        let read = ReadOptions {
+            mode: ReadMode::LinearCatchup,
+            idle_check: std::time::Duration::from_secs(10),
+            catchup_timeout: std::time::Duration::from_secs(20),
+        };
+        let doc = Document::parse(&subscribe_rows_document("s", group(), "widgets", &read))
+            .expect("a document");
+        assert_eq!(doc.headers.get(wire::ES_READ_MODE), Some("linear-catchup"));
+        assert_eq!(doc.headers.get(wire::ES_READ_IDLE_CHECK), Some("PT10S"));
+        assert_eq!(
+            doc.headers.get(wire::ES_READ_CATCHUP_TIMEOUT),
+            Some("PT20S")
         );
     }
 
