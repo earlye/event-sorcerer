@@ -7,7 +7,7 @@ use event_sorcerer_wire::kinds::SUBSCRIPTION_KIND_PREFIX;
 
 pub use event_sorcerer_wire::kinds::SystemKind;
 
-/// The kind of a [`MetaEvent`](crate::MetaEvent): one of the four control documents that the
+/// The kind of a [`MetaEvent`](crate::MetaEvent): one of the control documents that the
 /// server sends about a subscription. Meta events are not in any log, and a client can never
 /// publish one; the server rejects every published kind under `es.subscription.`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -18,16 +18,19 @@ pub enum MetaKind {
     CurrentRows,
     /// `es.subscription.end`: the subscription has ended.
     End,
+    /// `es.subscription.event-expired`: an event expired.
+    EventExpired,
     /// `es.subscription.error`: the subscription failed, and has ended.
     Error,
 }
 
 impl MetaKind {
     /// Every meta kind.
-    pub const ALL: [MetaKind; 4] = [
+    pub const ALL: [MetaKind; 5] = [
         MetaKind::CaughtUp,
         MetaKind::CurrentRows,
         MetaKind::End,
+        MetaKind::EventExpired,
         MetaKind::Error,
     ];
 
@@ -37,6 +40,7 @@ impl MetaKind {
             MetaKind::CaughtUp => "es.subscription.caught-up",
             MetaKind::CurrentRows => "es.subscription.current-rows",
             MetaKind::End => "es.subscription.end",
+            MetaKind::EventExpired => "es.subscription.event-expired",
             MetaKind::Error => "es.subscription.error",
         }
     }

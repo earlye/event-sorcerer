@@ -56,7 +56,7 @@ impl TryFrom<Event> for Publishable {
 }
 
 /// A control document that the server sends about one subscription. It has no `es-id`, log
-/// index, `es-positions` or ingestion time, because it is not in any log.
+/// index, `es-positions` or ingestion time of its own, because it is not in any log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetaEvent {
     /// `es.subscription.caught-up`: the history is done, and live events follow. On a projection
@@ -72,6 +72,23 @@ pub enum MetaEvent {
     /// `es.subscription.end`: the subscription reached a bound or was unsubscribed. It is the
     /// last event that the subscription delivers.
     End,
+    /// `es.subscription.event-expired`: an event of the subscription's scope expired. Sent only
+    /// if the subscription asked with
+    /// [`SubscribeOptions::expiries`](crate::SubscribeOptions::expiries).
+    ///
+    /// Best-effort: it is never recorded or replayed, so a subscriber hears nothing of what
+    /// expired while it was not subscribed, and can miss notices while it is. It ignores the
+    /// subscription's bounds, so it can name an event that the subscription never delivered.
+    EventExpired {
+        /// The expired event's `es-id`.
+        id: Uuid,
+        /// Its topic.
+        topic: String,
+        /// The log index of the entry that held it.
+        index: u64,
+        /// Its part within that entry.
+        part: u32,
+    },
     /// `es.subscription.error`: the subscription failed. It is the last event that the
     /// subscription delivers.
     Error(ServerError),
@@ -84,6 +101,7 @@ impl MetaEvent {
             MetaEvent::CaughtUp => MetaKind::CaughtUp,
             MetaEvent::CurrentRows => MetaKind::CurrentRows,
             MetaEvent::End => MetaKind::End,
+            MetaEvent::EventExpired { .. } => MetaKind::EventExpired,
             MetaEvent::Error(_) => MetaKind::Error,
         }
     }

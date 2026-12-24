@@ -415,6 +415,7 @@ async fn every_kind_of_record_round_trips_through_a_reopen() {
             }),
             until: Some(es::Until::Index(9)),
             length: Some(3),
+            expiries: true,
         },
     };
     let whole = es::JournalSubscription {

@@ -8,37 +8,35 @@ tombstone. The user wants subscribers who care to be told when that happens.
 
 The tombstone cannot tell anyone by itself. It stays at the event's original
 log index, and a live subscriber that pages with `read_after` has already
-passed that position.
+passed that position. A stored announcement would need a TTL of its own, so the
+notice is **ephemeral**: it is sent to interested subscribers and never
+recorded. A projection row's expiry differs: it is stored as a tombstone and
+reaches the feed as `projection-entry.deleted`
+(`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`).
 
-The user wants the notification to be an **ephemeral event**: it is broadcast
-to interested subscribers and is never recorded. A stored announcement would
-itself need a TTL, and the user wants to avoid that.
+## Design
 
-This deliberately differs from projections. A projection row's expiry is
-announced on the subscription feed as a `projection-entry.deleted`, and
-the row's tombstone is stored
-(`docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`). The feed
-announcement is itself not stored; what events lack is a write path that
-carries one.
+Recorded in `docs/adr/0031-event-expiry-notices-are-ephemeral.md`.
 
-## Open questions
-
-- Which member sends the broadcast? Every member applies the TTL chunk. Is it
-  the leader only, or does each member tell its own WebSocket subscribers?
-- A subscriber that is offline while the chunk is applied would see nothing.
-  Is that acceptable?
-- How does a subscriber say that it cares: through its topic subscription, or
-  with an opt-in flag?
-- What does the message contain: the expired event's id, its topic, its
-  position, the chunk's log index?
+- Each member tells its own WebSocket subscribers when it applies the
+  `events.ttl_chunk`. Delivery is best-effort.
+- An offline subscriber hears nothing later.
+- An `events` subscription opts in with `es-meta-expiries: true`. The notices
+  cover its topic, or the whole group, and ignore `es-meta-query`.
+- One `es-meta-op: event-expired` document for each expired event, with
+  `es-meta-sub`, `es-id`, `es-topic`, `es-meta-log-index` and `es-meta-part`.
+- Only events that were live until the chunk are announced, including `PT0S`
+  events that are deleted without a tombstone.
+- The Rust client SDK gets an opt-in and `MetaEvent::EventExpired`. The
+  apprentices neither opt in nor remove events from their windows.
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/ttl.rs`: proposes `events.ttl_chunk`
-- `event-sorcerer-sdk/src/storage/demux.rs`: `run_events_chunk` applies it
-- `api/src/routes/ws.rs`: WebSocket subscribers
-- `docs/adr/0005-log-driven-ttl-eviction.md`
-- `docs/adr/0018-ttl-expiry-tombstones-a-projection-row.md`
+- `event-sorcerer-sdk/src/storage/event_store.rs`: `chunk` returns the expired events
+- `event-sorcerer-sdk/src/storage/state_machine.rs`: the in-memory feed
+- `api/src/routes/ws.rs`: the subscription and the notice
+- `event-sorcerer-wire/src/socket.rs`: the wire names
+- `event-sorcerer-client-sdk/src/event.rs`: `MetaEvent::EventExpired`
 
 ## Grill Log
 
@@ -51,3 +49,4 @@ carries one.
 - Q: Is it acceptable that an offline subscriber never hears about the expiry? — A: Yes. The notice is not recorded and is not replayed on resume.
 - Q: How does a subscriber say that it cares? — A: With an opt-in flag on an `events` subscription. The notices cover the same topic, or the whole group, as the subscription. They ignore `es-meta-query`, because an expired event's headers and body are gone once the chunk is applied.
 - Q: What does the message contain? — A: One `es-meta-op: event-expired` message per expired event, with `es-meta-sub`, `es-id`, `es-topic`, `es-meta-log-index` and `es-meta-part` (the original position of the event). The log index of the TTL chunk is left out. Only events that were live until this chunk are announced, including `PT0S` events that are deleted without a tombstone.
+- Q: How much should the Rust client SDK expose? — A: An opt-in on event subscriptions and a `MetaEvent::EventExpired { id, topic, index, part }` variant. The apprentices neither opt in nor remove events from their windows.

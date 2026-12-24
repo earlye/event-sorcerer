@@ -501,6 +501,7 @@ fn encode_subscription(subscription: &JournalSubscription) -> String {
         "since": since,
         "until": until,
         "length": options.length,
+        "expiries": options.expiries,
     })
     .to_string()
 }
@@ -562,6 +563,8 @@ fn decode_subscription(bytes: &[u8]) -> Result<JournalSubscription, DurableError
             since,
             until,
             length: value["length"].as_u64(),
+            // A record written before the field existed did not ask.
+            expiries: value["expiries"].as_bool().unwrap_or(false),
         },
     })
 }

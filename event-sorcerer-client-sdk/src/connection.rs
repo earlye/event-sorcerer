@@ -320,6 +320,9 @@ pub struct SubscribeOptions {
     /// End after this many events have been delivered. Meta events do not count. `Some(0)` ends
     /// the subscription at once.
     pub length: Option<u64>,
+    /// Also deliver a [`MetaEvent::EventExpired`] for each event of the subscription's scope that
+    /// expires while it is open. Best-effort: see that variant.
+    pub expiries: bool,
 }
 
 /// A point in a group's log to start a subscription after.

@@ -52,6 +52,7 @@ use crate::storage::checkpoint::Staged;
 use crate::storage::demux;
 use crate::storage::event_store;
 use crate::storage::event_store::EventRange;
+use crate::storage::event_store::ExpiredEvent;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
@@ -166,10 +167,18 @@ pub struct StateMachineStore {
     /// [`PROJECTION_FEED_CAPACITY`] writes behind, counting writes to every type, misses some,
     /// and reads the current rows again.
     projection_writes: broadcast::Sender<Arc<ProjectionWrite>>,
+    /// The live feed of the events that TTL chunks expired, in one batch for each committed
+    /// `apply`. It is in memory only, and a subscriber that falls more than
+    /// [`EXPIRY_FEED_CAPACITY`] batches behind misses some
+    /// (`docs/adr/0031-event-expiry-notices-are-ephemeral.md`).
+    expiries: broadcast::Sender<Arc<[ExpiredEvent]>>,
 }
 
 /// How many projection writes the live feed holds for its slowest subscriber.
 pub const PROJECTION_FEED_CAPACITY: usize = 1024;
+
+/// How many batches of expired events the live feed holds for its slowest subscriber.
+pub const EXPIRY_FEED_CAPACITY: usize = 64;
 
 impl StateMachineStore {
     pub fn new(db: Handle, group: GroupId) -> Self {
@@ -178,12 +187,18 @@ impl StateMachineStore {
             group,
             receiving: Arc::default(),
             projection_writes: broadcast::channel(PROJECTION_FEED_CAPACITY).0,
+            expiries: broadcast::channel(EXPIRY_FEED_CAPACITY).0,
         }
     }
 
     /// A receiver of the projection writes that commit from now on.
     pub fn projection_writes(&self) -> broadcast::Receiver<Arc<ProjectionWrite>> {
         self.projection_writes.subscribe()
+    }
+
+    /// A receiver of the batches of events that expire from now on.
+    pub fn event_expiries(&self) -> broadcast::Receiver<Arc<[ExpiredEvent]>> {
+        self.expiries.subscribe()
     }
 
     /// Sends `writes`, which have committed, to the live feed. Having no subscriber is not an
@@ -725,9 +740,15 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     {
         let mut tx = self.db.begin().await.map_err(to_io)?;
         let mut writes = Vec::new();
-        let responses = apply_entries(&mut tx, self.group, entries, &mut writes).map_err(unbox)?;
+        let mut expired = Vec::new();
+        let responses = apply_entries(&mut tx, self.group, entries, &mut writes, &mut expired)
+            .map_err(unbox)?;
         tx.commit().map_err(to_io)?;
         self.announce(writes);
+        if !expired.is_empty() {
+            // Having no subscriber is not an error.
+            let _ = self.expiries.send(expired.into());
+        }
         Ok(responses)
     }
 
@@ -807,13 +828,14 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
 ///
-/// Appends to `writes` the projection writes that the entries made, for the caller to announce
-/// once the transaction commits.
+/// Appends to `writes` the projection writes that the entries made, and to `expired` the events
+/// that their TTL chunks expired, for the caller to announce once the transaction commits.
 fn apply_entries<I>(
     tx: &mut Tx,
     group: GroupId,
     entries: I,
     writes: &mut Vec<ProjectionWrite>,
+    expired: &mut Vec<ExpiredEvent>,
 ) -> HelperResult<Vec<AppResponse>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
@@ -839,7 +861,8 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                demux::apply_bundle(tx, group, log_id.index, &req.message, writes).map_err(to_io)?
+                demux::apply_bundle(tx, group, log_id.index, &req.message, writes, expired)
+                    .map_err(to_io)?
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);

@@ -22,6 +22,8 @@
 //!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
 //! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
 //!   entry `since`, rather than after the whole entry.
+//! - `es-meta-expiries`, on an `events` subscription, is `true` to ask for expiry notices, or
+//!   `false`, the default. See Expiry notices below.
 //! - `es-meta-query` is the subscription's query for the installed query language
 //!   (`crate::query`): the raw query string that follows `?` on `GET /topics/v1/{group}/{topic}`,
 //!   such as `q=%28where%3A%20%7Bstatus%3A%20%22open%22%7D%29`. The language reads its own
@@ -116,11 +118,33 @@
 //! measured only when a live read returns a full page of [`PAGE`] events, so a subscription fewer
 //! than [`PAGE`] events behind is never dropped, whatever the limit.
 //!
+//! # Expiry notices
+//!
+//! An `events` subscription with `es-meta-expiries: true` is also told when an event of its
+//! topic, or of any topic in the group, expires. Each expired event is one document:
+//! `es-meta-op: event-expired`, `es-meta-sub`, the event's `es-id` and `es-topic`, and
+//! `es-meta-log-index` and `es-meta-part`, the event's own position. It is sent for an event that
+//! was live until a TTL chunk, whether the chunk left a tombstone or deleted it (`PT0S`), and not
+//! when an old tombstone is removed.
+//!
+//! The notice is best-effort and is never recorded
+//! (`docs/adr/0031-event-expiry-notices-are-ephemeral.md`). Each member tells its own
+//! subscribers when it applies the chunk, so a member that is behind tells them late. A
+//! subscriber hears nothing of what expired while it had no subscription open, nor of the chunks
+//! that its member skipped by installing a checkpoint, nor of batches that the feed dropped
+//! because the subscription fell more than `EXPIRY_FEED_CAPACITY` batches behind.
+//!
+//! A notice ignores `es-meta-query`, because the event's headers and body are gone. It also
+//! ignores `since`, `until` and `length`: a notice can be about any position, including an event
+//! that the subscription never sent, and it does not count against `es-meta-length`. None is sent
+//! once the subscription has ended.
+//!
 //! # Projection types
 //!
 //! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
 //! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
-//! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`. The
+//! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`, and so is
+//! `es-meta-expiries`. The
 //! server attaches the subscription to the group's live feed of applied projection writes first,
 //! then sends `current-rows`, then the current rows in `es-id` order, a page at a time. After
 //! each page it sends the writes that the feed holds for rows already sent, and drops those for
@@ -255,6 +279,7 @@ use event_sorcerer_sdk::bundle::document::Document;
 use event_sorcerer_sdk::bundle::socket::CODE;
 use event_sorcerer_sdk::bundle::socket::CONSUMER;
 use event_sorcerer_sdk::bundle::socket::DELETE_AFTER;
+use event_sorcerer_sdk::bundle::socket::EXPIRIES;
 use event_sorcerer_sdk::bundle::socket::GROUP;
 use event_sorcerer_sdk::bundle::socket::INGESTED_AT;
 use event_sorcerer_sdk::bundle::socket::KIND;
@@ -267,6 +292,7 @@ use event_sorcerer_sdk::bundle::socket::OP_CAUGHT_UP;
 use event_sorcerer_sdk::bundle::socket::OP_CURRENT_ROWS;
 use event_sorcerer_sdk::bundle::socket::OP_END;
 use event_sorcerer_sdk::bundle::socket::OP_ERROR;
+use event_sorcerer_sdk::bundle::socket::OP_EVENT_EXPIRED;
 use event_sorcerer_sdk::bundle::socket::OP_PUBLISH;
 use event_sorcerer_sdk::bundle::socket::OP_PUBLISHED;
 use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBE;
@@ -289,6 +315,7 @@ use event_sorcerer_sdk::storage::projection::ProjectionRow;
 use event_sorcerer_sdk::storage::projection::ProjectionWrite;
 use event_sorcerer_sdk::storage::registry;
 use event_sorcerer_sdk::storage::registry::TopicEntry;
+use event_sorcerer_sdk::storage::ExpiredEvent;
 use event_sorcerer_sdk::storage::StoredEvent;
 use event_sorcerer_sdk::topic::ConsumerPosition;
 use event_sorcerer_sdk::topic::ProjectionType;
@@ -784,6 +811,17 @@ impl Connection {
                 )
             })?,
         };
+        let expiries = match doc.headers.get(EXPIRIES) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(raw) => {
+                return Err(error_document(
+                    Code::Malformed,
+                    about,
+                    &format!("{EXPIRIES} {raw:?} is neither true nor false"),
+                ))
+            }
+        };
         if range.length == Some(0) {
             return Ok(vec![end_document(id)]);
         }
@@ -805,8 +843,10 @@ impl Connection {
             Some(Until::Index(_)) | None => None,
         };
         self.watch(&node);
+        let expiries = expiries.then(|| node.event_expiries());
         self.subs.push(Subscription {
             id: id.to_string(),
+            expiries,
             node,
             stage,
             until: range.until,
@@ -831,7 +871,7 @@ impl Connection {
         projection_type: ProjectionType,
         query: Option<Arc<dyn CompiledQuery>>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
-        if let Some(bound) = [SINCE, SINCE_PART, UNTIL, LENGTH]
+        if let Some(bound) = [SINCE, SINCE_PART, UNTIL, LENGTH, EXPIRIES]
             .into_iter()
             .find(|name| doc.headers.contains(name))
         {
@@ -1116,6 +1156,8 @@ struct Subscription {
     kind_guard: Option<KindGuard>,
     /// Filters and selects the events that the stage releases, if the subscribe had a query.
     query: Option<Arc<dyn CompiledQuery>>,
+    /// The live feed of expired events, if the subscribe asked for expiry notices.
+    expiries: Option<broadcast::Receiver<Arc<[ExpiredEvent]>>>,
 }
 
 /// The deadline of a subscription with a time `until`: the local clock passing `until` plus the
@@ -1194,6 +1236,7 @@ impl Subscription {
         !self.caught_up
             || self.bounded()
             || self.stopped()
+            || self.expiries.as_ref().is_some_and(|feed| !feed.is_empty())
             || self.kind_guard.as_ref().is_some_and(KindGuard::has_work)
             || self.behind(self.applied())
     }
@@ -1220,6 +1263,7 @@ impl Subscription {
                 self.caught_up = true;
                 out.push(sub_document(OP_CAUGHT_UP, &self.id));
             }
+            self.send_expiries(&mut out);
             return (out, false);
         }
         let topic = self.stage.topic();
@@ -1258,7 +1302,38 @@ impl Subscription {
         if !full {
             self.cursor = self.cursor.max(applied.map(end_of));
         }
+        // After the page, so that the notice for an event that the page read just before it
+        // expired follows the event.
+        self.send_expiries(&mut out);
         (out, false)
+    }
+
+    /// Appends the notices of the next batch of expired events that the feed holds, leaving out
+    /// other topics. One batch for each step, so that a backlog does not pile up in one reply.
+    fn send_expiries(&mut self, out: &mut Vec<Vec<u8>>) {
+        let Some(feed) = self.expiries.as_mut() else {
+            return;
+        };
+        loop {
+            match feed.try_recv() {
+                Ok(batch) => {
+                    let topic = self.stage.topic();
+                    out.extend(
+                        batch
+                            .iter()
+                            .filter(|event| topic.is_none_or(|topic| topic == event.topic))
+                            .map(|event| expired_document(&self.id, event)),
+                    );
+                    return;
+                }
+                Err(TryRecvError::Lagged(missed)) => tracing::debug!(
+                    subscription = %self.id,
+                    missed,
+                    "subscription fell behind the expiry feed; those notices are lost"
+                ),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return,
+            }
+        }
     }
 
     /// Delivers what the stage still holds, then ends the subscription.
@@ -1803,6 +1878,21 @@ fn entry_document(sub: &str, headers: &Headers, body: &[u8]) -> Vec<u8> {
     meta.push(SUB, sub.to_string());
     let mut out = Vec::new();
     write_document(&mut out, headers, &meta, body);
+    out
+}
+
+/// The `event-expired` notice for `event` on subscription `sub`.
+fn expired_document(sub: &str, event: &ExpiredEvent) -> Vec<u8> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_ID, event.id.clone());
+    headers.push(bundle::ES_TOPIC, event.topic.clone());
+    let mut meta = Headers::new();
+    meta.push(OP, OP_EVENT_EXPIRED);
+    meta.push(SUB, sub.to_string());
+    meta.push(LOG_INDEX, event.log_index.to_string());
+    meta.push(PART, event.part.to_string());
+    let mut out = Vec::new();
+    write_document(&mut out, &headers, &meta, &[]);
     out
 }
 

@@ -18,7 +18,7 @@
 //!
 //! Every event has a kind, and the kind decides which of three families it is in:
 //!
-//! - [`MetaKind`]: the four `es.subscription.*` kinds of the control documents that the server
+//! - [`MetaKind`]: the `es.subscription.*` kinds of the control documents that the server
 //!   sends about a subscription. A [`MetaEvent`] is not in any log, so it has no `es-id`, log
 //!   index, `es-positions` or ingestion time. Nothing can publish one: the server rejects every
 //!   published kind under `es.subscription.`, and this crate's publishing calls take only a

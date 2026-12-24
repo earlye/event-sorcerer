@@ -31,6 +31,7 @@ use turso_core::LimboError;
 use crate::bundle::{self, validate, Bundle, Headers, Part, PartSpan};
 use crate::evict;
 use crate::group_config;
+use crate::storage::event_store::ExpiredEvent;
 use crate::storage::event_store::{
     self, BundleRow, EventRow, OngoingPurge, OngoingRecalc, Ranges, RecalcCursor, RecalcTarget,
     Unstored,
@@ -63,17 +64,19 @@ use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
 /// written, no later entry may (ADR 0013). On replay the fact is already present unless this is
 /// the entry that wrote it, and writing the same value again changes nothing.
 ///
-/// Appends to `writes` the projection writes that the entry made and kept, in order, for the
-/// caller to announce once the batch commits.
+/// Appends to `writes` the projection writes that the entry made and kept, in order, and to
+/// `expired` the events that a TTL chunk in it expired, for the caller to announce once the
+/// batch commits.
 pub fn apply_bundle(
     tx: &mut Tx,
     group: GroupId,
     log_index: u64,
     message: &[u8],
     writes: &mut Vec<ProjectionWrite>,
+    expired: &mut Vec<ExpiredEvent>,
 ) -> Result<AppResponse, LimboError> {
     let first_entry = event_store::config_value(tx, group_config::BOOTSTRAPPED_KEY)?.is_none();
-    let response = demux_bundle(tx, group, log_index, first_entry, message, writes)?;
+    let response = demux_bundle(tx, group, log_index, first_entry, message, writes, expired)?;
     if first_entry {
         event_store::set_config(tx, group_config::BOOTSTRAPPED_KEY, &log_index.to_string())?;
     }
@@ -89,6 +92,7 @@ fn demux_bundle(
     first_entry: bool,
     message: &[u8],
     writes: &mut Vec<ProjectionWrite>,
+    expired: &mut Vec<ExpiredEvent>,
 ) -> Result<AppResponse, LimboError> {
     let unstamped = |parts| AppResponse {
         index: log_index,
@@ -185,6 +189,7 @@ fn demux_bundle(
             outcomes
         }
     };
+    expired.append(&mut written.expired);
     write_bundle(tx, entry, message, &spans, written)?;
     Ok(AppResponse {
         index: log_index,
@@ -208,6 +213,9 @@ struct Written {
     ranges: Ranges,
     /// The `(start, end)` in the row of each event of this entry that a purge deleted.
     purged: Ranges,
+    /// The events that a TTL chunk in this entry expired, to announce once the batch commits.
+    /// Kept here so that rolling an atomic bundle back discards them with the rest.
+    expired: Vec<ExpiredEvent>,
 }
 
 impl Written {
@@ -217,6 +225,7 @@ impl Written {
             bytes: Vec::new(),
             ranges: Vec::new(),
             purged: Vec::new(),
+            expired: Vec::new(),
         }
     }
 
@@ -860,7 +869,7 @@ fn run_events_chunk(
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let purged = event_store::chunk(
+    let (purged, expired) = event_store::chunk(
         conn,
         entry.ingested_at,
         body.max_events,
@@ -868,6 +877,7 @@ fn run_events_chunk(
         |topic| registry::tombstone_ttl(conn, topic),
     )?;
     written.purged.extend(purged);
+    written.expired.extend(expired);
     Ok(Outcome::Applied)
 }
 
@@ -1873,9 +1883,16 @@ mod tests {
     ) -> (Vec<PartOutcome>, Vec<ProjectionWrite>) {
         let mut tx = db.blocking_begin().expect("begin");
         let mut writes = Vec::new();
-        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message, &mut writes)
-            .expect("demux")
-            .parts;
+        let outcomes = apply_bundle(
+            &mut tx,
+            GroupId::nil(),
+            log_index,
+            message,
+            &mut writes,
+            &mut Vec::new(),
+        )
+        .expect("demux")
+        .parts;
         tx.commit().expect("commit");
         (outcomes, writes)
     }
@@ -1955,7 +1972,15 @@ mod tests {
         );
         {
             let mut tx = db.blocking_begin().expect("begin");
-            apply_bundle(&mut tx, GroupId::nil(), 7, &message, &mut Vec::new()).expect("demux");
+            apply_bundle(
+                &mut tx,
+                GroupId::nil(),
+                7,
+                &message,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .expect("demux");
             tx.rollback().expect("the transaction never commits");
         }
         let left_behind = db
@@ -2111,8 +2136,24 @@ mod tests {
         // One transaction, two entries — the shape `apply()` actually gets from openraft, and
         // the reason the rollback is a savepoint rather than a `ROLLBACK`.
         let mut tx = db.blocking_begin().expect("begin");
-        apply_bundle(&mut tx, GroupId::nil(), 1, &good, &mut Vec::new()).expect("demux good");
-        apply_bundle(&mut tx, GroupId::nil(), 2, &bad, &mut Vec::new()).expect("demux bad");
+        apply_bundle(
+            &mut tx,
+            GroupId::nil(),
+            1,
+            &good,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect("demux good");
+        apply_bundle(
+            &mut tx,
+            GroupId::nil(),
+            2,
+            &bad,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect("demux bad");
         tx.commit().expect("commit");
 
         let rows = stored(&db);
