@@ -7,8 +7,8 @@
 //! # Pins
 //!
 //! A checkpoint streams bundle bytes from files while `apply()` and the sweeps keep running. It
-//! pins every bundle in its snapshot ([`BundleStore::pin`]) and releases them when it ends
-//! ([`PinGuard`]). A pinned bundle's file is neither unlinked nor scrubbed, so the stream never
+//! pins the files of its snapshot, bundle files and pack files ([`BundleStore::pin_names`]), and
+//! releases them when it ends ([`PinGuard`]). A pinned file is neither unlinked nor scrubbed, so the stream never
 //! sees a file vanish or a live event's range overwritten; the sweep that skips it picks it up
 //! after the release. The counts are in memory because a pin matters only while a stream runs and
 //! a crash ends every stream, so a stored count could only go stale.
@@ -47,7 +47,8 @@ pub fn fs_error(what: impl std::fmt::Display, e: io::Error) -> LimboError {
 /// A group's hot bundle files and their pins.
 pub struct BundleStore {
     fs: Arc<dyn BundleFs>,
-    pins: Mutex<HashMap<u64, u32>>,
+    /// Pin counts by file name.
+    pins: Mutex<HashMap<String, u32>>,
 }
 
 impl BundleStore {
@@ -63,7 +64,7 @@ impl BundleStore {
         Self::new(Arc::new(MemoryFs::new()))
     }
 
-    fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<u64, u32>> {
+    fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
         self.pins.lock().expect("a pin map is never left locked")
     }
 
@@ -102,17 +103,36 @@ impl BundleStore {
     /// Overwrite `ranges` of the bundle at `log_index` with [`SHRED_BYTE`], clamped to the file.
     /// [`io::ErrorKind::NotFound`] if there is no file. Scrubbing a range again changes nothing.
     pub fn scrub(&self, log_index: u64, ranges: &[(usize, usize)]) -> io::Result<()> {
-        let name = file_name(log_index);
-        let len = self.fs.len(&name)?;
+        self.scrub_name(&file_name(log_index), ranges)
+    }
+
+    /// [`Self::scrub`] for the file `name`, such as a pack file.
+    pub fn scrub_name(&self, name: &str, ranges: &[(usize, usize)]) -> io::Result<()> {
+        let len = self.fs.len(name)?;
         for &(start, end) in ranges {
             let end = (end as u64).min(len);
             let start = start as u64;
             if start < end {
                 self.fs
-                    .write_range(&name, start, &vec![SHRED_BYTE; (end - start) as usize])?;
+                    .write_range(name, start, &vec![SHRED_BYTE; (end - start) as usize])?;
             }
         }
         Ok(())
+    }
+
+    /// Write the file `name`, durable under that name when this returns.
+    pub fn write_name(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.fs.write_atomic(name, bytes)
+    }
+
+    /// `len` bytes from `start` of the file `name`.
+    pub fn read_name_range(&self, name: &str, start: u64, len: u64) -> io::Result<Vec<u8>> {
+        self.fs.read_range(name, start, len)
+    }
+
+    /// The length of the file `name`.
+    pub fn len_name(&self, name: &str) -> io::Result<u64> {
+        self.fs.len(name)
     }
 
     /// The names of every file in the store, including incomplete writes.
@@ -120,11 +140,11 @@ impl BundleStore {
         self.fs.list()
     }
 
-    /// Remove the file `name`, whatever it is, unless it is a pinned bundle. Returns whether
-    /// the file is gone: a file that was already missing counts, a pinned bundle does not.
+    /// Remove the file `name`, whatever it is, unless it is pinned. Returns whether the file is
+    /// gone: a file that was already missing counts, a pinned file does not.
     pub fn unlink_name(&self, name: &str) -> io::Result<bool> {
         let pins = self.pins();
-        if parse_file_name(name).is_some_and(|index| pins.contains_key(&index)) {
+        if pins.contains_key(name) {
             return Ok(false);
         }
         match self.fs.unlink(name) {
@@ -141,20 +161,30 @@ impl BundleStore {
 
     /// Is some checkpoint streaming the bundle at `log_index`?
     pub fn is_pinned(&self, log_index: u64) -> bool {
-        self.pins().contains_key(&log_index)
+        self.is_pinned_name(&file_name(log_index))
     }
 
-    /// Pin each of `log_indexes` until the returned guard drops.
+    /// Is some checkpoint streaming from the file `name`?
+    pub fn is_pinned_name(&self, name: &str) -> bool {
+        self.pins().contains_key(name)
+    }
+
+    /// Pin the hot file of each of `log_indexes` until the returned guard drops.
     pub fn pin(self: &Arc<Self>, log_indexes: impl IntoIterator<Item = u64>) -> PinGuard {
-        let log_indexes: Vec<u64> = log_indexes.into_iter().collect();
+        self.pin_names(log_indexes.into_iter().map(file_name))
+    }
+
+    /// Pin each of the files `names` until the returned guard drops.
+    pub fn pin_names(self: &Arc<Self>, names: impl IntoIterator<Item = String>) -> PinGuard {
+        let names: Vec<String> = names.into_iter().collect();
         let mut pins = self.pins();
-        for log_index in &log_indexes {
-            *pins.entry(*log_index).or_insert(0) += 1;
+        for name in &names {
+            *pins.entry(name.clone()).or_insert(0) += 1;
         }
         drop(pins);
         PinGuard {
             store: self.clone(),
-            log_indexes,
+            names,
         }
     }
 }
@@ -169,17 +199,17 @@ impl std::fmt::Debug for BundleStore {
 #[derive(Debug)]
 pub struct PinGuard {
     store: Arc<BundleStore>,
-    log_indexes: Vec<u64>,
+    names: Vec<String>,
 }
 
 impl Drop for PinGuard {
     fn drop(&mut self) {
         let mut pins = self.store.pins();
-        for log_index in &self.log_indexes {
-            if let Some(count) = pins.get_mut(log_index) {
+        for name in &self.names {
+            if let Some(count) = pins.get_mut(name) {
                 *count -= 1;
                 if *count == 0 {
-                    pins.remove(log_index);
+                    pins.remove(name);
                 }
             }
         }

@@ -343,16 +343,19 @@ publishing into the group-topic, which the address makes unnecessary)
 
 **Bundle store**:
 Each bundle's bytes as the RAFT log holds them, the client's message
-with the leader's stamp headers in front, one **Bundle file** per log
-index, with an `es_bundles` row beside it for the bundle's metadata. A
+with the leader's stamp headers in front, with an `es_bundles` row
+beside them for the bundle's metadata. A member keeps them in one
+**Bundle file** per log index until it moves them into a **Pack file**
+or an **Archive** file. A
 stored event points into its bundle's bytes by byte range instead of
 holding its own copy of the body. The bundle lives until no event is
 stored in it and the retention for its unstored
 parts (the group config key `unstored-part-retention`, an ISO 8601 duration) has
 passed or is unset
 (`docs/adr/0016-the-store-keeps-each-bundle-as-logged-and-purges-shred.md`,
-`docs/adr/0029-hot-bundle-bytes-live-in-files.md`). Its body can move to an **Archive** file, which
-unlinks the **Bundle file**.
+`docs/adr/0029-hot-bundle-bytes-live-in-files.md`). **Compact** can move its surviving bytes to a
+**Pack file**, and archival can move its body to an **Archive** file. Either one removes the
+**Bundle file**.
 
 **Bundle file**:
 The file `<log_index>.bundle` that holds a **Bundle**'s stored bytes,
@@ -362,16 +365,52 @@ row commits, so a file can outlive a transaction that did not commit.
 Opening a db and **Sweep**s remove such files. It is member-local, like
 the group db's `io` and `name`: members may keep their files on
 different media, and nothing replicated records where one is.
-A checkpoint pins the bundle files it streams, in memory, until it
-ends; a pinned file is neither unlinked nor scrubbed
+A checkpoint pins the bundle files and **Pack file**s it streams, in
+memory, until it ends; a pinned file is neither unlinked nor scrubbed
 (`docs/adr/0029-hot-bundle-bytes-live-in-files.md`).
 _Avoid_: "hot column" (retired — the bytes were a blob column of
 `es_bundles` until ADR 0029)
 
+**Pack file**:
+A file `<uuid>.pack` that holds the surviving bytes of one or more
+**Bundle**s, beside the **Bundle file**s. **Compact** writes it. It is
+member-local, and it is never rewritten except where the **Sweep**
+overwrites purged ranges
+(`docs/adr/0032-compact-packs-survivors-across-bundles.md`).
+_Avoid_: "compact file"; "archive" (an **Archive** file holds whole
+bodies and is the cold tier)
+
+**Compact**:
+The step that an operator asks one member for, which writes the
+**Survivor**s of the named **Bundle file**s and **Pack file**s into one
+new **Pack file** and removes the named files. All of them are
+compacted or none is. It changes nothing replicated, and nothing runs
+it automatically.
+_Avoid_: "compaction" alone, which also names RAFT's truncation of its
+log; "explode" (there is no step that writes one file per part)
+
+**Survivor**:
+A byte of a **Bundle** that **Compact** keeps: any byte that is not in
+a run of 64 or more `0x55` bytes. An applied purge leaves such a run
+where it **Shred**s, so the message envelope, stored events and
+retained unstored parts survive. A run that was real content is left
+out too, and reads back the same. A shorter shredded run is kept. A
+deadline that has passed removes nothing. The TTL chunk that purges the
+bytes does, when it is applied.
+
+**Locator table**:
+The member-local `es_bundle_locator`, which maps each segment of a
+packed **Bundle**, `(log_index, start, length)`, to a place in a **Pack
+file**, and records the bundle's original length. A read rebuilds the
+bundle with its segments at their original offsets and `0x55` in the
+gaps, so the offsets in `es_events` mean the same on every member. It
+is not in a checkpoint, and a checkpoint install empties it.
+
 **Sweep**:
-The step that overwrites, in **Bundle file**s and **Archive** files, the
-ranges that purges recorded in the member-local `es_pending_scrub`, and
-then removes the bundle files that nothing needs. It runs when a db is
+The step that overwrites, in **Bundle file**s, **Pack file**s and
+**Archive** files, the ranges that purges recorded in the member-local
+`es_pending_scrub`, and then removes the bundle files and pack files
+that nothing needs. It runs when a db is
 opened and when the host calls it. Eventual and best-effort: a purge is
 made after sensitive data has leaked, so the cleanup must be prompt but
 need not be atomic with the purge. `GET /cluster/{group}/pending-scrub`
@@ -495,15 +534,15 @@ To overwrite an evicted event's byte range in its **Bundle store**
 bytes with a fixed byte (`0x55`). The transaction that deletes the
 event's row records the range in `es_pending_scrub`, and reads apply it
 from the moment that transaction commits; the **Sweep** then writes it
-into the **Bundle file**. TTL eviction and **Chain purge** both shred, whatever the
+into the **Bundle file**, **Pack file** or **Archive** file. TTL eviction and **Chain purge** both shred, whatever the
 retention for unstored parts, even when the purge comes later in the
 same entry as the event. `apply()` also shreds the parts that never
 became events, when no retention is set for them. Every member shreds
 the same ranges at the same log index.
 Shredding gives the guarantee that `DELETE` gives, no more: old bytes
 can survive in the WAL, in free pages, in the RAFT log until
-compaction, in checkpoint copies, and in a **Bundle file** until the
-next **Sweep**.
+compaction, in checkpoint copies, and in a **Bundle file** or **Pack
+file** until the next **Sweep**.
 _Avoid_: "crypto-shred" — that is a separate, deferred design
 (`issue-01a24292-fef2-775c-b32b-385617b7de26-crypto-shred-event-data.md`);
 "secure delete", "erasure".
@@ -662,7 +701,7 @@ tier, since a projection write is itself an ordinary event
 is a **Bypassed write**, which never reaches `apply()`. What is *not*
 apply-visible is how this member stored things and what else is
 happening to it: paths, mounts, inodes, permissions, size-on-disk,
-mtime, storage shape (exploded vs. compact), the orphan-reaper's
+mtime, storage shape (bundle file, **Pack file** or **Archive** file), the orphan-reaper's
 queue, the wall clock, and member name/id. The operative rule for
 payloads is **read the event, not the file** — an accessor resolving
 from the row and returning body and headers, exposing nothing about the
