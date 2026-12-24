@@ -374,10 +374,13 @@ _Avoid_: "compaction" alone, which also names RAFT's truncation of its
 log; "explode" (there is no step that writes one file per part)
 
 **Survivor**:
-A byte of a **Bundle** that no applied purge has **Shred**ded: the
-message envelope, stored events and retained unstored parts. A deadline
-that has passed does not by itself end a byte's survival. The TTL chunk
-that purges it does, when it is applied.
+A byte of a **Bundle** that **Compact** keeps: any byte that is not in
+a run of 64 or more `0x55` bytes. An applied purge leaves such a run
+where it **Shred**s, so the message envelope, stored events and
+retained unstored parts survive. A run that was real content is left
+out too, and reads back the same. A shorter shredded run is kept. A
+deadline that has passed removes nothing. The TTL chunk that purges the
+bytes does, when it is applied.
 
 **Locator table**:
 The member-local `es_bundle_locator`, which maps each segment of a
@@ -681,7 +684,7 @@ tier, since a projection write is itself an ordinary event
 is a **Bypassed write**, which never reaches `apply()`. What is *not*
 apply-visible is how this member stored things and what else is
 happening to it: paths, mounts, inodes, permissions, size-on-disk,
-mtime, storage shape (exploded vs. compact), the orphan-reaper's
+mtime, storage shape (bundle file, **Pack file** or **Archive** file), the orphan-reaper's
 queue, the wall clock, and member name/id. The operative rule for
 payloads is **read the event, not the file** — an accessor resolving
 from the row and returning body and headers, exposing nothing about the

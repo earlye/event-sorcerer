@@ -377,18 +377,15 @@ pub fn record_shreds(
     log_index: u64,
     ranges: &[(usize, usize)],
 ) -> Result<(), LimboError> {
-    let file = match archived_file(conn, log_index)? {
-        Some(file) => file,
-        None => match pack::packed(conn, log_index)? {
-            // A pack's ranges are recorded as offsets into the pack, so that the sweep does not
-            // need the locator rows, which a deleted bundle no longer has.
-            Some(packed) => {
-                return insert_pending(conn, log_index, &packed.file, &packed.map(ranges));
-            }
-            None => bundle_files::file_name(log_index),
-        },
-    };
-    insert_pending(conn, log_index, &file, ranges)
+    if let Some(file) = archived_file(conn, log_index)? {
+        return insert_pending(conn, log_index, &file, ranges);
+    }
+    // A pack's ranges are recorded as offsets into the pack, so that the sweep does not need the
+    // locator rows, which a deleted bundle no longer has.
+    if let Some(packed) = pack::packed(conn, log_index)? {
+        return insert_pending(conn, log_index, &packed.file, &packed.map(ranges));
+    }
+    insert_pending(conn, log_index, &bundle_files::file_name(log_index), ranges)
 }
 
 /// Add `ranges` of `file`, in that file's own coordinates, to `es_pending_scrub`.
@@ -422,8 +419,7 @@ pub fn clear_hot_pending(conn: &Conn) -> Result<(), LimboError> {
         .query(|row| {
             let log_index = row.get::<i64>(0)? as u64;
             let file = row.get::<String>(1)?;
-            if bundle_files::parse_file_name(&file) == Some(log_index)
-                || pack::parse_pack_name(&file)
+            if bundle_files::parse_file_name(&file) == Some(log_index) || pack::is_pack_name(&file)
             {
                 hot.push((log_index, file));
             }
@@ -708,7 +704,7 @@ pub(crate) fn sweep_pending(conn: &Conn) -> Result<u64, LimboError> {
     let mut written = 0;
     let mut done = Vec::new();
     for ((log_index, file), ranges) in &pending {
-        if bundle_files::parse_file_name(file) == Some(*log_index) || pack::parse_pack_name(file) {
+        if bundle_files::parse_file_name(file) == Some(*log_index) || pack::is_pack_name(file) {
             if conn.bundles().is_pinned_name(file) {
                 continue;
             }
@@ -722,6 +718,7 @@ pub(crate) fn sweep_pending(conn: &Conn) -> Result<u64, LimboError> {
                 }
                 Err(e) => {
                     tracing::warn!(
+                        file,
                         log_index,
                         error = %e,
                         "could not overwrite purged ranges of a bundle file; keeping its pending purge"
@@ -806,12 +803,12 @@ pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, Li
         .bundles()
         .names()
         .map_err(|e| fs_error("listing the bundle files", e))?;
-    // Two reads for the whole sweep, so that its cost under the db lock does not grow with a
+    // Three reads for the whole sweep, so that its cost under the db lock does not grow with a
     // query per file.
     let with_row: HashSet<u64> = event_store::bundle_log_indexes(conn)?.into_iter().collect();
     let archived = archived_log_indexes(conn)?;
-    let packed = pack::packed_log_indexes(conn)?;
-    let packs_in_use = pack::pack_names(conn)?;
+    let (packed, packs_in_use): (HashSet<u64>, HashSet<String>) =
+        pack::locations(conn)?.into_iter().unzip();
     let mut removed = 0;
     for name in names {
         let orphan = match bundle_files::parse_file_name(&name) {
@@ -821,9 +818,9 @@ pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, Li
                     || archived.contains(&log_index)
                     || packed.contains(&log_index)
             }
-            None if pack::parse_pack_name(&name) => !packs_in_use.contains(&name),
+            None if pack::is_pack_name(&name) => !packs_in_use.contains(&name),
             None => name.strip_suffix(TEMP_SUFFIX).is_some_and(|stem| {
-                bundle_files::parse_file_name(stem).is_some() || pack::parse_pack_name(stem)
+                bundle_files::parse_file_name(stem).is_some() || pack::is_pack_name(stem)
             }),
         };
         if !orphan {

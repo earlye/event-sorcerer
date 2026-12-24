@@ -25,15 +25,17 @@ space on filesystems that cannot punch holes, and to reduce block overhead.
 `compact()` takes the names of bundle files and pack files and writes one new pack file,
 `<uuid>.pack`. It holds the db while it works, as a sweep does, so that no `apply()`, purge or
 checkpoint runs between its reads and its commit. It writes the pack durably, replaces the
-locator rows in one transaction, and then unlinks the input files. A file that is missing,
+locator rows in one transaction, and then, with the db held again, unlinks the input files that
+no row needs. A file that is missing,
 pinned by a checkpoint or archived refuses the whole call.
 
-The dead bytes are found in the resolved bytes, as runs of at least 64 bytes of `0x55`. A
-shorter run stays in the pack, because a locator row would cost more than it saves. Leaving out
-a run that was real content loses nothing, because a read fills the gap with the same byte.
+A survivor is any byte that is not in a run of at least 64 bytes of `0x55`. Compaction finds the
+runs in the resolved bytes, so it leaves out every such run, whether a purge shredded it or it was
+real content. Leaving out real content loses nothing, because a read fills the gap with the same
+byte. A shorter run stays in the pack, because a locator row would cost more than it saves.
 
-`compact()` reads no clock. It leaves out only what an applied purge has shredded, so an event or
-an unstored part whose deadline has passed stays until its TTL chunk applies. Dropping it on the
+`compact()` reads no clock. A deadline that has passed shreds nothing, so an event or an
+unstored part that is past its deadline stays until its TTL chunk applies. Dropping it on the
 member's own clock would make that member's reads and checkpoints differ from the others', and a
 clock that runs ahead would destroy live data.
 

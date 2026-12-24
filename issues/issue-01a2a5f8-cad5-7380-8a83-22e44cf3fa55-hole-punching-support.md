@@ -19,6 +19,10 @@ The owner's view of how the two approaches relate:
   blocks and does nothing about the partly used last block of a small file.
 - `explode()` probably has less utility in general.
 
+`explode()` was not built. `compact()` was, and it packs across bundles
+(`docs/adr/0031-compact-packs-survivors-across-bundles.md`). A compacted bundle has a locator
+table, so hole punching would have to apply to pack files too.
+
 ## Open points
 
 - A punched range reads as zeros, not `0x55`. The doc comment on `SHRED_BYTE` says that one

@@ -77,10 +77,11 @@ struct CompactResponse {
 /// Packs the surviving bytes of the named bundle and pack files into one new pack file, on this
 /// member only (`docs/adr/0031-compact-packs-survivors-across-bundles.md`).
 ///
-/// Either every file is compacted or nothing changes. An empty list or a name that is neither a
-/// bundle file's nor a pack file's is a 400, a file that the store does not have is a 404, and a
-/// file that is archived or that a checkpoint is streaming is a 409. The body of each names the
-/// file and says why.
+/// Either every file is compacted or nothing changes. The body of an error says why. An empty
+/// list or a name that is neither a bundle file's nor a pack file's is a 400, a file that the db
+/// does not refer to is a 404, and one that is archived or that a checkpoint is streaming is a
+/// 409. A failure of the db or the file system, which includes a file that the db refers to and
+/// that is not there, is a 500.
 async fn compact(
     GroupNode(node): GroupNode,
     Json(req): Json<CompactReq>,
@@ -99,7 +100,7 @@ async fn compact(
             CompactError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if status.is_server_error() {
-            tracing::warn!(operation = "cluster/compact", group = %node.group_id, error = %e, "request failed");
+            tracing::warn!(operation = "cluster/compact", group = %node.group_id, files = ?req.files, error = %e, "request failed");
         }
         (status, e.to_string())
     })?;

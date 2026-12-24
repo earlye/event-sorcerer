@@ -81,9 +81,11 @@ case of a column.
    moment the transaction commits. The sweep then overwrites the ranges
    with `0x55`, syncs, and deletes the rows. For a packed bundle the
    purge records offsets into the pack file and not into the bundle, so
-   that the sweep needs no locator row. A bundle that leaves its pack,
-   because its row was deleted or it was archived, records all of its
-   bytes there in the same way. A crash between the commit
+   that the sweep needs no locator row. A bundle also leaves its
+   pack when its row is deleted, when it is archived, or when a
+   reapplied entry writes it again. Each records every byte of the
+   bundle's segments, as offsets into the pack, for the sweep to
+   overwrite. A crash between the commit
    and the sweep leaves the rows, and the sweep at the next open
    finishes the job. Overwriting a range again changes nothing.
    The guarantee is eventual and best-effort. A purge is made after
@@ -132,9 +134,9 @@ case of a column.
   for each part, or packing many bundles into one file, needs a locator
   from `(log_index, part)` to `(file, offset, length)` that is member
   local, because members would otherwise hold different values in a
-  replicated table. The archive is the one pack that exists.
-  `issues/issue-01a27d32-331c-71c1-bdac-8f96ceb39e04-explode-compact-and-locator-table.md`
-  takes the rest up.
+  replicated table. The archive was then the
+  one pack. ADR 0031 has since added pack files and that locator, and
+  no file for each part.
 - **Scrub inside the purge's transaction.** The transaction cannot
   undo a file write. A scrub before the commit destroys a live event's
   bytes if the transaction rolls back, and one after it, with nothing

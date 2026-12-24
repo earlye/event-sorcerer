@@ -42,7 +42,7 @@ fn new_pack_name() -> String {
 }
 
 /// Is `name` a pack file name, `<hyphenated lowercase uuid>.pack`?
-pub fn parse_pack_name(name: &str) -> bool {
+pub fn is_pack_name(name: &str) -> bool {
     name.strip_suffix(SUFFIX).is_some_and(|stem| {
         Uuid::try_parse(stem).is_ok_and(|uuid| uuid.hyphenated().to_string() == stem)
     })
@@ -51,7 +51,8 @@ pub fn parse_pack_name(name: &str) -> bool {
 /// Why `compact` would not take one of the files it was given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompactRefusal {
-    /// The store has no such file in use. The text says more.
+    /// The db refers to no such file. The text says more. A file that the db does refer to and
+    /// that is not there is [`CompactError::Storage`] instead.
     Missing(String),
     /// A checkpoint is streaming from it.
     Pinned,
@@ -85,7 +86,7 @@ impl std::fmt::Display for CompactError {
                  (<uuid>.pack)"
             ),
             Self::Refused { file, reason } => match reason {
-                CompactRefusal::Missing(why) => write!(f, "{file} is missing: {why}"),
+                CompactRefusal::Missing(why) => write!(f, "cannot compact {file}: {why}"),
                 CompactRefusal::Pinned => {
                     write!(f, "{file} is pinned by a checkpoint that is streaming it")
                 }
@@ -206,22 +207,25 @@ pub(crate) fn packed(conn: &Conn, log_index: u64) -> Result<Option<Packed>, Limb
                 offset: row.get::<i64>(3)? as usize,
             };
             let bundle_len = row.get::<i64>(4)? as usize;
-            found
-                .get_or_insert_with(|| Packed {
-                    log_index,
-                    file,
-                    bundle_len,
-                    segments: Vec::new(),
-                })
-                .segments
-                .push(segment);
+            let packed = found.get_or_insert_with(|| Packed {
+                log_index,
+                file: file.clone(),
+                bundle_len,
+                segments: Vec::new(),
+            });
+            if packed.file != file || packed.bundle_len != bundle_len {
+                return Err(LimboError::InternalError(format!(
+                    "the locator rows of bundle {log_index} disagree on its file or length"
+                )));
+            }
+            packed.segments.push(segment);
             Ok(())
         })?;
     Ok(found)
 }
 
 /// Each locator row's `(log_index, file)`.
-fn locations(conn: &Conn) -> Result<Vec<(u64, String)>, LimboError> {
+pub(crate) fn locations(conn: &Conn) -> Result<Vec<(u64, String)>, LimboError> {
     let mut out = Vec::new();
     conn.select([LOG_INDEX, FILE])
         .from(ES_BUNDLE_LOCATOR)
@@ -232,12 +236,17 @@ fn locations(conn: &Conn) -> Result<Vec<(u64, String)>, LimboError> {
     Ok(out)
 }
 
-/// The log index of every packed bundle.
-pub(crate) fn packed_log_indexes(conn: &Conn) -> Result<HashSet<u64>, LimboError> {
-    Ok(locations(conn)?
-        .into_iter()
-        .map(|(log_index, _)| log_index)
-        .collect())
+/// The log index of each locator row that names `file`: one for each segment in it.
+fn bundles_of_pack(conn: &Conn, file: &str) -> Result<Vec<u64>, LimboError> {
+    let mut out = Vec::new();
+    conn.select([LOG_INDEX])
+        .from(ES_BUNDLE_LOCATOR)
+        .where_(col(FILE).eq(val(file)))
+        .query(|row| {
+            out.push(row.get::<i64>(0)? as u64);
+            Ok(())
+        })?;
+    Ok(out)
 }
 
 /// The name of every pack file that a locator row refers to.
@@ -333,12 +342,8 @@ fn bundles_in(conn: &Conn, file: &str) -> Result<Vec<u64>, CompactError> {
             )));
         }
         vec![log_index]
-    } else if parse_pack_name(file) {
-        let indexes: Vec<u64> = locations(conn)?
-            .into_iter()
-            .filter(|(_, name)| name == file)
-            .map(|(log_index, _)| log_index)
-            .collect();
+    } else if is_pack_name(file) {
+        let indexes = bundles_of_pack(conn, file)?;
         if indexes.is_empty() {
             return Err(missing("no bundle is stored in it".to_string()));
         }
@@ -353,10 +358,8 @@ fn bundles_in(conn: &Conn, file: &str) -> Result<Vec<u64>, CompactError> {
     }
     match conn.bundles().len_name(file) {
         Ok(_) => Ok(indexes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(missing("the file is not there".to_string()))
-        }
-        Err(e) => Err(fs_error(format!("looking for {file}"), e).into()),
+        // The db refers to the file, so its absence is damage and not a mistake of the caller.
+        Err(e) => Err(fs_error(format!("looking for {file}, which the db refers to"), e).into()),
     }
 }
 
@@ -430,15 +433,15 @@ fn pack_into(conn: &Conn, files: &[&str]) -> Result<CompactReport, CompactError>
 /// into one new pack file, point the locator rows at it, and remove `files`. A name given twice
 /// counts once. Either every file is compacted or, on an error, nothing changes.
 ///
-/// Survivors are the bytes that no applied purge has shredded. No clock is read: an event or an
-/// unstored part whose deadline has passed stays until the TTL chunk that purges it has applied,
-/// so this member's reads and checkpoints show the same bytes as before. Nothing replicated
-/// changes.
+/// Survivors are the bytes that are not in a run of at least [`MIN_GAP`] [`SHRED_BYTE`]s. Such a
+/// run is what an applied purge leaves, but one that was real content is left out too, and reads
+/// back the same. No clock is read: an event or an unstored part whose deadline has passed stays
+/// until the TTL chunk that purges it has applied. Nothing replicated changes.
 ///
-/// The db is held for the whole step, as a sweep holds it, so that no `apply()`, purge,
-/// checkpoint or sweep runs between the reads and the commit. The pack is durable under its final
-/// name before the commit, and `files` are removed after it. A crash at any point leaves files
-/// that the locator rows do not need, which the sweep removes.
+/// The db is held from the first read to the commit, as a sweep holds it, so that no `apply()`,
+/// purge, checkpoint or sweep changes a bundle in between. The pack is durable under its final
+/// name before the commit. `files` are removed afterwards, with the db held again. A crash at any
+/// point leaves only files that no row needs, which the sweep removes.
 pub async fn compact(db: &Handle, files: &[String]) -> Result<CompactReport, CompactError> {
     if files.is_empty() {
         return Err(CompactError::NoFiles);
@@ -452,14 +455,45 @@ pub async fn compact(db: &Handle, files: &[String]) -> Result<CompactReport, Com
     let tx = db.begin().await?;
     let report = pack_into(&tx, &files)?;
     tx.commit()?;
+    remove_compacted(db, &files).await;
+    Ok(report)
+}
+
+/// Remove those of `files`, the inputs of a committed compaction, that the rows as they are now
+/// do not need. The db is held, so that no checkpoint install or `apply()` can write a file of
+/// the same name between the decision and the unlink: either may have run since the commit, and
+/// given a bundle a hot file again. A failure is logged and leaves the file for the sweep.
+async fn remove_compacted(db: &Handle, files: &[&str]) {
+    let conn = match db.read().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not remove compacted files");
+            return;
+        }
+    };
     for file in files {
-        // A checkpoint that opened since the commit pins every bundle's file name, and the sweep
-        // removes such a file after the release.
-        if let Err(e) = db.bundles().unlink_name(file) {
+        let needed = match bundle_files::parse_file_name(file) {
+            Some(log_index) => needs_hot_file(&conn, log_index),
+            None => bundles_of_pack(&conn, file).map(|bundles| !bundles.is_empty()),
+        };
+        // A pinned file is not removed either; the sweep removes it after the release.
+        let removed = needed
+            .map_err(anyhow::Error::from)
+            .and_then(|needed| match needed {
+                true => Ok(false),
+                false => Ok(conn.bundles().unlink_name(file)?),
+            });
+        if let Err(e) = removed {
             tracing::warn!(file, error = %e, "could not remove a compacted file");
         }
     }
-    Ok(report)
+}
+
+/// Is the bundle at `log_index` one whose bytes are in its hot file?
+fn needs_hot_file(conn: &Conn, log_index: u64) -> Result<bool, LimboError> {
+    Ok(event_store::bundle_exists(conn, log_index)?
+        && archive::archived_file(conn, log_index)?.is_none()
+        && packed(conn, log_index)?.is_none())
 }
 
 #[cfg(test)]
@@ -602,7 +636,7 @@ mod tests {
 
     #[test]
     fn only_the_canonical_form_is_a_pack_name() {
-        assert!(parse_pack_name(&new_pack_name()));
+        assert!(is_pack_name(&new_pack_name()));
         for name in [
             "x.pack",
             "../0193e8a0-0000-7000-8000-000000000000.pack",
@@ -610,7 +644,7 @@ mod tests {
             "0193e8a0000070008000000000000000.pack",
             "0193e8a0-0000-7000-8000-000000000000.pack.tmp",
         ] {
-            assert!(!parse_pack_name(name), "{name}");
+            assert!(!is_pack_name(name), "{name}");
         }
     }
 
@@ -712,8 +746,8 @@ mod tests {
         let unknown = new_pack_name();
 
         for (file, expected) in [
-            ("9.bundle", "missing"),
-            (unknown.as_str(), "missing"),
+            ("9.bundle", "there is no bundle 9"),
+            (unknown.as_str(), "no bundle is stored in it"),
             ("2.bundle", "archived"),
             ("3.bundle", "pinned"),
             ("../1.bundle", "not a bundle file name"),
@@ -735,6 +769,136 @@ mod tests {
         ));
         assert_eq!(resolve(&db, 1).await, one);
         drop(pin);
+    }
+
+    /// A checkpoint install that runs between the commit and the removal gives a bundle a hot
+    /// file of the name that was compacted, and the removal must keep it.
+    #[tokio::test]
+    async fn removing_compacted_files_keeps_a_file_written_since_the_commit() {
+        let db = open();
+        put(&db, 1, b"a").await;
+        put(&db, 2, b"b").await;
+        compact_now(&db, &["1.bundle", "2.bundle"])
+            .await
+            .expect("compact");
+        let tx = db.begin().await.expect("begin");
+        let row = BundleRow {
+            log_index: 1,
+            bytes: b"installed".to_vec(),
+            unstored: None,
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, row).expect("insert bundle");
+        tx.commit().expect("commit");
+        db.bundles().write(2, b"left behind").expect("write");
+
+        remove_compacted(&db, &["1.bundle", "2.bundle"]).await;
+
+        assert_eq!(resolve(&db, 1).await, b"installed");
+        assert!(!names(&db).contains(&"2.bundle".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_the_db_refers_to_and_is_gone_is_a_storage_error() {
+        let db = open();
+        put(&db, 1, b"a").await;
+        put(&db, 2, b"b").await;
+        let pack = compact_now(&db, &["2.bundle"]).await.expect("compact").pack;
+        for file in ["1.bundle", pack.as_str()] {
+            db.bundles().unlink_name(file).expect("unlink");
+            let error = compact_now(&db, &[file]).await.expect_err(file);
+            assert!(matches!(error, CompactError::Storage(_)), "{file}: {error}");
+        }
+    }
+
+    /// Purges of a bundle whose segments start past zero, both in the bundle and in the pack.
+    #[tokio::test]
+    async fn a_purge_of_a_later_segment_reaches_the_right_bytes_of_the_pack() {
+        let db = open();
+        let one = put(&db, 1, b"a").await;
+        let two = put(&db, 2, b"bcde").await;
+        purge(&db, 2, 1).await;
+        let pack = compact_now(&db, &["1.bundle", "2.bundle"])
+            .await
+            .expect("compact")
+            .pack;
+        {
+            let conn = db.read().await.expect("read");
+            let segments = packed(&conn, 2).expect("locator").expect("packed").segments;
+            assert_eq!(segments.len(), 2);
+            assert!(segments[1].start > 0 && segments[1].offset > 0);
+        }
+        let before = whole_file(&db, &pack);
+
+        purge(&db, 2, 2).await;
+
+        let expected = purged(purged(two, 1), 2);
+        assert_eq!(resolve(&db, 2).await, expected);
+        assert_eq!(event_body(&db, "e").await, body(b'e'));
+        sweep(&db).await;
+        let scrubbed: Vec<u8> = before
+            .iter()
+            .map(|&byte| if byte == b'd' { SHRED_BYTE } else { byte })
+            .collect();
+        assert_eq!(whole_file(&db, &pack), scrubbed);
+        assert_eq!(resolve(&db, 1).await, one);
+        assert_eq!(resolve(&db, 2).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_pack_is_not_overwritten_until_it_is_released() {
+        let db = open();
+        let one = put(&db, 1, b"a").await;
+        let pack = compact_now(&db, &["1.bundle"]).await.expect("compact").pack;
+        let before = whole_file(&db, &pack);
+        let pin = db.bundles().pin_names([pack.clone()]);
+
+        purge(&db, 1, 0).await;
+        sweep(&db).await;
+
+        assert_eq!(whole_file(&db, &pack), before);
+        assert_eq!(resolve(&db, 1).await, purged(one, 0));
+        drop(pin);
+        sweep(&db).await;
+        assert!(!whole_file(&db, &pack).contains(&b'a'));
+    }
+
+    #[tokio::test]
+    async fn a_fully_shredded_bundle_is_packed_as_nothing_and_keeps_its_length() {
+        let db = open();
+        let tx = db.begin().await.expect("begin");
+        let row = BundleRow {
+            log_index: 1,
+            bytes: body(SHRED_BYTE),
+            unstored: None,
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, row).expect("insert bundle");
+        tx.commit().expect("commit");
+
+        let first = compact_now(&db, &["1.bundle"]).await.expect("compact").pack;
+        let second = compact_now(&db, &[&first]).await.expect("compact").pack;
+
+        assert!(whole_file(&db, &second).is_empty());
+        assert_eq!(resolve(&db, 1).await, body(SHRED_BYTE));
+    }
+
+    #[tokio::test]
+    async fn a_pack_and_a_bundle_file_compact_together_and_a_packed_bundle_is_not_named() {
+        let db = open();
+        let one = put(&db, 1, b"a").await;
+        let two = put(&db, 2, b"b").await;
+        let first = compact_now(&db, &["1.bundle"]).await.expect("compact").pack;
+
+        let error = compact_now(&db, &["1.bundle"]).await.expect_err("packed");
+        assert!(error.to_string().contains("is packed in"), "{error}");
+
+        let report = compact_now(&db, &[&first, "2.bundle"])
+            .await
+            .expect("compact");
+
+        assert_eq!(report.bundles, [1, 2]);
+        assert_eq!(names(&db), std::slice::from_ref(&report.pack));
+        assert_eq!(resolve(&db, 1).await, one);
+        assert_eq!(resolve(&db, 2).await, two);
     }
 
     /// A deadline that has passed drops nothing by itself: only the applied TTL chunk does.
