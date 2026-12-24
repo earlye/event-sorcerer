@@ -32,7 +32,7 @@ The owner's view of how the two approaches relate:
 
 ## Relevant files
 
-- `event-sorcerer-sdk/src/storage/bundle_files.rs:104` — `scrub`, which writes the filler.
+- `event-sorcerer-sdk/src/storage/bundle_files.rs:104@22bfc91` — `scrub`, which writes the filler.
 - `event-sorcerer-sdk/src/storage/archive.rs` — `sweep_pending`, which drives the scrub for
   both hot and archive files.
-- `event-sorcerer-sdk/src/storage/event_store.rs:275` — `SHRED_BYTE`.
+- `event-sorcerer-sdk/src/storage/event_store.rs:275@22bfc91` — `SHRED_BYTE`.
