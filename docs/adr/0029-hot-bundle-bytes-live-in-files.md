@@ -9,7 +9,7 @@ sweep overwrites them in the file after the transaction commits. The
 archive of ADR 0027 is the cold tier of the same store: it packs hot
 files into archive files and unlinks them.
 
-> **Amended by ADR 0031 (2026-12-23).** A bundle's hot bytes are no longer
+> **Amended by ADR 0032 (2026-12-23).** A bundle's hot bytes are no longer
 > always in its own file. `compact()` moves the surviving bytes of many
 > bundles into one pack file, and a member-local table,
 > `es_bundle_locator`, says where they are. Decisions 1, 3, 4, 5, 6 and 7 below
@@ -48,7 +48,7 @@ case of a column.
    suits a db that is in memory too. The reference server puts them in
    `{storage-root}/{group}/bundles/`.
 
-   Since ADR 0031 the name is the address only until the bundle is
+   Since ADR 0032 the name is the address only until the bundle is
    compacted. Its bytes are then in a pack file, `<uuid>.pack`, in the
    same directory, and `es_bundle_locator` says where.
 2. **The file is durable before the commit that names it.** `apply()`
@@ -137,7 +137,7 @@ case of a column.
   from `(log_index, part)` to `(file, offset, length)` that is member
   local, because members would otherwise hold different values in a
   replicated table. The archive was then the
-  one pack. ADR 0031 has since added pack files and that locator, and
+  one pack. ADR 0032 has since added pack files and that locator, and
   no file for each part.
 - **Scrub inside the purge's transaction.** The transaction cannot
   undo a file write. A scrub before the commit destroys a live event's
@@ -176,13 +176,12 @@ case of a column.
 - **Space is reclaimed per bundle.** A bundle's file is unlinked when
   its last event is purged and its unstored retention has passed. A
   part inside a live bundle is overwritten, not freed, until the bundle
-  is compacted (ADR 0031). An archive file, as before, is never
+  is compacted (ADR 0032). An archive file, as before, is never
   rewritten.
 - **A db from before this change is refused as an older layout**, with
   no migration, because nothing is deployed (the same stance as
   ADR 0026, decision 7). It has `es_archive_shreds` and an `es_bundles`
   with a `bytes` column.
-- **`es_pending_scrub` is where an admin UI will read the backlog of
-  purges** that have not reached the files.
-  `issues/issue-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`
-  adds that read.
+- **The backlog of purges that have not reached the files is in
+  `es_pending_scrub`.** Read it one member at a time, with
+  `node.pending_scrub()` in the SDK or `GET /cluster/{group}/pending-scrub`.

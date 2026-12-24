@@ -10,7 +10,7 @@ every bundle file costs at least one partly used filesystem block.
 
 This issue was first written as `explode()` (one file per surviving part) plus `compact()`
 (the inverse). The 2026-12-23 grill changed it: there is no `explode()`, and `compact()`
-packs across bundles. See `docs/adr/0031-compact-packs-survivors-across-bundles.md`.
+packs across bundles. See `docs/adr/0032-compact-packs-survivors-across-bundles.md`.
 
 ## Decided scope
 

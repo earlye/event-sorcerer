@@ -1,5 +1,5 @@
 //! Pack files: the surviving bytes of many bundles in one file, written by `compact()`
-//! (`docs/adr/0031-compact-packs-survivors-across-bundles.md`).
+//! (`docs/adr/0032-compact-packs-survivors-across-bundles.md`).
 //!
 //! A pack file, `<uuid>.pack`, holds nothing but segments of bundle bytes, one after another. The
 //! member-local table `es_bundle_locator` says which bytes of which bundle each segment is. A
@@ -856,6 +856,14 @@ mod tests {
         sweep(&db).await;
 
         assert_eq!(whole_file(&db, &pack), before);
+        {
+            let conn = db.read().await.expect("read");
+            let pending = archive::read_pending_scrub(&conn, None, None).expect("report");
+            assert!(pending
+                .rows
+                .iter()
+                .all(|row| row.pinned && row.file == pack));
+        }
         assert_eq!(resolve(&db, 1).await, purged(one, 0));
         drop(pin);
         sweep(&db).await;

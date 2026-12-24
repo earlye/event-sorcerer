@@ -20,7 +20,7 @@ The owner's view of how the two approaches relate:
 - `explode()` probably has less utility in general.
 
 `explode()` was not built. `compact()` was, and it packs across bundles
-(`docs/adr/0031-compact-packs-survivors-across-bundles.md`). A compacted bundle has a locator
+(`docs/adr/0032-compact-packs-survivors-across-bundles.md`). A compacted bundle has a locator
 table, so hole punching would have to apply to pack files too.
 
 ## Open points

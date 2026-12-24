@@ -360,7 +360,7 @@ A file `<uuid>.pack` that holds the surviving bytes of one or more
 **Bundle**s, beside the **Bundle file**s. **Compact** writes it. It is
 member-local, and it is never rewritten except where the **Sweep**
 overwrites purged ranges
-(`docs/adr/0031-compact-packs-survivors-across-bundles.md`).
+(`docs/adr/0032-compact-packs-survivors-across-bundles.md`).
 _Avoid_: "compact file"; "archive" (an **Archive** file holds whole
 bodies and is the cold tier)
 
@@ -397,7 +397,8 @@ The step that overwrites, in **Bundle file**s, **Pack file**s and
 that nothing needs. It runs when a db is
 opened and when the host calls it. Eventual and best-effort: a purge is
 made after sensitive data has leaked, so the cleanup must be prompt but
-need not be atomic with the purge.
+need not be atomic with the purge. `GET /cluster/{group}/pending-scrub`
+reports the ranges that a member has not yet swept.
 
 **Archive**:
 A member's append-only files of **archived bodies**, one file per

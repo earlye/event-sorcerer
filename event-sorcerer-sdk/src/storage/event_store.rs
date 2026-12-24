@@ -97,7 +97,7 @@ use crate::topic::RecalcMode;
 /// (`crate::storage::archive`, `docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
 ///
 /// `es_bundle_locator`, member-local too, says where the surviving bytes of a packed bundle are
-/// (`crate::storage::pack`, `docs/adr/0031-compact-packs-survivors-across-bundles.md`).
+/// (`crate::storage::pack`, `docs/adr/0032-compact-packs-survivors-across-bundles.md`).
 ///
 /// `es_checkpoint_staging` holds the events of a checkpoint that this member is receiving, with
 /// `es_events`'s columns, and `es_checkpoint_staging_bundles` holds their bundles, with

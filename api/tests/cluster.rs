@@ -33,6 +33,8 @@ use event_sorcerer_sdk::bundle::Part;
 use event_sorcerer_sdk::evict;
 use event_sorcerer_sdk::evict::PurgeManager;
 use event_sorcerer_sdk::group_config;
+use event_sorcerer_sdk::storage::checkpoint;
+use event_sorcerer_sdk::storage::checkpoint::CheckpointData;
 use event_sorcerer_sdk::storage::recorded_instance_id;
 use event_sorcerer_sdk::storage::Storage;
 use event_sorcerer_sdk::storage::StoredEvent;
@@ -46,8 +48,11 @@ use event_sorcerer_sdk::CheckpointPolicy;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
 use event_sorcerer_sdk::RaftTimeouts;
+use futures::StreamExt as _;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
+use openraft::storage::RaftStateMachine as _;
+use openraft::SnapshotMeta;
 use uuid::Uuid;
 
 mod common;
@@ -1177,20 +1182,25 @@ async fn ttl_eviction_is_driven_by_the_log_and_converges_across_members() {
     );
 }
 
-/// Publishes a `group.configured` event setting `key` on `node`'s group, which must be led by
-/// `node`.
-async fn configure(node: &EventSorcererNode, key: &str, value: &str) {
+/// A `group.configured` part that sets `key` to `value` for `group`.
+fn group_configured(group: Uuid, key: &str, value: &str) -> Part<'static> {
     let mut headers = Headers::new();
     headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
     headers.push(bundle::ES_TTL, "null");
     headers.push(bundle::ES_ID, Uuid::now_v7().to_string());
-    headers.push(bundle::ES_TOPIC, node.group_id.to_string());
+    headers.push(bundle::ES_TOPIC, group.to_string());
     headers.push(bundle::CONTENT_TYPE, "application/json");
+    Part::new(
+        headers,
+        group_config::GroupConfiguredBody::new(key, value).encode(),
+    )
+}
+
+/// Publishes a `group.configured` event setting `key` on `node`'s group, which must be led by
+/// `node`.
+async fn configure(node: &EventSorcererNode, key: &str, value: &str) {
     let response = node
-        .submit_bundle(Bundle::single(Part::new(
-            headers,
-            group_config::GroupConfiguredBody::new(key, value).encode(),
-        )))
+        .submit_bundle(Bundle::single(group_configured(node.group_id, key, value)))
         .await
         .expect("submit group.configured");
     assert_eq!(response.parts[0].outcome, Outcome::Applied);
@@ -2054,6 +2064,371 @@ async fn a_lagging_member_catches_up_from_a_streamed_checkpoint() {
     for node in &nodes {
         node.kill().await;
     }
+}
+
+/// Reads back, from the stopped member `id`'s storage, the whole checkpoint stream that it would
+/// send as leader, with the meta it was taken at. The stream carries every kind of replicated
+/// state that a checkpoint holds (`event_sorcerer_sdk::storage::checkpoint`). The checkpoint id,
+/// which is new for every checkpoint, is replaced by a nil id so that two streams compare equal.
+async fn stopped_member_checkpoint(root: &Path, id: Uuid) -> (SnapshotMeta<Uuid, EsNode>, Vec<u8>) {
+    let (_, mut state_machine, _) =
+        event_sorcerer_sdk::storage::open(&storage(root), GROUP, id).expect("reopen");
+    let snapshot = state_machine
+        .get_current_snapshot()
+        .await
+        .expect("get checkpoint")
+        .expect("a member that has applied entries has a checkpoint");
+    let CheckpointData::Source(source) = *snapshot.snapshot else {
+        panic!("a member's own checkpoint is a source");
+    };
+    let checkpoint_id = source.id().to_string();
+    let mut bytes = checkpoint::documents(Arc::new(std::sync::Mutex::new(source)), None)
+        .map(|chunk| chunk.expect("read the checkpoint"))
+        .fold(Vec::new(), |mut all, chunk| async move {
+            all.extend_from_slice(&chunk);
+            all
+        })
+        .await;
+    let nil = Uuid::nil().to_string();
+    let mut at = 0;
+    while at + checkpoint_id.len() <= bytes.len() {
+        if bytes[at..].starts_with(checkpoint_id.as_bytes()) {
+            bytes[at..at + nil.len()].copy_from_slice(nil.as_bytes());
+            at += nil.len();
+        } else {
+            at += 1;
+        }
+    }
+    let mut meta = snapshot.meta;
+    meta.snapshot_id = nil;
+    (meta, bytes)
+}
+
+/// A learner with empty storage joins a group whose leader has purged the log entries that hold
+/// the group's state, so it can only get that state from a checkpoint. It ends with the same
+/// stored state as the leader, and receives the entries written after it joined.
+///
+/// The state covers each kind that a checkpoint carries: events (with binary bodies and links),
+/// an expired event's tombstone, projection rows, a projection tombstone, a bypassed write (which
+/// is never logged), a projection type with no rows, `es.consumers`, the topic registry, group
+/// configuration, retained unstored parts, an ongoing chain purge and an ongoing TTL
+/// recalculation. No node here runs the TTL or purge loops, so the last two stay ongoing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_learner_catches_up_with_a_group_whose_log_was_purged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let checkpoints = CheckpointPolicy {
+        every_entries: 10,
+        keep_entries: 0,
+    };
+    let ports = [19961, 19962, 19963, 19964];
+    let roots = ports.map(|port| dir.path().join(port.to_string()));
+    let mut nodes = Vec::new();
+    for (port, root) in ports.iter().zip(&roots).take(3) {
+        nodes.push(
+            spawn_node_as_with(Uuid::now_v7(), *port, root, "/raft", None, checkpoints)
+                .await
+                .expect("open node"),
+        );
+    }
+    let members = nodes.iter().collect::<Vec<_>>();
+    let first_leader = bootstrap_group(&members).await;
+
+    // The registry and `widgets`. This must be the group's first application entry, because only
+    // that entry may declare the topic registry (ADR 0013).
+    declare_widgets_with_consensus(&first_leader.addr, "optional").await;
+    let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while members.iter().any(|n| applied(n) < applied(first_leader)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the followers never applied the declaration");
+    let submit = |parts: Vec<Part<'static>>| {
+        let members = &members;
+        async move {
+            let (response, _) = submit_on_leader(members, Bundle::new(Headers::new(), parts))
+                .await
+                .expect("submit");
+            assert!(
+                response.parts.iter().all(|p| p.outcome == Outcome::Applied),
+                "{response:?}"
+            );
+        }
+    };
+    let control = |kind, body| topic_control(&first_leader.node, kind, body);
+    // From here on, each entry keeps the bytes of its parts that do not become events.
+    submit(vec![group_configured(
+        GROUP,
+        group_config::UNSTORED_PART_RETENTION_KEY,
+        "P30D",
+    )])
+    .await;
+    submit(vec![
+        control(
+            topic::TOPIC_CREATED,
+            serde_json::json!({
+                "name": "gadgets", "asProjection": true, "ttl": null, "tombstoneTtl": null,
+            }),
+        ),
+        control(
+            topic::TOPIC_CREATED,
+            serde_json::json!({ "name": "orders", "ttl": null, "tombstoneTtl": null }),
+        ),
+    ])
+    .await;
+
+    let event = |id: Uuid, ttl: &'static str, body: Vec<u8>| {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, "test.happened");
+        headers.push(bundle::ES_TTL, ttl);
+        headers.push(bundle::ES_ID, id.to_string());
+        headers.push(bundle::ES_TOPIC, "orders");
+        Part::new(headers, body)
+    };
+    let (kept, expired) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut binary = (0..=255u8).collect::<Vec<_>>();
+    binary.extend_from_slice(b"\r\n\r\nContent-Length: 0\r\n\r\n");
+    submit(vec![
+        event(kept, "null", binary),
+        event(expired, "PT0.001S", b"expires".to_vec()),
+    ])
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, leader) = on_leader(&members, |leader| async move {
+                TtlManager::new(leader.node.clone()).run_once().await
+            })
+            .await
+            .expect("ttl pass");
+            if leader
+                .node
+                .read_event_by_id(&expired.to_string())
+                .await
+                .expect("read")
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the event never expired");
+
+    let widgets = common::sorted_ids(3);
+    submit(vec![
+        common::upserted(&widgets[0], 1, "kept"),
+        common::upserted(&widgets[1], 1, "deleted later"),
+    ])
+    .await;
+    submit(vec![common::deleted(&widgets[1], 2)]).await;
+    let mut bypassed = common::upserted(&widgets[2], 1, "bypassed");
+    bypassed
+        .headers
+        .push(bundle::ES_CONSENSUS, bundle::ES_CONSENSUS_BYPASS);
+    let bypassed = [bypassed];
+    let ((status, body), _) = retry_on_leader(
+        &members,
+        |leader| post_parts(&leader.addr, &[], &bypassed),
+        |(status, _): &(reqwest::StatusCode, String)| {
+            *status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        },
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    for node in &members {
+        wait_for_widget(node, &widgets[2], b"bypassed").await;
+    }
+
+    let mut ack = Headers::new();
+    ack.push(bundle::ES_EVENT_KIND, "ack");
+    ack.push(bundle::ES_TTL, "null");
+    ack.push(bundle::ES_ID, Uuid::now_v7().to_string());
+    ack.push(bundle::ES_TOPIC, "es.acks");
+    ack.push(bundle::ES_LINKS, format!(r#"{{"acks":"{kept}"}}"#));
+    ack.push(bundle::ES_CONSUMER, common::CONSUMER);
+    submit(vec![Part::new(ack, Vec::new())]).await;
+
+    let chain_root = Uuid::now_v7();
+    submit(vec![
+        linked_event(chain_root, b"root", "unrelated", chain_root),
+        linked_event(Uuid::now_v7(), b"member", "physical", chain_root),
+    ])
+    .await;
+    submit_on_leader(
+        &members,
+        evict::request_bundle(
+            Uuid::now_v7().to_string(),
+            &evict::EvictRequestBody::new(chain_root.to_string(), "physical"),
+        ),
+    )
+    .await
+    .expect("request a purge");
+    submit(vec![control(
+        topic::TOPIC_CHANGED,
+        serde_json::json!({
+            "name": "orders",
+            "ttl": null,
+            "recalculateExisting": { "mode": "absolute", "deleteAfter": 4_000_000_000_000i64 },
+        }),
+    )])
+    .await;
+    submit(vec![group_configured(
+        GROUP,
+        group_config::GOVERNING_TTL_KEY,
+        "P3650D",
+    )])
+    .await;
+
+    // Every entry that made the state above is at or before this index. Write until every voter
+    // has purged its log through it, so that whichever of them leads cannot send those entries.
+    let state_index = agreed_leader(&members)
+        .await
+        .node
+        .metrics()
+        .last_applied
+        .expect("applied")
+        .index;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !members
+            .iter()
+            .all(|n| n.node.metrics().purged.map(|id| id.index) >= Some(state_index))
+        {
+            submit(one_event(b"filler").parts).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the voters never purged their logs through the state");
+
+    // The learner keeps the default checkpoint policy, which takes no checkpoint of its own in a
+    // log this short. A checkpoint that it reports therefore came from the leader.
+    let learner = spawn_node(ports[3], &roots[3], "/raft").await;
+    assert_eq!(learner.node.metrics().last_log_index, None);
+    assert_eq!(learner.node.read_events().await.expect("read"), vec![]);
+
+    on_leader(&members, |leader| {
+        leader
+            .node
+            .add_learner(learner.id, learner.base_url.clone())
+    })
+    .await
+    .expect("add the learner");
+    // An entry written after the learner joined.
+    submit(vec![event(Uuid::now_v7(), "null", b"after".to_vec())]).await;
+
+    let leader = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let leader = agreed_leader(&members).await;
+            if learner.node.metrics().last_applied == leader.node.metrics().last_applied {
+                break leader;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the learner never applied what the leader has");
+    assert!(learners(leader).contains(&learner.id));
+
+    // The checkpoint path: the learner holds a checkpoint that covers the purged entries.
+    let installed = learner.node.metrics().snapshot.map(|id| id.index);
+    assert!(
+        installed >= Some(state_index),
+        "{installed:?} {state_index}"
+    );
+    assert_eq!(
+        learner.node.staged_checkpoint().await.expect("staged"),
+        None
+    );
+
+    // The fixture holds the state that it is meant to, and the learner answers reads with it.
+    let events = leader.node.read_events().await.expect("read leader");
+    assert_eq!(learner.node.read_events().await.expect("read"), events);
+    let purges = leader.node.ongoing_purges().await.expect("purges");
+    assert_eq!(purges.len(), 1);
+    assert_eq!(learner.node.ongoing_purges().await.expect("purges"), purges);
+    let recalcs = leader.node.ongoing_ttl_recalcs().await.expect("recalcs");
+    assert_eq!(recalcs.len(), 1);
+    assert_eq!(
+        learner.node.ongoing_ttl_recalcs().await.expect("recalcs"),
+        recalcs
+    );
+    let config = leader.node.group_config().await.expect("config");
+    assert!(config.contains_key(group_config::GOVERNING_TTL_KEY));
+    assert!(config.contains_key(group_config::UNSTORED_PART_RETENTION_KEY));
+    assert_eq!(learner.node.group_config().await.expect("config"), config);
+    let types = leader.node.projection_types().await.expect("types");
+    let gadgets = topic::ProjectionType::new("gadgets").expect("a valid name");
+    assert!(types.contains(&gadgets), "{types:?}");
+    assert_eq!(learner.node.projection_types().await.expect("types"), types);
+    // Link edges are not in the stream: the install rebuilds them from the events.
+    let chain_root = chain_root.to_string();
+    let links = leader
+        .node
+        .links_to("cluster-test", &chain_root, None)
+        .await
+        .expect("links");
+    assert!(links.as_ref().is_some_and(|links| !links.is_empty()));
+    assert_eq!(
+        learner
+            .node
+            .links_to("cluster-test", &chain_root, None)
+            .await
+            .expect("links"),
+        links
+    );
+
+    // Compare everything that a checkpoint stream carries. Link edges, the log and the vote are
+    // not in the stream. The followers stop first: a leader without a quorum commits nothing more.
+    let (leader_id, learner_id) = (leader.id, learner.id);
+    let leader_at = nodes
+        .iter()
+        .position(|n| n.id == leader_id)
+        .expect("the leader is a voter");
+    let leader_root = &roots[leader_at];
+    let leader = nodes.remove(leader_at);
+    for n in nodes.into_iter().chain([learner, leader]) {
+        n.kill().await;
+        let _ = n.server.await;
+    }
+
+    let (mut log, _, _) = event_sorcerer_sdk::storage::open(&storage(&roots[3]), GROUP, learner_id)
+        .expect("reopen the learner");
+    let logged = openraft::RaftLogReader::try_get_log_entries(&mut log, ..=state_index)
+        .await
+        .expect("read the learner's log");
+    assert!(
+        logged.is_empty(),
+        "the learner got purged entries from a log: {logged:?}"
+    );
+    drop(log);
+
+    let (leader_meta, leader_state) = stopped_member_checkpoint(leader_root, leader_id).await;
+    let (learner_meta, learner_state) = stopped_member_checkpoint(&roots[3], learner_id).await;
+    let contains = |needle: &str| {
+        leader_state
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    for needle in [
+        "es-meta-event-deleted-by: ",
+        "es-meta-projection-deleted-by: ",
+        "es-meta-projection-type: es.consumers",
+        "es-meta-projection-type: es.topics",
+        "es-meta-projection-type: widgets",
+        "es-meta-unstored-delete-after: ",
+        "es-meta-unstored-ranges: ",
+    ] {
+        assert!(contains(needle), "the checkpoint has no {needle}");
+    }
+    assert_eq!(learner_meta, leader_meta);
+    assert!(
+        learner_state == leader_state,
+        "the stored state differs:\nleader:\n{}\nlearner:\n{}",
+        String::from_utf8_lossy(&leader_state),
+        String::from_utf8_lossy(&learner_state)
+    );
 }
 
 /// Three nodes on `ports`, each with `checkpoints`, bootstrapped into one group. The third is the
@@ -5442,4 +5817,36 @@ async fn bypassed_writes_reach_every_member(ports: [u16; 3], consensus: &str) {
     for node in &nodes {
         node.kill().await;
     }
+}
+
+/// `GET /cluster/{group}/pending-scrub` answers for the member asked, and refuses a `length` or an
+/// `after` that does not parse, and a parameter that it does not know. The table is empty here, so
+/// this does not show that `length` and `after` select rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pending_scrub_route_answers_and_refuses_bad_queries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19981, dir.path(), None).await;
+    let url = format!("http://{}/cluster/{GROUP}/pending-scrub", node.addr);
+
+    for query in ["", "?length=3&after=1:1"] {
+        let report: serde_json::Value = reqwest::get(format!("{url}{query}"))
+            .await
+            .expect("http pending-scrub")
+            .json()
+            .await
+            .expect("decode pending-scrub");
+        assert_eq!(
+            report,
+            serde_json::json!({"total_rows": 0, "bytes_owed": 0, "rows": [], "next": null}),
+            "{query}"
+        );
+    }
+    for query in ["?length=-1", "?length=many", "?after=here", "?limit=5"] {
+        let status = reqwest::get(format!("{url}{query}"))
+            .await
+            .expect("http pending-scrub")
+            .status();
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{query}");
+    }
+    node.kill().await;
 }

@@ -36,8 +36,8 @@
 //! es-meta-body-start: <offset>
 //! es-meta-part-end: <offset>
 //! es-meta-ingested-at: <ms>
-//! es-meta-delete-after: <ms>                           absent when the event has no TTL;
-//!                                                      always present on a tombstone
+//! es-meta-delete-after: <ms>                           absent when the event is never evicted,
+//!                                                      or the tombstone never deleted
 //! es-meta-event-deleted-by: <who>                      present only on a tombstone, with:
 //! es-meta-event-id: <id>
 //! es-meta-event-topic: <topic>
@@ -740,7 +740,8 @@ impl CheckpointDocument for Document {
     /// The event this document describes, which is stored in `stored_in`. Its stored headers are
     /// parsed from its range of the bundle's bytes, which is how `apply()` parsed them. A
     /// tombstone's are an empty list, and its id, topic and kind come from the document. A
-    /// tombstone without `es-meta-delete-after` is malformed: it would never expire.
+    /// tombstone without `es-meta-delete-after` is never deleted: its topic's `tombstoneTtl` is
+    /// `null` (ADR 0023).
     fn event(self, stored_in: &BundleRow) -> Result<EventRow, ReceiveError> {
         let log_index: u64 = self.parsed(LOG_INDEX)?;
         if log_index != stored_in.log_index {
@@ -763,6 +764,10 @@ impl CheckpointDocument for Document {
                     stored_in.bytes.len()
                 ))
             })?;
+        let delete_after = match self.headers.get(DELETE_AFTER) {
+            None => None,
+            Some(_) => Some(self.parsed(DELETE_AFTER)?),
+        };
         if let Some(deleted_by) = self.headers.get(EVENT_DELETED_BY) {
             return Ok(EventRow {
                 id: self.meta(EVENT_ID)?.to_string(),
@@ -773,7 +778,7 @@ impl CheckpointDocument for Document {
                 headers: crate::storage::event_store::tombstone_headers(),
                 span,
                 ingested_at: self.parsed(INGESTED_AT)?,
-                delete_after: Some(self.parsed(DELETE_AFTER)?),
+                delete_after,
                 deleted_by: Some(deleted_by.to_string()),
             });
         }
@@ -796,10 +801,7 @@ impl CheckpointDocument for Document {
             headers: serde_json::to_vec(&stored).map_err(storage)?,
             span,
             ingested_at: self.parsed(INGESTED_AT)?,
-            delete_after: match self.headers.get(DELETE_AFTER) {
-                None => None,
-                Some(_) => Some(self.parsed(DELETE_AFTER)?),
-            },
+            delete_after,
             deleted_by: None,
         })
     }

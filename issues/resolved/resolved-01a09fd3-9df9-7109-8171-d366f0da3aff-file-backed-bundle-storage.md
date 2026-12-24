@@ -73,7 +73,7 @@ become possible without a schema change.
 
 **Follow-up issues filed from this grill:**
 
-- `issue-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`
+- `resolved-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`
   — an out-of-band way for the admin UI to read the length and
   contents of `es_pending_scrub`.
 - `resolved/resolved-01a27d32-331c-71c1-bdac-8f96ceb39e04-explode-compact-and-locator-table.md`
