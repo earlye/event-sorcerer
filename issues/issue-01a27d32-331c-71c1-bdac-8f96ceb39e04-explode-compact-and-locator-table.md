@@ -69,3 +69,5 @@ one transaction, unlink the old files.
   `issue-01a2a5f8-cad5-7380-8a83-22e44cf3fa55-hole-punching-support.md`. `explode()` and
   `compact()` remain useful on systems without hole punching. `compact()` in particular can
   append files together to keep block overhead low. `explode()` probably has less utility.
+- Q: Should `compact()` append parts from many bundles into one file? — A: Yes. Pack across
+  bundles and do not build `explode()` (`docs/adr/0031-compact-packs-survivors-across-bundles.md`).
