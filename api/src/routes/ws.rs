@@ -230,10 +230,13 @@
 //! subscription, on a task of its own, so that the connection's other work goes on. The check and
 //! the wait take at most `es-read-catchup-timeout` (`PT1S` to `PT120S`, `PT5S` by default).
 //!
-//! It repeats the check whenever it has sent nothing for the subscription for
-//! `es-read-idle-check` (`PT1S` to `PT120S`, `PT30S` by default). The subscriptions of a group
-//! share a check's result for that long, so that many quiet topics do not each contact the
-//! quorum. A member that was cut off can therefore go unnoticed for up to twice that time.
+//! It repeats the check whenever the subscription has been silent for `es-read-idle-check`
+//! (`PT1S` to `PT120S`, `PT30S` by default). The subscriptions of a group share a successful
+//! check that started during their silence and less than that long ago, so that many quiet
+//! topics do not each contact the quorum, while a member that was cut off is noticed within
+//! about that time. Any event sent ends a silence. For a projection subscription, only a live
+//! write through consensus does: a cut-off member can still send bypassed writes and current
+//! rows.
 //!
 //! A check that does not pass ends the subscription, in one of two ways. A `redirect` document
 //! has in `location` the URL of the leader's WebSocket, such as `http://host:8080/ws/v1`; the
@@ -689,7 +692,8 @@ struct ReadWatch {
     options: ReadOptions,
     /// When the last leader check that passed started.
     confirmed: Instant,
-    /// When a document was last sent for the subscription.
+    /// When a document that ends a silence was last sent for the subscription; see "Read
+    /// modes" in the module doc.
     sent: Instant,
     /// The idle check that is running, if one is.
     check: Option<CheckTask>,
@@ -705,11 +709,16 @@ impl ReadWatch {
         }
     }
 
+    /// When the current silence began, or the last check that passed started, if later.
+    fn silent_since(&self) -> Instant {
+        self.confirmed.max(self.sent)
+    }
+
     /// When the next idle check is due, unless one is running.
     fn due(&self) -> Option<Instant> {
         self.check
             .is_none()
-            .then(|| self.confirmed.max(self.sent) + self.options.idle_check)
+            .then(|| self.silent_since() + self.options.idle_check)
     }
 
     /// Takes the result of the check `token`, if that is the one running here.
@@ -1141,9 +1150,15 @@ impl Connection {
             }
             let node = node.clone();
             let options = read.options;
+            let silent_since = read.silent_since().into_std();
             read.check = Some(spawn_check(check_tx, next_check, async move {
-                node.recheck_read(options.mode, options.idle_check, options.catchup_timeout)
-                    .await
+                node.recheck_read(
+                    options.mode,
+                    silent_since,
+                    options.idle_check,
+                    options.catchup_timeout,
+                )
+                .await
             }));
         }
     }
@@ -1355,14 +1370,15 @@ impl Connection {
             Some(rows) => self.row_subs[rows].step().await,
         };
         self.turn = index + 1;
-        if !out.is_empty() {
-            let read = match row_index {
-                None => self.subs[index].read.as_mut(),
-                Some(rows) => self.row_subs[rows].read.as_mut(),
-            };
-            if let Some(read) = read {
-                read.sent = Instant::now();
+        let (read, ends_silence) = match row_index {
+            None => (self.subs[index].read.as_mut(), !out.is_empty()),
+            Some(rows) => {
+                let sub = &mut self.row_subs[rows];
+                (sub.read.as_mut(), std::mem::take(&mut sub.rows.heard))
             }
+        };
+        if let Some(read) = read.filter(|_| ends_silence) {
+            read.sent = Instant::now();
         }
         if ended {
             match row_index {
@@ -1659,6 +1675,9 @@ struct RowStream {
     /// live feed carries the new row only, and what the subscriber was sent is exactly what
     /// matched. Empty without a query, which never consults it.
     in_view: BTreeSet<String>,
+    /// Whether a document has been sent for a live write through consensus since the connection
+    /// last took this. It ends the silence that a read mode's idle check waits for.
+    heard: bool,
 }
 
 /// Where a [`RowSubscription`] is.
@@ -1732,6 +1751,7 @@ impl RowStream {
             phase: RowPhase::Rows { after: None },
             query,
             in_view: BTreeSet::new(),
+            heard: false,
         }
     }
 
@@ -1743,11 +1763,15 @@ impl RowStream {
     /// - the row does not match, and the subscriber has the old row in view:
     ///   `projection-entry.left-view`;
     /// - otherwise nothing.
-    fn send_row(&mut self, row: &ProjectionRow, out: &mut Vec<Vec<u8>>) -> anyhow::Result<()> {
+    ///
+    /// Returns whether it appended a document for a row that was written through consensus.
+    fn send_row(&mut self, row: &ProjectionRow, out: &mut Vec<Vec<u8>>) -> anyhow::Result<bool> {
         let mut part = topics::upserted_part(&self.projection_type, row)?;
+        let consensus = part.headers.get(bundle::ES_CONSENSUS) != Some(bundle::ES_CONSENSUS_BYPASS);
+        let before = out.len();
         let Some(query) = self.query.clone() else {
             out.push(entry_document(&self.id, &part.headers, &part.body));
-            return Ok(());
+            return Ok(consensus);
         };
         let mut warnings = Warnings::default();
         match refine(&*query, &part.headers, &part.body, &mut warnings) {
@@ -1774,7 +1798,7 @@ impl RowStream {
                 out.push(entry_document(&self.id, &headers, &body));
             }
         }
-        Ok(())
+        Ok(consensus && out.len() > before)
     }
 
     fn has_work(&self) -> bool {
@@ -1857,7 +1881,8 @@ impl RowStream {
                     projection_type,
                     row,
                 } if *projection_type == self.projection_type && row_sent(&self.phase, &row.id) => {
-                    self.send_row(row, out)?;
+                    let heard = self.send_row(row, out)?;
+                    self.heard |= heard;
                 }
                 ProjectionWrite::Deleted {
                     projection_type,
@@ -1881,6 +1906,7 @@ impl RowStream {
                         mark_bypassed(&mut headers);
                     }
                     out.push(entry_document(&self.id, &headers, &[]));
+                    self.heard |= !*bypassed;
                 }
                 ProjectionWrite::Replaced => {
                     tracing::info!(
@@ -2597,6 +2623,48 @@ mod tests {
             sent(&out),
             ["current-rows", "a", "b", "c", "d", "caught-up"]
         );
+    }
+
+    /// Only a live write through consensus ends the silence that a read mode's idle check
+    /// waits for: a cut-off leader still accepts bypassed writes and has its current rows.
+    #[test]
+    fn only_a_live_consensus_write_ends_a_silence() {
+        let (feed, writes) = broadcast::channel(8);
+        let mut rows = stream(writes);
+        let mut out = Vec::new();
+        rows.advance(Some(&[row("a")]), &mut out).unwrap();
+        assert!(!rows.heard);
+
+        let mut headers = Headers::new();
+        mark_bypassed(&mut headers);
+        let bypassed_row = ProjectionRow {
+            headers: serde_json::to_vec(&headers).unwrap(),
+            ..row("b")
+        };
+        feed.send(Arc::new(ProjectionWrite::Upserted {
+            projection_type: ProjectionType::new("orders").unwrap(),
+            row: bypassed_row,
+        }))
+        .unwrap();
+        feed.send(Arc::new(ProjectionWrite::Deleted {
+            projection_type: ProjectionType::new("orders").unwrap(),
+            id: "a".to_string(),
+            source_index: 2,
+            deleted_by: "d".to_string(),
+            bypassed: true,
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        rows.advance(None, &mut out).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(!rows.heard);
+
+        for write in [upserted("c"), deleted("c", 2)] {
+            rows.heard = false;
+            feed.send(write).unwrap();
+            rows.advance(None, &mut Vec::new()).unwrap();
+            assert!(rows.heard);
+        }
     }
 
     /// A query for the tests: matches an entry whose `status` is `open`, and selects nothing.

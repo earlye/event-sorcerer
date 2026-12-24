@@ -35,6 +35,19 @@ pub(crate) struct LeaderCheck {
     position: Result<Option<u64>, String>,
 }
 
+impl LeaderCheck {
+    /// Whether a caller that arrived at `arrived`, silent since `silent_since`, can take this
+    /// result: it was still running as the caller arrived, or it succeeded, started after the
+    /// silence began and started less than `max_age` ago. A check from before the silence says
+    /// nothing about it, and taking one would let a cut-off member go unnoticed for longer.
+    fn answers(&self, arrived: Instant, silent_since: Instant, max_age: Duration) -> bool {
+        let recent = self.position.is_ok()
+            && self.started > silent_since
+            && self.started.elapsed() < max_age;
+        recent || self.finished >= arrived
+    }
+}
+
 impl EventSorcererNode {
     /// Returns once this member may answer a read in `mode` from its own applied state. The
     /// leader check and the wait to catch up take at most `timeout` together.
@@ -50,12 +63,14 @@ impl EventSorcererNode {
         self.apply_read_mode(mode, position, deadline).await
     }
 
-    /// The check that a subscription in `mode` repeats. It uses a leader check that another
-    /// subscription in the group made, when that check started less than `max_age` ago. Returns
-    /// when the check that it used started.
+    /// The check that a subscription in `mode` repeats, when it has been silent since
+    /// `silent_since`. It uses a leader check that another subscription in the group made, when
+    /// that check started after `silent_since` and less than `max_age` ago. Returns when the
+    /// check that it used started.
     pub async fn recheck_read(
         &self,
         mode: ReadMode,
+        silent_since: std::time::Instant,
         max_age: Duration,
         timeout: Duration,
     ) -> Result<Instant, ReadRefusal> {
@@ -66,7 +81,9 @@ impl EventSorcererNode {
         if mode == ReadMode::LinearRedirect && !self.metrics().state.is_leader() {
             return Err(self.redirect_or("this member is no longer the leader".to_string()));
         }
-        let check = self.shared_check(max_age, timeout).await;
+        let check = self
+            .shared_check(Instant::from_std(silent_since), max_age, timeout)
+            .await;
         self.apply_read_mode(mode, check.position, deadline).await?;
         Ok(check.started)
     }
@@ -112,10 +129,14 @@ impl EventSorcererNode {
             })
     }
 
-    /// A leader check for the idle checks. One runs at a time in a group. A caller takes the
-    /// previous result when that succeeded and started less than `max_age` ago, or when it was
-    /// still running as the caller arrived.
-    async fn shared_check(&self, max_age: Duration, timeout: Duration) -> LeaderCheck {
+    /// A leader check for the idle checks. One runs at a time in a group, and a caller takes
+    /// the previous result when [`LeaderCheck::answers`] says so.
+    async fn shared_check(
+        &self,
+        silent_since: Instant,
+        max_age: Duration,
+        timeout: Duration,
+    ) -> LeaderCheck {
         let arrived = Instant::now();
         let Ok(mut last) = tokio::time::timeout(timeout, self.leader_check.lock()).await else {
             return LeaderCheck {
@@ -127,8 +148,7 @@ impl EventSorcererNode {
             };
         };
         if let Some(check) = last.as_ref() {
-            let recent = check.position.is_ok() && check.started.elapsed() < max_age;
-            if recent || check.finished >= arrived {
+            if check.answers(arrived, silent_since, max_age) {
                 return check.clone();
             }
         }
@@ -195,5 +215,49 @@ impl EventSorcererNode {
             Some(node) => ReadRefusal::Redirect(node.clone()),
             None => ReadRefusal::Unavailable(why),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX_AGE: Duration = Duration::from_secs(30);
+
+    fn after(start: Instant, seconds: u64) -> Instant {
+        start + Duration::from_secs(seconds)
+    }
+
+    /// A check that started at `start` and took one second.
+    fn check(start: Instant, position: Result<Option<u64>, String>) -> LeaderCheck {
+        LeaderCheck {
+            started: start,
+            finished: after(start, 1),
+            position,
+        }
+    }
+
+    /// Idle subscriptions share a successful check that started during their silence, but not
+    /// one from before it, nor one that is `max_age` old.
+    #[test]
+    fn a_check_is_shared_only_if_it_started_during_the_silence() {
+        let before = Instant::now() - Duration::from_secs(11);
+        let started = after(before, 1);
+        let arrived = after(started, 10);
+        let passed = check(started, Ok(None));
+        assert!(passed.answers(arrived, before, MAX_AGE));
+        assert!(!passed.answers(arrived, started, MAX_AGE));
+        assert!(!passed.answers(arrived, after(started, 5), MAX_AGE));
+        assert!(!passed.answers(arrived, before, Duration::from_secs(5)));
+    }
+
+    /// A failed check is shared only with callers that arrived while it was running.
+    #[test]
+    fn a_failed_check_is_shared_only_while_it_runs() {
+        let started = Instant::now();
+        let before = started - Duration::from_secs(1);
+        let failed = check(started, Err("no quorum".to_string()));
+        assert!(failed.answers(started, before, MAX_AGE));
+        assert!(!failed.answers(after(started, 2), before, MAX_AGE));
     }
 }
