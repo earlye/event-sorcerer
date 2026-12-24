@@ -48,6 +48,7 @@ use event_sorcerer_sdk::CheckpointPolicy;
 use event_sorcerer_sdk::EventSorcererNode;
 use event_sorcerer_sdk::NodeConfig;
 use event_sorcerer_sdk::RaftTimeouts;
+use futures::SinkExt as _;
 use futures::StreamExt as _;
 use openraft::error::ClientWriteError;
 use openraft::error::RaftError;
@@ -2428,6 +2429,16 @@ async fn spawn_with_gated_follower(
         leader, 2,
         "the node with the long election timeout never stands for election"
     );
+    // Until the leader has committed the first entry of its term, what it has applied can be
+    // behind the bootstrap, and the comparison below would pass on a follower that has nothing.
+    nodes[leader]
+        .node
+        .prepare_read(
+            event_sorcerer_sdk::bundle::read::ReadMode::LinearCatchup,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("the leader never applied the first entry of its term");
     let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
     tokio::time::timeout(Duration::from_secs(10), async {
         while applied(&nodes[2]) < applied(&nodes[leader]) {
@@ -5770,13 +5781,348 @@ async fn bypassed_writes_reach_every_member(ports: [u16; 3], consensus: &str) {
     }
 }
 
+/// `GET url` with `es-read-mode: mode` and `headers`, without following a redirect.
+async fn get_in_mode(url: &str, mode: &str, headers: &[(&str, &str)]) -> reqwest::Response {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let mut request = client.get(url).header(bundle::ES_READ_MODE, mode);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().await.expect("get")
+}
+
+/// A follower that is up to date serves every mode but `linear-redirect` itself. While it is
+/// behind, `local` still answers from its own state, `near-linear-redirect` redirects,
+/// `linear-catchup` gives up with a 503, and a redirect that is followed reaches the leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_serves_redirects_or_refuses_as_the_read_mode_says() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (nodes, leader) = spawn_with_gated_follower(
+        dir.path(),
+        [19931, 19932, 19933],
+        CheckpointPolicy::default(),
+        &gate,
+    )
+    .await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
+    let path = format!("/topics/v1/{GROUP}/reads?length=10");
+    let url = format!("http://{}{path}", follower.addr);
+    let on_leader = format!("http://{}{path}", leader.addr);
+
+    for mode in ["local", "linear-catchup"] {
+        assert_eq!(get_in_mode(&url, mode, &[]).await.status(), 200, "{mode}");
+    }
+    let redirected = get_in_mode(&url, "linear-redirect", &[]).await;
+    assert_eq!(redirected.status(), 307);
+    assert_eq!(redirected.headers()["location"], on_leader.as_str());
+
+    gate.store(true, Ordering::SeqCst);
+    post_event(&leader.addr, "test.happened", "reads", b"new".to_vec(), &[])
+        .await
+        .expect("publish");
+
+    assert_eq!(get_in_mode(&url, "local", &[]).await.status(), 200);
+    let redirected = get_in_mode(&url, "near-linear-redirect", &[]).await;
+    assert_eq!(redirected.status(), 307);
+    assert_eq!(redirected.headers()["location"], on_leader.as_str());
+    let behind = get_in_mode(
+        &url,
+        "linear-catchup",
+        &[(bundle::ES_READ_CATCHUP_TIMEOUT, "PT1S")],
+    )
+    .await;
+    assert_eq!(behind.status(), 503);
+    assert!(behind.headers().contains_key("es-meta-leader"));
+    let followed = reqwest::Client::new()
+        .get(&url)
+        .header(bundle::ES_READ_MODE, "near-linear-redirect")
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(followed.status(), 200);
+    assert!(followed.text().await.expect("body").contains("new"));
+
+    let mut socket = common::connect(&follower.addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &Uuid::now_v7().to_string()),
+            ("es-meta-group", &group),
+            ("es-meta-topic", "reads"),
+            (bundle::ES_READ_MODE, "near-linear-redirect"),
+        ],
+    )
+    .await;
+    let redirect = common::receive(&mut socket).await;
+    assert_eq!(common::op(&redirect), "redirect", "{:?}", redirect.headers);
+    assert_eq!(redirect.headers.get("es-meta-sub"), Some("s"));
+    let websocket = format!("http://{}/ws/v1", leader.addr);
+    assert_eq!(redirect.headers.get("location"), Some(websocket.as_str()));
+    gate.store(false, Ordering::SeqCst);
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// A leader that has lost its quorum still thinks that it leads. It refuses a read in any mode
+/// but `local`, and the idle check ends each open subscription, to events and to rows, while a
+/// `local` read still answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_without_a_quorum_refuses_linear_reads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = Vec::new();
+    for port in [19941, 19942, 19943] {
+        nodes.push(spawn_node(port, &dir.path().join(port.to_string()), "/raft").await);
+    }
+    let leader_id = bootstrap_group(&nodes.iter().collect::<Vec<_>>()).await.id;
+    let (leaders, followers): (Vec<_>, Vec<_>) =
+        nodes.iter().partition(|node| node.id == leader_id);
+    let leader = leaders[0];
+
+    let mut socket = common::connect(&leader.addr).await;
+    let group = GROUP.to_string();
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", &Uuid::now_v7().to_string()),
+            ("es-meta-group", &group),
+            ("es-meta-topic", "quiet"),
+            (bundle::ES_READ_MODE, "linear-redirect"),
+            (bundle::ES_READ_IDLE_CHECK, "PT1S"),
+        ],
+    )
+    .await;
+    for expected in ["subscribed", "caught-up"] {
+        let document = common::receive(&mut socket).await;
+        assert_eq!(common::op(&document), expected, "{:?}", document.headers);
+    }
+
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", &group),
+            ("es-meta-topic", common::WIDGETS),
+            (bundle::ES_READ_MODE, "linear-redirect"),
+            (bundle::ES_READ_IDLE_CHECK, "PT1S"),
+        ],
+    )
+    .await;
+    for expected in ["subscribed", "current-rows", "caught-up"] {
+        let document = common::receive(&mut socket).await;
+        assert_eq!(common::op(&document), expected, "{:?}", document.headers);
+    }
+
+    for follower in followers {
+        follower.kill().await;
+    }
+
+    // The two subscriptions end in either order.
+    let mut subs = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let ended = common::receive(&mut socket).await;
+        assert_eq!(common::op(&ended), "error", "{:?}", ended.headers);
+        assert_eq!(ended.headers.get("es-meta-code"), Some("unavailable"));
+        assert!(ended.headers.contains("es-meta-leader"));
+        subs.insert(ended.headers.get("es-meta-sub").map(str::to_string));
+    }
+    assert_eq!(subs, ["rows", "s"].map(|sub| Some(sub.to_string())).into());
+
+    let url = format!("http://{}/topics/v1/{GROUP}/quiet", leader.addr);
+    assert_eq!(get_in_mode(&url, "local", &[]).await.status(), 200);
+    for mode in ["near-linear-redirect", "linear-redirect", "linear-catchup"] {
+        assert_eq!(get_in_mode(&url, mode, &[]).await.status(), 503, "{mode}");
+    }
+    leader.kill().await;
+}
+
+/// A follower that is behind holds a `linear-catchup` read until it has applied the leader's read
+/// position, and then answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linear_catchup_read_waits_for_a_follower_to_catch_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (nodes, leader) = spawn_with_gated_follower(
+        dir.path(),
+        [19911, 19912, 19913],
+        CheckpointPolicy::default(),
+        &gate,
+    )
+    .await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
+
+    gate.store(true, Ordering::SeqCst);
+    post_event(&leader.addr, "test.happened", "waits", b"new".to_vec(), &[])
+        .await
+        .expect("publish");
+    let url = format!("http://{}/topics/v1/{GROUP}/waits?length=10", follower.addr);
+    let read = tokio::spawn(async move {
+        get_in_mode(
+            &url,
+            "linear-catchup",
+            &[(bundle::ES_READ_CATCHUP_TIMEOUT, "PT30S")],
+        )
+        .await
+    });
+    // Time for the read to reach its wait. The follower cannot answer before the gate opens.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!read.is_finished(), "the read did not wait");
+    gate.store(false, Ordering::SeqCst);
+
+    let response = read.await.expect("the read task");
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.expect("body").contains("new"));
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// Subscribes `sub` to the events of `topic`, as a new consumer, in `mode`.
+async fn subscribe_in_mode(
+    socket: &mut common::Socket,
+    sub: &str,
+    topic: &str,
+    mode: &str,
+    headers: &[(&str, &str)],
+) {
+    let group = GROUP.to_string();
+    let consumer = Uuid::now_v7().to_string();
+    let mut meta = vec![
+        ("es-meta-sub", sub),
+        ("es-meta-kind", "events"),
+        ("es-meta-consumer", consumer.as_str()),
+        ("es-meta-group", group.as_str()),
+        ("es-meta-topic", topic),
+        (bundle::ES_READ_MODE, mode),
+    ];
+    meta.extend_from_slice(headers);
+    common::subscribe(socket, &meta).await;
+}
+
+/// A subscribe that waits for its follower to catch up can be unsubscribed. It then delivers
+/// nothing, and the one that still waits delivers once the follower has caught up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_subscribe_can_be_unsubscribed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (nodes, leader) = spawn_with_gated_follower(
+        dir.path(),
+        [19921, 19922, 19923],
+        CheckpointPolicy::default(),
+        &gate,
+    )
+    .await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
+
+    gate.store(true, Ordering::SeqCst);
+    post_event(
+        &leader.addr,
+        "test.happened",
+        "held",
+        b"first".to_vec(),
+        &[],
+    )
+    .await
+    .expect("publish");
+    let mut socket = common::connect(&follower.addr).await;
+    let timeout = [(bundle::ES_READ_CATCHUP_TIMEOUT, "PT30S")];
+    for sub in ["dropped", "kept"] {
+        subscribe_in_mode(&mut socket, sub, "held", "linear-catchup", &timeout).await;
+    }
+    let mut headers = Headers::new();
+    headers.push("es-meta-op", "unsubscribe");
+    headers.push("es-meta-sub", "dropped");
+    let mut unsubscribe = Vec::new();
+    bundle::document::write_document(&mut unsubscribe, &Headers::new(), &headers, &[]);
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(unsubscribe))
+        .await
+        .expect("send unsubscribe");
+
+    // Neither has been served yet, so the `end` is the first document.
+    let ended = common::receive(&mut socket).await;
+    assert_eq!(common::op(&ended), "end", "{:?}", ended.headers);
+    assert_eq!(ended.headers.get("es-meta-sub"), Some("dropped"));
+    gate.store(false, Ordering::SeqCst);
+
+    for expected in ["subscribed", "event", "caught-up"] {
+        let document = common::receive(&mut socket).await;
+        assert_eq!(common::op(&document), expected, "{:?}", document.headers);
+        assert_eq!(document.headers.get("es-meta-sub"), Some("kept"));
+    }
+    post_event(
+        &leader.addr,
+        "test.happened",
+        "held",
+        b"second".to_vec(),
+        &[],
+    )
+    .await
+    .expect("publish");
+    let live = common::receive(&mut socket).await;
+    assert_eq!(live.headers.get("es-meta-sub"), Some("kept"));
+    assert_eq!(&live.body[..], b"second");
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
+/// An idle check on a follower that has fallen behind redirects a `near-linear-redirect`
+/// subscription to the leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_check_on_a_follower_that_is_behind_redirects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (nodes, leader) = spawn_with_gated_follower(
+        dir.path(),
+        [19981, 19982, 19983],
+        CheckpointPolicy::default(),
+        &gate,
+    )
+    .await;
+    let (leader, follower) = (&nodes[leader], &nodes[2]);
+
+    let mut socket = common::connect(&follower.addr).await;
+    let idle = [(bundle::ES_READ_IDLE_CHECK, "PT1S")];
+    subscribe_in_mode(&mut socket, "s", "quiet", "near-linear-redirect", &idle).await;
+    for expected in ["subscribed", "caught-up"] {
+        let document = common::receive(&mut socket).await;
+        assert_eq!(common::op(&document), expected, "{:?}", document.headers);
+    }
+
+    // The follower does not get this entry, so it is behind at its next check.
+    gate.store(true, Ordering::SeqCst);
+    post_event(&leader.addr, "test.happened", "quiet", b"new".to_vec(), &[])
+        .await
+        .expect("publish");
+
+    let redirect = common::receive(&mut socket).await;
+    assert_eq!(common::op(&redirect), "redirect", "{:?}", redirect.headers);
+    assert_eq!(redirect.headers.get("es-meta-sub"), Some("s"));
+    let websocket = format!("http://{}/ws/v1", leader.addr);
+    assert_eq!(redirect.headers.get("location"), Some(websocket.as_str()));
+    for node in &nodes {
+        node.kill().await;
+    }
+}
+
 /// `GET /cluster/{group}/pending-scrub` answers for the member asked, and refuses a `length` or an
 /// `after` that does not parse, and a parameter that it does not know. The table is empty here, so
 /// this does not show that `length` and `after` select rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pending_scrub_route_answers_and_refuses_bad_queries() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let node = spawn_single_member(19981, dir.path(), None).await;
+    let node = spawn_single_member(19975, dir.path(), None).await;
     let url = format!("http://{}/cluster/{GROUP}/pending-scrub", node.addr);
 
     for query in ["", "?length=3&after=1:1"] {

@@ -63,6 +63,9 @@ pub const OP_UNSUBSCRIBE: &str = "unsubscribe";
 pub const OP_PUBLISH: &str = "publish";
 /// Server to client: the answer to a publish, carrying the `POST /events/v1/{group}` response.
 pub const OP_PUBLISHED: &str = "published";
+/// Server to client: a subscription in a read mode other than `local` has passed its check and
+/// opened. It comes before anything else that the subscription delivers.
+pub const OP_SUBSCRIBED: &str = "subscribed";
 /// Server to client: a pass of a projection type's current rows starts.
 pub const OP_CURRENT_ROWS: &str = "current-rows";
 /// Server to client: the subscription's history is done, and live events follow.
@@ -71,3 +74,10 @@ pub const OP_CAUGHT_UP: &str = "caught-up";
 pub const OP_END: &str = "end";
 /// Server to client: a request or subscription failed, and has ended.
 pub const OP_ERROR: &str = "error";
+/// Server to client: this member will not serve the subscription, which has ended. The client
+/// subscribes again on a new connection to [`LOCATION`].
+pub const OP_REDIRECT: &str = "redirect";
+
+/// The `location` of an [`OP_REDIRECT`] document is the URL of the leader's WebSocket, such as
+/// `http://host:8080/ws/v1`.
+pub const LOCATION: &str = "location";

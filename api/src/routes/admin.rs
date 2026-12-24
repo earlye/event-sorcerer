@@ -480,7 +480,7 @@ fn membership_refusal(group: GroupId, action: &str, e: anyhow::Error) -> Respons
 /// `route` on `leader`. `route` is an absolute path and `Node::new` admits only http(s) base
 /// URLs, so the join should not fail. If it does, this logs the error and returns `None`, and
 /// the caller answers 503.
-fn leader_url(leader: &Node, route: &str) -> Option<url::Url> {
+pub(super) fn leader_url(leader: &Node, route: &str) -> Option<url::Url> {
     leader
         .base_url()
         .join(route)
@@ -489,7 +489,7 @@ fn leader_url(leader: &Node, route: &str) -> Option<url::Url> {
                 operation = route.trim_start_matches('/'),
                 base_url = %leader.base_url(),
                 error = %join_err,
-                "cannot build the leader's admin URL"
+                "cannot build the leader's URL"
             );
         })
         .ok()

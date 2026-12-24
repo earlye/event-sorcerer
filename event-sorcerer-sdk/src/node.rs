@@ -46,6 +46,7 @@ use crate::bundle::validate::SubmissionLimits;
 use crate::bundle::Bundle;
 use crate::group_config;
 use crate::network::NetworkFactory;
+use crate::read::LeaderCheck;
 use crate::storage;
 pub use crate::storage::archive::BadPendingScrubCursor;
 pub use crate::storage::archive::PendingScrub;
@@ -201,9 +202,12 @@ pub struct EventSorcererNode {
     /// How many [`crate::evict::PurgeManager::run`] loops are running on this node. While none
     /// is, nothing takes the cleanup step here.
     cleanup_loops: AtomicUsize,
-    /// Pushes the rows of bypassed writes to the followers. openraft owns the RAFT network's
-    /// client, so pushes have their own.
-    push_client: reqwest::Client,
+    /// For the requests to peers that go outside openraft, which owns the RAFT network's client:
+    /// the pushes of bypassed writes, and a follower's question for the leader's read position.
+    pub(crate) peer_client: reqwest::Client,
+    /// The last leader check that an idle check made, locked while one runs
+    /// ([`EventSorcererNode::recheck_read`]).
+    pub(crate) leader_check: tokio::sync::Mutex<Option<LeaderCheck>>,
     /// One semaphore per member, holding [`MAX_PUSHES_IN_FLIGHT`] permits, so that a member that
     /// hangs cannot make the leader hold an unbounded number of pushes.
     push_slots: std::sync::Mutex<BTreeMap<NodeId, Arc<tokio::sync::Semaphore>>>,
@@ -379,7 +383,8 @@ impl EventSorcererNode {
             validators: Vec::new(),
             cleanup_requests: std::sync::Mutex::default(),
             cleanup_loops: AtomicUsize::new(0),
-            push_client: reqwest::Client::new(),
+            peer_client: reqwest::Client::new(),
+            leader_check: tokio::sync::Mutex::default(),
             push_slots: std::sync::Mutex::default(),
             _bundle_sweeper: bundle_sweeper,
         })
@@ -688,7 +693,7 @@ impl EventSorcererNode {
                 );
                 continue;
             };
-            let client = self.push_client.clone();
+            let client = self.peer_client.clone();
             let node = node.clone();
             let body = body.clone();
             let group = self.group_id;

@@ -7,12 +7,18 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
+use std::sync::Weak;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
 
 use event_sorcerer_wire::document::Document;
 use event_sorcerer_wire::kinds::is_ack_kind;
+use event_sorcerer_wire::read::ReadOptions;
 use event_sorcerer_wire::GroupId;
 use futures::SinkExt;
 use futures::Stream;
@@ -47,7 +53,11 @@ use crate::protocol::Published;
 /// socket. The socket closes when the [`Connection`], its clones and every [`Subscription`] on it
 /// have been dropped.
 pub async fn connect(instance_url: &str) -> Result<Connection, ConnectError> {
-    let url = socket_url(instance_url)?;
+    open_socket(socket_url(instance_url)?).await
+}
+
+/// Opens a connection on the WebSocket at `url`.
+async fn open_socket(url: url::Url) -> Result<Connection, ConnectError> {
     let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
         .await
         .map_err(|e| ConnectError::Failed(e.to_string()))?;
@@ -71,8 +81,18 @@ pub fn check_instance_url(instance_url: &str) -> Result<(), ConnectError> {
 
 /// The WebSocket's URL for the instance at `instance_url`.
 fn socket_url(instance_url: &str) -> Result<url::Url, ConnectError> {
-    let invalid = |why: String| ConnectError::InvalidUrl(format!("{instance_url:?}: {why}"));
-    let mut url = url::Url::parse(instance_url).map_err(|e| invalid(e.to_string()))?;
+    let mut url = websocket_scheme(instance_url)?;
+    let path = format!("{}/ws/v1", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// `given` with `http` replaced by `ws`, and `https` by `wss`.
+fn websocket_scheme(given: &str) -> Result<url::Url, ConnectError> {
+    let invalid = |why: String| ConnectError::InvalidUrl(format!("{given:?}: {why}"));
+    let mut url = url::Url::parse(given).map_err(|e| invalid(e.to_string()))?;
     let scheme = match url.scheme() {
         "http" | "ws" => "ws",
         "https" | "wss" => "wss",
@@ -84,10 +104,6 @@ fn socket_url(instance_url: &str) -> Result<url::Url, ConnectError> {
     };
     url.set_scheme(scheme)
         .map_err(|()| invalid(format!("cannot use the scheme {scheme:?}")))?;
-    let path = format!("{}/ws/v1", url.path().trim_end_matches('/'));
-    url.set_path(&path);
-    url.set_query(None);
-    url.set_fragment(None);
     Ok(url)
 }
 
@@ -155,6 +171,197 @@ impl Shared {
         events.push(ack_or_nack.event(consumer, acked));
         events.extend(follow_ons);
         self.send_events(group, events).await
+    }
+}
+
+/// The connection that serves a subscription, which changes when a redirect moves it. The
+/// subscription's acks and nacks go over it.
+type Serving = Arc<Mutex<Arc<Shared>>>;
+
+fn lock(serving: &Mutex<Arc<Shared>>) -> MutexGuard<'_, Arc<Shared>> {
+    serving.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many redirects in a row, with nothing delivered between them, a subscription follows.
+const MAX_REDIRECTS: u32 = 5;
+
+/// How long connecting to the member that a redirect named may take, so that a member that
+/// accepts the connection and then says nothing does not stall the stream. The first answer to
+/// the subscribe there, which is `subscribed` when the member serves it, may take this long on top of the subscription's catch-up timeout.
+const FOLLOW_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a subscribe asks for.
+#[derive(Clone, Debug)]
+enum Subscribed {
+    Events {
+        consumer: Uuid,
+        scope: Scope,
+        options: SubscribeOptions,
+    },
+    Rows {
+        projection_type: String,
+        read: ReadOptions,
+    },
+}
+
+impl Subscribed {
+    /// How long the member may take to check the leader before it answers.
+    fn catchup_timeout(&self) -> Duration {
+        match self {
+            Subscribed::Events { options, .. } => options.read.catchup_timeout,
+            Subscribed::Rows { read, .. } => read.catchup_timeout,
+        }
+    }
+
+    fn document(&self, sub: &str, group: GroupId) -> Vec<u8> {
+        match self {
+            Subscribed::Events {
+                consumer,
+                scope,
+                options,
+            } => protocol::subscribe_document(sub, group, *consumer, scope, options),
+            Subscribed::Rows {
+                projection_type,
+                read,
+            } => protocol::subscribe_rows_document(sub, group, projection_type, read),
+        }
+    }
+}
+
+/// What it takes to subscribe again on another connection, for one that is redirected.
+pub(crate) struct Follow {
+    group: GroupId,
+    /// Weak, so that a subscription that has been dropped is not followed, and so that the
+    /// socket task that holds this does not keep its own connection open.
+    serving: Weak<Mutex<Arc<Shared>>>,
+    /// What to ask for. Its `since` and `length` move on with each event delivered.
+    request: Subscribed,
+    /// Redirects since the last delivery.
+    redirects: u32,
+    /// Set while a followed subscribe has had no answer, and dropped at the first one, which
+    /// tells [`resubscribe`] to stop waiting.
+    unanswered: Option<oneshot::Sender<()>>,
+}
+
+impl Follow {
+    /// Records that `event` was delivered, so that a later subscribe continues after it.
+    fn delivered(&mut self, event: &Event) {
+        self.unanswered = None;
+        self.redirects = 0;
+        let position = match event {
+            Event::System(e) => e.log_index().map(|index| (index, e.part())),
+            Event::User(e) => e.log_index().map(|index| (index, e.part())),
+            Event::Meta(_) => None,
+        };
+        if let (Some((index, part)), Subscribed::Events { options, .. }) =
+            (position, &mut self.request)
+        {
+            options.since = Some(Since { index, part });
+            options.length = options.length.map(|length| length.saturating_sub(1));
+        }
+    }
+}
+
+/// Subscribes again on a new connection to `location`, the WebSocket URL that a `redirect`
+/// named. The new subscription feeds the same queue. If it cannot, the queue gets the reason.
+///
+/// The future is boxed because it holds [`open_socket`], whose task runs this function again.
+fn follow_redirect(
+    sub: String,
+    location: String,
+    follow: Follow,
+    deliveries: mpsc::UnboundedSender<Delivery>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(resubscribe(sub, location, follow, deliveries))
+}
+
+async fn resubscribe(
+    sub: String,
+    location: String,
+    mut follow: Follow,
+    deliveries: mpsc::UnboundedSender<Delivery>,
+) {
+    let fail = |why: String| {
+        let why = format!("following a redirect to {location} failed: {why}");
+        let _ = deliveries.send(Err(ConnectionError::Failed(why)));
+    };
+    follow.redirects += 1;
+    if follow.redirects > MAX_REDIRECTS {
+        return fail(format!(
+            "{MAX_REDIRECTS} redirects in a row delivered nothing"
+        ));
+    }
+    let connected = async {
+        let url = websocket_scheme(&location)?;
+        tokio::time::timeout(FOLLOW_CONNECT_TIMEOUT, open_socket(url))
+            .await
+            .unwrap_or_else(|_| {
+                Err(ConnectError::Failed(format!(
+                    "not connected within {FOLLOW_CONNECT_TIMEOUT:?}"
+                )))
+            })
+    };
+    let connected = tokio::select! {
+        // The subscription was dropped.
+        () = deliveries.closed() => return,
+        connected = connected => connected,
+    };
+    let connection = match connected {
+        Ok(connection) => connection,
+        Err(e) => return fail(e.to_string()),
+    };
+    let Some(serving) = follow.serving.upgrade() else {
+        return;
+    };
+    let document = follow.request.document(&sub, follow.group);
+    *lock(&serving) = connection.shared.clone();
+    // Not held while waiting, so that dropping the subscription still drops it.
+    drop(serving);
+    let limit = follow
+        .request
+        .catchup_timeout()
+        .saturating_add(FOLLOW_CONNECT_TIMEOUT);
+    let (unanswered, answered) = oneshot::channel();
+    follow.unanswered = Some(unanswered);
+    let give_up = Command::GiveUp {
+        sub: sub.clone(),
+        why: format!(
+            "following a redirect to {location} failed: no answer to the subscribe within \
+             {limit:?}"
+        ),
+    };
+    let subscribe = Command::Subscribe {
+        sub,
+        document,
+        deliveries,
+        follow,
+    };
+    // Fails only if the new connection is already lost. The stream is told why.
+    if let Err(mpsc::error::SendError(Command::Subscribe { deliveries, .. })) =
+        connection.shared.commands.send(subscribe)
+    {
+        let _ = deliveries.send(Err(connection.shared.lost()));
+        return;
+    }
+    // Resolves at the first answer, and also when the subscription or the connection ends.
+    if tokio::time::timeout(limit, answered).await.is_err() {
+        // Fails only if the connection is lost, which ends the stream by itself.
+        let _ = connection.shared.commands.send(give_up);
+    }
+}
+
+#[cfg(test)]
+impl Connection {
+    /// A connection with no socket, for a test that sends nothing on it.
+    fn unused() -> Connection {
+        let (commands, _) = mpsc::unbounded_channel();
+        Connection {
+            shared: Arc::new(Shared {
+                commands,
+                next_id: AtomicU64::new(1),
+                lost: Arc::new(OnceLock::new()),
+            }),
+        }
     }
 }
 
@@ -226,6 +433,15 @@ impl Connection {
     /// [`ErrorCode::WrongKind`](crate::ErrorCode::WrongKind), at once or when the topic becomes
     /// one.
     ///
+    /// A [`SubscribeOptions::read`] other than `local` can make the instance redirect the
+    /// subscription to the group's leader. This crate follows: it opens a new connection to the
+    /// leader and subscribes there, after the last event delivered, so the caller sees one
+    /// stream, which can hold another [`MetaEvent::CaughtUp`]. Acks and nacks then go over the
+    /// new connection. A redirect that cannot be followed ends the stream with
+    /// [`ConnectionError::Failed`]. That includes a member that the crate cannot connect to
+    /// within ten seconds, and one that then does not answer the subscribe within ten seconds
+    /// plus [`ReadOptions::catchup_timeout`].
+    ///
     /// Fails only if the connection has already been lost.
     pub fn subscribe(
         &self,
@@ -234,9 +450,12 @@ impl Connection {
         scope: impl Into<Scope>,
         options: SubscribeOptions,
     ) -> Result<Subscription, ConnectionError> {
-        let id = self.shared.next_id('s');
-        let document = protocol::subscribe_document(&id, group, consumer, &scope.into(), &options);
-        self.open(id, group, Some(consumer), document)
+        let request = Subscribed::Events {
+            consumer,
+            scope: scope.into(),
+            options,
+        };
+        self.open(group, request)
     }
 
     /// Subscribes to the rows of the projection type `projection_type` in `group`. The
@@ -255,18 +474,40 @@ impl Connection {
         group: GroupId,
         projection_type: impl Into<String>,
     ) -> Result<Subscription, ConnectionError> {
-        let id = self.shared.next_id('s');
-        let document = protocol::subscribe_rows_document(&id, group, &projection_type.into());
-        self.open(id, group, None, document)
+        self.subscribe_rows_with(group, projection_type, ReadOptions::default())
     }
 
-    fn open(
+    /// [`Connection::subscribe_rows`] in the read mode that `read` gives. A redirect is followed
+    /// as [`Connection::subscribe`] says, and the new connection sends the current rows again,
+    /// after a [`MetaEvent::CurrentRows`].
+    pub fn subscribe_rows_with(
         &self,
-        id: String,
         group: GroupId,
-        consumer: Option<Uuid>,
-        document: Vec<u8>,
+        projection_type: impl Into<String>,
+        read: ReadOptions,
     ) -> Result<Subscription, ConnectionError> {
+        let request = Subscribed::Rows {
+            projection_type: projection_type.into(),
+            read,
+        };
+        self.open(group, request)
+    }
+
+    fn open(&self, group: GroupId, request: Subscribed) -> Result<Subscription, ConnectionError> {
+        let consumer = match &request {
+            Subscribed::Events { consumer, .. } => Some(*consumer),
+            Subscribed::Rows { .. } => None,
+        };
+        let id = self.shared.next_id('s');
+        let document = request.document(&id, group);
+        let serving = Arc::new(Mutex::new(self.shared.clone()));
+        let follow = Follow {
+            group,
+            serving: Arc::downgrade(&serving),
+            request,
+            redirects: 0,
+            unanswered: None,
+        };
         let (deliveries, queue) = mpsc::unbounded_channel();
         self.shared
             .commands
@@ -274,13 +515,14 @@ impl Connection {
                 sub: id.clone(),
                 document,
                 deliveries,
+                follow,
             })
             .map_err(|_| self.shared.lost())?;
         Ok(Subscription {
             id,
             group,
             consumer,
-            shared: self.shared.clone(),
+            serving,
             queue,
         })
     }
@@ -320,6 +562,10 @@ pub struct SubscribeOptions {
     /// End after this many events have been delivered. Meta events do not count. `Some(0)` ends
     /// the subscription at once.
     pub length: Option<u64>,
+    /// How consistent the subscription has to be, and the two durations that go with a mode
+    /// other than `local`. The default is `local`. The instance refuses a duration outside
+    /// `PT1S` to `PT120S` with [`ErrorCode::Malformed`](crate::ErrorCode::Malformed).
+    pub read: ReadOptions,
 }
 
 /// A point in a group's log to start a subscription after.
@@ -367,7 +613,7 @@ pub struct Subscription {
     id: String,
     group: GroupId,
     consumer: Option<Uuid>,
-    shared: Arc<Shared>,
+    serving: Serving,
     queue: mpsc::UnboundedReceiver<Delivery>,
 }
 
@@ -443,7 +689,8 @@ impl Subscription {
             return Err(PublishError::AckOfAck);
         }
         let consumer = self.consumer.ok_or(PublishError::NoConsumer)?;
-        self.shared
+        let shared = lock(&self.serving).clone();
+        shared
             .reply(self.group, consumer, ack_or_nack, id, follow_ons)
             .await
     }
@@ -481,7 +728,7 @@ impl Subscription {
     /// subscription's queue.
     pub(crate) fn replier(&self) -> Replier {
         Replier {
-            shared: self.shared.clone(),
+            serving: self.serving.clone(),
             group: self.group,
             consumer: self.consumer,
         }
@@ -491,7 +738,7 @@ impl Subscription {
 /// The part of a [`Subscription`] that publishes what a [`Subscription::notify_to`] callback
 /// returns.
 pub(crate) struct Replier {
-    shared: Arc<Shared>,
+    serving: Serving,
     group: GroupId,
     consumer: Option<Uuid>,
 }
@@ -520,15 +767,15 @@ where
             };
             match (callback(event), acked.zip(replier.consumer)) {
                 (Some((ack_or_nack, follow_ons)), Some((id, consumer))) => {
-                    replier
-                        .shared
+                    let shared = lock(&replier.serving).clone();
+                    shared
                         .reply(replier.group, consumer, ack_or_nack, id, follow_ons)
                         .await?
                         .into_result()?;
                 }
                 (Some((_, follow_ons)), None) if !follow_ons.is_empty() => {
-                    replier
-                        .shared
+                    let shared = lock(&replier.serving).clone();
+                    shared
                         .send_events(replier.group, follow_ons)
                         .await?
                         .into_result()?;
@@ -625,7 +872,7 @@ impl Drop for Notifier {
 impl Drop for Subscription {
     fn drop(&mut self) {
         // If the connection is gone, there is nothing to unsubscribe from.
-        let _ = self.shared.commands.send(Command::Unsubscribe {
+        let _ = lock(&self.serving).commands.send(Command::Unsubscribe {
             sub: std::mem::take(&mut self.id),
         });
     }
@@ -786,9 +1033,16 @@ pub(crate) enum Command {
         sub: String,
         document: Vec<u8>,
         deliveries: mpsc::UnboundedSender<Delivery>,
+        /// How to follow a redirect.
+        follow: Follow,
     },
     Unsubscribe {
         sub: String,
+    },
+    /// Ends a followed subscription with `why`, if its subscribe still has no answer.
+    GiveUp {
+        sub: String,
+        why: String,
     },
 }
 
@@ -825,9 +1079,15 @@ async fn drive(
                 None => break ConnectionError::Closed,
                 Some(Err(e)) => break ConnectionError::Failed(e.to_string()),
                 Some(Ok(Message::Binary(bytes))) => {
-                    if let Err(why) = router.route(&bytes) {
-                        let _ = sink.send(Message::Close(None)).await;
-                        break ConnectionError::Protocol(why);
+                    match router.route(&bytes) {
+                        Ok(None) => {}
+                        Ok(Some(Redirected { sub, location, follow, deliveries })) => {
+                            tokio::spawn(follow_redirect(sub, location, follow, deliveries));
+                        }
+                        Err(why) => {
+                            let _ = sink.send(Message::Close(None)).await;
+                            break ConnectionError::Protocol(why);
+                        }
                     }
                 }
                 Some(Ok(Message::Close(frame))) => {
@@ -858,7 +1118,21 @@ async fn drive(
 #[derive(Default)]
 struct Router {
     publishes: HashMap<String, oneshot::Sender<Result<Published, PublishError>>>,
-    subs: HashMap<String, mpsc::UnboundedSender<Delivery>>,
+    subs: HashMap<String, Route>,
+}
+
+/// Where one subscription's documents go.
+struct Route {
+    deliveries: mpsc::UnboundedSender<Delivery>,
+    follow: Follow,
+}
+
+/// A subscription that the server redirected, for [`follow_redirect`].
+struct Redirected {
+    sub: String,
+    location: String,
+    follow: Follow,
+    deliveries: mpsc::UnboundedSender<Delivery>,
 }
 
 impl Router {
@@ -878,8 +1152,9 @@ impl Router {
                 sub,
                 document,
                 deliveries,
+                follow,
             } => {
-                self.subs.insert(sub, deliveries);
+                self.subs.insert(sub, Route { deliveries, follow });
                 Some(document)
             }
             // A subscription that has already ended needs no unsubscribe.
@@ -887,12 +1162,20 @@ impl Router {
                 .subs
                 .remove(&sub)
                 .map(|_| protocol::unsubscribe_document(&sub)),
+            // Decided here, between routed documents, so that nothing follows the error.
+            Command::GiveUp { sub, why } => {
+                self.subs.get(&sub)?.follow.unanswered.as_ref()?;
+                let route = self.subs.remove(&sub)?;
+                let _ = route.deliveries.send(Err(ConnectionError::Failed(why)));
+                Some(protocol::unsubscribe_document(&sub))
+            }
         }
     }
 
-    /// Hands one document from the server to whoever waits for it. `Err` if the document breaks
-    /// the protocol. A document for a subscription that has been dropped is discarded.
-    fn route(&mut self, bytes: &[u8]) -> Result<(), String> {
+    /// Hands one document from the server to whoever waits for it. A redirect is returned, for
+    /// the caller to follow. `Err` if the document breaks the protocol. A document for a
+    /// subscription that has been dropped is discarded.
+    fn route(&mut self, bytes: &[u8]) -> Result<Option<Redirected>, String> {
         let doc = Document::parse(bytes)?;
         match protocol::read(&doc)? {
             Incoming::Published { req, published } => {
@@ -907,18 +1190,35 @@ impl Router {
             }
             Incoming::Delivery { sub, event } => {
                 let ends = matches!(event, Event::Meta(MetaEvent::End | MetaEvent::Error(_)));
-                if let Some(deliveries) = self.subs.get(&sub) {
-                    let _ = deliveries.send(Ok(event));
+                if let Some(route) = self.subs.get_mut(&sub) {
+                    route.follow.delivered(&event);
+                    let _ = route.deliveries.send(Ok(event));
                 }
                 if ends {
                     self.subs.remove(&sub);
+                }
+            }
+            // An answer that `resubscribe` waits for. The stream does not see it.
+            Incoming::Subscribed { sub } => {
+                if let Some(route) = self.subs.get_mut(&sub) {
+                    route.follow.unanswered = None;
+                }
+            }
+            Incoming::Redirect { sub, location } => {
+                if let Some(Route { deliveries, follow }) = self.subs.remove(&sub) {
+                    return Ok(Some(Redirected {
+                        sub,
+                        location,
+                        follow,
+                        deliveries,
+                    }));
                 }
             }
             Incoming::Ignored(why) => {
                 tracing::debug!(why, "ignored a document from the server");
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Fails every waiting publish, and ends every subscription, with `lost`.
@@ -926,8 +1226,8 @@ impl Router {
         for (_, reply) in self.publishes.drain() {
             let _ = reply.send(Err(PublishError::Connection(lost.clone())));
         }
-        for (_, deliveries) in self.subs.drain() {
-            let _ = deliveries.send(Err(lost.clone()));
+        for (_, route) in self.subs.drain() {
+            let _ = route.deliveries.send(Err(lost.clone()));
         }
     }
 }
@@ -969,6 +1269,7 @@ mod tests {
             sub: "s1".to_string(),
             document: Vec::new(),
             deliveries,
+            follow: unfollowed(),
         });
         router.route(&control("end", "s1")).expect("routes");
         assert_eq!(queue.try_recv(), Ok(Ok(Event::Meta(MetaEvent::End))));
@@ -985,6 +1286,20 @@ mod tests {
             }),
             None
         );
+    }
+
+    /// A [`Follow`] for a test that redirects nothing.
+    fn unfollowed() -> Follow {
+        Follow {
+            group: Uuid::nil(),
+            serving: Weak::new(),
+            request: Subscribed::Rows {
+                projection_type: "t".to_string(),
+                read: ReadOptions::default(),
+            },
+            redirects: 0,
+            unanswered: None,
+        }
     }
 
     fn control(op: &str, sub: &str) -> Vec<u8> {
@@ -1009,6 +1324,7 @@ mod tests {
             sub: "s1".to_string(),
             document: Vec::new(),
             deliveries,
+            follow: unfollowed(),
         });
         let unsubscribe = router
             .register(Command::Unsubscribe {
@@ -1029,8 +1345,8 @@ mod tests {
         let mut meta = event_sorcerer_wire::Headers::new();
         meta.push("es-meta-sub", "s1");
         event_sorcerer_wire::document::write_document(&mut event, &headers, &meta, &[]);
-        assert_eq!(router.route(&event), Ok(()));
-        assert_eq!(router.route(&control("end", "s1")), Ok(()));
+        assert!(matches!(router.route(&event), Ok(None)));
+        assert!(matches!(router.route(&control("end", "s1")), Ok(None)));
     }
 
     #[test]
@@ -1047,6 +1363,7 @@ mod tests {
             sub: "s1".to_string(),
             document: Vec::new(),
             deliveries,
+            follow: unfollowed(),
         });
         router.fail(&ConnectionError::Closed);
         assert_eq!(
@@ -1058,5 +1375,146 @@ mod tests {
             queue.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         );
+    }
+
+    #[test]
+    fn a_followed_subscribe_is_given_up_only_while_it_has_no_answer() {
+        let mut router = Router::default();
+        let give_up = |sub: &str| Command::GiveUp {
+            sub: sub.to_string(),
+            why: "no answer".to_string(),
+        };
+        let followed = |router: &mut Router, sub: &str| {
+            let (unanswered, answered) = oneshot::channel();
+            let (deliveries, queue) = mpsc::unbounded_channel();
+            router.register(Command::Subscribe {
+                sub: sub.to_string(),
+                document: Vec::new(),
+                deliveries,
+                follow: Follow {
+                    unanswered: Some(unanswered),
+                    ..unfollowed()
+                },
+            });
+            (answered, queue)
+        };
+
+        let (mut answered, mut queue) = followed(&mut router, "s1");
+        router.route(&control("caught-up", "s1")).expect("routes");
+        assert_eq!(
+            answered.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(router.register(give_up("s1")), None);
+        assert_eq!(queue.try_recv(), Ok(Ok(Event::Meta(MetaEvent::CaughtUp))));
+        assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        // `subscribed` is an answer too, and the stream does not see it.
+        let (mut answered, mut queue) = followed(&mut router, "quiet");
+        router
+            .route(&control("subscribed", "quiet"))
+            .expect("routes");
+        assert_eq!(
+            answered.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(router.register(give_up("quiet")), None);
+        assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        let (_answered, mut queue) = followed(&mut router, "s2");
+        assert!(router.register(give_up("s2")).is_some());
+        assert_eq!(
+            queue.try_recv(),
+            Ok(Err(ConnectionError::Failed("no answer".to_string())))
+        );
+        assert_eq!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_redirect_resumes_after_the_last_event_delivered() {
+        let serving: Serving = Arc::new(Mutex::new(Connection::unused().shared));
+        let follow = Follow {
+            group: Uuid::nil(),
+            serving: Arc::downgrade(&serving),
+            request: Subscribed::Events {
+                consumer: Uuid::nil(),
+                scope: Scope::Topic("t".to_string()),
+                options: SubscribeOptions {
+                    length: Some(3),
+                    ..Default::default()
+                },
+            },
+            redirects: 2,
+            unanswered: None,
+        };
+        let mut router = Router::default();
+        let (deliveries, mut queue) = mpsc::unbounded_channel();
+        router.register(Command::Subscribe {
+            sub: "s1".to_string(),
+            document: Vec::new(),
+            deliveries,
+            follow,
+        });
+
+        let id = Uuid::now_v7().to_string();
+        let event = document(
+            &[("es-event-kind", "k"), ("es-id", &id), ("es-topic", "t")],
+            &[
+                ("es-meta-sub", "s1"),
+                ("es-meta-log-index", "7"),
+                ("es-meta-part", "1"),
+            ],
+        );
+        assert!(matches!(router.route(&event), Ok(None)));
+        assert!(matches!(queue.try_recv(), Ok(Ok(Event::User(_)))));
+
+        let redirect = document(
+            &[],
+            &[
+                ("es-meta-op", "redirect"),
+                ("es-meta-sub", "s1"),
+                ("location", "http://leader:8080/ws/v1"),
+            ],
+        );
+        let Ok(Some(redirected)) = router.route(&redirect) else {
+            panic!("a redirect to follow");
+        };
+        assert_eq!(redirected.location, "http://leader:8080/ws/v1");
+        assert_eq!(redirected.follow.redirects, 0);
+        let Subscribed::Events { options, .. } = redirected.follow.request else {
+            panic!("an events subscribe");
+        };
+        assert_eq!(
+            options.since,
+            Some(Since {
+                index: 7,
+                part: Some(1)
+            })
+        );
+        assert_eq!(options.length, Some(2));
+        assert!(router.subs.is_empty());
+        // The caller sees nothing of the redirect, and its stream stays open.
+        assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    fn document(headers: &[(&str, &str)], meta: &[(&str, &str)]) -> Vec<u8> {
+        let collect = |pairs: &[(&str, &str)]| {
+            let mut out = event_sorcerer_wire::Headers::new();
+            for (name, value) in pairs {
+                out.push(name.to_string(), value.to_string());
+            }
+            out
+        };
+        let mut out = Vec::new();
+        event_sorcerer_wire::document::write_document(
+            &mut out,
+            &collect(headers),
+            &collect(meta),
+            &[],
+        );
+        out
     }
 }

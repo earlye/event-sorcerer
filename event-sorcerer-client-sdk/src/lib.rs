@@ -60,6 +60,10 @@
 //! [`Subscription::ack`] and [`Subscription::nack`] report whether a delivered event was handled,
 //! with follow-on events committed in the same bundle.
 //!
+//! A subscription is a local read unless [`SubscribeOptions::read`], or
+//! [`Connection::subscribe_rows_with`], asks for a stronger [`ReadMode`]. The instance can then
+//! redirect the subscription to the group's leader, and this crate follows.
+//!
 //! # Acks
 //!
 //! An ack or nack is a [`SystemEvent`] of kind [`SystemKind::Ack`] or [`SystemKind::Nack`], on
@@ -242,6 +246,8 @@ pub use event::SystemEvent;
 pub use event::UserEvent;
 pub use event::ACKED_LINK;
 pub use event::ACKS_TOPIC;
+pub use event_sorcerer_wire::read::ReadMode;
+pub use event_sorcerer_wire::read::ReadOptions;
 pub use event_sorcerer_wire::GroupId;
 pub use event_sorcerer_wire::Headers;
 pub use event_sorcerer_wire::PositionEntry;

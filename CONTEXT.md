@@ -298,18 +298,34 @@ canonical term)
 A read that the serving member answers from its own applied state,
 without asking the leader or the other members. It may be stale: a
 follower can lag the leader, and a deposed leader that does not know
-it yet can lag the group. Every read is a local read for now. Two
+it yet can lag the group. A read is a local read unless the request
+asks for another **Read mode**. Two
 promises hold for data written through consensus: a local read never
 shows data that is later lost (a member applies an entry only after it
 commits), and successive local reads of a topic from the same member
 never lose an entry that an earlier one showed. A bypassed write is
-outside both promises. No read promises linearizability
+outside both promises. A local read does not promise linearizability
 (`docs/adr/0030-reads-are-local-reads-and-promise-no-linearizability.md`).
-Stronger modes are planned as the `es-read-mode` request header
-(`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
 _Avoid_: "eventually consistent read" (it names no promise), "dirty
 read" (by the apply rule, a local read does not show uncommitted consensus
 data; ADR 0030 lists the audit that is still open)
+
+<a name="read-mode"></a>
+**Read mode**:
+How consistent a topic read or a subscription has to be, chosen by the
+`es-read-mode` request header
+(`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
+`local`, the default, is a **Local read**. The other three have the
+leader confirm with a quorum that it still leads before anything is
+read: `near-linear-redirect` answers from the serving member if it has
+applied the leader's read position and otherwise redirects to the
+leader, `linear-redirect` has a follower redirect at once, and
+`linear-catchup` waits until the serving member has applied that
+position. They never fall back to a local answer. They promise
+linearizability for writes through consensus only: a follower can lack the row of a
+**Bypassed write** in any mode. A subscription in one of them repeats
+the check when it has been silent for `es-read-idle-check`.
+_Avoid_: "consistency level" (the header and the code say read mode)
 
 <a name="bundle-has-address-not-identity"></a>
 **Bundle**:
