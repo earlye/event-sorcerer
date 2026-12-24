@@ -50,3 +50,4 @@ carries one.
 
 - Q: Is it acceptable that an offline subscriber never hears about the expiry? — A: Yes. The notice is not recorded and is not replayed on resume.
 - Q: How does a subscriber say that it cares? — A: With an opt-in flag on an `events` subscription. The notices cover the same topic, or the whole group, as the subscription. They ignore `es-meta-query`, because an expired event's headers and body are gone once the chunk is applied.
+- Q: What does the message contain? — A: One `es-meta-op: event-expired` message per expired event, with `es-meta-sub`, `es-id`, `es-topic`, `es-meta-log-index` and `es-meta-part` (the original position of the event). The log index of the TTL chunk is left out. Only events that were live until this chunk are announced, including `PT0S` events that are deleted without a tombstone.
