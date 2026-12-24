@@ -12,7 +12,7 @@ whether or not its architecture makes the problem likely.
 
 ### What happened in ParticleDB
 
-Sections 1.1 and 4.6. ParticleDB claimed to be "1087x faster than PostgreSQL" and advertised "159K TPS" next to "Full ACID". Jepsen's tests came nowhere near that speed. 
+Sections 1.1 and 4.6. ParticleDB claimed to be "1087x faster than PostgreSQL" and advertised "159K TPS" next to "Full ACID". Jepsen's tests came nowhere near that speed.
 
 ### The class of bug
 

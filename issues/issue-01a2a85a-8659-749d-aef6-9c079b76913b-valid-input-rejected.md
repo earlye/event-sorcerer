@@ -26,7 +26,7 @@ This comes from a quick look at the code and docs, not from an audit. Check each
 statement before relying on it.
 
 Candidates are large integers and unusual numbers in filters, long or non-ASCII names and ids, empty bodies,
-every documented content type and every form of ISO-8601 duration. I have not tried any of these.
+every documented content type and every duration form that `event-sorcerer-wire/src/duration.rs` accepts (it refuses years and months on purpose). I have not tried any of these.
 
 ## Relevant files
 

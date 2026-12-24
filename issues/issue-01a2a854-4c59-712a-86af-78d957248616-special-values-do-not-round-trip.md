@@ -23,7 +23,7 @@ Serialisation, storage typing or type inference changes a value or its type betw
 This comes from a quick look at the code and docs, not from an audit. Check each
 statement before relying on it.
 
-Bundles are stored as logged, after the leader prepends its two stamp headers (ADR 0016), which protects bodies. Headers are also stored as JSON, projection rows are written by several paths, and query selection serialises JSON again.
+Bundles are stored as logged (ADR 0016), which protects bodies. The only change is that the leader first prepends its two stamp headers. Headers are also stored as JSON, projection rows are written by several paths, and query selection serialises JSON again.
 
 ## Relevant files
 

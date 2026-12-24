@@ -26,12 +26,11 @@ values, while it reports that it handled them all.
 This comes from a quick look at the code and docs, not from an audit. Check each
 statement before relying on it.
 
-Operations that act on many records include TTL expiry, TTL recalculation, chain purge and acks. Projection
-writes are skipped on purpose when `es-source-index` is older than the stored row. I have not checked what the
-reply says for a skipped write.
+Operations that act on many records include TTL expiry, TTL recalculation, chain purge and acks. Projection writes are skipped on purpose unless their `es-source-index` is newer than the stored row's, and `apply()` still reports them as Applied (`event-sorcerer-sdk/src/storage/projection.rs`, `upsert_row`).
 
 ## Relevant files
 
+- `event-sorcerer-sdk/src/storage/projection.rs`
 - `event-sorcerer-sdk/src/storage/state_machine.rs`
 - `event-sorcerer-sdk/src/storage/event_store.rs`
 - `docs/adr/0023-ttl-expiry-tombstones-an-event.md`
