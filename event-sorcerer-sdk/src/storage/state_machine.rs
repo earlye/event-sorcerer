@@ -999,6 +999,42 @@ pub(crate) mod tests {
         assert!(!source.db.bundles().is_pinned(1));
     }
 
+    /// A compacted bundle is exported as its original bytes, the checkpoint pins its pack until
+    /// it is dropped, and an install forgets the receiver's own locator rows.
+    #[tokio::test]
+    async fn a_checkpoint_exports_a_packed_bundle_and_pins_its_pack() {
+        let mut source = open(&scratch_storage());
+        let mut target = open(&scratch_storage());
+        for store in [&mut source, &mut target] {
+            store
+                .apply([entry(1, leader_stamped(vec![event(1, "first")]))])
+                .await
+                .expect("apply");
+        }
+        let bundles = source.bundles_for_test().await;
+        let files = ["1.bundle".to_string()];
+        let pack = source.compact(&files, 0).await.expect("compact").pack;
+        target.compact(&files, 0).await.expect("compact");
+        assert_eq!(source.bundles_for_test().await, bundles);
+
+        let (meta, view) = checkpoint_of(&mut source).await;
+        assert!(source.db.bundles().is_pinned_name(&pack));
+        let error = source
+            .compact(std::slice::from_ref(&pack), 0)
+            .await
+            .expect_err("pinned");
+        assert!(error.to_string().contains("pinned"), "{error}");
+        let bytes = stream_bytes(&view, None).await;
+        drop(view);
+        assert!(!source.db.bundles().is_pinned_name(&pack));
+
+        install(&mut target, &meta, &bytes).await;
+        target.sweep_bundle_files().await.expect("sweep");
+
+        assert_eq!(target.bundles_for_test().await, bundles);
+        assert_eq!(target.db.bundles().names().expect("names"), ["1.bundle"]);
+    }
+
     /// Opening a db sweeps the bundle files: what a crash left is removed, and files that are not
     /// bundle files are left alone.
     #[test]

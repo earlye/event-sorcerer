@@ -472,3 +472,377 @@ pub async fn compact(
     }
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::bundle::PartSpan;
+    use crate::storage::archive::ArchiveSettings;
+    use crate::storage::event_store::{
+        insert, insert_bundle, read_bundle, shred, BundleRow, EventRow, Unstored, BUNDLES_TABLE,
+        PENDING_SCRUB_TABLE,
+    };
+    use crate::storage::turso_db::{self, scratch_storage, Storage};
+
+    const NOW: i64 = 10_000_000;
+    /// Long enough that a compaction leaves a shredded one out.
+    const BODY: usize = 200;
+
+    fn open_with(storage: &Storage) -> Handle {
+        let (db, _) = turso_db::open(
+            storage,
+            event_store::TABLES,
+            &event_store::init_statements(),
+            &[],
+            |_, _| Ok(()),
+        )
+        .expect("open");
+        db.handle("test")
+    }
+
+    fn open() -> Handle {
+        open_with(&scratch_storage())
+    }
+
+    fn body(letter: u8) -> Vec<u8> {
+        vec![letter; BODY]
+    }
+
+    /// The bundle at `log_index`: an envelope byte, then one event for each of `letters`, then
+    /// an envelope byte.
+    async fn put(db: &Handle, log_index: u64, letters: &[u8]) -> Vec<u8> {
+        let tx = db.begin().await.expect("begin");
+        let mut bytes = b"<".to_vec();
+        for (part, letter) in letters.iter().enumerate() {
+            let start = bytes.len();
+            bytes.extend_from_slice(&body(*letter));
+            let event = EventRow {
+                id: (*letter as char).to_string(),
+                log_index,
+                part: part as u32,
+                topic: "t".to_string(),
+                event_kind: "k".to_string(),
+                headers: b"[]".to_vec(),
+                span: PartSpan::new(start, start, bytes.len()).expect("span"),
+                ingested_at: 0,
+                delete_after: None,
+                deleted_by: None,
+            };
+            insert(&tx, event).expect("insert");
+        }
+        bytes.push(b'>');
+        let row = BundleRow {
+            log_index,
+            bytes: bytes.clone(),
+            unstored: None,
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, row).expect("insert bundle");
+        tx.commit().expect("commit");
+        bytes
+    }
+
+    /// Purges the `nth` event of the bundle at `log_index`, as `put` laid it out.
+    async fn purge(db: &Handle, log_index: u64, nth: usize) {
+        let tx = db.begin().await.expect("begin");
+        let start = 1 + nth * BODY;
+        shred(&tx, log_index, &[(start, start + BODY)]).expect("shred");
+        tx.commit().expect("commit");
+    }
+
+    fn purged(mut bytes: Vec<u8>, nth: usize) -> Vec<u8> {
+        let start = 1 + nth * BODY;
+        bytes[start..start + BODY].fill(SHRED_BYTE);
+        bytes
+    }
+
+    async fn resolve(db: &Handle, log_index: u64) -> Vec<u8> {
+        let conn = db.read().await.expect("read");
+        event_store::resolve_bundle_bytes(&conn, log_index)
+            .expect("resolve")
+            .expect("a row")
+    }
+
+    async fn event_body(db: &Handle, id: &str) -> Vec<u8> {
+        let conn = db.read().await.expect("read");
+        event_store::read_by_id(&conn, id)
+            .expect("read")
+            .expect("stored")
+            .body
+    }
+
+    async fn sweep(db: &Handle) {
+        let tx = db.begin().await.expect("begin");
+        archive::sweep_pending(&tx).expect("sweep");
+        archive::collect_orphans(&tx, Some(100)).expect("collect");
+        tx.commit().expect("commit");
+    }
+
+    async fn compact_now(db: &Handle, files: &[&str]) -> Result<CompactReport, CompactError> {
+        let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
+        compact(db, &files, NOW).await
+    }
+
+    fn names(db: &Handle) -> Vec<String> {
+        let mut names = db.bundles().names().expect("names");
+        names.sort();
+        names
+    }
+
+    fn whole_file(db: &Handle, name: &str) -> Vec<u8> {
+        let len = db.bundles().len_name(name).expect("len");
+        db.bundles().read_name_range(name, 0, len).expect("read")
+    }
+
+    #[test]
+    fn only_long_runs_of_the_shred_byte_are_left_out() {
+        let mut bytes = b"ab".to_vec();
+        bytes.extend_from_slice(&[SHRED_BYTE; MIN_GAP - 1]);
+        bytes.push(b'c');
+        let kept = bytes.len();
+        bytes.extend_from_slice(&[SHRED_BYTE; MIN_GAP]);
+        bytes.push(b'd');
+
+        assert_eq!(
+            survivors(&bytes),
+            [(0, kept), (bytes.len() - 1, bytes.len())]
+        );
+        assert!(survivors(&[SHRED_BYTE; MIN_GAP]).is_empty());
+    }
+
+    #[test]
+    fn only_the_canonical_form_is_a_pack_name() {
+        assert!(parse_pack_name(&new_pack_name()));
+        for name in [
+            "x.pack",
+            "../0193e8a0-0000-7000-8000-000000000000.pack",
+            "0193E8A0-0000-7000-8000-000000000000.pack",
+            "0193e8a0000070008000000000000000.pack",
+            "0193e8a0-0000-7000-8000-000000000000.pack.tmp",
+        ] {
+            assert!(!parse_pack_name(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bundle_files_become_one_pack_and_read_as_before() {
+        let db = open();
+        let one = put(&db, 1, b"ab").await;
+        let two = put(&db, 2, b"c").await;
+
+        let report = compact_now(&db, &["2.bundle", "1.bundle", "2.bundle"])
+            .await
+            .expect("compact");
+
+        assert_eq!(report.bundles, [1, 2]);
+        assert_eq!(names(&db), std::slice::from_ref(&report.pack));
+        assert_eq!(resolve(&db, 1).await, one);
+        assert_eq!(resolve(&db, 2).await, two);
+        assert_eq!(event_body(&db, "b").await, body(b'b'));
+        sweep(&db).await;
+        assert_eq!(names(&db), [report.pack]);
+    }
+
+    /// A purge of packed bytes hides them at once and reaches the pack at the next sweep, and
+    /// compacting the pack then frees their space.
+    #[tokio::test]
+    async fn a_purge_after_compaction_reaches_the_pack_and_compacting_again_reclaims_it() {
+        let db = open();
+        let one = put(&db, 1, b"ab").await;
+        let two = put(&db, 2, b"c").await;
+        let first = compact_now(&db, &["1.bundle", "2.bundle"])
+            .await
+            .expect("compact")
+            .pack;
+        let full = whole_file(&db, &first).len();
+
+        purge(&db, 1, 0).await;
+
+        assert_eq!(resolve(&db, 1).await, purged(one.clone(), 0));
+        assert_eq!(resolve(&db, 2).await, two);
+        assert!(whole_file(&db, &first).contains(&b'a'));
+        sweep(&db).await;
+        assert!(!whole_file(&db, &first).contains(&b'a'));
+
+        let second = compact_now(&db, &[&first]).await.expect("compact").pack;
+
+        assert_eq!(names(&db), std::slice::from_ref(&second));
+        assert_eq!(whole_file(&db, &second).len(), full - BODY);
+        assert_eq!(resolve(&db, 1).await, purged(one, 0));
+        assert_eq!(resolve(&db, 2).await, two);
+        assert_eq!(event_body(&db, "b").await, body(b'b'));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_packed_bundle_overwrites_its_bytes_and_then_drops_the_pack() {
+        let db = open();
+        put(&db, 1, b"a").await;
+        let two = put(&db, 2, b"c").await;
+        let pack = compact_now(&db, &["1.bundle", "2.bundle"])
+            .await
+            .expect("compact")
+            .pack;
+        let delete = |log_index: u64| {
+            let db = &db;
+            async move {
+                let tx = db.begin().await.expect("begin");
+                tx.delete()
+                    .from(event_store::ES_BUNDLES)
+                    .where_(col(LOG_INDEX).eq(val(log_index as i64)))
+                    .execute()
+                    .expect("delete the row");
+                forget_if_deleted(&tx, log_index).expect("forget");
+                tx.commit().expect("commit");
+            }
+        };
+
+        delete(1).await;
+        sweep(&db).await;
+
+        assert!(!whole_file(&db, &pack).contains(&b'a'));
+        assert_eq!(resolve(&db, 2).await, two);
+
+        delete(2).await;
+        sweep(&db).await;
+
+        assert!(names(&db).is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_bad_file_leaves_everything_as_it_was() {
+        let db = open();
+        let one = put(&db, 1, b"a").await;
+        put(&db, 2, b"b").await;
+        put(&db, 3, b"c").await;
+        let tx = db.begin().await.expect("begin");
+        archive::mark_archived_for_test(&tx, 2, "archive-2-2.bundles").expect("mark");
+        tx.commit().expect("commit");
+        let pin = db.bundles().pin([3]);
+        let before = names(&db);
+        let unknown = new_pack_name();
+
+        for (file, expected) in [
+            ("9.bundle", "missing"),
+            (unknown.as_str(), "missing"),
+            ("2.bundle", "archived"),
+            ("3.bundle", "pinned"),
+            ("../1.bundle", "not a bundle file name"),
+            ("01.bundle", "not a bundle file name"),
+        ] {
+            let error = compact_now(&db, &["1.bundle", file])
+                .await
+                .expect_err(file)
+                .to_string();
+            assert!(error.contains(expected), "{file}: {error}");
+            assert!(error.contains(file), "{file}: {error}");
+            assert_eq!(names(&db), before, "{file}");
+            let conn = db.read().await.expect("read");
+            assert!(packed(&conn, 1).expect("locator").is_none(), "{file}");
+        }
+        assert!(matches!(
+            compact_now(&db, &[]).await,
+            Err(CompactError::NoFiles)
+        ));
+        assert_eq!(resolve(&db, 1).await, one);
+        drop(pin);
+    }
+
+    #[tokio::test]
+    async fn unstored_parts_past_their_deadline_are_left_out() {
+        let db = open();
+        let tx = db.begin().await.expect("begin");
+        for (log_index, delete_after) in [(1, NOW - 1), (2, NOW)] {
+            let row = BundleRow {
+                log_index,
+                bytes: body(b'u'),
+                unstored: Some(Unstored {
+                    delete_after,
+                    ranges: vec![(0, BODY)],
+                }),
+            };
+            insert_bundle(&tx, BUNDLES_TABLE, row).expect("insert bundle");
+        }
+        tx.commit().expect("commit");
+
+        let pack = compact_now(&db, &["1.bundle", "2.bundle"])
+            .await
+            .expect("compact")
+            .pack;
+
+        assert_eq!(whole_file(&db, &pack), body(b'u'), "only bundle 2's");
+        assert_eq!(resolve(&db, 1).await, vec![SHRED_BYTE; BODY]);
+        assert_eq!(resolve(&db, 2).await, body(b'u'));
+        let conn = db.read().await.expect("read");
+        let row = read_bundle(&conn, 1).expect("read").expect("row");
+        assert!(row.unstored.is_some(), "the replicated row is unchanged");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_removes_leftover_packs_and_keeps_those_in_use() {
+        let db = open();
+        put(&db, 1, b"a").await;
+        put(&db, 2, b"b").await;
+        let pack = compact_now(&db, &["1.bundle"]).await.expect("compact").pack;
+        db.bundles()
+            .write_name(&new_pack_name(), b"never committed")
+            .expect("write");
+        db.bundles()
+            .write_name(&format!("{}.tmp", new_pack_name()), b"half")
+            .expect("write");
+        // The hot file that a crash between the commit and the unlink would leave.
+        db.bundles().write(1, b"left behind").expect("write");
+
+        sweep(&db).await;
+
+        let mut expected = vec!["2.bundle".to_string(), pack];
+        expected.sort();
+        assert_eq!(names(&db), expected);
+    }
+
+    /// A replayed entry writes a hot file again, and that file is then the bundle's only copy.
+    #[tokio::test]
+    async fn writing_a_packed_bundle_again_takes_it_out_of_its_pack() {
+        let db = open();
+        put(&db, 1, b"a").await;
+        compact_now(&db, &["1.bundle"]).await.expect("compact");
+
+        let tx = db.begin().await.expect("begin");
+        let row = BundleRow {
+            log_index: 1,
+            bytes: b"again".to_vec(),
+            unstored: None,
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, row).expect("insert bundle");
+        tx.commit().expect("commit");
+        sweep(&db).await;
+
+        assert_eq!(names(&db), ["1.bundle"]);
+        assert_eq!(resolve(&db, 1).await, b"again");
+        let conn = db.read().await.expect("read");
+        assert_eq!(
+            event_store::count(&conn, PENDING_SCRUB_TABLE).expect("count"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn archiving_a_packed_bundle_moves_it_and_drops_its_locator_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings =
+            ArchiveSettings::new(dir.path()).archive_after(Some(Duration::from_secs(60)));
+        let db = open_with(&scratch_storage().with_archive(settings));
+        let one = put(&db, 1, b"ab").await;
+        purge(&db, 1, 0).await;
+        compact_now(&db, &["1.bundle"]).await.expect("compact");
+
+        let report = archive::run(&db, NOW, 10).await.expect("archive");
+        sweep(&db).await;
+
+        assert_eq!(report.archived, [1]);
+        assert_eq!(resolve(&db, 1).await, purged(one, 0));
+        assert!(names(&db).is_empty());
+        let conn = db.read().await.expect("read");
+        assert!(packed(&conn, 1).expect("locator").is_none());
+    }
+}

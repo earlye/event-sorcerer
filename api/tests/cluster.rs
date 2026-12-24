@@ -958,6 +958,55 @@ async fn cluster_init_rejects_an_invalid_peer_url() {
     assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cluster_compact_packs_bundle_files_and_refuses_bad_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_node(19602, &dir.path().join("single"), "/raft").await;
+    let client = reqwest::Client::new();
+    client
+        .post(format!("http://{}/cluster/{GROUP}/init", node.addr))
+        .send()
+        .await
+        .expect("http init")
+        .error_for_status()
+        .expect("init");
+    let (response, _) = submit_on_leader(&[&node], one_event(b"compact me"))
+        .await
+        .expect("submit");
+    let compact = |files: Vec<String>| {
+        client
+            .post(format!("http://{}/cluster/{GROUP}/compact", node.addr))
+            .json(&serde_json::json!({ "files": files }))
+            .send()
+    };
+    let before = node.node.read_events().await.expect("read");
+
+    for (files, status) in [
+        (vec![], reqwest::StatusCode::BAD_REQUEST),
+        (vec!["../x".to_string()], reqwest::StatusCode::BAD_REQUEST),
+        (
+            vec!["999.bundle".to_string()],
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let answer = compact(files.clone()).await.expect("http compact");
+        assert_eq!(answer.status(), status, "{files:?}");
+    }
+
+    let answer: serde_json::Value = compact(vec![format!("{}.bundle", response.index)])
+        .await
+        .expect("http compact")
+        .error_for_status()
+        .expect("compact")
+        .json()
+        .await
+        .expect("json");
+
+    assert_eq!(answer["bundles"], serde_json::json!([response.index]));
+    assert!(answer["pack"].as_str().expect("pack").ends_with(".pack"));
+    assert_eq!(node.node.read_events().await.expect("read"), before);
+}
+
 /// Log-anchored TTL eviction, end to end across three members.
 ///
 /// The point of `docs/adr/0005-log-driven-ttl-eviction.md` is not that expired rows eventually
