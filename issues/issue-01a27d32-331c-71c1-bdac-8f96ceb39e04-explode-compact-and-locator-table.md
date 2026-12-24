@@ -75,3 +75,6 @@ one transaction, unlink the old files.
   bundle bytes, which are the same on every member. A compacted bundle is rebuilt on read, with
   `0x55` in the gaps. The member-local locator maps byte ranges,
   `(log_index, start, len) → (pack file, offset)`, so there is no `part_no`.
+- Q: When does `compact()` run? — A: At first it is an API that the SDK provides, triggerable
+  from the reference server, perhaps as `POST .../compact/{file};{file};{file}`. Nothing runs
+  it automatically.
