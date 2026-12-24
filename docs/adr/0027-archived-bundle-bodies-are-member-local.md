@@ -12,6 +12,13 @@ member.
 > now `es_pending_scrub`, which also records the purges of hot files.
 > Decisions 3, 4, 5 and 7 below say what changed.
 
+> **Amended by ADR 0031 (2026-12-23).** A hot body can also be in a pack
+> file that `compact()` wrote. The archive step rebuilds such a bundle
+> from its pack, and in the transaction that inserts the
+> `es_archive_index` row it removes the bundle's `es_bundle_locator` rows
+> and records its bytes in the pack in `es_pending_scrub`. `compact()`
+> refuses an archived bundle.
+
 ## Context
 
 A never-TTL event is kept forever, and its body stays in the hot db

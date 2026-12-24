@@ -9,6 +9,12 @@ sweep overwrites them in the file after the transaction commits. The
 archive of ADR 0027 is the cold tier of the same store: it packs hot
 files into archive files and unlinks them.
 
+> **Amended by ADR 0031 (2026-12-23).** A bundle's hot bytes are no longer
+> always in its own file. `compact()` moves the surviving bytes of many
+> bundles into one pack file, and a member-local table,
+> `es_bundle_locator`, says where they are. Decisions 1, 3, 4, 5 and 6 below
+> say what changed.
+
 Settled while grilling
 `issues/resolved/resolved-01a09fd3-9df9-7109-8171-d366f0da3aff-file-backed-bundle-storage.md`
 (2026-12-15).
@@ -41,6 +47,10 @@ case of a column.
    different media. `Storage::new` keeps the files in memory, which
    suits a db that is in memory too. The reference server puts them in
    `{storage-root}/{group}/bundles/`.
+
+   Since ADR 0031 the name is the address only until the bundle is
+   compacted. Its bytes are then in a pack file, `<uuid>.pack`, in the
+   same directory, and `es_bundle_locator` says where.
 2. **The file is durable before the commit that names it.** `apply()`
    writes a temporary file, syncs it, renames it into place and syncs
    the directory, and then inserts the `es_bundles` row, in the same
@@ -60,14 +70,20 @@ case of a column.
    bundle that is archived. It runs when a db is opened and whenever
    the host calls `StateMachineStore::sweep_bundle_files`, and it holds
    the db while it works, so it cannot take the file of an entry that
-   is being applied for an orphan.
+   is being applied for an orphan. It also unlinks the hot file of a
+   bundle that is packed, a pack file that no locator row refers to, and
+   an incomplete pack write.
 4. **A purge is recorded, then written to the file.** The purge's
    transaction inserts the ranges into `es_pending_scrub` (the table
    that ADR 0027 called `es_archive_shreds`, now for hot files too),
    whatever file holds the bytes, and a read applies the recorded
    ranges before it returns bytes, so a purged range is unreadable the
    moment the transaction commits. The sweep then overwrites the ranges
-   with `0x55`, syncs, and deletes the rows. A crash between the commit
+   with `0x55`, syncs, and deletes the rows. For a packed bundle the
+   purge records offsets into the pack file and not into the bundle, so
+   that the sweep needs no locator row. A bundle that leaves its pack,
+   because its row was deleted or it was archived, records all of its
+   bytes there in the same way. A crash between the commit
    and the sweep leaves the rows, and the sweep at the next open
    finishes the job. Overwriting a range again changes nothing.
    The guarantee is eventual and best-effort. A purge is made after
@@ -75,7 +91,8 @@ case of a column.
    runs soon and not that it is atomic with the purge.
 5. **A checkpoint pins the bundles it streams.** A checkpoint source
    opens its view, and with the db held pins every bundle that the view
-   lists, and keeps the pins until it is dropped. The sweep neither
+   lists, and every pack file that the view's locator rows refer to, and
+   keeps the pins until it is dropped. The sweep neither
    unlinks nor overwrites a pinned bundle's file and leaves its
    `es_pending_scrub` rows for a later sweep. The counts are in memory,
    because a pin matters only while a stream runs and a crash ends
@@ -85,12 +102,14 @@ case of a column.
    for a file.
 6. **Reads resolve a body in two steps, as before.** `resolve_bundle_bytes`
    reads the hot file and, if the bundle is archived
-   (`es_archive_index`), the archive file, and applies the recorded
+   (`es_archive_index`), the archive file, or, if it is packed
+   (`es_bundle_locator`), the pack file, and applies the recorded
    ranges either way. A body is read as a range of its file, not as the
    whole bundle. A checkpoint carries the resolved bytes, and an install
    writes them as hot files and forgets the hot-file rows of
    `es_pending_scrub`, so a range recorded against an old file cannot
-   reach a new one.
+   reach a new one. An install also empties `es_bundle_locator` and
+   forgets the pack files' rows of `es_pending_scrub`.
 7. **The archive packs hot files.** An archive step reads an eligible
    bundle's hot file, writes the archive file as ADR 0027 describes,
    inserts the `es_archive_index` row in one transaction, and after the
@@ -152,8 +171,9 @@ case of a column.
   the directory.
 - **Space is reclaimed per bundle.** A bundle's file is unlinked when
   its last event is purged and its unstored retention has passed. A
-  part inside a live bundle is overwritten, not freed, until
-  `explode()` exists. An archive file, as before, is never rewritten.
+  part inside a live bundle is overwritten, not freed, until the bundle
+  is compacted (ADR 0031). An archive file, as before, is never
+  rewritten.
 - **A db from before this change is refused as an older layout**, with
   no migration, because nothing is deployed (the same stance as
   ADR 0026, decision 7). It has `es_archive_shreds` and an `es_bundles`

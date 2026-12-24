@@ -19,3 +19,25 @@ addresses both.
 
 Punching holes is tracked separately. `compact()` remains the way to reclaim
 space on filesystems that cannot punch holes, and to reduce block overhead.
+
+## Decision
+
+`compact()` takes the names of bundle files and pack files and writes one new pack file,
+`<uuid>.pack`. It holds the db while it works, as a sweep does, so that no `apply()`, purge or
+checkpoint runs between its reads and its commit. It writes the pack durably, replaces the
+locator rows in one transaction, and then unlinks the input files. A file that is missing,
+pinned by a checkpoint or archived refuses the whole call.
+
+The dead bytes are found in the resolved bytes, as runs of at least 64 bytes of `0x55`. A
+shorter run stays in the pack, because a locator row would cost more than it saves. Leaving out
+a run that was real content loses nothing, because a read fills the gap with the same byte. An
+unstored part whose deadline has passed by this member's clock is left out too, so this member
+can show it as `0x55` before the TTL chunk that purges it has applied.
+
+## Consequences
+
+- `apply()` and checkpoints wait while a compaction reads and writes. A very large list of
+  files makes that wait long.
+- A pack is built in memory before it is written.
+- A db from before this change lacks `es_bundle_locator` and is refused as an older layout,
+  with no migration, because nothing is deployed.
