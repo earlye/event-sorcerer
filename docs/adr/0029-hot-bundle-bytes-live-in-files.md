@@ -12,7 +12,7 @@ files into archive files and unlinks them.
 > **Amended by ADR 0031 (2026-12-23).** A bundle's hot bytes are no longer
 > always in its own file. `compact()` moves the surviving bytes of many
 > bundles into one pack file, and a member-local table,
-> `es_bundle_locator`, says where they are. Decisions 1, 3, 4, 5 and 6 below
+> `es_bundle_locator`, says where they are. Decisions 1, 3, 4, 5, 6 and 7 below
 > say what changed.
 
 Settled while grilling
@@ -113,10 +113,12 @@ case of a column.
    reach a new one. An install also empties `es_bundle_locator` and
    forgets the pack files' rows of `es_pending_scrub`.
 7. **The archive packs hot files.** An archive step reads an eligible
-   bundle's hot file, writes the archive file as ADR 0027 describes,
+   bundle's hot file or pack file, writes the archive file as ADR 0027 describes,
    inserts the `es_archive_index` row in one transaction, and after the
    commit unlinks the hot file (unless it is pinned; the sweep finds
-   it later). Nothing sets a column to `NULL`.
+   it later). For a packed bundle there is no hot file, and the same
+   transaction removes its locator rows. Nothing sets a column to
+   `NULL`.
 
 ## Rejected alternatives
 

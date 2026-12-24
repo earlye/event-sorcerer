@@ -92,7 +92,7 @@ use crate::topic::RecalcMode;
 /// `es_archive_index` and `es_pending_scrub` are member-local and not replicated: once a bundle's
 /// body is archived, `es_archive_index` names the archive file that holds it, and the hot file is
 /// gone. `apply()` never reads an archived body. A purge records the ranges it must overwrite in
-/// `es_pending_scrub`, whether the bytes are in a hot file or an archive file, and a sweep
+/// `es_pending_scrub`, whether the bytes are in a hot file, a pack file or an archive file, and a sweep
 /// overwrites them after the transaction commits
 /// (`crate::storage::archive`, `docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
 ///

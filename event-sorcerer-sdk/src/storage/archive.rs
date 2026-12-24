@@ -1,9 +1,10 @@
 //! The archive: the cold tier of bundle storage, a member-local copy of bundle bodies that have
-//! left their hot files (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`,
+//! left their hot files or pack files (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`,
 //! `docs/adr/0029-hot-bundle-bytes-live-in-files.md`).
 //!
-//! An archive step packs the whole body of an eligible bundle out of its hot file and into an
-//! append-only file, then unlinks the hot file. It moves bytes and never rows: `es_events` is
+//! An archive step packs the whole body of an eligible bundle out of its hot file or pack file
+//! and into an append-only file. It then unlinks a hot file, and records a pack file's copy to be
+//! overwritten. It moves bytes and never rows: `es_events` is
 //! untouched, and nothing
 //! replicated records which file holds a body. Which bundles are archived, when, and where the
 //! files live differ from member to member. `apply()` therefore never
@@ -30,7 +31,7 @@
 //! Event rows of an archived bundle can still be purged: a chain purge deletes a never-TTL
 //! event, and a TTL recalculation can give one a deadline. The purge's transaction cannot touch
 //! a file, so it writes the ranges to `es_pending_scrub`, a member-local table that holds the
-//! purges of hot files too. A read of the bytes applies those ranges before it returns them, so a
+//! purges of hot files and pack files too. A read of the bytes applies those ranges before it returns them, so a
 //! purged range is unreadable through the store from the moment the purge commits.
 //! [`sweep_shreds`] then overwrites the
 //! ranges in the file with [`SHRED_BYTE`] in place, syncs it, and removes the rows. The file
@@ -458,7 +459,7 @@ pub fn clear_index(conn: &Conn) -> Result<(), LimboError> {
     conn.delete().from(ES_ARCHIVE_INDEX).execute()
 }
 
-/// Is the bundle `BUNDLE` eligible for archiving: a hot file, no retained unstored parts, no
+/// Is the bundle `BUNDLE` eligible for archiving: not archived, no retained unstored parts, no
 /// live TTL'd event, every event applied at or before `cutoff`, and no event that `apply()`
 /// still has to read?
 ///
