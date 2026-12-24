@@ -30,9 +30,12 @@ pinned by a checkpoint or archived refuses the whole call.
 
 The dead bytes are found in the resolved bytes, as runs of at least 64 bytes of `0x55`. A
 shorter run stays in the pack, because a locator row would cost more than it saves. Leaving out
-a run that was real content loses nothing, because a read fills the gap with the same byte. An
-unstored part whose deadline has passed by this member's clock is left out too, so this member
-can show it as `0x55` before the TTL chunk that purges it has applied.
+a run that was real content loses nothing, because a read fills the gap with the same byte.
+
+`compact()` reads no clock. It leaves out only what an applied purge has shredded, so an event or
+an unstored part whose deadline has passed stays until its TTL chunk applies. Dropping it on the
+member's own clock would make that member's reads and checkpoints differ from the others', and a
+clock that runs ahead would destroy live data.
 
 ## Consequences
 

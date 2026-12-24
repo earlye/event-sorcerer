@@ -374,9 +374,10 @@ _Avoid_: "compaction" alone, which also names RAFT's truncation of its
 log; "explode" (there is no step that writes one file per part)
 
 **Survivor**:
-A byte of a **Bundle** that has not been **Shred**ded and is not part
-of an unstored part whose retention has passed: the message envelope,
-stored events and retained unstored parts.
+A byte of a **Bundle** that no applied purge has **Shred**ded: the
+message envelope, stored events and retained unstored parts. A deadline
+that has passed does not by itself end a byte's survival. The TTL chunk
+that purges it does, when it is applied.
 
 **Locator table**:
 The member-local `es_bundle_locator`, which maps each segment of a

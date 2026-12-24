@@ -352,13 +352,12 @@ impl StateMachineStore {
     }
 
     /// Pack the surviving bytes of the bundle and pack files `files` into one new pack file
-    /// ([`crate::storage::pack::compact`]). `now_ms` is this member's own clock.
+    /// ([`crate::storage::pack::compact`]).
     pub async fn compact(
         &self,
         files: &[String],
-        now_ms: i64,
     ) -> Result<crate::storage::CompactReport, crate::storage::CompactError> {
-        crate::storage::pack::compact(&self.db, files, now_ms).await
+        crate::storage::pack::compact(&self.db, files).await
     }
 
     /// One sweep of the bundle files: overwrite, in the hot, pack and archive files, the ranges that
@@ -1013,14 +1012,14 @@ pub(crate) mod tests {
         }
         let bundles = source.bundles_for_test().await;
         let files = ["1.bundle".to_string()];
-        let pack = source.compact(&files, 0).await.expect("compact").pack;
-        target.compact(&files, 0).await.expect("compact");
+        let pack = source.compact(&files).await.expect("compact").pack;
+        target.compact(&files).await.expect("compact");
         assert_eq!(source.bundles_for_test().await, bundles);
 
         let (meta, view) = checkpoint_of(&mut source).await;
         assert!(source.db.bundles().is_pinned_name(&pack));
         let error = source
-            .compact(std::slice::from_ref(&pack), 0)
+            .compact(std::slice::from_ref(&pack))
             .await
             .expect_err("pinned");
         assert!(error.to_string().contains("pinned"), "{error}");

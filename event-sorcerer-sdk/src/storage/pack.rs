@@ -23,8 +23,8 @@ use uuid::Uuid;
 use crate::storage::archive;
 use crate::storage::bundle_files::{self, fs_error};
 use crate::storage::event_store::{
-    self, shred_bytes, Ranges, BUNDLE_LEN, ES_BUNDLE_LOCATOR, FILE, FILE_OFFSET, LOG_INDEX,
-    SEGMENT_LEN, SEGMENT_START, SHRED_BYTE,
+    self, Ranges, BUNDLE_LEN, ES_BUNDLE_LOCATOR, FILE, FILE_OFFSET, LOG_INDEX, SEGMENT_LEN,
+    SEGMENT_START, SHRED_BYTE,
 };
 use crate::storage::turso_db::{Conn, Handle, SqlExt};
 
@@ -361,7 +361,7 @@ fn bundles_in(conn: &Conn, file: &str) -> Result<Vec<u64>, CompactError> {
 }
 
 /// The database and new-file half of [`compact`], inside its transaction.
-fn pack_into(conn: &Conn, files: &[&str], now_ms: i64) -> Result<CompactReport, CompactError> {
+fn pack_into(conn: &Conn, files: &[&str]) -> Result<CompactReport, CompactError> {
     let mut bundles = BTreeSet::new();
     for file in files {
         bundles.extend(bundles_in(conn, file)?);
@@ -370,17 +370,8 @@ fn pack_into(conn: &Conn, files: &[&str], now_ms: i64) -> Result<CompactReport, 
     let mut out = Vec::new();
     let mut located: BTreeMap<u64, (usize, Vec<Segment>)> = BTreeMap::new();
     for &log_index in &bundles {
-        let row = event_store::read_bundle(conn, log_index)?
+        let bytes = event_store::resolve_bundle_bytes(conn, log_index)?
             .ok_or_else(|| LimboError::InternalError(format!("bundle {log_index} has no row")))?;
-        let mut bytes = row.bytes;
-        // Unstored parts whose time has passed are dead, although the TTL chunk that records
-        // their purge may not have applied yet.
-        if let Some(unstored) = row
-            .unstored
-            .filter(|unstored| unstored.delete_after < now_ms)
-        {
-            shred_bytes(&mut bytes, &unstored.ranges);
-        }
         let mut segments = Vec::new();
         for (start, end) in survivors(&bytes) {
             segments.push(Segment {
@@ -439,18 +430,16 @@ fn pack_into(conn: &Conn, files: &[&str], now_ms: i64) -> Result<CompactReport, 
 /// into one new pack file, point the locator rows at it, and remove `files`. A name given twice
 /// counts once. Either every file is compacted or, on an error, nothing changes.
 ///
-/// Survivors are the bytes that no purge has shredded and that are not unstored parts past their
-/// deadline at `now_ms`, this member's wall clock. Nothing replicated changes.
+/// Survivors are the bytes that no applied purge has shredded. No clock is read: an event or an
+/// unstored part whose deadline has passed stays until the TTL chunk that purges it has applied,
+/// so this member's reads and checkpoints show the same bytes as before. Nothing replicated
+/// changes.
 ///
 /// The db is held for the whole step, as a sweep holds it, so that no `apply()`, purge,
 /// checkpoint or sweep runs between the reads and the commit. The pack is durable under its final
 /// name before the commit, and `files` are removed after it. A crash at any point leaves files
 /// that the locator rows do not need, which the sweep removes.
-pub async fn compact(
-    db: &Handle,
-    files: &[String],
-    now_ms: i64,
-) -> Result<CompactReport, CompactError> {
+pub async fn compact(db: &Handle, files: &[String]) -> Result<CompactReport, CompactError> {
     if files.is_empty() {
         return Err(CompactError::NoFiles);
     }
@@ -461,7 +450,7 @@ pub async fn compact(
         .filter(|file| seen.insert(*file))
         .collect();
     let tx = db.begin().await?;
-    let report = pack_into(&tx, &files, now_ms)?;
+    let report = pack_into(&tx, &files)?;
     tx.commit()?;
     for file in files {
         // A checkpoint that opened since the commit pins every bundle's file name, and the sweep
@@ -481,7 +470,7 @@ mod tests {
     use crate::bundle::PartSpan;
     use crate::storage::archive::ArchiveSettings;
     use crate::storage::event_store::{
-        insert, insert_bundle, read_bundle, shred, BundleRow, EventRow, Unstored, BUNDLES_TABLE,
+        chunk, insert, insert_bundle, shred, BundleRow, EventRow, Unstored, BUNDLES_TABLE,
         PENDING_SCRUB_TABLE,
     };
     use crate::storage::turso_db::{self, scratch_storage, Storage};
@@ -581,7 +570,7 @@ mod tests {
 
     async fn compact_now(db: &Handle, files: &[&str]) -> Result<CompactReport, CompactError> {
         let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
-        compact(db, &files, NOW).await
+        compact(db, &files).await
     }
 
     fn names(db: &Handle) -> Vec<String> {
@@ -748,34 +737,54 @@ mod tests {
         drop(pin);
     }
 
+    /// A deadline that has passed drops nothing by itself: only the applied TTL chunk does.
     #[tokio::test]
-    async fn unstored_parts_past_their_deadline_are_left_out() {
+    async fn expired_bytes_are_kept_until_the_ttl_chunk_has_applied() {
         let db = open();
+        // A live event, an event past its deadline, and an unstored part past its deadline.
+        let bytes = [body(b'a'), body(b'b'), body(b'u')].concat();
         let tx = db.begin().await.expect("begin");
-        for (log_index, delete_after) in [(1, NOW - 1), (2, NOW)] {
-            let row = BundleRow {
-                log_index,
-                bytes: body(b'u'),
-                unstored: Some(Unstored {
-                    delete_after,
-                    ranges: vec![(0, BODY)],
-                }),
+        for (part, id, delete_after) in [(0, "a", None), (1, "b", Some(5))] {
+            let start = part as usize * BODY;
+            let event = EventRow {
+                id: id.to_string(),
+                log_index: 1,
+                part,
+                topic: "t".to_string(),
+                event_kind: "k".to_string(),
+                headers: b"[]".to_vec(),
+                span: PartSpan::new(start, start, start + BODY).expect("span"),
+                ingested_at: 0,
+                delete_after,
+                deleted_by: None,
             };
-            insert_bundle(&tx, BUNDLES_TABLE, row).expect("insert bundle");
+            insert(&tx, event).expect("insert");
         }
+        let row = BundleRow {
+            log_index: 1,
+            bytes: bytes.clone(),
+            unstored: Some(Unstored {
+                delete_after: 5,
+                ranges: vec![(2 * BODY, 3 * BODY)],
+            }),
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, row).expect("insert bundle");
         tx.commit().expect("commit");
 
-        let pack = compact_now(&db, &["1.bundle", "2.bundle"])
-            .await
-            .expect("compact")
-            .pack;
+        let first = compact_now(&db, &["1.bundle"]).await.expect("compact").pack;
 
-        assert_eq!(whole_file(&db, &pack), body(b'u'), "only bundle 2's");
-        assert_eq!(resolve(&db, 1).await, vec![SHRED_BYTE; BODY]);
-        assert_eq!(resolve(&db, 2).await, body(b'u'));
-        let conn = db.read().await.expect("read");
-        let row = read_bundle(&conn, 1).expect("read").expect("row");
-        assert!(row.unstored.is_some(), "the replicated row is unchanged");
+        assert_eq!(whole_file(&db, &first), bytes);
+        assert_eq!(resolve(&db, 1).await, bytes);
+
+        let tx = db.begin().await.expect("begin");
+        chunk(&tx, 10, 10, 99, |_| Ok(Some(Duration::from_secs(3600)))).expect("chunk");
+        tx.commit().expect("commit");
+        let second = compact_now(&db, &[&first]).await.expect("compact").pack;
+
+        assert_eq!(whole_file(&db, &second), body(b'a'));
+        let mut expected = bytes;
+        expected[BODY..].fill(SHRED_BYTE);
+        assert_eq!(resolve(&db, 1).await, expected);
     }
 
     #[tokio::test]

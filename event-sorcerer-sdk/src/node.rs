@@ -897,7 +897,7 @@ impl EventSorcererNode {
     /// and remove them ([`crate::storage::pack::compact`]). This changes where this member keeps
     /// its bytes and nothing that is replicated, so it works on any member and reaches no other.
     pub async fn compact(&self, files: &[String]) -> Result<CompactReport, CompactError> {
-        self.state_machine.compact(files, now_millis()).await
+        self.state_machine.compact(files).await
     }
 
     /// Every event this member has stored, in position order.

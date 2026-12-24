@@ -20,8 +20,10 @@ packs across bundles. See `docs/adr/0031-compact-packs-survivors-across-bundles.
   purged after it was packed.
 - **All or nothing.** If any named file is missing, pinned by a checkpoint, or archived,
   nothing changes, and the error says which file and why.
-- **Survivors** are every byte of the original bundle that has not been shredded or
-  expired, including the message envelope and unstored parts that are still retained.
+- **Survivors** are every byte of the original bundle that no applied purge has shredded,
+  including the message envelope and unstored parts that are still retained. `compact()` reads
+  no clock: expired events and unstored parts are dropped only once their TTL chunk has
+  applied.
 - **Offsets stay in `es_events`.** They describe positions in the original bundle bytes,
   which are the same on every member. A compacted bundle is rebuilt on read: surviving
   segments at their original offsets, `0x55` in the gaps.
