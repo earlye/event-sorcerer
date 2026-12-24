@@ -27,3 +27,7 @@ decided that the widget has to wait.
   keeps HTMX for now, and a component with live data fetches that data itself.
   The user pointed out that the instance's `/ws/v1` WebSocket can serve as the
   browser-facing data API.
+- Q: What should a component connect to? — A: A URL that the page gives it. The
+  admin UI proxies the socket and checks the `admin` role, because the
+  instance's API has no authentication or `Origin` check. Forwarding only
+  `subscribe` and `unsubscribe` at first was suggested and not answered.
