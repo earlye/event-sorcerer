@@ -239,7 +239,8 @@
 //! A subscription that opens after its check is sent `subscribed` at once, before any event,
 //! row, `caught-up` or `end`. A client can then tell a member that is serving it from one that
 //! says nothing, even when nothing matches its query for a long time. One that does not open is
-//! sent only its `redirect` or `error`. A `local` subscription is never sent `subscribed`.
+//! sent only its `redirect` or `error`, or `end` if the client unsubscribes while it is still
+//! pending. A `local` subscription is never sent `subscribed`.
 //!
 //! It repeats the check whenever the subscription has been silent for `es-read-idle-check`
 //! (`PT1S` to `PT120S`, `PT30S` by default). The subscriptions of a group share a successful
