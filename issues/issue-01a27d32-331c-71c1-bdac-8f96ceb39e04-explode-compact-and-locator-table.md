@@ -59,3 +59,13 @@ one transaction, unlink the old files.
   — cross-bundle packing.
 - `event-sorcerer-sdk/src/storage/event_store.rs` — the `es_events`
   offset columns that move.
+
+## Grill Log
+
+### 2026-12-23
+
+- Q: Is freeing disk space the goal, and would punching holes replace `explode()`, `compact()`
+  and the locator table? — A: Hole punching is tracked separately in
+  `issue-01a2a5f8-cad5-7380-8a83-22e44cf3fa55-hole-punching-support.md`. `explode()` and
+  `compact()` remain useful on systems without hole punching. `compact()` in particular can
+  append files together to keep block overhead low. `explode()` probably has less utility.
