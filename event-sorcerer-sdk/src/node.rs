@@ -46,7 +46,13 @@ use crate::bundle::validate::SubmissionLimits;
 use crate::bundle::Bundle;
 use crate::group_config;
 use crate::network::NetworkFactory;
+use crate::read::LeaderCheck;
 use crate::storage;
+pub use crate::storage::archive::BadPendingScrubCursor;
+pub use crate::storage::archive::PendingScrub;
+pub use crate::storage::archive::PendingScrubCursor;
+pub use crate::storage::archive::PendingScrubRow;
+pub use crate::storage::archive::DEFAULT_PENDING_SCRUB_LENGTH;
 use crate::storage::checkpoint::CheckpointData;
 use crate::storage::checkpoint::ReceiveError;
 use crate::storage::checkpoint::Staged;
@@ -58,6 +64,8 @@ use crate::storage::event_store::Probe;
 use crate::storage::projection::ProjectionRow;
 use crate::storage::projection::ProjectionWrite;
 use crate::storage::registry::TopicEntry;
+use crate::storage::CompactError;
+use crate::storage::CompactReport;
 use crate::storage::ExpiredEvent;
 use crate::storage::Link;
 use crate::storage::StateMachineStore;
@@ -197,9 +205,12 @@ pub struct EventSorcererNode {
     /// How many [`crate::evict::PurgeManager::run`] loops are running on this node. While none
     /// is, nothing takes the cleanup step here.
     cleanup_loops: AtomicUsize,
-    /// Pushes the rows of bypassed writes to the followers. openraft owns the RAFT network's
-    /// client, so pushes have their own.
-    push_client: reqwest::Client,
+    /// For the requests to peers that go outside openraft, which owns the RAFT network's client:
+    /// the pushes of bypassed writes, and a follower's question for the leader's read position.
+    pub(crate) peer_client: reqwest::Client,
+    /// The last leader check that an idle check made, locked while one runs
+    /// ([`EventSorcererNode::recheck_read`]).
+    pub(crate) leader_check: tokio::sync::Mutex<Option<LeaderCheck>>,
     /// One semaphore per member, holding [`MAX_PUSHES_IN_FLIGHT`] permits, so that a member that
     /// hangs cannot make the leader hold an unbounded number of pushes.
     push_slots: std::sync::Mutex<BTreeMap<NodeId, Arc<tokio::sync::Semaphore>>>,
@@ -375,7 +386,8 @@ impl EventSorcererNode {
             validators: Vec::new(),
             cleanup_requests: std::sync::Mutex::default(),
             cleanup_loops: AtomicUsize::new(0),
-            push_client: reqwest::Client::new(),
+            peer_client: reqwest::Client::new(),
+            leader_check: tokio::sync::Mutex::default(),
             push_slots: std::sync::Mutex::default(),
             _bundle_sweeper: bundle_sweeper,
         })
@@ -684,7 +696,7 @@ impl EventSorcererNode {
                 );
                 continue;
             };
-            let client = self.push_client.clone();
+            let client = self.peer_client.clone();
             let node = node.clone();
             let body = body.clone();
             let group = self.group_id;
@@ -897,6 +909,13 @@ impl EventSorcererNode {
     /// nothing for the chunks that it skips.
     pub fn event_expiries(&self) -> broadcast::Receiver<Arc<[ExpiredEvent]>> {
         self.state_machine.event_expiries()
+    }
+
+    /// Pack the surviving bytes of the bundle and pack files `files` into one new pack file,
+    /// and remove them ([`crate::storage::pack::compact`]). This changes where this member keeps
+    /// its bytes and nothing that is replicated, so it works on any member and reaches no other.
+    pub async fn compact(&self, files: &[String]) -> Result<CompactReport, CompactError> {
+        self.state_machine.compact(files).await
     }
 
     /// Every event this member has stored, in position order.
@@ -1258,6 +1277,20 @@ impl EventSorcererNode {
             staging_stale: residue.staging_is_stale(),
             cleanup_enabled: self.cleanup_loops.load(Ordering::Relaxed) > 0,
         })
+    }
+
+    /// The purge scrubs that this member has not yet done, as recorded in `es_pending_scrub`.
+    /// `GET /cluster/{group}/pending-scrub` reports the same thing. Totals cover the whole table.
+    /// The page holds at most `length` rows (by default [`DEFAULT_PENDING_SCRUB_LENGTH`]) after
+    /// `after`, oldest log index first; [`PendingScrub::next`] is the `after` of the following
+    /// page. The table is member-local, so each member answers for itself. It does not scrub or
+    /// delete anything.
+    pub async fn pending_scrub(
+        &self,
+        after: Option<PendingScrubCursor>,
+        length: Option<u64>,
+    ) -> anyhow::Result<PendingScrub> {
+        self.state_machine.pending_scrub(after, length).await
     }
 
     /// Marks a cleanup loop as running on this node until the returned guard is dropped.
@@ -2301,6 +2334,15 @@ mod tests {
         let after = node.eviction_cleanup().await.expect("report");
         assert_eq!(after.staged_checkpoint, None);
         assert!(!after.staging_stale);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_node_owes_no_scrubs() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        let report = node.pending_scrub(None, None).await.expect("report");
+        assert_eq!((report.total_rows, report.bytes_owed), (0, 0));
+        assert!(report.rows.is_empty());
+        assert_eq!(report.next, None);
     }
 
     /// The report says whether a purge loop is running on this node, and only while one is.

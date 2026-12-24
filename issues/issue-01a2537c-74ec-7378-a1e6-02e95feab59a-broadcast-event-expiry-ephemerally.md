@@ -16,7 +16,7 @@ reaches the feed as `projection-entry.deleted`
 
 ## Design
 
-Recorded in `docs/adr/0031-event-expiry-notices-are-ephemeral.md`.
+Recorded in `docs/adr/0034-event-expiry-notices-are-ephemeral.md`.
 
 - Each member tells its own WebSocket subscribers when it applies the
   `events.ttl_chunk`. Delivery is best-effort.

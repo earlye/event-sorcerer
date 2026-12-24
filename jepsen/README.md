@@ -251,8 +251,9 @@ It does **not** check linearizability, and uses neither Elle nor Knossos. No
 read path promises it (a local read can miss an acknowledged write), so a check
 for it would assert a claim that the product does not make. A check that
 asserts more than the two promises and fails is a test bug. A failure of
-either promise is a product bug. Stronger reads are planned as the
-`es-read-mode` header, and a later issue will check the `linear-*` modes.
+either promise is a product bug. A read can ask for more with the
+`es-read-mode` header (ADR 0033), which the test does not send. A later issue
+adds a linearizability check for the modes other than `local`.
 
 ## How to run it
 

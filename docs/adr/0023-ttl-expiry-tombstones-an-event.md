@@ -123,7 +123,7 @@ values are not used.
 - **A tombstone tells no subscriber that its event expired.** It
   stays at the event's log index, which a live subscriber has already
   passed. A subscriber that asks is sent an ephemeral notice instead
-  (`docs/adr/0031-event-expiry-notices-are-ephemeral.md`).
+  (`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
 - **The schema changed in place.** There were no production databases
   when this was decided (2026-12), so there is no migration; a
   database with the old `es_events` layout is refused when it is

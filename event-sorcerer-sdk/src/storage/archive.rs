@@ -1,9 +1,10 @@
 //! The archive: the cold tier of bundle storage, a member-local copy of bundle bodies that have
-//! left their hot files (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`,
+//! left their hot files or pack files (`docs/adr/0027-archived-bundle-bodies-are-member-local.md`,
 //! `docs/adr/0029-hot-bundle-bytes-live-in-files.md`).
 //!
-//! An archive step packs the whole body of an eligible bundle out of its hot file and into an
-//! append-only file, then unlinks the hot file. It moves bytes and never rows: `es_events` is
+//! An archive step packs the whole body of an eligible bundle out of its hot file or pack file
+//! and into an append-only file. It then unlinks a hot file, and records a pack file's copy to be
+//! overwritten. It moves bytes and never rows: `es_events` is
 //! untouched, and nothing
 //! replicated records which file holds a body. Which bundles are archived, when, and where the
 //! files live differ from member to member. `apply()` therefore never
@@ -30,7 +31,7 @@
 //! Event rows of an archived bundle can still be purged: a chain purge deletes a never-TTL
 //! event, and a TTL recalculation can give one a deadline. The purge's transaction cannot touch
 //! a file, so it writes the ranges to `es_pending_scrub`, a member-local table that holds the
-//! purges of hot files too. A read of the bytes applies those ranges before it returns them, so a
+//! purges of hot files and pack files too. A read of the bytes applies those ranges before it returns them, so a
 //! purged range is unreadable through the store from the moment the purge commits.
 //! [`sweep_shreds`] then overwrites the
 //! ranges in the file with [`SHRED_BYTE`] in place, syncs it, and removes the rows. The file
@@ -39,13 +40,16 @@
 //! the old bytes stay in the file for as long as the interval between sweeps. [`run`] sweeps before it archives.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use eaux_sql_builder::turso;
-use eaux_sql_builder::{col, int_literal, not, not_exists, val, Detached};
+use eaux_sql_builder::{col, int_literal, not, not_exists, val, Detached, Ident};
+use serde::{Serialize, Serializer};
 use turso_core::LimboError;
 
 use crate::bundle::duration;
@@ -57,6 +61,7 @@ use crate::storage::event_store::{
     INGESTED_AT, LINK, LOG_INDEX, PURGE, RANGE_END, RANGE_START, REQUEST_ID, SOURCE_ID, TARGET_ID,
     UNSTORED_DELETE_AFTER,
 };
+use crate::storage::pack;
 use crate::storage::turso_db::{Conn, Handle, SqlExt};
 
 /// The last eight bytes of an archive file.
@@ -67,6 +72,92 @@ const RECORD_HEADER: u64 = 16;
 
 /// How many bundles one run archives, at most.
 pub const DEFAULT_MAX_BUNDLES: u64 = 64;
+
+/// How many rows one page of pending scrubs holds when the caller gives no length.
+pub const DEFAULT_PENDING_SCRUB_LENGTH: u64 = 50;
+
+/// The engine's own row number, which breaks ties in the ordering of `es_pending_scrub` rows: the
+/// table has no primary key and can hold the same range twice.
+const ROWID: Ident = Ident::from_static("rowid");
+
+/// What a member's `es_pending_scrub` holds: totals over the whole table, and one page of rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingScrub {
+    /// How many rows the table holds.
+    pub total_rows: u64,
+    /// The sum of `end - start` over every row. Overlapping rows each add their own length.
+    pub bytes_owed: u64,
+    /// The page, oldest log index first.
+    pub rows: Vec<PendingScrubRow>,
+    /// Pass this as `after` to read the next page. `None` when no row follows this page, and when
+    /// the page is empty.
+    pub next: Option<PendingScrubCursor>,
+}
+
+/// One range that a purge has recorded and the sweep has not yet overwritten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingScrubRow {
+    pub log_index: u64,
+    /// The hot file, pack file or archive file whose bytes are to be overwritten.
+    pub file: String,
+    /// The first byte of the range, counted from the start of the bundle's stored bytes, or, in a
+    /// pack file, from the start of the file.
+    pub start: u64,
+    /// The byte after the last byte of the range.
+    pub end: u64,
+    /// A pin on the hot file or pack file is making the sweep skip this row. `false` does not mean
+    /// that the next sweep will remove the row; the sweep also keeps a row when it cannot
+    /// overwrite the file.
+    pub pinned: bool,
+}
+
+/// The position of a row in the order that `EventSorcererNode::pending_scrub` pages through. It
+/// stays usable after the sweep has deleted the row. Its text form is `<log_index>:<rowid>`, which
+/// callers should treat as opaque.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingScrubCursor {
+    log_index: i64,
+    rowid: i64,
+}
+
+impl fmt::Display for PendingScrubCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.log_index, self.rowid)
+    }
+}
+
+/// A string that is not the text form of a [`PendingScrubCursor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BadPendingScrubCursor(String);
+
+impl fmt::Display for BadPendingScrubCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "not a pending-scrub cursor: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for BadPendingScrubCursor {}
+
+impl FromStr for PendingScrubCursor {
+    type Err = BadPendingScrubCursor;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.split_once(':')
+            .and_then(|(log_index, rowid)| {
+                Some(Self {
+                    log_index: log_index.parse().ok()?,
+                    rowid: rowid.parse().ok()?,
+                })
+            })
+            .ok_or_else(|| BadPendingScrubCursor(s.to_string()))
+    }
+}
+
+impl Serialize for PendingScrubCursor {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
 
 /// A member's archive: where its files live and when it archives.
 ///
@@ -368,23 +459,38 @@ pub fn read_archived(conn: &Conn, log_index: u64) -> Result<Vec<u8>, LimboError>
 }
 
 /// Record the purge of `ranges` of the bundle at `log_index`, against the file that holds its
-/// bytes: the archive file, if it is archived, and otherwise its hot file. In the caller's
+/// bytes: the archive file if it is archived, its pack file if it is compacted, and otherwise its
+/// hot file. In the caller's
 /// transaction, with no file access, so it is safe inside `apply()`.
 pub fn record_shreds(
     conn: &Conn,
     log_index: u64,
     ranges: &[(usize, usize)],
 ) -> Result<(), LimboError> {
-    let file = match archived_file(conn, log_index)? {
-        Some(file) => file,
-        None => bundle_files::file_name(log_index),
-    };
+    if let Some(file) = archived_file(conn, log_index)? {
+        return insert_pending(conn, log_index, &file, ranges);
+    }
+    // A pack's ranges are recorded as offsets into the pack, so that the sweep does not need the
+    // locator rows, which a deleted bundle no longer has.
+    if let Some(packed) = pack::packed(conn, log_index)? {
+        return insert_pending(conn, log_index, &packed.file, &packed.map(ranges));
+    }
+    insert_pending(conn, log_index, &bundle_files::file_name(log_index), ranges)
+}
+
+/// Add `ranges` of `file`, in that file's own coordinates, to `es_pending_scrub`.
+pub(crate) fn insert_pending(
+    conn: &Conn,
+    log_index: u64,
+    file: &str,
+    ranges: &[(usize, usize)],
+) -> Result<(), LimboError> {
     for &(start, end) in ranges {
         conn.insert_into(ES_PENDING_SCRUB)
             .columns([LOG_INDEX, FILE, RANGE_START, RANGE_END])
             .values([
                 val(log_index as i64),
-                val(file.as_str()),
+                val(file),
                 val(start as i64),
                 val(end as i64),
             ])
@@ -393,8 +499,105 @@ pub fn record_shreds(
     Ok(())
 }
 
-/// Forget the pending scrubs of hot files. A checkpoint install writes new hot files, and a
-/// scrub recorded against an old file of the same log index must not reach the new one.
+/// Is `file` the hot file of the bundle at `log_index`?
+fn is_hot_file(file: &str, log_index: u64) -> bool {
+    bundle_files::parse_file_name(file) == Some(log_index)
+}
+
+/// `(log_index, start, end)` of an `es_pending_scrub` row, or an error that names the log index
+/// when a number is negative or the range ends before it starts.
+fn checked_range(log_index: i64, start: i64, end: i64) -> Result<(u64, u64, u64), LimboError> {
+    match (
+        u64::try_from(log_index),
+        u64::try_from(start),
+        u64::try_from(end),
+    ) {
+        (Ok(log_index), Ok(start), Ok(end)) if start <= end => Ok((log_index, start, end)),
+        _ => Err(LimboError::InternalError(format!(
+            "es_pending_scrub: invalid row at log index {log_index}: range {start}..{end}"
+        ))),
+    }
+}
+
+/// The totals of `es_pending_scrub`, and at most `length` of its rows (by default
+/// [`DEFAULT_PENDING_SCRUB_LENGTH`]) after `after`, ordered by log index and then rowid. It
+/// changes nothing. A row with a negative number, or a range that ends before it starts, is an
+/// error.
+///
+/// The totals and the page are separate statements. The caller's `conn` must keep the table from
+/// changing between them, as the guard of [`Handle::read`] does.
+pub(crate) fn read_pending_scrub(
+    conn: &Conn,
+    after: Option<PendingScrubCursor>,
+    length: Option<u64>,
+) -> Result<PendingScrub, LimboError> {
+    let mut total_rows = 0;
+    let mut bytes_owed = 0u64;
+    conn.select([LOG_INDEX, RANGE_START, RANGE_END])
+        .from(ES_PENDING_SCRUB)
+        .query(|row| {
+            let (_, start, end) =
+                checked_range(row.get::<i64>(0)?, row.get::<i64>(1)?, row.get::<i64>(2)?)?;
+            total_rows += 1;
+            bytes_owed = bytes_owed.saturating_add(end - start);
+            Ok(())
+        })?;
+
+    let length = length.unwrap_or(DEFAULT_PENDING_SCRUB_LENGTH);
+    let past_cursor = after.map(|after| {
+        col(LOG_INDEX).gt(val(after.log_index)).or(col(LOG_INDEX)
+            .eq(val(after.log_index))
+            .and(col(ROWID).gt(val(after.rowid))))
+    });
+    // One row more than the page, to learn whether another page follows.
+    let limit = i64::try_from(length.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut found = Vec::new();
+    turso::select(Detached, [ROWID, LOG_INDEX, FILE, RANGE_START, RANGE_END])
+        .from(ES_PENDING_SCRUB)
+        .where_opt(past_cursor)
+        .order_by([col(LOG_INDEX), col(ROWID)])
+        .limit(val(limit))
+        .prepare(conn)?
+        .query(|row| {
+            let cursor = PendingScrubCursor {
+                rowid: row.get::<i64>(0)?,
+                log_index: row.get::<i64>(1)?,
+            };
+            let (log_index, start, end) =
+                checked_range(cursor.log_index, row.get::<i64>(3)?, row.get::<i64>(4)?)?;
+            let file = row.get::<String>(2)?;
+            let pinned = (is_hot_file(&file, log_index) || pack::is_pack_name(&file))
+                && conn.bundles().is_pinned_name(&file);
+            found.push((
+                cursor,
+                PendingScrubRow {
+                    log_index,
+                    file,
+                    start,
+                    end,
+                    pinned,
+                },
+            ));
+            Ok(())
+        })?;
+
+    let next = if found.len() as u64 > length {
+        found.pop();
+        found.last().map(|(cursor, _)| *cursor)
+    } else {
+        None
+    };
+    Ok(PendingScrub {
+        total_rows,
+        bytes_owed,
+        rows: found.into_iter().map(|(_, row)| row).collect(),
+        next,
+    })
+}
+
+/// Forget the pending scrubs of hot files and pack files. A checkpoint install writes new hot
+/// files, and a scrub recorded against an old file of the same log index must not reach the new
+/// one. The old packs are no longer referred to, so [`collect_orphans`] removes them whole.
 pub fn clear_hot_pending(conn: &Conn) -> Result<(), LimboError> {
     let mut hot = Vec::new();
     conn.select([LOG_INDEX, FILE])
@@ -402,7 +605,7 @@ pub fn clear_hot_pending(conn: &Conn) -> Result<(), LimboError> {
         .query(|row| {
             let log_index = row.get::<i64>(0)? as u64;
             let file = row.get::<String>(1)?;
-            if bundle_files::parse_file_name(&file) == Some(log_index) {
+            if is_hot_file(&file, log_index) || pack::is_pack_name(&file) {
                 hot.push((log_index, file));
             }
             Ok(())
@@ -440,7 +643,7 @@ pub fn clear_index(conn: &Conn) -> Result<(), LimboError> {
     conn.delete().from(ES_ARCHIVE_INDEX).execute()
 }
 
-/// Is the bundle `BUNDLE` eligible for archiving: a hot file, no retained unstored parts, no
+/// Is the bundle `BUNDLE` eligible for archiving: not archived, no retained unstored parts, no
 /// live TTL'd event, every event applied at or before `cutoff`, and no event that `apply()`
 /// still has to read?
 ///
@@ -648,13 +851,15 @@ async fn move_into(
             .columns([LOG_INDEX, FILE])
             .values([val(*log_index as i64), val(file)])
             .execute()?;
+        // A compacted bundle's copy in its pack is dead from here on.
+        pack::retire(&tx, *log_index)?;
         archived.push(*log_index);
     }
     tx.commit()?;
     Ok(archived)
 }
 
-/// Overwrite, in the hot and archive files, every range that a purge has recorded in
+/// Overwrite, in the hot, pack and archive files, every range that a purge has recorded in
 /// `es_pending_scrub`, and remove the rows. Returns how many ranges it wrote.
 ///
 /// This is the one sweep for both tiers, run in a transaction of its own
@@ -663,8 +868,9 @@ async fn move_into(
 /// so it matters that the sweep runs promptly and not that it is atomic with the purge. Scrubbing
 /// a range again changes nothing.
 ///
-/// - A hot file that a checkpoint is streaming is skipped, and its rows stay for the next sweep.
-/// - A hot file that is missing counts as done: its bytes are gone. One that cannot be written is
+/// - A hot or pack file that a checkpoint is streaming is skipped, and its rows stay for the
+///   next sweep.
+/// - A hot or pack file that is missing counts as done: its bytes are gone. One that cannot be written is
 ///   logged and its rows stay.
 /// - An archive file that is missing counts as done unless a bundle is still indexed to it: then
 ///   the rows stay, so that the purge still reaches the file if the directory is restored. A
@@ -683,11 +889,11 @@ pub(crate) fn sweep_pending(conn: &Conn) -> Result<u64, LimboError> {
     let mut written = 0;
     let mut done = Vec::new();
     for ((log_index, file), ranges) in &pending {
-        if bundle_files::parse_file_name(file) == Some(*log_index) {
-            if conn.bundles().is_pinned(*log_index) {
+        if is_hot_file(file, *log_index) || pack::is_pack_name(file) {
+            if conn.bundles().is_pinned_name(file) {
                 continue;
             }
-            match conn.bundles().scrub(*log_index, ranges) {
+            match conn.bundles().scrub_name(file, ranges) {
                 Ok(()) => {
                     written += ranges.len() as u64;
                     done.push((*log_index, file.clone()));
@@ -697,6 +903,7 @@ pub(crate) fn sweep_pending(conn: &Conn) -> Result<u64, LimboError> {
                 }
                 Err(e) => {
                     tracing::warn!(
+                        file,
                         log_index,
                         error = %e,
                         "could not overwrite purged ranges of a bundle file; keeping its pending purge"
@@ -767,7 +974,10 @@ pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
 ///   again when it does;
 /// - a file of a bundle that has no `es_bundles` row, because a purge deleted the row and left the
 ///   file for this sweep;
-/// - a file of a bundle that is archived, whose archive step committed before it could unlink.
+/// - a file of a bundle that is archived, whose archive step committed before it could unlink;
+/// - a hot file of a bundle that is compacted, likewise;
+/// - a pack file that no locator row refers to: its bundles were purged, archived or compacted
+///   again, or the compaction that wrote it did not commit.
 ///
 /// A file that a checkpoint is streaming is skipped, and the next sweep finds it again. Files
 /// that are not bundle files are left alone. It must run in a transaction (or a read) that holds
@@ -778,10 +988,12 @@ pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, Li
         .bundles()
         .names()
         .map_err(|e| fs_error("listing the bundle files", e))?;
-    // Two reads for the whole sweep, so that its cost under the db lock does not grow with a
+    // Three reads for the whole sweep, so that its cost under the db lock does not grow with a
     // query per file.
     let with_row: HashSet<u64> = event_store::bundle_log_indexes(conn)?.into_iter().collect();
     let archived = archived_log_indexes(conn)?;
+    let (packed, packs_in_use): (HashSet<u64>, HashSet<String>) =
+        pack::locations(conn)?.into_iter().unzip();
     let mut removed = 0;
     for name in names {
         let orphan = match bundle_files::parse_file_name(&name) {
@@ -789,10 +1001,12 @@ pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, Li
                 last_applied.is_none_or(|last| log_index > last)
                     || !with_row.contains(&log_index)
                     || archived.contains(&log_index)
+                    || packed.contains(&log_index)
             }
-            None => name
-                .strip_suffix(TEMP_SUFFIX)
-                .is_some_and(|stem| bundle_files::parse_file_name(stem).is_some()),
+            None if pack::is_pack_name(&name) => !packs_in_use.contains(&name),
+            None => name.strip_suffix(TEMP_SUFFIX).is_some_and(|stem| {
+                bundle_files::parse_file_name(stem).is_some() || pack::is_pack_name(stem)
+            }),
         };
         if !orphan {
             continue;
@@ -1625,5 +1839,209 @@ mod tests {
             event_store::count(&conn, PENDING_SCRUB_TABLE).expect("count"),
             0
         );
+    }
+
+    async fn record(db: &Handle, log_index: u64, ranges: &[(usize, usize)]) {
+        let tx = db.begin().await.expect("begin");
+        record_shreds(&tx, log_index, ranges).expect("record");
+        tx.commit().expect("commit");
+    }
+
+    /// [`record`], against an archive file: the bundle is indexed to one while the ranges are
+    /// recorded.
+    async fn record_archived(db: &Handle, log_index: u64, ranges: &[(usize, usize)]) {
+        let tx = db.begin().await.expect("begin");
+        tx.insert_into(ES_ARCHIVE_INDEX)
+            .columns([LOG_INDEX, FILE])
+            .values([val(log_index as i64), val("archive-1-9.bundles")])
+            .execute()
+            .expect("index");
+        record_shreds(&tx, log_index, ranges).expect("record");
+        tx.delete()
+            .from(ES_ARCHIVE_INDEX)
+            .where_(col(LOG_INDEX).eq(val(log_index as i64)))
+            .execute()
+            .expect("unindex");
+        tx.commit().expect("commit");
+    }
+
+    async fn page(
+        db: &Handle,
+        after: Option<PendingScrubCursor>,
+        length: Option<u64>,
+    ) -> PendingScrub {
+        let conn = db.read().await.expect("read");
+        read_pending_scrub(&conn, after, length).expect("pending scrub")
+    }
+
+    /// `(log_index, start)` of each row of `page`.
+    fn positions(page: &PendingScrub) -> Vec<(u64, u64)> {
+        page.rows
+            .iter()
+            .map(|row| (row.log_index, row.start))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_empty_table_owes_nothing() {
+        let (db, _dir) = open(None);
+        assert_eq!(
+            page(&db, None, None).await,
+            PendingScrub {
+                total_rows: 0,
+                bytes_owed: 0,
+                rows: Vec::new(),
+                next: None,
+            }
+        );
+    }
+
+    /// Totals cover the whole table whatever the page holds. Pages run oldest log index first, and
+    /// a row recorded twice is two rows. A page that ends between two rows of one log index is
+    /// followed by the rest of them.
+    #[tokio::test]
+    async fn pages_of_pending_scrubs_cover_every_row_once_under_whole_table_totals() {
+        let (db, _dir) = open(None);
+        record(&db, 3, &[(0, 1)]).await;
+        record_archived(&db, 2, &[(5, 9)]).await;
+        record(&db, 2, &[(0, 2), (0, 2)]).await;
+        record(&db, 1, &[(10, 17)]).await;
+
+        let mut after = None;
+        let mut seen = Vec::new();
+        for expected_len in [2, 2, 1] {
+            let got = page(&db, after, Some(2)).await;
+            assert_eq!((got.total_rows, got.bytes_owed), (5, 16));
+            assert_eq!(got.rows.len(), expected_len);
+            seen.extend(positions(&got));
+            after = got.next;
+        }
+        assert_eq!(after, None);
+        assert_eq!(seen, [(1, 10), (2, 5), (2, 0), (2, 0), (3, 0)]);
+
+        let none = page(&db, None, Some(0)).await;
+        assert_eq!((none.total_rows, none.rows.len(), none.next), (5, 0, None));
+        let all = page(&db, None, Some(u64::MAX)).await;
+        assert_eq!((all.rows.len(), all.next), (5, None));
+    }
+
+    /// The sweep deletes rows between pages. The cursor still finds the next row, even when the
+    /// row it marks is gone, and no row is skipped.
+    #[tokio::test]
+    async fn a_delete_between_pages_skips_no_row() {
+        let (db, _dir) = open(None);
+        for log_index in 1..=6 {
+            record(&db, log_index, &[(0, 1)]).await;
+        }
+        let first = page(&db, None, Some(2)).await;
+        assert_eq!(positions(&first), [(1, 0), (2, 0)]);
+        let next = first.next.expect("more rows");
+
+        let tx = db.begin().await.expect("begin");
+        tx.delete()
+            .from(ES_PENDING_SCRUB)
+            .where_(col(LOG_INDEX).le(val(3)))
+            .execute()
+            .expect("delete");
+        tx.commit().expect("commit");
+
+        let second = page(&db, Some(next), Some(2)).await;
+        assert_eq!(second.total_rows, 3);
+        assert_eq!(positions(&second), [(4, 0), (5, 0)]);
+    }
+
+    #[tokio::test]
+    async fn a_page_holds_fifty_rows_by_default() {
+        let (db, _dir) = open(None);
+        let ranges: Vec<(usize, usize)> = (0..51).map(|i| (i, i + 1)).collect();
+        record(&db, 1, &ranges).await;
+
+        let first = page(&db, None, None).await;
+        assert_eq!(first.rows.len(), 50);
+        let rest = page(&db, first.next, None).await;
+        assert_eq!(positions(&rest), [(1, 50)]);
+        assert_eq!(rest.next, None);
+    }
+
+    /// Only a row in the hot file of a pinned bundle is reported as deferred by a pin.
+    #[tokio::test]
+    async fn only_hot_rows_of_a_pinned_bundle_are_pinned() {
+        let (db, _dir) = open(None);
+        record(&db, 1, &[(0, 1)]).await;
+        record_archived(&db, 1, &[(1, 2)]).await;
+        record(&db, 2, &[(0, 1)]).await;
+        let flags = |got: PendingScrub| got.rows.iter().map(|row| row.pinned).collect::<Vec<_>>();
+
+        let pin = db.bundles().pin([1]);
+        assert_eq!(flags(page(&db, None, None).await), [true, false, false]);
+        drop(pin);
+        assert_eq!(flags(page(&db, None, None).await), [false, false, false]);
+    }
+
+    /// The totals read every row, so a bad row is an error even when the page holds no rows.
+    #[tokio::test]
+    async fn a_bad_row_is_an_error_that_names_its_log_index() {
+        for (start, end) in [(5i64, 4i64), (-1, 4)] {
+            let (db, _dir) = open(None);
+            // The page reads only this row, so only the totals can reject the bad one.
+            record(&db, 1, &[(0, 1)]).await;
+            let tx = db.begin().await.expect("begin");
+            tx.insert_into(ES_PENDING_SCRUB)
+                .columns([LOG_INDEX, FILE, RANGE_START, RANGE_END])
+                .values([
+                    val(7),
+                    val(bundle_files::file_name(7)),
+                    val(start),
+                    val(end),
+                ])
+                .execute()
+                .expect("insert");
+            tx.commit().expect("commit");
+
+            let conn = db.read().await.expect("read");
+            let error = read_pending_scrub(&conn, None, Some(0)).expect_err("bad row");
+            assert!(error.to_string().contains("log index 7:"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_report_serializes_with_its_cursor_as_a_string() {
+        let (db, _dir) = open(None);
+        record(&db, 1, &[(0, 2), (3, 7)]).await;
+
+        let got = serde_json::to_value(page(&db, None, Some(1)).await).expect("serialize");
+        let next = got["next"].as_str().expect("next is a string").to_string();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "total_rows": 2,
+                "bytes_owed": 6,
+                "rows": [{
+                    "log_index": 1,
+                    "file": bundle_files::file_name(1),
+                    "start": 0,
+                    "end": 2,
+                    "pinned": false,
+                }],
+                "next": next,
+            })
+        );
+
+        let after = next.parse().expect("cursor");
+        let rest = page(&db, Some(after), Some(1)).await;
+        assert_eq!(positions(&rest), [(1, 3)]);
+        assert_eq!(rest.next, None);
+    }
+
+    #[test]
+    fn a_cursor_reads_back_from_its_text() {
+        let cursor = PendingScrubCursor {
+            log_index: 7,
+            rowid: 12,
+        };
+        assert_eq!(cursor.to_string().parse(), Ok(cursor));
+        for bad in ["", "7", "7:", ":12", "a:1", "7:12:3"] {
+            assert!(bad.parse::<PendingScrubCursor>().is_err(), "{bad:?}");
+        }
     }
 }

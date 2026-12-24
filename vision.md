@@ -421,11 +421,11 @@ This decomposes into at least four largely independent axes, not one:
    read optimistically today. A write through consensus becomes
    readable on a member when that member applies the committed entry,
    so no read shows a consensus write that later fails to reach
-   quorum. No read path promises linearizability for now. Every read
-   is a *local read* (`CONTEXT.md#local-read`): it answers from the
-   serving member's own applied state and may be stale. Stronger
-   reads come from a later `es-read-mode` request header
-   (`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
+   quorum. By default a read is a *local read*
+   (`CONTEXT.md#local-read`): it answers from the serving member's
+   own applied state and may be stale. A request asks for a stronger
+   read with the `es-read-mode` header (`CONTEXT.md#read-mode`, ADR
+   0033).
 3. **When does the core forward a write to *other* subscribers
    (projectors, replicators, WebSocket clients) — optimistically
    before consensus, after quorum but before `fsync`'d durability, or
@@ -776,8 +776,8 @@ choice.
 <a name="group-scoped-topics"></a>
 ## Consistency and replication
 
-**Reads are local reads, and none promises linearizability.**
-(2026-12-17, ADR 0030.) A read answers from the serving member's own
+**Reads are local reads by default, which promise no
+linearizability.** (2026-12-17, ADR 0030.) A local read answers from the serving member's own
 applied state (`CONTEXT.md#local-read`), so a follower, or a leader
 that a newer leader has deposed without knowing yet, can return a
 state older than the latest acknowledged write. For data written
@@ -789,12 +789,14 @@ through consensus, a read does promise two things:
   from the same member do not lose an entry that an earlier read
   showed.
 
-A client that needs more has to wait for the `es-read-mode` request
-header (`local`, `near-linear-redirect`, `linear-redirect`,
-`linear-catchup`), tracked in
-`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`.
 Neither promise covers a bypassed write, which a leader change can
 lose.
+
+A client that needs more sends the `es-read-mode` request header
+(`local`, `near-linear-redirect`, `linear-redirect`,
+`linear-catchup`; `CONTEXT.md#read-mode`, ADR 0033). Every mode but
+`local` covers writes through consensus only, so a
+follower can lack a bypassed row in any mode.
 
 **Every topic has exactly one authoritative writer: a group.**
 (`8245`, resolved.) A group is a named collection of topics and their
@@ -2253,7 +2255,7 @@ expires: the event's `es-id`, `es-topic`, `es-meta-log-index` and
 its own subscribers when it applies the chunk, and nothing is replayed
 to a subscriber that was away, so it is best-effort. It ignores
 `es-meta-query` and the subscription's bounds
-(`docs/adr/0031-event-expiry-notices-are-ephemeral.md`).
+(`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
 
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not
@@ -2349,7 +2351,9 @@ subscription) names the consumer it reads as, and `es-meta-since`
   body, for one `es-meta-req`), `caught-up`, `end`, and `error`, which
   carries `es-meta-code` and a text message and ends only the
   subscription or request it names. On a projection subscription it
-  also sends `current-rows` before each pass of the current rows, and
+  also sends `current-rows` before each pass of the current rows,
+  `subscribed` when a subscription opens after its consistency check,
+  `redirect` when another member should serve the subscription, and
   `event-expired` to an events subscription that asked for it.
 
 ### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event

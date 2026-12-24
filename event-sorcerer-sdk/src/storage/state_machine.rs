@@ -42,7 +42,11 @@ use tokio::sync::broadcast;
 
 use crate::bundle::Bundle;
 use crate::storage::archive;
+use crate::storage::archive::read_pending_scrub;
+use crate::storage::archive::PendingScrub;
+use crate::storage::archive::PendingScrubCursor;
 use crate::storage::archive::SweepReport;
+use crate::storage::bundle_files;
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
 use crate::storage::checkpoint::ReceiveError;
@@ -59,6 +63,7 @@ use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
+use crate::storage::pack;
 use crate::storage::projection;
 use crate::storage::projection::ProjectionRow;
 use crate::storage::projection::ProjectionWrite;
@@ -91,6 +96,7 @@ pub const TABLES: &[&str] = &[
     event_store::STAGING_BUNDLES_TABLE,
     event_store::ARCHIVE_INDEX_TABLE,
     event_store::PENDING_SCRUB_TABLE,
+    event_store::BUNDLE_LOCATOR_TABLE,
 ];
 
 const SM_META: Ident = Ident::from_static("es_raft_state_machine_meta");
@@ -171,7 +177,7 @@ pub struct StateMachineStore {
     /// The live feed of the events that TTL chunks expired, in one batch for each committed
     /// `apply`. It is in memory only, and a subscriber that falls more than
     /// [`EXPIRY_FEED_CAPACITY`] batches behind misses some
-    /// (`docs/adr/0031-event-expiry-notices-are-ephemeral.md`).
+    /// (`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
     expiries: broadcast::Sender<Arc<[ExpiredEvent]>>,
 }
 
@@ -373,7 +379,16 @@ impl StateMachineStore {
         crate::storage::archive::run(&self.db, now_ms, max_bundles).await
     }
 
-    /// One sweep of the bundle files: overwrite, in the hot and archive files, the ranges that
+    /// Pack the surviving bytes of the bundle and pack files `files` into one new pack file
+    /// ([`crate::storage::pack::compact`]).
+    pub async fn compact(
+        &self,
+        files: &[String],
+    ) -> Result<crate::storage::CompactReport, crate::storage::CompactError> {
+        crate::storage::pack::compact(&self.db, files).await
+    }
+
+    /// One sweep of the bundle files: overwrite, in the hot, pack and archive files, the ranges that
     /// purges have recorded ([`crate::storage::archive::sweep_shreds`]), then remove the files
     /// that nothing needs ([`crate::storage::archive::collect_orphans`]). A file that a
     /// checkpoint is streaming waits for a later sweep. A purge has reached the files only
@@ -535,6 +550,17 @@ impl StateMachineStore {
         Ok(read_residue(&conn).map_err(unbox)?)
     }
 
+    /// This member's `es_pending_scrub`; see [`read_pending_scrub`]. The read guard is held
+    /// across both of its statements, so the totals and the page agree.
+    pub(crate) async fn pending_scrub(
+        &self,
+        after: Option<PendingScrubCursor>,
+        length: Option<u64>,
+    ) -> anyhow::Result<PendingScrub> {
+        let conn = self.db.read().await?;
+        Ok(read_pending_scrub(&conn, after, length)?)
+    }
+
     /// Records `staged` as this member's staging, without staging any events.
     #[cfg(test)]
     pub(crate) async fn write_staged_for_test(&self, staged: &Staged) {
@@ -584,7 +610,8 @@ impl StateMachineStore {
         Ok(residue.staged)
     }
 
-    /// Opens a view, reads the checkpoint's meta inside it, and pins the bundles that it lists.
+    /// Opens a view, reads the checkpoint's meta inside it, and pins the bundle files and pack
+    /// files that it lists.
     ///
     /// The db is held from the view's first read until the pins are in, so no sweep can unlink or
     /// scrub a file of the snapshot's bundles in between. A bundle that is purged later keeps its
@@ -596,10 +623,12 @@ impl StateMachineStore {
         let last_membership =
             read_sm_meta::<StoredMembership<NodeId, Node>>(&view, META_LAST_MEMBERSHIP)?
                 .unwrap_or_default();
+        let hot = event_store::bundle_log_indexes(&view).map_err(to_read_io)?;
+        let packs = pack::pack_names(&view).map_err(to_read_io)?;
         let pins = self
             .db
             .bundles()
-            .pin(event_store::bundle_log_indexes(&view).map_err(to_read_io)?);
+            .pin_names(hot.into_iter().map(bundle_files::file_name).chain(packs));
         drop(held);
         Ok(Source::new(view, last_applied_log, last_membership, pins))
     }
@@ -1011,6 +1040,42 @@ pub(crate) mod tests {
         drop(view);
 
         assert!(!source.db.bundles().is_pinned(1));
+    }
+
+    /// A compacted bundle is exported as its original bytes, the checkpoint pins its pack until
+    /// it is dropped, and an install forgets the receiver's own locator rows.
+    #[tokio::test]
+    async fn a_checkpoint_exports_a_packed_bundle_and_pins_its_pack() {
+        let mut source = open(&scratch_storage());
+        let mut target = open(&scratch_storage());
+        for store in [&mut source, &mut target] {
+            store
+                .apply([entry(1, leader_stamped(vec![event(1, "first")]))])
+                .await
+                .expect("apply");
+        }
+        let bundles = source.bundles_for_test().await;
+        let files = ["1.bundle".to_string()];
+        let pack = source.compact(&files).await.expect("compact").pack;
+        target.compact(&files).await.expect("compact");
+        assert_eq!(source.bundles_for_test().await, bundles);
+
+        let (meta, view) = checkpoint_of(&mut source).await;
+        assert!(source.db.bundles().is_pinned_name(&pack));
+        let error = source
+            .compact(std::slice::from_ref(&pack))
+            .await
+            .expect_err("pinned");
+        assert!(error.to_string().contains("pinned"), "{error}");
+        let bytes = stream_bytes(&view, None).await;
+        drop(view);
+        assert!(!source.db.bundles().is_pinned_name(&pack));
+
+        install(&mut target, &meta, &bytes).await;
+        target.sweep_bundle_files().await.expect("sweep");
+
+        assert_eq!(target.bundles_for_test().await, bundles);
+        assert_eq!(target.db.bundles().names().expect("names"), ["1.bundle"]);
     }
 
     /// Opening a db sweeps the bundle files: what a crash left is removed, and files that are not
@@ -1863,6 +1928,11 @@ pub(crate) mod tests {
 
     /// A store whose one event, id `[7; 16]`, has expired into a tombstone.
     async fn store_with_event_tombstone() -> StateMachineStore {
+        store_with_event_tombstone_kept_for(Some("PT1M")).await
+    }
+
+    /// [`store_with_event_tombstone`], with `tombstone_ttl` as the topic's `tombstoneTtl`.
+    async fn store_with_event_tombstone_kept_for(tombstone_ttl: Option<&str>) -> StateMachineStore {
         let mut source = open(&scratch_storage());
         let declare = leader_stamped(vec![
             control(
@@ -1886,7 +1956,7 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "name": "snapshot-test",
                     "ttl": "PT0.01S",
-                    "tombstoneTtl": "PT1M",
+                    "tombstoneTtl": tombstone_ttl,
                 }),
             ),
         ]);
@@ -1936,8 +2006,24 @@ pub(crate) mod tests {
         assert_eq!(responses[0].parts[0].outcome, Outcome::Duplicate);
     }
 
-    /// A tombstone's bytes are shredded, so its document must name its id, topic and kind, and
-    /// carry its deadline. A tombstone document that lacks any of them is refused as malformed.
+    /// A tombstone of a topic whose `tombstoneTtl` is `null` has no deadline, and a checkpoint
+    /// carries it like any other.
+    #[tokio::test]
+    async fn an_event_tombstone_that_never_expires_round_trips_through_a_checkpoint() {
+        let mut source = store_with_event_tombstone_kept_for(None).await;
+        let rows = event_rows(&source).await;
+        let tombstone = rows.last().expect("the tombstone");
+        assert!(tombstone.deleted_by.is_some());
+        assert_eq!(tombstone.delete_after, None);
+
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+
+        assert_eq!(event_rows(&target).await, rows);
+    }
+
+    /// A tombstone's bytes are shredded, so its document must name its id, topic and kind. A
+    /// tombstone document that lacks any of them is refused as malformed.
     #[tokio::test]
     async fn malformed_event_tombstones_are_refused() {
         let mut source = store_with_event_tombstone().await;
@@ -1958,7 +2044,6 @@ pub(crate) mod tests {
             "es-meta-event-id:",
             "es-meta-event-topic:",
             "es-meta-event-kind:",
-            "es-meta-delete-after:",
         ] {
             let tampered = whole.replacen(&line_of(name), "", 1);
             let err = target

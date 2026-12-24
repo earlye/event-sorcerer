@@ -274,6 +274,7 @@ impl EventReader for UpstreamReader {
             until: None,
             length: Some(limit as u64),
             expiries: false,
+            read: Default::default(),
         };
         let mut subscription = connection
             .subscribe(

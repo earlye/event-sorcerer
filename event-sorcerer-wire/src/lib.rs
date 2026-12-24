@@ -34,6 +34,7 @@ use serde::Serialize;
 pub mod document;
 pub mod duration;
 pub mod kinds;
+pub mod read;
 pub mod socket;
 pub mod topic;
 pub mod validate;
@@ -162,6 +163,17 @@ pub const ES_LINK_KEY: &str = "es-link-key";
 pub const ES_QUERY_WARNING: &str = "es-query-warning";
 
 pub const CONTENT_TYPE: &str = "content-type";
+
+/// On a topic read or a WebSocket `subscribe`: how consistent the read has to be, as one of
+/// [`read::ReadMode`]'s names. Without it, the read is `local`
+/// (`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
+pub const ES_READ_MODE: &str = "es-read-mode";
+/// On a WebSocket `subscribe` with a read mode other than `local`: how long the subscription's
+/// topic may be silent before the member checks the leader again, as an ISO 8601 duration.
+pub const ES_READ_IDLE_CHECK: &str = "es-read-idle-check";
+/// How long a read may wait for the leader check and for the member to catch up, as an ISO 8601
+/// duration.
+pub const ES_READ_CATCHUP_TIMEOUT: &str = "es-read-catchup-timeout";
 
 /// Reserved for the store's own bookkeeping, which a checkpoint carries beside each event's
 /// stored headers (`event_sorcerer_sdk::storage::checkpoint`). [`validate`] rejects a part with any header

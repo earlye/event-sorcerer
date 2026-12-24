@@ -1,5 +1,7 @@
 //! [`TursoJournal`]: the journal tables in one turso database file.
 
+use event_sorcerer_client_sdk::ReadMode;
+use event_sorcerer_client_sdk::ReadOptions;
 use std::num::NonZero;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -7,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use event_sorcerer_client_sdk::GroupId;
 use event_sorcerer_client_sdk::Headers;
@@ -478,6 +481,31 @@ fn decode_entry(row: &[Cell]) -> Result<JournalEntry, DurableError> {
     })
 }
 
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The read options of a stored subscription. One stored without them is `local`.
+fn decode_read(read: &serde_json::Value) -> Result<ReadOptions, DurableError> {
+    if read.is_null() {
+        return Ok(ReadOptions::default());
+    }
+    let duration = |name: &str| {
+        read[name]
+            .as_u64()
+            .map(Duration::from_millis)
+            .ok_or_else(|| corrupt(format!("a subscription's read has no {name}")))
+    };
+    Ok(ReadOptions {
+        mode: read["mode"]
+            .as_str()
+            .and_then(ReadMode::parse)
+            .ok_or_else(|| corrupt("a subscription's read has no mode"))?,
+        idle_check: duration("idle_check_millis")?,
+        catchup_timeout: duration("catchup_timeout_millis")?,
+    })
+}
+
 fn encode_subscription(subscription: &JournalSubscription) -> String {
     let scope = match &subscription.scope {
         Scope::Topic(topic) => json!({ "topic": topic }),
@@ -502,6 +530,11 @@ fn encode_subscription(subscription: &JournalSubscription) -> String {
         "until": until,
         "length": options.length,
         "expiries": options.expiries,
+        "read": {
+            "mode": options.read.mode.as_str(),
+            "idle_check_millis": millis(options.read.idle_check),
+            "catchup_timeout_millis": millis(options.read.catchup_timeout),
+        },
     })
     .to_string()
 }
@@ -570,6 +603,7 @@ fn decode_subscription(bytes: &[u8]) -> Result<JournalSubscription, DurableError
                     .as_bool()
                     .ok_or_else(|| corrupt("expiries is not a boolean"))?,
             },
+            read: decode_read(&value["read"])?,
         },
     })
 }
@@ -598,6 +632,17 @@ mod tests {
 
     fn is_poisoned(error: &DurableError) -> bool {
         matches!(error, DurableError::Poisoned(_))
+    }
+
+    #[test]
+    fn a_subscription_stored_without_expiries_did_not_ask_for_them() {
+        let record = json!({
+            "group": Uuid::nil().to_string(),
+            "consumer": Uuid::nil().to_string(),
+            "scope": "whole_group",
+        });
+        let decoded = decode_subscription(record.to_string().as_bytes()).expect("decoded");
+        assert!(!decoded.options.expiries);
     }
 
     #[test]

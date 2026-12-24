@@ -429,6 +429,36 @@ pub(crate) async fn push_bypassed(
     Ok(())
 }
 
+/// The route that a follower asks the leader's read position on.
+const READ_INDEX: &str = "read-index";
+
+/// Asks member `target` at `node`, which has to be the leader, for its read position
+/// (`crate::read`). The caller bounds how long this may take.
+pub(crate) async fn fetch_read_position(
+    client: &reqwest::Client,
+    target: NodeId,
+    node: &Node,
+) -> anyhow::Result<Option<u64>> {
+    let url = format!(
+        "{}/{READ_INDEX}",
+        node.base_url().as_str().trim_end_matches('/')
+    );
+    let resp = client
+        .get(url)
+        .header(ES_TARGET_MEMBER, target.to_string())
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
+        anyhow::bail!("member {target} answered HTTP {status} to {READ_INDEX}: {body}");
+    }
+    Ok(resp.json().await?)
+}
+
 /// How long a handshake after a dropped connection may take: the follower's idle limit, which
 /// may pass before it notices the drop, and time to commit what arrived. A drop noticed during
 /// an install waits for the install, which this does not cover; that handshake fails, and

@@ -2535,3 +2535,112 @@ async fn writes_after_subscribing_reach_the_subscriber() {
         apply_entry(&mut rows, &document);
     }
 }
+
+/// A read mode changes when a subscription starts reading, not what it delivers. The idle check
+/// of a healthy member passes, so the subscription outlives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linear_subscription_delivers_and_outlives_its_idle_check() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let first = Uuid::now_v7().to_string();
+    server.publish("linear", &first, "a").await;
+    let mut socket = server.connect().await;
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "s"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "linear"),
+            (bundle::ES_READ_MODE, "linear-catchup"),
+            (bundle::ES_READ_IDLE_CHECK, "PT1S"),
+        ],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "subscribed");
+    assert_event(&receive(&mut socket).await, "s", &first);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let second = Uuid::now_v7().to_string();
+    server.publish("linear", &second, "b").await;
+    assert_event(&receive(&mut socket).await, "s", &second);
+}
+
+/// A subscription in a read mode other than `local` is told that it has opened before anything
+/// else, even when it has nothing to deliver. A `local` one is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_subscription_with_a_read_mode_is_told_that_it_opened() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    for (sub, mode, expected) in [
+        ("events-local", "local", &["caught-up"][..]),
+        (
+            "events",
+            "linear-redirect",
+            &["subscribed", "caught-up"][..],
+        ),
+    ] {
+        common::subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", sub),
+                ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
+                ("es-meta-group", GROUP),
+                ("es-meta-topic", "nothing"),
+                (bundle::ES_READ_MODE, mode),
+            ],
+        )
+        .await;
+        for expected in expected {
+            let document = receive(&mut socket).await;
+            assert_eq!(op(&document), *expected, "{:?}", document.headers);
+            assert_eq!(document.headers.get("es-meta-sub"), Some(sub));
+        }
+    }
+
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", common::WIDGETS),
+            (bundle::ES_READ_MODE, "linear-catchup"),
+        ],
+    )
+    .await;
+    for expected in ["subscribed", "current-rows", "caught-up"] {
+        let document = receive(&mut socket).await;
+        assert_eq!(op(&document), expected, "{:?}", document.headers);
+        assert_eq!(document.headers.get("es-meta-sub"), Some("rows"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscribe_with_a_bad_read_header_is_malformed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    for (name, value) in [
+        (bundle::ES_READ_MODE, "linear"),
+        (bundle::ES_READ_IDLE_CHECK, "PT121S"),
+        (bundle::ES_READ_CATCHUP_TIMEOUT, "PT0S"),
+    ] {
+        common::subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", "s"),
+                ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
+                ("es-meta-group", GROUP),
+                (name, value),
+            ],
+        )
+        .await;
+        assert_error(&receive(&mut socket).await, "malformed", "s");
+    }
+}
