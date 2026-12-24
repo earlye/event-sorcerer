@@ -9,6 +9,11 @@ whenever its topic has been silent for `es-read-idle-check` (default
 `PT30S`, `PT1S` to `PT120S`), so that a stream served by a cut-off
 member does not stall without anyone noticing.
 
+A subscription in any mode but `local` is also sent `es-meta-op: subscribed` as soon as it
+opens. A client that follows a redirect gives up on a member that does not answer in time, and
+a subscription may have nothing else to deliver for a long time, such as one whose query matches
+little of a long history.
+
 Settled while grilling
 `issues/resolved/resolved-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`
 (2026-12-23).

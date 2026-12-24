@@ -63,6 +63,9 @@ pub const OP_UNSUBSCRIBE: &str = "unsubscribe";
 pub const OP_PUBLISH: &str = "publish";
 /// Server to client: the answer to a publish, carrying the `POST /events/v1/{group}` response.
 pub const OP_PUBLISHED: &str = "published";
+/// Server to client: a subscription in a read mode other than `local` has passed its check and
+/// opened. It comes before anything else that the subscription delivers.
+pub const OP_SUBSCRIBED: &str = "subscribed";
 /// Server to client: a pass of a projection type's current rows starts.
 pub const OP_CURRENT_ROWS: &str = "current-rows";
 /// Server to client: the subscription's history is done, and live events follow.

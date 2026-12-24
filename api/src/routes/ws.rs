@@ -44,6 +44,9 @@
 //!
 //! The server sends:
 //!
+//! - `subscribed`, with `es-meta-sub`, only on a subscription whose read mode is not `local`: it
+//!   has passed its check and opened. It comes before anything else for the subscription. See
+//!   "Read modes" below.
 //! - One document per delivered event: the envelope headers that the topic reads return, with
 //!   the event's own position appended to `es-positions` and `es-hop-count` set (to `0` when the
 //!   publisher set none); then `es-meta-log-index`, `es-meta-part`, `es-meta-ingested-at`,
@@ -233,6 +236,11 @@
 //! `near-linear-redirect` it redirects rather than wait when it is behind. A follower that knows
 //! of no other member that leads cannot redirect, and gives an `error`.
 //!
+//! A subscription that opens after its check is sent `subscribed` at once, before any event,
+//! row, `caught-up` or `end`. A client can then tell a member that is serving it from one that
+//! says nothing, even when nothing matches its query for a long time. One that does not open is
+//! sent only its `redirect` or `error`. A `local` subscription is never sent `subscribed`.
+//!
 //! It repeats the check whenever the subscription has been silent for `es-read-idle-check`
 //! (`PT1S` to `PT120S`, `PT30S` by default). The subscriptions of a group share a successful
 //! check that started during their silence and less than that long ago, so that many quiet
@@ -313,6 +321,7 @@ use event_sorcerer_sdk::bundle::socket::OP_PUBLISH;
 use event_sorcerer_sdk::bundle::socket::OP_PUBLISHED;
 use event_sorcerer_sdk::bundle::socket::OP_REDIRECT;
 use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBE;
+use event_sorcerer_sdk::bundle::socket::OP_SUBSCRIBED;
 use event_sorcerer_sdk::bundle::socket::OP_UNSUBSCRIBE;
 use event_sorcerer_sdk::bundle::socket::PART;
 use event_sorcerer_sdk::bundle::socket::QUERY;
@@ -1101,9 +1110,11 @@ impl Connection {
             return match outcome {
                 Ok(confirmed) => {
                     let read = ReadWatch::new(request.read, confirmed);
-                    self.open(request, Some(read))
-                        .await
-                        .unwrap_or_else(|error| vec![error])
+                    let subscribed = sub_document(OP_SUBSCRIBED, &request.id);
+                    match self.open(request, Some(read)).await {
+                        Ok(documents) => std::iter::once(subscribed).chain(documents).collect(),
+                        Err(error) => vec![error],
+                    }
                 }
                 Err(refusal) => vec![refusal_document(&request.id, &request.node, refusal)],
             };
@@ -2333,7 +2344,8 @@ fn error_document_with(
     text_document(meta, message)
 }
 
-/// A document with no body about one subscription: `current-rows`, `caught-up` or `end`.
+/// A document with no body about one subscription: `subscribed`, `current-rows`, `caught-up` or
+/// `end`.
 fn sub_document(op: &str, sub: &str) -> Vec<u8> {
     let mut meta = Headers::new();
     meta.push(OP, op.to_string());

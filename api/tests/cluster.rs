@@ -5526,13 +5526,10 @@ async fn a_leader_without_a_quorum_refuses_linear_reads() {
         ],
     )
     .await;
-    let caught_up = common::receive(&mut socket).await;
-    assert_eq!(
-        common::op(&caught_up),
-        "caught-up",
-        "{:?}",
-        caught_up.headers
-    );
+    for expected in ["subscribed", "caught-up"] {
+        let document = common::receive(&mut socket).await;
+        assert_eq!(common::op(&document), expected, "{:?}", document.headers);
+    }
 
     common::subscribe(
         &mut socket,
@@ -5546,7 +5543,7 @@ async fn a_leader_without_a_quorum_refuses_linear_reads() {
         ],
     )
     .await;
-    for expected in ["current-rows", "caught-up"] {
+    for expected in ["subscribed", "current-rows", "caught-up"] {
         let document = common::receive(&mut socket).await;
         assert_eq!(common::op(&document), expected, "{:?}", document.headers);
     }
@@ -5683,7 +5680,7 @@ async fn a_pending_subscribe_can_be_unsubscribed() {
     assert_eq!(ended.headers.get("es-meta-sub"), Some("dropped"));
     gate.store(false, Ordering::SeqCst);
 
-    for expected in ["event", "caught-up"] {
+    for expected in ["subscribed", "event", "caught-up"] {
         let document = common::receive(&mut socket).await;
         assert_eq!(common::op(&document), expected, "{:?}", document.headers);
         assert_eq!(document.headers.get("es-meta-sub"), Some("kept"));
@@ -5723,13 +5720,10 @@ async fn an_idle_check_on_a_follower_that_is_behind_redirects() {
     let mut socket = common::connect(&follower.addr).await;
     let idle = [(bundle::ES_READ_IDLE_CHECK, "PT1S")];
     subscribe_in_mode(&mut socket, "s", "quiet", "near-linear-redirect", &idle).await;
-    let caught_up = common::receive(&mut socket).await;
-    assert_eq!(
-        common::op(&caught_up),
-        "caught-up",
-        "{:?}",
-        caught_up.headers
-    );
+    for expected in ["subscribed", "caught-up"] {
+        let document = common::receive(&mut socket).await;
+        assert_eq!(common::op(&document), expected, "{:?}", document.headers);
+    }
 
     // The follower does not get this entry, so it is behind at its next check.
     gate.store(true, Ordering::SeqCst);

@@ -2437,6 +2437,7 @@ async fn a_linear_subscription_delivers_and_outlives_its_idle_check() {
         ],
     )
     .await;
+    assert_eq!(op(&receive(&mut socket).await), "subscribed");
     assert_event(&receive(&mut socket).await, "s", &first);
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
 
@@ -2444,6 +2445,58 @@ async fn a_linear_subscription_delivers_and_outlives_its_idle_check() {
     let second = Uuid::now_v7().to_string();
     server.publish("linear", &second, "b").await;
     assert_event(&receive(&mut socket).await, "s", &second);
+}
+
+/// A subscription in a read mode other than `local` is told that it has opened before anything
+/// else, even when it has nothing to deliver. A `local` one is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_subscription_with_a_read_mode_is_told_that_it_opened() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    for (sub, mode, expected) in [
+        ("events-local", "local", &["caught-up"][..]),
+        (
+            "events",
+            "linear-redirect",
+            &["subscribed", "caught-up"][..],
+        ),
+    ] {
+        common::subscribe(
+            &mut socket,
+            &[
+                ("es-meta-sub", sub),
+                ("es-meta-kind", "events"),
+                ("es-meta-consumer", CONSUMER),
+                ("es-meta-group", GROUP),
+                ("es-meta-topic", "nothing"),
+                (bundle::ES_READ_MODE, mode),
+            ],
+        )
+        .await;
+        for expected in expected {
+            let document = receive(&mut socket).await;
+            assert_eq!(op(&document), *expected, "{:?}", document.headers);
+            assert_eq!(document.headers.get("es-meta-sub"), Some(sub));
+        }
+    }
+
+    common::subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "rows"),
+            ("es-meta-kind", "projections"),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", common::WIDGETS),
+            (bundle::ES_READ_MODE, "linear-catchup"),
+        ],
+    )
+    .await;
+    for expected in ["subscribed", "current-rows", "caught-up"] {
+        let document = receive(&mut socket).await;
+        assert_eq!(op(&document), expected, "{:?}", document.headers);
+        assert_eq!(document.headers.get("es-meta-sub"), Some("rows"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

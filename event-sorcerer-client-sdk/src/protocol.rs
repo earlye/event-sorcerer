@@ -200,6 +200,8 @@ pub(crate) enum Incoming {
     Delivery { sub: String, event: Event },
     /// Subscription `sub` has ended here, and is to be opened again at `location`.
     Redirect { sub: String, location: String },
+    /// The member has opened subscription `sub`. Only a read mode other than `local` gets this.
+    Subscribed { sub: String },
     /// A document of an operation that this crate does not know. It concerns nothing this crate
     /// is waiting for.
     Ignored(String),
@@ -248,6 +250,10 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
                 .ok_or("a redirect document has no location")?
                 .to_string();
             return Ok(Incoming::Redirect { sub, location });
+        }
+        socket::OP_SUBSCRIBED => {
+            let sub = sub.ok_or("a subscribed document has no es-meta-sub")?;
+            return Ok(Incoming::Subscribed { sub });
         }
         socket::OP_CAUGHT_UP => MetaEvent::CaughtUp,
         socket::OP_CURRENT_ROWS => MetaEvent::CurrentRows,

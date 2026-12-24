@@ -187,7 +187,7 @@ const MAX_REDIRECTS: u32 = 5;
 
 /// How long connecting to the member that a redirect named may take, so that a member that
 /// accepts the connection and then says nothing does not stall the stream. The first answer to
-/// the subscribe there may take this long on top of the subscription's catch-up timeout.
+/// the subscribe there, which is `subscribed` when the member serves it, may take this long on top of the subscription's catch-up timeout.
 const FOLLOW_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a subscribe asks for.
@@ -1198,6 +1198,12 @@ impl Router {
                     self.subs.remove(&sub);
                 }
             }
+            // An answer that `resubscribe` waits for. The stream does not see it.
+            Incoming::Subscribed { sub } => {
+                if let Some(route) = self.subs.get_mut(&sub) {
+                    route.follow.unanswered = None;
+                }
+            }
             Incoming::Redirect { sub, location } => {
                 if let Some(Route { deliveries, follow }) = self.subs.remove(&sub) {
                     return Ok(Some(Redirected {
@@ -1401,6 +1407,18 @@ mod tests {
         );
         assert_eq!(router.register(give_up("s1")), None);
         assert_eq!(queue.try_recv(), Ok(Ok(Event::Meta(MetaEvent::CaughtUp))));
+        assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        // `subscribed` is an answer too, and the stream does not see it.
+        let (mut answered, mut queue) = followed(&mut router, "quiet");
+        router
+            .route(&control("subscribed", "quiet"))
+            .expect("routes");
+        assert_eq!(
+            answered.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(router.register(give_up("quiet")), None);
         assert_eq!(queue.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
         let (_answered, mut queue) = followed(&mut router, "s2");
