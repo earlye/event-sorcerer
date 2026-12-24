@@ -145,23 +145,23 @@
 //! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
 //! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
 //! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`, and so is
-//! `es-meta-expiries`. The server attaches the subscription to the group's live feed of applied projection writes first,
-//! then sends `current-rows`, then the current rows in `es-id` order, a page at a time. After
-//! each page it sends the writes that the feed holds for rows already sent, and drops those for
-//! rows still to come, which a later page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
-//! sent as a document shaped like the `projection-entry.upserted` that wrote it
-//! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`,
-//! `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body;
-//! each carries `es-meta-sub`. Documents for a bypassed write also carry `es-consensus: bypass`
-//! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). For a row or an upsert
-//! it is one of the stored headers; for a delete it is added as its own header. The leader
-//! announces a bypassed write after it stores it, and each follower announces it after storing
-//! the leader's push. A row can arrive more than once, from the current rows and from the
-//! feed. The client applies each document in the order it arrives, and skips an upsert whose
-//! `es-source-index` is lower than that of the row it holds; a write of equal index is applied.
-//! The registry type, `es.topics`, works the same way: each `topic.created`, `topic.changed` and
-//! topic auto-create is sent as an upsert of the topic's row, at the index of the entry that made
-//! it, so two such writes in one entry share an index.
+//! `es-meta-expiries`. The server attaches the subscription to the group's live feed of applied
+//! projection writes first, then sends `current-rows`, then the current rows in `es-id` order, a
+//! page at a time. After each page it sends the writes that the feed holds for rows already sent,
+//! and drops those for rows still to come, which a later page reads. Then it sends `caught-up`,
+//! then each write as it is applied. A row or an upsert is sent as a document shaped like the
+//! `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a delete as `es-id`,
+//! `es-topic`, `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by`
+//! with no body; each carries `es-meta-sub`. Documents for a bypassed write also carry
+//! `es-consensus: bypass` (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
+//! For a row or an upsert it is one of the stored headers; for a delete it is added as its own
+//! header. The leader announces a bypassed write after it stores it, and each follower announces it
+//! after storing the leader's push. A row can arrive more than once, from the current rows and from
+//! the feed. The client applies each document in the order it arrives, and skips an upsert whose
+//! `es-source-index` is lower than that of the row it holds; a write of equal index is applied. The
+//! registry type, `es.topics`, works the same way: each `topic.created`, `topic.changed` and topic
+//! auto-create is sent as an upsert of the topic's row, at the index of the entry that made it, so
+//! two such writes in one entry share an index.
 //!
 //! The documents from a `current-rows` to the next `caught-up` replace the client's copy, by mark
 //! and sweep. On `current-rows`, the client marks every row it holds as unconfirmed, but keeps
@@ -2104,6 +2104,60 @@ mod tests {
             vec![expired_document("s", &expired("kept", "orders"))]
         );
         assert!(next().is_empty());
+    }
+
+    /// A caught-up subscription has work until it has drained every queued batch of expiry
+    /// notices, though no log entry wakes it.
+    #[tokio::test]
+    async fn queued_expiry_batches_keep_a_caught_up_subscription_working() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group = GroupId::nil();
+        let node = event_sorcerer_sdk::EventSorcererNode::new(event_sorcerer_sdk::NodeConfig {
+            group_id: group,
+            instance_id: uuid::Uuid::now_v7(),
+            base_url: event_sorcerer_sdk::types::Node::new(
+                "http://127.0.0.1:1".parse().expect("URL"),
+            )
+            .expect("valid RAFT URL"),
+            storage: crate::platform_storage(dir.path(), group).expect("storage"),
+            raft_timeouts: Default::default(),
+            checkpoints: Default::default(),
+        })
+        .await
+        .expect("open node");
+        let expired = |id: &str, topic: &str| ExpiredEvent {
+            id: id.to_string(),
+            topic: topic.to_string(),
+            log_index: 1,
+            part: 0,
+        };
+        let (sender, feed) = broadcast::channel::<Arc<[ExpiredEvent]>>(2);
+        let mut subscription = Subscription {
+            id: "s".to_string(),
+            node: Arc::new(node),
+            stage: Box::new(stage::Topic("orders".to_string())),
+            until: None,
+            deadline: None,
+            remaining: None,
+            cursor: None,
+            resume_after: None,
+            caught_up: true,
+            kind_guard: None,
+            query: None,
+            expiries: Some(feed),
+        };
+        assert!(!subscription.has_work());
+        for batch in [expired("other", "other"), expired("kept", "orders")] {
+            sender.send(vec![batch].into()).expect("a receiver");
+        }
+
+        assert!(subscription.has_work());
+        let (out, ended) = subscription.step(1, Instant::now()).await;
+        assert!(out.is_empty() && !ended);
+        assert!(subscription.has_work());
+        let (out, ended) = subscription.step(1, Instant::now()).await;
+        assert_eq!(out, vec![expired_document("s", &expired("kept", "orders"))]);
+        assert!(!ended && !subscription.has_work());
     }
 
     /// Before the first page, no row has been sent; after a page, every row up to and including

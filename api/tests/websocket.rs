@@ -1446,7 +1446,8 @@ async fn a_subscription_that_asks_hears_of_an_event_that_expires() {
     assert_event(&receive(&mut asking).await, "asking", &expiring);
     assert_event(&receive(&mut silent).await, "silent", &expiring);
 
-    // Its `since` is past both events, and it may be sent only one.
+    // It starts after both events, and its `length` of 1 ends it after one more. The notice must
+    // not count as that one.
     let mut bounded = server.connect().await;
     let since = indexes[1].to_string();
     let mut meta = events("bounded");
