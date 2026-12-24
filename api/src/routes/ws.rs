@@ -230,7 +230,8 @@
 //! subscription, on a task of its own, so that the connection's other work goes on. The check and
 //! the wait take at most `es-read-catchup-timeout` (`PT1S` to `PT120S`, `PT5S` by default). A
 //! follower has two exceptions: in `linear-redirect` it redirects at once, and in
-//! `near-linear-redirect` it redirects rather than wait when it is behind.
+//! `near-linear-redirect` it redirects rather than wait when it is behind. A follower that knows
+//! of no other member that leads cannot redirect, and gives an `error`.
 //!
 //! It repeats the check whenever the subscription has been silent for `es-read-idle-check`
 //! (`PT1S` to `PT120S`, `PT30S` by default). The subscriptions of a group share a successful
@@ -248,8 +249,9 @@
 //!
 //! When the leader check fails, because no leader is known or no quorum answers,
 //! `linear-catchup` gives the `error`. The two redirect modes give the `redirect` if another
-//! member is known to lead, and otherwise the `error`. A follower also gives the `redirect` in
-//! the two cases above, and a member that waits and does not catch up in time gives the `error`.
+//! member is known to lead, and otherwise the `error`. A follower also gives the `redirect`
+//! when it can in `linear-redirect`, and in `near-linear-redirect` when it is behind. A member
+//! that waits and does not catch up in time gives the `error`.
 //!
 //! These modes promise linearizability for writes through consensus only. A follower can lack a
 //! bypassed row in any mode.

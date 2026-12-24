@@ -2054,6 +2054,16 @@ async fn spawn_with_gated_follower(
         leader, 2,
         "the node with the long election timeout never stands for election"
     );
+    // Until the leader has committed the first entry of its term, what it has applied can be
+    // behind the bootstrap, and the comparison below would pass on a follower that has nothing.
+    nodes[leader]
+        .node
+        .prepare_read(
+            event_sorcerer_sdk::bundle::read::ReadMode::LinearCatchup,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("the leader never applied the first entry of its term");
     let applied = |node: &TestNode| node.node.metrics().last_applied.map(|id| id.index);
     tokio::time::timeout(Duration::from_secs(10), async {
         while applied(&nodes[2]) < applied(&nodes[leader]) {

@@ -86,7 +86,8 @@
 //! `local`, the member checks the leader, and waits to catch up, before it reads anything, with
 //! two exceptions for a follower: in `linear-redirect` it redirects at once, and in
 //! `near-linear-redirect` it redirects rather than wait when it is behind. A redirect is a 307
-//! whose `Location` is the same path and query on the leader.
+//! whose `Location` is the same path and query on the leader. A follower that knows of no other
+//! member that leads cannot redirect, and answers 503.
 //!
 //! When the leader check fails, because no leader is known or no quorum answers, the answer in
 //! `linear-catchup` is a 503. In the two redirect modes it is a 307 if another member is known to

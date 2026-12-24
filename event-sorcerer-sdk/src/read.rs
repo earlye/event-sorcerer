@@ -16,6 +16,11 @@ use crate::network;
 use crate::types::Node;
 use crate::EventSorcererNode;
 
+/// How much less time than a caller's timeout a failed check may have had and still be shared
+/// with that caller. A check runs on what is left of its own caller's timeout after the wait for
+/// its turn, which is a little less than the whole even when nothing else is running.
+const SHARING_SLACK: Duration = Duration::from_millis(100);
+
 /// Why a member will not serve a read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadRefusal {
@@ -31,26 +36,26 @@ pub enum ReadRefusal {
 pub(crate) struct LeaderCheck {
     started: Instant,
     finished: Instant,
-    /// When the check had to be done by. A failure says nothing about a later deadline.
-    deadline: Instant,
+    /// How long the check was given. A failure says nothing about a longer timeout.
+    budget: Duration,
     /// The leader's read position, or why it could not be had.
     position: Result<Option<u64>, String>,
 }
 
 impl LeaderCheck {
-    /// Whether a caller that arrived at `arrived`, has to be done by `deadline` and has been
-    /// silent since `silent_since` can take this result.
+    /// Whether a caller that arrived at `arrived`, waits at most `timeout` and has been silent
+    /// since `silent_since` can take this result.
     ///
     /// A success can be taken if the check was still running as the caller arrived, or if it
     /// started after the silence began and less than `max_age` ago. A check from before the
     /// silence says nothing about it, and taking one would let a cut-off member go unnoticed for
     /// longer. A failure can be taken only if the check was still running as the caller arrived
-    /// and had at least as long as the caller has, so that a short `es-read-catchup-timeout`
-    /// does not end the subscription of a caller with a longer one.
+    /// and was given at least the caller's timeout, to within [`SHARING_SLACK`], so that a short
+    /// `es-read-catchup-timeout` does not end the subscription of a caller with a longer one.
     fn answers(
         &self,
         arrived: Instant,
-        deadline: Instant,
+        timeout: Duration,
         silent_since: Instant,
         max_age: Duration,
     ) -> bool {
@@ -59,7 +64,7 @@ impl LeaderCheck {
             Ok(_) => {
                 ran_alongside || (self.started > silent_since && self.started.elapsed() < max_age)
             }
-            Err(_) => ran_alongside && deadline <= self.deadline,
+            Err(_) => ran_alongside && timeout <= self.budget + SHARING_SLACK,
         }
     }
 }
@@ -154,30 +159,28 @@ impl EventSorcererNode {
         timeout: Duration,
     ) -> LeaderCheck {
         let arrived = Instant::now();
-        let deadline = arrived + timeout;
         let Ok(mut last) = tokio::time::timeout(timeout, self.leader_check.lock()).await else {
             return LeaderCheck {
                 started: arrived,
                 finished: Instant::now(),
-                deadline,
+                budget: timeout,
                 position: Err(format!(
                     "the leader check did not finish within {timeout:?}"
                 )),
             };
         };
         if let Some(check) = last.as_ref() {
-            if check.answers(arrived, deadline, silent_since, max_age) {
+            if check.answers(arrived, timeout, silent_since, max_age) {
                 return check.clone();
             }
         }
         let started = Instant::now();
-        let position = self
-            .ask_read_position(timeout.saturating_sub(arrived.elapsed()))
-            .await;
+        let budget = timeout.saturating_sub(arrived.elapsed());
+        let position = self.ask_read_position(budget).await;
         let check = LeaderCheck {
             started,
             finished: Instant::now(),
-            deadline,
+            budget,
             position,
         };
         *last = Some(check.clone());
@@ -264,12 +267,15 @@ mod tests {
         start + Duration::from_secs(seconds)
     }
 
+    const FIVE: Duration = Duration::from_secs(5);
+    const TWO_MINUTES: Duration = Duration::from_secs(120);
+
     /// A check that started at `start`, had five seconds and took one.
     fn check(start: Instant, position: Result<Option<u64>, String>) -> LeaderCheck {
         LeaderCheck {
             started: start,
             finished: after(start, 1),
-            deadline: after(start, 5),
+            budget: FIVE,
             position,
         }
     }
@@ -282,34 +288,34 @@ mod tests {
         let started = after(before, 1);
         let arrived = after(started, 10);
         let passed = check(started, Ok(None));
-        let deadline = after(arrived, 120);
-        assert!(passed.answers(arrived, deadline, before, MAX_AGE));
-        assert!(!passed.answers(arrived, deadline, started, MAX_AGE));
-        assert!(!passed.answers(arrived, deadline, after(started, 5), MAX_AGE));
-        assert!(!passed.answers(arrived, deadline, before, Duration::from_secs(5)));
+        assert!(passed.answers(arrived, TWO_MINUTES, before, MAX_AGE));
+        assert!(!passed.answers(arrived, TWO_MINUTES, started, MAX_AGE));
+        assert!(!passed.answers(arrived, TWO_MINUTES, after(started, 5), MAX_AGE));
+        assert!(!passed.answers(arrived, TWO_MINUTES, before, FIVE));
     }
 
-    /// A failed check is shared only with callers that arrived while it was running.
+    /// A failed check is shared with a caller that arrived while it was running and waits no
+    /// longer than it did, and with no caller that arrived after it.
     #[test]
     fn a_failed_check_is_shared_only_while_it_runs() {
         let started = Instant::now();
         let before = started - Duration::from_secs(1);
         let failed = check(started, Err("no quorum".to_string()));
-        let deadline = after(started, 5);
-        assert!(failed.answers(started, deadline, before, MAX_AGE));
-        assert!(!failed.answers(after(started, 2), deadline, before, MAX_AGE));
+        let later = started + Duration::from_millis(500);
+        assert!(failed.answers(later, FIVE, before, MAX_AGE));
+        assert!(!failed.answers(after(started, 2), FIVE, before, MAX_AGE));
     }
 
-    /// A caller with longer to wait than a failed check had does not take its failure. It does
+    /// A caller with a longer timeout than a failed check had does not take its failure. It does
     /// take a success.
     #[test]
-    fn a_failed_check_is_not_shared_with_a_later_deadline() {
+    fn a_failed_check_is_not_shared_with_a_longer_timeout() {
         let started = Instant::now();
         let before = started - Duration::from_secs(1);
         let failed = check(started, Err("timed out".to_string()));
-        assert!(failed.answers(started, after(started, 1), before, MAX_AGE));
-        assert!(!failed.answers(started, after(started, 120), before, MAX_AGE));
+        assert!(failed.answers(started, Duration::from_secs(1), before, MAX_AGE));
+        assert!(!failed.answers(started, TWO_MINUTES, before, MAX_AGE));
         let passed = check(started, Ok(None));
-        assert!(passed.answers(started, after(started, 120), before, MAX_AGE));
+        assert!(passed.answers(started, TWO_MINUTES, before, MAX_AGE));
     }
 }
