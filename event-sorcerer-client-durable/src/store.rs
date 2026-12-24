@@ -564,7 +564,12 @@ fn decode_subscription(bytes: &[u8]) -> Result<JournalSubscription, DurableError
             until,
             length: value["length"].as_u64(),
             // A record written before the field existed did not ask.
-            expiries: value["expiries"].as_bool().unwrap_or(false),
+            expiries: match &value["expiries"] {
+                serde_json::Value::Null => false,
+                asked => asked
+                    .as_bool()
+                    .ok_or_else(|| corrupt("expiries is not a boolean"))?,
+            },
         },
     })
 }

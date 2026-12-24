@@ -1446,11 +1446,25 @@ async fn a_subscription_that_asks_hears_of_an_event_that_expires() {
     assert_event(&receive(&mut asking).await, "asking", &expiring);
     assert_event(&receive(&mut silent).await, "silent", &expiring);
 
+    // Its `since` is past both events, and it may be sent only one.
+    let mut bounded = server.connect().await;
+    let since = indexes[1].to_string();
+    let mut meta = events("bounded");
+    meta.push(("es-meta-expiries", "true"));
+    meta.push(("es-meta-since", &since));
+    meta.push(("es-meta-length", "1"));
+    subscribe(&mut bounded, &meta).await;
+    assert_eq!(op(&receive(&mut bounded).await), "caught-up");
+
     tokio::time::sleep(Duration::from_millis(400)).await;
     TtlManager::new(server.nodes[0].clone())
         .run_once()
         .await
         .expect("ttl pass");
+
+    let notice = receive(&mut bounded).await;
+    assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
+    assert_eq!(header(&notice, bundle::ES_ID), expiring);
 
     let notice = receive(&mut asking).await;
     assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
@@ -1460,18 +1474,23 @@ async fn a_subscription_that_asks_hears_of_an_event_that_expires() {
     assert_eq!(header(&notice, "es-meta-log-index"), indexes[1].to_string());
     assert_eq!(header(&notice, "es-meta-part"), "0");
 
-    // It was sent no event, and is told of both.
+    // `wide` was sent neither event, because its query matches nothing, but it is told that
+    // both expired.
     for expired in [&other, &expiring] {
         let notice = receive(&mut wide).await;
         assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
         assert_eq!(header(&notice, bundle::ES_ID), expired.as_str());
     }
 
-    // Each connection's next document is the next event, so neither was sent anything else.
+    // The next document of `asking` and of `silent` is the next event, so neither was sent
+    // anything else.
     let next = Uuid::now_v7().to_string();
     server.publish("orders", &next, "kept").await;
     assert_event(&receive(&mut asking).await, "asking", &next);
     assert_event(&receive(&mut silent).await, "silent", &next);
+    // The notice did not count against its length.
+    assert_event(&receive(&mut bounded).await, "bounded", &next);
+    assert_eq!(op(&receive(&mut bounded).await), "end");
 }
 
 /// A row that passes its type's TTL is sent as an ordinary delete when a TTL chunk runs, with

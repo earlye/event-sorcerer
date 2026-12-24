@@ -113,7 +113,7 @@ pub fn is_ack_kind(kind: &str) -> bool {
 }
 
 /// The kind prefix of the WebSocket's subscription control documents (`caught-up`,
-/// `current-rows`, `end` and `error`), which a client sees as events of kind
+/// `current-rows`, `end`, `error` and `event-expired`), which a client sees as events of kind
 /// `es.subscription.caught-up` and so on. Gate 1 rejects every published part whose kind starts
 /// with it ([`crate::validate::gate_one`]), so that no logged event can pass for one.
 pub const SUBSCRIPTION_KIND_PREFIX: &str = "es.subscription.";

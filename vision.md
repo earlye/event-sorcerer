@@ -2349,7 +2349,8 @@ subscription) names the consumer it reads as, and `es-meta-since`
   body, for one `es-meta-req`), `caught-up`, `end`, and `error`, which
   carries `es-meta-code` and a text message and ends only the
   subscription or request it names. On a projection subscription it
-  also sends `current-rows` before each pass of the current rows.
+  also sends `current-rows` before each pass of the current rows, and
+  `event-expired` to an events subscription that asked for it.
 
 ### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event
 

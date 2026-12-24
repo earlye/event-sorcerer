@@ -50,6 +50,7 @@
 //!   publisher set none); then `es-meta-log-index`, `es-meta-part`, `es-meta-ingested-at`,
 //!   `es-meta-delete-after` (absent when the event is never evicted) and `es-meta-sub`; then the
 //!   event's body.
+//! - `event-expired`, to an `events` subscription that asked for it; see "Expiry notices".
 //! - `published`, with `es-meta-req` and `es-meta-group`, whose `Content-Type` and body are those
 //!   of the `POST /events/v1/{group}` response. It also carries `es-meta-leader` and
 //!   `es-meta-voters`, the origins of the advertised base URLs of the group's leader (absent while none is
@@ -123,9 +124,9 @@
 //! An `events` subscription with `es-meta-expiries: true` is also told when an event of its
 //! topic, or of any topic in the group, expires. Each expired event is one document:
 //! `es-meta-op: event-expired`, `es-meta-sub`, the event's `es-id` and `es-topic`, and
-//! `es-meta-log-index` and `es-meta-part`, the event's own position. It is sent for an event that
-//! was live until a TTL chunk, whether the chunk left a tombstone or deleted it (`PT0S`), and not
-//! when an old tombstone is removed.
+//! `es-meta-log-index` and `es-meta-part`, the event's own position. It is sent when a TTL chunk
+//! expires an event, whether the chunk leaves a tombstone or, on a topic whose `tombstoneTtl` is
+//! `PT0S`, deletes the event. Removing an old tombstone later sends nothing.
 //!
 //! The notice is best-effort and is never recorded
 //! (`docs/adr/0031-event-expiry-notices-are-ephemeral.md`). Each member tells its own
@@ -144,8 +145,7 @@
 //! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
 //! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
 //! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`, and so is
-//! `es-meta-expiries`. The
-//! server attaches the subscription to the group's live feed of applied projection writes first,
+//! `es-meta-expiries`. The server attaches the subscription to the group's live feed of applied projection writes first,
 //! then sends `current-rows`, then the current rows in `es-id` order, a page at a time. After
 //! each page it sends the writes that the feed holds for rows already sent, and drops those for
 //! rows still to come, which a later page reads. Then it sends `caught-up`, then each write as it is applied. A row or an upsert is
@@ -843,10 +843,9 @@ impl Connection {
             Some(Until::Index(_)) | None => None,
         };
         self.watch(&node);
-        let expiries = expiries.then(|| node.event_expiries());
         self.subs.push(Subscription {
             id: id.to_string(),
-            expiries,
+            expiries: expiries.then(|| node.event_expiries()),
             node,
             stage,
             until: range.until,
@@ -1134,6 +1133,34 @@ impl Connection {
     }
 }
 
+/// The notices of the next batch of expired events that `feed` holds, leaving out topics other
+/// than `topic`. One batch for each step, so that a backlog does not pile up in one reply.
+fn next_expiries(
+    feed: &mut broadcast::Receiver<Arc<[ExpiredEvent]>>,
+    sub: &str,
+    group: GroupId,
+    topic: Option<&str>,
+) -> Vec<Vec<u8>> {
+    loop {
+        match feed.try_recv() {
+            Ok(batch) => {
+                return batch
+                    .iter()
+                    .filter(|event| topic.is_none_or(|topic| topic == event.topic))
+                    .map(|event| expired_document(sub, event))
+                    .collect();
+            }
+            Err(TryRecvError::Lagged(missed)) => tracing::info!(
+                subscription = %sub,
+                group = %group,
+                missed,
+                "subscription fell behind the expiry feed; those notices are lost"
+            ),
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return Vec::new(),
+        }
+    }
+}
+
 struct Subscription {
     id: String,
     node: Arc<EventSorcererNode>,
@@ -1308,32 +1335,11 @@ impl Subscription {
         (out, false)
     }
 
-    /// Appends the notices of the next batch of expired events that the feed holds, leaving out
-    /// other topics. One batch for each step, so that a backlog does not pile up in one reply.
+    /// Appends what [`next_expiries`] finds in the subscription's feed, if it has one.
     fn send_expiries(&mut self, out: &mut Vec<Vec<u8>>) {
-        let Some(feed) = self.expiries.as_mut() else {
-            return;
-        };
-        loop {
-            match feed.try_recv() {
-                Ok(batch) => {
-                    let topic = self.stage.topic();
-                    out.extend(
-                        batch
-                            .iter()
-                            .filter(|event| topic.is_none_or(|topic| topic == event.topic))
-                            .map(|event| expired_document(&self.id, event)),
-                    );
-                    return;
-                }
-                Err(TryRecvError::Lagged(missed)) => tracing::info!(
-                    subscription = %self.id,
-                    group = %self.node.group_id,
-                    missed,
-                    "subscription fell behind the expiry feed; those notices are lost"
-                ),
-                Err(TryRecvError::Empty | TryRecvError::Closed) => return,
-            }
+        if let Some(feed) = self.expiries.as_mut() {
+            let group = self.node.group_id;
+            out.extend(next_expiries(feed, &self.id, group, self.stage.topic()));
         }
     }
 
@@ -2070,6 +2076,34 @@ mod tests {
         RowPhase::Rows {
             after: after.map(str::to_string),
         }
+    }
+
+    /// A lagged feed carries on with what it still holds, one batch at a time, and only the
+    /// subscription's topic is sent.
+    #[test]
+    fn expiry_notices_survive_lag_and_leave_out_other_topics() {
+        let expired = |id: &str, topic: &str| ExpiredEvent {
+            id: id.to_string(),
+            topic: topic.to_string(),
+            log_index: 1,
+            part: 0,
+        };
+        let (sender, mut feed) = broadcast::channel::<Arc<[ExpiredEvent]>>(2);
+        for batch in [
+            expired("dropped", "orders"),
+            expired("other", "other"),
+            expired("kept", "orders"),
+        ] {
+            sender.send(vec![batch].into()).expect("a receiver");
+        }
+        let mut next = || next_expiries(&mut feed, "s", GroupId::nil(), Some("orders"));
+
+        assert!(next().is_empty());
+        assert_eq!(
+            next(),
+            vec![expired_document("s", &expired("kept", "orders"))]
+        );
+        assert!(next().is_empty());
     }
 
     /// Before the first page, no row has been sent; after a page, every row up to and including

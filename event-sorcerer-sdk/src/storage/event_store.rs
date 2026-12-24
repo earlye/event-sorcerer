@@ -1611,8 +1611,8 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// written yet, so the ranges of expired events stored at that index are returned rather than
 /// shredded here; see [`shred_doomed`].
 ///
-/// Also returns each event that was live until this chunk, whether it is now a tombstone or
-/// deleted, in position order, for the expiry notice
+/// Also returns each event that this chunk expired, whether it is now a tombstone or deleted,
+/// in position order, for the expiry notice
 /// (`docs/adr/0031-event-expiry-notices-are-ephemeral.md`).
 ///
 /// A projection TTL chunk works the same way on a projection table, through
@@ -2570,13 +2570,13 @@ mod tests {
             .collect()
     }
 
-    /// A chunk returns an event that was live until then, whether it leaves a tombstone or is
-    /// deleted, and returns nothing when it later removes the tombstone.
+    /// A chunk returns each event that it expires, whether the event is left as a tombstone or
+    /// deleted. A later chunk that removes the tombstone returns nothing.
     #[test]
     fn a_chunk_returns_each_event_once_when_it_stops_being_live() {
         let db = store_with(&[]);
         let tx = db.blocking_begin().expect("begin");
-        for (part, id, topic) in [(0, "deleted", "none"), (1, "tombstoned", "kept")] {
+        for (part, id, topic) in [(0, "tombstoned", "kept"), (1, "deleted", "none")] {
             let event = EventRow {
                 id: id.to_string(),
                 log_index: 1,
@@ -2626,8 +2626,8 @@ mod tests {
         assert_eq!(
             announced,
             vec![
-                expired("deleted", "none", 0),
-                expired("tombstoned", "kept", 1),
+                expired("tombstoned", "kept", 0),
+                expired("deleted", "none", 1),
             ]
         );
         assert_eq!(rows(), vec!["tombstoned"]);

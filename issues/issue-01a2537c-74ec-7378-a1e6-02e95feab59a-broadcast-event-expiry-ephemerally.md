@@ -25,10 +25,12 @@ Recorded in `docs/adr/0031-event-expiry-notices-are-ephemeral.md`.
   cover its topic, or the whole group, and ignore `es-meta-query`.
 - One `es-meta-op: event-expired` document for each expired event, with
   `es-meta-sub`, `es-id`, `es-topic`, `es-meta-log-index` and `es-meta-part`.
-- Only events that were live until the chunk are announced, including `PT0S`
-  events that are deleted without a tombstone.
+- Only events that were live until the chunk are announced, including events
+  that are deleted without a tombstone because their topic's `tombstoneTtl` is
+  `PT0S`.
 - The Rust client SDK gets an opt-in and `MetaEvent::EventExpired`. The
-  apprentices neither opt in nor remove events from their windows.
+  apprentices never opt in by themselves and never remove events from
+  their windows.
 
 ## Relevant files
 
@@ -48,5 +50,5 @@ Recorded in `docs/adr/0031-event-expiry-notices-are-ephemeral.md`.
 
 - Q: Is it acceptable that an offline subscriber never hears about the expiry? — A: Yes. The notice is not recorded and is not replayed on resume.
 - Q: How does a subscriber say that it cares? — A: With an opt-in flag on an `events` subscription. The notices cover the same topic, or the whole group, as the subscription. They ignore `es-meta-query`, because an expired event's headers and body are gone once the chunk is applied.
-- Q: What does the message contain? — A: One `es-meta-op: event-expired` message per expired event, with `es-meta-sub`, `es-id`, `es-topic`, `es-meta-log-index` and `es-meta-part` (the original position of the event). The log index of the TTL chunk is left out. Only events that were live until this chunk are announced, including `PT0S` events that are deleted without a tombstone.
-- Q: How much should the Rust client SDK expose? — A: An opt-in on event subscriptions and a `MetaEvent::EventExpired { id, topic, index, part }` variant. The apprentices neither opt in nor remove events from their windows.
+- Q: What does the message contain? — A: One `es-meta-op: event-expired` message per expired event, with `es-meta-sub`, `es-id`, `es-topic`, `es-meta-log-index` and `es-meta-part` (the original position of the event). The log index of the TTL chunk is left out. Only events that were live until this chunk are announced, including events that are deleted without a tombstone because their topic's `tombstoneTtl` is `PT0S`.
+- Q: How much should the Rust client SDK expose? — A: An opt-in on event subscriptions and a `MetaEvent::EventExpired { id, topic, index, part }` variant. The apprentices never opt in by themselves and never remove events from their windows.

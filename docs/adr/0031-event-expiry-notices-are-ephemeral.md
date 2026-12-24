@@ -47,10 +47,12 @@ it, but the announcement would then need a TTL of its own.
 ## Consequences
 
 A client cannot keep an accurate copy of a topic from these notices
-alone. A client that must drop expired data can estimate the time from
-`es-meta-delete-after`, which a TTL recalculation can make wrong. The
-Apprentices of the client SDK neither ask for notices nor remove events
-from their windows because of one.
+alone. A client that must drop expired data can estimate when each event
+expires from its `es-meta-delete-after`, but a TTL recalculation can change
+that time.
+
+The apprentices of the client SDK never set `expiries` themselves, and they
+ignore meta events, so a notice never removes an event from a window.
 
 Projection rows are different: their expiry is stored as a tombstone
 and reaches subscribers as `projection-entry.deleted` (ADR 0018).
