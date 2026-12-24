@@ -432,7 +432,7 @@ pub(super) fn parse_range(query: &RangeQuery) -> Result<EventRange, String> {
     })
 }
 
-fn parse_count(name: &str, value: &str) -> Result<u64, String> {
+pub(super) fn parse_count(name: &str, value: &str) -> Result<u64, String> {
     value
         .parse()
         .map_err(|_| format!("{name} must be a non-negative integer, got {value:?}"))

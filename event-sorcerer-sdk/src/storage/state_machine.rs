@@ -42,6 +42,9 @@ use tokio::sync::broadcast;
 
 use crate::bundle::Bundle;
 use crate::storage::archive;
+use crate::storage::archive::read_pending_scrub;
+use crate::storage::archive::PendingScrub;
+use crate::storage::archive::PendingScrubCursor;
 use crate::storage::archive::SweepReport;
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
@@ -508,6 +511,17 @@ impl StateMachineStore {
     pub(crate) async fn residue(&self) -> anyhow::Result<Residue> {
         let conn = self.db.read().await?;
         Ok(read_residue(&conn).map_err(unbox)?)
+    }
+
+    /// This member's `es_pending_scrub`; see [`read_pending_scrub`]. The read guard is held
+    /// across both of its statements, so the totals and the page agree.
+    pub(crate) async fn pending_scrub(
+        &self,
+        after: Option<PendingScrubCursor>,
+        length: Option<u64>,
+    ) -> anyhow::Result<PendingScrub> {
+        let conn = self.db.read().await?;
+        Ok(read_pending_scrub(&conn, after, length)?)
     }
 
     /// Records `staged` as this member's staging, without staging any events.

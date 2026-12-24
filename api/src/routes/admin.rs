@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::body::Bytes;
+use axum::extract::Query;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::header::LOCATION;
 use axum::http::HeaderMap;
@@ -16,6 +17,8 @@ use axum::Router;
 use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::node::EvictionCleanup;
 use event_sorcerer_sdk::node::LearnersBehind;
+use event_sorcerer_sdk::node::PendingScrub;
+use event_sorcerer_sdk::node::PendingScrubCursor;
 use event_sorcerer_sdk::node::ReplicationNotStarted;
 use event_sorcerer_sdk::types::AppResponse;
 use event_sorcerer_sdk::types::GroupId;
@@ -33,6 +36,7 @@ use uuid::Uuid;
 
 use super::events::submission_error;
 use super::message_from_request;
+use super::topics::parse_count;
 use super::GroupNode;
 use super::Groups;
 use crate::PeerMetricsError;
@@ -56,6 +60,7 @@ pub fn router() -> Router<Groups> {
         )
         .route("/cluster/:group/metrics", get(metrics))
         .route("/cluster/:group/eviction-cleanup", get(eviction_cleanup))
+        .route("/cluster/:group/pending-scrub", get(pending_scrub))
 }
 
 #[derive(Serialize)]
@@ -507,6 +512,46 @@ async fn eviction_cleanup(
         tracing::warn!(group = %node.group_id, error = %message, "eviction-cleanup failed");
         (StatusCode::INTERNAL_SERVER_ERROR, message)
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingScrubQuery {
+    after: Option<String>,
+    length: Option<String>,
+}
+
+/// The purge scrubs that this member still owes (`EventSorcererNode::pending_scrub`): `total_rows`
+/// and `bytes_owed` over the whole of `es_pending_scrub`, and one page of `rows`, oldest log
+/// index first. `length` is the page length, 50 when absent. `next` is the `after` that reads the
+/// following page, or `null` when this page is the last or is empty. Each member answers for
+/// itself. A `length` or `after` that does not parse, and any other
+/// query parameter, is a 400.
+async fn pending_scrub(
+    GroupNode(node): GroupNode,
+    Query(query): Query<PendingScrubQuery>,
+) -> Result<Json<PendingScrub>, (StatusCode, String)> {
+    let bad_request = |e: String| (StatusCode::BAD_REQUEST, e);
+    let after = query
+        .after
+        .as_deref()
+        .map(str::parse::<PendingScrubCursor>)
+        .transpose()
+        .map_err(|e| bad_request(format!("after: {e}")))?;
+    let length = query
+        .length
+        .as_deref()
+        .map(|v| parse_count("length", v))
+        .transpose()
+        .map_err(bad_request)?;
+    node.pending_scrub(after, length)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            let message = format!("{e:#}");
+            tracing::warn!(group = %node.group_id, error = %message, "pending-scrub failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, message)
+        })
 }
 
 #[cfg(test)]

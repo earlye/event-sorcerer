@@ -5769,3 +5769,35 @@ async fn bypassed_writes_reach_every_member(ports: [u16; 3], consensus: &str) {
         node.kill().await;
     }
 }
+
+/// `GET /cluster/{group}/pending-scrub` answers for the member asked, and refuses a `length` or an
+/// `after` that does not parse, and a parameter that it does not know. The table is empty here, so
+/// this does not show that `length` and `after` select rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pending_scrub_route_answers_and_refuses_bad_queries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = spawn_single_member(19981, dir.path(), None).await;
+    let url = format!("http://{}/cluster/{GROUP}/pending-scrub", node.addr);
+
+    for query in ["", "?length=3&after=1:1"] {
+        let report: serde_json::Value = reqwest::get(format!("{url}{query}"))
+            .await
+            .expect("http pending-scrub")
+            .json()
+            .await
+            .expect("decode pending-scrub");
+        assert_eq!(
+            report,
+            serde_json::json!({"total_rows": 0, "bytes_owed": 0, "rows": [], "next": null}),
+            "{query}"
+        );
+    }
+    for query in ["?length=-1", "?length=many", "?after=here", "?limit=5"] {
+        let status = reqwest::get(format!("{url}{query}"))
+            .await
+            .expect("http pending-scrub")
+            .status();
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{query}");
+    }
+    node.kill().await;
+}

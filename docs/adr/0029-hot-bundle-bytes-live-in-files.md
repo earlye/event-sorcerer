@@ -158,7 +158,6 @@ case of a column.
   no migration, because nothing is deployed (the same stance as
   ADR 0026, decision 7). It has `es_archive_shreds` and an `es_bundles`
   with a `bytes` column.
-- **`es_pending_scrub` is where an admin UI will read the backlog of
-  purges** that have not reached the files.
-  `issues/issue-01a27d32-331b-765c-9952-495119eae23c-admin-read-es-pending-scrub.md`
-  adds that read.
+- **The backlog of purges that have not reached the files is in
+  `es_pending_scrub`.** Read it one member at a time, with
+  `node.pending_scrub()` in the SDK or `GET /cluster/{group}/pending-scrub`.
