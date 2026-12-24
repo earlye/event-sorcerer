@@ -49,3 +49,4 @@ carries one.
 ### 2026-12-23
 
 - Q: Is it acceptable that an offline subscriber never hears about the expiry? — A: Yes. The notice is not recorded and is not replayed on resume.
+- Q: How does a subscriber say that it cares? — A: With an opt-in flag on an `events` subscription. The notices cover the same topic, or the whole group, as the subscription. They ignore `es-meta-query`, because an expired event's headers and body are gone once the chunk is applied.
