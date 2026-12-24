@@ -82,12 +82,18 @@
 //!
 //! The `es-read-mode` request header asks for more: `local` (the default), `near-linear-redirect`,
 //! `linear-redirect` or `linear-catchup` (`event_sorcerer_wire::read::ReadMode`,
-//! `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). The member checks
-//! the leader, and waits to catch up, before it reads anything. A redirect is a 307 whose
-//! `Location` is the same path and query on the leader. When no leader is known, no quorum
-//! answers, or the member does not catch up within `es-read-catchup-timeout` (an ISO 8601
-//! duration from `PT1S` to `PT120S`, `PT5S` by default), the answer is a 503, never a local one.
-//! A bad value in one of the headers is a 400.
+//! `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). In every mode but
+//! `local`, the member checks the leader, and waits to catch up, before it reads anything, with
+//! two exceptions for a follower: in `linear-redirect` it redirects at once, and in
+//! `near-linear-redirect` it redirects rather than wait when it is behind. A redirect is a 307
+//! whose `Location` is the same path and query on the leader.
+//!
+//! When the leader check fails, because no leader is known or no quorum answers, the answer in
+//! `linear-catchup` is a 503. In the two redirect modes it is a 307 if another member is known to
+//! lead, and otherwise a 503. A member that waits and does not catch up within
+//! `es-read-catchup-timeout` (an ISO 8601 duration from `PT1S` to `PT120S`, `PT5S` by default)
+//! answers 503. No mode but `local` ever falls back to a local answer. A bad value in one of the
+//! headers is a 400.
 //!
 //! These modes promise linearizability for writes through consensus only. A follower can lack a
 //! bypassed row in any mode.

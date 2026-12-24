@@ -75,6 +75,6 @@ pub const OP_ERROR: &str = "error";
 /// subscribes again on a new connection to [`LOCATION`].
 pub const OP_REDIRECT: &str = "redirect";
 
-/// On an [`OP_REDIRECT`] document: the URL of the leader's WebSocket, such as
+/// The `location` of an [`OP_REDIRECT`] document is the URL of the leader's WebSocket, such as
 /// `http://host:8080/ws/v1`.
 pub const LOCATION: &str = "location";

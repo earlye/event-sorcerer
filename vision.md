@@ -794,8 +794,8 @@ lose.
 
 A client that needs more sends the `es-read-mode` request header
 (`local`, `near-linear-redirect`, `linear-redirect`,
-`linear-catchup`; `CONTEXT.md#read-mode`, ADR 0031). The `linear-*`
-and `near-linear-*` modes cover writes through consensus only, so a
+`linear-catchup`; `CONTEXT.md#read-mode`, ADR 0031). Every mode but
+`local` covers writes through consensus only, so a
 follower can lack a bypassed row in any mode.
 
 **Every topic has exactly one authoritative writer: a group.**

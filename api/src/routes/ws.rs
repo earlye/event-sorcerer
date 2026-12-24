@@ -228,7 +228,9 @@
 //! `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). In every mode but
 //! `local`, the member checks the leader, and waits to catch up, before it reads anything for the
 //! subscription, on a task of its own, so that the connection's other work goes on. The check and
-//! the wait take at most `es-read-catchup-timeout` (`PT1S` to `PT120S`, `PT5S` by default).
+//! the wait take at most `es-read-catchup-timeout` (`PT1S` to `PT120S`, `PT5S` by default). A
+//! follower has two exceptions: in `linear-redirect` it redirects at once, and in
+//! `near-linear-redirect` it redirects rather than wait when it is behind.
 //!
 //! It repeats the check whenever the subscription has been silent for `es-read-idle-check`
 //! (`PT1S` to `PT120S`, `PT30S` by default). The subscriptions of a group share a successful
@@ -238,15 +240,16 @@
 //! write through consensus does: a cut-off member can still send bypassed writes and current
 //! rows.
 //!
-//! A check that does not pass ends the subscription, in one of two ways. A `redirect` document
-//! has in `location` the URL of the leader's WebSocket, such as `http://host:8080/ws/v1`; the
-//! client opens a new connection there and subscribes again, from the last event that it
-//! received. Otherwise, when no leader is known, no quorum answers, or the member does not catch
-//! up in time, an `error` of code `unavailable` carries `es-meta-group`, `es-meta-leader` and
-//! `es-meta-voters`. Which of the two a mode gives follows the HTTP reads
-//! (`super::topics`): `linear-redirect` redirects from any member that is not the leader,
-//! `near-linear-redirect` redirects a member that is behind, and `linear-catchup` never
-//! redirects.
+//! A check that does not pass ends the subscription with a `redirect` or with an `error`. The
+//! `location` of a `redirect` document is the URL of the leader's WebSocket, such as
+//! `http://host:8080/ws/v1`; the client opens a new connection there and subscribes again, from
+//! the last event that it received. An `error` of code `unavailable` carries `es-meta-group`,
+//! `es-meta-leader` and `es-meta-voters`.
+//!
+//! When the leader check fails, because no leader is known or no quorum answers,
+//! `linear-catchup` gives the `error`. The two redirect modes give the `redirect` if another
+//! member is known to lead, and otherwise the `error`. A follower also gives the `redirect` in
+//! the two cases above, and a member that waits and does not catch up in time gives the `error`.
 //!
 //! These modes promise linearizability for writes through consensus only. A follower can lack a
 //! bypassed row in any mode.
@@ -721,21 +724,22 @@ impl ReadWatch {
             .then(|| self.silent_since() + self.options.idle_check)
     }
 
-    /// Takes the result of the check `token`, if that is the one running here.
+    /// Takes the result of the check `token`, if that is the one running here. Returns why the
+    /// subscription has to end, if that check did not pass.
     fn settle(
         &mut self,
         token: u64,
         outcome: &Result<Instant, ReadRefusal>,
-    ) -> Option<Result<(), ReadRefusal>> {
+    ) -> Option<ReadRefusal> {
         self.check.as_ref().filter(|check| check.token == token)?;
         self.check = None;
-        Some(match outcome {
+        match outcome {
             Ok(confirmed) => {
                 self.confirmed = *confirmed;
-                Ok(())
+                None
             }
-            Err(refusal) => Err(refusal.clone()),
-        })
+            Err(refusal) => Some(refusal.clone()),
+        }
     }
 }
 
@@ -1108,7 +1112,7 @@ impl Connection {
                 .read
                 .as_mut()
                 .and_then(|read| read.settle(token, &outcome));
-            let Some(Err(refusal)) = settled else {
+            let Some(refusal) = settled else {
                 return true;
             };
             out.push(refusal_document(&sub.id, &sub.node, refusal));
@@ -1119,7 +1123,7 @@ impl Connection {
                 .read
                 .as_mut()
                 .and_then(|read| read.settle(token, &outcome));
-            let Some(Err(refusal)) = settled else {
+            let Some(refusal) = settled else {
                 return true;
             };
             out.push(refusal_document(&sub.rows.id, &sub.node, refusal));
@@ -2159,7 +2163,7 @@ fn refusal_document(sub: &str, node: &EventSorcererNode, refusal: ReadRefusal) -
                 }
                 return text_document(meta, "this subscription is served by the leader");
             }
-            None => "no URL can be built for the leader".to_string(),
+            None => "cannot build the leader's URL".to_string(),
         },
     };
     tracing::info!(subscription = %sub, group = %node.group_id, why, "subscription unavailable");

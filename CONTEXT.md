@@ -321,8 +321,8 @@ read: `near-linear-redirect` answers from the serving member if it has
 applied the leader's read position and otherwise redirects to the
 leader, `linear-redirect` has a follower redirect at once, and
 `linear-catchup` waits until the serving member has applied that
-position. They never fall back to a local answer. They promise this
-for writes through consensus only: a follower can lack the row of a
+position. They never fall back to a local answer. They promise
+linearizability for writes through consensus only: a follower can lack the row of a
 **Bypassed write** in any mode. A subscription in one of them repeats
 the check when it has been silent for `es-read-idle-check`.
 _Avoid_: "consistency level" (the header and the code say read mode)

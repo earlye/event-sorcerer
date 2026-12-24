@@ -4,7 +4,7 @@ All four read modes (`local`, `near-linear-redirect`,
 `linear-redirect`, `linear-catchup`) apply to HTTP topic reads and to
 WebSocket subscriptions. A WebSocket redirect is a response document
 with a `Location:` header, which the client follows by opening a new
-connection. A `linear-*` subscription also repeats the leader check
+connection. A subscription in any mode but `local` also repeats the leader check
 whenever its topic has been silent for `es-read-idle-check` (default
 `PT30S`, `PT1S` to `PT120S`), so that a stream served by a cut-off
 member does not stall without anyone noticing.
@@ -13,8 +13,8 @@ Settled while grilling
 `issues/resolved/resolved-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`
 (2026-12-23).
 
-The modes promise this for writes through consensus only. A follower
-can lack a bypassed row in any mode (ADR 0030 decision 5).
+Every mode but `local` promises linearizability for writes through
+consensus only. A follower can lack a bypassed row in any mode (ADR 0030 decision 5).
 
 ## Considered Options
 

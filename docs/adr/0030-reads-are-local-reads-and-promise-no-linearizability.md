@@ -47,17 +47,16 @@ reads during faults, we had to decide which reads promise what.
    publishes events through consensus only, so it does not exercise
    this.
 6. **Stronger reads are a separate feature.** An `es-read-mode` request
-   header will choose `local`, `near-linear-redirect`,
-   `linear-redirect` or `linear-catchup`
-   (`issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
-   It has shipped since this decision: see
-   `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`.
-   A read without the header is still a local read.
+   header chooses `local`, `near-linear-redirect`, `linear-redirect` or
+   `linear-catchup`
+   (`docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`,
+   from `issues/issue-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
+   A read without the header is a local read.
 7. **The Jepsen test checks only these promises.** It reads during
    partitions, pauses and kills, and asserts decision 3 and
    decision 4. It does not use Elle or Knossos, because there is no
    linearizability claim to check. A later issue adds a
-   linearizability check for the `linear-*` modes once they ship.
+   linearizability check for the read modes other than `local`.
    Clock skew stays with its own issue.
 
 A check that asserts more than these promises and fails is a test bug,

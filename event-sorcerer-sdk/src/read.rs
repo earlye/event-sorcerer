@@ -31,20 +31,36 @@ pub enum ReadRefusal {
 pub(crate) struct LeaderCheck {
     started: Instant,
     finished: Instant,
+    /// When the check had to be done by. A failure says nothing about a later deadline.
+    deadline: Instant,
     /// The leader's read position, or why it could not be had.
     position: Result<Option<u64>, String>,
 }
 
 impl LeaderCheck {
-    /// Whether a caller that arrived at `arrived`, silent since `silent_since`, can take this
-    /// result: it was still running as the caller arrived, or it succeeded, started after the
-    /// silence began and started less than `max_age` ago. A check from before the silence says
-    /// nothing about it, and taking one would let a cut-off member go unnoticed for longer.
-    fn answers(&self, arrived: Instant, silent_since: Instant, max_age: Duration) -> bool {
-        let recent = self.position.is_ok()
-            && self.started > silent_since
-            && self.started.elapsed() < max_age;
-        recent || self.finished >= arrived
+    /// Whether a caller that arrived at `arrived`, has to be done by `deadline` and has been
+    /// silent since `silent_since` can take this result.
+    ///
+    /// A success can be taken if the check was still running as the caller arrived, or if it
+    /// started after the silence began and less than `max_age` ago. A check from before the
+    /// silence says nothing about it, and taking one would let a cut-off member go unnoticed for
+    /// longer. A failure can be taken only if the check was still running as the caller arrived
+    /// and had at least as long as the caller has, so that a short `es-read-catchup-timeout`
+    /// does not end the subscription of a caller with a longer one.
+    fn answers(
+        &self,
+        arrived: Instant,
+        deadline: Instant,
+        silent_since: Instant,
+        max_age: Duration,
+    ) -> bool {
+        let ran_alongside = self.finished >= arrived;
+        match self.position {
+            Ok(_) => {
+                ran_alongside || (self.started > silent_since && self.started.elapsed() < max_age)
+            }
+            Err(_) => ran_alongside && deadline <= self.deadline,
+        }
     }
 }
 
@@ -138,17 +154,19 @@ impl EventSorcererNode {
         timeout: Duration,
     ) -> LeaderCheck {
         let arrived = Instant::now();
+        let deadline = arrived + timeout;
         let Ok(mut last) = tokio::time::timeout(timeout, self.leader_check.lock()).await else {
             return LeaderCheck {
                 started: arrived,
                 finished: Instant::now(),
+                deadline,
                 position: Err(format!(
                     "the leader check did not finish within {timeout:?}"
                 )),
             };
         };
         if let Some(check) = last.as_ref() {
-            if check.answers(arrived, silent_since, max_age) {
+            if check.answers(arrived, deadline, silent_since, max_age) {
                 return check.clone();
             }
         }
@@ -159,6 +177,7 @@ impl EventSorcererNode {
         let check = LeaderCheck {
             started,
             finished: Instant::now(),
+            deadline,
             position,
         };
         *last = Some(check.clone());
@@ -174,31 +193,48 @@ impl EventSorcererNode {
     ) -> Result<(), ReadRefusal> {
         let position = match position {
             Ok(position) => position,
-            Err(why) if mode == ReadMode::LinearCatchup => {
-                return Err(ReadRefusal::Unavailable(why))
+            Err(why) => {
+                // Logged here because a redirect does not carry the reason.
+                tracing::warn!(
+                    group = %self.group_id,
+                    mode = mode.as_str(),
+                    why,
+                    "the leader check of a read failed"
+                );
+                return Err(match mode {
+                    ReadMode::LinearCatchup => ReadRefusal::Unavailable(why),
+                    // A redirecting mode sends the client on when another member now leads.
+                    _ => self.redirect_or(why),
+                });
             }
-            // A redirecting mode sends the client on when another member now leads.
-            Err(why) => return Err(self.redirect_or(why)),
+        };
+        // A leader with nothing committed gives no position, so there is nothing to wait for.
+        let Some(position) = position else {
+            return Ok(());
         };
         let metrics = self.metrics();
-        if metrics.last_applied.map(|log_id| log_id.index) >= position {
+        if metrics
+            .last_applied
+            .is_some_and(|applied| applied.index >= position)
+        {
             return Ok(());
         }
         // The leader has nowhere to redirect to, so it waits in every mode.
         if mode == ReadMode::NearLinearRedirect && !metrics.state.is_leader() {
             return Err(self.redirect_or(format!(
-                "this member has not applied the leader's read position {position:?}"
+                "this member has not applied log index {position}, the leader's read position"
             )));
         }
         let wait = deadline.saturating_duration_since(Instant::now());
         self.raft
             .wait(Some(wait))
-            .applied_index_at_least(position, "es-read-mode")
+            .applied_index_at_least(Some(position), "es-read-mode")
             .await
             .map(drop)
             .map_err(|e| {
                 ReadRefusal::Unavailable(format!(
-                    "this member did not apply the leader's read position {position:?} in time: {e}"
+                    "this member did not apply log index {position}, the leader's read position, \
+                     in time: {e}"
                 ))
             })
     }
@@ -228,11 +264,12 @@ mod tests {
         start + Duration::from_secs(seconds)
     }
 
-    /// A check that started at `start` and took one second.
+    /// A check that started at `start`, had five seconds and took one.
     fn check(start: Instant, position: Result<Option<u64>, String>) -> LeaderCheck {
         LeaderCheck {
             started: start,
             finished: after(start, 1),
+            deadline: after(start, 5),
             position,
         }
     }
@@ -245,10 +282,11 @@ mod tests {
         let started = after(before, 1);
         let arrived = after(started, 10);
         let passed = check(started, Ok(None));
-        assert!(passed.answers(arrived, before, MAX_AGE));
-        assert!(!passed.answers(arrived, started, MAX_AGE));
-        assert!(!passed.answers(arrived, after(started, 5), MAX_AGE));
-        assert!(!passed.answers(arrived, before, Duration::from_secs(5)));
+        let deadline = after(arrived, 120);
+        assert!(passed.answers(arrived, deadline, before, MAX_AGE));
+        assert!(!passed.answers(arrived, deadline, started, MAX_AGE));
+        assert!(!passed.answers(arrived, deadline, after(started, 5), MAX_AGE));
+        assert!(!passed.answers(arrived, deadline, before, Duration::from_secs(5)));
     }
 
     /// A failed check is shared only with callers that arrived while it was running.
@@ -257,7 +295,21 @@ mod tests {
         let started = Instant::now();
         let before = started - Duration::from_secs(1);
         let failed = check(started, Err("no quorum".to_string()));
-        assert!(failed.answers(started, before, MAX_AGE));
-        assert!(!failed.answers(after(started, 2), before, MAX_AGE));
+        let deadline = after(started, 5);
+        assert!(failed.answers(started, deadline, before, MAX_AGE));
+        assert!(!failed.answers(after(started, 2), deadline, before, MAX_AGE));
+    }
+
+    /// A caller with longer to wait than a failed check had does not take its failure. It does
+    /// take a success.
+    #[test]
+    fn a_failed_check_is_not_shared_with_a_later_deadline() {
+        let started = Instant::now();
+        let before = started - Duration::from_secs(1);
+        let failed = check(started, Err("timed out".to_string()));
+        assert!(failed.answers(started, after(started, 1), before, MAX_AGE));
+        assert!(!failed.answers(started, after(started, 120), before, MAX_AGE));
+        let passed = check(started, Ok(None));
+        assert!(passed.answers(started, after(started, 120), before, MAX_AGE));
     }
 }

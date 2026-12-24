@@ -703,41 +703,108 @@ async fn a_notifier_ends_with_the_error_that_ends_its_subscription() {
     );
 }
 
-/// Takes one connection, reads its `subscribe`, and redirects it to `location`, as a follower
-/// does. It answers nothing else, so what the client does afterwards has to go to `location`.
-async fn redirecting_member(location: String) -> String {
+/// Takes `connections` connections in turn, and redirects the `subscribe` on each, as a follower
+/// does, to `location`, or back to itself when that is `None`. It answers nothing else, so what
+/// the client does afterwards has to go to where it was sent.
+async fn redirecting_member(location: Option<String>, connections: u32) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let location = location.unwrap_or_else(|| format!("{url}/ws/v1"));
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        let mut socket = tokio_tungstenite::accept_async(stream)
-            .await
-            .expect("handshake");
-        let Some(Ok(Message::Binary(bytes))) = socket.next().await else {
-            panic!("a subscribe document");
-        };
-        let subscribe = Document::parse(&bytes).expect("a document");
-        assert_eq!(
-            subscribe.headers.get("es-read-mode"),
-            Some("linear-redirect")
-        );
-        let mut meta = es::Headers::new();
-        meta.push("es-meta-op", "redirect");
-        let sub = subscribe.headers.get("es-meta-sub").expect("a sub id");
-        meta.push("es-meta-sub", sub.to_string());
-        meta.push("location", location);
-        let mut redirect = Vec::new();
-        write_document(&mut redirect, &es::Headers::new(), &meta, &[]);
-        socket
-            .send(Message::Binary(redirect))
-            .await
-            .expect("send redirect");
-        // Kept open, and read, so that the client's connection is not lost.
-        while socket.next().await.is_some() {}
+        for _ in 0..connections {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let location = location.clone();
+            tokio::spawn(redirect_subscribe(stream, location));
+        }
     });
     url
+}
+
+async fn redirect_subscribe(stream: tokio::net::TcpStream, location: String) {
+    let mut socket = tokio_tungstenite::accept_async(stream)
+        .await
+        .expect("handshake");
+    let Some(Ok(Message::Binary(bytes))) = socket.next().await else {
+        panic!("a subscribe document");
+    };
+    let subscribe = Document::parse(&bytes).expect("a document");
+    assert_eq!(
+        subscribe.headers.get("es-read-mode"),
+        Some("linear-redirect")
+    );
+    let mut meta = es::Headers::new();
+    meta.push("es-meta-op", "redirect");
+    let sub = subscribe.headers.get("es-meta-sub").expect("a sub id");
+    meta.push("es-meta-sub", sub.to_string());
+    meta.push("location", location);
+    let mut redirect = Vec::new();
+    write_document(&mut redirect, &es::Headers::new(), &meta, &[]);
+    socket
+        .send(Message::Binary(redirect))
+        .await
+        .expect("send redirect");
+    // Kept open, and read, so that the client's connection is not lost.
+    while socket.next().await.is_some() {}
+}
+
+fn linear_redirect() -> es::SubscribeOptions {
+    es::SubscribeOptions {
+        read: es::ReadOptions {
+            mode: es::ReadMode::LinearRedirect,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Subscribes at `url`, and returns why the stream failed, after checking that it then ends.
+async fn redirect_failure(url: &str) -> String {
+    let connection = es::connect(url).await.expect("connect");
+    let mut subscription = connection
+        .subscribe(group(), Uuid::now_v7(), "moved", linear_redirect())
+        .expect("subscribe");
+    let delivery = tokio::time::timeout(TIMEOUT, subscription.next())
+        .await
+        .expect("a delivery in time");
+    let Some(Err(es::ConnectionError::Failed(why))) = delivery else {
+        panic!("a failure: {delivery:?}");
+    };
+    let after = tokio::time::timeout(TIMEOUT, subscription.next())
+        .await
+        .expect("the stream ends in time");
+    assert!(after.is_none(), "{after:?}");
+    why
+}
+
+#[tokio::test]
+async fn a_redirect_to_a_member_that_cannot_be_reached_ends_the_stream() {
+    // Takes the connection and closes it, so the handshake fails.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let location = format!("ws://{}/ws/v1", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+    let follower = redirecting_member(Some(location.clone()), 1).await;
+
+    let why = redirect_failure(&follower).await;
+    assert!(
+        why.starts_with(&format!("following a redirect to {location} failed: ")),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_member_that_redirects_to_itself_is_given_up_on() {
+    // The first connection, and one for each of the five redirects that are followed.
+    let follower = redirecting_member(None, 6).await;
+
+    let why = redirect_failure(&follower).await;
+    assert!(
+        why.ends_with("5 redirects in a row delivered nothing"),
+        "{why}"
+    );
 }
 
 #[tokio::test]
@@ -750,18 +817,11 @@ async fn a_redirected_subscription_is_followed_and_acks_where_it_landed() {
         .send_events(group(), vec![user_event("moved", "a").into()])
         .await
         .expect("publish");
-    let follower = redirecting_member(format!("{}/ws/v1", server.url)).await;
+    let follower = redirecting_member(Some(format!("{}/ws/v1", server.url)), 1).await;
 
     let connection = es::connect(&follower).await.expect("connect");
-    let options = es::SubscribeOptions {
-        read: es::ReadOptions {
-            mode: es::ReadMode::LinearRedirect,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
     let mut subscription = connection
-        .subscribe(group(), Uuid::now_v7(), "moved", options)
+        .subscribe(group(), Uuid::now_v7(), "moved", linear_redirect())
         .expect("subscribe");
     let es::Event::User(event) = next(&mut subscription).await else {
         panic!("a user event");

@@ -484,7 +484,7 @@ pub(super) fn leader_url(leader: &Node, route: &str) -> Option<url::Url> {
                 operation = route.trim_start_matches('/'),
                 base_url = %leader.base_url(),
                 error = %join_err,
-                "cannot build the URL on the leader"
+                "cannot build the leader's URL"
             );
         })
         .ok()
