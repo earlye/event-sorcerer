@@ -43,11 +43,15 @@ pub const LENGTH: &str = "es-meta-length";
 /// URL) that the installed query language reads its own parameters from, for filtering and
 /// selecting fields. It is the same string that follows `?` on `GET /topics/v1/{group}/{topic}`.
 pub const QUERY: &str = "es-meta-query";
+/// On a `subscribe` to events, `true` asks for an [`OP_EVENT_EXPIRED`] document for each event
+/// of the subscription's topic, or group, that expires while it is open.
+pub const EXPIRIES: &str = "es-meta-expiries";
 /// The code of an `error` document.
 pub const CODE: &str = "es-meta-code";
-/// A delivered event's log index, and on a `lagged` error the index to resume after.
+/// A delivered or expired event's log index, and on a `lagged` error the index to resume after.
 pub const LOG_INDEX: &str = "es-meta-log-index";
-/// A delivered event's part within its entry, and on a `lagged` error the part to resume after.
+/// A delivered or expired event's part within its entry, and on a `lagged` error
+/// the part to resume after.
 pub const PART: &str = "es-meta-part";
 /// A delivered event's ingestion time, in milliseconds since the Unix epoch.
 pub const INGESTED_AT: &str = "es-meta-ingested-at";
@@ -70,6 +74,9 @@ pub const OP_SUBSCRIBED: &str = "subscribed";
 pub const OP_CURRENT_ROWS: &str = "current-rows";
 /// Server to client: the subscription's history is done, and live events follow.
 pub const OP_CAUGHT_UP: &str = "caught-up";
+/// Server to client: an event expired. Sent only to a subscription that set [`EXPIRIES`], and
+/// never recorded.
+pub const OP_EVENT_EXPIRED: &str = "event-expired";
 /// Server to client: the subscription has ended, and nothing more is sent for it.
 pub const OP_END: &str = "end";
 /// Server to client: a request or subscription failed, and has ended.

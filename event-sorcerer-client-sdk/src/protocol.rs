@@ -130,6 +130,9 @@ pub(crate) fn subscribe_document(
     if let Some(length) = options.length {
         meta.push(socket::LENGTH, length.to_string());
     }
+    if options.expiries {
+        meta.push(socket::EXPIRIES, "true");
+    }
     push_read(&mut meta, &options.read);
     control_document(meta)
 }
@@ -258,6 +261,7 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
         socket::OP_CAUGHT_UP => MetaEvent::CaughtUp,
         socket::OP_CURRENT_ROWS => MetaEvent::CurrentRows,
         socket::OP_END => MetaEvent::End,
+        socket::OP_EVENT_EXPIRED => event_expired(doc)?,
         other => return Ok(Incoming::Ignored(format!("unknown es-meta-op {other:?}"))),
     };
     let sub = sub.ok_or_else(|| format!("a {op} document has no es-meta-sub"))?;
@@ -265,6 +269,23 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
         sub,
         event: Event::Meta(meta),
     })
+}
+
+/// An `event-expired` document's [`MetaEvent::EventExpired`].
+fn event_expired(doc: &Document) -> Result<MetaEvent, String> {
+    let headers = &doc.headers;
+    Ok(MetaEvent::EventExpired {
+        id: event_id(headers)?,
+        topic: required(headers, wire::ES_TOPIC)?.to_string(),
+        index: number(socket::LOG_INDEX, required(headers, socket::LOG_INDEX)?)?,
+        part: number(socket::PART, required(headers, socket::PART)?)?,
+    })
+}
+
+/// The `es-id` of a document about one event.
+fn event_id(headers: &Headers) -> Result<Uuid, String> {
+    let id = required(headers, wire::ES_ID)?;
+    Uuid::parse_str(id).map_err(|_| format!("an event's es-id {id:?} is not a UUID"))
 }
 
 /// An event document, as a [`Event::System`] or [`Event::User`].
@@ -282,8 +303,7 @@ fn delivered_event(doc: &Document) -> Result<Event, String> {
         }
     }
     let kind = required(&headers, wire::ES_EVENT_KIND)?.to_string();
-    let id = required(&headers, wire::ES_ID)?;
-    let id = Uuid::parse_str(id).map_err(|_| format!("an event's es-id {id:?} is not a UUID"))?;
+    let id = event_id(&headers)?;
     required(&headers, wire::ES_TOPIC)?;
     let body = doc.body.to_vec();
     Ok(match SystemKind::parse(&kind) {
@@ -456,6 +476,7 @@ mod tests {
             }),
             until: Some(Until::Index(9)),
             length: Some(2),
+            expiries: true,
             ..Default::default()
         };
         let consumer = Uuid::now_v7();
@@ -482,6 +503,7 @@ mod tests {
                 ("es-meta-since-part", "1"),
                 ("es-meta-until", "9"),
                 ("es-meta-length", "2"),
+                ("es-meta-expiries", "true"),
             ]
         );
 
@@ -623,6 +645,36 @@ mod tests {
             assert_eq!(matches!(event, Event::System(_)), system, "{kind}");
             assert_eq!(matches!(event, Event::User(_)), !system, "{kind}");
         }
+    }
+
+    #[test]
+    fn an_event_expired_document_becomes_a_meta_event() {
+        let id = Uuid::now_v7();
+        let id_text = id.to_string();
+        let doc = document(
+            &[("es-id", &id_text), ("es-topic", "orders")],
+            &[
+                ("es-meta-op", "event-expired"),
+                ("es-meta-sub", "s"),
+                ("es-meta-log-index", "7"),
+                ("es-meta-part", "2"),
+            ],
+            b"",
+        );
+        let Ok(Incoming::Delivery { sub, event }) = read(&doc) else {
+            panic!("a delivery");
+        };
+        assert_eq!(sub, "s");
+        assert_eq!(event.kind(), "es.subscription.event-expired");
+        assert_eq!(
+            event,
+            Event::Meta(MetaEvent::EventExpired {
+                id,
+                topic: "orders".to_string(),
+                index: 7,
+                part: 2,
+            })
+        );
     }
 
     #[test]

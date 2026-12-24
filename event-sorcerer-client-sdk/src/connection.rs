@@ -562,6 +562,9 @@ pub struct SubscribeOptions {
     /// End after this many events have been delivered. Meta events do not count. `Some(0)` ends
     /// the subscription at once.
     pub length: Option<u64>,
+    /// Also deliver a [`MetaEvent::EventExpired`] for each event of the subscription's scope that
+    /// expires while it is open. Best-effort: see that variant.
+    pub expiries: bool,
     /// How consistent the subscription has to be, and the two durations that go with a mode
     /// other than `local`. The default is `local`. The instance refuses a duration outside
     /// `PT1S` to `PT120S` with [`ErrorCode::Malformed`](crate::ErrorCode::Malformed).

@@ -529,6 +529,7 @@ fn encode_subscription(subscription: &JournalSubscription) -> String {
         "since": since,
         "until": until,
         "length": options.length,
+        "expiries": options.expiries,
         "read": {
             "mode": options.read.mode.as_str(),
             "idle_check_millis": millis(options.read.idle_check),
@@ -595,6 +596,13 @@ fn decode_subscription(bytes: &[u8]) -> Result<JournalSubscription, DurableError
             since,
             until,
             length: value["length"].as_u64(),
+            // A record written before the field existed did not ask.
+            expiries: match &value["expiries"] {
+                serde_json::Value::Null => false,
+                asked => asked
+                    .as_bool()
+                    .ok_or_else(|| corrupt("expiries is not a boolean"))?,
+            },
             read: decode_read(&value["read"])?,
         },
     })
@@ -624,6 +632,17 @@ mod tests {
 
     fn is_poisoned(error: &DurableError) -> bool {
         matches!(error, DurableError::Poisoned(_))
+    }
+
+    #[test]
+    fn a_subscription_stored_without_expiries_did_not_ask_for_them() {
+        let record = json!({
+            "group": Uuid::nil().to_string(),
+            "consumer": Uuid::nil().to_string(),
+            "scope": "whole_group",
+        });
+        let decoded = decode_subscription(record.to_string().as_bytes()).expect("decoded");
+        assert!(!decoded.options.expiries);
     }
 
     #[test]

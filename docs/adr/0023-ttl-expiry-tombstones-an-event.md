@@ -120,10 +120,10 @@ values are not used.
 - **An event's `delete_after` is set whenever its topic has a registry
   row with a ttl, or the event has an es-ttl or a governing TTL.** With
   all of those null it is `NULL`.
-- **Subscribers are not told that an event expired.** The tombstone
+- **A tombstone tells no subscriber that its event expired.** It
   stays at the event's log index, which a live subscriber has already
-  passed. An ephemeral broadcast is tracked in
-  `issues/issue-01a2537c-74ec-7378-a1e6-02e95feab59a-broadcast-event-expiry-ephemerally.md`.
+  passed. A subscriber that asks is sent an ephemeral notice instead
+  (`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
 - **The schema changed in place.** There were no production databases
   when this was decided (2026-12), so there is no migration; a
   database with the old `es_events` layout is refused when it is

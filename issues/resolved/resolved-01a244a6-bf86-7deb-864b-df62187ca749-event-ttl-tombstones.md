@@ -22,7 +22,7 @@ tombstone. The dedup window becomes retention plus the tombstone TTL; ADR
 0005 currently says that the window matches retention.
 
 Telling subscribers that an event expired is wanted too, but it is a
-separate issue: `issue-01a2537c-74ec-7378-a1e6-02e95feab59a-broadcast-event-expiry-ephemerally.md`.
+separate issue: `resolved-01a2537c-74ec-7378-a1e6-02e95feab59a-broadcast-event-expiry-ephemerally.md`.
 The tombstone cannot notify anyone itself, because it stays at the event's
 original log index, which a live subscriber has already passed.
 
@@ -121,7 +121,7 @@ There are no production databases, so no migration or backfill is needed.
 ### 2026-12-07
 
 - Q: What is an event tombstone for, given that events have no ordering guard? — A: Two things: dedup (a tombstone keeps the event's `id`, so Gate 2 keeps refusing a resubmitted event until the second TTL) and telling subscribers that the event expired.
-- Q: How does a subscriber find out that an event expired, given that the tombstone sits at a log index that a live subscriber has already passed? — A: Out of scope here. The user wants an ephemeral broadcast to interested subscribers that is never recorded (a stored announcement would itself need a TTL). Tracked as `issue-01a2537c-74ec-7378-a1e6-02e95feab59a-broadcast-event-expiry-ephemerally.md`. This issue covers the tombstone and dedup.
+- Q: How does a subscriber find out that an event expired, given that the tombstone sits at a log index that a live subscriber has already passed? — A: Out of scope here. The user wants an ephemeral broadcast to interested subscribers that is never recorded (a stored announcement would itself need a TTL). Tracked as `resolved-01a2537c-74ec-7378-a1e6-02e95feab59a-broadcast-event-expiry-ephemerally.md`. This issue covers the tombstone and dedup.
 - Q: What does an event tombstone keep? — A: It keeps `id`, `log_index`, `part`, `topic`, `event_kind`, `ingested_at`, and a new `deleted_by = ES_TTL_TIME_CHECK`, with `delete_after` reset to the cutoff plus the second TTL. Step 1 shreds the bytes with `0x55` as today, clears `headers`, and deletes the link edges, so chain purge behaves as it does today. Every read path filters with `deleted_by IS NULL`; only dedup in `apply()` and checkpoints see tombstones. A bundle row is deleted once no live or tombstoned event points into it.
 - Q: Where does the second TTL live, and what does leaving it unset mean? — A: In the per-topic `tombstoneTtlMillis`, which becomes required on every topic, events and projections alike, so it is never unset. `0` means immediate delete (no tombstone). There is no "never" value: a very large value such as `i64::MAX` gives tombstones (or TTLs) that are, in effect, permanent.
 - Q: Should `ttlMillis` stay optional? — A: No. It becomes required on every topic too, with a very large value for events that are, in effect, permanent.

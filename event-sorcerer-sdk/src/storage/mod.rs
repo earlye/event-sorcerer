@@ -13,11 +13,13 @@ mod turso_db;
 
 pub use archive::{ArchiveReport, ArchiveSettings, SweepReport};
 pub use bundle_fs::{BundleFs, MemoryFs, PosixFs};
+pub use event_store::ExpiredEvent;
 pub use event_store::StoredEvent;
 pub use log::LogStore;
 pub use pack::{CompactError, CompactRefusal, CompactReport};
 pub use state_machine::Link;
 pub use state_machine::StateMachineStore;
+pub use state_machine::EXPIRY_FEED_CAPACITY;
 pub use state_machine::PROJECTION_FEED_CAPACITY;
 pub use turso_db::Freshness;
 pub use turso_db::Storage;

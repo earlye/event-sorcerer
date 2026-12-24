@@ -273,6 +273,7 @@ impl EventReader for UpstreamReader {
             since: Some(since_after(after)),
             until: None,
             length: Some(limit as u64),
+            expiries: false,
             read: Default::default(),
         };
         let mut subscription = connection

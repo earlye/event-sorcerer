@@ -498,6 +498,16 @@ pub struct StoredEvent {
     pub delete_after: Option<i64>,
 }
 
+/// An event that a TTL chunk expired: what an expiry notice says about it. The position is the
+/// event's own, not the chunk's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiredEvent {
+    pub id: String,
+    pub topic: String,
+    pub log_index: u64,
+    pub part: u32,
+}
+
 /// One `es_events` row as it is written: a [`StoredEvent`] without its body, which lives in
 /// `es_bundles` at `span`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1655,6 +1665,10 @@ pub fn table_exists(conn: &Conn, name: &str) -> Result<bool, LimboError> {
 /// written yet, so the ranges of expired events stored at that index are returned rather than
 /// shredded here; see [`shred_doomed`].
 ///
+/// Also returns each event that this chunk expired, whether it is now a tombstone or deleted,
+/// in position order, for the expiry notice
+/// (`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
+///
 /// A projection TTL chunk works the same way on a projection table, through
 /// `crate::storage::projection::expire`, which picks its rows with the same predicate and order.
 pub fn chunk(
@@ -1663,7 +1677,7 @@ pub fn chunk(
     max_events: u64,
     applying: u64,
     mut tombstone_ttl: impl FnMut(&str) -> Result<Option<Duration>, LimboError>,
-) -> Result<Ranges, LimboError> {
+) -> Result<(Ranges, Vec<ExpiredEvent>), LimboError> {
     let mut due = Vec::new();
     conn.select([
         col(ID),
@@ -1672,6 +1686,7 @@ pub fn chunk(
         col(LOG_INDEX),
         col(PART_START),
         col(PART_END),
+        col(PART),
     ])
     .from(ES_EVENTS)
     .where_(col(ID).in_(doomed_ids(cutoff, saturating_i64(max_events))))
@@ -1682,21 +1697,29 @@ pub fn chunk(
             row.get::<i64>(2)? != 0,
             row.get::<i64>(3)? as u64,
             (row.get::<i64>(4)? as usize, row.get::<i64>(5)? as usize),
+            row.get::<i64>(6)? as u32,
         ));
         Ok(())
     })?;
 
+    let mut announced = Vec::new();
     let mut ttls: BTreeMap<String, Option<Duration>> = BTreeMap::new();
     let mut expired: BTreeMap<u64, Ranges> = BTreeMap::new();
     let mut bundles = BTreeSet::new();
     let mut tombstoned = Vec::new();
     let mut deleted = Vec::new();
-    for (id, topic, live, log_index, range) in due {
+    for (id, topic, live, log_index, range, part) in due {
         bundles.insert(log_index);
         if !live {
             deleted.push(id);
             continue;
         }
+        announced.push(ExpiredEvent {
+            id: id.clone(),
+            topic: topic.clone(),
+            log_index,
+            part,
+        });
         expired.entry(log_index).or_default().push(range);
         let ttl = match ttls.get(&topic) {
             Some(&ttl) => ttl,
@@ -1725,7 +1748,8 @@ pub fn chunk(
     bundles.remove(&applying);
     delete_unreferenced_bundles(conn, bundles, cutoff)?;
     evict_unstored(conn, cutoff, max_events)?;
-    Ok(own)
+    announced.sort_by_key(|event| (event.log_index, event.part));
+    Ok((own, announced))
 }
 
 /// The pick of events to evict: the ids of the `limit` rows of `es_events` whose `delete_after` is
@@ -2598,6 +2622,74 @@ mod tests {
             .into_iter()
             .map(|event| event.id)
             .collect()
+    }
+
+    /// A chunk returns each event that it expires, whether the event is left as a tombstone or
+    /// deleted. A later chunk that removes the tombstone returns nothing.
+    #[test]
+    fn a_chunk_returns_each_event_once_when_it_stops_being_live() {
+        let db = store_with(&[]);
+        let tx = db.blocking_begin().expect("begin");
+        for (part, id, topic) in [(0, "tombstoned", "kept"), (1, "deleted", "none")] {
+            let event = EventRow {
+                id: id.to_string(),
+                log_index: 1,
+                part,
+                topic: topic.to_string(),
+                event_kind: "k".to_string(),
+                headers: b"[]".to_vec(),
+                span: PartSpan::default(),
+                ingested_at: 0,
+                delete_after: Some(10),
+                deleted_by: None,
+            };
+            insert(&tx, event).expect("insert");
+        }
+        let bundle = BundleRow {
+            log_index: 1,
+            bytes: b"-".to_vec(),
+            unstored: None,
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, bundle).expect("insert bundle");
+        let ttl = |topic: &str| {
+            Ok(Some(if topic == "kept" {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }))
+        };
+        let rows = || {
+            let mut ids = Vec::new();
+            tx.select([col(ID)])
+                .from(ES_EVENTS)
+                .query(|row| {
+                    ids.push(row.get::<String>(0)?);
+                    Ok(())
+                })
+                .expect("select");
+            ids
+        };
+        let expired = |id: &str, topic: &str, part| ExpiredEvent {
+            id: id.to_string(),
+            topic: topic.to_string(),
+            log_index: 1,
+            part,
+        };
+
+        let (_, announced) = chunk(&tx, 100, 10, 99, ttl).expect("chunk");
+        assert_eq!(
+            announced,
+            vec![
+                expired("tombstoned", "kept", 0),
+                expired("deleted", "none", 1),
+            ]
+        );
+        assert_eq!(rows(), vec!["tombstoned"]);
+
+        let (_, announced) = chunk(&tx, 100_000, 10, 100, ttl).expect("chunk");
+        assert_eq!(announced, vec![]);
+        assert_eq!(rows(), Vec::<String>::new());
+        tx.rollback().expect("rollback");
     }
 
     /// `ingested_at` can go backwards after a leader change. The read stops at the first event past the

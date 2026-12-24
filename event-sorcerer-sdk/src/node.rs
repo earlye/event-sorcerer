@@ -66,6 +66,7 @@ use crate::storage::projection::ProjectionWrite;
 use crate::storage::registry::TopicEntry;
 use crate::storage::CompactError;
 use crate::storage::CompactReport;
+use crate::storage::ExpiredEvent;
 use crate::storage::Link;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
@@ -901,6 +902,13 @@ impl EventSorcererNode {
     /// [`crate::storage::PROJECTION_FEED_CAPACITY`] writes behind is told that it lagged.
     pub fn projection_writes(&self) -> broadcast::Receiver<Arc<ProjectionWrite>> {
         self.state_machine.projection_writes()
+    }
+
+    /// A receiver of the batches of events that this member expires from now on, each sent once
+    /// the TTL chunk that expired them has committed. A member that installs a checkpoint sends
+    /// nothing for the chunks that it skips.
+    pub fn event_expiries(&self) -> broadcast::Receiver<Arc<[ExpiredEvent]>> {
+        self.state_machine.event_expiries()
     }
 
     /// Pack the surviving bytes of the bundle and pack files `files` into one new pack file,

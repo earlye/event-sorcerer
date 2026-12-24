@@ -2246,6 +2246,17 @@ cursor, and does not count against `es-meta-length`. A selection
 replaces each delivered body with JSON. Each delivered document carries
 an `es-query-warning` header for each warning from evaluating it.
 
+<a name="expiry-notices"></a>
+**An events subscription can ask to hear of expiry.** With
+`es-meta-expiries: true`, the server sends an `event-expired` document
+for each event of the subscription's topic, or group, that a TTL chunk
+expires: the event's `es-id`, `es-topic`, `es-meta-log-index` and
+`es-meta-part`. The notice is never recorded. Each member sends it to
+its own subscribers when it applies the chunk, and nothing is replayed
+to a subscriber that was away, so it is best-effort. It ignores
+`es-meta-query` and the subscription's bounds
+(`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
+
 <a name="projection-type-subscription"></a>
 **Subscribing to a projection type delivers current state, not
 history.** A projection type is a topic, so a `subscribe` that names
@@ -2342,7 +2353,8 @@ subscription) names the consumer it reads as, and `es-meta-since`
   subscription or request it names. On a projection subscription it
   also sends `current-rows` before each pass of the current rows,
   `subscribed` when a subscription opens after its consistency check,
-  and `redirect` when another member should serve the subscription.
+  `redirect` when another member should serve the subscription, and
+  `event-expired` to an events subscription that asked for it.
 
 ### Atomic multi-event bundles: `multipart/mixed`, ack/nack as an event
 

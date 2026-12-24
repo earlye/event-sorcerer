@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use api::routes::Groups;
 use event_sorcerer_client_sdk as es;
+use event_sorcerer_sdk::ttl::TtlManager;
 use event_sorcerer_sdk::types::Node;
 use event_sorcerer_sdk::{EventSorcererNode, NodeConfig, RaftTimeouts};
 use event_sorcerer_wire::document::write_document;
@@ -24,7 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Server {
     url: String,
-    _node: Arc<EventSorcererNode>,
+    node: Arc<EventSorcererNode>,
     _server: tokio::task::JoinHandle<()>,
 }
 
@@ -77,7 +78,7 @@ async fn serve(storage_root: &Path) -> Server {
     .expect("the single member did not become leader");
     Server {
         url: format!("http://{addr}"),
-        _node: node,
+        node,
         _server: server,
     }
 }
@@ -129,6 +130,57 @@ fn applied_index(published: &es::Published, part: usize) -> u64 {
         } => position.index,
         other => panic!("part {part} was not applied: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_subscription_that_asks_receives_an_expiry_notice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let connection = es::connect(&server.url).await.expect("connect");
+    let options = es::SubscribeOptions {
+        expiries: true,
+        ..Default::default()
+    };
+    let mut orders = connection
+        .subscribe(group(), Uuid::now_v7(), "orders", options)
+        .expect("subscribe");
+    assert_eq!(
+        next(&mut orders).await,
+        es::Event::Meta(es::MetaEvent::CaughtUp)
+    );
+
+    let event = es::event(
+        es::UserKind::new("test.happened").expect("a user kind"),
+        "orders",
+    )
+    .body("short-lived")
+    .ttl(Some(Duration::from_millis(200)))
+    .build()
+    .expect("a built event");
+    let published = connection
+        .send_events(group(), vec![event.clone().into()])
+        .await
+        .expect("publish");
+    let es::Event::User(delivered) = next(&mut orders).await else {
+        panic!("a user event");
+    };
+    assert_eq!(delivered.id(), event.id());
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    TtlManager::new(server.node.clone())
+        .run_once()
+        .await
+        .expect("ttl pass");
+
+    assert_eq!(
+        next(&mut orders).await,
+        es::Event::Meta(es::MetaEvent::EventExpired {
+            id: event.id(),
+            topic: "orders".to_string(),
+            index: applied_index(&published, 0),
+            part: 0,
+        })
+    );
 }
 
 #[tokio::test]

@@ -31,6 +31,7 @@ use turso_core::LimboError;
 use crate::bundle::{self, validate, Bundle, Headers, Part, PartSpan};
 use crate::evict;
 use crate::group_config;
+use crate::storage::event_store::ExpiredEvent;
 use crate::storage::event_store::{
     self, BundleRow, EventRow, OngoingPurge, OngoingRecalc, Ranges, RecalcCursor, RecalcTarget,
     Unstored,
@@ -42,6 +43,15 @@ use crate::storage::turso_db::{Conn, Tx};
 use crate::topic::{self, ProjectionType, RecalcMode, TopicChangedBody, TopicCreatedBody};
 use crate::ttl;
 use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
+
+/// What applying entries changed that subscribers are told of once the batch commits.
+#[derive(Default)]
+pub struct Announcements {
+    /// The projection writes that were made and kept, in order.
+    pub writes: Vec<ProjectionWrite>,
+    /// The events that TTL chunks expired.
+    pub expired: Vec<ExpiredEvent>,
+}
 
 /// Demux one bundle into `group`'s event store, returning what became of each part, and the
 /// ingestion stamp the parts were stored under.
@@ -63,17 +73,16 @@ use crate::types::{AppResponse, GroupId, Outcome, PartOutcome};
 /// written, no later entry may (ADR 0013). On replay the fact is already present unless this is
 /// the entry that wrote it, and writing the same value again changes nothing.
 ///
-/// Appends to `writes` the projection writes that the entry made and kept, in order, for the
-/// caller to announce once the batch commits.
+/// Appends to `announcements` what the caller is to announce once the batch commits.
 pub fn apply_bundle(
     tx: &mut Tx,
     group: GroupId,
     log_index: u64,
     message: &[u8],
-    writes: &mut Vec<ProjectionWrite>,
+    announcements: &mut Announcements,
 ) -> Result<AppResponse, LimboError> {
     let first_entry = event_store::config_value(tx, group_config::BOOTSTRAPPED_KEY)?.is_none();
-    let response = demux_bundle(tx, group, log_index, first_entry, message, writes)?;
+    let response = demux_bundle(tx, group, log_index, first_entry, message, announcements)?;
     if first_entry {
         event_store::set_config(tx, group_config::BOOTSTRAPPED_KEY, &log_index.to_string())?;
     }
@@ -88,7 +97,7 @@ fn demux_bundle(
     log_index: u64,
     first_entry: bool,
     message: &[u8],
-    writes: &mut Vec<ProjectionWrite>,
+    announcements: &mut Announcements,
 ) -> Result<AppResponse, LimboError> {
     let unstamped = |parts| AppResponse {
         index: log_index,
@@ -181,10 +190,11 @@ fn demux_bundle(
         }
         _ => {
             savepoint.release()?;
-            writes.append(&mut entry_writes);
+            announcements.writes.append(&mut entry_writes);
             outcomes
         }
     };
+    announcements.expired.append(&mut written.expired);
     write_bundle(tx, entry, message, &spans, written)?;
     Ok(AppResponse {
         index: log_index,
@@ -208,6 +218,9 @@ struct Written {
     ranges: Ranges,
     /// The `(start, end)` in the row of each event of this entry that a purge deleted.
     purged: Ranges,
+    /// The events that a TTL chunk in this entry expired, to announce once the batch commits.
+    /// Kept here so that rolling an atomic bundle back discards them with the rest.
+    expired: Vec<ExpiredEvent>,
 }
 
 impl Written {
@@ -217,6 +230,7 @@ impl Written {
             bytes: Vec::new(),
             ranges: Vec::new(),
             purged: Vec::new(),
+            expired: Vec::new(),
         }
     }
 
@@ -860,7 +874,7 @@ fn run_events_chunk(
         Ok(body) => body,
         Err(e) => return Ok(Outcome::Rejected(e)),
     };
-    let purged = event_store::chunk(
+    let (purged, expired) = event_store::chunk(
         conn,
         entry.ingested_at,
         body.max_events,
@@ -868,6 +882,7 @@ fn run_events_chunk(
         |topic| registry::tombstone_ttl(conn, topic),
     )?;
     written.purged.extend(purged);
+    written.expired.extend(expired);
     Ok(Outcome::Applied)
 }
 
@@ -1871,13 +1886,29 @@ mod tests {
         log_index: u64,
         message: &[u8],
     ) -> (Vec<PartOutcome>, Vec<ProjectionWrite>) {
+        let (outcomes, announcements) = apply_collecting(db, log_index, message);
+        (outcomes, announcements.writes)
+    }
+
+    /// [`apply`], with everything that the entry announces.
+    fn apply_collecting(
+        db: &Handle,
+        log_index: u64,
+        message: &[u8],
+    ) -> (Vec<PartOutcome>, Announcements) {
         let mut tx = db.blocking_begin().expect("begin");
-        let mut writes = Vec::new();
-        let outcomes = apply_bundle(&mut tx, GroupId::nil(), log_index, message, &mut writes)
-            .expect("demux")
-            .parts;
+        let mut announcements = Announcements::default();
+        let outcomes = apply_bundle(
+            &mut tx,
+            GroupId::nil(),
+            log_index,
+            message,
+            &mut announcements,
+        )
+        .expect("demux")
+        .parts;
         tx.commit().expect("commit");
-        (outcomes, writes)
+        (outcomes, announcements)
     }
 
     fn verdicts(outcomes: &[PartOutcome]) -> Vec<Outcome> {
@@ -1955,7 +1986,14 @@ mod tests {
         );
         {
             let mut tx = db.blocking_begin().expect("begin");
-            apply_bundle(&mut tx, GroupId::nil(), 7, &message, &mut Vec::new()).expect("demux");
+            apply_bundle(
+                &mut tx,
+                GroupId::nil(),
+                7,
+                &message,
+                &mut Announcements::default(),
+            )
+            .expect("demux");
             tx.rollback().expect("the transaction never commits");
         }
         let left_behind = db
@@ -2111,8 +2149,22 @@ mod tests {
         // One transaction, two entries — the shape `apply()` actually gets from openraft, and
         // the reason the rollback is a savepoint rather than a `ROLLBACK`.
         let mut tx = db.blocking_begin().expect("begin");
-        apply_bundle(&mut tx, GroupId::nil(), 1, &good, &mut Vec::new()).expect("demux good");
-        apply_bundle(&mut tx, GroupId::nil(), 2, &bad, &mut Vec::new()).expect("demux bad");
+        apply_bundle(
+            &mut tx,
+            GroupId::nil(),
+            1,
+            &good,
+            &mut Announcements::default(),
+        )
+        .expect("demux good");
+        apply_bundle(
+            &mut tx,
+            GroupId::nil(),
+            2,
+            &bad,
+            &mut Announcements::default(),
+        )
+        .expect("demux bad");
         tx.commit().expect("commit");
 
         let rows = stored(&db);
@@ -2222,6 +2274,43 @@ mod tests {
         assert_eq!(rows.len(), 2, "only the already-expired row should go");
         assert_eq!(rows[0].body, b"late");
         assert_eq!(rows[1].body, b"immortal");
+    }
+
+    /// A rolled-back atomic bundle announces nothing that its TTL chunk expired.
+    #[test]
+    fn a_rolled_back_chunk_announces_no_expiry() {
+        let db = store();
+        let message = stamped(
+            Bundle::new(
+                Headers::new(),
+                vec![with_ttl(event(&id(1), "alpha", "early"), 1_000)],
+            ),
+            None,
+        );
+        apply(&db, 1, &message);
+        let chunk = || {
+            crate::ttl::chunk_bundle(
+                GroupId::nil(),
+                crate::ttl::EVENTS_TTL_CHUNK,
+                &crate::ttl::TtlChunkBody::events(10),
+            )
+        };
+        let later = (INGESTED_AT + 1_500).to_string();
+
+        let mut rejected = chunk();
+        rejected.parts.push(rejectable_part());
+        rejected.headers.set(bundle::ES_ATOMIC, "true");
+        stamp_ingested(&mut rejected, &later);
+        let (_, announced) = apply_collecting(&db, 2, &bundle::encode(&rejected));
+        assert!(announced.expired.is_empty());
+        assert_eq!(stored(&db).len(), 1, "the event is still live");
+
+        // The chunk alone does announce it.
+        let mut alone = chunk();
+        stamp_ingested(&mut alone, &later);
+        let (_, announced) = apply_collecting(&db, 3, &bundle::encode(&alone));
+        assert_eq!(announced.expired.len(), 1);
+        assert_eq!(announced.expired[0].id, id(1));
     }
 
     /// A row sitting *exactly* at the carried cutoff must survive.

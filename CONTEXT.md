@@ -205,6 +205,15 @@ rows when it starts, and again whenever it falls behind the live feed
 or its member installs a checkpoint.
 _Avoid_: snapshot (retired — see Flagged ambiguities); "resync"
 
+**Expiry notice**:
+What a subscriber to events is told, if it asked, when an event of its
+topic or group expires: the event's id, topic and position. Each
+member sends it to its own subscribers when it applies the
+`events.ttl_chunk`. It is best-effort, is never an event in the log,
+and is not replayed to a subscriber that was away (ADR 0034).
+_Avoid_: "expiry event" (it is not an event); "deleted" (that is the
+announcement of a projection row's removal)
+
 **Tombstone**:
 What is left of a projection row that has been deleted or has expired,
 or of an event that has expired, until its topic's

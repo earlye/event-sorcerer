@@ -54,8 +54,10 @@ use crate::storage::checkpoint::Received;
 use crate::storage::checkpoint::Source;
 use crate::storage::checkpoint::Staged;
 use crate::storage::demux;
+use crate::storage::demux::Announcements;
 use crate::storage::event_store;
 use crate::storage::event_store::EventRange;
+use crate::storage::event_store::ExpiredEvent;
 use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
@@ -172,10 +174,18 @@ pub struct StateMachineStore {
     /// [`PROJECTION_FEED_CAPACITY`] writes behind, counting writes to every type, misses some,
     /// and reads the current rows again.
     projection_writes: broadcast::Sender<Arc<ProjectionWrite>>,
+    /// The live feed of the events that TTL chunks expired, in one batch for each committed
+    /// `apply`. It is in memory only, and a subscriber that falls more than
+    /// [`EXPIRY_FEED_CAPACITY`] batches behind misses some
+    /// (`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
+    expiries: broadcast::Sender<Arc<[ExpiredEvent]>>,
 }
 
 /// How many projection writes the live feed holds for its slowest subscriber.
 pub const PROJECTION_FEED_CAPACITY: usize = 1024;
+
+/// How many batches of expired events the live feed holds for its slowest subscriber.
+pub const EXPIRY_FEED_CAPACITY: usize = 64;
 
 impl StateMachineStore {
     pub fn new(db: Handle, group: GroupId) -> Self {
@@ -184,6 +194,7 @@ impl StateMachineStore {
             group,
             receiving: Arc::default(),
             projection_writes: broadcast::channel(PROJECTION_FEED_CAPACITY).0,
+            expiries: broadcast::channel(EXPIRY_FEED_CAPACITY).0,
         }
     }
 
@@ -192,11 +203,19 @@ impl StateMachineStore {
         self.projection_writes.subscribe()
     }
 
-    /// Sends `writes`, which have committed, to the live feed. Having no subscriber is not an
-    /// error.
-    fn announce(&self, writes: Vec<ProjectionWrite>) {
-        for write in writes {
+    /// A receiver of the batches of events that expire from now on.
+    pub fn event_expiries(&self) -> broadcast::Receiver<Arc<[ExpiredEvent]>> {
+        self.expiries.subscribe()
+    }
+
+    /// Sends `announcements`, which have committed, to the live feeds. Having no subscriber is
+    /// not an error.
+    fn announce(&self, announcements: Announcements) {
+        for write in announcements.writes {
             let _ = self.projection_writes.send(Arc::new(write));
+        }
+        if !announcements.expired.is_empty() {
+            let _ = self.expiries.send(announcements.expired.into());
         }
     }
 
@@ -215,7 +234,10 @@ impl StateMachineStore {
         let mut writes = Vec::new();
         let stored = demux::store_bypassed(&mut tx, index, bundle, &mut writes)?;
         tx.commit()?;
-        self.announce(writes);
+        self.announce(Announcements {
+            writes,
+            ..Default::default()
+        });
         Ok(stored)
     }
 
@@ -250,7 +272,10 @@ impl StateMachineStore {
             }
         }
         tx.commit()?;
-        self.announce(writes);
+        self.announce(Announcements {
+            writes,
+            ..Default::default()
+        });
         Ok(Ok(()))
     }
 
@@ -753,10 +778,11 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry> + Send,
     {
         let mut tx = self.db.begin().await.map_err(to_io)?;
-        let mut writes = Vec::new();
-        let responses = apply_entries(&mut tx, self.group, entries, &mut writes).map_err(unbox)?;
+        let mut announcements = Announcements::default();
+        let responses =
+            apply_entries(&mut tx, self.group, entries, &mut announcements).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
-        self.announce(writes);
+        self.announce(announcements);
         Ok(responses)
     }
 
@@ -808,7 +834,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         }
         write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership).map_err(unbox)?;
         tx.commit().map_err(to_io)?;
-        self.announce(vec![ProjectionWrite::Replaced]);
+        self.announce(Announcements {
+            writes: vec![ProjectionWrite::Replaced],
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -836,13 +865,13 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
 /// clarity within the (already-atomic) transaction — not because the ordering itself is
 /// load-bearing for correctness.
 ///
-/// Appends to `writes` the projection writes that the entries made, for the caller to announce
-/// once the transaction commits.
+/// Appends to `announcements` what the entries changed that subscribers are to be told of once
+/// the transaction commits.
 fn apply_entries<I>(
     tx: &mut Tx,
     group: GroupId,
     entries: I,
-    writes: &mut Vec<ProjectionWrite>,
+    announcements: &mut Announcements,
 ) -> HelperResult<Vec<AppResponse>>
 where
     I: IntoIterator<Item = <TypeConfig as RaftTypeConfig>::Entry>,
@@ -868,7 +897,8 @@ where
                 // derived from the entry's own bytes becomes a per-part rejection instead,
                 // because an `apply()` that errors would re-fail on every member forever — the
                 // one outcome the two-gate split exists to prevent.
-                demux::apply_bundle(tx, group, log_id.index, &req.message, writes).map_err(to_io)?
+                demux::apply_bundle(tx, group, log_id.index, &req.message, announcements)
+                    .map_err(to_io)?
             }
             EntryPayload::Membership(membership) => {
                 let stored = StoredMembership::new(Some(log_id), membership);

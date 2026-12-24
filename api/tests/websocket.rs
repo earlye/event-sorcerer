@@ -1387,6 +1387,113 @@ async fn a_projection_subscription_sends_the_current_rows_then_live_writes() {
     assert_eq!(header(&end, "es-meta-sub"), "rows");
 }
 
+/// A subscription with `es-meta-expiries: true` is told of an expired event of its topic, and of
+/// no other topic. A subscription without it is told nothing.
+#[tokio::test]
+async fn a_subscription_that_asks_hears_of_an_event_that_expires() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let events = |sub: &'static str| {
+        vec![
+            ("es-meta-sub", sub),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "orders"),
+        ]
+    };
+
+    let mut asking = server.connect().await;
+    let mut meta = events("asking");
+    meta.push(("es-meta-expiries", "true"));
+    subscribe(&mut asking, &meta).await;
+    assert_eq!(op(&receive(&mut asking).await), "caught-up");
+    let mut silent = server.connect().await;
+    subscribe(&mut silent, &events("silent")).await;
+    assert_eq!(op(&receive(&mut silent).await), "caught-up");
+    // The whole group, with a query that no event here matches.
+    let mut wide = server.connect().await;
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("q", r#"(where: {status: "open"})"#)
+        .finish();
+    let mut meta = events("wide");
+    meta.retain(|(name, _)| *name != "es-meta-topic");
+    meta.push(("es-meta-expiries", "true"));
+    meta.push(("es-meta-query", &query));
+    subscribe(&mut wide, &meta).await;
+    assert_eq!(op(&receive(&mut wide).await), "caught-up");
+
+    let expiring = Uuid::now_v7().to_string();
+    let other = Uuid::now_v7().to_string();
+    let mut indexes = Vec::new();
+    for (topic, id) in [("other", &other), ("orders", &expiring)] {
+        let published = common::publish(
+            &server.addr,
+            GROUP,
+            &[
+                (bundle::ES_EVENT_KIND, "test.happened"),
+                (bundle::ES_TTL, "PT0.2S"),
+                (bundle::ES_ID, id),
+                (bundle::ES_TOPIC, topic),
+            ],
+            "short-lived",
+        )
+        .await
+        .expect("publish");
+        assert_eq!(published.outcome(0), "applied", "{published:?}");
+        indexes.push(published.index());
+    }
+    assert_event(&receive(&mut asking).await, "asking", &expiring);
+    assert_event(&receive(&mut silent).await, "silent", &expiring);
+
+    // It starts after both events, and its `length` of 1 ends it after one more. The notice must
+    // not count as that one.
+    let mut bounded = server.connect().await;
+    let since = indexes[1].to_string();
+    let mut meta = events("bounded");
+    meta.push(("es-meta-expiries", "true"));
+    meta.push(("es-meta-since", &since));
+    meta.push(("es-meta-length", "1"));
+    subscribe(&mut bounded, &meta).await;
+    assert_eq!(op(&receive(&mut bounded).await), "caught-up");
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    TtlManager::new(server.nodes[0].clone())
+        .run_once()
+        .await
+        .expect("ttl pass");
+
+    let notice = receive(&mut bounded).await;
+    assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
+    assert_eq!(header(&notice, bundle::ES_ID), expiring);
+
+    let notice = receive(&mut asking).await;
+    assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
+    assert_eq!(header(&notice, "es-meta-sub"), "asking");
+    assert_eq!(header(&notice, bundle::ES_ID), expiring);
+    assert_eq!(header(&notice, bundle::ES_TOPIC), "orders");
+    assert_eq!(header(&notice, "es-meta-log-index"), indexes[1].to_string());
+    assert_eq!(header(&notice, "es-meta-part"), "0");
+
+    // `wide` was sent neither event, because its query matches nothing, but it is told that
+    // both expired.
+    for expired in [&other, &expiring] {
+        let notice = receive(&mut wide).await;
+        assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
+        assert_eq!(header(&notice, bundle::ES_ID), expired.as_str());
+    }
+
+    // The next document of `asking` and of `silent` is the next event, so neither was sent
+    // anything else.
+    let next = Uuid::now_v7().to_string();
+    server.publish("orders", &next, "kept").await;
+    assert_event(&receive(&mut asking).await, "asking", &next);
+    assert_event(&receive(&mut silent).await, "silent", &next);
+    // The notice did not count against its length.
+    assert_event(&receive(&mut bounded).await, "bounded", &next);
+    assert_eq!(op(&receive(&mut bounded).await), "end");
+}
+
 /// A row that passes its type's TTL is sent as an ordinary delete when a TTL chunk runs, with
 /// the row's own `es-source-index` and the TTL time check as `es-deleted-by` (ADR 0018).
 #[tokio::test]
@@ -1505,6 +1612,7 @@ async fn a_projection_subscription_takes_no_bounds() {
         "es-meta-since-part",
         "es-meta-until",
         "es-meta-length",
+        "es-meta-expiries",
     ] {
         let [sub, kind, group, topic] = widgets_subscription("rows");
         subscribe(&mut socket, &[sub, kind, group, topic, (bound, "1")]).await;
@@ -1706,6 +1814,19 @@ async fn an_events_subscribe_needs_a_uuid_consumer() {
     )
     .await;
     assert_error(&receive(&mut socket).await, "malformed", "since");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "expiries"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-expiries", "yes"),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "malformed", "expiries");
 
     subscribe(&mut socket, &widgets_subscription("rows")).await;
     assert_current_rows(&receive(&mut socket).await, "rows");
