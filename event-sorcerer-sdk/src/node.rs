@@ -48,6 +48,11 @@ use crate::group_config;
 use crate::network::NetworkFactory;
 use crate::read::LeaderCheck;
 use crate::storage;
+pub use crate::storage::archive::BadPendingScrubCursor;
+pub use crate::storage::archive::PendingScrub;
+pub use crate::storage::archive::PendingScrubCursor;
+pub use crate::storage::archive::PendingScrubRow;
+pub use crate::storage::archive::DEFAULT_PENDING_SCRUB_LENGTH;
 use crate::storage::checkpoint::CheckpointData;
 use crate::storage::checkpoint::ReceiveError;
 use crate::storage::checkpoint::Staged;
@@ -1257,6 +1262,20 @@ impl EventSorcererNode {
         })
     }
 
+    /// The purge scrubs that this member has not yet done, as recorded in `es_pending_scrub`.
+    /// `GET /cluster/{group}/pending-scrub` reports the same thing. Totals cover the whole table.
+    /// The page holds at most `length` rows (by default [`DEFAULT_PENDING_SCRUB_LENGTH`]) after
+    /// `after`, oldest log index first; [`PendingScrub::next`] is the `after` of the following
+    /// page. The table is member-local, so each member answers for itself. It does not scrub or
+    /// delete anything.
+    pub async fn pending_scrub(
+        &self,
+        after: Option<PendingScrubCursor>,
+        length: Option<u64>,
+    ) -> anyhow::Result<PendingScrub> {
+        self.state_machine.pending_scrub(after, length).await
+    }
+
     /// Marks a cleanup loop as running on this node until the returned guard is dropped.
     pub(crate) fn cleanup_loop(&self) -> CleanupLoop<'_> {
         self.cleanup_loops.fetch_add(1, Ordering::Relaxed);
@@ -2298,6 +2317,15 @@ mod tests {
         let after = node.eviction_cleanup().await.expect("report");
         assert_eq!(after.staged_checkpoint, None);
         assert!(!after.staging_stale);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_node_owes_no_scrubs() {
+        let node = open(RaftTimeouts::default()).await.expect("open");
+        let report = node.pending_scrub(None, None).await.expect("report");
+        assert_eq!((report.total_rows, report.bytes_owed), (0, 0));
+        assert!(report.rows.is_empty());
+        assert_eq!(report.next, None);
     }
 
     /// The report says whether a purge loop is running on this node, and only while one is.

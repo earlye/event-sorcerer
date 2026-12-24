@@ -42,6 +42,9 @@ use tokio::sync::broadcast;
 
 use crate::bundle::Bundle;
 use crate::storage::archive;
+use crate::storage::archive::read_pending_scrub;
+use crate::storage::archive::PendingScrub;
+use crate::storage::archive::PendingScrubCursor;
 use crate::storage::archive::SweepReport;
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
@@ -508,6 +511,17 @@ impl StateMachineStore {
     pub(crate) async fn residue(&self) -> anyhow::Result<Residue> {
         let conn = self.db.read().await?;
         Ok(read_residue(&conn).map_err(unbox)?)
+    }
+
+    /// This member's `es_pending_scrub`; see [`read_pending_scrub`]. The read guard is held
+    /// across both of its statements, so the totals and the page agree.
+    pub(crate) async fn pending_scrub(
+        &self,
+        after: Option<PendingScrubCursor>,
+        length: Option<u64>,
+    ) -> anyhow::Result<PendingScrub> {
+        let conn = self.db.read().await?;
+        Ok(read_pending_scrub(&conn, after, length)?)
     }
 
     /// Records `staged` as this member's staging, without staging any events.
@@ -1833,6 +1847,11 @@ pub(crate) mod tests {
 
     /// A store whose one event, id `[7; 16]`, has expired into a tombstone.
     async fn store_with_event_tombstone() -> StateMachineStore {
+        store_with_event_tombstone_kept_for(Some("PT1M")).await
+    }
+
+    /// [`store_with_event_tombstone`], with `tombstone_ttl` as the topic's `tombstoneTtl`.
+    async fn store_with_event_tombstone_kept_for(tombstone_ttl: Option<&str>) -> StateMachineStore {
         let mut source = open(&scratch_storage());
         let declare = leader_stamped(vec![
             control(
@@ -1856,7 +1875,7 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "name": "snapshot-test",
                     "ttl": "PT0.01S",
-                    "tombstoneTtl": "PT1M",
+                    "tombstoneTtl": tombstone_ttl,
                 }),
             ),
         ]);
@@ -1906,8 +1925,24 @@ pub(crate) mod tests {
         assert_eq!(responses[0].parts[0].outcome, Outcome::Duplicate);
     }
 
-    /// A tombstone's bytes are shredded, so its document must name its id, topic and kind, and
-    /// carry its deadline. A tombstone document that lacks any of them is refused as malformed.
+    /// A tombstone of a topic whose `tombstoneTtl` is `null` has no deadline, and a checkpoint
+    /// carries it like any other.
+    #[tokio::test]
+    async fn an_event_tombstone_that_never_expires_round_trips_through_a_checkpoint() {
+        let mut source = store_with_event_tombstone_kept_for(None).await;
+        let rows = event_rows(&source).await;
+        let tombstone = rows.last().expect("the tombstone");
+        assert!(tombstone.deleted_by.is_some());
+        assert_eq!(tombstone.delete_after, None);
+
+        let mut target = open(&scratch_storage());
+        send(&mut source, &mut target).await;
+
+        assert_eq!(event_rows(&target).await, rows);
+    }
+
+    /// A tombstone's bytes are shredded, so its document must name its id, topic and kind. A
+    /// tombstone document that lacks any of them is refused as malformed.
     #[tokio::test]
     async fn malformed_event_tombstones_are_refused() {
         let mut source = store_with_event_tombstone().await;
@@ -1928,7 +1963,6 @@ pub(crate) mod tests {
             "es-meta-event-id:",
             "es-meta-event-topic:",
             "es-meta-event-kind:",
-            "es-meta-delete-after:",
         ] {
             let tampered = whole.replacen(&line_of(name), "", 1);
             let err = target

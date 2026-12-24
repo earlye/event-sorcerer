@@ -1,6 +1,6 @@
 //! Reads that promise more than a local read: the leader check, the wait to catch up, and the
 //! choice between serving, redirecting and failing that each [`ReadMode`] makes
-//! (`docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
+//! (`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
 //!
 //! The read methods of [`EventSorcererNode`] stay local reads. A caller that wants more calls
 //! [`EventSorcererNode::prepare_read`] first, before it reads any state, and reads only if that

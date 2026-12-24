@@ -9,7 +9,7 @@ serving member's own applied state, so a deposed leader that does not know it
 was deposed, or a follower that is behind, can return stale data. See
 `docs/adr/0030-reads-are-local-reads-and-promise-no-linearizability.md`
 (decision 6) and
-`docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`.
+`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`.
 
 ## Design
 

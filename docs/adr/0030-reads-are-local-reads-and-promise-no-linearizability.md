@@ -49,7 +49,7 @@ reads during faults, we had to decide which reads promise what.
 6. **Stronger reads are a separate feature.** An `es-read-mode` request
    header chooses `local`, `near-linear-redirect`, `linear-redirect` or
    `linear-catchup`
-   (`docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`,
+   (`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`,
    from `issues/resolved/resolved-01a2848c-ea1c-768e-87f7-c3c0c81c4afc-es-read-mode-header.md`).
    A read without the header is a local read.
 7. **The Jepsen test checks only these promises.** It reads during

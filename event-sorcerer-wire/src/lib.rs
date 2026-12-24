@@ -166,7 +166,7 @@ pub const CONTENT_TYPE: &str = "content-type";
 
 /// On a topic read or a WebSocket `subscribe`: how consistent the read has to be, as one of
 /// [`read::ReadMode`]'s names. Without it, the read is `local`
-/// (`docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
+/// (`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
 pub const ES_READ_MODE: &str = "es-read-mode";
 /// On a WebSocket `subscribe` with a read mode other than `local`: how long the subscription's
 /// topic may be silent before the member checks the leader again, as an ISO 8601 duration.

@@ -228,7 +228,7 @@
 //!
 //! A `subscribe` may carry `es-read-mode`: `local` (the default), `near-linear-redirect`,
 //! `linear-redirect` or `linear-catchup` (`event_sorcerer_wire::read::ReadMode`,
-//! `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). In every mode but
+//! `docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). In every mode but
 //! `local`, the member checks the leader, and waits to catch up, before it reads anything for the
 //! subscription, on a task of its own, so that the connection's other work goes on. The check and
 //! the wait take at most `es-read-catchup-timeout` (`PT1S` to `PT120S`, `PT5S` by default). A

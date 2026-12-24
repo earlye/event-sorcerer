@@ -425,7 +425,7 @@ This decomposes into at least four largely independent axes, not one:
    (`CONTEXT.md#local-read`): it answers from the serving member's
    own applied state and may be stale. A request asks for a stronger
    read with the `es-read-mode` header (`CONTEXT.md#read-mode`, ADR
-   0031).
+   0033).
 3. **When does the core forward a write to *other* subscribers
    (projectors, replicators, WebSocket clients) — optimistically
    before consensus, after quorum but before `fsync`'d durability, or
@@ -794,7 +794,7 @@ lose.
 
 A client that needs more sends the `es-read-mode` request header
 (`local`, `near-linear-redirect`, `linear-redirect`,
-`linear-catchup`; `CONTEXT.md#read-mode`, ADR 0031). Every mode but
+`linear-catchup`; `CONTEXT.md#read-mode`, ADR 0033). Every mode but
 `local` covers writes through consensus only, so a
 follower can lack a bypassed row in any mode.
 

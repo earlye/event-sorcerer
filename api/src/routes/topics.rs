@@ -82,7 +82,7 @@
 //!
 //! The `es-read-mode` request header asks for more: `local` (the default), `near-linear-redirect`,
 //! `linear-redirect` or `linear-catchup` (`event_sorcerer_wire::read::ReadMode`,
-//! `docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). In every mode but
+//! `docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`). In every mode but
 //! `local`, the member checks the leader, and waits to catch up, before it reads anything, with
 //! two exceptions for a follower: in `linear-redirect` it redirects at once, and in
 //! `near-linear-redirect` it redirects rather than wait when it is behind. A redirect is a 307
@@ -555,7 +555,7 @@ pub(super) fn parse_range(query: &RangeQuery) -> Result<EventRange, String> {
     })
 }
 
-fn parse_count(name: &str, value: &str) -> Result<u64, String> {
+pub(super) fn parse_count(name: &str, value: &str) -> Result<u64, String> {
     value
         .parse()
         .map_err(|_| format!("{name} must be a non-negative integer, got {value:?}"))

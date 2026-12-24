@@ -314,7 +314,7 @@ data; ADR 0030 lists the audit that is still open)
 **Read mode**:
 How consistent a topic read or a subscription has to be, chosen by the
 `es-read-mode` request header
-(`docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
+(`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
 `local`, the default, is a **Local read**. The other three have the
 leader confirm with a quorum that it still leads before anything is
 read: `near-linear-redirect` answers from the serving member if it has
@@ -374,7 +374,8 @@ ranges that purges recorded in the member-local `es_pending_scrub`, and
 then removes the bundle files that nothing needs. It runs when a db is
 opened and when the host calls it. Eventual and best-effort: a purge is
 made after sensitive data has leaked, so the cleanup must be prompt but
-need not be atomic with the purge.
+need not be atomic with the purge. `GET /cluster/{group}/pending-scrub`
+reports the ranges that a member has not yet swept.
 
 **Archive**:
 A member's append-only files of **archived bodies**, one file per

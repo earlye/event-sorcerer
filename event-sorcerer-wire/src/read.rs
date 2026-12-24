@@ -1,6 +1,6 @@
 //! The read modes that `es-read-mode` chooses between, and the durations that go with them. The
 //! server parses them from a request, and a client writes them
-//! (`docs/adr/0031-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
+//! (`docs/adr/0033-es-read-mode-covers-subscriptions-and-keeps-confirming.md`).
 
 use std::time::Duration;
 
