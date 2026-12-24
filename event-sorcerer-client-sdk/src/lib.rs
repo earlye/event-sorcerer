@@ -20,9 +20,10 @@
 //!
 //! - [`MetaKind`]: the `es.subscription.*` kinds of the control documents that the server
 //!   sends about a subscription. A [`MetaEvent`] is not in any log, so it has no `es-id`, log
-//!   index, `es-positions` or ingestion time. Nothing can publish one: the server rejects every
-//!   published kind under `es.subscription.`, and this crate's publishing calls take only a
-//!   [`Publishable`].
+//!   index, `es-positions` or ingestion time of its own. [`MetaEvent::EventExpired`] names the
+//!   id and position of the event that expired. Nothing can publish a meta event: the server
+//!   rejects every published kind under `es.subscription.`, and this crate's publishing calls
+//!   take only a [`Publishable`].
 //! - [`SystemKind`]: the closed list of kinds that event-sorcerer defines, such as projection
 //!   writes and topic declarations. A [`SystemEvent`] is in the log. Clients may publish some of
 //!   them.

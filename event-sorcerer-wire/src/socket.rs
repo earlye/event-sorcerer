@@ -50,7 +50,8 @@ pub const EXPIRIES: &str = "es-meta-expiries";
 pub const CODE: &str = "es-meta-code";
 /// A delivered or expired event's log index, and on a `lagged` error the index to resume after.
 pub const LOG_INDEX: &str = "es-meta-log-index";
-/// A delivered or expired event's part within its entry, and on a `lagged` error the part to resume after.
+/// A delivered or expired event's part within its entry, and on a `lagged` error
+/// the part to resume after.
 pub const PART: &str = "es-meta-part";
 /// A delivered event's ingestion time, in milliseconds since the Unix epoch.
 pub const INGESTED_AT: &str = "es-meta-ingested-at";

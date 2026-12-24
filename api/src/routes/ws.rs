@@ -1302,8 +1302,8 @@ impl Subscription {
         if !full {
             self.cursor = self.cursor.max(applied.map(end_of));
         }
-        // After the page, so that the notice for an event that the page read just before it
-        // expired follows the event.
+        // Sent after the page. If the page holds an event that has since expired, the
+        // subscriber then gets the event before its notice.
         self.send_expiries(&mut out);
         (out, false)
     }
@@ -1326,8 +1326,9 @@ impl Subscription {
                     );
                     return;
                 }
-                Err(TryRecvError::Lagged(missed)) => tracing::debug!(
+                Err(TryRecvError::Lagged(missed)) => tracing::info!(
                     subscription = %self.id,
+                    group = %self.node.group_id,
                     missed,
                     "subscription fell behind the expiry feed; those notices are lost"
                 ),

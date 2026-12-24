@@ -2570,6 +2570,74 @@ mod tests {
             .collect()
     }
 
+    /// A chunk returns an event that was live until then, whether it leaves a tombstone or is
+    /// deleted, and returns nothing when it later removes the tombstone.
+    #[test]
+    fn a_chunk_returns_each_event_once_when_it_stops_being_live() {
+        let db = store_with(&[]);
+        let tx = db.blocking_begin().expect("begin");
+        for (part, id, topic) in [(0, "deleted", "none"), (1, "tombstoned", "kept")] {
+            let event = EventRow {
+                id: id.to_string(),
+                log_index: 1,
+                part,
+                topic: topic.to_string(),
+                event_kind: "k".to_string(),
+                headers: b"[]".to_vec(),
+                span: PartSpan::default(),
+                ingested_at: 0,
+                delete_after: Some(10),
+                deleted_by: None,
+            };
+            insert(&tx, event).expect("insert");
+        }
+        let bundle = BundleRow {
+            log_index: 1,
+            bytes: b"-".to_vec(),
+            unstored: None,
+        };
+        insert_bundle(&tx, BUNDLES_TABLE, bundle).expect("insert bundle");
+        let ttl = |topic: &str| {
+            Ok(Some(if topic == "kept" {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }))
+        };
+        let rows = || {
+            let mut ids = Vec::new();
+            tx.select([col(ID)])
+                .from(ES_EVENTS)
+                .query(|row| {
+                    ids.push(row.get::<String>(0)?);
+                    Ok(())
+                })
+                .expect("select");
+            ids
+        };
+        let expired = |id: &str, topic: &str, part| ExpiredEvent {
+            id: id.to_string(),
+            topic: topic.to_string(),
+            log_index: 1,
+            part,
+        };
+
+        let (_, announced) = chunk(&tx, 100, 10, 99, ttl).expect("chunk");
+        assert_eq!(
+            announced,
+            vec![
+                expired("deleted", "none", 0),
+                expired("tombstoned", "kept", 1),
+            ]
+        );
+        assert_eq!(rows(), vec!["tombstoned"]);
+
+        let (_, announced) = chunk(&tx, 100_000, 10, 100, ttl).expect("chunk");
+        assert_eq!(announced, vec![]);
+        assert_eq!(rows(), Vec::<String>::new());
+        tx.rollback().expect("rollback");
+    }
+
     /// `ingested_at` can go backwards after a leader change. The read stops at the first event past the
     /// bound rather than skipping it, so a later event with an earlier time is not returned.
     #[test]

@@ -230,19 +230,19 @@ pub(crate) fn read(doc: &Document) -> Result<Incoming, String> {
 
 /// An `event-expired` document's [`MetaEvent::EventExpired`].
 fn event_expired(doc: &Document) -> Result<MetaEvent, String> {
-    let header = |name: &str| {
-        doc.headers
-            .get(name)
-            .ok_or_else(|| format!("an event-expired document has no {name}"))
-    };
-    let id = header(wire::ES_ID)?;
-    let id = Uuid::parse_str(id).map_err(|_| format!("an event's es-id {id:?} is not a UUID"))?;
+    let headers = &doc.headers;
     Ok(MetaEvent::EventExpired {
-        id,
-        topic: header(wire::ES_TOPIC)?.to_string(),
-        index: number(socket::LOG_INDEX, header(socket::LOG_INDEX)?)?,
-        part: number(socket::PART, header(socket::PART)?)?,
+        id: event_id(headers)?,
+        topic: required(headers, wire::ES_TOPIC)?.to_string(),
+        index: number(socket::LOG_INDEX, required(headers, socket::LOG_INDEX)?)?,
+        part: number(socket::PART, required(headers, socket::PART)?)?,
     })
+}
+
+/// The `es-id` of a document about one event.
+fn event_id(headers: &Headers) -> Result<Uuid, String> {
+    let id = required(headers, wire::ES_ID)?;
+    Uuid::parse_str(id).map_err(|_| format!("an event's es-id {id:?} is not a UUID"))
 }
 
 /// An event document, as a [`Event::System`] or [`Event::User`].
@@ -260,8 +260,7 @@ fn delivered_event(doc: &Document) -> Result<Event, String> {
         }
     }
     let kind = required(&headers, wire::ES_EVENT_KIND)?.to_string();
-    let id = required(&headers, wire::ES_ID)?;
-    let id = Uuid::parse_str(id).map_err(|_| format!("an event's es-id {id:?} is not a UUID"))?;
+    let id = event_id(&headers)?;
     required(&headers, wire::ES_TOPIC)?;
     let body = doc.body.to_vec();
     Ok(match SystemKind::parse(&kind) {

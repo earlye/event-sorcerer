@@ -1411,6 +1411,17 @@ async fn a_subscription_that_asks_hears_of_an_event_that_expires() {
     let mut silent = server.connect().await;
     subscribe(&mut silent, &events("silent")).await;
     assert_eq!(op(&receive(&mut silent).await), "caught-up");
+    // The whole group, with a query that no event here matches.
+    let mut wide = server.connect().await;
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("q", r#"(where: {status: "open"})"#)
+        .finish();
+    let mut meta = events("wide");
+    meta.retain(|(name, _)| *name != "es-meta-topic");
+    meta.push(("es-meta-expiries", "true"));
+    meta.push(("es-meta-query", &query));
+    subscribe(&mut wide, &meta).await;
+    assert_eq!(op(&receive(&mut wide).await), "caught-up");
 
     let expiring = Uuid::now_v7().to_string();
     let other = Uuid::now_v7().to_string();
@@ -1448,6 +1459,13 @@ async fn a_subscription_that_asks_hears_of_an_event_that_expires() {
     assert_eq!(header(&notice, bundle::ES_TOPIC), "orders");
     assert_eq!(header(&notice, "es-meta-log-index"), indexes[1].to_string());
     assert_eq!(header(&notice, "es-meta-part"), "0");
+
+    // It was sent no event, and is told of both.
+    for expired in [&other, &expiring] {
+        let notice = receive(&mut wide).await;
+        assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
+        assert_eq!(header(&notice, bundle::ES_ID), expired.as_str());
+    }
 
     // Each connection's next document is the next event, so neither was sent anything else.
     let next = Uuid::now_v7().to_string();
@@ -1574,6 +1592,7 @@ async fn a_projection_subscription_takes_no_bounds() {
         "es-meta-since-part",
         "es-meta-until",
         "es-meta-length",
+        "es-meta-expiries",
     ] {
         let [sub, kind, group, topic] = widgets_subscription("rows");
         subscribe(&mut socket, &[sub, kind, group, topic, (bound, "1")]).await;
@@ -1775,6 +1794,19 @@ async fn an_events_subscribe_needs_a_uuid_consumer() {
     )
     .await;
     assert_error(&receive(&mut socket).await, "malformed", "since");
+
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "expiries"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-expiries", "yes"),
+        ],
+    )
+    .await;
+    assert_error(&receive(&mut socket).await, "malformed", "expiries");
 
     subscribe(&mut socket, &widgets_subscription("rows")).await;
     assert_current_rows(&receive(&mut socket).await, "rows");
