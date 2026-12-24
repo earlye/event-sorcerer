@@ -17,3 +17,13 @@ decided that the widget has to wait.
 
 - `es-admin-sdk/src/events/mod.rs` — the HTMX router for the Events tab.
 - `docs/adr/0031-ui-components-are-web-components.md`
+
+## Grill Log
+
+### 2026-12-24
+
+- Q: Should a host application be able to use our components in its own pages,
+  outside the admin UI? — A (a lean): Not yet, but it is planned. The admin UI
+  keeps HTMX for now, and a component with live data fetches that data itself.
+  The user pointed out that the instance's `/ws/v1` WebSocket can serve as the
+  browser-facing data API.
