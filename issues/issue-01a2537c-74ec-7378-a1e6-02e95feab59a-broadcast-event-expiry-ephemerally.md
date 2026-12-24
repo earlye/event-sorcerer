@@ -45,3 +45,7 @@ carries one.
 ### 2026-12-22
 
 - Q: Which member sends the broadcast? — A: Each member tells its own WebSocket subscribers when it applies the TTL chunk, best-effort. A lagging member announces late, and a member that catches up from a checkpoint announces nothing for the skipped chunks.
+
+### 2026-12-23
+
+- Q: Is it acceptable that an offline subscriber never hears about the expiry? — A: Yes. The notice is not recorded and is not replayed on resume.
