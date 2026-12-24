@@ -71,3 +71,7 @@ one transaction, unlink the old files.
   append files together to keep block overhead low. `explode()` probably has less utility.
 - Q: Should `compact()` append parts from many bundles into one file? — A: Yes. Pack across
   bundles and do not build `explode()` (`docs/adr/0031-compact-packs-survivors-across-bundles.md`).
+- Q: Can the offsets stay in `es_events`? — A: Yes. They describe positions in the original
+  bundle bytes, which are the same on every member. A compacted bundle is rebuilt on read, with
+  `0x55` in the gaps. The member-local locator maps byte ranges,
+  `(log_index, start, len) → (pack file, offset)`, so there is no `part_no`.
