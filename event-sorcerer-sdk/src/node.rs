@@ -58,6 +58,8 @@ use crate::storage::event_store::Probe;
 use crate::storage::projection::ProjectionRow;
 use crate::storage::projection::ProjectionWrite;
 use crate::storage::registry::TopicEntry;
+use crate::storage::CompactError;
+use crate::storage::CompactReport;
 use crate::storage::Link;
 use crate::storage::StateMachineStore;
 use crate::storage::Storage;
@@ -889,6 +891,13 @@ impl EventSorcererNode {
     /// [`crate::storage::PROJECTION_FEED_CAPACITY`] writes behind is told that it lagged.
     pub fn projection_writes(&self) -> broadcast::Receiver<Arc<ProjectionWrite>> {
         self.state_machine.projection_writes()
+    }
+
+    /// Pack the surviving bytes of the bundle and pack files `files` into one new pack file,
+    /// and remove them ([`crate::storage::pack::compact`]). This changes where this member keeps
+    /// its bytes and nothing that is replicated, so it works on any member and reaches no other.
+    pub async fn compact(&self, files: &[String]) -> Result<CompactReport, CompactError> {
+        self.state_machine.compact(files, now_millis()).await
     }
 
     /// Every event this member has stored, in position order.

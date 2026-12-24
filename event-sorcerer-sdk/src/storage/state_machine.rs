@@ -43,6 +43,7 @@ use tokio::sync::broadcast;
 use crate::bundle::Bundle;
 use crate::storage::archive;
 use crate::storage::archive::SweepReport;
+use crate::storage::bundle_files;
 use crate::storage::checkpoint;
 use crate::storage::checkpoint::CheckpointData;
 use crate::storage::checkpoint::ReceiveError;
@@ -57,6 +58,7 @@ use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
 use crate::storage::event_store::StoredEvent;
+use crate::storage::pack;
 use crate::storage::projection;
 use crate::storage::projection::ProjectionRow;
 use crate::storage::projection::ProjectionWrite;
@@ -89,6 +91,7 @@ pub const TABLES: &[&str] = &[
     event_store::STAGING_BUNDLES_TABLE,
     event_store::ARCHIVE_INDEX_TABLE,
     event_store::PENDING_SCRUB_TABLE,
+    event_store::BUNDLE_LOCATOR_TABLE,
 ];
 
 const SM_META: Ident = Ident::from_static("es_raft_state_machine_meta");
@@ -348,7 +351,17 @@ impl StateMachineStore {
         crate::storage::archive::run(&self.db, now_ms, max_bundles).await
     }
 
-    /// One sweep of the bundle files: overwrite, in the hot and archive files, the ranges that
+    /// Pack the surviving bytes of the bundle and pack files `files` into one new pack file
+    /// ([`crate::storage::pack::compact`]). `now_ms` is this member's own clock.
+    pub async fn compact(
+        &self,
+        files: &[String],
+        now_ms: i64,
+    ) -> Result<crate::storage::CompactReport, crate::storage::CompactError> {
+        crate::storage::pack::compact(&self.db, files, now_ms).await
+    }
+
+    /// One sweep of the bundle files: overwrite, in the hot, pack and archive files, the ranges that
     /// purges have recorded ([`crate::storage::archive::sweep_shreds`]), then remove the files
     /// that nothing needs ([`crate::storage::archive::collect_orphans`]). A file that a
     /// checkpoint is streaming waits for a later sweep. A purge has reached the files only
@@ -559,7 +572,8 @@ impl StateMachineStore {
         Ok(residue.staged)
     }
 
-    /// Opens a view, reads the checkpoint's meta inside it, and pins the bundles that it lists.
+    /// Opens a view, reads the checkpoint's meta inside it, and pins the bundle files and pack
+    /// files that it lists.
     ///
     /// The db is held from the view's first read until the pins are in, so no sweep can unlink or
     /// scrub a file of the snapshot's bundles in between. A bundle that is purged later keeps its
@@ -571,10 +585,12 @@ impl StateMachineStore {
         let last_membership =
             read_sm_meta::<StoredMembership<NodeId, Node>>(&view, META_LAST_MEMBERSHIP)?
                 .unwrap_or_default();
+        let hot = event_store::bundle_log_indexes(&view).map_err(to_read_io)?;
+        let packs = pack::pack_names(&view).map_err(to_read_io)?;
         let pins = self
             .db
             .bundles()
-            .pin(event_store::bundle_log_indexes(&view).map_err(to_read_io)?);
+            .pin_names(hot.into_iter().map(bundle_files::file_name).chain(packs));
         drop(held);
         Ok(Source::new(view, last_applied_log, last_membership, pins))
     }

@@ -31,6 +31,7 @@ use turso_core::{LimboError, Value};
 
 use crate::storage::archive;
 use crate::storage::bundle_files;
+use crate::storage::pack;
 use crate::storage::turso_db::{Conn, SqlExt, TursoStatement};
 
 use crate::bundle::{self, Headers, PartSpan};
@@ -94,6 +95,9 @@ use crate::topic::RecalcMode;
 /// `es_pending_scrub`, whether the bytes are in a hot file or an archive file, and a sweep
 /// overwrites them after the transaction commits
 /// (`crate::storage::archive`, `docs/adr/0027-archived-bundle-bodies-are-member-local.md`).
+///
+/// `es_bundle_locator`, member-local too, says where the surviving bytes of a packed bundle are
+/// (`crate::storage::pack`, `docs/adr/0031-compact-packs-survivors-across-bundles.md`).
 ///
 /// `es_checkpoint_staging` holds the events of a checkpoint that this member is receiving, with
 /// `es_events`'s columns, and `es_checkpoint_staging_bundles` holds their bundles, with
@@ -168,6 +172,20 @@ pub fn init_statements() -> Vec<TursoStatement<NoRows>> {
             .primary_key([LOG_INDEX, PART])
             .build(),
         bundle_table(ES_CHECKPOINT_STAGING_BUNDLES, Some(blob(BYTES).not_null())),
+        create_table(ES_BUNDLE_LOCATOR)
+            .column(integer(LOG_INDEX).not_null())
+            .column(integer(SEGMENT_START).not_null())
+            .column(integer(SEGMENT_LEN).not_null())
+            .column(text(FILE).not_null())
+            .column(integer(FILE_OFFSET).not_null())
+            .column(integer(BUNDLE_LEN).not_null())
+            .primary_key([LOG_INDEX, SEGMENT_START])
+            .build(),
+        index(
+            Ident::from_static("es_bundle_locator_file"),
+            ES_BUNDLE_LOCATOR,
+            [FILE, LOG_INDEX],
+        ),
         create_table(ES_ARCHIVE_INDEX)
             .column(integer(LOG_INDEX).primary_key())
             .column(text(FILE).not_null())
@@ -254,6 +272,17 @@ pub fn layout_probes() -> Vec<TursoStatement<Rows>> {
         layout_probe(ES_CHECKPOINT_STAGING_BUNDLES, BUNDLE_COLUMNS),
         layout_probe(ES_CHECKPOINT_STAGING, EVENT_COLUMNS),
         layout_probe(ES_ARCHIVE_INDEX, [LOG_INDEX, FILE]),
+        layout_probe(
+            ES_BUNDLE_LOCATOR,
+            [
+                LOG_INDEX,
+                SEGMENT_START,
+                SEGMENT_LEN,
+                FILE,
+                FILE_OFFSET,
+                BUNDLE_LEN,
+            ],
+        ),
         layout_probe(ES_PENDING_SCRUB, [LOG_INDEX, FILE, RANGE_START, RANGE_END]),
     ]
 }
@@ -306,6 +335,10 @@ pub const ARCHIVE_INDEX_TABLE: &str = "es_archive_index";
 /// yet overwritten, member-local and not replicated; see [`crate::storage::archive`].
 pub const PENDING_SCRUB_TABLE: &str = "es_pending_scrub";
 
+/// Where the surviving bytes of each packed bundle are, member-local and not replicated; see
+/// [`init_statements`] and [`crate::storage::pack`].
+pub const BUNDLE_LOCATOR_TABLE: &str = "es_bundle_locator";
+
 /// The core tables [`init_statements`] creates.
 pub const TABLES: &[&str] = &[
     BUNDLES_TABLE,
@@ -318,6 +351,7 @@ pub const TABLES: &[&str] = &[
     STAGING_BUNDLES_TABLE,
     ARCHIVE_INDEX_TABLE,
     PENDING_SCRUB_TABLE,
+    BUNDLE_LOCATOR_TABLE,
 ];
 
 macro_rules! idents {
@@ -337,6 +371,11 @@ idents! {
     ES_CHECKPOINT_STAGING_BUNDLES = STAGING_BUNDLES_TABLE,
     ES_ARCHIVE_INDEX = ARCHIVE_INDEX_TABLE,
     ES_PENDING_SCRUB = PENDING_SCRUB_TABLE,
+    ES_BUNDLE_LOCATOR = BUNDLE_LOCATOR_TABLE,
+    SEGMENT_START = "segment_start",
+    SEGMENT_LEN = "segment_len",
+    FILE_OFFSET = "file_offset",
+    BUNDLE_LEN = "bundle_len",
     PURGE = "p",
     FILE = "file",
     RANGE_START = "range_start",
@@ -674,6 +713,9 @@ pub fn insert_bundle(conn: &Conn, table: &str, row: BundleRow) -> Result<(), Lim
         None => (None, None),
     };
     if table == BUNDLES_TABLE {
+        // A reapplied entry or an install writes a new hot file, which is then the bundle's
+        // only copy: locator rows of an earlier compaction of this log index must go.
+        pack::retire(conn, row.log_index)?;
         conn.bundles().write(row.log_index, &row.bytes)?;
         return conn
             .insert_into(ES_BUNDLES)
@@ -741,8 +783,8 @@ fn bundle_at(row: &turso_core::Row, with_bytes: bool) -> Result<BundleRow, Limbo
 }
 
 /// The stored bytes of the bundle at `log_index`, with every pending scrub applied: from the
-/// bundle's hot file or, once it is archived, from the archive
-/// ([`crate::storage::archive`]). `None` if there is no row.
+/// bundle's hot file, from a pack file once it is compacted ([`crate::storage::pack`]), or from
+/// the archive once it is archived ([`crate::storage::archive`]). `None` if there is no row.
 ///
 /// A file that is missing or unreadable is an error to the caller. `apply()` never calls this: it
 /// reads bodies only from the entry that it is applying, and from the hot bundles of earlier
@@ -753,6 +795,9 @@ pub fn resolve_bundle_bytes(conn: &Conn, log_index: u64) -> Result<Option<Vec<u8
     }
     if archive::archived_file(conn, log_index)?.is_some() {
         return archive::read_archived(conn, log_index).map(Some);
+    }
+    if let Some(packed) = pack::packed(conn, log_index)? {
+        return packed.read(conn, 0, packed.bundle_len).map(Some);
     }
     let mut bytes = conn.bundles().read(log_index)?;
     let pending = archive::pending_ranges(conn, log_index, &bundle_files::file_name(log_index))?;
@@ -912,6 +957,7 @@ fn delete_unreferenced_bundles(
             )
             .execute()?;
         archive::forget_if_deleted(conn, index)?;
+        pack::forget_if_deleted(conn, index)?;
     }
     Ok(())
 }
@@ -1122,6 +1168,8 @@ enum BodySource {
     /// The hot file, read a range at a time, with the pending scrub ranges that the file does not
     /// show yet.
     Hot(Ranges),
+    /// A compacted bundle's locator rows, read a range at a time.
+    Packed(pack::Packed),
     /// The archive file's record, read whole, with its pending scrub ranges already applied.
     Archived(Vec<u8>),
 }
@@ -1139,6 +1187,9 @@ impl BodySource {
         if archive::archived_file(conn, log_index)?.is_some() {
             return archive::read_archived(conn, log_index).map(Self::Archived);
         }
+        if let Some(packed) = pack::packed(conn, log_index)? {
+            return Ok(Self::Packed(packed));
+        }
         archive::pending_ranges(conn, log_index, &bundle_files::file_name(log_index)).map(Self::Hot)
     }
 
@@ -1146,6 +1197,7 @@ impl BodySource {
     fn body(&self, conn: &Conn, event: &EventRow) -> Result<Vec<u8>, LimboError> {
         let (start, end) = (event.span.body_start(), event.span.end());
         match self {
+            Self::Packed(packed) => packed.read(conn, start, end),
             Self::Archived(bytes) => bytes.get(start..end).map(<[u8]>::to_vec).ok_or_else(|| {
                 LimboError::ConversionError(format!(
                     "event {} has a range outside bundle {}",
@@ -1402,8 +1454,10 @@ pub fn replace_all_from_staging(conn: &Conn) -> Result<(), LimboError> {
     conn.delete().from(ES_EVENTS).execute()?;
     conn.delete().from(ES_BUNDLES).execute()?;
     archive::clear_index(conn)?;
+    pack::clear(conn)?;
     // The staged bundles are written as hot files. A pending scrub of an old hot file must not
-    // reach the new file of the same log index; the archive files' pending scrubs stay.
+    // reach the new file of the same log index, and no pack of the old state stays in use, so
+    // the sweep removes those whole. The archive files' pending scrubs stay.
     archive::clear_hot_pending(conn)?;
     let mut from = 0;
     loop {

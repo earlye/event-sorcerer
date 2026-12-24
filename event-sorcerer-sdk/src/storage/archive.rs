@@ -57,6 +57,7 @@ use crate::storage::event_store::{
     INGESTED_AT, LINK, LOG_INDEX, PURGE, RANGE_END, RANGE_START, REQUEST_ID, SOURCE_ID, TARGET_ID,
     UNSTORED_DELETE_AFTER,
 };
+use crate::storage::pack;
 use crate::storage::turso_db::{Conn, Handle, SqlExt};
 
 /// The last eight bytes of an archive file.
@@ -368,7 +369,8 @@ pub fn read_archived(conn: &Conn, log_index: u64) -> Result<Vec<u8>, LimboError>
 }
 
 /// Record the purge of `ranges` of the bundle at `log_index`, against the file that holds its
-/// bytes: the archive file, if it is archived, and otherwise its hot file. In the caller's
+/// bytes: the archive file if it is archived, its pack file if it is compacted, and otherwise its
+/// hot file. In the caller's
 /// transaction, with no file access, so it is safe inside `apply()`.
 pub fn record_shreds(
     conn: &Conn,
@@ -377,14 +379,31 @@ pub fn record_shreds(
 ) -> Result<(), LimboError> {
     let file = match archived_file(conn, log_index)? {
         Some(file) => file,
-        None => bundle_files::file_name(log_index),
+        None => match pack::packed(conn, log_index)? {
+            // A pack's ranges are recorded as offsets into the pack, so that the sweep does not
+            // need the locator rows, which a deleted bundle no longer has.
+            Some(packed) => {
+                return insert_pending(conn, log_index, &packed.file, &packed.map(ranges));
+            }
+            None => bundle_files::file_name(log_index),
+        },
     };
+    insert_pending(conn, log_index, &file, ranges)
+}
+
+/// Add `ranges` of `file`, in that file's own coordinates, to `es_pending_scrub`.
+pub(crate) fn insert_pending(
+    conn: &Conn,
+    log_index: u64,
+    file: &str,
+    ranges: &[(usize, usize)],
+) -> Result<(), LimboError> {
     for &(start, end) in ranges {
         conn.insert_into(ES_PENDING_SCRUB)
             .columns([LOG_INDEX, FILE, RANGE_START, RANGE_END])
             .values([
                 val(log_index as i64),
-                val(file.as_str()),
+                val(file),
                 val(start as i64),
                 val(end as i64),
             ])
@@ -393,8 +412,9 @@ pub fn record_shreds(
     Ok(())
 }
 
-/// Forget the pending scrubs of hot files. A checkpoint install writes new hot files, and a
-/// scrub recorded against an old file of the same log index must not reach the new one.
+/// Forget the pending scrubs of hot files and pack files. A checkpoint install writes new hot
+/// files, and a scrub recorded against an old file of the same log index must not reach the new
+/// one. The old packs are no longer referred to, so [`collect_orphans`] removes them whole.
 pub fn clear_hot_pending(conn: &Conn) -> Result<(), LimboError> {
     let mut hot = Vec::new();
     conn.select([LOG_INDEX, FILE])
@@ -402,7 +422,9 @@ pub fn clear_hot_pending(conn: &Conn) -> Result<(), LimboError> {
         .query(|row| {
             let log_index = row.get::<i64>(0)? as u64;
             let file = row.get::<String>(1)?;
-            if bundle_files::parse_file_name(&file) == Some(log_index) {
+            if bundle_files::parse_file_name(&file) == Some(log_index)
+                || pack::parse_pack_name(&file)
+            {
                 hot.push((log_index, file));
             }
             Ok(())
@@ -648,13 +670,15 @@ async fn move_into(
             .columns([LOG_INDEX, FILE])
             .values([val(*log_index as i64), val(file)])
             .execute()?;
+        // A compacted bundle's copy in its pack is dead from here on.
+        pack::retire(&tx, *log_index)?;
         archived.push(*log_index);
     }
     tx.commit()?;
     Ok(archived)
 }
 
-/// Overwrite, in the hot and archive files, every range that a purge has recorded in
+/// Overwrite, in the hot, pack and archive files, every range that a purge has recorded in
 /// `es_pending_scrub`, and remove the rows. Returns how many ranges it wrote.
 ///
 /// This is the one sweep for both tiers, run in a transaction of its own
@@ -663,8 +687,9 @@ async fn move_into(
 /// so it matters that the sweep runs promptly and not that it is atomic with the purge. Scrubbing
 /// a range again changes nothing.
 ///
-/// - A hot file that a checkpoint is streaming is skipped, and its rows stay for the next sweep.
-/// - A hot file that is missing counts as done: its bytes are gone. One that cannot be written is
+/// - A hot or pack file that a checkpoint is streaming is skipped, and its rows stay for the
+///   next sweep.
+/// - A hot or pack file that is missing counts as done: its bytes are gone. One that cannot be written is
 ///   logged and its rows stay.
 /// - An archive file that is missing counts as done unless a bundle is still indexed to it: then
 ///   the rows stay, so that the purge still reaches the file if the directory is restored. A
@@ -683,11 +708,11 @@ pub(crate) fn sweep_pending(conn: &Conn) -> Result<u64, LimboError> {
     let mut written = 0;
     let mut done = Vec::new();
     for ((log_index, file), ranges) in &pending {
-        if bundle_files::parse_file_name(file) == Some(*log_index) {
-            if conn.bundles().is_pinned(*log_index) {
+        if bundle_files::parse_file_name(file) == Some(*log_index) || pack::parse_pack_name(file) {
+            if conn.bundles().is_pinned_name(file) {
                 continue;
             }
-            match conn.bundles().scrub(*log_index, ranges) {
+            match conn.bundles().scrub_name(file, ranges) {
                 Ok(()) => {
                     written += ranges.len() as u64;
                     done.push((*log_index, file.clone()));
@@ -767,7 +792,10 @@ pub async fn sweep_shreds(db: &Handle) -> anyhow::Result<u64> {
 ///   again when it does;
 /// - a file of a bundle that has no `es_bundles` row, because a purge deleted the row and left the
 ///   file for this sweep;
-/// - a file of a bundle that is archived, whose archive step committed before it could unlink.
+/// - a file of a bundle that is archived, whose archive step committed before it could unlink;
+/// - a hot file of a bundle that is compacted, likewise;
+/// - a pack file that no locator row refers to: its bundles were purged, archived or compacted
+///   again, or the compaction that wrote it did not commit.
 ///
 /// A file that a checkpoint is streaming is skipped, and the next sweep finds it again. Files
 /// that are not bundle files are left alone. It must run in a transaction (or a read) that holds
@@ -782,6 +810,8 @@ pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, Li
     // query per file.
     let with_row: HashSet<u64> = event_store::bundle_log_indexes(conn)?.into_iter().collect();
     let archived = archived_log_indexes(conn)?;
+    let packed = pack::packed_log_indexes(conn)?;
+    let packs_in_use = pack::pack_names(conn)?;
     let mut removed = 0;
     for name in names {
         let orphan = match bundle_files::parse_file_name(&name) {
@@ -789,10 +819,12 @@ pub fn collect_orphans(conn: &Conn, last_applied: Option<u64>) -> Result<u64, Li
                 last_applied.is_none_or(|last| log_index > last)
                     || !with_row.contains(&log_index)
                     || archived.contains(&log_index)
+                    || packed.contains(&log_index)
             }
-            None => name
-                .strip_suffix(TEMP_SUFFIX)
-                .is_some_and(|stem| bundle_files::parse_file_name(stem).is_some()),
+            None if pack::parse_pack_name(&name) => !packs_in_use.contains(&name),
+            None => name.strip_suffix(TEMP_SUFFIX).is_some_and(|stem| {
+                bundle_files::parse_file_name(stem).is_some() || pack::parse_pack_name(stem)
+            }),
         };
         if !orphan {
             continue;
