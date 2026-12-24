@@ -17,6 +17,8 @@ use event_sorcerer_sdk::bundle;
 use event_sorcerer_sdk::node::EvictionCleanup;
 use event_sorcerer_sdk::node::LearnersBehind;
 use event_sorcerer_sdk::node::ReplicationNotStarted;
+use event_sorcerer_sdk::storage::CompactError;
+use event_sorcerer_sdk::storage::CompactRefusal;
 use event_sorcerer_sdk::types::AppResponse;
 use event_sorcerer_sdk::types::GroupId;
 use event_sorcerer_sdk::types::Node;
@@ -56,6 +58,55 @@ pub fn router() -> Router<Groups> {
         )
         .route("/cluster/:group/metrics", get(metrics))
         .route("/cluster/:group/eviction-cleanup", get(eviction_cleanup))
+        .route("/cluster/:group/compact", post(compact))
+}
+
+#[derive(Deserialize)]
+struct CompactReq {
+    files: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CompactResponse {
+    /// The new pack file.
+    pack: String,
+    /// The log indexes of the bundles that it holds.
+    bundles: Vec<u64>,
+}
+
+/// Packs the surviving bytes of the named bundle and pack files into one new pack file, on this
+/// member only (`docs/adr/0031-compact-packs-survivors-across-bundles.md`).
+///
+/// Either every file is compacted or nothing changes. An empty list or a name that is neither a
+/// bundle file's nor a pack file's is a 400, a file that the store does not have is a 404, and a
+/// file that is archived or that a checkpoint is streaming is a 409. The body of each names the
+/// file and says why.
+async fn compact(
+    GroupNode(node): GroupNode,
+    Json(req): Json<CompactReq>,
+) -> Result<Json<CompactResponse>, (StatusCode, String)> {
+    let report = node.compact(&req.files).await.map_err(|e| {
+        let status = match &e {
+            CompactError::NoFiles | CompactError::InvalidName { .. } => StatusCode::BAD_REQUEST,
+            CompactError::Refused {
+                reason: CompactRefusal::Missing(_),
+                ..
+            } => StatusCode::NOT_FOUND,
+            CompactError::Refused {
+                reason: CompactRefusal::Pinned | CompactRefusal::Archived,
+                ..
+            } => StatusCode::CONFLICT,
+            CompactError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        if status.is_server_error() {
+            tracing::warn!(operation = "cluster/compact", group = %node.group_id, error = %e, "request failed");
+        }
+        (status, e.to_string())
+    })?;
+    Ok(Json(CompactResponse {
+        pack: report.pack,
+        bundles: report.bundles,
+    }))
 }
 
 #[derive(Serialize)]
