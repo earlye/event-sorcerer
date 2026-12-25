@@ -39,3 +39,12 @@ Delivery-time compaction is chosen per subscription, writes nothing, and leaves 
 - `docs/adr/0012-one-multiplexed-websocket-per-client.md`
 - `issues/resolved/resolved-019f6923-6158-79c0-992a-a93467af28e4-single-multiplexed-websocket-api.md` —
   Grill Log, 2026-12-03.
+
+## Grill Log
+
+### 2026-12-25
+
+- Q: How does the server know that two events are about the same thing? The `es-id` idea under
+  Open questions does not work, because publishing the same `es-id` twice is rejected as a
+  duplicate. — A: The publisher sets `es-compaction-key`. A newer event with the same topic,
+  `es-event-kind` and key supersedes an older one (ADR 0036).
