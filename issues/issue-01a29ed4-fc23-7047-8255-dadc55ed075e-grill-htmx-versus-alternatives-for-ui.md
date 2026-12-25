@@ -7,11 +7,17 @@ components that Event Sorcerer provides are web components. The admin UI is
 server-rendered with HTMX today. Given that ADR, grill through whether HTMX
 is the ideal AJAX transport or whether some other approach is better.
 
+## Outcome
+
+HTMX stays for navigation and server-rendered content, and a web component
+fetches its own data from a URL that the page gives it. Recorded in
+`docs/adr/0035-htmx-renders-server-html-and-components-fetch-their-own-data.md`.
+No code changed.
+
 ## Blocking
 
-Possibly `issue-01a29ed2-7d76-7061-8859-56789e99ac85-admin-ui-pending-scrub-widget.md`,
-because the answer would affect how that widget gets its data. Nobody has
-decided that the widget has to wait.
+Nothing. `issue-01a29ed2-7d76-7061-8859-56789e99ac85-admin-ui-pending-scrub-widget.md`
+can go ahead: its widget fetches over HTTP from a URL that it is given.
 
 ## Relevant files
 
@@ -31,3 +37,6 @@ decided that the widget has to wait.
   admin UI proxies the socket and checks the `admin` role, because the
   instance's API has no authentication or `Origin` check. Forwarding only
   `subscribe` and `unsubscribe` at first was suggested and not answered.
+- Q: Is this the decision: the admin UI keeps HTMX for navigation and
+  server-rendered content, a web component fetches its own data from a URL that
+  the page gives it, and nothing is replaced now? — A: Agreed.
