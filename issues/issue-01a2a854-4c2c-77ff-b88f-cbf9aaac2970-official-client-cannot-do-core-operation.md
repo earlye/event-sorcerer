@@ -32,7 +32,7 @@ statement before relying on it.
 
 ## Overlapping open issues
 
-- `issue-019f6ce8-bb68-79d3-b506-a8ee48a48173-cross-language-sdk-generation.md`
+- `resolved/resolved-019f6ce8-bb68-79d3-b506-a8ee48a48173-cross-language-sdk-generation.md`
 - `issue-01a29c08-db4e-727b-a325-170b028b84f7-jepsen-coverage-of-apprentice-sdks.md`
 
 Read them first, and link to their work rather than repeat it.

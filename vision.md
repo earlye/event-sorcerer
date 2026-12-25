@@ -1405,12 +1405,14 @@ nicety.
   itself (documented, versioned HTTP/WS) remains the actual
   interoperability boundary, usable by any language's stock HTTP/WS
   libraries — that part still holds — but "official SDKs are additive"
-  undersold how soon this would actually matter. Approach: rather than
-  hand-writing or schema-codegen'ing a client per language, generate
+  undersold how soon this would actually matter. ~~Approach: generate
   each language's SDK from an LLM prompt against a shared spec, with
-  hand-maintained acceptance tests the generated SDK must pass —
-  tracked in its own issue, deliberately separate from (and not
-  blocking) hand-rolling the first, reference Rust implementation.
+  hand-maintained acceptance tests the generated SDK must pass.~~
+  **Superseded 2026-12-25:** SDK generation is dropped. The Rust client
+  is hand-written. A JavaScript client does not exist yet; whoever builds
+  the first web component that needs one writes it, using the Rust crate
+  as the reference and ordinary tests
+  (`docs/adr/0035-htmx-renders-server-html-and-components-fetch-their-own-data.md`).
   Also settled: the wire-format codec (the `es-*` header/`multipart`
   encode-decode logic already flagged as needing to be shared between
   `client-sdk` and `api`) becomes its own fourth crate depended on by
