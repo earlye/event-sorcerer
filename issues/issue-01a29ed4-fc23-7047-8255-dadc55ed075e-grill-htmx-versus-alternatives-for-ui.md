@@ -17,7 +17,8 @@ No code changed.
 ## Blocking
 
 Nothing. `issue-01a29ed2-7d76-7061-8859-56789e99ac85-admin-ui-pending-scrub-widget.md`
-can go ahead: its widget fetches over HTTP from a URL that it is given.
+can go ahead: its widget fetches over HTTP from a URL that it is given, through
+an admin UI route that the widget's change adds.
 
 ## Relevant files
 
@@ -29,7 +30,7 @@ can go ahead: its widget fetches over HTTP from a URL that it is given.
 ### 2026-12-24
 
 - Q: Should a host application be able to use our components in its own pages,
-  outside the admin UI? — A (a lean): Not yet, but it is planned. The admin UI
+  outside the admin UI? — A (tentative): Not yet, but it is planned. The admin UI
   keeps HTMX for now, and a component with live data fetches that data itself.
   The user pointed out that the instance's `/ws/v1` WebSocket can serve as the
   browser-facing data API.
