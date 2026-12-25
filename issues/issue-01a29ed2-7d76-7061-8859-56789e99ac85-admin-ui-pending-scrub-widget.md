@@ -36,3 +36,4 @@ Observed on 2026-12-22, to be checked when this is picked up:
 ## Decisions that apply
 
 - `docs/adr/0031-ui-components-are-web-components.md`
+- `docs/adr/0035-htmx-renders-server-html-and-components-fetch-their-own-data.md`
