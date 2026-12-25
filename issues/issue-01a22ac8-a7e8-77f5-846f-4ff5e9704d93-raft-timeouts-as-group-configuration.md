@@ -59,3 +59,9 @@ group-topic.
 - `api/src/routes/ws.rs` — the `/ws/v1` message limit, set from the same
   value.
 - `api/src/cli.rs` — the startup flags.
+
+## Grill Log
+
+### 2026-12-25
+
+- Q: Should a member adopt a new value when it applies the event, or at its next restart? — A: At its next restart. See ADR 0036.
