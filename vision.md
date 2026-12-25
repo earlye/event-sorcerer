@@ -1401,7 +1401,8 @@ nicety.
   `client-sdk-crate`: multi-language is a real, near-term requirement,
   not speculative.** The admin UI needs client-side JavaScript talking
   to the wire protocol directly, so at minimum Rust + JavaScript are
-  both needed now, with more languages likely later. The wire protocol
+  ~~both needed now~~ expected, with more languages likely later (no
+  component needs the JavaScript client yet). The wire protocol
   itself (documented, versioned HTTP/WS) remains the actual
   interoperability boundary, usable by any language's stock HTTP/WS
   libraries — that part still holds — but "official SDKs are additive"
@@ -1410,9 +1411,9 @@ nicety.
   hand-maintained acceptance tests the generated SDK must pass.~~
   **Superseded 2026-12-25:** SDK generation is dropped. The Rust client
   is hand-written. A JavaScript client does not exist yet; whoever builds
-  the first web component that needs one writes it, using the Rust crate
-  as the reference and ordinary tests
-  (`docs/adr/0035-htmx-renders-server-html-and-components-fetch-their-own-data.md`).
+  the first web component that needs one writes it
+  (`docs/adr/0035-htmx-renders-server-html-and-components-fetch-their-own-data.md`),
+  using the Rust crate as the reference, with ordinary tests.
   Also settled: the wire-format codec (the `es-*` header/`multipart`
   encode-decode logic already flagged as needing to be shared between
   `client-sdk` and `api`) becomes its own fourth crate depended on by

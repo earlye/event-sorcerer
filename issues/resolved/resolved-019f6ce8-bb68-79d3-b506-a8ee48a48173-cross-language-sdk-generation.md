@@ -8,9 +8,9 @@ from LLM prompts. No code changes.
 - The Rust thin client is hand-written
   (`event-sorcerer-client-sdk`).
 - A JavaScript client does not exist yet. Whoever builds the first web
-  component that needs one writes it, using the Rust crate as the
-  reference and ordinary tests
-  (`docs/adr/0035-htmx-renders-server-html-and-components-fetch-their-own-data.md`).
+  component that needs one writes it
+  (`docs/adr/0035-htmx-renders-server-html-and-components-fetch-their-own-data.md`),
+  using the Rust crate as the reference, with ordinary tests.
 - The durable engine is still bound rather than ported
   (`docs/adr/0002-bind-one-engine-do-not-port-apprentices.md`).
 
@@ -27,8 +27,8 @@ The tool meant to run that loop, `pdd-orchestrate`, was dropped on
 ## Rejected
 
 - **Build generation now for a JavaScript thin client.** No component
-  needs that client yet, and only one other target language is in
-  sight. A prompt and a regeneration pipeline would be more to maintain
+  needs that client yet, and JavaScript is the only other language
+  with a concrete use. A prompt and a regeneration pipeline would be more to maintain
   than the client itself.
 - **Drop generation but write a language-neutral test suite for the
   wire protocol now.** Such a suite pays off once there are two or more
@@ -61,6 +61,12 @@ The tool meant to run that loop, `pdd-orchestrate`, was dropped on
   staying in that issue file. Leaning toward promoting it (issue files
   eventually archive to `issues/resolved/`; a generation prompt needs a
   reference that doesn't move), not yet confirmed.
+
+### 2026-12-04
+
+- Q: Does the Rust client need a standalone `client-sdk-spec.md`? — A:
+  No. The spec existed to feed `pdd-orchestrate`, which was dropped.
+  (Settled while grilling `client-sdk-crate`.)
 
 ### 2026-12-25
 
