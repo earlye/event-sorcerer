@@ -72,9 +72,10 @@ remote, shipped to both mobile platforms from one Rust core via UniFFI.
   overhead is irrelevant at "publish an event" granularity; the real cost is
   marshalling payload bytes across WASM linear memory, bounded by keeping the API
   coarse — which the constraint above already forces.
-- Cross-language SDK generation narrows to thin clients and idiomatic wrappers, and
-  explicitly never the engine: an fsync-ordering or crash-consistency bug does not
-  reliably surface in acceptance tests.
+- Only thin clients and idiomatic wrappers are written per language, never the
+  engine: an fsync-ordering or crash-consistency bug does not reliably surface in
+  acceptance tests. (Generating them from LLM
+  prompts was considered and dropped on 2026-12-25.)
 - Unverified, and to be tested rather than assumed: `turso_core` cross-compiling to
   `aarch64-apple-ios` and the Android ABIs, and its VFS over OPFS sync access
   handles (including whatever COOP/COEP headers that requires).

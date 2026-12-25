@@ -34,7 +34,7 @@ Much of this repository's prose is written with AI help, and `README.md` says th
 
 ## Overlapping open issues
 
-- `issue-019f6ce8-bb68-79d3-b506-a8ee48a48173-cross-language-sdk-generation.md`
+- `resolved/resolved-019f6ce8-bb68-79d3-b506-a8ee48a48173-cross-language-sdk-generation.md` (declined 2026-12-25)
 - `issue-01a25185-c208-71ef-b180-316c7aafb572-adr-0014-stale-es-topics-line.md`
 
 Read them first, and link to their work rather than repeat it.
