@@ -52,3 +52,7 @@ Delivery-time compaction is chosen per subscription, writes nothing, and leaves 
   Batches (ADR 0037). The memory that each subscription needs for its batch is acceptable. Batches
   could later be shared between subscribers, or built as a view by an intermediary if memory
   becomes a problem.
+- Q: What happens to history: one batch, sent in full, or the subscriber chooses? — A: The
+  subscriber chooses. It can also start with no history, so that trucks appear as they next report,
+  or start from a recent time or duration, with that history either batched or in full. One batch
+  over years of history was judged too slow to be the only choice.
