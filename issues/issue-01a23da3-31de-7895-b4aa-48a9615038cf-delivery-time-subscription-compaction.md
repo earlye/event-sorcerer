@@ -19,20 +19,35 @@ truck's latest position, not 10 minutes of replay. The log must still hold every
 A projector can't serve this: it writes one durable output topic at one rate for everyone.
 Delivery-time compaction is chosen per subscription, writes nothing, and leaves the log complete.
 
-## Open questions
+## Plan (settled in the grill of 2026-12-29)
 
-- Which compaction stages to offer. The server only knows one kind of supersession on its own:
-  a newer event with the same `es-id` (projection upsert semantics) replaces an older one.
-  "Events in a window that contradict each other" needs domain knowledge, so it would need a
-  plugin that understands the event schema.
-- The `es-meta-` headers on `subscribe` that request compaction, for example a "latest per
-  `es-id`" mode plus a minimum interval.
-- Whether a compacting stage replaces `lagged` for a subscription that falls behind, by
-  collapsing superseded updates instead of dropping the subscription. This overlaps with
-  `vision.md`'s re-sending of current rows to a projection subscriber that falls behind
-  (`vision.md#projection-type-subscription`).
-- How `es-meta-length` counts when events are dropped (it counts delivered events today).
-- Whether stages become a public plugin interface (see the plugin-lifecycle issue).
+In the docs the feature is called **batched delivery**, so that it is not confused with
+**Compact**. Everything here is one PR.
+
+- **Compaction key** (ADR 0036). A publisher may put `es-compaction-key` on an event. A newer
+  event with the same topic, `es-event-kind` and key supersedes an older one. An event without a
+  key is never superseded. The log keeps every event.
+- **Turning it on.** `es-meta-interval: <ISO duration>` on an `events` `subscribe`, for a topic or
+  a whole group. The server collects events for the interval, drops superseded ones, sends the
+  rest in log order and starts again (ADR 0037). The stage never reorders events.
+- **Where to start.** `es-meta-since` takes a log position (as today), an ISO timestamp, an ISO
+  duration (that far back from now) or `now` (no history). Times compare with `es-ingested-at`.
+  The new values also work without batching. When absent, the start is as today.
+- **History.** `es-meta-history` is `compacted` (the default when batching) or `full`. `compacted`
+  treats the whole history as one batch that ends before `caught-up`. `full` sends the history
+  as it is, and batching starts after `caught-up`. Without batching it has no effect on delivery.
+- **Batch limit.** The server bounds the size of a batch. A full batch is sent early, so history
+  can then carry a key more than once.
+- **Slow subscribers.** A batching subscription is not dropped with `lagged` while it can keep
+  collecting and discarding. While a batch is being sent, the next one is collected. If a batch
+  fills up, the server stops reading until it is sent, and the usual `lagged` rule applies.
+- **Cursor safety.** A subscriber that resubscribes from the last position it received must lose
+  no compaction key. Check this for `lagged`, `unsubscribe`, disconnect, `until` (the held batch
+  is flushed before `end`), `length`, early flushes, and events that have the same position entry.
+- `es-meta-length` counts the events actually sent.
+- `es-meta-interval` on a `projections` subscribe is rejected.
+- Delivery stages stay internal. No public plugin interface.
+- Update `vision.md`, ADR 0012 and the `ws.rs` module docs to match.
 
 ## Relevant files
 
@@ -60,3 +75,7 @@ Delivery-time compaction is chosen per subscription, writes nothing, and leaves 
   also takes an ISO timestamp, an ISO duration or `now`, besides a log position. A new
   `es-meta-history` takes `compacted` (the default when the subscription batches) or `full`. The
   new `since` values also work without batching.
+- Q (final): Is a batching subscriber that cannot keep up dropped with `lagged`? — A: No, while
+  superseded events can be discarded. A full batch stops reading, and then the usual rule applies.
+  Also agreed: `es-meta-interval`, the name "batched delivery", `es-meta-length` counts sent
+  events, no batching for projections, no plugin interface, one PR.
