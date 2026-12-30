@@ -14,8 +14,14 @@ we do not think that applying a change without a restart is worth that risk.
 
 A configured value wins over the startup flags, so a flag cannot correct a bad
 one. A value can pass validation and still be unworkable, for example a heartbeat
-that is far too short for the network. So when you roll out a new value, restart
-one member at a time, the leader last, and check each before the next.
+that is far too short for the network.
+
+Checking members as you restart them does not catch every bad value. A leader
+uses its own heartbeat interval as the time limit for each `append_entries`, so a
+follower with a heartbeat that is too short looks healthy. The fault shows only
+when such a member leads, and by then there may be no leader with the old
+timeouts left. So try a new value first on a separate group that runs on the same
+network, and then restart the members of the live group one at a time.
 
 If a restarted member misbehaves, restart no more members. Send a new
 `group.configured` (a good value, or `null`) while a leader that still runs the
