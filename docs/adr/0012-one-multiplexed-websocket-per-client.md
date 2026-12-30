@@ -57,10 +57,13 @@ Which events a subscription receives is decided by a delivery stage, internal to
 A stage sees committed events in log order, with the clock, and may pass, drop or hold them. The
 cursor moves past every event that the stage is offered, so an event that it holds or drops is
 not read again. It never reorders or invents events: inventing
-events is a projector's job, and keeping that line keeps provenance clear. The stage boundary
-exists so that compaction requested by the subscriber (for example, at most one update per
-`es-id` every 2 seconds for a phone on a weak link) can be added later without changing the
-protocol's shape.
+events is a projector's job, and keeping that line keeps provenance clear.
+
+A subscriber can ask for **batched delivery** with `es-meta-interval`: the stage holds the events
+of each interval and drops those that a later one supersedes by `es-compaction-key`
+(`0036-publishers-name-what-supersedes-with-es-compaction-key.md`,
+`0037-superseded-events-are-dropped-from-batches.md`). Such a subscription is not dropped with
+`lagged` while it can keep collecting and discarding.
 
 <a name="time-until-deadline"></a>
 A subscription bounded by a time `until` (`es-meta-until`) ends with `end` at the first event

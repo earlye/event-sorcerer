@@ -1378,6 +1378,34 @@ pub fn read_after(
     resolve_bodies(conn, out)
 }
 
+/// The position of the first event, in position order, ingested at or after `ingested_at`, in
+/// `topic` or in every topic. Tombstones are left out. `ingested_at` need not rise with position
+/// (see [`read_range`]), so a later event can be older.
+pub fn first_ingested_at_or_after(
+    conn: &Conn,
+    topic: Option<&str>,
+    ingested_at: i64,
+) -> Result<Option<Position>, LimboError> {
+    let mut first = None;
+    turso::select(Detached, [EVENT.col(LOG_INDEX), EVENT.col(PART)])
+        .from(ES_EVENTS.alias(EVENT))
+        .where_(
+            EVENT
+                .col(INGESTED_AT)
+                .ge(val(ingested_at))
+                .and(live())
+                .and_opt(topic.map(|topic| EVENT.col(TOPIC).eq(val(topic)))),
+        )
+        .order_by([EVENT.col(LOG_INDEX), EVENT.col(PART)])
+        .limit(val(1))
+        .prepare(conn)?
+        .query(|row| {
+            first = Some((row.get::<i64>(0)? as u64, row.get::<i64>(1)? as u32));
+            Ok(())
+        })?;
+    Ok(first)
+}
+
 /// How many events lie past `after`, in `topic` or in every topic, counting no further than
 /// `cap`, so that the answer costs at most `cap` rows however far behind `after` is.
 pub fn count_after(

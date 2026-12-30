@@ -20,7 +20,12 @@
 //!   subscription reads as (CONTEXT.md, Consumer). A `projections` subscription does not use it.
 //! - `es-meta-since`, `es-meta-until` and `es-meta-length` bound a subscription, with the values
 //!   that `GET /topics/v1/{group}/{topic}` takes as `?since=`, `?until=` and `?length=`.
-//! - `es-meta-since-part`, which needs `es-meta-since`, starts a subscription after that part of
+//!   `es-meta-since` also takes an RFC 3339 time, an ISO 8601 duration or `now`; see
+//!   "Subscriptions" below.
+//! - `es-meta-interval`, on an `events` subscription, is an ISO 8601 duration longer than zero
+//!   that asks for batched delivery, and `es-meta-history` is `compacted`, the default, or
+//!   `full`. See "Batched delivery" below.
+//! - `es-meta-since-part`, which needs `es-meta-since` to be a log index, starts a subscription after that part of
 //!   entry `since`, rather than after the whole entry.
 //! - `es-meta-expiries`, on an `events` subscription, is `true` to ask for expiry notices, or
 //!   `false`, the default. See Expiry notices below.
@@ -86,8 +91,8 @@
 //! sent. A subscription's cursor is a position in the group log, so it moves past events of other
 //! topics too. History is read from the store a page at a time, only as fast as the socket takes
 //! it. When a read finds nothing more, the server sends `caught-up`, and from then on reads again
-//! whenever `last_applied` moves in the group's openraft metrics. Which events are delivered is
-//! decided by the subscription's delivery stage ([`stage`]).
+//! whenever `last_applied` moves in the group's openraft metrics. Which events are delivered, and
+//! when, is decided by the subscription's delivery stage ([`stage`]).
 //!
 //! A subscription to events starts after its consumer's position: the row for `es-meta-consumer`
 //! in the reserved projection type `es.consumers`, as this member has applied it, read as if it
@@ -100,6 +105,12 @@
 //! the server does not lock it. Delivery is at least once: when the serving member has not yet
 //! applied the consumer's latest acks, the subscription starts before events that the consumer
 //! has already acked.
+//!
+//! An `es-meta-since` that is a time starts at the first event of the subscription's topic, or
+//! group, that was ingested at or after it (`es-ingested-at`), and sends every event from there
+//! in log order, as an `until` time ends at the first event past it. A duration is that far back
+//! from this instance's clock. `now` starts after what this member has applied, so there is no
+//! history.
 //!
 //! The first bound reached ends the subscription with `end`: `until` (a log index, inclusive, or
 //! an RFC 3339 time), or `length` events delivered. A time `until` is compared with each event's
@@ -124,7 +135,38 @@
 //! delivered nothing. The client resumes by subscribing with those values as `es-meta-since` and
 //! `es-meta-since-part`, because the last event delivered can be partway through an entry. Lag is
 //! measured only when a live read returns a full page of [`PAGE`] events, so a subscription fewer
-//! than [`PAGE`] events behind is never dropped, whatever the limit.
+//! than [`PAGE`] events behind is never dropped, whatever the limit. A batching subscription
+//! differs; see "Batched delivery".
+//!
+//! # Batched delivery
+//!
+//! An `events` subscription with `es-meta-interval` gets its events in batches
+//! (`docs/adr/0037-superseded-events-are-dropped-from-batches.md`). The server collects events
+//! for the interval, counted from the first of them, drops the superseded ones, sends the rest
+//! in log order, and starts again. A newer event with the same topic, `es-event-kind` and
+//! `es-compaction-key` supersedes an older one in its batch
+//! (`docs/adr/0036-publishers-name-what-supersedes-with-es-compaction-key.md`), unless the newer
+//! one is due to expire before the older one. An event with no key, or an empty one, is never
+//! superseded, and an event that `es-meta-query` leaves out supersedes nothing. The log keeps
+//! every event. Since a dropped event always has a later one in the same batch, and a batch is
+//! sent in log order, a client that resubscribes from the last position that it received loses
+//! no key.
+//!
+//! With `es-meta-history: compacted`, the whole history is one batch, which is sent before
+//! `caught-up`. It ends at the first read that returns less than a full page. With `full`, the
+//! history is sent as it is, and batching starts after `caught-up`. Without `es-meta-interval`,
+//! `es-meta-history` does nothing.
+//!
+//! A batch holds at most 10,000 events, or about 8 MiB of headers and bodies, and a full one is
+//! sent early, so a key can be sent more than once, history included. While a batch is being
+//! sent, the next one is collected, so a slow subscriber gets fewer superseded events instead of
+//! being dropped. Only when the next batch is full and the last is still being sent does the
+//! server stop reading, and then the subscription is dropped with `lagged` if it is more than
+//! `subscription_lag_limit` events behind after `caught-up`.
+//!
+//! `es-meta-length` counts the events sent. A subscription that reaches `until` sends the batch
+//! that it holds before `end`. `unsubscribe` discards it. An event that expires while it is held
+//! is still sent, and a notice of its expiry follows it.
 //!
 //! # Expiry notices
 //!
@@ -152,8 +194,8 @@
 //! A `subscribe` with `es-meta-kind: projections` sets up a subscription to the rows of the
 //! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
 //! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`, and so is
-//! `es-meta-expiries`. The server attaches the subscription to the group's live feed of applied
-//! projection writes first, then sends `current-rows`, then the current rows in `es-id` order, a
+//! `es-meta-expiries`, `es-meta-interval` or `es-meta-history`. The server attaches the
+//! subscription to the group's live feed of applied projection writes first, then sends `current-rows`, then the current rows in `es-id` order, a
 //! page at a time. After each page it sends the writes that the feed holds for rows already sent,
 //! and drops those for rows still to come, which a later page reads. Then it sends `caught-up`,
 //! then each write as it is applied. A row or an upsert is sent as a document shaped like the
@@ -308,6 +350,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -331,7 +374,11 @@ use event_sorcerer_sdk::bundle::socket::CONSUMER;
 use event_sorcerer_sdk::bundle::socket::DELETE_AFTER;
 use event_sorcerer_sdk::bundle::socket::EXPIRIES;
 use event_sorcerer_sdk::bundle::socket::GROUP;
+use event_sorcerer_sdk::bundle::socket::HISTORY;
+use event_sorcerer_sdk::bundle::socket::HISTORY_COMPACTED;
+use event_sorcerer_sdk::bundle::socket::HISTORY_FULL;
 use event_sorcerer_sdk::bundle::socket::INGESTED_AT;
+use event_sorcerer_sdk::bundle::socket::INTERVAL;
 use event_sorcerer_sdk::bundle::socket::KIND;
 use event_sorcerer_sdk::bundle::socket::KIND_EVENTS;
 use event_sorcerer_sdk::bundle::socket::KIND_PROJECTIONS;
@@ -403,6 +450,7 @@ use crate::query::Warnings;
 mod stage;
 
 use stage::DeliveryStage;
+use stage::History;
 
 /// The default for `subscription_lag_limit`: how many events a live subscription may fall behind
 /// before it is dropped with `lagged`.
@@ -419,6 +467,10 @@ pub const PROJECTION_ENTRY_LEFT_VIEW: &str = "projection-entry.left-view";
 
 /// Events, or rows, per store read for one subscription.
 const PAGE: u64 = 64;
+
+/// Pages that one step of a batching subscription reads into its batch. It is more than the one
+/// page that a step sends, so that the next batch is collected while this one is being sent.
+const COLLECT_PAGES: usize = 16;
 
 /// Publishes that may wait for the connection's publish task before the connection stops reading.
 const PUBLISH_QUEUE: usize = 16;
@@ -593,7 +645,10 @@ async fn serve(socket: WebSocket, groups: Groups, settings: Settings) {
             Some(checked) = checks.recv() => connection.checked(checked).await,
             () = applied.notified() => Vec::new(),
             () = tokio::time::sleep_until(wake_at.unwrap_or_else(Instant::now)),
-                if wake_at.is_some() => connection.wake(Instant::now()),
+                if wake_at.is_some() => {
+                    connection.wake(Instant::now());
+                    Vec::new()
+                }
             out = connection.step(), if has_work => out,
         };
         for document in out {
@@ -991,8 +1046,15 @@ impl Connection {
                 &format!("{CONSUMER} {consumer:?} is not a UUID"),
             )
         })?;
+        // `since` takes more here than on the topic reads, so it is parsed apart.
+        let since = doc
+            .headers
+            .get(SINCE)
+            .map(|raw| parse_since(raw, now_millis()))
+            .transpose()
+            .map_err(|e| error_document(Code::Malformed, about, &e))?;
         let range = topics::parse_range(&topics::RangeQuery {
-            since: doc.headers.get(SINCE).map(str::to_string),
+            since: None,
             until: doc.headers.get(UNTIL).map(str::to_string),
             length: doc.headers.get(LENGTH).map(str::to_string),
         })
@@ -1010,15 +1072,41 @@ impl Connection {
                 })
             })
             .transpose()?;
-        let cursor = match (range.since, since_part) {
-            (Some(since), Some(part)) => Some((since, part)),
-            (Some(since), None) => Some(end_of(since)),
-            (None, Some(_)) => {
+        // The time that `since` gave, when no event stored so far is that new.
+        let mut skip_before = None;
+        let cursor = match (since, since_part) {
+            (Some(Since::Index(since)), Some(part)) => Some((since, part)),
+            (Some(Since::Index(since)), None) => Some(end_of(since)),
+            (_, Some(_)) => {
                 return Err(error_document(
                     Code::Malformed,
                     about,
-                    &format!("{SINCE_PART} needs {SINCE}"),
+                    &format!("{SINCE_PART} needs {SINCE} with a log index"),
                 ))
+            }
+            (Some(Since::Now), None) => applied_index(&node).map(end_of),
+            (Some(Since::IngestedAt(at)), None) => {
+                // Read first, so that an entry applied during the lookup is read and checked.
+                let applied = applied_index(&node);
+                let first = node
+                    .first_ingested_at_or_after(topic, at)
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!(
+                            subscription = id,
+                            group = %node.group_id,
+                            error = %e,
+                            "subscribe could not find where its since time starts"
+                        );
+                        error_document(Code::Internal, about, &format!("finding {SINCE}: {e}"))
+                    })?;
+                match first {
+                    Some(first) => position_before(first),
+                    None => {
+                        skip_before = Some(at);
+                        applied.map(end_of)
+                    }
+                }
             }
             (None, None) => consumer_position(&node, consumer).await.map_err(|e| {
                 tracing::warn!(
@@ -1035,6 +1123,25 @@ impl Connection {
                 )
             })?,
         };
+        let interval = doc
+            .headers
+            .get(INTERVAL)
+            .map(parse_interval)
+            .transpose()
+            .map_err(|e| error_document(Code::Malformed, about, &e))?;
+        let history = match doc.headers.get(HISTORY) {
+            None | Some(HISTORY_COMPACTED) => History::Compacted,
+            Some(HISTORY_FULL) => History::Full,
+            Some(raw) => {
+                return Err(error_document(
+                    Code::Malformed,
+                    about,
+                    &format!(
+                        "{HISTORY} {raw:?} is neither {HISTORY_COMPACTED:?} nor {HISTORY_FULL:?}"
+                    ),
+                ))
+            }
+        };
         let expiries = match doc.headers.get(EXPIRIES) {
             None | Some("false") => false,
             Some("true") => true,
@@ -1049,9 +1156,14 @@ impl Connection {
         if range.length == Some(0) {
             return Ok(vec![end_document(id)]);
         }
-        let stage: Box<dyn DeliveryStage> = match topic {
-            Some(topic) => Box::new(stage::Topic(topic.to_string())),
-            None => Box::new(stage::WholeGroup),
+        let stage: Box<dyn DeliveryStage> = match (interval, topic) {
+            (Some(interval), topic) => Box::new(stage::Batched::new(
+                topic.map(str::to_string),
+                interval,
+                history,
+            )),
+            (None, Some(topic)) => Box::new(stage::Topic(topic.to_string())),
+            (None, None) => Box::new(stage::WholeGroup),
         };
         let deadline = match range.until {
             Some(Until::IngestedAt(until)) => {
@@ -1077,7 +1189,11 @@ impl Connection {
             remaining: range.length,
             cursor,
             resume_after: cursor,
+            skip_before,
+            outbox: VecDeque::new(),
             caught_up: false,
+            owes_caught_up: false,
+            parked: BTreeMap::new(),
             kind_guard: topic.map(|topic| KindGuard::new(Kind::Events, topic)),
             query,
             read,
@@ -1096,9 +1212,11 @@ impl Connection {
         query: Option<Arc<dyn CompiledQuery>>,
         read: Option<ReadWatch>,
     ) -> Result<Vec<Vec<u8>>, Vec<u8>> {
-        if let Some(bound) = [SINCE, SINCE_PART, UNTIL, LENGTH, EXPIRIES]
-            .into_iter()
-            .find(|name| doc.headers.contains(name))
+        if let Some(bound) = [
+            SINCE, SINCE_PART, UNTIL, LENGTH, EXPIRIES, INTERVAL, HISTORY,
+        ]
+        .into_iter()
+        .find(|name| doc.headers.contains(name))
         {
             return Err(error_document(
                 Code::Malformed,
@@ -1446,11 +1564,11 @@ impl Connection {
         out
     }
 
-    /// Marks each deadline that has come as reached, runs every stage whose wake-up time has
-    /// come, and starts every idle check that is due.
-    fn wake(&mut self, now: Instant) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        self.subs.retain_mut(|sub| {
+    /// Marks each deadline that has come as reached, releases the batch of every stage whose
+    /// wake-up time has come, and starts every idle check that is due. [`Self::step`] sends what
+    /// this releases.
+    fn wake(&mut self, now: Instant) {
+        for sub in &mut self.subs {
             if matches!(sub.deadline, Some(Deadline::At(at)) if at <= now) {
                 let applied = sub.applied();
                 tracing::debug!(
@@ -1461,19 +1579,9 @@ impl Connection {
                 );
                 sub.deadline = Some(Deadline::Reached(applied));
             }
-            if sub.stage.wake_at().is_none_or(|at| at > now) {
-                return true;
-            }
-            let released = sub.stage.wake(now);
-            let before = out.len();
-            let ended = sub.deliver_all(released, &mut out);
-            if let Some(read) = sub.read.as_mut().filter(|_| out.len() > before) {
-                read.sent = now;
-            }
-            !ended
-        });
+            sub.release_due(now);
+        }
         self.start_idle_checks(now);
-        out
     }
 }
 
@@ -1484,14 +1592,17 @@ fn next_expiries(
     sub: &str,
     group: GroupId,
     topic: Option<&str>,
-) -> Vec<Vec<u8>> {
+) -> Vec<(Position, Vec<u8>)> {
     loop {
         match feed.try_recv() {
             Ok(batch) => {
                 return batch
                     .iter()
                     .filter(|event| topic.is_none_or(|topic| topic == event.topic))
-                    .map(|event| expired_document(sub, event))
+                    .map(|event| {
+                        let position = (event.log_index, event.part);
+                        (position, expired_document(sub, event))
+                    })
                     .collect();
             }
             Err(TryRecvError::Lagged(missed)) => tracing::info!(
@@ -1521,7 +1632,19 @@ struct Subscription {
     /// Where a resubscribe continues from: the last position delivered or, before any event is,
     /// the start that `since` gave.
     resume_after: Option<Position>,
+    /// Events ingested before this time are skipped, until one that is not arrives. Set when a
+    /// `since` time is newer than every event stored at the subscribe.
+    skip_before: Option<i64>,
+    /// The events that the stage has released and that are not sent yet, in log order. Only a
+    /// batching subscription keeps any between two steps.
+    outbox: VecDeque<StoredEvent>,
+    /// Is the history read?
     caught_up: bool,
+    /// Whether `caught-up` is still to be sent, after what is in the outbox.
+    owes_caught_up: bool,
+    /// Expiry notices about events that are released or held and not sent yet, so that a notice
+    /// follows its event.
+    parked: BTreeMap<Position, Vec<u8>>,
     /// `Some` exactly for a topic subscription; `None` for a subscription to the whole group,
     /// which has no topic to check.
     kind_guard: Option<KindGuard>,
@@ -1550,6 +1673,56 @@ fn time_to_deadline(until: i64, grace: Duration, now: i64) -> Duration {
     let grace = i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
     let wait = until.saturating_add(grace).saturating_sub(now);
     Duration::from_millis(u64::try_from(wait).unwrap_or(0))
+}
+
+/// Where `es-meta-since` starts a subscription.
+#[derive(Debug, PartialEq, Eq)]
+enum Since {
+    /// After this log index.
+    Index(u64),
+    /// At the first event ingested at or after this time, in milliseconds since the epoch.
+    IngestedAt(i64),
+    /// With no history.
+    Now,
+}
+
+/// A log index, an RFC 3339 time, an ISO 8601 duration back from `now`, or `now`.
+fn parse_since(raw: &str, now: i64) -> Result<Since, String> {
+    if raw == "now" {
+        return Ok(Since::Now);
+    }
+    if let Ok(index) = raw.parse() {
+        return Ok(Since::Index(index));
+    }
+    if let Ok(back) = bundle::duration::parse(raw) {
+        let back = bundle::duration::as_millis_i64(back);
+        return Ok(Since::IngestedAt(now.saturating_sub(back)));
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|at| Since::IngestedAt(at.timestamp_millis()))
+        .map_err(|_| {
+            format!(
+                "{SINCE} must be a log index, an RFC 3339 timestamp, an ISO 8601 duration or \
+                 \"now\", got {raw:?}"
+            )
+        })
+}
+
+/// An `es-meta-interval`: an ISO 8601 duration longer than zero.
+fn parse_interval(raw: &str) -> Result<Duration, String> {
+    match bundle::duration::parse(raw) {
+        Ok(interval) if !interval.is_zero() => Ok(interval),
+        Ok(_) => Err(format!("{INTERVAL} must be longer than zero, got {raw:?}")),
+        Err(e) => Err(format!("{INTERVAL} {raw:?}: {e}")),
+    }
+}
+
+/// The position to read after so that the event at `position` is read first.
+fn position_before((index, part): Position) -> Option<Position> {
+    match part.checked_sub(1) {
+        Some(part) => Some((index, part)),
+        None => index.checked_sub(1).map(end_of),
+    }
 }
 
 /// The local wall clock, in milliseconds since the epoch, as `es-ingested-at` is stamped.
@@ -1582,7 +1755,21 @@ impl Subscription {
             Some(Deadline::At(at)) => Some(at),
             Some(Deadline::Reached(_)) | None => None,
         };
-        self.stage.wake_at().into_iter().chain(deadline).min()
+        // A batch waits for the one before it to be sent, however late that makes it.
+        let stage = self.stage.wake_at().filter(|_| self.sent_all());
+        stage.into_iter().chain(deadline).min()
+    }
+
+    /// Is everything that the stage released sent, `caught-up` included?
+    fn sent_all(&self) -> bool {
+        self.outbox.is_empty() && !self.owes_caught_up
+    }
+
+    /// Releases the stage's batch into the outbox, if it is due and the last one is sent.
+    fn release_due(&mut self, now: Instant) {
+        if self.sent_all() && self.stage.wake_at().is_some_and(|at| at <= now) {
+            self.outbox.extend(self.stage.wake(now));
+        }
     }
 
     /// Has the group's raft stopped?
@@ -1606,16 +1793,20 @@ impl Subscription {
     }
 
     fn has_work(&self) -> bool {
-        !self.caught_up
+        !self.sent_all()
             || self.bounded()
             || self.stopped()
             || self.expiries.as_ref().is_some_and(|feed| !feed.is_empty())
             || self.kind_guard.as_ref().is_some_and(KindGuard::has_work)
-            || self.behind(self.applied())
+            // A full stage takes no more until it is woken.
+            || (!self.stage.full() && (!self.caught_up || self.behind(self.applied())))
     }
 
-    /// Reads the next page past the cursor and offers it to the stage. Returns the documents to
-    /// send, and whether the subscription has ended. Cancel-safe: the awaits come first.
+    /// Reads past the cursor and offers what it reads to the stage: one page, or up to
+    /// [`COLLECT_PAGES`] pages for a stage that is collecting a batch. Then sends up to a page of
+    /// what the stage has released. Returns the documents to send, and whether the subscription
+    /// has ended. Cancel-safe: everything read is kept in `self`, and documents are made only
+    /// after the last await.
     async fn step(&mut self, lag_limit: u64, now: Instant) -> (Vec<Vec<u8>>, bool) {
         let mut out = Vec::new();
         if self.bounded() {
@@ -1631,94 +1822,199 @@ impl Subscription {
             }
         }
         let applied = self.applied();
-        if !self.behind(applied) {
-            if !self.caught_up {
-                self.caught_up = true;
-                out.push(sub_document(OP_CAUGHT_UP, &self.id));
+        let pages = if self.stage.holds() { COLLECT_PAGES } else { 1 };
+        for _ in 0..pages {
+            let holds = self.stage.holds();
+            if holds && self.stage.full() {
+                // The batch before is still being sent, so this one cannot go, and the
+                // subscription can fall behind like any other.
+                if self.caught_up && !self.owes_caught_up && !self.outbox.is_empty() {
+                    match self.lags(lag_limit).await {
+                        Ok(false) => {}
+                        Ok(true) => return (vec![self.lagged(lag_limit)], true),
+                        Err(e) => return (vec![self.internal(e)], true),
+                    }
+                }
+                break;
             }
-            self.send_expiries(&mut out);
-            return (out, false);
-        }
-        let topic = self.stage.topic();
-        let page = match self.node.read_after(topic, self.cursor, PAGE).await {
-            Ok(page) => page,
-            Err(e) => return (vec![self.internal(e)], true),
-        };
-        let full = page.len() as u64 == PAGE;
-        if self.caught_up && full {
-            match self
-                .node
-                .count_after(topic, self.cursor, lag_limit.saturating_add(1))
-                .await
-            {
-                Ok(behind) if behind > lag_limit => return (vec![self.lagged(lag_limit)], true),
-                Ok(_) => {}
+            // What passes through is sent before more is read.
+            if !holds && !self.outbox.is_empty() {
+                break;
+            }
+            if !self.behind(applied) {
+                self.end_history();
+                break;
+            }
+            let topic = self.stage.topic();
+            let page = match self.node.read_after(topic, self.cursor, PAGE).await {
+                Ok(page) => page,
                 Err(e) => return (vec![self.internal(e)], true),
-            }
-        }
-        for event in page {
-            let past_until = match self.until {
-                Some(Until::Index(until)) => event.log_index > until,
-                Some(Until::IngestedAt(until)) => event.ingested_at > until,
-                None => false,
             };
-            if past_until {
-                self.finish(&mut out);
-                return (out, true);
+            let full_page = page.len() as u64 == PAGE;
+            if !holds && self.caught_up && full_page {
+                match self.lags(lag_limit).await {
+                    Ok(false) => {}
+                    Ok(true) => return (vec![self.lagged(lag_limit)], true),
+                    Err(e) => return (vec![self.internal(e)], true),
+                }
             }
-            self.cursor = Some((event.log_index, event.part));
-            let released = self.stage.offer(event, now);
-            if self.deliver_all(released, &mut out) {
-                return (out, true);
+            let mut left = false;
+            for event in page {
+                let past_until = match self.until {
+                    Some(Until::Index(until)) => event.log_index > until,
+                    Some(Until::IngestedAt(until)) => event.ingested_at > until,
+                    None => false,
+                };
+                if past_until {
+                    self.finish(&mut out);
+                    return (out, true);
+                }
+                if holds && self.stage.full() {
+                    left = true;
+                    break;
+                }
+                self.cursor = Some((event.log_index, event.part));
+                if self.skip_before.is_some_and(|at| event.ingested_at < at) {
+                    continue;
+                }
+                self.skip_before = None;
+                // An event that the query leaves out must not supersede one that it sends.
+                if holds && self.query.is_some() {
+                    let query = self.query.as_deref();
+                    match event_document(&self.id, self.node.group_id, &event, query) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => continue,
+                        Err(e) => return (vec![self.internal(e)], true),
+                    }
+                }
+                self.outbox.extend(self.stage.offer(event, now));
+            }
+            if left {
+                break;
+            }
+            if !full_page {
+                self.cursor = self.cursor.max(applied.map(end_of));
+                // A compacted history ends here, not at a later read, which new publishes could
+                // keep from ever finding nothing.
+                if self.stage.holds() && !self.bounded() {
+                    self.end_history();
+                }
+                break;
             }
         }
-        if !full {
-            self.cursor = self.cursor.max(applied.map(end_of));
+        self.release_due(now);
+        if self.drain(PAGE as usize, &mut out) {
+            return (out, true);
         }
-        // Sent after the page. If the page holds an event that has since expired, the
-        // subscriber then gets the event before its notice.
+        // Sent after the events. If an event that is sent has since expired, the subscriber
+        // then gets the event before its notice.
         self.send_expiries(&mut out);
         (out, false)
     }
 
-    /// Appends what [`next_expiries`] finds in the subscription's feed, if it has one.
-    fn send_expiries(&mut self, out: &mut Vec<Vec<u8>>) {
-        if let Some(feed) = self.expiries.as_mut() {
-            let group = self.node.group_id;
-            out.extend(next_expiries(feed, &self.id, group, self.stage.topic()));
+    /// Is the subscription more than `lag_limit` events behind?
+    async fn lags(&mut self, lag_limit: u64) -> anyhow::Result<bool> {
+        let behind = self
+            .node
+            .count_after(self.stage.topic(), self.cursor, lag_limit.saturating_add(1))
+            .await?;
+        Ok(behind > lag_limit)
+    }
+
+    /// The first time that a read finds nothing more: releases what the stage held of the
+    /// history, to be followed by `caught-up`.
+    fn end_history(&mut self) {
+        if !self.caught_up {
+            self.caught_up = true;
+            self.owes_caught_up = true;
+            self.outbox.extend(self.stage.caught_up());
         }
     }
 
-    /// Delivers what the stage still holds, then ends the subscription.
+    /// Appends what [`next_expiries`] finds in the subscription's feed, if it has one, parking
+    /// the notices about events that are still to be sent.
+    fn send_expiries(&mut self, out: &mut Vec<Vec<u8>>) {
+        let Some(feed) = self.expiries.as_mut() else {
+            return;
+        };
+        let group = self.node.group_id;
+        let unsent = self
+            .outbox
+            .front()
+            .map(|event| (event.log_index, event.part))
+            .or_else(|| self.stage.first_held());
+        for (position, notice) in next_expiries(feed, &self.id, group, self.stage.topic()) {
+            let pending = unsent.is_some_and(|unsent| unsent <= position)
+                && self.cursor.is_some_and(|cursor| position <= cursor);
+            if pending {
+                self.parked.insert(position, notice);
+            } else {
+                out.push(notice);
+            }
+        }
+    }
+
+    /// Delivers what is released and what the stage still holds, then ends the subscription.
     fn finish(&mut self, out: &mut Vec<Vec<u8>>) {
-        let released = self.stage.finish();
-        if !self.deliver_all(released, out) {
+        if self.drain(usize::MAX, out) {
+            return;
+        }
+        self.outbox.extend(self.stage.finish());
+        if !self.drain(usize::MAX, out) {
             out.push(end_document(&self.id));
         }
     }
 
-    /// Appends a document for each event, in order, until `length` is reached. Returns whether
-    /// the subscription has ended, in which case its last document is already in `out`.
-    fn deliver_all(&mut self, events: Vec<StoredEvent>, out: &mut Vec<Vec<u8>>) -> bool {
-        for event in events {
-            let position = (event.log_index, event.part);
-            match event_document(&self.id, self.node.group_id, &event, self.query.as_deref()) {
-                Ok(Some(document)) => out.push(document),
-                // The event does not match the query: nothing is sent, and it is not counted
-                // against `length`.
-                Ok(None) => continue,
-                Err(e) => {
-                    out.push(self.internal(e));
-                    return true;
-                }
+    /// Sends up to `limit` events from the outbox, each followed by the parked notices that it
+    /// passes, and `caught-up` if it is owed and the outbox empties. Returns whether the
+    /// subscription has ended, in which case its last document is already in `out`.
+    fn drain(&mut self, limit: usize, out: &mut Vec<Vec<u8>>) -> bool {
+        for _ in 0..limit {
+            let Some(event) = self.outbox.pop_front() else {
+                break;
+            };
+            if self.deliver(&event, out) {
+                return true;
             }
-            self.resume_after = Some(position);
-            if let Some(remaining) = self.remaining.as_mut() {
-                *remaining -= 1;
-                if *remaining == 0 {
-                    out.push(end_document(&self.id));
-                    return true;
-                }
+            let sent = (event.log_index, event.part);
+            while self
+                .parked
+                .first_key_value()
+                .is_some_and(|(position, _)| *position <= sent)
+            {
+                out.extend(self.parked.pop_first().map(|(_, notice)| notice));
+            }
+        }
+        // A notice can be parked for a position that nothing sent will pass, such as that of
+        // an event that the query left out.
+        if self.outbox.is_empty() && self.stage.first_held().is_none() {
+            out.extend(std::mem::take(&mut self.parked).into_values());
+        }
+        if self.outbox.is_empty() && std::mem::take(&mut self.owes_caught_up) {
+            out.push(sub_document(OP_CAUGHT_UP, &self.id));
+        }
+        false
+    }
+
+    /// Appends a document for the event, unless the query leaves it out. Returns whether the
+    /// subscription has ended, in which case its last document is already in `out`.
+    fn deliver(&mut self, event: &StoredEvent, out: &mut Vec<Vec<u8>>) -> bool {
+        match event_document(&self.id, self.node.group_id, event, self.query.as_deref()) {
+            Ok(Some(document)) => out.push(document),
+            // The event does not match the query: nothing is sent, and it is not counted
+            // against `length`.
+            Ok(None) => return false,
+            Err(e) => {
+                out.push(self.internal(e));
+                return true;
+            }
+        }
+        self.resume_after = Some((event.log_index, event.part));
+        if let Some(remaining) = self.remaining.as_mut() {
+            *remaining -= 1;
+            if *remaining == 0 {
+                out.push(end_document(&self.id));
+                return true;
             }
         }
         false
@@ -2494,7 +2790,7 @@ mod tests {
         assert!(next().is_empty());
         assert_eq!(
             next(),
-            vec![expired_document("s", &expired("kept", "orders"))]
+            vec![((1, 0), expired_document("s", &expired("kept", "orders")))]
         );
         assert!(next().is_empty());
     }
@@ -2534,7 +2830,11 @@ mod tests {
             remaining: None,
             cursor: None,
             resume_after: None,
+            skip_before: None,
+            outbox: VecDeque::new(),
             caught_up: true,
+            owes_caught_up: false,
+            parked: BTreeMap::new(),
             kind_guard: None,
             query: None,
             expiries: Some(feed),
@@ -2591,6 +2891,35 @@ mod tests {
             Duration::from_millis(i64::MAX as u64)
         );
         assert_eq!(time_to_deadline(i64::MIN, grace, i64::MAX), Duration::ZERO);
+    }
+
+    #[test]
+    fn since_takes_an_index_a_time_a_duration_or_now() {
+        assert_eq!(parse_since("7", 0), Ok(Since::Index(7)));
+        assert_eq!(parse_since("now", 0), Ok(Since::Now));
+        assert_eq!(
+            parse_since("1970-01-01T00:00:01Z", 0),
+            Ok(Since::IngestedAt(1_000))
+        );
+        assert_eq!(parse_since("PT10S", 15_000), Ok(Since::IngestedAt(5_000)));
+        for bad in ["", "-1", "Now", "yesterday", "P"] {
+            assert!(parse_since(bad, 0).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_interval_is_a_duration_longer_than_zero() {
+        assert_eq!(parse_interval("PT2S"), Ok(Duration::from_secs(2)));
+        for bad in ["PT0S", "2", ""] {
+            assert!(parse_interval(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_position_before_an_event_reads_it_first() {
+        assert_eq!(position_before((5, 2)), Some((5, 1)));
+        assert_eq!(position_before((5, 0)), Some((4, u32::MAX)));
+        assert_eq!(position_before((0, 0)), None);
     }
 
     /// `es-meta-kind` takes exactly `events` and `projections`.

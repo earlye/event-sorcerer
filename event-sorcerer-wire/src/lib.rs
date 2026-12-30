@@ -141,6 +141,12 @@ pub const ES_CONSENSUS_REQUIRED: &str = "required";
 /// by id must use that form.
 pub const ES_CONSUMER: &str = "es-consumer";
 
+/// What an event is about, chosen by its publisher. A newer event with the same topic,
+/// [`ES_EVENT_KIND`] and key supersedes an older one, for a subscriber that asks for batched
+/// delivery. The log keeps both
+/// (`docs/adr/0036-publishers-name-what-supersedes-with-es-compaction-key.md`).
+pub const ES_COMPACTION_KEY: &str = "es-compaction-key";
+
 /// The consumer that an [`ES_CONSUMER`] or `es-meta-consumer` value names, if it is a UUID.
 /// Gate 1, `apply()` and the WebSocket's subscribe all parse a consumer with it, so that they
 /// agree on which values name which consumer.

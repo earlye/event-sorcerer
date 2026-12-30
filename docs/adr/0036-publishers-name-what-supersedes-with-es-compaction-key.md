@@ -18,3 +18,11 @@ The log keeps every event either way.
 
 The publisher's header works with any body format, and the server only compares strings. Either of
 the last two could later supply the same key from another source.
+
+## Consequences
+
+- An event does not supersede an older one that is due to expire later than it does. If it did,
+  the newer event could expire while a subscriber was disconnected, after the server had already
+  dropped the older one, which the log would still hold. Both are sent instead.
+- An event that the subscription's query leaves out supersedes nothing.
+- An empty `es-compaction-key` counts as no key.

@@ -348,6 +348,18 @@ impl StateMachineStore {
         event_store::read_after(&conn, topic, after, limit).map_err(anyhow::Error::from)
     }
 
+    /// The position of the first event ingested at or after `ingested_at`, in `topic` or in every
+    /// topic.
+    pub async fn first_ingested_at_or_after(
+        &self,
+        topic: Option<&str>,
+        ingested_at: i64,
+    ) -> anyhow::Result<Option<Position>> {
+        let conn = self.db.read().await?;
+        event_store::first_ingested_at_or_after(&conn, topic, ingested_at)
+            .map_err(anyhow::Error::from)
+    }
+
     /// How many events lie past `after`, in `topic` or in every topic, up to `cap`.
     pub async fn count_after(
         &self,
