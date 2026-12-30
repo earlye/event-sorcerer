@@ -443,7 +443,8 @@ impl Cli {
         }
     }
 
-    /// The openraft timeouts this node runs with, from the three timeout flags.
+    /// The openraft timeouts from the three timeout flags. A node runs with these unless its
+    /// group configures `raft-timeouts`.
     pub fn raft_timeouts(&self) -> RaftTimeouts {
         RaftTimeouts {
             heartbeat_interval: self.heartbeat_interval,
