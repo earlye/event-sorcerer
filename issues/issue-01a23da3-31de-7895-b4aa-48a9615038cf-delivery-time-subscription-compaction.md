@@ -59,9 +59,8 @@ In the docs the feature is called **batched delivery**, so that it is not confus
 
 ### 2026-12-25
 
-- Q: How does the server know that two events are about the same thing? The `es-id` idea in
-  the first draft of this issue does not work, because publishing the same `es-id` twice is rejected as a
-  duplicate. — A: The publisher sets `es-compaction-key`. A newer event with the same topic,
+- Q: How does the server know that two events are about the same thing? `es-id` cannot be
+  used for this, because publishing the same `es-id` twice is rejected as a duplicate. — A: The publisher sets `es-compaction-key`. A newer event with the same topic,
   `es-event-kind` and key supersedes an older one (ADR 0036).
 ### 2026-12-29
 

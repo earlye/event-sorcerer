@@ -1089,7 +1089,7 @@ impl Connection {
             (Some(Since::Now), None) => {
                 let applied = applied_index(&node);
                 if applied.is_none() {
-                    // A cursor of `None` reads from the start, so what arrives is skipped by time.
+                    // A cursor of `None` reads from the start, so skip events ingested before now.
                     skip_before = Some(now_millis());
                 }
                 applied.map(end_of)
@@ -2863,10 +2863,11 @@ mod tests {
         assert!(!ended && !subscription.has_work());
     }
 
-    /// A batching subscription whose batch is full while the last one is still unsent is
-    /// dropped with `lagged`, like any other that is too far behind.
-    #[tokio::test]
-    async fn a_full_batch_behind_an_unsent_one_is_lagged() {
+    /// A node that leads a group of one, with `count` unkeyed events published to `orders`.
+    /// The directory holds its store.
+    async fn node_with_orders(
+        count: usize,
+    ) -> (tempfile::TempDir, event_sorcerer_sdk::EventSorcererNode) {
         let dir = tempfile::tempdir().expect("tempdir");
         let group = GroupId::nil();
         let node = event_sorcerer_sdk::EventSorcererNode::new(event_sorcerer_sdk::NodeConfig {
@@ -2892,7 +2893,7 @@ mod tests {
         })
         .await
         .expect("a leader");
-        for _ in 0..3 {
+        for _ in 0..count {
             let mut headers = Headers::new();
             headers.push(bundle::ES_EVENT_KIND, "test.happened");
             headers.push(bundle::ES_TTL, "null");
@@ -2903,6 +2904,69 @@ mod tests {
                 .await
                 .expect("publish");
         }
+        (dir, node)
+    }
+
+    /// A batch that fills partway through a page leaves the rest of the page to be read again, so
+    /// no event is skipped or sent twice.
+    #[tokio::test]
+    async fn a_batch_that_fills_partway_through_a_page_loses_nothing() {
+        let (_dir, node) = node_with_orders(5).await;
+        let events = node.read_after(None, None, 5).await.expect("read");
+        let mut expected: Vec<Vec<u8>> = events
+            .iter()
+            .map(|event| {
+                event_document("s", node.group_id, event, None)
+                    .expect("document")
+                    .expect("no query leaves it out")
+            })
+            .collect();
+        expected.push(sub_document(OP_CAUGHT_UP, "s"));
+        let stage = stage::Batched::with_limit(
+            None,
+            Duration::from_secs(3600),
+            History::Compacted,
+            2,
+            1 << 20,
+        );
+        let mut subscription = Subscription {
+            id: "s".to_string(),
+            node: Arc::new(node),
+            stage: Box::new(stage),
+            until: None,
+            deadline: None,
+            remaining: None,
+            cursor: None,
+            resume_after: None,
+            skip_before: None,
+            outbox: VecDeque::new(),
+            caught_up: false,
+            owes_caught_up: false,
+            parked: BTreeMap::new(),
+            kind_guard: None,
+            query: None,
+            expiries: None,
+            read: None,
+        };
+
+        let mut sent = Vec::new();
+        for _ in 0..10 {
+            if !subscription.has_work() {
+                break;
+            }
+            let (out, ended) = subscription.step(10, Instant::now()).await;
+            assert!(!ended);
+            sent.extend(out);
+        }
+
+        assert_eq!(sent, expected);
+    }
+
+    /// A batching subscription whose batch is full while the last one is still unsent is
+    /// dropped with `lagged`, like any other that is too far behind.
+    #[tokio::test]
+    async fn a_full_batch_behind_an_unsent_one_is_lagged() {
+        let (_dir, node) = node_with_orders(3).await;
 
         let mut events = node.read_after(None, None, 3).await.expect("read");
         let mut stage = stage::Batched::with_limit(

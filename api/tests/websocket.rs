@@ -2912,8 +2912,8 @@ async fn a_compacted_history_longer_than_a_page_is_one_batch() {
     assert_eq!(op(&receive(&mut socket).await), "caught-up");
 }
 
-/// The notice of a held event that expires follows the event. That of a superseded one, which is
-/// never sent, does not wait for the batch.
+/// The notice of a held event that expires follows the event. Only the notice of a superseded
+/// event that comes before every held event goes out without waiting for the batch.
 #[tokio::test]
 async fn expiry_notices_of_held_and_superseded_events() {
     let dir = tempfile::tempdir().expect("tempdir");

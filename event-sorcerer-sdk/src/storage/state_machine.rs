@@ -84,7 +84,7 @@ use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
 
-/// Events that one hold of the db looks at while searching for a time.
+/// How many events a search for a time reads each time it holds the db.
 const SEEK_PAGE: u64 = 1024;
 
 /// The tables this store writes, and nothing else does.
@@ -361,10 +361,22 @@ impl StateMachineStore {
         ingested_at: i64,
         through: Option<u64>,
     ) -> anyhow::Result<Option<Position>> {
+        self.search_ingested_at(topic, ingested_at, through, SEEK_PAGE)
+            .await
+    }
+
+    /// [`Self::first_ingested_at_or_after`], `page` events at a time.
+    async fn search_ingested_at(
+        &self,
+        topic: Option<&str>,
+        ingested_at: i64,
+        through: Option<u64>,
+        page: u64,
+    ) -> anyhow::Result<Option<Position>> {
         let mut after = None;
         loop {
             let conn = self.db.read().await?;
-            match event_store::seek_ingested_at(&conn, topic, ingested_at, after, SEEK_PAGE)? {
+            match event_store::seek_ingested_at(&conn, topic, ingested_at, after, page)? {
                 Seek::Found(position) => return Ok(Some(position)),
                 Seek::More(last) if through.is_some_and(|through| last.0 <= through) => {
                     after = Some(last);
@@ -1048,6 +1060,29 @@ pub(crate) mod tests {
         let after = resume_point(target, &view).await;
         let bytes = stream_bytes(&view, after).await;
         install(target, &meta, &bytes).await;
+    }
+
+    /// The search for a time reads page after page until it finds a match, and reads no further
+    /// page once one reaches past `through`.
+    #[tokio::test]
+    async fn a_search_for_a_time_pages_up_to_through() {
+        let mut store = open(&scratch_storage());
+        let entries = (1..=6u8).map(|n| {
+            let ingested_at = if n < 5 { "1000000" } else { "2000000" };
+            let mut bundle = Bundle::new(Headers::new(), vec![event(n, "body")]);
+            bundle.headers.set(bundle::ES_INGESTED_AT, ingested_at);
+            bundle.headers.set(bundle::ES_GOVERNING_TTL, "null");
+            entry(u64::from(n), bundle::encode(&bundle))
+        });
+        store.apply(entries).await.expect("apply");
+
+        for (through, expected) in [(Some(4), Some((5, 0))), (Some(2), None), (None, None)] {
+            let found = store
+                .search_ingested_at(None, 2_000_000, through, 2)
+                .await
+                .expect("search");
+            assert_eq!(found, expected, "through {through:?}");
+        }
     }
 
     /// A checkpoint pins the bundles of its snapshot until it is dropped, so that a sweep leaves
