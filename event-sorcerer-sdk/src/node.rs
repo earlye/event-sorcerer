@@ -157,11 +157,39 @@ impl RaftTimeouts {
 
     /// The largest timeout that `api`'s flags and the group configuration accept: one hour.
     pub const MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+    /// The heartbeat interval, the election minimum and the election maximum in whole
+    /// milliseconds, which is what openraft counts.
+    pub(crate) fn millis(self) -> [u64; 3] {
+        [
+            self.heartbeat_interval,
+            self.election_timeout_min,
+            self.election_timeout_max,
+        ]
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
 }
 
-/// Whole milliseconds, which is what openraft counts.
-fn millis_of(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+/// openraft's config for `timeouts` and `checkpoints`. Refuses timeouts that a member cannot run
+/// with.
+fn raft_config(timeouts: RaftTimeouts, checkpoints: CheckpointPolicy) -> anyhow::Result<Config> {
+    let [heartbeat_interval, election_timeout_min, election_timeout_max] = timeouts.millis();
+    // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
+    anyhow::ensure!(
+        heartbeat_interval > 0,
+        "the RAFT heartbeat interval must be above zero"
+    );
+    let config = Config {
+        heartbeat_interval,
+        election_timeout_min,
+        election_timeout_max,
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(checkpoints.every_entries),
+        max_in_snapshot_log_to_keep: checkpoints.keep_entries,
+        ..Default::default()
+    };
+    config
+        .validate()
+        .context("the RAFT timeouts are out of order")
 }
 
 impl Default for RaftTimeouts {
@@ -347,6 +375,10 @@ impl EventSorcererNode {
             checkpoints,
         } = config;
 
+        // The host's timeouts are checked even when a configured value wins over them. Otherwise
+        // bad ones would go unnoticed until the key was set back to `null`.
+        raft_config(host_timeouts, checkpoints)?;
+
         // Refuses a db that records a different id, or no id at all, so this member reads back
         // its vote, log and membership under the id it was given.
         let (log_store, mut state_machine, freshness) = storage::open(&storage, group_id, id)?;
@@ -355,11 +387,18 @@ impl EventSorcererNode {
         // Read once, here: a value applied later takes effect at the next start.
         let configured = state_machine
             .config_value(group_config::RAFT_TIMEOUTS_KEY)
-            .await?;
-        let (raft_timeouts, source) = match group_config::raft_timeouts(configured.as_deref()) {
-            Some(timeouts) => (timeouts, "group configuration"),
-            None => (host_timeouts, "startup flags"),
-        };
+            .await
+            .with_context(|| {
+                format!(
+                    "reading {} of group {group_id}",
+                    group_config::RAFT_TIMEOUTS_KEY
+                )
+            })?;
+        let (raft_timeouts, source) =
+            match group_config::raft_timeouts(group_id, configured.as_deref()) {
+                Some(timeouts) => (timeouts, "group configuration"),
+                None => (host_timeouts, "host configuration"),
+            };
         tracing::info!(
             group = %group_id,
             source,
@@ -369,28 +408,12 @@ impl EventSorcererNode {
             "RAFT timeouts"
         );
 
-        // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
-        // `validate` refuses timeouts that are out of order, and its error stops startup.
-        anyhow::ensure!(
-            raft_timeouts.heartbeat_interval.as_millis() > 0,
-            "the RAFT heartbeat interval must be above zero"
-        );
-        let config = Config {
-            heartbeat_interval: millis_of(raft_timeouts.heartbeat_interval),
-            election_timeout_min: millis_of(raft_timeouts.election_timeout_min),
-            election_timeout_max: millis_of(raft_timeouts.election_timeout_max),
-            snapshot_policy: SnapshotPolicy::LogsSinceLast(checkpoints.every_entries),
-            max_in_snapshot_log_to_keep: checkpoints.keep_entries,
-            ..Default::default()
-        };
-        let config = Arc::new(
-            config
-                .validate()
-                .context("the RAFT timeouts are out of order")?,
-        );
+        let config = Arc::new(raft_config(raft_timeouts, checkpoints)?);
 
-        // Before the clone that openraft applies through.
+        // Set the watch before cloning `state_machine` below. openraft applies entries through
+        // that clone, and only clones made after this call report to the watch.
         state_machine.watch_raft_timeouts(RaftTimeoutsWatch::new(
+            group_id,
             raft_timeouts,
             host_timeouts,
             configured,
@@ -2491,6 +2514,30 @@ mod tests {
             .await
             .expect("apply");
         drop((log_store, state_machine));
+
+        // A configured value does not excuse bad timeouts from the host.
+        for (heartbeat_interval, expected) in [
+            (Duration::ZERO, "above zero"),
+            (Duration::from_millis(300), "out of order"),
+        ] {
+            let refused = EventSorcererNode::new(NodeConfig {
+                group_id: group,
+                instance_id: id,
+                base_url: Node::new(url::Url::parse("http://127.0.0.1:1").expect("valid URL"))
+                    .expect("valid RAFT URL"),
+                storage: storage.clone(),
+                raft_timeouts: RaftTimeouts {
+                    heartbeat_interval,
+                    ..RaftTimeouts::DEFAULT
+                },
+                checkpoints: CheckpointPolicy::default(),
+            })
+            .await;
+            let Err(err) = refused else {
+                panic!("a heartbeat of {heartbeat_interval:?} should be refused");
+            };
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
 
         let node = EventSorcererNode::new(NodeConfig {
             group_id: group,

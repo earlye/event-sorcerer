@@ -32,8 +32,9 @@ async fn main() -> anyhow::Result<()> {
     args.validate()?;
 
     // One node per group, each with its own storage, its own member id and its own eviction
-    // loops. The loop settings and the part limit are the same for every group. The default byte
-    // limit follows each node's heartbeat, and the transport's body ceiling is the largest one.
+    // loops. The loop settings and the part limit are the same for every group. When
+    // `--max-bundle-bytes` is not given, each group's byte limit follows the heartbeat that its
+    // node runs with. The transport's body ceiling is the largest of those limits.
     let mut nodes = Vec::new();
     let mut largest_bundle_bytes = None;
     let mut metrics = Vec::new();
@@ -50,8 +51,11 @@ async fn main() -> anyhow::Result<()> {
             checkpoints: args.checkpoint_policy(),
         })
         .await?;
-        let max_bundle_bytes = args.max_bundle_bytes(node.raft_timeouts().heartbeat_interval);
-        largest_bundle_bytes = largest_bundle_bytes.max(Some(max_bundle_bytes));
+        let max_bundle_bytes = args.group_bundle_limit(
+            node.raft_timeouts().heartbeat_interval,
+            &mut largest_bundle_bytes,
+        );
+        tracing::info!(group = %group.id, max_bundle_bytes, "bundle size limit");
         let node = Arc::new(node.with_limits(SubmissionLimits {
             max_encoded_bytes: Some(max_bundle_bytes),
             max_parts: args.max_bundle_parts,

@@ -2001,6 +2001,9 @@ The accepted subset is:
   thousand years, which in effect is never; write `null` for that.
 - Group configuration `unstored-part-retention` takes a duration but
   no `null`.
+- Group configuration `raft-timeouts` takes `null` or an object of
+  three durations. Its `null` does not mean never: it means "use the
+  host's flags".
 
 `docs/adr/0026-durations-are-iso-8601-and-never-is-null.md` records the
 decision. Timestamps are not durations and stay integer milliseconds
@@ -2341,7 +2344,8 @@ subscription) names the consumer it reads as, and `es-meta-since`
   group, and needs `es-meta-kind: events`), `unsubscribe`, and
   `publish`, whose headers and body are what a
   `POST /events/v1/{group}` request carries, limited to
-  `--max-bundle-bytes`.
+  `--max-bundle-bytes` or, when that flag is not given, to the largest
+  of the groups' default limits.
 - **The server sends** one document per delivered event: the event's
   envelope headers (`es-event-kind`, `es-id`, `es-topic`, `es-links`,
   `es-positions` ending in the event's own position, and

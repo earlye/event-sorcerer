@@ -122,7 +122,7 @@ pub struct Cli {
     pub bootstrap_groups: Vec<BootstrapGroup>,
 
     /// How often the leader sends heartbeats to the other members, as an ISO 8601 duration
-    /// (`PT0.1S`). Applies to every group.
+    /// (`PT0.1S`). Applies to each group that has no `raft-timeouts` value.
     ///
     /// openraft also uses this as the time limit for each `append_entries` call, so it caps the
     /// size of a bundle that can replicate. The default for `--max-bundle-bytes` follows it.
@@ -144,7 +144,7 @@ pub struct Cli {
     pub heartbeat_interval: Duration,
 
     /// The lower bound of this member's election timeout, as an ISO 8601 duration (`PT0.3S`).
-    /// Applies to every group. At startup openraft picks a random election timeout between this
+    /// Applies to each group that has no `raft-timeouts` value. At startup openraft picks a random election timeout between this
     /// and `--election-timeout-max` for each group, and keeps it for the life of the process. A
     /// follower that has not heard from a leader for that long calls an election; one that knows
     /// its leader first waits out a lease of `--election-timeout-max` as well.
@@ -166,9 +166,9 @@ pub struct Cli {
     pub election_timeout_min: Duration,
 
     /// The upper bound of this member's election timeout, as an ISO 8601 duration (`PT0.6S`; see
-    /// `--election-timeout-min`). Applies to every group. openraft also uses it as the leader lease: a follower
-    /// that knows its leader waits this long, plus its election timeout, before it calls an
-    /// election.
+    /// `--election-timeout-min`). Applies to each group that has no `raft-timeouts` value.
+    /// openraft also uses it as the leader lease: a follower that knows its leader waits this
+    /// long, plus its election timeout, before it calls an election.
     ///
     /// A group's `raft-timeouts` configuration, when it is set, wins over this flag from the
     /// member's next start. Without it, each member reads its own value and nothing makes the
@@ -192,8 +192,8 @@ pub struct Cli {
     /// the largest of the groups' limits (see `routes::router`), so a body that is itself over that
     /// gets a 413 (`too-large` on the WebSocket) instead.
     ///
-    /// The limit exists because replication has a ceiling. openraft uses
-    /// `--heartbeat-interval` as the time limit for each `append_entries` call, and sends
+    /// The limit exists because replication has a ceiling. openraft uses the heartbeat that the
+    /// node runs with as the time limit for each `append_entries` call, and sends
     /// the entry again when a call runs out of time. A bundle that a follower cannot receive and
     /// append in about that time is sent over and over, and a follower that goes too long
     /// without a complete request calls an election, so the write fails with a 503 or hangs.
@@ -474,6 +474,18 @@ impl Cli {
                 / DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT.as_millis();
             usize::try_from(scaled).unwrap_or(usize::MAX)
         })
+    }
+
+    /// [`Self::max_bundle_bytes`] for a group whose node runs with `heartbeat_interval`. Also
+    /// raises `largest`, the transport's body ceiling, to that limit.
+    pub fn group_bundle_limit(
+        &self,
+        heartbeat_interval: Duration,
+        largest: &mut Option<usize>,
+    ) -> usize {
+        let limit = self.max_bundle_bytes(heartbeat_interval);
+        *largest = (*largest).max(Some(limit));
+        limit
     }
 
     /// This instance's own advertised RAFT peer-RPC URL in `group` — the bind address plus
@@ -999,6 +1011,28 @@ mod tests {
         args.extend(["--max-bundle-bytes", "1000"]);
         let cli = Cli::try_parse_from(args).expect("parses");
         assert_eq!(cli.max_bundle_bytes(running), 1000);
+    }
+
+    #[test]
+    fn the_body_ceiling_is_the_largest_group_limit() {
+        let slow = Duration::from_millis(200);
+        let fast = Duration::from_millis(50);
+        let cli = Cli::try_parse_from(base()).expect("parses");
+        let mut largest = None;
+        assert_eq!(
+            cli.group_bundle_limit(slow, &mut largest),
+            128 * 1024 * 1024
+        );
+        assert_eq!(cli.group_bundle_limit(fast, &mut largest), 32 * 1024 * 1024);
+        assert_eq!(largest, Some(128 * 1024 * 1024));
+
+        let mut args = base();
+        args.extend(["--max-bundle-bytes", "1000"]);
+        let cli = Cli::try_parse_from(args).expect("parses");
+        let mut largest = None;
+        assert_eq!(cli.group_bundle_limit(slow, &mut largest), 1000);
+        assert_eq!(cli.group_bundle_limit(fast, &mut largest), 1000);
+        assert_eq!(largest, Some(1000));
     }
 
     #[test]

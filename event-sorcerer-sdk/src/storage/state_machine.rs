@@ -181,8 +181,8 @@ pub struct StateMachineStore {
     /// [`EXPIRY_FEED_CAPACITY`] batches behind misses some
     /// (`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
     expiries: broadcast::Sender<Arc<[ExpiredEvent]>>,
-    /// Shown the applied `raft-timeouts` value after each `apply` and checkpoint install. `None`
-    /// until a node sets it.
+    /// Receives the applied `raft-timeouts` value after each `apply` and checkpoint install.
+    /// `None` until a node sets it.
     raft_timeouts: Option<Arc<std::sync::Mutex<RaftTimeoutsWatch>>>,
 }
 
@@ -209,19 +209,30 @@ impl StateMachineStore {
         self.raft_timeouts = Some(Arc::new(std::sync::Mutex::new(watch)));
     }
 
-    /// Commits `tx`, then shows the watch the `raft-timeouts` value that it left.
+    /// Commits `tx`. The watch then receives the `raft-timeouts` value that `tx` left. The value
+    /// is only used for a warning, so a failure to read it is logged and `tx` still commits.
     fn commit_applied(&self, tx: Tx) -> HelperResult<()> {
         let Some(watch) = &self.raft_timeouts else {
             tx.commit().map_err(to_io)?;
             return Ok(());
         };
-        let value =
-            event_store::config_value(&tx, group_config::RAFT_TIMEOUTS_KEY).map_err(to_io)?;
+        let value = event_store::config_value(&tx, group_config::RAFT_TIMEOUTS_KEY);
         tx.commit().map_err(to_io)?;
-        watch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observe(value);
+        match value {
+            Ok(value) => {
+                watch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe(value);
+            }
+            Err(e) => tracing::warn!(
+                group = %self.group,
+                key = group_config::RAFT_TIMEOUTS_KEY,
+                error = %e,
+                "could not read the applied value, so not checking whether a restart would \
+                 change the RAFT timeouts"
+            ),
+        }
         Ok(())
     }
 
@@ -1151,6 +1162,67 @@ pub(crate) mod tests {
             .install_snapshot(meta, Box::new(CheckpointData::Received(received)))
             .await
             .expect("install");
+    }
+
+    const WATCHED_TIMEOUTS: &str = r#"{"heartbeat-interval":"PT0.2S","election-timeout-min":"PT0.7S","election-timeout-max":"PT0.9S"}"#;
+
+    fn timeouts_configured() -> Part<'static> {
+        let mut headers = Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, crate::group_config::GROUP_CONFIGURED);
+        headers.push(bundle::ES_ID, uuid::Uuid::from_bytes([1; 16]).to_string());
+        headers.push(bundle::ES_TOPIC, GroupId::nil().to_string());
+        headers.push(bundle::ES_TTL, "null");
+        Part::new(
+            headers,
+            crate::group_config::GroupConfiguredBody::new(
+                crate::group_config::RAFT_TIMEOUTS_KEY,
+                WATCHED_TIMEOUTS,
+            )
+            .encode(),
+        )
+    }
+
+    fn watch_timeouts(store: &mut StateMachineStore) {
+        store.watch_raft_timeouts(RaftTimeoutsWatch::new(
+            GroupId::nil(),
+            crate::node::RaftTimeouts::DEFAULT,
+            crate::node::RaftTimeouts::DEFAULT,
+            None,
+        ));
+    }
+
+    fn watched_value(store: &StateMachineStore) -> Option<String> {
+        let watch = store.raft_timeouts.as_ref().expect("a watch");
+        let watch = watch.lock().expect("lock");
+        watch.value().map(str::to_string)
+    }
+
+    /// openraft applies through a clone of the store that the node set the watch on.
+    #[tokio::test]
+    async fn applying_through_a_clone_reaches_the_raft_timeouts_watch() {
+        let mut store = open(&scratch_storage());
+        watch_timeouts(&mut store);
+        store
+            .clone()
+            .apply([entry(1, leader_stamped(vec![timeouts_configured()]))])
+            .await
+            .expect("apply");
+
+        assert_eq!(watched_value(&store).as_deref(), Some(WATCHED_TIMEOUTS));
+    }
+
+    #[tokio::test]
+    async fn installing_a_checkpoint_reaches_the_raft_timeouts_watch() {
+        let mut source = open(&scratch_storage());
+        source
+            .apply([entry(1, leader_stamped(vec![timeouts_configured()]))])
+            .await
+            .expect("apply");
+        let mut target = open(&scratch_storage());
+        watch_timeouts(&mut target);
+        send(&mut source, &mut target).await;
+
+        assert_eq!(watched_value(&target).as_deref(), Some(WATCHED_TIMEOUTS));
     }
 
     /// A body that no text encoding survives, holding what a reader scanning for a delimiter

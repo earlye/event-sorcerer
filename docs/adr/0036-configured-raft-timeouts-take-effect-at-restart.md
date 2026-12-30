@@ -10,4 +10,12 @@ live would mean shutting down and rebuilding the `Raft` inside the running
 process. That needs a swappable `raft` handle, staggering so that the group does
 not lose its leader repeatedly, and size limits (which follow the heartbeat
 interval by default) that can change at runtime. These timeouts change rarely, so
-we do not think that live adoption is worth that risk.
+we do not think that applying a change without a restart is worth that risk.
+
+A configured value wins over the startup flags, so a flag cannot correct a bad
+one. A value can pass validation and still be unworkable, for example a heartbeat
+that is far too short for the network. To recover, send a new `group.configured`
+(a good value, or `null`) while a leader that still runs the old timeouts can
+commit it. Restart one member at a time and check it before the next, so that
+such a leader remains. If every member has already restarted with the bad value,
+the group may be unable to commit the correction.

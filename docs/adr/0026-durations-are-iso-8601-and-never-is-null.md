@@ -3,7 +3,8 @@
 Every user-facing duration is an ISO 8601 duration string such as
 `PT30S`: topic bodies (`ttl`, `tombstoneTtl`), the `es-ttl` and
 `es-governing-ttl` headers, the group configuration keys
-`governing-ttl` and `unstored-part-retention`, CLI flags and their
+`governing-ttl`, `unstored-part-retention` and `raft-timeouts` (whose
+`null` means "use the host's flags", not never), CLI flags and their
 environment variables, and benchmark settings. Where a value can mean
 never, it is written as an explicit `null`: JSON `null` in a body, and
 the literal text `null` in a header, flag or environment variable. A
