@@ -3,7 +3,7 @@
 ## Context
 
 Raised on 2026-12-29 during the grill of
-`issue-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`.
+`resolved/resolved-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`.
 
 `--max-bundle-bytes` is one flag for the whole process, and its value applies to
 every group that the process serves. The user wants it to be group configuration

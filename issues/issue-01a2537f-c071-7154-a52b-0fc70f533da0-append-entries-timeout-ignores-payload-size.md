@@ -64,7 +64,7 @@ each failed send at warn level ("error replication to target=...").
   request.
 - `event-sorcerer-sdk-metrics/src/health.rs:125@840631dfed67` — the lag
   threshold.
-- `issues/issue-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`
+- `issues/resolved/resolved-01a22ac8-a7e8-77f5-846f-4ff5e9704d93-raft-timeouts-as-group-configuration.md`
   — related: the raft timeouts, including the heartbeat, come from the
   `raft-timeouts` group configuration key when it is set, and from
   per-member flags otherwise.
