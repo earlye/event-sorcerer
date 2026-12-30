@@ -63,7 +63,8 @@ A subscriber can ask for **batched delivery** with `es-meta-interval`: the stage
 of each interval and drops those that a later one supersedes by `es-compaction-key`
 (`0036-publishers-name-what-supersedes-with-es-compaction-key.md`,
 `0037-superseded-events-are-dropped-from-batches.md`). Such a subscription is not dropped with
-`lagged` while it can keep collecting and discarding.
+`lagged` while the server can keep reading events into its next batch and discarding
+superseded ones.
 
 <a name="time-until-deadline"></a>
 A subscription bounded by a time `until` (`es-meta-until`) ends with `end` at the first event

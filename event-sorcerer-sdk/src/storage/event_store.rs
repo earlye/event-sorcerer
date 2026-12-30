@@ -1378,32 +1378,57 @@ pub fn read_after(
     resolve_bodies(conn, out)
 }
 
-/// The position of the first event, in position order, ingested at or after `ingested_at`, in
-/// `topic` or in every topic. Tombstones are left out. `ingested_at` need not rise with position
-/// (see [`read_range`]), so a later event can be older.
-pub fn first_ingested_at_or_after(
+/// What [`seek_ingested_at`] found in one page.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Seek {
+    /// The position of the first event of the page ingested at or after the time.
+    Found(Position),
+    /// Every event of a full page is older. The search goes on past this position.
+    More(Position),
+    /// Every event up to the end of the store is older.
+    End,
+}
+
+/// Looks at up to `limit` events past `after`, in position order, in `topic` or in every topic,
+/// for the first one ingested at or after `ingested_at`. Tombstones are left out. `ingested_at`
+/// need not rise with position (see [`read_range`]), so the search cannot skip ahead. It takes a
+/// page at a time so that the caller can release the db between pages.
+pub fn seek_ingested_at(
     conn: &Conn,
     topic: Option<&str>,
     ingested_at: i64,
-) -> Result<Option<Position>, LimboError> {
-    let mut first = None;
-    turso::select(Detached, [EVENT.col(LOG_INDEX), EVENT.col(PART)])
-        .from(ES_EVENTS.alias(EVENT))
-        .where_(
-            EVENT
-                .col(INGESTED_AT)
-                .ge(val(ingested_at))
-                .and(live())
-                .and_opt(topic.map(|topic| EVENT.col(TOPIC).eq(val(topic)))),
-        )
-        .order_by([EVENT.col(LOG_INDEX), EVENT.col(PART)])
-        .limit(val(1))
-        .prepare(conn)?
-        .query(|row| {
-            first = Some((row.get::<i64>(0)? as u64, row.get::<i64>(1)? as u32));
-            Ok(())
-        })?;
-    Ok(first)
+    after: Option<Position>,
+    limit: u64,
+) -> Result<Seek, LimboError> {
+    let mut found = None;
+    let mut last = None;
+    let mut seen = 0;
+    let columns = [
+        EVENT.col(LOG_INDEX),
+        EVENT.col(PART),
+        EVENT.col(INGESTED_AT),
+    ];
+    after_position(
+        turso::select(Detached, columns).from(ES_EVENTS.alias(EVENT)),
+        topic,
+        after,
+        limit,
+    )
+    .prepare(conn)?
+    .query(|row| {
+        let position = (row.get::<i64>(0)? as u64, row.get::<i64>(1)? as u32);
+        if found.is_none() && row.get::<i64>(2)? >= ingested_at {
+            found = Some(position);
+        }
+        last = Some(position);
+        seen += 1;
+        Ok(())
+    })?;
+    Ok(match (found, last) {
+        (Some(found), _) => Seek::Found(found),
+        (None, Some(last)) if seen == limit => Seek::More(last),
+        _ => Seek::End,
+    })
 }
 
 /// How many events lie past `after`, in `topic` or in every topic, counting no further than
@@ -2759,6 +2784,21 @@ mod tests {
             count_after(&conn, Some("other"), None, 3).expect("count"),
             0
         );
+    }
+
+    /// The search for a time goes on page by page, and finds the first event in position order
+    /// even when a later one is older.
+    #[test]
+    fn seek_ingested_at_pages_until_it_finds_the_time() {
+        let db = store_with(&[(1, 0, 100), (2, 0, 100), (3, 0, 300), (4, 0, 200)]);
+        let conn = db.blocking_read().expect("read guard");
+        let seek = |at, after| seek_ingested_at(&conn, None, at, after, 2).expect("seek");
+
+        assert_eq!(seek(200, None), Seek::More((2, 0)));
+        assert_eq!(seek(200, Some((2, 0))), Seek::Found((3, 0)));
+        assert_eq!(seek(400, Some((2, 0))), Seek::More((4, 0)));
+        assert_eq!(seek(400, Some((4, 0))), Seek::End);
+        assert_eq!(seek(400, Some((3, 0))), Seek::End);
     }
 
     #[test]

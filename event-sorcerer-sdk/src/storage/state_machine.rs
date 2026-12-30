@@ -62,6 +62,7 @@ use crate::storage::event_store::OngoingPurge;
 use crate::storage::event_store::OngoingRecalc;
 use crate::storage::event_store::Position;
 use crate::storage::event_store::Probe;
+use crate::storage::event_store::Seek;
 use crate::storage::event_store::StoredEvent;
 use crate::storage::pack;
 use crate::storage::projection;
@@ -82,6 +83,9 @@ use crate::types::GroupId;
 use crate::types::Node;
 use crate::types::NodeId;
 use crate::types::TypeConfig;
+
+/// Events that one hold of the db looks at while searching for a time.
+const SEEK_PAGE: u64 = 1024;
 
 /// The tables this store writes, and nothing else does.
 pub const TABLES: &[&str] = &[
@@ -349,15 +353,25 @@ impl StateMachineStore {
     }
 
     /// The position of the first event ingested at or after `ingested_at`, in `topic` or in every
-    /// topic.
+    /// topic, looking at least up to log index `through`. The db is released between pages, so
+    /// that a long search does not hold up `apply()` or other reads.
     pub async fn first_ingested_at_or_after(
         &self,
         topic: Option<&str>,
         ingested_at: i64,
+        through: Option<u64>,
     ) -> anyhow::Result<Option<Position>> {
-        let conn = self.db.read().await?;
-        event_store::first_ingested_at_or_after(&conn, topic, ingested_at)
-            .map_err(anyhow::Error::from)
+        let mut after = None;
+        loop {
+            let conn = self.db.read().await?;
+            match event_store::seek_ingested_at(&conn, topic, ingested_at, after, SEEK_PAGE)? {
+                Seek::Found(position) => return Ok(Some(position)),
+                Seek::More(last) if through.is_some_and(|through| last.0 <= through) => {
+                    after = Some(last);
+                }
+                Seek::More(_) | Seek::End => return Ok(None),
+            }
+        }
     }
 
     /// How many events lie past `after`, in `topic` or in every topic, up to `cap`.

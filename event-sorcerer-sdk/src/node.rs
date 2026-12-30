@@ -979,13 +979,16 @@ impl EventSorcererNode {
 
     /// The position of the first event that this member has stored with an `es-ingested-at` at
     /// or after `ingested_at`, in milliseconds since the epoch, in `topic` or in every topic.
+    /// It searches at least up to log index `through`, a page at a time, so its cost grows with
+    /// the number of events before the one that it finds.
     pub async fn first_ingested_at_or_after(
         &self,
         topic: Option<&str>,
         ingested_at: i64,
+        through: Option<u64>,
     ) -> anyhow::Result<Option<Position>> {
         self.state_machine
-            .first_ingested_at_or_after(topic, ingested_at)
+            .first_ingested_at_or_after(topic, ingested_at, through)
             .await
     }
 

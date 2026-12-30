@@ -25,8 +25,8 @@
 //! - `es-meta-interval`, on an `events` subscription, is an ISO 8601 duration longer than zero
 //!   that asks for batched delivery, and `es-meta-history` is `compacted`, the default, or
 //!   `full`. See "Batched delivery" below.
-//! - `es-meta-since-part`, which needs `es-meta-since` to be a log index, starts a subscription after that part of
-//!   entry `since`, rather than after the whole entry.
+//! - `es-meta-since-part`, which needs `es-meta-since` to be a log index, starts a subscription
+//!   after that part of entry `since`, rather than after the whole entry.
 //! - `es-meta-expiries`, on an `events` subscription, is `true` to ask for expiry notices, or
 //!   `false`, the default. See Expiry notices below.
 //! - `es-meta-query` is the subscription's query for the installed query language
@@ -39,11 +39,12 @@
 //!
 //! - `subscribe`, with `es-meta-sub`, `es-meta-group`, `es-meta-kind`, `es-meta-consumer` when
 //!   the kind is `events`, and optionally `es-meta-topic`, the bounds, and `es-read-mode`,
-//!   `es-read-idle-check` and `es-read-catchup-timeout` (see "Read modes" below). A subscribe without
-//!   `es-meta-kind`, with a value other than `events` or `projections` in it, with `events` and
-//!   no `es-meta-consumer` or one that is not a UUID, with `projections` and no `es-meta-topic`,
-//!   or with `projections` and a topic that the registry does not list and that cannot name a
-//!   projection type, is `malformed`, as is one with a bad value in an `es-read-` header.
+//!   `es-read-idle-check` and `es-read-catchup-timeout` (see "Read modes" below). A subscribe
+//!   without `es-meta-kind`, with a value other than `events` or `projections` in it, with `events`
+//!   and no `es-meta-consumer` or one that is not a UUID, with `projections` and no
+//!   `es-meta-topic`, or with `projections` and a topic that the registry does not list and that
+//!   cannot name a projection type, is `malformed`, as is one with a bad value in an `es-read-`
+//!   header.
 //! - `unsubscribe`, with `es-meta-sub`. The server answers with `end`.
 //! - `publish`, with `es-meta-req` and `es-meta-group`. Its other headers and its body are what a
 //!   `POST /events/v1/{group}` request carries: one event's `es-*` headers, or a `Content-Type`
@@ -62,9 +63,9 @@
 //! - `event-expired`, to an `events` subscription that asked for it; see "Expiry notices".
 //! - `published`, with `es-meta-req` and `es-meta-group`, whose `Content-Type` and body are those
 //!   of the `POST /events/v1/{group}` response. It also carries `es-meta-leader` and
-//!   `es-meta-voters`, the origins of the advertised base URLs of the group's leader (absent while none is
-//!   known) and of its voting members, as the HTTP responses of a group's routes do (CONTEXT.md,
-//!   `es-meta-` headers).
+//!   `es-meta-voters`, the origins of the advertised base URLs of the group's leader (absent while
+//!   none is known) and of its voting members, as the HTTP responses of a group's routes do
+//!   (CONTEXT.md, `es-meta-` headers).
 //! - `current-rows`, with `es-meta-sub`, on a projection subscription only: a pass of the current
 //!   rows starts, ending at the next `caught-up` (or cut short by another `current-rows`); see
 //!   below for how the client applies it.
@@ -87,10 +88,10 @@
 //!
 //! # Subscriptions
 //!
-//! Connecting delivers nothing; only the events of the subscriptions that a client opens are
-//! sent. A subscription's cursor is a position in the group log, so it moves past events of other
-//! topics too. History is read from the store a page at a time, only as fast as the socket takes
-//! it. When a read finds nothing more, the server sends `caught-up`, and from then on reads again
+//! Connecting delivers nothing; only the events of the subscriptions that a client opens are sent.
+//! A subscription's cursor is a position in the group log, so it moves past events of other topics
+//! too. History is read from the store a page at a time, only as fast as the socket takes it. When
+//! a read returns less than a full page, the server sends `caught-up`, and from then on reads again
 //! whenever `last_applied` moves in the group's openraft metrics. Which events are delivered, and
 //! when, is decided by the subscription's delivery stage ([`stage`]).
 //!
@@ -141,16 +142,16 @@
 //! # Batched delivery
 //!
 //! An `events` subscription with `es-meta-interval` gets its events in batches
-//! (`docs/adr/0037-superseded-events-are-dropped-from-batches.md`). The server collects events
-//! for the interval, counted from the first of them, drops the superseded ones, sends the rest
-//! in log order, and starts again. A newer event with the same topic, `es-event-kind` and
-//! `es-compaction-key` supersedes an older one in its batch
+//! (`docs/adr/0037-superseded-events-are-dropped-from-batches.md`). The server collects events for
+//! the interval, counted from the first of them, drops the superseded ones, sends the rest in log
+//! order, and starts again. An interval too long to add to the clock never comes due, so such a
+//! batch is sent only when it is full, or at `caught-up` or `until`. A newer event with the same
+//! topic, `es-event-kind` and `es-compaction-key` supersedes an older one in its batch
 //! (`docs/adr/0036-publishers-name-what-supersedes-with-es-compaction-key.md`), unless the newer
 //! one is due to expire before the older one. An event with no key, or an empty one, is never
-//! superseded, and an event that `es-meta-query` leaves out supersedes nothing. The log keeps
-//! every event. Since a dropped event always has a later one in the same batch, and a batch is
-//! sent in log order, a client that resubscribes from the last position that it received loses
-//! no key.
+//! superseded, and an event that `es-meta-query` leaves out supersedes nothing. The log keeps every
+//! event. Since a dropped event always has a later one in the same batch, and a batch is sent in
+//! log order, a client that resubscribes from the last position that it received loses no key.
 //!
 //! With `es-meta-history: compacted`, the whole history is one batch, which is sent before
 //! `caught-up`. It ends at the first read that returns less than a full page. With `full`, the
@@ -195,22 +196,23 @@
 //! projection type that `es-meta-topic` names (ADR 0010 decision 3), which may be `es.consumers`.
 //! It takes no bounds: `since`, `since-part`, `until` or `length` on it is `malformed`, and so is
 //! `es-meta-expiries`, `es-meta-interval` or `es-meta-history`. The server attaches the
-//! subscription to the group's live feed of applied projection writes first, then sends `current-rows`, then the current rows in `es-id` order, a
-//! page at a time. After each page it sends the writes that the feed holds for rows already sent,
-//! and drops those for rows still to come, which a later page reads. Then it sends `caught-up`,
-//! then each write as it is applied. A row or an upsert is sent as a document shaped like the
-//! `projection-entry.upserted` that wrote it (`topics::upserted_part`), and a delete as `es-id`,
-//! `es-topic`, `es-event-kind: projection-entry.deleted`, `es-source-index` and `es-deleted-by`
-//! with no body; each carries `es-meta-sub`. Documents for a bypassed write also carry
-//! `es-consensus: bypass` (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`).
-//! For a row or an upsert it is one of the stored headers; for a delete it is added as its own
-//! header. The leader announces a bypassed write after it stores it, and each follower announces it
-//! after storing the leader's push. A row can arrive more than once, from the current rows and from
-//! the feed. The client applies each document in the order it arrives, and skips an upsert whose
-//! `es-source-index` is lower than that of the row it holds; a write of equal index is applied. The
-//! registry type, `es.topics`, works the same way: each `topic.created`, `topic.changed` and topic
-//! auto-create is sent as an upsert of the topic's row, at the index of the entry that made it, so
-//! two such writes in one entry share an index.
+//! subscription to the group's live feed of applied projection writes first, then sends
+//! `current-rows`, then the current rows in `es-id` order, a page at a time. After each page it
+//! sends the writes that the feed holds for rows already sent, and drops those for rows still to
+//! come, which a later page reads. Then it sends `caught-up`, then each write as it is applied. A
+//! row or an upsert is sent as a document shaped like the `projection-entry.upserted` that wrote it
+//! (`topics::upserted_part`), and a delete as `es-id`, `es-topic`, `es-event-kind:
+//! projection-entry.deleted`, `es-source-index` and `es-deleted-by` with no body; each carries
+//! `es-meta-sub`. Documents for a bypassed write also carry `es-consensus: bypass`
+//! (`docs/adr/0020-bypassed-projection-writes-go-through-the-leader.md`). For a row or an upsert it
+//! is one of the stored headers; for a delete it is added as its own header. The leader announces a
+//! bypassed write after it stores it, and each follower announces it after storing the leader's
+//! push. A row can arrive more than once, from the current rows and from the feed. The client
+//! applies each document in the order it arrives, and skips an upsert whose `es-source-index` is
+//! lower than that of the row it holds; a write of equal index is applied. The registry type,
+//! `es.topics`, works the same way: each `topic.created`, `topic.changed` and topic auto-create is
+//! sent as an upsert of the topic's row, at the index of the entry that made it, so two such writes
+//! in one entry share an index.
 //!
 //! The documents from a `current-rows` to the next `caught-up` replace the client's copy, by mark
 //! and sweep. On `current-rows`, the client marks every row it holds as unconfirmed, but keeps
@@ -1046,7 +1048,7 @@ impl Connection {
                 &format!("{CONSUMER} {consumer:?} is not a UUID"),
             )
         })?;
-        // `since` takes more here than on the topic reads, so it is parsed apart.
+        // `since` takes more here than on the topic reads, so it is parsed separately.
         let since = doc
             .headers
             .get(SINCE)
@@ -1084,12 +1086,20 @@ impl Connection {
                     &format!("{SINCE_PART} needs {SINCE} with a log index"),
                 ))
             }
-            (Some(Since::Now), None) => applied_index(&node).map(end_of),
+            (Some(Since::Now), None) => {
+                let applied = applied_index(&node);
+                if applied.is_none() {
+                    // A cursor of `None` reads from the start, so what arrives is skipped by time.
+                    skip_before = Some(now_millis());
+                }
+                applied.map(end_of)
+            }
             (Some(Since::IngestedAt(at)), None) => {
-                // Read first, so that an entry applied during the lookup is read and checked.
+                // Get the applied index before the lookup, so that an entry applied during the
+                // lookup is read and checked.
                 let applied = applied_index(&node);
                 let first = node
-                    .first_ingested_at_or_after(topic, at)
+                    .first_ingested_at_or_after(topic, at, applied)
                     .await
                     .map_err(|e| {
                         tracing::warn!(
@@ -1638,7 +1648,7 @@ struct Subscription {
     /// The events that the stage has released and that are not sent yet, in log order. Only a
     /// batching subscription keeps any between two steps.
     outbox: VecDeque<StoredEvent>,
-    /// Is the history read?
+    /// Has all of the history been read?
     caught_up: bool,
     /// Whether `caught-up` is still to be sent, after what is in the outbox.
     owes_caught_up: bool,
@@ -1694,7 +1704,8 @@ fn parse_since(raw: &str, now: i64) -> Result<Since, String> {
     if let Ok(index) = raw.parse() {
         return Ok(Since::Index(index));
     }
-    if let Ok(back) = bundle::duration::parse(raw) {
+    if raw.starts_with('P') {
+        let back = bundle::duration::parse(raw).map_err(|e| format!("{SINCE} {raw:?}: {e}"))?;
         let back = bundle::duration::as_millis_i64(back);
         return Ok(Since::IngestedAt(now.saturating_sub(back)));
     }
@@ -1822,9 +1833,10 @@ impl Subscription {
             }
         }
         let applied = self.applied();
-        let pages = if self.stage.holds() { COLLECT_PAGES } else { 1 };
-        for _ in 0..pages {
-            let holds = self.stage.holds();
+        // Only `end_history` changes this, and the loop ends after it.
+        let holds = self.stage.holds();
+        let pages = if holds { COLLECT_PAGES } else { 1 };
+        'pages: for _ in 0..pages {
             if holds && self.stage.full() {
                 // The batch before is still being sent, so this one cannot go, and the
                 // subscription can fall behind like any other.
@@ -1858,7 +1870,6 @@ impl Subscription {
                     Err(e) => return (vec![self.internal(e)], true),
                 }
             }
-            let mut left = false;
             for event in page {
                 let past_until = match self.until {
                     Some(Until::Index(until)) => event.log_index > until,
@@ -1870,8 +1881,7 @@ impl Subscription {
                     return (out, true);
                 }
                 if holds && self.stage.full() {
-                    left = true;
-                    break;
+                    break 'pages;
                 }
                 self.cursor = Some((event.log_index, event.part));
                 if self.skip_before.is_some_and(|at| event.ingested_at < at) {
@@ -1889,14 +1899,11 @@ impl Subscription {
                 }
                 self.outbox.extend(self.stage.offer(event, now));
             }
-            if left {
-                break;
-            }
             if !full_page {
                 self.cursor = self.cursor.max(applied.map(end_of));
                 // A compacted history ends here, not at a later read, which new publishes could
                 // keep from ever finding nothing.
-                if self.stage.holds() && !self.bounded() {
+                if holds && !self.bounded() {
                     self.end_history();
                 }
                 break;
@@ -1921,8 +1928,8 @@ impl Subscription {
         Ok(behind > lag_limit)
     }
 
-    /// The first time that a read finds nothing more: releases what the stage held of the
-    /// history, to be followed by `caught-up`.
+    /// The first time that a read returns less than a full page, or there is nothing to read:
+    /// releases what the stage held of the history, to be followed by `caught-up`.
     fn end_history(&mut self) {
         if !self.caught_up {
             self.caught_up = true;
@@ -1987,11 +1994,13 @@ impl Subscription {
         }
         // A notice can be parked for a position that nothing sent will pass, such as that of
         // an event that the query left out.
-        if self.outbox.is_empty() && self.stage.first_held().is_none() {
-            out.extend(std::mem::take(&mut self.parked).into_values());
-        }
-        if self.outbox.is_empty() && std::mem::take(&mut self.owes_caught_up) {
-            out.push(sub_document(OP_CAUGHT_UP, &self.id));
+        if self.outbox.is_empty() {
+            if self.stage.first_held().is_none() {
+                out.extend(std::mem::take(&mut self.parked).into_values());
+            }
+            if std::mem::take(&mut self.owes_caught_up) {
+                out.push(sub_document(OP_CAUGHT_UP, &self.id));
+            }
         }
         false
     }
@@ -2854,6 +2863,86 @@ mod tests {
         assert!(!ended && !subscription.has_work());
     }
 
+    /// A batching subscription whose batch is full while the last one is still unsent is
+    /// dropped with `lagged`, like any other that is too far behind.
+    #[tokio::test]
+    async fn a_full_batch_behind_an_unsent_one_is_lagged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group = GroupId::nil();
+        let node = event_sorcerer_sdk::EventSorcererNode::new(event_sorcerer_sdk::NodeConfig {
+            group_id: group,
+            instance_id: uuid::Uuid::now_v7(),
+            base_url: event_sorcerer_sdk::types::Node::new(
+                "http://127.0.0.1:1".parse().expect("URL"),
+            )
+            .expect("valid RAFT URL"),
+            storage: crate::platform_storage(dir.path(), group).expect("storage"),
+            raft_timeouts: Default::default(),
+            checkpoints: Default::default(),
+        })
+        .await
+        .expect("open node");
+        node.bootstrap(BTreeMap::from([node.self_as_member()]))
+            .await
+            .expect("bootstrap");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while node.metrics().current_leader.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a leader");
+        for _ in 0..3 {
+            let mut headers = Headers::new();
+            headers.push(bundle::ES_EVENT_KIND, "test.happened");
+            headers.push(bundle::ES_TTL, "null");
+            headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+            headers.push(bundle::ES_TOPIC, "orders");
+            let message = bundle::compose_message(&headers, b"x");
+            events::publish(&node, None, &message, "test")
+                .await
+                .expect("publish");
+        }
+
+        let mut events = node.read_after(None, None, 3).await.expect("read");
+        let mut stage = stage::Batched::with_limit(
+            None,
+            Duration::from_secs(3600),
+            History::Compacted,
+            2,
+            1 << 20,
+        );
+        stage.caught_up();
+        for event in events.split_off(1) {
+            stage.offer(event, Instant::now());
+        }
+        assert!(stage.full());
+        let mut subscription = Subscription {
+            id: "s".to_string(),
+            node: Arc::new(node),
+            stage: Box::new(stage),
+            until: None,
+            deadline: None,
+            remaining: None,
+            cursor: None,
+            resume_after: None,
+            skip_before: None,
+            outbox: events.into(),
+            caught_up: true,
+            owes_caught_up: false,
+            parked: BTreeMap::new(),
+            kind_guard: None,
+            query: None,
+            expiries: None,
+            read: None,
+        };
+
+        let (out, ended) = subscription.step(1, Instant::now()).await;
+
+        assert!(ended);
+        assert_eq!(out, vec![subscription.lagged(1)]);
+    }
+
     /// Before the first page, no row has been sent; after a page, every row up to and including
     /// its last has been, and none after it; once live, every row has.
     #[test]
@@ -2905,6 +2994,10 @@ mod tests {
         for bad in ["", "-1", "Now", "yesterday", "P"] {
             assert!(parse_since(bad, 0).is_err(), "{bad:?}");
         }
+        // A bad duration is refused for its own reason.
+        let why = bundle::duration::parse("P1M").expect_err("months");
+        let error = parse_since("P1M", 0).expect_err("months");
+        assert!(error.ends_with(&why.to_string()), "{error}");
     }
 
     #[test]

@@ -2244,8 +2244,11 @@ treats the whole history as one batch that is sent before `caught-up`.
 The server bounds the size of a batch and sends a full one early, so even
 a compacted history can carry a key more than once. While one batch is
 being sent, the next is collected. A slow batching subscriber is dropped
-with `lagged` only when the next batch is full and the last is still
-being sent. `es-meta-length` counts the events sent, and an `until` sends
+with `lagged` only when the next batch is full, the last is still being
+sent, and it is more than `--subscription-lag-limit` events behind after
+`caught-up`. An interval too long to add to the clock never comes due, so
+such a batch is sent only when it is full, or at `caught-up` or `until`.
+`es-meta-length` counts the events sent, and an `until` sends
 the held batch before `end`. A client that resubscribes from the last
 position that it received loses no key. A `projections` subscription
 cannot be batched.

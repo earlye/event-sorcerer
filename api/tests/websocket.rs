@@ -2678,6 +2678,19 @@ async fn subscribe_orders(socket: &mut Socket, sub: &str, extra: &[(&str, &str)]
     subscribe(socket, &meta).await;
 }
 
+/// One `orders` event, for a bundle.
+fn order_part(id: &str, key: Option<&str>, ttl: &str) -> Part<'static> {
+    let mut headers = Headers::new();
+    headers.push(bundle::ES_EVENT_KIND, "test.happened");
+    headers.push(bundle::ES_TTL, ttl.to_string());
+    headers.push(bundle::ES_ID, id.to_string());
+    headers.push(bundle::ES_TOPIC, "orders");
+    if let Some(key) = key {
+        headers.push(bundle::ES_COMPACTION_KEY, key.to_string());
+    }
+    Part::new(headers, b"live".to_vec())
+}
+
 fn new_ids(count: usize) -> Vec<String> {
     (0..count).map(|_| Uuid::now_v7().to_string()).collect()
 }
@@ -2708,15 +2721,7 @@ async fn batched_delivery_drops_superseded_events_and_resumes_without_losing_a_k
     // One bundle, so the three are read together and fall in one batch.
     let parts: Vec<Part> = [(4, "truck-1"), (5, "truck-2"), (6, "truck-1")]
         .into_iter()
-        .map(|(n, key)| {
-            let mut headers = Headers::new();
-            headers.push(bundle::ES_EVENT_KIND, "test.happened");
-            headers.push(bundle::ES_TTL, "null");
-            headers.push(bundle::ES_ID, ids[n].clone());
-            headers.push(bundle::ES_TOPIC, "orders");
-            headers.push(bundle::ES_COMPACTION_KEY, key);
-            Part::new(headers, b"live".to_vec())
-        })
+        .map(|(n, key)| order_part(&ids[n], Some(key), "null"))
         .collect();
     common::post_applied(&server.addr, GROUP, &parts).await;
     for id in &ids[5..] {
@@ -2801,7 +2806,7 @@ async fn until_sends_the_held_batch_before_end() {
     let dir = tempfile::tempdir().expect("tempdir");
     let server = serve(dir.path()).await;
     let mut socket = server.connect().await;
-    let until = time_from_now(3_000);
+    let until = time_from_now(8_000);
     subscribe_orders(
         &mut socket,
         "s",
@@ -2815,6 +2820,150 @@ async fn until_sends_the_held_batch_before_end() {
     }
     assert_event(&receive(&mut socket).await, "s", &ids[1]);
     assert_eq!(op(&receive(&mut socket).await), "end");
+}
+
+/// An index `until` sends the held batch before `end`.
+#[tokio::test]
+async fn an_index_until_sends_the_held_batch_before_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let ids = new_ids(3);
+    let index = server.publish("orders", &ids[0], "history").await;
+
+    let mut socket = server.connect().await;
+    subscribe_orders(
+        &mut socket,
+        "s",
+        &[
+            ("es-meta-interval", "PT1H"),
+            ("es-meta-until", &(index + 1).to_string()),
+        ],
+    )
+    .await;
+    assert_event(&receive(&mut socket).await, "s", &ids[0]);
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    let parts = [
+        order_part(&ids[1], Some("truck-1"), "null"),
+        order_part(&ids[2], Some("truck-1"), "null"),
+    ];
+    common::post_applied(&server.addr, GROUP, &parts).await;
+    assert_event(&receive(&mut socket).await, "s", &ids[2]);
+    assert_eq!(op(&receive(&mut socket).await), "end");
+}
+
+/// A load that drops an ordinary subscription with `lagged` does not drop a batching one.
+#[tokio::test]
+async fn a_batching_subscription_is_not_lagged_by_what_drops_an_ordinary_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve_with(dir.path(), &[GROUP], 8, api::routes::DEFAULT_WS_UNTIL_GRACE).await;
+    let mut socket = server.connect().await;
+    subscribe_orders(&mut socket, "plain", &[]).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    subscribe_orders(&mut socket, "batched", &[("es-meta-interval", "PT1S")]).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let (_, ids) = server.publish_bundle("orders", 70).await;
+    assert_error(&receive(&mut socket).await, "lagged", "plain");
+    for id in &ids {
+        assert_event(&receive(&mut socket).await, "batched", id);
+    }
+}
+
+/// A compacted history longer than one page is one batch, and `caught-up` follows its last event,
+/// with and without compaction keys.
+#[tokio::test]
+async fn a_compacted_history_longer_than_a_page_is_one_batch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let ids = new_ids(70);
+    // Every other event has the same key, so only the last of those is sent.
+    let parts: Vec<Part> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| order_part(id, (n % 2 == 1).then_some("truck-1"), "null"))
+        .collect();
+    common::post_applied(&server.addr, GROUP, &parts).await;
+
+    let mut socket = server.connect().await;
+    subscribe_orders(&mut socket, "s", &[("es-meta-interval", "PT1S")]).await;
+    for (n, id) in ids.iter().enumerate() {
+        if n % 2 == 0 || n == 69 {
+            assert_event(&receive(&mut socket).await, "s", id);
+        }
+    }
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let (_, unkeyed) = server.publish_bundle("invoices", 70).await;
+    subscribe(
+        &mut socket,
+        &[
+            ("es-meta-sub", "unkeyed"),
+            ("es-meta-kind", "events"),
+            ("es-meta-consumer", CONSUMER),
+            ("es-meta-group", GROUP),
+            ("es-meta-topic", "invoices"),
+            ("es-meta-interval", "PT1S"),
+        ],
+    )
+    .await;
+    for id in &unkeyed {
+        assert_event(&receive(&mut socket).await, "unkeyed", id);
+    }
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+}
+
+/// The notice of a held event that expires follows the event. That of a superseded one, which is
+/// never sent, does not wait for the batch.
+#[tokio::test]
+async fn expiry_notices_of_held_and_superseded_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let mut socket = server.connect().await;
+    subscribe_orders(
+        &mut socket,
+        "s",
+        &[("es-meta-interval", "PT5S"), ("es-meta-expiries", "true")],
+    )
+    .await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+
+    let ids = new_ids(2);
+    let parts = [
+        order_part(&ids[0], Some("truck-1"), "PT0.2S"),
+        order_part(&ids[1], Some("truck-1"), "PT0.2S"),
+    ];
+    common::post_applied(&server.addr, GROUP, &parts).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    TtlManager::new(server.nodes[0].clone())
+        .run_once()
+        .await
+        .expect("ttl pass");
+
+    let notice = receive(&mut socket).await;
+    assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
+    assert_eq!(header(&notice, bundle::ES_ID), ids[0]);
+    assert_event(&receive(&mut socket).await, "s", &ids[1]);
+    let notice = receive(&mut socket).await;
+    assert_eq!(op(&notice), "event-expired", "{:?}", notice.headers);
+    assert_eq!(header(&notice, bundle::ES_ID), ids[1]);
+}
+
+/// A `since` time newer than every stored event sends nothing stored before that time.
+#[tokio::test]
+async fn a_since_time_ahead_of_every_event_skips_what_comes_before_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = serve(dir.path()).await;
+    let ids = new_ids(3);
+    server.publish("orders", &ids[0], "stored").await;
+
+    let mut socket = server.connect().await;
+    let since = time_from_now(3_000);
+    subscribe_orders(&mut socket, "s", &[("es-meta-since", &since)]).await;
+    assert_eq!(op(&receive(&mut socket).await), "caught-up");
+    server.publish("orders", &ids[1], "too early").await;
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    server.publish("orders", &ids[2], "late enough").await;
+    assert_event(&receive(&mut socket).await, "s", &ids[2]);
 }
 
 /// `es-meta-since` as a time, a duration or `now`, without batching.

@@ -43,7 +43,7 @@ In the docs the feature is called **batched delivery**, so that it is not confus
   fills up, the server stops reading until it is sent, and the usual `lagged` rule applies.
 - **Cursor safety.** A subscriber that resubscribes from the last position it received must lose
   no compaction key. Check this for `lagged`, `unsubscribe`, disconnect, `until` (the held batch
-  is flushed before `end`), `length`, early flushes, and events that have the same position entry.
+  is flushed before `end`), `length`, early flushes, and events that share a log entry.
 - `es-meta-length` counts the events actually sent.
 - `es-meta-interval` on a `projections` subscribe is rejected.
 - Delivery stages stay internal. No public plugin interface.
@@ -59,10 +59,12 @@ In the docs the feature is called **batched delivery**, so that it is not confus
 
 ### 2026-12-25
 
-- Q: How does the server know that two events are about the same thing? The `es-id` idea under
-  Open questions does not work, because publishing the same `es-id` twice is rejected as a
+- Q: How does the server know that two events are about the same thing? The `es-id` idea in
+  the first draft of this issue does not work, because publishing the same `es-id` twice is rejected as a
   duplicate. — A: The publisher sets `es-compaction-key`. A newer event with the same topic,
   `es-event-kind` and key supersedes an older one (ADR 0036).
+### 2026-12-29
+
 - Q: When does the server send the events it holds: in batches, or on a timer per key? — A:
   Batches (ADR 0037). The memory that each subscription needs for its batch is acceptable. Batches
   could later be shared between subscribers, or built as a view by an intermediary if memory

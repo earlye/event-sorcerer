@@ -113,7 +113,7 @@ pub(crate) enum History {
     Full,
 }
 
-/// Two events with equal ids are about the same thing: topic, `es-event-kind` and
+/// Two events with equal compaction ids are about the same thing: topic, `es-event-kind` and
 /// `es-compaction-key`.
 type CompactionId = (String, String, String);
 
@@ -131,8 +131,9 @@ pub(crate) struct Batched {
     max_events: usize,
     max_bytes: usize,
     held: BTreeMap<Position, StoredEvent>,
-    /// The position of the newest held event of each id.
-    newest: HashMap<CompactionId, Position>,
+    /// The positions of the held events of each compaction id, in log order. None of them
+    /// outlives one before it, so those that a new event outlives are at the end.
+    survivors: HashMap<CompactionId, Vec<Position>>,
     bytes: usize,
     /// When the batch is to be released: the interval after its first event, or at once when it
     /// is full. `None` while nothing is held, and during a compacted history that is not full.
@@ -144,7 +145,7 @@ impl Batched {
         Self::with_limit(topic, interval, history, MAX_BATCH_EVENTS, MAX_BATCH_BYTES)
     }
 
-    fn with_limit(
+    pub(super) fn with_limit(
         topic: Option<String>,
         interval: Duration,
         history: History,
@@ -158,14 +159,14 @@ impl Batched {
             max_events,
             max_bytes,
             held: BTreeMap::new(),
-            newest: HashMap::new(),
+            survivors: HashMap::new(),
             bytes: 0,
             due: None,
         }
     }
 
     fn release(&mut self) -> Vec<StoredEvent> {
-        self.newest.clear();
+        self.survivors.clear();
         self.bytes = 0;
         self.due = None;
         std::mem::take(&mut self.held).into_values().collect()
@@ -206,17 +207,21 @@ impl DeliveryStage for Batched {
         let position = (event.log_index, event.part);
         if let Some(key) = compaction_key(&event) {
             let id = (event.topic.clone(), event.event_kind.clone(), key);
-            if let Some(older) = self.newest.insert(id, position) {
-                if self
+            let survivors = self.survivors.entry(id).or_default();
+            while let Some(older) = survivors.last() {
+                if !self
                     .held
-                    .get(&older)
+                    .get(older)
                     .is_some_and(|older| outlives(&event, older))
                 {
-                    if let Some(older) = self.held.remove(&older) {
-                        self.bytes -= size(&older);
-                    }
+                    break;
                 }
+                if let Some(older) = self.held.remove(older) {
+                    self.bytes -= size(&older);
+                }
+                survivors.pop();
             }
+            survivors.push(position);
         }
         self.bytes += size(&event);
         self.held.insert(position, event);
@@ -345,6 +350,42 @@ mod tests {
         assert_eq!(indexes(stage.finish()), [6]);
         offer(&mut stage, [expiring(7, Some(10)), expiring(8, None)]);
         assert_eq!(indexes(stage.finish()), [8]);
+    }
+
+    /// A newer event that expires sooner than an older one does not shield the older one from a
+    /// still newer event that outlives both.
+    #[test]
+    fn an_event_supersedes_every_older_one_that_it_outlives() {
+        let expiring = |index, delete_after| StoredEvent {
+            delete_after,
+            ..keyed(index, "a")
+        };
+        let mut stage = live(100, 1 << 20);
+        offer(
+            &mut stage,
+            [expiring(1, None), expiring(2, Some(10)), expiring(3, None)],
+        );
+        assert_eq!(indexes(stage.finish()), [3]);
+        offer(
+            &mut stage,
+            [
+                expiring(4, None),
+                expiring(5, Some(10)),
+                expiring(6, Some(20)),
+            ],
+        );
+        assert_eq!(indexes(stage.finish()), [4, 6]);
+    }
+
+    #[test]
+    fn superseded_events_do_not_count_toward_the_bytes() {
+        let sized = |index| StoredEvent {
+            body: vec![0; 100],
+            ..keyed(index, "a")
+        };
+        let mut stage = live(100, 1 << 20);
+        offer(&mut stage, (1..=10).map(sized));
+        assert_eq!(stage.bytes, size(&sized(10)));
     }
 
     #[test]
