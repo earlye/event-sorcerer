@@ -6,7 +6,8 @@
 //! The table is a `map<string,string>`, the minimal shape of the group-configuration projection;
 //! a fuller shape is not designed yet. A key's meaning belongs to whoever reads it. The SDK
 //! reads [`GOVERNING_TTL_KEY`] when it stamps a bundle, `apply()` reads
-//! [`UNSTORED_PART_RETENTION_KEY`] when it stores a bundle, and nothing reads [`NAME_KEY`] yet.
+//! [`UNSTORED_PART_RETENTION_KEY`] when it stores a bundle, a node reads [`RAFT_TIMEOUTS_KEY`]
+//! when it starts, and nothing reads [`NAME_KEY`] yet.
 //!
 //! One key is not set by `group.configured`: `apply()` writes [`BOOTSTRAPPED_KEY`] itself, and
 //! [`check_value`] refuses it.
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::bundle;
 use crate::bundle::duration;
 use crate::bundle::Part;
+use crate::node::RaftTimeouts;
 use crate::types::GroupId;
 
 pub use crate::bundle::kinds::{GROUP_CONFIGURED, GROUP_CREATED};
@@ -35,6 +37,18 @@ pub const GOVERNING_TTL_KEY: &str = "governing-ttl";
 /// force when it applies the bundle, so every member decides the same way; see
 /// `crate::storage::event_store::BundleRow`.
 pub const UNSTORED_PART_RETENTION_KEY: &str = "unstored-part-retention";
+
+/// The openraft timeouts that the group's members run with. The value is either the text `null`
+/// or a JSON object with all three of `heartbeat-interval`, `election-timeout-min` and
+/// `election-timeout-max` as ISO 8601 durations:
+/// `{"heartbeat-interval":"PT0.1S","election-timeout-min":"PT0.3S","election-timeout-max":"PT0.6S"}`.
+/// With `null`, each member uses the timeouts that its host gave it (in the `api` binary, its
+/// startup flags). A configured object wins over the host's. A member reads the key only when it
+/// starts (`docs/adr/0036-configured-raft-timeouts-take-effect-at-restart.md`).
+///
+/// A value can pass the check and still be unworkable, for example a heartbeat that is far too
+/// short for the network. No host setting overrides it. ADR 0036 says how to recover.
+pub const RAFT_TIMEOUTS_KEY: &str = "raft-timeouts";
 
 /// The group's human-readable name. Metadata, not an identifier.
 pub const NAME_KEY: &str = "name";
@@ -115,7 +129,9 @@ pub fn check_configured(group: GroupId, part: &Part<'_>) -> Result<GroupConfigur
 /// Refuses a value that the SDK cannot read for `key`. Only a key the SDK reads is checked:
 /// [`GOVERNING_TTL_KEY`] must be an ISO 8601 duration of at most [`duration::MAX_TTL`] or `null`,
 /// [`UNSTORED_PART_RETENTION_KEY`] must be such a duration (it takes no `null`: the key has no
-/// way to say never), and [`BOOTSTRAPPED_KEY`] cannot be set at all,
+/// way to say never), [`RAFT_TIMEOUTS_KEY`] must be `null` or an object of three durations with
+/// `0 < heartbeat < election min < election max <=` [`RaftTimeouts::MAX_TIMEOUT`] in whole
+/// milliseconds, and [`BOOTSTRAPPED_KEY`] cannot be set at all,
 /// because only `apply()` writes it. Every other key is accepted as is.
 pub fn check_value(key: &str, value: &str) -> Result<(), String> {
     if key == BOOTSTRAPPED_KEY {
@@ -144,7 +160,132 @@ pub fn check_value(key: &str, value: &str) -> Result<(), String> {
         })?;
         duration::check_ttl(key, Some(retention))?;
     }
+    if key == RAFT_TIMEOUTS_KEY {
+        parse_raft_timeouts(value).map_err(|e| {
+            format!("{key} must be null or an object of three timeouts, got {value:?}: {e}")
+        })?;
+    }
     Ok(())
+}
+
+/// A [`RAFT_TIMEOUTS_KEY`] value that is not `null`, before its durations are parsed.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct RaftTimeoutsValue {
+    heartbeat_interval: String,
+    election_timeout_min: String,
+    election_timeout_max: String,
+}
+
+/// Parses and checks a [`RAFT_TIMEOUTS_KEY`] value, `None` meaning `null`.
+fn parse_raft_timeouts(value: &str) -> Result<Option<RaftTimeouts>, String> {
+    // serde would also read a struct from an array of its fields in order.
+    if value.trim_start().starts_with('[') {
+        return Err("an array is not an object".to_string());
+    }
+    let parsed: Option<RaftTimeoutsValue> =
+        serde_json::from_str(value).map_err(|e| e.to_string())?;
+    let Some(parsed) = parsed else {
+        return Ok(None);
+    };
+    let parse = |name: &str, text: &str| {
+        duration::parse(text).map_err(|e| format!("{name}: {e}, got {text:?}"))
+    };
+    let timeouts = RaftTimeouts {
+        heartbeat_interval: parse("heartbeat-interval", &parsed.heartbeat_interval)?,
+        election_timeout_min: parse("election-timeout-min", &parsed.election_timeout_min)?,
+        election_timeout_max: parse("election-timeout-max", &parsed.election_timeout_max)?,
+    };
+    // openraft counts whole milliseconds, so compare those.
+    let [heartbeat, min, max] = timeouts.millis();
+    if !(0 < heartbeat && heartbeat < min && min < max) {
+        return Err(
+            "needs 0 < heartbeat-interval < election-timeout-min < election-timeout-max, in \
+             whole milliseconds"
+                .to_string(),
+        );
+    }
+    if timeouts.election_timeout_max > RaftTimeouts::MAX_TIMEOUT {
+        return Err("election-timeout-max must be at most PT1H".to_string());
+    }
+    Ok(Some(timeouts))
+}
+
+/// The timeouts that a stored [`RAFT_TIMEOUTS_KEY`] value gives, `None` meaning that the member
+/// uses its host's: the key is unset, or its value is `null`.
+///
+/// Gate 2 stores only values that [`check_value`] accepts. A value that it would refuse is still
+/// read as unset, with a warning, so that it cannot stop a member from starting.
+pub fn raft_timeouts(group: GroupId, value: Option<&str>) -> Option<RaftTimeouts> {
+    let value = value?;
+    match parse_raft_timeouts(value) {
+        Ok(timeouts) => timeouts,
+        Err(e) => {
+            tracing::warn!(
+                group = %group,
+                key = RAFT_TIMEOUTS_KEY,
+                value,
+                error = %e,
+                "group configuration value is not a usable set of RAFT timeouts; ignoring it"
+            );
+            None
+        }
+    }
+}
+
+/// Watches the [`RAFT_TIMEOUTS_KEY`] value that a running member applies, to tell when a restart
+/// would give the member timeouts other than the ones it is running.
+pub(crate) struct RaftTimeoutsWatch {
+    group: GroupId,
+    /// What the member's `Raft` runs with.
+    running: RaftTimeouts,
+    /// What the member's host gave it, used when the key is unset or `null`.
+    host: RaftTimeouts,
+    /// The value last seen.
+    value: Option<String>,
+}
+
+impl RaftTimeoutsWatch {
+    pub(crate) fn new(
+        group: GroupId,
+        running: RaftTimeouts,
+        host: RaftTimeouts,
+        value: Option<String>,
+    ) -> Self {
+        Self {
+            group,
+            running,
+            host,
+            value,
+        }
+    }
+
+    /// Takes the value that is now applied. If it changed, and a restart would now give timeouts
+    /// that differ from the running ones in whole milliseconds, warns and returns them.
+    pub(crate) fn observe(&mut self, value: Option<String>) -> Option<RaftTimeouts> {
+        if value == self.value {
+            return None;
+        }
+        self.value = value;
+        let next = raft_timeouts(self.group, self.value.as_deref()).unwrap_or(self.host);
+        if next.millis() == self.running.millis() {
+            return None;
+        }
+        tracing::warn!(
+            group = %self.group,
+            key = RAFT_TIMEOUTS_KEY,
+            running = ?self.running,
+            after_restart = ?next,
+            "a restart would change this member's RAFT timeouts; restart it to use the new ones"
+        );
+        Some(next)
+    }
+
+    /// The value last seen.
+    #[cfg(test)]
+    pub(crate) fn value(&self) -> Option<&str> {
+        self.value.as_deref()
+    }
 }
 
 /// The governing TTL ceiling that a stored [`GOVERNING_TTL_KEY`] value gives, `None` meaning
@@ -240,6 +381,77 @@ mod tests {
         assert!(check_value(GOVERNING_TTL_KEY, "null").is_ok());
         assert!(check_value(GOVERNING_TTL_KEY, "PT1H").is_ok());
         assert!(check_value(GOVERNING_TTL_KEY, "P999999D").is_err());
+    }
+
+    fn timeouts_value(heartbeat: &str, min: &str, max: &str) -> String {
+        format!(
+            r#"{{"heartbeat-interval":"{heartbeat}","election-timeout-min":"{min}","election-timeout-max":"{max}"}}"#
+        )
+    }
+
+    fn timeouts(heartbeat: u64, min: u64, max: u64) -> RaftTimeouts {
+        RaftTimeouts {
+            heartbeat_interval: Duration::from_millis(heartbeat),
+            election_timeout_min: Duration::from_millis(min),
+            election_timeout_max: Duration::from_millis(max),
+        }
+    }
+
+    #[test]
+    fn raft_timeouts_are_unset_null_parsed_or_ignored() {
+        let group = GroupId::nil();
+        assert_eq!(raft_timeouts(group, None), None);
+        assert_eq!(raft_timeouts(group, Some("null")), None);
+        assert_eq!(check_value(RAFT_TIMEOUTS_KEY, "null"), Ok(()));
+        let good = timeouts_value("PT0.2S", "PT0.7S", "PT0.9S");
+        assert_eq!(check_value(RAFT_TIMEOUTS_KEY, &good), Ok(()));
+        assert_eq!(
+            raft_timeouts(group, Some(&good)),
+            Some(timeouts(200, 700, 900))
+        );
+        let longest = timeouts_value("PT0.1S", "PT0.3S", "PT1H");
+        assert_eq!(check_value(RAFT_TIMEOUTS_KEY, &longest), Ok(()));
+
+        for bad in [
+            String::new(),
+            "PT0.1S".to_string(),
+            "{}".to_string(),
+            r#"["PT0.1S","PT0.3S","PT0.6S"]"#.to_string(),
+            r#"{"heartbeat-interval":"PT0.1S","election-timeout-min":"PT0.3S"}"#.to_string(),
+            good.replace('}', r#","extra":"PT1S"}"#),
+            timeouts_value("100", "PT0.3S", "PT0.6S"),
+            timeouts_value("PT0S", "PT0.3S", "PT0.6S"),
+            timeouts_value("PT0.3S", "PT0.3S", "PT0.6S"),
+            timeouts_value("PT0.1S", "PT0.6S", "PT0.6S"),
+            timeouts_value("PT0.1S", "PT0.3S", "PT2H"),
+            timeouts_value("PT0.1S", "PT0.3S", "PT1H0.001S"),
+            // Differences finer than a millisecond.
+            timeouts_value("PT0.1S", "PT0.1005S", "PT0.6S"),
+            timeouts_value("PT0.1S", "PT0.3S", "PT0.3005S"),
+        ] {
+            assert!(check_value(RAFT_TIMEOUTS_KEY, &bad).is_err(), "{bad:?}");
+            assert_eq!(raft_timeouts(group, Some(&bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_watch_reports_a_new_value_that_differs_from_the_running_timeouts() {
+        let host = RaftTimeouts::DEFAULT;
+        let running = timeouts(200, 700, 900);
+        let configured = timeouts_value("PT0.2S", "PT0.7S", "PT0.9S");
+        let other = timeouts_value("PT0.3S", "PT0.7S", "PT0.9S");
+        let mut watch =
+            RaftTimeoutsWatch::new(GroupId::nil(), running, host, Some(configured.clone()));
+
+        assert_eq!(watch.observe(Some(configured.clone())), None);
+        assert_eq!(
+            watch.observe(Some(other.clone())),
+            Some(timeouts(300, 700, 900))
+        );
+        // An unchanged value is reported only once.
+        assert_eq!(watch.observe(Some(other)), None);
+        assert_eq!(watch.observe(Some(configured)), None);
+        assert_eq!(watch.observe(Some("null".to_string())), Some(host));
     }
 
     #[test]

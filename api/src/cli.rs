@@ -38,21 +38,18 @@ pub const DEFAULT_MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 /// changing that default later does not move the measured point.
 pub const DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT: Duration = Duration::from_millis(100);
 
-/// The largest value that each timeout flag accepts: one hour. openraft adds these durations to
-/// clock readings and subtracts them from clock readings, and a value far beyond any sensible
-/// timeout can make that arithmetic overflow and panic instead of returning an error.
-const MAX_RAFT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-
 /// A flag value that is an ISO 8601 duration such as `PT30S`. `PT0S` is zero.
 fn parse_duration(text: &str) -> Result<Duration, String> {
     duration::parse(text).map_err(|e| format!("{e}, got {text:?}"))
 }
 
 /// A timeout flag value: an ISO 8601 duration of at least a millisecond and at most
-/// [`MAX_RAFT_TIMEOUT`].
+/// [`RaftTimeouts::MAX_TIMEOUT`]. openraft adds these durations to clock readings and subtracts
+/// them from clock readings, and a value far beyond any sensible timeout can make that
+/// arithmetic overflow and panic instead of returning an error.
 fn parse_raft_timeout(text: &str) -> Result<Duration, String> {
     let timeout = parse_duration(text)?;
-    if timeout.as_millis() == 0 || timeout > MAX_RAFT_TIMEOUT {
+    if timeout.as_millis() == 0 || timeout > RaftTimeouts::MAX_TIMEOUT {
         return Err(format!(
             "must be at least PT0.001S and at most PT1H, got {text:?}"
         ));
@@ -125,16 +122,17 @@ pub struct Cli {
     pub bootstrap_groups: Vec<BootstrapGroup>,
 
     /// How often the leader sends heartbeats to the other members, as an ISO 8601 duration
-    /// (`PT0.1S`). Applies to every group.
+    /// (`PT0.1S`). Applies to each group that has no `raft-timeouts` value.
     ///
     /// openraft also uses this as the time limit for each `append_entries` call, so it caps the
     /// size of a bundle that can replicate. The default for `--max-bundle-bytes` follows it.
     ///
-    /// Each member reads its own value; nothing makes the members agree. Until these
-    /// timeouts are replicated group configuration, every member of a group should be given the
-    /// same value: startup checks only this member's own values, and a leader whose heartbeat is
-    /// much longer than a follower's election timeouts makes that follower call elections. Must
-    /// be below this member's `--election-timeout-min`, or the node refuses to start.
+    /// A group's `raft-timeouts` configuration, when it is set, wins over this flag from the
+    /// member's next start. Without it, each member reads its own value and nothing makes the
+    /// members agree, so give every member of a group the same value: startup checks only this
+    /// member's own values, and a leader whose heartbeat is much longer than a follower's
+    /// election timeouts makes that follower call elections. Must be below this member's
+    /// `--election-timeout-min`, or the node refuses to start.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
@@ -146,17 +144,18 @@ pub struct Cli {
     pub heartbeat_interval: Duration,
 
     /// The lower bound of this member's election timeout, as an ISO 8601 duration (`PT0.3S`).
-    /// Applies to every group. At startup openraft picks a random election timeout between this
-    /// and `--election-timeout-max` for each group, and keeps it for the life of the process. A
-    /// follower that has not heard from a leader for that long calls an election; one that knows
-    /// its leader first waits out a lease of `--election-timeout-max` as well.
+    /// Applies to each group that has no `raft-timeouts` value. At startup openraft picks a
+    /// random election timeout between this and `--election-timeout-max` for each group, and
+    /// keeps it for the life of the process. A follower that has not heard from a leader for that
+    /// long calls an election; one that knows its leader first waits out a lease of
+    /// `--election-timeout-max` as well.
     ///
-    /// Each member reads its own value; nothing makes the members agree. Until these
-    /// timeouts are replicated group configuration, every member of a group should be given the
-    /// same value. Must be above `--heartbeat-interval` and below
-    /// `--election-timeout-max`, or the node refuses to start. Startup checks only this
-    /// member's own values, so a leader whose heartbeat is much longer than these timeouts can
-    /// still make this member call elections.
+    /// A group's `raft-timeouts` configuration, when it is set, wins over this flag from the
+    /// member's next start. Without it, each member reads its own value and nothing makes the
+    /// members agree, so give every member of a group the same value. Must be above
+    /// `--heartbeat-interval` and below `--election-timeout-max`, or the node refuses to start.
+    /// Startup checks only this member's own values, so a leader whose heartbeat is much longer
+    /// than these timeouts can still make this member call elections.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
@@ -168,13 +167,14 @@ pub struct Cli {
     pub election_timeout_min: Duration,
 
     /// The upper bound of this member's election timeout, as an ISO 8601 duration (`PT0.6S`; see
-    /// `--election-timeout-min`). Applies to every group. openraft also uses it as the leader lease: a follower
-    /// that knows its leader waits this long, plus its election timeout, before it calls an
-    /// election.
+    /// `--election-timeout-min`). Applies to each group that has no `raft-timeouts` value.
+    /// openraft also uses it as the leader lease: a follower that knows its leader waits this
+    /// long, plus its election timeout, before it calls an election.
     ///
-    /// Each member reads its own value; nothing makes the members agree. Until these
-    /// timeouts are replicated group configuration, every member of a group should be given the
-    /// same value. Must be above `--election-timeout-min`, or the node refuses to start.
+    /// A group's `raft-timeouts` configuration, when it is set, wins over this flag from the
+    /// member's next start. Without it, each member reads its own value and nothing makes the
+    /// members agree, so give every member of a group the same value. Must be above
+    /// `--election-timeout-min`, or the node refuses to start.
     ///
     /// Zero and values above one hour are refused at startup.
     #[arg(
@@ -190,19 +190,21 @@ pub struct Cli {
     /// A bundle over the limit is rejected with a 400 when it is submitted, before anything is
     /// proposed.
     /// The transport's body ceiling on `POST /events/v1/{group}` and on each `/ws/v1` `publish` is
-    /// set from this same value (see `routes::router`), so a body that is itself over the limit
+    /// the largest of the groups' limits (see `routes::router`), so a body that is itself over that
     /// gets a 413 (`too-large` on the WebSocket) instead.
     ///
-    /// The limit exists because replication has a ceiling. openraft uses
-    /// `--heartbeat-interval` as the time limit for each `append_entries` call, and sends
+    /// The limit exists because replication has a ceiling. openraft uses the heartbeat that the
+    /// node runs with as the time limit for each `append_entries` call, and sends
     /// the entry again when a call runs out of time. A bundle that a follower cannot receive and
     /// append in about that time is sent over and over, and a follower that goes too long
     /// without a complete request calls an election, so the write fails with a 503 or hangs.
     /// So the heartbeat and the speed of the link between members set the ceiling.
     ///
-    /// When this flag is not given, the default follows the heartbeat: 64 MiB at 100 ms, scaled
-    /// by `--heartbeat-interval` / 100 ms (128 MiB at `PT0.2S`, for example). A value given
-    /// here wins over that scaling. The 64 MiB figure was measured with members talking over
+    /// When this flag is not given, each group's default follows the heartbeat that its node is
+    /// running with, from the group's `raft-timeouts` configuration or from
+    /// `--heartbeat-interval`: 64 MiB at 100 ms, scaled by that heartbeat / 100 ms (128 MiB at
+    /// `PT0.2S`, for example). A value given here applies to every group and wins over that
+    /// scaling. The 64 MiB figure was measured with members talking over
     /// loopback; on a real network, set this lower. Only the leader enforces this limit, and it is
     /// the leader's heartbeat that sets the ceiling.
     ///
@@ -442,7 +444,8 @@ impl Cli {
         }
     }
 
-    /// The openraft timeouts this node runs with, from the three timeout flags.
+    /// The openraft timeouts from the three timeout flags. A node runs with these unless its
+    /// group configures `raft-timeouts`.
     pub fn raft_timeouts(&self) -> RaftTimeouts {
         RaftTimeouts {
             heartbeat_interval: self.heartbeat_interval,
@@ -459,19 +462,32 @@ impl Cli {
         }
     }
 
-    /// The bundle size limit in force: `--max-bundle-bytes` when it is given, and otherwise
+    /// The bundle size limit of a group whose node runs with `heartbeat_interval`:
+    /// `--max-bundle-bytes` when it is given, and otherwise
     /// [`DEFAULT_MAX_BUNDLE_BYTES`] scaled by `heartbeat_interval` /
     /// [`DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT`].
     ///
     /// The scaling is done in `u128` so that it cannot overflow. A result above `usize::MAX`,
     /// which only a 32-bit target can reach, is clamped to `usize::MAX`. The result is never
     /// zero, because the heartbeat is at least 1 ms and 64 MiB / 100 is well above zero.
-    pub fn max_bundle_bytes(&self) -> usize {
+    pub fn max_bundle_bytes(&self, heartbeat_interval: Duration) -> usize {
         self.max_bundle_bytes.unwrap_or_else(|| {
-            let scaled = DEFAULT_MAX_BUNDLE_BYTES as u128 * self.heartbeat_interval.as_millis()
+            let scaled = DEFAULT_MAX_BUNDLE_BYTES as u128 * heartbeat_interval.as_millis()
                 / DEFAULT_MAX_BUNDLE_BYTES_MEASURED_AT_HEARTBEAT.as_millis();
             usize::try_from(scaled).unwrap_or(usize::MAX)
         })
+    }
+
+    /// [`Self::max_bundle_bytes`] for a group whose node runs with `heartbeat_interval`. Also
+    /// raises `largest`, the transport's body ceiling, to that limit.
+    pub fn group_bundle_limit(
+        &self,
+        heartbeat_interval: Duration,
+        largest: &mut Option<usize>,
+    ) -> usize {
+        let limit = self.max_bundle_bytes(heartbeat_interval);
+        *largest = (*largest).max(Some(limit));
+        limit
     }
 
     /// This instance's own advertised RAFT peer-RPC URL in `group` — the bind address plus
@@ -715,7 +731,10 @@ mod tests {
             event_sorcerer_sdk::ttl::DEFAULT_MAX_EVENTS
         );
         assert_eq!(cli.ttl_interval, Duration::from_secs(30));
-        assert_eq!(cli.max_bundle_bytes(), super::DEFAULT_MAX_BUNDLE_BYTES);
+        assert_eq!(
+            cli.max_bundle_bytes(cli.heartbeat_interval),
+            super::DEFAULT_MAX_BUNDLE_BYTES
+        );
         assert_eq!(cli.evict_interval, Duration::from_secs(1));
         assert_eq!(cli.metrics_interval, Duration::from_secs(10));
         assert_eq!(
@@ -981,24 +1000,41 @@ mod tests {
         }
     }
 
-    /// The default bundle limit follows the heartbeat, because the heartbeat is also the time
-    /// that each `append_entries` call has to finish. A value given on the command line wins.
+    /// The default bundle limit follows the heartbeat that the node runs with, which may not be
+    /// the flag's, because the heartbeat is also the time that each `append_entries` call has to
+    /// finish. A value given on the command line wins.
     #[test]
     fn the_default_bundle_limit_scales_with_the_heartbeat() {
-        let mut args = base();
-        args.extend(["--heartbeat-interval", "PT0.2S"]);
-        let cli = Cli::try_parse_from(args).expect("parses");
-        assert_eq!(cli.max_bundle_bytes(), 128 * 1024 * 1024);
+        let running = Duration::from_millis(200);
+        let cli = Cli::try_parse_from(base()).expect("parses");
+        assert_eq!(cli.max_bundle_bytes(running), 128 * 1024 * 1024);
 
         let mut args = base();
-        args.extend([
-            "--heartbeat-interval",
-            "PT0.2S",
-            "--max-bundle-bytes",
-            "1000",
-        ]);
+        args.extend(["--max-bundle-bytes", "1000"]);
         let cli = Cli::try_parse_from(args).expect("parses");
-        assert_eq!(cli.max_bundle_bytes(), 1000);
+        assert_eq!(cli.max_bundle_bytes(running), 1000);
+    }
+
+    #[test]
+    fn the_body_ceiling_is_the_largest_group_limit() {
+        let slow = Duration::from_millis(200);
+        let fast = Duration::from_millis(50);
+        let cli = Cli::try_parse_from(base()).expect("parses");
+        let mut largest = None;
+        assert_eq!(
+            cli.group_bundle_limit(slow, &mut largest),
+            128 * 1024 * 1024
+        );
+        assert_eq!(cli.group_bundle_limit(fast, &mut largest), 32 * 1024 * 1024);
+        assert_eq!(largest, Some(128 * 1024 * 1024));
+
+        let mut args = base();
+        args.extend(["--max-bundle-bytes", "1000"]);
+        let cli = Cli::try_parse_from(args).expect("parses");
+        let mut largest = None;
+        assert_eq!(cli.group_bundle_limit(slow, &mut largest), 1000);
+        assert_eq!(cli.group_bundle_limit(fast, &mut largest), 1000);
+        assert_eq!(largest, Some(1000));
     }
 
     #[test]

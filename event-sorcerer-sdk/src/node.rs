@@ -45,6 +45,7 @@ use crate::bundle::validate::RejectionReport;
 use crate::bundle::validate::SubmissionLimits;
 use crate::bundle::Bundle;
 use crate::group_config;
+use crate::group_config::RaftTimeoutsWatch;
 use crate::network::NetworkFactory;
 use crate::read::LeaderCheck;
 use crate::storage;
@@ -118,9 +119,11 @@ pub struct NodeConfig {
     pub checkpoints: CheckpointPolicy,
 }
 
-/// The openraft timeouts that this member runs with, as durations.
+/// The openraft timeouts that a member runs with, as durations.
 ///
-/// They are per member, and nothing makes the members of a group agree on them. Startup checks
+/// The ones in [`NodeConfig`] are the host's, and the group's `raft-timeouts` configuration
+/// ([`group_config::RAFT_TIMEOUTS_KEY`]) wins over them when the member starts. Without that key
+/// they are per member, and nothing makes the members of a group agree on them. Startup checks
 /// only this member's own values, so a leader whose heartbeat is much longer than a follower's
 /// election timeouts makes that follower call elections. Give every member the same values.
 ///
@@ -134,8 +137,8 @@ pub struct NodeConfig {
 /// `election_timeout_max`. openraft counts whole milliseconds, so a finer part is dropped.
 ///
 /// Nothing here sets an upper bound. openraft does arithmetic on these values without checking
-/// for overflow, so values far beyond any sensible timeout can make it panic; `api`'s CLI
-/// refuses anything above one hour.
+/// for overflow, so values far beyond any sensible timeout can make it panic; `api`'s CLI and
+/// the group configuration refuse anything above [`RaftTimeouts::MAX_TIMEOUT`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RaftTimeouts {
     pub heartbeat_interval: Duration,
@@ -151,11 +154,42 @@ impl RaftTimeouts {
         election_timeout_min: Duration::from_millis(300),
         election_timeout_max: Duration::from_millis(600),
     };
+
+    /// The largest timeout that `api`'s flags and the group configuration accept: one hour.
+    pub const MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+    /// The heartbeat interval, the election minimum and the election maximum in whole
+    /// milliseconds, which is what openraft counts.
+    pub(crate) fn millis(self) -> [u64; 3] {
+        [
+            self.heartbeat_interval,
+            self.election_timeout_min,
+            self.election_timeout_max,
+        ]
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
 }
 
-/// Whole milliseconds, which is what openraft counts.
-fn millis_of(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+/// openraft's config for `timeouts` and `checkpoints`. Refuses timeouts that a member cannot run
+/// with.
+fn raft_config(timeouts: RaftTimeouts, checkpoints: CheckpointPolicy) -> anyhow::Result<Config> {
+    let [heartbeat_interval, election_timeout_min, election_timeout_max] = timeouts.millis();
+    // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
+    anyhow::ensure!(
+        heartbeat_interval > 0,
+        "the RAFT heartbeat interval must be above zero"
+    );
+    let config = Config {
+        heartbeat_interval,
+        election_timeout_min,
+        election_timeout_max,
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(checkpoints.every_entries),
+        max_in_snapshot_log_to_keep: checkpoints.keep_entries,
+        ..Default::default()
+    };
+    config
+        .validate()
+        .context("the RAFT timeouts are out of order")
 }
 
 impl Default for RaftTimeouts {
@@ -195,6 +229,8 @@ pub struct EventSorcererNode {
     pub id: NodeId,
     pub base_url: Node,
     pub raft: Raft<TypeConfig>,
+    /// What `raft` was built with.
+    raft_timeouts: RaftTimeouts,
     state_machine: StateMachineStore,
     /// Gate 1 admission control. Leader-local by design — see [`SubmissionLimits`].
     limits: SubmissionLimits,
@@ -326,40 +362,63 @@ impl EventSorcererNode {
     /// Takes a [`Storage`] rather than a path because the SDK should never know whether its
     /// filesystem is real: it makes no directories and names no files. Building the IO and
     /// naming the db are the host's job.
+    ///
+    /// The group's applied `raft-timeouts` configuration, if it has one, wins over
+    /// `config.raft_timeouts` (ADR 0036); [`Self::raft_timeouts`] says what the node runs with.
     pub async fn new(config: NodeConfig) -> anyhow::Result<Self> {
         let NodeConfig {
             group_id,
             instance_id: id,
             base_url,
             storage,
-            raft_timeouts,
+            raft_timeouts: host_timeouts,
             checkpoints,
         } = config;
 
-        // openraft's `validate` accepts a zero heartbeat, so that one is checked here.
-        // `validate` refuses timeouts that are out of order, and its error stops startup.
-        anyhow::ensure!(
-            raft_timeouts.heartbeat_interval.as_millis() > 0,
-            "the RAFT heartbeat interval must be above zero"
-        );
-        let config = Config {
-            heartbeat_interval: millis_of(raft_timeouts.heartbeat_interval),
-            election_timeout_min: millis_of(raft_timeouts.election_timeout_min),
-            election_timeout_max: millis_of(raft_timeouts.election_timeout_max),
-            snapshot_policy: SnapshotPolicy::LogsSinceLast(checkpoints.every_entries),
-            max_in_snapshot_log_to_keep: checkpoints.keep_entries,
-            ..Default::default()
-        };
-        let config = Arc::new(
-            config
-                .validate()
-                .context("the RAFT timeouts are out of order")?,
-        );
+        // The host's timeouts are checked even when a configured value wins over them. Otherwise
+        // bad ones would go unnoticed until the key was set back to `null`.
+        raft_config(host_timeouts, checkpoints)
+            .context("the host's RAFT timeouts (the startup flags in `api`) are invalid")?;
 
         // Refuses a db that records a different id, or no id at all, so this member reads back
         // its vote, log and membership under the id it was given.
-        let (log_store, state_machine, freshness) = storage::open(&storage, group_id, id)?;
+        let (log_store, mut state_machine, freshness) = storage::open(&storage, group_id, id)?;
         tracing::info!(name = %storage.name, ?freshness, "opened group storage");
+
+        // Read once, here: a value applied later takes effect at the next start.
+        let configured = state_machine
+            .config_value(group_config::RAFT_TIMEOUTS_KEY)
+            .await
+            .with_context(|| {
+                format!(
+                    "reading {} of group {group_id}",
+                    group_config::RAFT_TIMEOUTS_KEY
+                )
+            })?;
+        let (raft_timeouts, source) =
+            match group_config::raft_timeouts(group_id, configured.as_deref()) {
+                Some(timeouts) => (timeouts, "group configuration"),
+                None => (host_timeouts, "host configuration"),
+            };
+        tracing::info!(
+            group = %group_id,
+            source,
+            heartbeat_interval = ?raft_timeouts.heartbeat_interval,
+            election_timeout_min = ?raft_timeouts.election_timeout_min,
+            election_timeout_max = ?raft_timeouts.election_timeout_max,
+            "RAFT timeouts"
+        );
+
+        let config = Arc::new(raft_config(raft_timeouts, checkpoints)?);
+
+        // Set the watch before cloning `state_machine` below. openraft applies entries through
+        // that clone, and only clones made after this call report to the watch.
+        state_machine.watch_raft_timeouts(RaftTimeoutsWatch::new(
+            group_id,
+            raft_timeouts,
+            host_timeouts,
+            configured,
+        ));
         let network = NetworkFactory::new();
 
         let raft = Raft::new(id, config, network, log_store, state_machine.clone()).await?;
@@ -381,6 +440,7 @@ impl EventSorcererNode {
             id,
             base_url,
             raft,
+            raft_timeouts,
             state_machine,
             limits: SubmissionLimits::default(),
             validators: Vec::new(),
@@ -391,6 +451,12 @@ impl EventSorcererNode {
             push_slots: std::sync::Mutex::default(),
             _bundle_sweeper: bundle_sweeper,
         })
+    }
+
+    /// The openraft timeouts that this node runs with: the group's configured ones if it had any
+    /// when the node started, and otherwise the ones in its [`NodeConfig`].
+    pub fn raft_timeouts(&self) -> RaftTimeouts {
+        self.raft_timeouts
     }
 
     /// Sets Gate 1 admission limits. event-sorcerer ships none of its own: a bundle is bounded
@@ -2434,6 +2500,83 @@ mod tests {
             let err = open_error(raft_timeouts).await;
             assert!(err.contains("out of order"), "{raft_timeouts:?}: {err}");
         }
+    }
+
+    /// A `raft-timeouts` value that the member has applied wins over the host's timeouts when it
+    /// next starts.
+    #[tokio::test]
+    async fn configured_timeouts_win_over_the_hosts_at_start() {
+        use crate::storage::state_machine_tests::entry;
+        use crate::storage::state_machine_tests::leader_stamped;
+        use openraft::storage::RaftStateMachine as _;
+
+        let group = GroupId::nil();
+        let id = NodeId::now_v7();
+        let storage = scratch_storage();
+        let value = r#"{"heartbeat-interval":"PT0.2S","election-timeout-min":"PT0.7S","election-timeout-max":"PT0.9S"}"#;
+        let mut headers = bundle::Headers::new();
+        headers.push(bundle::ES_EVENT_KIND, group_config::GROUP_CONFIGURED);
+        headers.push(bundle::ES_ID, uuid::Uuid::now_v7().to_string());
+        headers.push(bundle::ES_TOPIC, group.to_string());
+        headers.push(bundle::ES_TTL, "null");
+        headers.push(bundle::CONTENT_TYPE, "application/json");
+        let body =
+            group_config::GroupConfiguredBody::new(group_config::RAFT_TIMEOUTS_KEY, value).encode();
+        let (log_store, mut state_machine, _) = storage::open(&storage, group, id).expect("open");
+        state_machine
+            .apply([entry(
+                1,
+                leader_stamped(vec![bundle::Part::new(headers, body)]),
+            )])
+            .await
+            .expect("apply");
+        drop((log_store, state_machine));
+
+        // A configured value does not excuse bad timeouts from the host.
+        for (heartbeat_interval, expected) in [
+            (Duration::ZERO, "above zero"),
+            (Duration::from_millis(300), "out of order"),
+        ] {
+            let refused = EventSorcererNode::new(NodeConfig {
+                group_id: group,
+                instance_id: id,
+                base_url: Node::new(url::Url::parse("http://127.0.0.1:1").expect("valid URL"))
+                    .expect("valid RAFT URL"),
+                storage: storage.clone(),
+                raft_timeouts: RaftTimeouts {
+                    heartbeat_interval,
+                    ..RaftTimeouts::DEFAULT
+                },
+                checkpoints: CheckpointPolicy::default(),
+            })
+            .await;
+            let Err(err) = refused else {
+                panic!("a heartbeat of {heartbeat_interval:?} should be refused");
+            };
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
+
+        let node = EventSorcererNode::new(NodeConfig {
+            group_id: group,
+            instance_id: id,
+            base_url: Node::new(url::Url::parse("http://127.0.0.1:1").expect("valid URL"))
+                .expect("valid RAFT URL"),
+            storage,
+            raft_timeouts: RaftTimeouts::default(),
+            checkpoints: CheckpointPolicy::default(),
+        })
+        .await
+        .expect("open node");
+
+        assert_eq!(
+            node.raft_timeouts(),
+            RaftTimeouts {
+                heartbeat_interval: Duration::from_millis(200),
+                election_timeout_min: Duration::from_millis(700),
+                election_timeout_max: Duration::from_millis(900),
+            }
+        );
+        assert_eq!(node.raft.config().heartbeat_interval, 200);
     }
 
     /// openraft accepts a zero heartbeat, and a node with one would start but never replicate.
