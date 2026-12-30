@@ -2223,11 +2223,42 @@ log order, with the clock, and may pass, drop or hold them, moving the
 cursor past every event it is offered, so an event that it holds or
 drops is not read again. It never reorders or invents events:
 inventing events is a projector's job. Two stages exist: one delivers a
-single topic, the other the whole group. The boundary is there so that compaction that a
-subscriber asks for (at most one update per `es-id` every 2 seconds
-for a phone on a weak link, say) can be added without changing the
-protocol
-(`issues/issue-01a23da3-31de-7895-b4aa-48a9615038cf-delivery-time-subscription-compaction.md`).
+single topic, the other the whole group. A third batches, as below.
+Stages are internal, not a public plugin interface.
+
+<a name="batched-delivery"></a>
+**Batched delivery: a subscriber can ask for fewer events.** A
+publisher may put `es-compaction-key` on an event, and a newer event with
+the same topic, `es-event-kind` and key supersedes an older one
+(`docs/adr/0036-publishers-name-what-supersedes-with-es-compaction-key.md`).
+An `events` subscription with `es-meta-interval: <ISO duration>`, for a
+topic or a whole group, gets batches: the server collects events for the
+interval, drops the superseded ones, sends the rest in log order, and
+starts again
+(`docs/adr/0037-superseded-events-are-dropped-from-batches.md`). The log
+keeps every event, and this has no connection to Compact. An event
+without a key is never superseded. An event that the subscription's query
+leaves out supersedes nothing, and an event that is due to expire before
+an older one does not supersede it.
+
+`es-meta-history` is `compacted` (the default) or `full`. `compacted`
+treats the whole history as one batch that is sent before `caught-up`.
+`full` sends the history as it is, and batching starts after `caught-up`.
+The server bounds the size of a batch and sends a full one early, so even
+a compacted history can carry a key more than once. While one batch is
+being sent, the next is collected. A slow batching subscriber is dropped
+with `lagged` only when the next batch is full, the last is still being
+sent, and the subscriber is more than `--subscription-lag-limit` events
+behind after `caught-up`. An interval too long to add to the clock never comes due, so
+such a batch is sent only when it is full, or at `caught-up` or `until`.
+`es-meta-length` counts the events sent, and an `until` sends
+the held batch before `end`. A client that resubscribes from the last
+position that it received loses no key. A `projections` subscription
+cannot be batched.
+
+`es-meta-since` also takes an ISO timestamp (from the first event
+ingested at or after it), an ISO duration (that far back from now) or
+`now` (no history), with or without batching.
 
 **Filtering reuses the Projections API's selection-set syntax
 (`c745`), not a new grammar**: a subscription's filter is the same

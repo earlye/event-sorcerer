@@ -30,7 +30,9 @@ pub const TOPIC: &str = "es-meta-topic";
 /// subscription carries it, and the subscription starts after the consumer's position unless
 /// [`SINCE`] says otherwise. A [`KIND_PROJECTIONS`] subscription does not use it.
 pub const CONSUMER: &str = "es-meta-consumer";
-/// Starts a subscription after this log index.
+/// Where a subscription to events starts: after this log index, at the first event ingested at
+/// or after this RFC 3339 time, that far back from now for an ISO 8601 duration, or with no
+/// history for `now`.
 pub const SINCE: &str = "es-meta-since";
 /// With [`SINCE`], starts a subscription after this part of that entry.
 pub const SINCE_PART: &str = "es-meta-since-part";
@@ -46,6 +48,16 @@ pub const QUERY: &str = "es-meta-query";
 /// On a `subscribe` to events, `true` asks for an [`OP_EVENT_EXPIRED`] document for each event
 /// of the subscription's topic, or group, that expires while it is open.
 pub const EXPIRIES: &str = "es-meta-expiries";
+/// On a `subscribe` to events, an ISO 8601 duration that asks for batched delivery: the server
+/// collects events for that long, drops superseded ones, and sends the rest.
+pub const INTERVAL: &str = "es-meta-interval";
+/// What batched delivery does with history: [`HISTORY_COMPACTED`], the default, or
+/// [`HISTORY_FULL`]. Without [`INTERVAL`] it has no effect.
+pub const HISTORY: &str = "es-meta-history";
+/// The [`HISTORY`] that treats the whole history as one batch.
+pub const HISTORY_COMPACTED: &str = "compacted";
+/// The [`HISTORY`] that sends the history as it is, and batches what follows.
+pub const HISTORY_FULL: &str = "full";
 /// The code of an `error` document.
 pub const CODE: &str = "es-meta-code";
 /// A delivered or expired event's log index, and on a `lagged` error the index to resume after.
