@@ -41,6 +41,8 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use crate::bundle::Bundle;
+use crate::group_config;
+use crate::group_config::RaftTimeoutsWatch;
 use crate::storage::archive;
 use crate::storage::archive::read_pending_scrub;
 use crate::storage::archive::PendingScrub;
@@ -179,6 +181,9 @@ pub struct StateMachineStore {
     /// [`EXPIRY_FEED_CAPACITY`] batches behind misses some
     /// (`docs/adr/0034-event-expiry-notices-are-ephemeral.md`).
     expiries: broadcast::Sender<Arc<[ExpiredEvent]>>,
+    /// Shown the applied `raft-timeouts` value after each `apply` and checkpoint install. `None`
+    /// until a node sets it.
+    raft_timeouts: Option<Arc<std::sync::Mutex<RaftTimeoutsWatch>>>,
 }
 
 /// How many projection writes the live feed holds for its slowest subscriber.
@@ -195,7 +200,29 @@ impl StateMachineStore {
             receiving: Arc::default(),
             projection_writes: broadcast::channel(PROJECTION_FEED_CAPACITY).0,
             expiries: broadcast::channel(EXPIRY_FEED_CAPACITY).0,
+            raft_timeouts: None,
         }
+    }
+
+    /// Reports to `watch` what this store, and each clone made from it after this call, applies.
+    pub(crate) fn watch_raft_timeouts(&mut self, watch: RaftTimeoutsWatch) {
+        self.raft_timeouts = Some(Arc::new(std::sync::Mutex::new(watch)));
+    }
+
+    /// Commits `tx`, then shows the watch the `raft-timeouts` value that it left.
+    fn commit_applied(&self, tx: Tx) -> HelperResult<()> {
+        let Some(watch) = &self.raft_timeouts else {
+            tx.commit().map_err(to_io)?;
+            return Ok(());
+        };
+        let value =
+            event_store::config_value(&tx, group_config::RAFT_TIMEOUTS_KEY).map_err(to_io)?;
+        tx.commit().map_err(to_io)?;
+        watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(value);
+        Ok(())
     }
 
     /// A receiver of the projection writes that commit from now on.
@@ -781,7 +808,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         let mut announcements = Announcements::default();
         let responses =
             apply_entries(&mut tx, self.group, entries, &mut announcements).map_err(unbox)?;
-        tx.commit().map_err(to_io)?;
+        self.commit_applied(tx).map_err(unbox)?;
         self.announce(announcements);
         Ok(responses)
     }
@@ -833,7 +860,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             write_sm_meta(&tx, META_LAST_APPLIED_LOG, log_id).map_err(unbox)?;
         }
         write_sm_meta(&tx, META_LAST_MEMBERSHIP, &meta.last_membership).map_err(unbox)?;
-        tx.commit().map_err(to_io)?;
+        self.commit_applied(tx).map_err(unbox)?;
         self.announce(Announcements {
             writes: vec![ProjectionWrite::Replaced],
             ..Default::default()

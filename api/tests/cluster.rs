@@ -1814,7 +1814,7 @@ async fn a_bundle_over_the_default_limit_is_rejected_before_it_is_proposed() {
         &GROUP.to_string(),
     ])
     .expect("the defaults parse")
-    .max_bundle_bytes();
+    .max_bundle_bytes(RaftTimeouts::DEFAULT.heartbeat_interval);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let id = Uuid::now_v7();

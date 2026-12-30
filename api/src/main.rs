@@ -30,32 +30,32 @@ async fn main() -> anyhow::Result<()> {
     )?;
     let args = Cli::parse();
     args.validate()?;
-    // Gate 1 and the transport's body ceiling use this one value.
-    let max_bundle_bytes = args.max_bundle_bytes();
 
     // One node per group, each with its own storage, its own member id and its own eviction
-    // loops. The limits and loop settings are the same for every group.
+    // loops. The loop settings and the part limit are the same for every group. The default byte
+    // limit follows each node's heartbeat, and the transport's body ceiling is the largest one.
     let mut nodes = Vec::new();
+    let mut largest_bundle_bytes = None;
     let mut metrics = Vec::new();
     for group in &args.groups {
         let storage = api::platform_storage(&args.storage_root, group.id)?;
         let instance_id = api::member_id(&storage)?;
         tracing::info!(group = %group.id, %instance_id, "starting group with member id");
-        let node = Arc::new(
-            EventSorcererNode::new(NodeConfig {
-                group_id: group.id,
-                instance_id,
-                base_url: args.self_node(group.id)?,
-                storage,
-                raft_timeouts: args.raft_timeouts(),
-                checkpoints: args.checkpoint_policy(),
-            })
-            .await?
-            .with_limits(SubmissionLimits {
-                max_encoded_bytes: Some(max_bundle_bytes),
-                max_parts: args.max_bundle_parts,
-            }),
-        );
+        let node = EventSorcererNode::new(NodeConfig {
+            group_id: group.id,
+            instance_id,
+            base_url: args.self_node(group.id)?,
+            storage,
+            raft_timeouts: args.raft_timeouts(),
+            checkpoints: args.checkpoint_policy(),
+        })
+        .await?;
+        let max_bundle_bytes = args.max_bundle_bytes(node.raft_timeouts().heartbeat_interval);
+        largest_bundle_bytes = largest_bundle_bytes.max(Some(max_bundle_bytes));
+        let node = Arc::new(node.with_limits(SubmissionLimits {
+            max_encoded_bytes: Some(max_bundle_bytes),
+            max_parts: args.max_bundle_parts,
+        }));
 
         // Routine TTL eviction is log-anchored, so something has to propose the entries that
         // carry it (`docs/adr/0005-log-driven-ttl-eviction.md`). Every member runs this; only the
@@ -168,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
     let app = routes::router_with_query_language(
         groups,
         routes::DEFAULT_RAFT_PREFIX,
-        Some(max_bundle_bytes),
+        largest_bundle_bytes,
         event_kinds,
         args.subscription_lag_limit,
         args.ws_until_grace,

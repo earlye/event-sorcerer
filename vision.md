@@ -1973,7 +1973,8 @@ many-part bundle on a high-volume topic could otherwise accumulate.
 **Durations are ISO 8601 strings, and never is an explicit `null`.**
 Every user-facing duration is written the same way: topic bodies
 (`ttl`, `tombstoneTtl`), the `es-ttl` and `es-governing-ttl` headers,
-group configuration (`governing-ttl`, `unstored-part-retention`), CLI
+group configuration (`governing-ttl`, `unstored-part-retention`,
+`raft-timeouts`), CLI
 flags and their environment variables (`--heartbeat-interval`,
 `--ws-until-grace`, `EVENT_SORCERER_HEARTBEAT_INTERVAL`), and benchmark
 settings. `PT30S` is thirty seconds and `P1DT12H` is a day and a half.
