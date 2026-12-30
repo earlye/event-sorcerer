@@ -56,3 +56,7 @@ Delivery-time compaction is chosen per subscription, writes nothing, and leaves 
   subscriber chooses. It can also start with no history, so that trucks appear as they next report,
   or start from a recent time or duration, with that history either batched or in full. One batch
   over years of history was judged too slow to be the only choice.
+- Q: How does a subscriber say where to start and what happens to history? — A: `es-meta-since`
+  also takes an ISO timestamp, an ISO duration or `now`, besides a log position. A new
+  `es-meta-history` takes `compacted` (the default when the subscription batches) or `full`. The
+  new `since` values also work without batching.
