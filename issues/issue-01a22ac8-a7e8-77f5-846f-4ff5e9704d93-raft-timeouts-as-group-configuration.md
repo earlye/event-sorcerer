@@ -66,3 +66,5 @@ group-topic.
 
 - Q: Should a member adopt a new value when it applies the event, or at its next restart? — A: At its next restart. See ADR 0036.
 - Q: One configuration key for the three timeouts, or three? — A: One key, `raft-timeouts`, whose value is `{"heartbeat-interval":"PT0.1S","election-timeout-min":"PT0.3S","election-timeout-max":"PT0.6S"}` (all three required), or `null` to go back to each node's startup flags.
+- Q: Should the default bundle size limit follow each group's configured heartbeat? — A: Yes. Each node computes its own default from the heartbeat it is using, the transport takes the largest, and each node's Gate 1 enforces its own. An explicit `--max-bundle-bytes` still applies to every group; replacing that flag with per-group configuration is tracked in `issue-01a2c44f-4671-74a1-8a10-9882c405d89a-per-group-max-bundle-bytes.md`.
+- Also agreed: each node logs at startup which timeouts it uses and where they came from, and warns when it applies a `raft-timeouts` value that differs from what it is running.
