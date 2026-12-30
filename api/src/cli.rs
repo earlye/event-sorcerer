@@ -144,9 +144,9 @@ pub struct Cli {
     pub heartbeat_interval: Duration,
 
     /// The lower bound of this member's election timeout, as an ISO 8601 duration (`PT0.3S`).
-    /// Applies to each group that has no `raft-timeouts` value. At startup openraft picks a random election timeout between this
-    /// and `--election-timeout-max` for each group, and keeps it for the life of the process. A
-    /// follower that has not heard from a leader for that long calls an election; one that knows
+    /// Applies to each group that has no `raft-timeouts` value. At startup openraft picks a
+    /// random election timeout between this and `--election-timeout-max` for each group, and
+    /// keeps it for the life of the process. A follower that has not heard from a leader for that long calls an election; one that knows
     /// its leader first waits out a lease of `--election-timeout-max` as well.
     ///
     /// A group's `raft-timeouts` configuration, when it is set, wins over this flag from the

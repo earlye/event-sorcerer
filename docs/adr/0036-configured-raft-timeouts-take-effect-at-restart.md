@@ -14,8 +14,14 @@ we do not think that applying a change without a restart is worth that risk.
 
 A configured value wins over the startup flags, so a flag cannot correct a bad
 one. A value can pass validation and still be unworkable, for example a heartbeat
-that is far too short for the network. To recover, send a new `group.configured`
-(a good value, or `null`) while a leader that still runs the old timeouts can
-commit it. Restart one member at a time and check it before the next, so that
-such a leader remains. If every member has already restarted with the bad value,
-the group may be unable to commit the correction.
+that is far too short for the network. So when you roll out a new value, restart
+one member at a time, the leader last, and check each before the next.
+
+If a restarted member misbehaves, restart no more members. Send a new
+`group.configured` (a good value, or `null`) while a leader that still runs the
+old timeouts can commit it. A member whose election timeouts are too short keeps
+calling elections and can depose that leader, so stop such a member until the
+correction has committed. Every member that started with the bad value keeps it
+until it is restarted after it has applied the correction. If every member has
+already restarted with the bad value, the group may be unable to commit the
+correction.

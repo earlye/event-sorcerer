@@ -377,7 +377,8 @@ impl EventSorcererNode {
 
         // The host's timeouts are checked even when a configured value wins over them. Otherwise
         // bad ones would go unnoticed until the key was set back to `null`.
-        raft_config(host_timeouts, checkpoints)?;
+        raft_config(host_timeouts, checkpoints)
+            .context("the host's RAFT timeouts (the startup flags in `api`) are invalid")?;
 
         // Refuses a db that records a different id, or no id at all, so this member reads back
         // its vote, log and membership under the id it was given.

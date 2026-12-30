@@ -47,8 +47,7 @@ pub const UNSTORED_PART_RETENTION_KEY: &str = "unstored-part-retention";
 /// starts (`docs/adr/0036-configured-raft-timeouts-take-effect-at-restart.md`).
 ///
 /// A value can pass the check and still be unworkable, for example a heartbeat that is far too
-/// short for the network. No host setting overrides it. To recover, configure a new value while a
-/// leader that still runs the old timeouts can commit it, and restart no more members until then.
+/// short for the network. No host setting overrides it. ADR 0036 says how to recover.
 pub const RAFT_TIMEOUTS_KEY: &str = "raft-timeouts";
 
 /// The group's human-readable name. Metadata, not an identifier.
