@@ -48,3 +48,7 @@ Delivery-time compaction is chosen per subscription, writes nothing, and leaves 
   Open questions does not work, because publishing the same `es-id` twice is rejected as a
   duplicate. — A: The publisher sets `es-compaction-key`. A newer event with the same topic,
   `es-event-kind` and key supersedes an older one (ADR 0036).
+- Q: When does the server send the events it holds: in batches, or on a timer per key? — A:
+  Batches (ADR 0037). The memory that each subscription needs for its batch is acceptable. Batches
+  could later be shared between subscribers, or built as a view by an intermediary if memory
+  becomes a problem.
